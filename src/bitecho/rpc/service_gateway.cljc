@@ -418,6 +418,8 @@
         (update :active-by-idemp dissoc (:idemp-key r)))
     state))
 
+(declare normalize-wire-payment)
+
 (defn transition-gateway
   "Single pure Sans-IO state transition reducer `(transition-gateway state event) -> [new-state effects]`."
   [state event]
@@ -455,10 +457,10 @@
         (and (pos? (long price)) (= :escrow mode) (nil? (rpc/canonical-principal-str (:recipient-principal svc))))
         (fail-ev state :rpc-missing-recipient-principal {:service-id sid})
 
-        (and (pos? (long price)) (= :escrow mode) (not (:ok? sp-res)))
+        (not (:ok? sp-res))
         (fail-ev state :rpc-invalid-split-policy {:service-id sid :detail (:error sp-res)})
 
-        (and (pos? (long price)) (= :escrow mode) (not= 0 (long (or (:subnet-bps sp) 0))))
+        (not= 0 (long (or (:subnet-bps sp) 0)))
         (fail-ev state :rpc-unsupported-subnet-split {:service-id sid :subnet-bps (:subnet-bps sp)})
 
         :else
@@ -529,7 +531,7 @@
         (fail-ev state :rpc-request-in-flight {:service-id sid :req-id req-id})
 
         :else
-        (let [payment (:payment event)
+        (let [payment (normalize-wire-payment (:payment event))
               mode (:settlement-mode svc)
               pmodel (:pricing-model svc)
               eff-price (long (:price-ech svc))
@@ -806,6 +808,10 @@
               [state []]
               matching))
 
+    :unregister-service
+    (let [sid (norm-str (:service-id event))]
+      [(if sid (update state :services dissoc sid) state) []])
+
     :sweep-expired-reserves
     (let [now-ms (long (or (:now-ms event) 0))
           expired (filter (fn [[_ r]] (>= now-ms (long (:expires-at-ms r)))) (:active-reserves state))]
@@ -892,6 +898,8 @@
                                    :commit (and (string? (:lease-id rec)) (vector? (:idemp-key rec)) (string? (:channel-id rec)) (map? (:hwm rec)) (map? (:entry rec)))
                                    :release (string? (:lease-id rec))
                                    :escrow-settled (vector? (:idemp-key rec))
+                                   :compaction-meta (and (safe-ech-int? (:generation rec))
+                                                         (safe-ech-int? (:lease-seq rec)))
                                    false)]
                   (if-not valid-rec?
                     (if last-line?
@@ -924,5 +932,126 @@
                                 :escrow-settled
                                 (cond-> (update st :wal-record-count (fnil inc 0))
                                   (contains? (:committed-receipts st) (:idemp-key rec))
-                                  (assoc-in [:committed-receipts (:idemp-key rec) :pinned-unclaimed-escrow?] false)))]
+                                  (assoc-in [:committed-receipts (:idemp-key rec) :pinned-unclaimed-escrow?] false))
+
+                                :compaction-meta
+                                (-> st
+                                    (update :generation #(max (long (or % 1)) (long (:generation rec))))
+                                    (update :lease-seq #(max (long (or % 0)) (long (:lease-seq rec))))
+                                    (update :wal-record-count (fnil inc 0))))]
                       (recur (inc idx) st' diags))))))))))))
+
+(defn- norm-kw-key
+  [k]
+  (cond
+    (keyword? k) k
+    (string? k) (keyword (str/replace (str/trim k) "_" "-"))
+    :else k))
+
+(defn- norm-enum-kw
+  [v]
+  (cond
+    (keyword? v) v
+    (string? v) (let [s (str/trim v)]
+                  (when (not (str/blank? s))
+                    (let [s (if (str/starts-with? s ":") (subs s 1) s)
+                          idx (str/index-of s "/")]
+                      (if idx
+                        (keyword (subs s 0 idx) (subs s (inc idx)))
+                        (keyword s)))))
+    :else nil))
+
+(defn normalize-wire-payment
+  "BIP-057 Phase 1b (`Lumen M3`): Normalizes wire `:payment` maps (including string `snake_case`
+   JSON-parsed maps from `parse-json-safe`) into canonical keyword kebab-case maps with keyword
+   enums (`:settlement-mode`, `:pricing-model`, `:op`) for `service-gateway`."
+  [p]
+  (when (map? p)
+    (let [norm-map (fn [m]
+                     (reduce-kv (fn [acc k v] (assoc acc (norm-kw-key k) v)) {} m))
+          m0 (norm-map p)
+          qb (when (map? (:quote-binding m0))
+               (let [q (norm-map (:quote-binding m0))]
+                 (cond-> q
+                   (contains? q :settlement-mode) (update :settlement-mode norm-enum-kw)
+                   (contains? q :pricing-model) (update :pricing-model norm-enum-kw)
+                   (contains? q :op) (update :op norm-enum-kw))))
+          ca (when (map? (:caller-auth m0))
+               (let [c (norm-map (:caller-auth m0))]
+                 (cond-> c
+                   (contains? c :settlement-mode) (update :settlement-mode norm-enum-kw))))]
+      (cond-> m0
+        (contains? m0 :settlement-mode) (update :settlement-mode norm-enum-kw)
+        (contains? m0 :pricing-model) (update :pricing-model norm-enum-kw)
+        (map? qb) (assoc :quote-binding qb)
+        (map? ca) (assoc :caller-auth ca)))))
+
+(defn resolve-local-channel-meta
+  "BIP-057 Phase 1b (`Axiom L2`, `Lumen H2`): Derives `:channel-cap`, `:channel-expiry-epoch`,
+   and `:faucet-dac?` strictly from local verified `core-st` maps (`:escrow-channels`,
+   `[:rollup-ledger :escrows]`, `:spend-dacs`, `:faucet-spend-dacs`).
+   - Enforces holder == sender (when `:sender` supplied) and rejects revoked DACs fail-closed (`cap 0`).
+   - Subtracts pre-existing `:spent` on the local record.
+   - For `:escrow` mode, requires a real local escrow entry (NEVER falls back to an un-escrowed Spend-DAC)."
+  ([core-st channel-id current-epoch]
+   (resolve-local-channel-meta core-st channel-id current-epoch nil))
+  ([core-st channel-id current-epoch {:keys [sender settlement-mode]}]
+   (let [ch-id (when (and (string? channel-id) (not (str/blank? channel-id))) channel-id)
+         cur-ep (long (or current-epoch 0))
+         sender-norm (norm-str sender)
+         faucet-map (:faucet-spend-dacs core-st)
+         spend-map (:spend-dacs core-st)
+         escrow-map (or (:escrow-channels core-st)
+                        (get-in core-st [:rollup-ledger :escrows]))
+         faucet-entry (cond
+                        (and ch-id (map? faucet-map)) (get faucet-map ch-id)
+                        (and ch-id (sequential? faucet-map)) (some #(when (= (:dac-id %) ch-id) %) faucet-map)
+                        :else nil)
+         spend-entry (cond
+                       (and ch-id (map? spend-map)) (get spend-map ch-id)
+                       (and ch-id (sequential? spend-map)) (some #(when (= (:dac-id %) ch-id) %) spend-map)
+                       :else nil)
+         escrow-entry (when (and ch-id (map? escrow-map)) (get escrow-map ch-id))
+         dac-entry (or spend-entry faucet-entry)
+         revoked-set (set (or (:revoked-dacs core-st) #{}))
+         dac-revoked? (or (true? (:revoked? dac-entry))
+                          (and ch-id (contains? revoked-set ch-id)))
+         holder-ok? (fn [entry]
+                      (let [h (norm-str (or (:holder entry) (:holder-pubkey entry) (:owner entry) (:payer entry)))]
+                        (or (nil? sender-norm) (nil? h) (= h sender-norm))))
+         escrow-valid? (and (map? escrow-entry) (holder-ok? escrow-entry))
+         dac-valid? (and (map? dac-entry) (not dac-revoked?) (holder-ok? dac-entry))
+         use-escrow? (or (= :escrow settlement-mode) (and (nil? settlement-mode) escrow-valid?))
+         raw-cap (cond
+                   use-escrow?
+                   (if escrow-valid?
+                     (long (or (:locked-ech escrow-entry) (:cap escrow-entry) 0))
+                     0)
+
+                   dac-valid?
+                   (long (or (:cap dac-entry)
+                             (get-in faucet-entry [:spend-dac "cap"])
+                             (get-in faucet-entry [:spend-dac :cap])
+                             0))
+
+                   :else 0)
+         pre-spent (cond
+                     (and use-escrow? escrow-valid?) (long (or (:spent escrow-entry) 0))
+                     dac-valid? (long (or (:spent dac-entry) 0))
+                     :else 0)
+         eff-cap (max 0 (- raw-cap pre-spent))
+         exp (cond
+               (and use-escrow? escrow-valid?)
+               (long (or (:expiry-epoch escrow-entry) (+ cur-ep 100)))
+
+               dac-valid?
+               (long (or (:expiry-epoch dac-entry)
+                         (get-in faucet-entry [:spend-dac "expiry_epoch"])
+                         (get-in faucet-entry [:spend-dac :expiry-epoch])
+                         (+ cur-ep 100)))
+
+               :else (+ cur-ep 100))]
+     {:channel-id ch-id
+      :channel-cap eff-cap
+      :channel-expiry-epoch exp
+      :faucet-dac? (boolean (and faucet-entry (not use-escrow?)))})))

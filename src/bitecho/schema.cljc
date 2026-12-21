@@ -431,7 +431,7 @@
     "--after-event-id" "--after" "--since" "--epoch" "--key-epoch" "--kem-seq"
     "--ttl-epochs" "--expiry-epoch" "--expires-epoch"
     "--burn" "--burn-fee" "--burn-floor" "--min-burn" "--amount" "--balance"
-    "--price" "--price-max" "--price-echo" "--threshold" "--op" "--nonce" "--hex"
+    "--price" "--price-max" "--price-echo" "--price-ech" "--settlement-mode" "--recipient-principal" "--threshold" "--op" "--nonce" "--hex"
     "--allowed-ops" "--scopes" "--stewards" "--members" "--bundle"
     "--escrow-id" "--bounty-id" "--proposal-id" "--vote" "--target" "--home-node"
     "--allowlist" "--deliverable-hash" "--format"

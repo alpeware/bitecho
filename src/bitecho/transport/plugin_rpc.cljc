@@ -20,6 +20,7 @@
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.set :as set]
             [clojure.string :as str]
@@ -727,7 +728,7 @@
    - Closed 4-cap enum (rejects `:cap/subprocess-allowlisted`, `:cap/devops-admin`, etc.).
    - Fail-closed billing guard (`:price-ech > 0` -> `:plugin-billing-not-wired`).
    - Static safe-reader + acyclic AST validation of `source-bytes`."
-  [manifest-bytes {:keys [expected-manifest-cid source-bytes expected-authority actual-authority]}]
+  [manifest-bytes {:keys [expected-manifest-cid source-bytes expected-authority actual-authority allow-paid-billing?]}]
   (let [exp-mcid (norm-cid64 expected-manifest-cid)
         exp-auth (norm-pk expected-authority)
         act-auth (norm-pk actual-authority)]
@@ -782,10 +783,10 @@
               (seq unsupported)
               (fail-diag :plugin-capability-unsupported {:unsupported (mapv str unsupported)})
 
-              (not (and (integer? price) (>= (long price) 0)))
+              (not (gw/safe-ech-int? price))
               (fail-diag :plugin-invalid-price {:price-ech price})
 
-              (pos? (long price))
+              (and (pos? (long price)) (not (true? allow-paid-billing?)))
               (fail-diag :plugin-billing-not-wired {:price-ech price})
 
               (or (nil? src-cid) (not= src-cid actual-scid))
@@ -800,7 +801,7 @@
                   {:ok? true
                    :manifest (assoc m
                                     :version (long ver)
-                                    :price-ech 0
+                                    :price-ech (long price)
                                     :requested-capabilities req-caps
                                     :bounds (clamp-plugin-bounds (:bounds m))
                                     :source-cid src-cid
@@ -809,6 +810,34 @@
                    :source-cid src-cid
                    :authority exp-auth
                    :ast ast-res})))))))))
+
+(def max-plugin-reserve-ttl-ms
+  "BIP-057 §4.3 (`Axiom L1`): Hard `90s` ceiling for `BIP-056` plugin reserve TTLs."
+  90000)
+
+(defn resolve-plugin-service-spec
+  "BIP-057 Phase 1b: Projects a validated `BIP-056` plugin bundle + local operator pricing overrides
+   into a canonical `service-gateway` service registration map.
+   - Operator `:price-ech` strictly overrides manifest `:price-ech` (including `0 ECH` allowlists).
+   - Clamps `:reserve-ttl-ms` to `[1000 .. 90000]` for `BIP-056` plugins (`Axiom L1`)."
+  [validated-bundle {:keys [price-ech settlement-mode recipient-principal reserve-ttl-ms split-policy]}]
+  (let [m (:manifest validated-bundle)
+        eff-price (long (if (some? price-ech) price-ech (or (:price-ech m) 0)))
+        eff-mode (or settlement-mode (if (pos? eff-price) :escrow :burn))
+        raw-ttl (long (or reserve-ttl-ms gw/default-reserve-ttl-ms))
+        clamped-ttl (max 1000 (min max-plugin-reserve-ttl-ms raw-ttl))
+        ops-vec (mapv :op (:ops m))
+        base (cond-> {:service-id (:service-id m)
+                      :version (long (or (:version m) 1))
+                      :manifest-cid (:manifest-cid validated-bundle)
+                      :ops ops-vec
+                      :settlement-mode eff-mode
+                      :recipient-principal recipient-principal
+                      :pricing-model :flat
+                      :price-ech eff-price
+                      :reserve-ttl-ms clamped-ttl}
+               split-policy (assoc :split-policy split-policy))]
+    (assoc base :descriptor-hash (gw/compute-local-service-spec-hash base))))
 
 (defn intersect-operator-policy
   "Computes operator-tightened intersection of capabilities, bounds, and caller policy
@@ -962,6 +991,7 @@
   ([opts]
    {:generation 1
     :allow-describe? (boolean (:allow-describe? opts))
+    :allow-paid-billing? (boolean (:allow-paid-billing? opts))
     :plugins {}
     :diagnostics {:last-error nil}}))
 
@@ -972,19 +1002,21 @@
       (assoc-in [:diagnostics :last-error] reason)))
 
 (defn- build-durable-pins
-  "Extracts non-secret durable pin descriptors for `plugins-pins.edn` (`Prism L2`, `M1`)."
+  "Extracts non-secret durable pin descriptors for `plugins-pins.edn` (`Prism L2`, `M1`, `BIP-057 H1`)."
   [plugins]
   (into {}
         (map (fn [[svc p]]
-               [svc {:service-id svc
-                     :manifest-cid (get-in p [:active :manifest-cid])
-                     :source-cid (get-in p [:active :source-cid])
-                     :authority (get-in p [:active :authority])
-                     :version (get-in p [:active :manifest :version])
-                     :enabled? (boolean (:enabled? p))
-                     :operator-policy {:granted-capabilities (get-in p [:active :effective-capabilities])
-                                       :bounds (get-in p [:active :effective-bounds])
-                                       :caller-policy (get-in p [:active :effective-caller-policy])}}]))
+               [svc (cond-> {:service-id svc
+                             :manifest-cid (get-in p [:active :manifest-cid])
+                             :source-cid (get-in p [:active :source-cid])
+                             :authority (get-in p [:active :authority])
+                             :version (get-in p [:active :manifest :version])
+                             :enabled? (boolean (:enabled? p))
+                             :operator-policy {:granted-capabilities (get-in p [:active :effective-capabilities])
+                                               :bounds (get-in p [:active :effective-bounds])
+                                               :caller-policy (get-in p [:active :effective-caller-policy])}}
+                      (map? (:pricing-override p))
+                      (assoc :pricing-override (:pricing-override p)))]))
         plugins))
 
 (defn verify-signed-pointer-for-plugin-install
@@ -1168,8 +1200,9 @@
         :install-plugin
         (let [vres (validate-plugin-manifest
                     (:manifest-bytes event)
-                    (select-keys event [:expected-manifest-cid :source-bytes
-                                        :expected-authority :actual-authority]))]
+                    (assoc (select-keys event [:expected-manifest-cid :source-bytes
+                                               :expected-authority :actual-authority])
+                           :allow-paid-billing? (boolean (:allow-paid-billing? st))))]
           (if-not (:ok? vres)
             (fail (:error vres) (:detail vres))
             (let [manifest (:manifest vres)
@@ -1198,22 +1231,25 @@
                               :effective-capabilities (:effective-capabilities op-res)
                               :effective-bounds (:effective-bounds op-res)
                               :effective-caller-policy (:effective-caller-policy op-res)}
+                      pricing-ov (when (map? (:pricing-override event)) (:pricing-override event))
                       entry (if existing
                               (-> existing
                                   (assoc :lkg (:active existing)
                                          :active bundle
                                          :in-flight nil
-                                         :queue []))
-                              {:service-id svc
-                               :enabled? false
-                               :active bundle
-                               :lkg nil
-                               :kv-state nil
-                               :service-seq 0
-                               :in-flight nil
-                               :queue []
-                               :applied-req-ids {}
-                               :applied-order []})
+                                         :queue [])
+                                  (cond-> pricing-ov (assoc :pricing-override pricing-ov)))
+                              (cond-> {:service-id svc
+                                       :enabled? false
+                                       :active bundle
+                                       :lkg nil
+                                       :kv-state nil
+                                       :service-seq 0
+                                       :in-flight nil
+                                       :queue []
+                                       :applied-req-ids {}
+                                       :applied-order []}
+                                pricing-ov (assoc :pricing-override pricing-ov)))
                       [st-c cancel-fx] (if existing
                                          (cancel-pending-for-service st svc existing)
                                          [st []])
@@ -1221,6 +1257,7 @@
                               (assoc-in [:plugins svc] entry)
                               (update :generation inc))]
                   [st' (into [{:effect :persist-plugin-pins
+                               :installed-service-id svc
                                :pins (build-durable-pins (:plugins st'))}]
                              cancel-fx)])))))
 
@@ -1338,7 +1375,8 @@
             (> (fressian/count-bytes payload-bytes) max-payload-bytes)
             (fail :plugin-payload-too-large {:service-id svc :max-bytes max-payload-bytes})
 
-            (pos? (long (or (get-in p [:active :manifest :price-ech]) 0)))
+            (and (not (true? (:allow-paid-billing? st)))
+                 (pos? (long (or (get-in p [:active :manifest :price-ech]) 0))))
             (fail :plugin-billing-not-wired {:service-id svc})
 
             :else
@@ -1541,6 +1579,7 @@
                           :expected-authority auth
                           :actual-authority auth
                           :operator-policy (or (:operator-policy pin) {})
+                          :pricing-override (:pricing-override pin)
                           :now-ms (long (or now-ms 0))})
              diags1 (filterv #(= :diagnose (:effect %)) fx1)]
          (if (seq diags1)
@@ -1558,3 +1597,26 @@
               :diagnostics (into diagnostics diags2)}))))
      {:registry reg0 :sources {} :diagnostics []}
      (or pins {}))))
+
+(defn register-reloaded-plugins-in-gateway
+  "BIP-057 Phase 1b (`Nexus H1`): Purely registers all reloaded plugins from `registry`
+   into `gw-state` at boot, preserving each plugin's persisted `:pricing-override` so
+   paid plugins NEVER fall back to free execution across restart.
+   Returns `{:gateway gw' :diagnostics [...]}`."
+  [gw-state registry]
+  (let [gw0 (or gw-state (gw/init-gateway-state {}))
+        prov (:provider-principal gw0)]
+    (reduce-kv
+     (fn [{:keys [gateway diagnostics]} _svc entry]
+       (let [active-b (:active entry)]
+         (if-not (map? active-b)
+           {:gateway gateway :diagnostics diagnostics}
+           (let [ov (merge (when prov {:recipient-principal prov})
+                           (when (map? (:pricing-override entry)) (:pricing-override entry)))
+                 spec (resolve-plugin-service-spec active-b ov)
+                 [gw' fx] (gw/transition-gateway gateway {:type :register-service :service spec})
+                 diags (filterv #(= :diagnose (:effect %)) fx)]
+             {:gateway gw'
+              :diagnostics (into diagnostics diags)}))))
+     {:gateway gw0 :diagnostics []}
+     (or (:plugins registry) {}))))

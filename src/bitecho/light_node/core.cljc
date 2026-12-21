@@ -12574,6 +12574,10 @@
                            :ts-ms now-ms}
                     (some? expr) (assoc :expr expr)
                     (some? payload) (assoc :payload payload)
+                    (map? (or (get cmd-map "payment") (:payment cmd-map)))
+                    (assoc :payment (or (get cmd-map "payment") (:payment cmd-map)))
+                    (map? (or (get cmd-map "dac") (:dac cmd-map)))
+                    (assoc :dac (or (get cmd-map "dac") (:dac cmd-map)))
                     (get cmd-map "app_origin") (assoc :app-origin (get cmd-map "app_origin"))
                     (get cmd-map "app_cid") (assoc :app-cid (get cmd-map "app_cid"))
                     (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
@@ -12637,7 +12641,9 @@
                     (some? (or (get cmd-map "truncated") (:truncated? cmd-map)))
                     (assoc :truncated? (boolean (or (get cmd-map "truncated") (:truncated? cmd-map))))
                     (integer? (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))
-                    (assoc :duration-ms (long (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))))
+                    (assoc :duration-ms (long (or (get cmd-map "duration_ms") (:duration-ms cmd-map))))
+                    (map? (or (get cmd-map "settlement_receipt") (:settlement-receipt cmd-map)))
+                    (assoc :settlement-receipt (or (get cmd-map "settlement_receipt") (:settlement-receipt cmd-map))))
             wire-str (peer-rpc/encode-peer-rpc-frame frame)
             peer-pk (peer-rpc/normalize-pubkey (get-in state [:sessions session-id :peer]))
             skip-record? (true? (:skip-devops-record? cmd-map))
@@ -12943,6 +12949,8 @@
                               (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
                               (:expr frame) (assoc "expr" (:expr frame))
                               (some? (:payload frame)) (assoc "payload" (:payload frame))
+                              (map? (:payment frame)) (assoc "payment" (:payment frame))
+                              (map? (:dac frame)) (assoc "dac" (:dac frame))
                               (:devops-plan exec-fx) (assoc "devops_plan" (:devops-plan exec-fx))
                               (:idempotency-key exec-fx) (assoc "idempotency_key" (:idempotency-key exec-fx))
                               (:app-origin frame) (assoc "app_origin" (:app-origin frame))
@@ -12999,7 +13007,8 @@
                                                                 (name (:error frame))
                                                                 (str (:error frame)))))
                           (some? (:truncated? frame)) (assoc "truncated" (boolean (:truncated? frame)))
-                          (integer? (:duration-ms frame)) (assoc "duration_ms" (:duration-ms frame)))]
+                          (integer? (:duration-ms frame)) (assoc "duration_ms" (:duration-ms frame))
+                          (map? (:settlement-receipt frame)) (assoc "settlement_receipt" (:settlement-receipt frame)))]
             {:state st'
              :net-envelopes (if ack-env [ack-env] [])
              :stdout-events [res-evt]})))

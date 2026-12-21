@@ -131,7 +131,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **BIP-050 Wave 2 Archival Telemetry (`telemetry-reconstruct`)** | `--subnet-id`, `--head-cid`, `--reader-pubkey`, `--max-snapshots` |
 | **BIP-052 VCS Checkout & Git Export (`vcs checkout`, `vcs export-git`)** | `--tree-cid`, `--out-dir`, `--out`, `--max-checkout-bytes` |
 | **BIP-053 E2EE Peer-to-Peer RPC & Sandboxed SCI REPL (`rpc`, `repl`, `rpc-policy`, `rpc-respond`)** | `--peer`, `--session-id`, `--op`, `--expr`, `--payload`, `--req-id`, `--allow`, `--tier`, `--ttl-ms`, `--revoke`, `--enable-peer-devops-admin` |
-| **BIP-056 Pluggable Live-Loaded SCI RPC (`plugin`)** | `--enable-plugin-rpc`, `--plugin-allow-describe`, `--name`, `--file`, `--in`, `--cid`, `--authority`, `--path`, `--local-only`, `--subnet-id`, `--mode` |
+| **BIP-056/057 Pluggable Live-Loaded Paid SCI RPC (`plugin`)** | `--enable-plugin-rpc`, `--plugin-allow-describe`, `--name`, `--file`, `--in`, `--cid`, `--authority`, `--path`, `--local-only`, `--subnet-id`, `--mode`, `--price-ech`, `--settlement-mode`, `--recipient-principal` |
 
 ---
 

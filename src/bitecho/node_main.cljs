@@ -32,6 +32,7 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
             [bitecho.snapshot.core :as snap]
@@ -7190,11 +7191,73 @@
         (node-shell/atomic-write-file! bfile (js/Buffer.from bytes-u8) 0600))
       (catch :default _ nil))))
 
+(defn- append-gateway-wal-fsync!
+  "BIP-057 Phase 1b r2 (`Axiom M2` / `Prism M2` / `Nexus M1`): Appends a canonical EDN WAL record
+   to `0600` `<state-dir>/rpc-receipts.wal.edn` and calls `fsyncSync` before returning.
+   Returns `{:ok? true}` or `{:ok? false :error :rpc-wal-write-failed :detail ...}` (Rule 5)."
+  [state-dir record]
+  (if-not (and (string? state-dir) (not (str/blank? state-dir)) (map? record))
+    {:ok? false :error :rpc-wal-write-failed :detail "invalid-state-dir-or-record"}
+    (try
+      (.mkdirSync ^js node-fs state-dir #js {:recursive true :mode 0700})
+      (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")
+            fd (.openSync ^js node-fs wfile "a" 0600)]
+        (try
+          (.writeSync ^js node-fs fd (str (pr-str record) "\n") nil "utf8")
+          (.fsyncSync ^js node-fs fd)
+          {:ok? true}
+          (finally
+            (.closeSync ^js node-fs fd))))
+      (catch :default e
+        {:ok? false
+         :error :rpc-wal-write-failed
+         :detail (or (when e (.-message e)) (str e))}))))
+
+(defn- flush-gateway-wal-effects!
+  "Flushes all `:wal-append-fsync` effects in `gw-fx`. Returns `{:ok? true}` if all succeeded,
+   or the first `{:ok? false :error :rpc-wal-write-failed ...}` while counting `:rpc-wal-write-failed`."
+  [runtime-atom state-dir gw-fx]
+  (reduce (fn [acc gf]
+            (if-not (:ok? acc)
+              acc
+              (if (= :wal-append-fsync (:effect gf))
+                (let [wres (append-gateway-wal-fsync! state-dir (:record gf))]
+                  (if (:ok? wres)
+                    acc
+                    (do
+                      (when runtime-atom
+                        (swap! runtime-atom update-in [:service-gateway :diagnostics :rpc-wal-write-failed] (fnil inc 0)))
+                      wres)))
+                acc)))
+          {:ok? true}
+          (or gw-fx [])))
+
+(defn- load-service-gateway-node!
+  "BIP-057 Phase 1b: Replays `0600` `<state-dir>/rpc-receipts.wal.edn` on boot via
+   `service-gw/replay-wal-lines` (boot-expiring stale `:active-reserves`, trimming torn tail,
+   and halting paid admission fail-closed on interior corruption)."
+  [state-dir provider-pk provider-sk]
+  (let [init-opts {:provider-principal provider-pk :provider-privkey provider-sk}
+        wfile (when (and (string? state-dir) (not (str/blank? state-dir)))
+                (.join ^js node-path state-dir "rpc-receipts.wal.edn"))]
+    (if-not (and wfile (.existsSync ^js node-fs wfile))
+      (service-gw/init-gateway-state init-opts)
+      (try
+        (let [raw (.readFileSync ^js node-fs wfile "utf8")
+              lines (str/split-lines raw)
+              replayed (service-gw/replay-wal-lines init-opts lines (.now js/Date))]
+          (:state replayed))
+        (catch :default _
+          (-> (service-gw/init-gateway-state init-opts)
+              (assoc :paid-admission-halted? true)
+              (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0))))))))
+
 (defn- load-plugin-pins-node!
   "Reloads durable `plugins-pins.edn` + content-addressed plugin blobs on boot (`Lumen M1`).
    Every blob is re-verified `SHA-256 == cid` fail-closed via `plugin-rpc/reload-durable-pins`."
   [state-dir opts]
-  (let [init-opts {:allow-describe? (true? (:plugin-allow-describe? opts))}
+  (let [init-opts {:allow-describe? (true? (:plugin-allow-describe? opts))
+                   :allow-paid-billing? true}
         pfile (when (and (string? state-dir) (not (str/blank? state-dir)))
                 (.join ^js node-path state-dir "plugins-pins.edn"))]
     (if-not (and pfile (.existsSync ^js node-fs pfile))
@@ -7249,132 +7312,213 @@
         now-ms (.now js/Date)]
     (if-not rt-atom
       (done-fn {"ok" false "error" "plugin-runtime-unavailable"})
-      (let [apply-ev! (fn [ev extra-src]
-                        (let [fx-cell (make-io-cell [])
-                              reg' (swap! rt-atom
-                                          (fn [rt]
-                                            (let [cur (or (get-in rt [:plugin-rpc :registry])
-                                                          (plugin-rpc/init-plugin-registry))
-                                                  [nxt fx] (plugin-rpc/transition-plugin-registry cur ev)
-                                                  ok-ev? (not (some #(= :diagnose (:effect %)) fx))
-                                                  srcs0 (or (get-in rt [:plugin-rpc :sources]) {})
-                                                  srcs1 (if (and extra-src ok-ev?)
-                                                          (assoc srcs0 (:source-cid extra-src) (:source-str extra-src))
-                                                          srcs0)
-                                                  srcs2 (prune-unreferenced-plugin-sources nxt srcs1)
-                                                  routes' (plugin-rpc/prune-cancelled-reply-routes
-                                                           (get-in rt [:plugin-rpc :reply-routes]) fx)]
-                                              (reset! fx-cell fx)
-                                              (-> rt
-                                                  (assoc-in [:plugin-rpc :registry] nxt)
-                                                  (assoc-in [:plugin-rpc :sources] srcs2)
-                                                  (assoc-in [:plugin-rpc :reply-routes] routes')))))
-                              fx @fx-cell
-                              diag (first (filter #(= :diagnose (:effect %)) fx))]
-                          (when (and extra-src (not diag))
-                            (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
-                            (persist-plugin-blob-node! state-dir (:source-cid extra-src) (:source-bytes extra-src)))
-                          (doseq [f fx]
-                            (when (= :persist-plugin-pins (:effect f))
-                              (persist-plugin-pins-node! state-dir (:pins f))))
-                          (if diag
-                            (done-fn {"ok" false "error" (name (:reason diag)) "detail" (:detail diag)})
-                            (done-fn {"ok" true
-                                      "subcommand" sub
-                                      "service_id" svc
-                                      "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
-        (case sub
-          "list"
-          (let [plugins (get-in @rt-atom [:plugin-rpc :registry :plugins] {})]
-            (done-fn {"ok" true
-                      "plugins" (mapv (fn [[k p]]
-                                        {"service_id" k
-                                         "enabled" (boolean (:enabled? p))
-                                         "version" (get-in p [:active :manifest :version])
-                                         "manifest_cid" (get-in p [:active :manifest-cid])
-                                         "source_cid" (get-in p [:active :source-cid])
-                                         "lkg_version" (get-in p [:lkg :manifest :version])})
-                                      plugins)}))
+      (let [raw-price (get cmd-map "price_ech")
+            parsed-price (when (some? raw-price)
+                           (let [s (str/trim (str raw-price))]
+                             (if (re-matches #"^\d+$" s)
+                               (let [n (js/Number s)]
+                                 (if (service-gw/safe-ech-int? n)
+                                   {:ok? true :val n}
+                                   {:ok? false :error "plugin-invalid-price-ech"}))
+                               {:ok? false :error "plugin-invalid-price-ech"})))]
+        (if (and (some? parsed-price) (not (:ok? parsed-price)))
+          (done-fn {"ok" false "error" (:error parsed-price)})
+          (let [op-price (:val parsed-price)
+                op-settle (when-let [m (get cmd-map "settlement_mode")]
+                            (keyword (str/lower-case (str/trim (str m)))))
+                op-rec (get cmd-map "recipient_principal")
+                pricing-ov (cond-> {}
+                             (some? op-price) (assoc :price-ech op-price)
+                             op-settle (assoc :settlement-mode op-settle)
+                             op-rec (assoc :recipient-principal op-rec))
+                apply-ev! (fn [ev extra-src]
+                            (let [ev' (if (and (= :install-plugin (:type ev)) (seq pricing-ov))
+                                        (assoc ev :pricing-override pricing-ov)
+                                        ev)
+                                  fx-cell (make-io-cell [])
+                                  gw-fx-cell (make-io-cell [])
+                                  reg' (swap! rt-atom
+                                              (fn [rt]
+                                                (let [cur (or (get-in rt [:plugin-rpc :registry])
+                                                              (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
+                                                      [nxt fx] (plugin-rpc/transition-plugin-registry cur ev')
+                                                      ok-ev? (not (some #(= :diagnose (:effect %)) fx))
+                                                      srcs0 (or (get-in rt [:plugin-rpc :sources]) {})
+                                                      srcs1 (if (and extra-src ok-ev?)
+                                                              (assoc srcs0 (:source-cid extra-src) (:source-str extra-src))
+                                                              srcs0)
+                                                      srcs2 (prune-unreferenced-plugin-sources nxt srcs1)
+                                                      routes' (plugin-rpc/prune-cancelled-reply-routes
+                                                               (get-in rt [:plugin-rpc :reply-routes]) fx)
+                                                      gw0 (or (:service-gateway rt) (service-gw/init-gateway-state {}))
+                                                      inst-svc (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:effect %)) fx)))
+                                                                   svc
+                                                                   (first (remove (set (keys (:plugins cur))) (keys (:plugins nxt)))))
+                                                      [gw1 gw-fx]
+                                                      (cond
+                                                        (and ok-ev? (= :install-plugin (:type ev')))
+                                                        (let [active-b (get-in nxt [:plugins inst-svc :active])]
+                                                          (if active-b
+                                                            (let [spec (plugin-rpc/resolve-plugin-service-spec active-b pricing-ov)]
+                                                              (service-gw/transition-gateway gw0 {:type :register-service :service spec}))
+                                                            [gw0 []]))
 
-          "status"
-          (let [reg (get-in @rt-atom [:plugin-rpc :registry] (plugin-rpc/init-plugin-registry))]
-            (done-fn {"ok" true
-                      "generation" (:generation reg)
-                      "plugins_count" (count (:plugins reg))
-                      "diagnostics" (:diagnostics reg)}))
+                                                        (and ok-ev? (= :rollback-plugin (:type ev')))
+                                                        (let [[gw-rel fx-rel] (service-gw/transition-gateway
+                                                                               gw0 {:type :release-service-reserves
+                                                                                    :service-id svc
+                                                                                    :reason :plugin-cancelled-by-lifecycle})
+                                                              lkg-entry (get-in nxt [:plugins svc])
+                                                              lkg-b (:active lkg-entry)]
+                                                          (if (map? lkg-b)
+                                                            (let [ov (merge (when (:provider-principal gw-rel)
+                                                                              {:recipient-principal (:provider-principal gw-rel)})
+                                                                            (when (map? (:pricing-override lkg-entry))
+                                                                              (:pricing-override lkg-entry)))
+                                                                  spec (plugin-rpc/resolve-plugin-service-spec lkg-b ov)
+                                                                  [gw-reg fx-reg] (service-gw/transition-gateway
+                                                                                   gw-rel {:type :register-service :service spec})]
+                                                              [gw-reg (into fx-rel fx-reg)])
+                                                            [gw-rel fx-rel]))
 
-          "install"
-          (let [mfile (get cmd-map "manifest_file")
-                sfile (get cmd-map "source_file")
-                mcid (get cmd-map "manifest_cid")
-                auth (get cmd-map "authority")
-                ptr-path (get cmd-map "pointer_path")
-                local-only? (true? (get cmd-map "local_only"))
-                req-sub (get cmd-map "subnet_id")
-                caps (parse-caps-csv (get cmd-map "grant_caps"))
-                core-st (:core @rt-atom)]
-            (cond
-              (and (string? ptr-path) (string? mcid) (string? auth) (string? req-sub))
-              (let [ptr (get-in core-st [:artifact-pointers [req-sub ptr-path]])
-                    vptr (plugin-rpc/verify-signed-pointer-for-plugin-install ptr mcid req-sub ptr-path)]
-                (if-not (:ok? vptr)
-                  (done-fn {"ok" false "error" (name (:error vptr)) "detail" (:detail vptr)})
-                  (let [mblob (or (get-in core-st [:artifact-blobs mcid]) (get-in core-st [:blobs mcid]))
-                        mbytes (:blob/bytes mblob)
-                        m-parsed (when mbytes
-                                   (try (edn/read-string {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil)))
-                        scid (:source-cid m-parsed)
-                        sblob (when scid (or (get-in core-st [:artifact-blobs scid]) (get-in core-st [:blobs scid])))
-                        sbytes (:blob/bytes sblob)
-                        sstr (when sbytes (fressian/bytes->utf8 sbytes))
-                        op-pol {:granted-capabilities caps
-                                :caller-policy {:required-subnet req-sub :allow-dac-scope? true}}]
-                    (if-not (and mbytes sbytes)
-                      (done-fn {"ok" false "error" "plugin-artifact-blobs-not-hydrated"
-                                "manifest_cid" mcid "source_cid" scid})
+                                                        (and ok-ev? (= :remove-plugin (:type ev')))
+                                                        (let [[gw-rel fx-rel] (service-gw/transition-gateway
+                                                                               gw0 {:type :release-service-reserves
+                                                                                    :service-id svc
+                                                                                    :reason :plugin-cancelled-by-lifecycle})
+                                                              [gw-unreg fx-unreg] (service-gw/transition-gateway
+                                                                                   gw-rel {:type :unregister-service
+                                                                                           :service-id svc})]
+                                                          [gw-unreg (into fx-rel fx-unreg)])
+
+                                                        (and ok-ev? (= :disable-plugin (:type ev')))
+                                                        (service-gw/transition-gateway
+                                                         gw0 {:type :release-service-reserves
+                                                              :service-id svc
+                                                              :reason :plugin-cancelled-by-lifecycle})
+
+                                                        :else [gw0 []])
+                                                      gw-diag? (boolean (some #(= :diagnose (:effect %)) gw-fx))]
+                                                  (reset! fx-cell fx)
+                                                  (reset! gw-fx-cell gw-fx)
+                                                  (if (and (= :install-plugin (:type ev')) gw-diag?)
+                                                ;; Nexus H1: fail closed atomically — do NOT install into :plugin-rpc if gateway registration failed!
+                                                    (assoc rt :service-gateway gw1)
+                                                    (-> rt
+                                                        (assoc-in [:plugin-rpc :registry] nxt)
+                                                        (assoc-in [:plugin-rpc :sources] srcs2)
+                                                        (assoc-in [:plugin-rpc :reply-routes] routes')
+                                                        (assoc :service-gateway gw1))))))
+                                  fx @fx-cell
+                                  gw-fx @gw-fx-cell
+                                  diag (or (first (filter #(= :diagnose (:effect %)) fx))
+                                           (first (filter #(= :diagnose (:effect %)) gw-fx)))]
+                              (flush-gateway-wal-effects! rt-atom state-dir gw-fx)
+                              (when (and extra-src (not diag))
+                                (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
+                                (persist-plugin-blob-node! state-dir (:source-cid extra-src) (:source-bytes extra-src)))
+                              (when-not diag
+                                (doseq [f fx]
+                                  (when (= :persist-plugin-pins (:effect f))
+                                    (persist-plugin-pins-node! state-dir (:pins f)))))
+                              (if diag
+                                (done-fn {"ok" false "error" (name (:reason diag)) "detail" (:detail diag)})
+                                (done-fn {"ok" true
+                                          "subcommand" sub
+                                          "service_id" (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:effect %)) fx))) svc)
+                                          "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
+            (case sub
+              "list"
+              (let [plugins (get-in @rt-atom [:plugin-rpc :registry :plugins] {})]
+                (done-fn {"ok" true
+                          "plugins" (mapv (fn [[k p]]
+                                            {"service_id" k
+                                             "enabled" (boolean (:enabled? p))
+                                             "version" (get-in p [:active :manifest :version])
+                                             "manifest_cid" (get-in p [:active :manifest-cid])
+                                             "source_cid" (get-in p [:active :source-cid])
+                                             "lkg_version" (get-in p [:lkg :manifest :version])})
+                                          plugins)}))
+
+              "status"
+              (let [reg (get-in @rt-atom [:plugin-rpc :registry] (plugin-rpc/init-plugin-registry))]
+                (done-fn {"ok" true
+                          "generation" (:generation reg)
+                          "plugins_count" (count (:plugins reg))
+                          "diagnostics" (:diagnostics reg)}))
+
+              "install"
+              (let [mfile (get cmd-map "manifest_file")
+                    sfile (get cmd-map "source_file")
+                    mcid (get cmd-map "manifest_cid")
+                    auth (get cmd-map "authority")
+                    ptr-path (get cmd-map "pointer_path")
+                    local-only? (true? (get cmd-map "local_only"))
+                    req-sub (get cmd-map "subnet_id")
+                    caps (parse-caps-csv (get cmd-map "grant_caps"))
+                    core-st (:core @rt-atom)]
+                (cond
+                  (and (string? ptr-path) (string? mcid) (string? auth) (string? req-sub))
+                  (let [ptr (get-in core-st [:artifact-pointers [req-sub ptr-path]])
+                        vptr (plugin-rpc/verify-signed-pointer-for-plugin-install ptr mcid req-sub ptr-path)]
+                    (if-not (:ok? vptr)
+                      (done-fn {"ok" false "error" (name (:error vptr)) "detail" (:detail vptr)})
+                      (let [mblob (or (get-in core-st [:artifact-blobs mcid]) (get-in core-st [:blobs mcid]))
+                            mbytes (:blob/bytes mblob)
+                            m-parsed (when mbytes
+                                       (try (edn/read-string {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil)))
+                            scid (:source-cid m-parsed)
+                            sblob (when scid (or (get-in core-st [:artifact-blobs scid]) (get-in core-st [:blobs scid])))
+                            sbytes (:blob/bytes sblob)
+                            sstr (when sbytes (fressian/bytes->utf8 sbytes))
+                            op-pol {:granted-capabilities caps
+                                    :caller-policy {:required-subnet req-sub :allow-dac-scope? true}}]
+                        (if-not (and mbytes sbytes)
+                          (done-fn {"ok" false "error" "plugin-artifact-blobs-not-hydrated"
+                                    "manifest_cid" mcid "source_cid" scid})
+                          (apply-ev! {:type :install-plugin
+                                      :manifest-bytes mbytes
+                                      :expected-manifest-cid mcid
+                                      :source-bytes sbytes
+                                      :expected-authority auth
+                                      :actual-authority (:actual-authority vptr)
+                                      :operator-policy op-pol
+                                      :now-ms now-ms}
+                                     {:manifest-cid mcid :manifest-bytes mbytes
+                                      :source-cid scid :source-bytes sbytes :source-str sstr})))))
+
+                  (and local-only? (string? mfile) (string? sfile) (string? mcid) (string? auth))
+                  (try
+                    (let [mbytes (js/Uint8Array. (.readFileSync ^js node-fs mfile))
+                          sbytes (js/Uint8Array. (.readFileSync ^js node-fs sfile))
+                          sstr (fressian/bytes->utf8 sbytes)
+                          scid (crypto/sha256-hex sbytes)
+                          op-pol (cond-> {:granted-capabilities caps}
+                                   req-sub (assoc :caller-policy {:required-subnet req-sub
+                                                                  :allow-dac-scope? true}))]
                       (apply-ev! {:type :install-plugin
                                   :manifest-bytes mbytes
                                   :expected-manifest-cid mcid
                                   :source-bytes sbytes
                                   :expected-authority auth
-                                  :actual-authority (:actual-authority vptr)
+                                  :actual-authority auth
                                   :operator-policy op-pol
                                   :now-ms now-ms}
                                  {:manifest-cid mcid :manifest-bytes mbytes
-                                  :source-cid scid :source-bytes sbytes :source-str sstr})))))
+                                  :source-cid scid :source-bytes sbytes :source-str sstr}))
+                    (catch :default e
+                      (done-fn {"ok" false "error" "plugin-file-read-failed"
+                                "detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))
 
-              (and local-only? (string? mfile) (string? sfile) (string? mcid) (string? auth))
-              (try
-                (let [mbytes (js/Uint8Array. (.readFileSync ^js node-fs mfile))
-                      sbytes (js/Uint8Array. (.readFileSync ^js node-fs sfile))
-                      sstr (fressian/bytes->utf8 sbytes)
-                      scid (crypto/sha256-hex sbytes)
-                      op-pol (cond-> {:granted-capabilities caps}
-                               req-sub (assoc :caller-policy {:required-subnet req-sub
-                                                              :allow-dac-scope? true}))]
-                  (apply-ev! {:type :install-plugin
-                              :manifest-bytes mbytes
-                              :expected-manifest-cid mcid
-                              :source-bytes sbytes
-                              :expected-authority auth
-                              :actual-authority auth
-                              :operator-policy op-pol
-                              :now-ms now-ms}
-                             {:manifest-cid mcid :manifest-bytes mbytes
-                              :source-cid scid :source-bytes sbytes :source-str sstr}))
-                (catch :default e
-                  (done-fn {"ok" false "error" "plugin-file-read-failed"
-                            "detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))
+                  :else
+                  (done-fn {"ok" false "error" "missing-install-args"
+                            "required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
 
-              :else
-              (done-fn {"ok" false "error" "missing-install-args"
-                        "required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
-
-          "enable" (apply-ev! {:type :enable-plugin :service-id svc :now-ms now-ms} nil)
-          "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
-          "rollback" (apply-ev! {:type :rollback-plugin :service-id svc :now-ms now-ms} nil)
-          "remove" (apply-ev! {:type :remove-plugin :service-id svc :now-ms now-ms} nil)
-          (done-fn {"ok" false "error" "unknown-plugin-subcommand" "subcommand" sub}))))))
+              "enable" (apply-ev! {:type :enable-plugin :service-id svc :now-ms now-ms} nil)
+              "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
+              "rollback" (apply-ev! {:type :rollback-plugin :service-id svc :now-ms now-ms} nil)
+              "remove" (apply-ev! {:type :remove-plugin :service-id svc :now-ms now-ms} nil)
+              (done-fn {"ok" false "error" "unknown-plugin-subcommand" "subcommand" sub}))))))))
 
 (defn- handle-plugin-rpc-exec-request!
   "Opt-in Node shell executor for `:plugin.<service-id>/<op>` & `:plugin/describe`
@@ -7419,141 +7563,307 @@
             (if desc-fx
               (reply! true {:plugins (:plugins desc-fx)} nil)
               (reply! false nil (or (:reason diag-fx) :plugin-describe-disabled)))))
-        (let [fx-cell (make-io-cell [])
-              route-key [(peer-rpc/normalize-pubkey sender) op-kw req-id]]
-          (swap! runtime-atom
-                 (fn [rt]
-                   (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry))
-                         verified-dac (plugin-rpc/verify-wire-dac-for-plugin-invoke
-                                       (or (get req-evt "dac") (:dac req-evt))
-                                       {:sender sender
-                                        :trust-anchors (or (:trusted-dac-anchors core-st) #{})
-                                        :current-epoch (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
-                                        :revoked-dac-ids (or (:revoked-dacs core-st) #{})})
-                         [reg' fx] (plugin-rpc/transition-plugin-registry
-                                    reg {:type :admit-invoke
-                                         :sender sender
-                                         :member-subnets member-subs
-                                         :dac verified-dac
-                                         :op op-kw
-                                         :req-id req-id
-                                         :payload raw-payload
-                                         :now-ms now-ms})
-                         queued-or-exec? (and (not (some #(= :diagnose (:effect %)) fx))
-                                              (not (some #(= :return-cached-plugin-response (:effect %)) fx)))]
-                     (reset! fx-cell fx)
-                     (cond-> (assoc-in rt [:plugin-rpc :registry] reg')
-                       queued-or-exec?
-                       (assoc-in [:plugin-rpc :reply-routes route-key]
-                                 {:session-id sid-wire :op-str op-str})))))
-          (let [fx @fx-cell
-                cached-fx (first (filter #(= :return-cached-plugin-response (:effect %)) fx))
-                exec-fx (first (filter #(= :execute-plugin-invoke (:effect %)) fx))
-                diag-fx (first (filter #(= :diagnose (:effect %)) fx))
-                reply-for! (fn [target-sid target-req-id target-op-str ok? data err-kw]
-                             (send-reply-fn!
-                              (cond-> {"cmd" "rpc-respond"
-                                       "session_id" target-sid
-                                       "req_id" target-req-id
-                                       "op" target-op-str
-                                       "ok" (boolean ok?)
-                                       "now_ms" (.now js/Date)}
-                                ok? (assoc "result" (or data {}))
-                                (not ok?) (assoc "error" (if (keyword? err-kw)
-                                                           (name err-kw)
-                                                           (str (or err-kw "plugin-rpc-error")))))))]
-            (cond
-              cached-fx
-              (let [cr (:cached-response cached-fx)]
-                (reply! (boolean (:ok? cr)) (:data cr) (:error cr)))
+        (let [state-dir (:state-dir opts)
+              svc-name (when (and (keyword? op-kw) (namespace op-kw) (str/starts-with? (namespace op-kw) "plugin."))
+                         (subs (namespace op-kw) 7))
+              rt-init-snap @runtime-atom
+              gw-svc (when svc-name (get-in rt-init-snap [:service-gateway :services svc-name]))
+              manifest-price (when svc-name
+                               (let [p-entry (get-in rt-init-snap [:plugin-rpc :registry :plugins svc-name])]
+                                 (long (or (get-in p-entry [:pricing-override :price-ech])
+                                           (get-in p-entry [:active :manifest :price-ech])
+                                           0))))
+              unregistered-paid? (and (nil? gw-svc) (pos? (long (or manifest-price 0))))
+              paid-svc? (and (map? gw-svc) (pos? (long (or (:price-ech gw-svc) 0))))
+              wire-payment (let [p (or (get req-evt "payment") (:payment req-evt))] (when (map? p) p))
+              cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
+              ;; Lumen L1 / Prism L2 / Axiom L2 / Lumen H2: derive channel cap, expiry, faucet status strictly from local verified map-keyed core-st
+              local-ch-id (when (map? wire-payment) (or (:dac-id wire-payment) (get wire-payment "dac_id")))
+              ch-meta (service-gw/resolve-local-channel-meta
+                       core-st local-ch-id cur-ep
+                       {:sender sender :settlement-mode (:settlement-mode gw-svc)})
+              local-cap (:channel-cap ch-meta)
+              local-exp (:channel-expiry-epoch ch-meta)
+              local-faucet? (:faucet-dac? ch-meta)
+              gw-admit-cell (make-io-cell nil)
+              _ (when paid-svc?
+                  (swap! runtime-atom
+                         (fn [rt]
+                           (let [gw0 (or (:service-gateway rt) (service-gw/init-gateway-state {}))
+                                 [gw1 g-fx] (service-gw/transition-gateway
+                                             gw0 {:type :admit-paid-rpc
+                                                  :sender sender
+                                                  :service-id svc-name
+                                                  :op op-kw
+                                                  :req-id req-id
+                                                  :payload raw-payload
+                                                  :current-epoch cur-ep
+                                                  :now-ms now-ms
+                                                  :channel-id local-ch-id
+                                                  :channel-cap local-cap
+                                                  :channel-expiry-epoch local-exp
+                                                  :faucet-dac? local-faucet?
+                                                  :payment wire-payment})]
+                             (reset! gw-admit-cell g-fx)
+                             (assoc rt :service-gateway gw1)))))
+              gw-admit-fx @gw-admit-cell
+              wal-admit-res (if (seq gw-admit-fx)
+                              (flush-gateway-wal-effects! runtime-atom state-dir gw-admit-fx)
+                              {:ok? true})
+              gw-cached-fx (first (filter #(= :return-cached-gateway-response (:effect %)) gw-admit-fx))
+              gw-disp-fx (first (filter #(= :dispatch-gateway-service (:effect %)) gw-admit-fx))
+              gw-diag-fx (first (filter #(= :diagnose (:effect %)) gw-admit-fx))
+              _ (when (and (not (:ok? wal-admit-res)) (:lease-id gw-disp-fx))
+                  (swap! runtime-atom
+                         (fn [rt]
+                           (assoc rt :service-gateway
+                                  (first (service-gw/transition-gateway
+                                          (:service-gateway rt)
+                                          {:type :complete-paid-rpc
+                                           :lease-id (:lease-id gw-disp-fx)
+                                           :generation (:generation gw-disp-fx)
+                                           :ok? false
+                                           :error :rpc-wal-write-failed
+                                           :now-ms (.now js/Date)
+                                           :current-epoch cur-ep}))))))
+              reply-for! (fn [target-sid target-req-id target-op-str ok? data err-kw rcpt]
+                           (send-reply-fn!
+                            (cond-> {"cmd" "rpc-respond"
+                                     "session_id" target-sid
+                                     "req_id" target-req-id
+                                     "op" target-op-str
+                                     "ok" (boolean ok?)
+                                     "now_ms" (.now js/Date)}
+                              ok? (assoc "result" (or data {}))
+                              (map? rcpt) (assoc "settlement_receipt" rcpt)
+                              (not ok?) (assoc "error" (if (keyword? err-kw)
+                                                         (name err-kw)
+                                                         (str (or err-kw "plugin-rpc-error")))))))]
+          (cond
+            unregistered-paid?
+            (reply-for! sid-wire req-id op-str false nil :rpc-service-not-registered nil)
 
-              exec-fx
-              ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`, `Axiom L2`)
-              (loop [cur-exec exec-fx
-                     initial? true]
-                (when cur-exec
-                  (let [svc (:service-id cur-exec)
-                        rt-snap @runtime-atom
-                        cur-core (:core rt-snap)
-                        src-cid (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :source-cid])
-                        src-str (get-in rt-snap [:plugin-rpc :sources src-cid])
-                        hsym (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :manifest :handler-symbol])
-                        caller-subs (set (light-core/verified-member-subnets-for-peer cur-core (:sender cur-exec)))
-                        op-art-pol {:allowed-subnets (set (keep identity [(get-in rt-snap [:plugin-rpc :registry :plugins svc :active :effective-caller-policy :required-subnet])]))
-                                    :allowed-prefixes ["plans/" "docs/"]}
-                        art-ro-fn (fn [{:keys [subnet cid path max-bytes]}]
-                                    (let [blob (if cid
-                                                 (or (get-in cur-core [:artifact-blobs cid]) (get-in cur-core [:blobs cid]))
-                                                 (when-let [t (get-in cur-core [:artifact-pointers [subnet path] :pointer/target])]
-                                                   (or (get-in cur-core [:artifact-blobs t]) (get-in cur-core [:blobs t]))))
-                                          bs (:blob/bytes blob)]
-                                      (cond
-                                        (nil? bs) {:ok? false :error :artifact-not-found}
-                                        (> (fressian/count-bytes bs) max-bytes) {:ok? false :error :artifact-too-large}
-                                        :else {:ok? true :text (try (fressian/bytes->utf8 bs) (catch :default _ nil))})))
-                        eval-res (if-not (string? src-str)
-                                   {:ok? false :error :plugin-source-not-loaded :steps 0 :alloc-bytes 0 :duration-ms 0}
-                                   (sci-plugin/eval-plugin-invocation
-                                    {:source src-str
-                                     :handler-symbol hsym
-                                     :ctx {:sender (:sender cur-exec)
-                                           :service-id svc
-                                           :op (:op cur-exec)
-                                           :req-id (:req-id cur-exec)
-                                           :service-seq (:service-seq cur-exec)
-                                           :ts-ms (.now js/Date)
-                                           :state (:state cur-exec)}
-                                     :payload (:payload cur-exec)
-                                     :capabilities (:capabilities cur-exec)
-                                     :bounds (:bounds cur-exec)
-                                     :artifact-ro-fn art-ro-fn
-                                     :operator-artifact-policy op-art-pol
-                                     :caller-authorized-subnets caller-subs
-                                     :snapshot (when (contains? (:capabilities cur-exec) :cap/snapshot-ro)
-                                                 {:status {:finalized-epoch (:finalized-epoch cur-core)
-                                                           :version (or (:version cur-core) "unknown")}
-                                                  :peers (:sessions cur-core)})}))
-                        cfx-cell (make-io-cell [])
-                        rkey [(:sender cur-exec) (:op cur-exec) (:req-id cur-exec)]
-                        route-cell (make-io-cell nil)]
-                    (swap! runtime-atom
-                           (fn [rt]
-                             (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry))
-                                   [reg' cfx] (plugin-rpc/transition-plugin-registry
-                                               reg (merge {:type :complete-invoke
-                                                           :service-id svc
-                                                           :sender (:sender cur-exec)
-                                                           :req-id (:req-id cur-exec)
-                                                           :generation (:generation cur-exec)
-                                                           :now-ms (.now js/Date)}
-                                                          eval-res))]
-                               (reset! cfx-cell cfx)
-                               (reset! route-cell (get-in rt [:plugin-rpc :reply-routes rkey]))
-                               (-> rt
-                                   (assoc-in [:plugin-rpc :registry] reg')
-                                   (update-in [:plugin-rpc :reply-routes] dissoc rkey)))))
-                    (let [cfx @cfx-cell
-                          res-fx (first (filter #(= :send-peer-rpc-res (:effect %)) cfx))
-                          next-exec (first (filter #(= :execute-plugin-invoke (:effect %)) cfx))
-                          rt-info @route-cell
-                          resp (:response res-fx)
-                          target-sid (or (:session-id rt-info) (when initial? sid-wire))]
-                      (when resp
-                        (if target-sid
-                          (reply-for! target-sid
-                                      (:req-id cur-exec)
-                                      (or (:op-str rt-info) op-str)
-                                      (boolean (:ok? resp))
-                                      (:data resp)
-                                      (:error resp))
-                          (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] (fnil inc 0))))
-                      (recur next-exec false)))))
+            (not (:ok? wal-admit-res))
+            (reply-for! sid-wire req-id op-str false nil :rpc-wal-write-failed nil)
 
-              diag-fx
-              (reply! false nil (:reason diag-fx))
+            gw-cached-fx
+            (reply-for! sid-wire req-id op-str true (:result gw-cached-fx) nil (:settlement-receipt gw-cached-fx))
 
-              :else
-              nil)))))))
+            (and paid-svc? gw-diag-fx)
+            (reply-for! sid-wire req-id op-str false nil (:reason gw-diag-fx) nil)
+
+            :else
+            (let [fx-cell (make-io-cell [])
+                  route-key [(peer-rpc/normalize-pubkey sender) op-kw req-id]]
+              (swap! runtime-atom
+                     (fn [rt]
+                       (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
+                             verified-dac (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                                           (or (get req-evt "dac") (:dac req-evt))
+                                           {:sender sender
+                                            :trust-anchors (or (:trusted-dac-anchors core-st) #{})
+                                            :current-epoch cur-ep
+                                            :revoked-dac-ids (or (:revoked-dacs core-st) #{})})
+                             [reg' fx] (plugin-rpc/transition-plugin-registry
+                                        reg {:type :admit-invoke
+                                             :sender sender
+                                             :member-subnets member-subs
+                                             :dac verified-dac
+                                             :op op-kw
+                                             :req-id req-id
+                                             :payload raw-payload
+                                             :now-ms now-ms})
+                             queued-or-exec? (and (not (some #(= :diagnose (:effect %)) fx))
+                                                  (not (some #(= :return-cached-plugin-response (:effect %)) fx)))]
+                         (reset! fx-cell fx)
+                         (cond-> (assoc-in rt [:plugin-rpc :registry] reg')
+                           queued-or-exec?
+                           (assoc-in [:plugin-rpc :reply-routes route-key]
+                                     (cond-> {:session-id sid-wire :op-str op-str}
+                                       gw-disp-fx (assoc :lease-id (:lease-id gw-disp-fx)
+                                                         :gw-generation (:generation gw-disp-fx)
+                                                         :claim-deadline-epoch (max cur-ep (dec local-exp)))))))))
+              (let [fx @fx-cell
+                    cached-fx (first (filter #(= :return-cached-plugin-response (:effect %)) fx))
+                    exec-fx (first (filter #(= :execute-plugin-invoke (:effect %)) fx))
+                    diag-fx (first (filter #(= :diagnose (:effect %)) fx))]
+                (cond
+                  cached-fx
+                  (let [cr (:cached-response cached-fx)]
+                    ;; Axiom M2: release any gateway reserve acquired for this call so the HWM channel is not wedged until TTL
+                    (when (:lease-id gw-disp-fx)
+                      (let [rel-cell (make-io-cell [])]
+                        (swap! runtime-atom
+                               (fn [rt]
+                                 (let [[gw1 gfx] (service-gw/transition-gateway
+                                                  (:service-gateway rt)
+                                                  {:type :complete-paid-rpc
+                                                   :lease-id (:lease-id gw-disp-fx)
+                                                   :generation (:generation gw-disp-fx)
+                                                   :ok? false
+                                                   :error :plugin-cached-response
+                                                   :now-ms (.now js/Date)
+                                                   :current-epoch cur-ep})]
+                                   (reset! rel-cell gfx)
+                                   (assoc rt :service-gateway gw1))))
+                        (flush-gateway-wal-effects! runtime-atom state-dir @rel-cell)))
+                    (reply-for! sid-wire req-id op-str (boolean (:ok? cr)) (:data cr) (:error cr) nil))
+
+                  exec-fx
+                  ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`, `Axiom L2`)
+                  (loop [cur-exec exec-fx
+                         initial? true]
+                    (when cur-exec
+                      (let [svc (:service-id cur-exec)
+                            rkey [(:sender cur-exec) (:op cur-exec) (:req-id cur-exec)]
+                            rt-snap @runtime-atom
+                            pre-route (get-in rt-snap [:plugin-rpc :reply-routes rkey])
+                            lease-id (:lease-id pre-route)
+                            ;; Re-verify reserve liveness before executing promoted queued calls (`Twin B H2`)
+                            lease-alive? (if-not lease-id
+                                           true
+                                           (let [lcell (make-io-cell [])]
+                                             (swap! runtime-atom
+                                                    (fn [rt]
+                                                      (let [[gw1 lfx] (service-gw/transition-gateway
+                                                                       (:service-gateway rt)
+                                                                       {:type :check-reserve-liveness
+                                                                        :lease-id lease-id
+                                                                        :now-ms (.now js/Date)})]
+                                                        (reset! lcell lfx)
+                                                        (assoc rt :service-gateway gw1))))
+                                             (boolean (some #(= :reserve-alive (:effect %)) @lcell))))
+                            cur-core (:core rt-snap)
+                            src-cid (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :source-cid])
+                            src-str (get-in rt-snap [:plugin-rpc :sources src-cid])
+                            hsym (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :manifest :handler-symbol])
+                            caller-subs (set (light-core/verified-member-subnets-for-peer cur-core (:sender cur-exec)))
+                            op-art-pol {:allowed-subnets (set (keep identity [(get-in rt-snap [:plugin-rpc :registry :plugins svc :active :effective-caller-policy :required-subnet])]))
+                                        :allowed-prefixes ["plans/" "docs/"]}
+                            art-ro-fn (fn [{:keys [subnet cid path max-bytes]}]
+                                        (let [blob (if cid
+                                                     (or (get-in cur-core [:artifact-blobs cid]) (get-in cur-core [:blobs cid]))
+                                                     (when-let [t (get-in cur-core [:artifact-pointers [subnet path] :pointer/target])]
+                                                       (or (get-in cur-core [:artifact-blobs t]) (get-in cur-core [:blobs t]))))
+                                              bs (:blob/bytes blob)]
+                                          (cond
+                                            (nil? bs) {:ok? false :error :artifact-not-found}
+                                            (> (fressian/count-bytes bs) max-bytes) {:ok? false :error :artifact-too-large}
+                                            :else {:ok? true :text (try (fressian/bytes->utf8 bs) (catch :default _ nil))})))
+                            eval-res (cond
+                                       (not lease-alive?)
+                                       {:ok? false :error :rpc-reserve-expired :steps 0 :alloc-bytes 0 :duration-ms 0}
+
+                                       (not (string? src-str))
+                                       {:ok? false :error :plugin-source-not-loaded :steps 0 :alloc-bytes 0 :duration-ms 0}
+
+                                       :else
+                                       (sci-plugin/eval-plugin-invocation
+                                        {:source src-str
+                                         :handler-symbol hsym
+                                         :ctx {:sender (:sender cur-exec)
+                                               :service-id svc
+                                               :op (:op cur-exec)
+                                               :req-id (:req-id cur-exec)
+                                               :service-seq (:service-seq cur-exec)
+                                               :ts-ms (.now js/Date)
+                                               :state (:state cur-exec)}
+                                         :payload (:payload cur-exec)
+                                         :capabilities (:capabilities cur-exec)
+                                         :bounds (:bounds cur-exec)
+                                         :artifact-ro-fn art-ro-fn
+                                         :operator-artifact-policy op-art-pol
+                                         :caller-authorized-subnets caller-subs
+                                         :snapshot (when (contains? (:capabilities cur-exec) :cap/snapshot-ro)
+                                                     {:status {:finalized-epoch (:finalized-epoch cur-core)
+                                                               :version (or (:version cur-core) "unknown")}
+                                                      :peers (:sessions cur-core)})}))
+                            cfx-cell (make-io-cell [])
+                            route-cell (make-io-cell nil)
+                            gw-comp-cell (make-io-cell nil)]
+                        (swap! runtime-atom
+                               (fn [rt]
+                                 (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
+                                       [reg' cfx] (plugin-rpc/transition-plugin-registry
+                                                   reg (merge {:type :complete-invoke
+                                                               :service-id svc
+                                                               :sender (:sender cur-exec)
+                                                               :req-id (:req-id cur-exec)
+                                                               :generation (:generation cur-exec)
+                                                               :now-ms (.now js/Date)}
+                                                              eval-res))
+                                       rinfo (get-in rt [:plugin-rpc :reply-routes rkey])
+                                       [gw' gcfx] (if-let [lid (:lease-id rinfo)]
+                                                    (service-gw/transition-gateway
+                                                     (:service-gateway rt)
+                                                     {:type :complete-paid-rpc
+                                                      :lease-id lid
+                                                      :generation (:gw-generation rinfo)
+                                                      :ok? (boolean (:ok? eval-res))
+                                                      :result (:data eval-res)
+                                                      :error (:error eval-res)
+                                                      :now-ms (.now js/Date)
+                                                      :current-epoch (long (or (:finalized-epoch (:core rt)) (:epoch (:core rt)) 0))
+                                                      :claim-deadline-epoch (:claim-deadline-epoch rinfo)})
+                                                    [(:service-gateway rt) nil])]
+                                   (reset! cfx-cell cfx)
+                                   (reset! route-cell rinfo)
+                                   (reset! gw-comp-cell gcfx)
+                                   (-> rt
+                                       (assoc-in [:plugin-rpc :registry] reg')
+                                       (assoc :service-gateway gw')
+                                       (update-in [:plugin-rpc :reply-routes] dissoc rkey)))))
+                        (let [gcfx @gw-comp-cell
+                              wal-comp-res (if (seq gcfx)
+                                             (flush-gateway-wal-effects! runtime-atom state-dir gcfx)
+                                             {:ok? true})
+                              gw-send-fx (first (filter #(= :send-gateway-response (:effect %)) gcfx))
+                              gw-late-fx (first (filter #(= :rpc-late-commit-dropped (:reason %)) gcfx))
+                              cfx @cfx-cell
+                              res-fx (first (filter #(= :send-peer-rpc-res (:effect %)) cfx))
+                              next-exec (first (filter #(= :execute-plugin-invoke (:effect %)) cfx))
+                              rt-info @route-cell
+                              resp (:response res-fx)
+                              target-sid (or (:session-id rt-info) (when initial? sid-wire))]
+                          (when (and resp (not gw-late-fx))
+                            (if target-sid
+                              (if-not (:ok? wal-comp-res)
+                                (reply-for! target-sid (:req-id cur-exec) (or (:op-str rt-info) op-str) false nil :rpc-wal-write-failed nil)
+                                (reply-for! target-sid
+                                            (:req-id cur-exec)
+                                            (or (:op-str rt-info) op-str)
+                                            (boolean (:ok? resp))
+                                            (:data resp)
+                                            (:error resp)
+                                            (:settlement-receipt gw-send-fx)))
+                              (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] (fnil inc 0))))
+                          (recur next-exec false)))))
+
+                  diag-fx
+                  (do
+                    ;; If plugin-rpc rejected after gateway reserved, release the reserve cleanly
+                    (when-let [lid (:lease-id gw-disp-fx)]
+                      (let [rcell (make-io-cell [])]
+                        (swap! runtime-atom
+                               (fn [rt]
+                                 (let [[gw1 rfx] (service-gw/transition-gateway
+                                                  (:service-gateway rt)
+                                                  {:type :complete-paid-rpc
+                                                   :lease-id lid
+                                                   :generation (:generation gw-disp-fx)
+                                                   :ok? false
+                                                   :error (:reason diag-fx)
+                                                   :now-ms (.now js/Date)
+                                                   :current-epoch cur-ep})]
+                                   (reset! rcell rfx)
+                                   (assoc rt :service-gateway gw1))))
+                        (doseq [rf @rcell]
+                          (when (= :wal-append-fsync (:effect rf))
+                            (append-gateway-wal-fsync! state-dir (:record rf))))))
+                    (reply-for! sid-wire req-id op-str false nil (:reason diag-fx) nil))
+
+                  :else
+                  nil)))))))))
 
 (defn- handle-mealy-rpc-exec-request!
   "Opt-in Node shell executor for `:mealy/*` `peer-rpc-exec-request` events (BIP-054 PR 2).
@@ -7862,13 +8172,21 @@
                                                            :allow-unsandboxed? (boolean (:mealy-allow-unsandboxed? opts))})
                                                   :procs {}}
                                       :plugin-rpc (load-plugin-pins-node! state-dir opts)
+                                      :service-gateway (load-service-gateway-node! state-dir (:pubkey-hex identity) (:privkey-bytes identity))
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil
                                                 :since-mseq (long (or (:relay-since-seq initial-state) 0))
                                                 :since-bseq (long (or (:relay-since-broadcast-seq initial-state) 0))
                                                 :polling? false :cmd-offset 0}})
-                       _ (swap! runtime-atom assoc :state-root (ln-shared/init-light-state-root (:pubkey-hex identity) :light-node nil))
+                       _ (swap! runtime-atom
+                                (fn [rt]
+                                  (let [reg-res (plugin-rpc/register-reloaded-plugins-in-gateway
+                                                 (:service-gateway rt)
+                                                 (get-in rt [:plugin-rpc :registry]))]
+                                    (-> rt
+                                        (assoc :service-gateway (:gateway reg-res))
+                                        (assoc :state-root (ln-shared/init-light-state-root (:pubkey-hex identity) :light-node nil))))))
                        state-atom (cursor runtime-atom [:core])
                        _ (when (:enable-mealy-rpc? opts)
                            (swap! state-atom light-core/seed-mealy-rpc-policy (:mealy-dev-members opts)))
