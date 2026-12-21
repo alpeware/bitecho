@@ -128,10 +128,17 @@
            :error :invalid-shard-spec
            :diagnostics [{:reason :invalid-shard-spec :value raw :index k :total n}]})))))
 
+(defn- add-unique-ns
+  "Appends `ns-sym` to `:namespaces` only if not already present, preserving first-seen order."
+  [acc ns-sym]
+  (if (some #(= % ns-sym) (:namespaces acc))
+    acc
+    (update acc :namespaces conj ns-sym)))
+
 (defn parse-fast-args
   "Pure, fail-closed CLI argument parser for `bitecho.fast-test-runner` & `bitecho.cljs-runner`.
    Supports:
-   - `-n <ns>` / `--ns <ns>` (repeatable)
+   - `-n <ns>` / `--ns <ns>` (repeatable, deduplicated preserving first-seen order)
    - `--shard k/N` (1-based disjoint shard)
    - `--list` (print selected namespaces & exit 0 without executing)
    - `--fast` (enable fast exclusion filtering / CLJS fast env)
@@ -159,7 +166,7 @@
               {:ok? false
                :error :missing-namespace-arg
                :diagnostics [{:reason :missing-namespace-arg :flag tok}]}
-              (recur (next more) (update acc :namespaces conj (symbol v)))))
+              (recur (next more) (add-unique-ns acc (symbol v)))))
 
           (= tok "--shard")
           (let [v (first more)
@@ -184,12 +191,31 @@
           (recur more (assoc acc :skip-integration? true))
 
           (str/starts-with? (str tok) "bitecho.")
-          (recur more (update acc :namespaces conj (symbol tok)))
+          (recur more (add-unique-ns acc (symbol tok)))
 
           :else
           {:ok? false
            :error :unknown-flag
            :diagnostics [{:reason :unknown-flag :flag tok}]})))))
+
+(defn validate-target-selection
+  "Fails closed when `selection` yields zero target namespaces unless `--list` was requested."
+  [selection {:keys [list? shard fast? explicit? include-excluded?]}]
+  (let [nses (:namespaces selection)]
+    (if (or list? (seq nses))
+      {:ok? true
+       :namespaces (vec nses)
+       :diagnostics []}
+      {:ok? false
+       :error :empty-test-selection
+       :fast-group-version (:fast-group-version selection)
+       :shard (or shard (:shard selection))
+       :excluded-count (:excluded-count selection 0)
+       :diagnostics [{:reason :empty-test-selection
+                      :shard (or shard (:shard selection))
+                      :fast? (boolean fast?)
+                      :explicit? (boolean explicit?)
+                      :include-excluded? (boolean include-excluded?)}]})))
 
 (defn extract-cljs-runner-namespaces
   "Purely extracts distinct sorted `bitecho.*-test` namespace symbols declared in

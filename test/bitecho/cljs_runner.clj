@@ -94,19 +94,14 @@
                               :excluded-count (:excluded-count selection)
                               :namespaces target-nses}))
             (System/exit 0))
-          (when (empty? target-nses)
-            (println "CLJS-FAST-SUMMARY:"
-                     (pr-str {:mode (if fast? :cljs-fast :cljs-targeted)
-                              :fast-group-version (:fast-group-version selection)
-                              :shard (:shard selection)
-                              :namespaces-run 0
-                              :excluded-count (:excluded-count selection)
-                              :tests 0
-                              :assertions 0
-                              :pass 0
-                              :fail 0
-                              :error 0}))
-            (System/exit 0))
+          (let [sel-check (plan/validate-target-selection
+                           selection
+                           (assoc parsed :explicit? (boolean (seq explicit-nses))))]
+            (when-not (:ok? sel-check)
+              (binding [*out* *err*]
+                (println "CLJS-TEST-RUNNER ERROR:"
+                         (pr-str (assoc sel-check :mode (if fast? :cljs-fast :cljs-targeted)))))
+              (System/exit 2)))
           (if (and fast?
                    (empty? explicit-nses)
                    (nil? (:shard parsed))

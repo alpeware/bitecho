@@ -70,16 +70,14 @@
                             :excluded-count (:excluded-count selection)
                             :namespaces target-nses}))
           (System/exit 0))
-        (when (empty? target-nses)
-          (println (pr-str {:mode :fast
-                            :fast-group-version (:fast-group-version selection)
-                            :shard (:shard selection)
-                            :namespaces-run 0
-                            :tests 0
-                            :assertions 0
-                            :fail 0
-                            :error 0}))
-          (System/exit 0))
+        (let [sel-check (plan/validate-target-selection
+                         selection
+                         (assoc parsed :explicit? explicit?))]
+          (when-not (:ok? sel-check)
+            (binding [*out* *err*]
+              (println "FAST-TEST-RUNNER ERROR:"
+                       (pr-str (assoc sel-check :mode :fast))))
+            (System/exit 2)))
         (doseq [ns-sym target-nses]
           (require ns-sym))
         (let [orig-test-var t/test-var

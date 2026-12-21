@@ -160,3 +160,40 @@
       (is (re-find #"\(ns bitecho\.cljs-targeted-runner" src))
       (is (re-find #"\[bitecho\.fast-test-plan-test\]" src))
       (is (not (re-find #"d46-bip019-fepoch1-test" src))))))
+
+(defspec ^{:doc "Property: Repeated -n / --ns flags deduplicate namespaces preserving first-seen order."}
+  prop-parse-fast-args-dedups-namespaces
+  40
+  (prop/for-all [nses (gen/vector gen-pure-ns-sym 1 15)]
+                (let [args (vec (mapcat (fn [s] ["-n" (name s)]) nses))
+                      parsed (plan/parse-fast-args args)]
+                  (and (true? (:ok? parsed))
+                       (= (vec (distinct nses)) (:namespaces parsed))))))
+
+(deftest test-dedup-and-empty-selection-fail-closed
+  (testing "Duplicate -n, --ns, and bare bitecho.* arguments deduplicate preserving order"
+    (let [parsed (plan/parse-fast-args ["-n" "bitecho.alpha-test"
+                                        "--ns" "bitecho.beta-test"
+                                        "-n" "bitecho.alpha-test"
+                                        "bitecho.beta-test"
+                                        "bitecho.gamma-test"
+                                        "--ns" "bitecho.gamma-test"])]
+      (is (true? (:ok? parsed)))
+      (is (= ['bitecho.alpha-test 'bitecho.beta-test 'bitecho.gamma-test]
+             (:namespaces parsed)))))
+
+  (testing "validate-target-selection fails closed when namespaces empty unless :list? true"
+    (let [empty-sel {:ok? true
+                     :fast-group-version plan/fast-group-version
+                     :namespaces []
+                     :excluded-count 0
+                     :shard {:index 99 :total 99}}
+          err-res (plan/validate-target-selection empty-sel {:list? false :fast? true})
+          list-res (plan/validate-target-selection empty-sel {:list? true :fast? true})
+          ok-res (plan/validate-target-selection (assoc empty-sel :namespaces ['bitecho.alpha-test])
+                                                 {:list? false})]
+      (is (false? (:ok? err-res)))
+      (is (= :empty-test-selection (:error err-res)))
+      (is (= :empty-test-selection (:reason (first (:diagnostics err-res)))))
+      (is (true? (:ok? list-res)))
+      (is (true? (:ok? ok-res))))))
