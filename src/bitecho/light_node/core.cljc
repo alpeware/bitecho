@@ -16355,6 +16355,66 @@
         (and (some? dsa-sig) (not (str/blank? (str dsa-sig)))) (assoc :pointer/mldsa65-sig (str/lower-case (str/trim (str dsa-sig))))
         (and (some? dsa-pk-sig) (not (str/blank? (str dsa-pk-sig)))) (assoc :pointer/mldsa65-pk-sig (str/lower-case (str/trim (str dsa-pk-sig))))))))
 
+(def ^:private pqc-pin-pointer-errors
+  #{:pqc-mldsa65-pk-mismatch
+    :pqc-downgrade-rejected
+    :pqc-identity-required
+    :invalid-pointer-pqc-signature})
+
+(defn- norm-replication-subnet
+  [s]
+  (when (some? s)
+    (let [t (str/lower-case (str/trim (str s)))]
+      (when-not (str/blank? t) t))))
+
+(defn- replication-pointer-subnet-mismatch?
+  "Returns true when both outer `subnet` and inner `(:pointer/subnet ptr)` are non-blank
+   and differ after trim+lowercase normalization (preventing cross-subnet pin bypass)."
+  [subnet ptr]
+  (let [outer-n (norm-replication-subnet subnet)
+        inner-n (when (map? ptr) (norm-replication-subnet (:pointer/subnet ptr)))]
+    (boolean (and outer-n inner-n (not= outer-n inner-n)))))
+
+(defn- lookup-subnet-entries-ci
+  "Returns all matching values in `m` whose key matches any normalized subnet in `target-set`
+   case-insensitively (handling mixed-case or whitespace-padded keys)."
+  [m target-set]
+  (when (and (map? m) (seq target-set))
+    (keep (fn [[k v]]
+            (when (contains? target-set (norm-replication-subnet k))
+              v))
+          m)))
+
+(defn replication-pointer-verify-ctx
+  "FOLLOWUP-2D-REPLICATION-PINNING: Builds a pure pin/PQC verification context for light-node
+   mesh replication ingest (`:storage-replicate`, `:artifact-replicate`, `:capability-replicate`,
+   `:governance-replicate`) by extracting `:trusted-mldsa65-pubkeys` and `:require-pqc-identity?`
+   case-insensitively across BOTH outer `subnet` and inner `(:pointer/subnet ptr)` in
+   `[:subnets ...]` / `[:subnet-policies ...]` plus top-level light-node state.
+   Returns `nil` when neither pins nor PQC-identity enforcement are configured."
+  ([state subnet]
+   (replication-pointer-verify-ctx state subnet nil))
+  ([state subnet ptr]
+   (let [targets (into #{} (keep norm-replication-subnet [subnet (when (map? ptr) (:pointer/subnet ptr))]))
+         subnet-insts (vec (lookup-subnet-entries-ci (:subnets state) targets))
+         standalone-policies (vec (lookup-subnet-entries-ci (:subnet-policies state) targets))
+         all-policies (into standalone-policies (keep :policy subnet-insts))
+         pins (reduce (fn [acc m]
+                        (if (map? m) (merge acc m) acc))
+                      {}
+                      (concat
+                       [(:trusted-mldsa65-pubkeys state)]
+                       (map :trusted-mldsa65-pubkeys all-policies)
+                       (map #(get-in % [:subnet/gate :gate/trusted-mldsa65-pubkeys]) all-policies)
+                       (map :trusted-mldsa65-pubkeys subnet-insts)))
+         req-pqc? (boolean (or (:require-pqc-identity? state)
+                               (some :require-pqc-identity? subnet-insts)
+                               (some #(get-in % [:subnet/gate :gate/require-pqc-identity?]) all-policies)))]
+     (when (or (seq pins) req-pqc?)
+       (cond-> {:replication-pin-only? true}
+         (seq pins) (assoc :trusted-mldsa65-pubkeys pins)
+         req-pqc? (assoc :require-pqc-identity? true))))))
+
 (defn- handle-wire-storage-replicate [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer")))
@@ -16365,14 +16425,21 @@
         current-seq (long (or (get-in state [:storage-min-seqs [subnet path]])
                               (when existing-ptr (:pointer/seq existing-ptr))
                               0))
+        subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
+        ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
+        ptr-ver (when (and (map? ptr) (not subnet-mismatch?)) (data/verify-pointer ptr ptr-ctx))
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
-        valid-ptr? (boolean (and (map? ptr) (:ok? (data/verify-pointer ptr))))
+        valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         target-match? (boolean (and valid-blob? valid-ptr? (= (:pointer/target ptr) (:blob/cid blob))))
         seq-valid? (boolean (and valid-ptr? (> (long (:pointer/seq ptr)) current-seq)))
         valid? (and valid-blob? valid-ptr? target-match? seq-valid?)]
     (if-not valid?
-      (let [reason (cond
+      (let [ptr-err (:error ptr-ver)
+            pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
+            reason (cond
+                     subnet-mismatch? "pointer-subnet-mismatch"
                      (not valid-blob?) "invalid-blob"
+                     (and (not valid-ptr?) pin-err?) (name ptr-err)
                      (not valid-ptr?) "invalid-pointer"
                      (not target-match?) "target-mismatch"
                      (not seq-valid?) "stale-sequence"
@@ -16382,8 +16449,8 @@
                         "cause" reason
                         "subnet_id" subnet
                         "path" path}]
-        {:state (-> state
-                    (update-in [:diagnostics :replication-rejected] (fnil inc 0)))
+        {:state (cond-> (update-in state [:diagnostics :replication-rejected] (fnil inc 0))
+                  pin-err? (update-in [:diagnostics :replication-pin-rejected] (fnil inc 0)))
          :net-envelopes []
          :stdout-events [diag-event]})
       (let [cid (:blob/cid blob)
@@ -16437,7 +16504,11 @@
         current-seq (long (or (get-in state [:artifact-min-seqs [subnet path]])
                               (when existing-ptr (:pointer/seq existing-ptr))
                               0))
-        valid-ptr? (boolean (and (map? ptr) (not (str/blank? path)) (:ok? (data/verify-pointer ptr))))
+        subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
+        ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
+        ptr-ver (when (and (map? ptr) (not (str/blank? path)) (not subnet-mismatch?))
+                  (data/verify-pointer ptr ptr-ctx))
+        valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         tombstone? (boolean (and valid-ptr? (nil? (:pointer/target ptr))))
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
         target-match? (if tombstone?
@@ -16472,7 +16543,11 @@
        :net-envelopes []
        :stdout-events []}
       (if-not valid?
-        (let [reason (cond
+        (let [ptr-err (:error ptr-ver)
+              pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
+              reason (cond
+                       subnet-mismatch? "pointer-subnet-mismatch"
+                       (and (not valid-ptr?) pin-err?) (name ptr-err)
                        (not valid-ptr?) "invalid-pointer"
                        (not target-match?) "target-mismatch"
                        (not seq-valid?) "stale-sequence"
@@ -16482,8 +16557,8 @@
                           "cause" reason
                           "subnet_id" subnet
                           "path" path}]
-          {:state (-> state
-                      (update-in [:diagnostics :replication-rejected] (fnil inc 0)))
+          {:state (cond-> (update-in state [:diagnostics :replication-rejected] (fnil inc 0))
+                    pin-err? (update-in [:diagnostics :replication-pin-rejected] (fnil inc 0)))
            :net-envelopes []
            :stdout-events [diag-event]})
         (if tombstone?
@@ -16533,8 +16608,11 @@
         path (str (or (:path msg) (get msg "path") (when ptr (:pointer/path ptr))))
         existing-ptr (get-in state [:capabilities [subnet path]])
         current-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) 0))
+        subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
+        ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
+        ptr-ver (when (and (map? ptr) (not subnet-mismatch?)) (data/verify-pointer ptr ptr-ctx))
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
-        valid-ptr? (boolean (and (map? ptr) (:ok? (data/verify-pointer ptr))))
+        valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         target-match? (boolean (and valid-blob? valid-ptr? (= (:pointer/target ptr) (:blob/cid blob))))
         duplicate-ptr? (boolean (and valid-ptr?
                                      target-match?
@@ -16547,8 +16625,12 @@
     (if duplicate-ptr?
       {:state state :net-envelopes [] :stdout-events []}
       (if-not valid?
-        (let [reason (cond
+        (let [ptr-err (:error ptr-ver)
+              pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
+              reason (cond
+                       subnet-mismatch? "pointer-subnet-mismatch"
                        (not valid-blob?) "invalid-blob"
+                       (and (not valid-ptr?) pin-err?) (name ptr-err)
                        (not valid-ptr?) "invalid-pointer"
                        (not target-match?) "target-mismatch"
                        (not seq-valid?) "stale-sequence"
@@ -16558,8 +16640,8 @@
                           "cause" reason
                           "subnet_id" subnet
                           "path" path}]
-          {:state (-> state
-                      (update-in [:diagnostics :replication-rejected] (fnil inc 0)))
+          {:state (cond-> (update-in state [:diagnostics :replication-rejected] (fnil inc 0))
+                    pin-err? (update-in [:diagnostics :replication-pin-rejected] (fnil inc 0)))
            :net-envelopes []
            :stdout-events [diag-event]})
         (let [evt {"event" "capability-published"
@@ -16623,16 +16705,36 @@
                 bip-id (str (or (:bip-id body) (:bip-id bip) ""))
                 blob (normalize-wire-blob (:blob body))
                 ptr (normalize-wire-pointer (:pointer body))
-                cid (or (:cid body) (:blob/cid blob))
-                path (str "bip/" bip-id)
-                gov-st' (-> gov-st0
-                            (cond-> (and cid blob) (assoc-in [:blobs cid] blob))
-                            (cond-> ptr (assoc-in [:pointers [subnet path]] ptr))
-                            (assoc-in [:bips [subnet bip-id]] bip)
-                            (assoc-in [:bips bip-id] bip))]
-            {:state (assoc state :governance gov-st')
-             :net-envelopes []
-             :stdout-events [evt]})
+                subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
+                ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
+                ptr-ver (when (and ptr (not subnet-mismatch?)) (data/verify-pointer ptr ptr-ctx))]
+            (if (and ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
+              (let [ptr-err (:error ptr-ver)
+                    pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
+                    cause (cond
+                            subnet-mismatch? "pointer-subnet-mismatch"
+                            pin-err? (name ptr-err)
+                            ptr-err (name ptr-err)
+                            :else "invalid-pointer")
+                    diag-event {"event" "diagnostic"
+                                "reason" "governance-replication-rejected"
+                                "cause" cause
+                                "subnet_id" subnet
+                                "op" "bip-submit"}]
+                {:state (cond-> (update-in state [:diagnostics :governance-replication-rejected] (fnil inc 0))
+                          pin-err? (update-in [:diagnostics :replication-pin-rejected] (fnil inc 0)))
+                 :net-envelopes []
+                 :stdout-events [diag-event]})
+              (let [cid (or (:cid body) (:blob/cid blob))
+                    path (str "bip/" bip-id)
+                    gov-st' (-> gov-st0
+                                (cond-> (and cid blob) (assoc-in [:blobs cid] blob))
+                                (cond-> ptr (assoc-in [:pointers [subnet path]] ptr))
+                                (assoc-in [:bips [subnet bip-id]] bip)
+                                (assoc-in [:bips bip-id] bip))]
+                {:state (assoc state :governance gov-st')
+                 :net-envelopes []
+                 :stdout-events [evt]})))
 
           :bip-response
           (let [bip-id (str (or (:bip-id body) ""))
@@ -16653,18 +16755,38 @@
                 cap-cid (:capability-cid body)
                 cap-blob (normalize-wire-blob (:capability-blob body))
                 cap-ptr (normalize-wire-pointer (:capability-pointer body))
-                cap-path (str "bounty/" bounty-id)
-                gov-st' (-> gov-st0
-                            (cond-> (and cap-cid cap-blob) (assoc-in [:blobs cap-cid] cap-blob))
-                            (cond-> cap-ptr (assoc-in [:pointers [subnet cap-path]] cap-ptr))
-                            (assoc-in [:bounties [subnet bounty-id]] bounty)
-                            (assoc-in [:bounties bounty-id] bounty))]
-            {:state (-> state
-                        (assoc :governance gov-st')
-                        (cond-> cap-ptr (assoc-in [:capabilities [subnet cap-path]] cap-ptr))
-                        (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
-             :net-envelopes []
-             :stdout-events [evt]})
+                subnet-mismatch? (replication-pointer-subnet-mismatch? subnet cap-ptr)
+                ptr-ctx (replication-pointer-verify-ctx state subnet cap-ptr)
+                ptr-ver (when (and cap-ptr (not subnet-mismatch?)) (data/verify-pointer cap-ptr ptr-ctx))]
+            (if (and cap-ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
+              (let [ptr-err (:error ptr-ver)
+                    pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
+                    cause (cond
+                            subnet-mismatch? "pointer-subnet-mismatch"
+                            pin-err? (name ptr-err)
+                            ptr-err (name ptr-err)
+                            :else "invalid-pointer")
+                    diag-event {"event" "diagnostic"
+                                "reason" "governance-replication-rejected"
+                                "cause" cause
+                                "subnet_id" subnet
+                                "op" "bounty-create"}]
+                {:state (cond-> (update-in state [:diagnostics :governance-replication-rejected] (fnil inc 0))
+                          pin-err? (update-in [:diagnostics :replication-pin-rejected] (fnil inc 0)))
+                 :net-envelopes []
+                 :stdout-events [diag-event]})
+              (let [cap-path (str "bounty/" bounty-id)
+                    gov-st' (-> gov-st0
+                                (cond-> (and cap-cid cap-blob) (assoc-in [:blobs cap-cid] cap-blob))
+                                (cond-> cap-ptr (assoc-in [:pointers [subnet cap-path]] cap-ptr))
+                                (assoc-in [:bounties [subnet bounty-id]] bounty)
+                                (assoc-in [:bounties bounty-id] bounty))]
+                {:state (-> state
+                            (assoc :governance gov-st')
+                            (cond-> cap-ptr (assoc-in [:capabilities [subnet cap-path]] cap-ptr))
+                            (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
+                 :net-envelopes []
+                 :stdout-events [evt]})))
 
           :bounty-settle
           (let [bounty-id (str (or (:bounty-id body) ""))

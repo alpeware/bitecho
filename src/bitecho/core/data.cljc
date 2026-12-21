@@ -1471,7 +1471,10 @@
                :else
                (let [dir-path? (str/starts-with? (str (:pointer/path pointer)) "dir/")
                      acl-res (cond
-                               (and (nil? ctx) (not dir-path?))
+                               (and (not dir-path?)
+                                    (or (nil? ctx)
+                                        (and (empty? (:path-acl ctx))
+                                             (true? (:replication-pin-only? ctx)))))
                                {:ok? true :principal-type :self-path-owner}
 
                                (or (nil? ctx) (empty? (:path-acl ctx)))
