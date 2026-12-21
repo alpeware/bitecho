@@ -49,15 +49,15 @@
             [datachannel.dtls :as dtls]
             [datachannel.mdns :as mdns])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
-           [java.io BufferedReader InputStreamReader PrintWriter RandomAccessFile]
+           [java.io BufferedReader ByteArrayOutputStream InputStreamReader PrintWriter RandomAccessFile]
            [java.lang ProcessHandle ProcessBuilder ProcessBuilder$Redirect]
            [java.net InetSocketAddress StandardSocketOptions URI]
            [java.net.http HttpClient HttpClient$Redirect HttpClient$Version HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio ByteBuffer]
            [java.nio.channels DatagramChannel FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file FileAlreadyExistsException Files LinkOption StandardCopyOption StandardOpenOption]
-           [java.nio.file.attribute PosixFilePermission PosixFilePermissions]
+           [java.nio.file FileAlreadyExistsException FileSystemLoopException Files LinkOption OpenOption StandardCopyOption StandardOpenOption]
+           [java.nio.file.attribute BasicFileAttributes PosixFilePermission PosixFilePermissions]
            [java.time Duration]
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
 
@@ -3626,12 +3626,15 @@
       (when (and resp emit!) (emit! resp))
       resp)))
 
-(defn- fetch-relay-pointer-seq
+(defn- fetch-relay-pointer-seq-result
   ([raw-relay-url raw-path]
-   (fetch-relay-pointer-seq raw-relay-url raw-path "bitecho.org/infra"))
+   (fetch-relay-pointer-seq-result raw-relay-url raw-path "bitecho.org/infra"))
   ([raw-relay-url raw-path subnet-id]
-   (when-let [base-url (ln-shared/artifact-endpoint-base-url raw-relay-url)]
-     (when (and (string? raw-path) (not (str/blank? raw-path)))
+   (let [base-url (ln-shared/artifact-endpoint-base-url raw-relay-url)]
+     (if-not (and base-url (string? raw-path) (not (str/blank? raw-path)))
+       {:ok? false
+        :error-kw :vcs-pointer-seq-lookup-failed
+        :detail {:reason "invalid-endpoint-or-path" :path raw-path}}
        (let [clean-path (str/replace (str/trim raw-path) #"^/+" "")
              eff-sub (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
                          "bitecho.org/infra")]
@@ -3645,15 +3648,43 @@
                          (.GET)
                          (.build))
                  r (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
-                 body (when (= 200 (.statusCode r)) (json/read-str (.body r)))
-                 ptrs (when (map? body) (or (get body "pointers") (:pointers body)))
-                 matched (some (fn [p]
-                                 (when (= clean-path (or (get p "path") (:path p)))
-                                   (or (get p "seq") (:seq p))))
-                               ptrs)]
-             (when (some? matched)
-               (Long/parseLong (str matched))))
-           (catch Exception _ nil)))))))
+                 status (.statusCode r)]
+             (if (not= 200 status)
+               {:ok? false
+                :error-kw :vcs-pointer-seq-lookup-failed
+                :status status
+                :detail {:reason "http-error" :status status :path clean-path}}
+               (let [body (json/read-str (.body r))
+                     ptrs (when (map? body) (or (get body "pointers") (:pointers body)))]
+                 (if-not (sequential? ptrs)
+                   {:ok? false
+                    :error-kw :vcs-pointer-seq-lookup-failed
+                    :status status
+                    :detail {:reason "invalid-pointer-list" :path clean-path}}
+                   (let [matched (some (fn [p]
+                                         (when (= clean-path (or (get p "path") (:path p)))
+                                           (or (get p "seq") (:seq p))))
+                                       ptrs)]
+                     (if (nil? matched)
+                       {:ok? true :seq 0 :found? false}
+                       (let [parsed-seq (try (Long/parseLong (str matched)) (catch Exception _ nil))]
+                         (if (and parsed-seq (>= parsed-seq 0))
+                           {:ok? true :seq parsed-seq :found? true}
+                           {:ok? false
+                            :error-kw :vcs-pointer-seq-lookup-failed
+                            :detail {:reason "invalid-pointer-seq" :raw (str matched) :path clean-path}}))))))))
+           (catch Exception e
+             {:ok? false
+              :error-kw :vcs-pointer-seq-lookup-failed
+              :detail {:reason "request-failed" :message (.getMessage e) :path clean-path}})))))))
+
+(defn- fetch-relay-pointer-seq
+  ([raw-relay-url raw-path]
+   (fetch-relay-pointer-seq raw-relay-url raw-path "bitecho.org/infra"))
+  ([raw-relay-url raw-path subnet-id]
+   (let [res (fetch-relay-pointer-seq-result raw-relay-url raw-path subnet-id)]
+     (when (and (:ok? res) (:found? res))
+       (:seq res)))))
 
 (def ^:private jvm-artifact-io
   {:file-exists? #(.exists (io/file %))
@@ -4221,6 +4252,62 @@
             (catch Exception e
               {:response {"ok" false "error" "manifest-fetch-failed" "detail" (.getMessage e)}})))))))
 
+(defn- read-jvm-regular-path-nofollow-bounded
+  "TOCTOU-hardened FileChannel/open(O_NOFOLLOW) + BasicFileAttributes + bounded read for JVM VCS IO (Axiom M2)."
+  [^java.nio.file.Path p rel-or-label max-bytes too-large-err not-reg-err]
+  (let [max-b (long max-bytes)
+        cap (inc max-b)
+        nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
+        open-opts (into-array OpenOption [StandardOpenOption/READ LinkOption/NOFOLLOW_LINKS])]
+    (try
+      (let [attrs (Files/readAttributes p BasicFileAttributes nofollow)]
+        (cond
+          (Files/isSymbolicLink p)
+          {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
+
+          (not (.isRegularFile attrs))
+          {:ok? false :error not-reg-err :detail {:path (str rel-or-label)}}
+
+          (> (.size attrs) max-b)
+          {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes (.size attrs) :max-bytes max-b}}
+
+          :else
+          (with-open [ch (FileChannel/open p open-opts)]
+            (let [ch-sz (.size ch)]
+              (if (> ch-sz max-b)
+                {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes ch-sz :max-bytes max-b}}
+                (let [buf (ByteBuffer/allocate (int (min 65536 cap)))
+                      baos (ByteArrayOutputStream.)]
+                  (loop [total 0]
+                    (.clear buf)
+                    (let [n (.read ch buf)]
+                      (if (neg? n)
+                        (let [bs (.toByteArray baos)
+                              mode (try
+                                     (let [perms (Files/getPosixFilePermissions p nofollow)]
+                                       (if (or (.contains perms PosixFilePermission/OWNER_EXECUTE)
+                                               (.contains perms PosixFilePermission/GROUP_EXECUTE)
+                                               (.contains perms PosixFilePermission/OTHERS_EXECUTE))
+                                         "100755"
+                                         "100644"))
+                                     (catch Exception _
+                                       (if (.canExecute (.toFile p)) "100755" "100644")))]
+                          {:ok? true :bytes bs :size total :mode mode})
+                        (let [nt (+ total (long n))]
+                          (if (> nt max-b)
+                            {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes nt :max-bytes max-b}}
+                            (do
+                              (.write baos (.array buf) 0 n)
+                              (recur nt)))))))))))))
+      (catch FileSystemLoopException _
+        {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}})
+      (catch Exception e
+        (let [msg (some-> (.getMessage e) str/lower-case)]
+          (if (or (Files/isSymbolicLink p)
+                  (and msg (or (str/includes? msg "symbolic link") (str/includes? msg "eloop"))))
+            {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
+            {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (.getMessage e)}}))))))
+
 (defn- make-jvm-vcs-io
   [state-file state-atom identity]
   (let [state-dir (when (and state-file (not (str/blank? (str state-file))))
@@ -4271,18 +4358,20 @@
              :storage-rpc-state-snapshot (select-keys st-snap [:epoch :spend-dacs :faucet-spend-dacs])})))
      :fetch-remote-pointer-seq!
      (fn [rurl sub-id ptr-path cb]
-       (cb (or (fetch-relay-pointer-seq rurl ptr-path sub-id) 0)))
+       (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id)))
      :walk-import-dir!
      (fn [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]}]
        (try
          (let [root-f (io/file (str in-dir))
                root-p (.toPath root-f)
-               nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+               nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
+               empty-link-opts (into-array LinkOption [])]
            (if (or (not (Files/exists root-p nofollow))
                    (Files/isSymbolicLink root-p)
                    (not (Files/isDirectory root-p nofollow)))
              {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir (str in-dir)}}
-             (let [abs-root (.toAbsolutePath (.normalize root-p))]
+             (let [abs-root (.toAbsolutePath (.normalize root-p))
+                   real-root (.toRealPath root-p empty-link-opts)]
                (loop [stack [abs-root]
                       entries []
                       total-bytes 0]
@@ -4290,62 +4379,64 @@
                    {:ok? true :entries entries}
                    (let [^java.nio.file.Path cur (peek stack)
                          rem-stack (pop stack)
-                         ^java.io.File cur-f (.toFile cur)
-                         children (vec (sort-by #(.getName ^java.io.File %) (or (.listFiles cur-f) [])))
-                         step-res
-                         (loop [cs children
-                                sub-dirs []
-                                acc-entries entries
-                                acc-bytes total-bytes]
-                           (if (empty? cs)
-                             {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
-                             (let [^java.io.File cf (first cs)
-                                   nm (.getName cf)]
-                               (if (= ".git" nm)
-                                 (recur (rest cs) sub-dirs acc-entries acc-bytes)
-                                 (let [cp (.normalize (.toPath cf))
-                                       rel (str/replace (str (.relativize abs-root (.toAbsolutePath cp))) "\\" "/")]
-                                   (cond
-                                     (Files/isSymbolicLink cp)
-                                     {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
-
-                                     (Files/isDirectory cp nofollow)
-                                     (recur (rest cs) (conj sub-dirs (.toAbsolutePath cp)) acc-entries acc-bytes)
-
-                                     (not (Files/isRegularFile cp nofollow))
-                                     {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
-
-                                     (not (vcs-patch/valid-vcs-path? rel))
-                                     {:ok? false :error :vcs-invalid-path :detail {:path rel}}
-
-                                     (>= (count acc-entries) (long max-tree-entries))
-                                     {:ok? false :error :vcs-tree-too-large
-                                      :detail {:max-tree-entries max-tree-entries}}
-
-                                     :else
-                                     (let [sz (long (Files/size cp))
-                                           next-tot (+ acc-bytes sz)]
+                         cur-real (try (.toRealPath cur empty-link-opts) (catch Exception _ nil))]
+                     (if-not (and cur-real (.startsWith cur-real real-root))
+                       {:ok? false :error :vcs-symlink-not-supported :detail {:path (str cur)}}
+                       (let [^java.io.File cur-f (.toFile cur)
+                             children (vec (sort-by #(.getName ^java.io.File %) (or (.listFiles cur-f) [])))
+                             step-res
+                             (loop [cs children
+                                    sub-dirs []
+                                    acc-entries entries
+                                    acc-bytes total-bytes]
+                               (if (empty? cs)
+                                 {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
+                                 (let [^java.io.File cf (first cs)
+                                       nm (.getName cf)]
+                                   (if (= ".git" nm)
+                                     (recur (rest cs) sub-dirs acc-entries acc-bytes)
+                                     (let [cp (.normalize (.toPath cf))
+                                           rel (str/replace (str (.relativize abs-root (.toAbsolutePath cp))) "\\" "/")]
                                        (cond
-                                         (> sz (long max-file-bytes))
-                                         {:ok? false :error :vcs-file-too-large
-                                          :detail {:path rel :bytes sz :max-file-bytes max-file-bytes}}
+                                         (Files/isSymbolicLink cp)
+                                         {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
 
-                                         (> next-tot (long max-checkout-bytes))
-                                         {:ok? false :error :vcs-checkout-too-large
-                                          :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+                                         (Files/isDirectory cp nofollow)
+                                         (let [sub-real (try (.toRealPath cp empty-link-opts) (catch Exception _ nil))]
+                                           (if-not (and sub-real (.startsWith sub-real real-root))
+                                             {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
+                                             (recur (rest cs) (conj sub-dirs (.toAbsolutePath cp)) acc-entries acc-bytes)))
+
+                                         (not (Files/isRegularFile cp nofollow))
+                                         {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
+
+                                         (not (vcs-patch/valid-vcs-path? rel))
+                                         {:ok? false :error :vcs-invalid-path :detail {:path rel}}
+
+                                         (>= (count acc-entries) (long max-tree-entries))
+                                         {:ok? false :error :vcs-tree-too-large
+                                          :detail {:max-tree-entries max-tree-entries}}
 
                                          :else
-                                         (let [bs (Files/readAllBytes cp)
-                                               mode (if (.canExecute cf) "100755" "100644")]
-                                           (recur (rest cs)
-                                                  sub-dirs
-                                                  (conj acc-entries {:path rel :bytes bs :mode mode})
-                                                  next-tot))))))))))]
-                     (if-not (:ok? step-res)
-                       step-res
-                       (recur (into rem-stack (rseq (:dirs step-res)))
-                              (:entries step-res)
-                              (:total-bytes step-res)))))))))
+                                         (let [rd (read-jvm-regular-path-nofollow-bounded
+                                                   cp rel max-file-bytes :vcs-file-too-large :vcs-invalid-source-dir)]
+                                           (if-not (:ok? rd)
+                                             rd
+                                             (let [bs (:bytes rd)
+                                                   sz (long (:size rd))
+                                                   next-tot (+ acc-bytes sz)]
+                                               (if (> next-tot (long max-checkout-bytes))
+                                                 {:ok? false :error :vcs-checkout-too-large
+                                                  :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+                                                 (recur (rest cs)
+                                                        sub-dirs
+                                                        (conj acc-entries {:path rel :bytes bs :mode (:mode rd)})
+                                                        next-tot)))))))))))]
+                         (if-not (:ok? step-res)
+                           step-res
+                           (recur (into rem-stack (rseq (:dirs step-res)))
+                                  (:entries step-res)
+                                  (:total-bytes step-res)))))))))))
          (catch Exception e
            {:ok? false :error :vcs-invalid-source-dir :detail {:message (.getMessage e)}})))
      :read-patch-file!
@@ -4353,18 +4444,11 @@
        (try
          (let [f (io/file (str patch-file))
                p (.toPath f)
-               nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
-           (cond
-             (or (not (Files/exists p nofollow))
-                 (Files/isSymbolicLink p)
-                 (not (Files/isRegularFile p nofollow)))
-             {:ok? false :error :vcs-patch-read-failed :detail {:patch-file (str patch-file)}}
-
-             (> (long (Files/size p)) (long max-bytes))
-             {:ok? false :error :vcs-patch-too-large :detail {:patch-file (str patch-file) :bytes (long (Files/size p))}}
-
-             :else
-             {:ok? true :diff (String. (Files/readAllBytes p) StandardCharsets/UTF_8)}))
+               rd (read-jvm-regular-path-nofollow-bounded
+                   p (str patch-file) max-bytes :vcs-patch-too-large :vcs-patch-read-failed)]
+           (if-not (:ok? rd)
+             rd
+             {:ok? true :diff (String. ^bytes (:bytes rd) StandardCharsets/UTF_8)}))
          (catch Exception e
            {:ok? false :error :vcs-patch-read-failed :detail {:message (.getMessage e)}})))}))
 

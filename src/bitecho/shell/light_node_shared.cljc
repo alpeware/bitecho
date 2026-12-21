@@ -3907,16 +3907,22 @@
 
                   :else {:ok? false})))
             ensure-blob!
-            (fn [blobs-map cid allow-remote? cb]
+            (fn [blobs-map cid allow-remote? max-bytes cb]
               (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))]
                 (if-not (and norm-cid (= 64 (count norm-cid)))
                   (cb {:ok? false :error-kw :vcs-invalid-cid :detail {:cid cid}})
                   (let [loc (read-local-blob! blobs-map norm-cid)]
                     (if (:ok? loc)
-                      (cb {:ok? true
-                           :bytes (:bytes loc)
-                           :source :cached
-                           :blobs (assoc blobs-map norm-cid (:bytes loc))})
+                      (let [bs (:bytes loc)
+                            sz (fressian/count-bytes bs)]
+                        (if (and max-bytes (> sz (long max-bytes)))
+                          (cb {:ok? false
+                               :error-kw :vcs-checkout-too-large
+                               :detail {:cid norm-cid :bytes sz :max-bytes (long max-bytes)}})
+                          (cb {:ok? true
+                               :bytes bs
+                               :source :cached
+                               :blobs (assoc blobs-map norm-cid bs)})))
                       (if-not (and allow-remote?
                                    (not local-only?)
                                    (seq art-relay-urls)
@@ -3937,6 +3943,13 @@
                                     :error-kw :vcs-blob-hash-mismatch
                                     :detail {:cid norm-cid :actual (vcs-patch/blob-cid bs)}})
 
+                               (and max-bytes (> (fressian/count-bytes bs) (long max-bytes)))
+                               (cb {:ok? false
+                                    :error-kw :vcs-checkout-too-large
+                                    :detail {:cid norm-cid
+                                             :bytes (fressian/count-bytes bs)
+                                             :max-bytes (long max-bytes)}})
+
                                :else
                                (do
                                  (when (and state-file (fn? (:write-cache-blob! vcs-io)))
@@ -3947,24 +3960,49 @@
                                       :source :fetched
                                       :blobs (assoc blobs-map norm-cid bs)}))))))))))))
             ensure-cids!
-            (fn [init-blobs cids allow-remote? cb]
-              (letfn [(step [rem blobs-map fetched-n cached-n]
-                        (if (empty? rem)
-                          (cb {:ok? true
-                               :blobs blobs-map
-                               :fetched-blobs fetched-n
-                               :cached-blobs cached-n})
-                          (let [c (first rem)]
-                            (ensure-blob!
-                             blobs-map c allow-remote?
-                             (fn [r]
-                               (if-not (:ok? r)
-                                 (cb (assoc r :failed-cid c))
-                                 (step (rest rem)
-                                       (:blobs r)
-                                       (if (= :fetched (:source r)) (inc fetched-n) fetched-n)
-                                       (if (= :cached (:source r)) (inc cached-n) cached-n))))))))]
-                (step (vec (distinct cids)) init-blobs 0 0)))
+            (fn [init-blobs cid-items allow-remote? max-total-bytes cb]
+              (let [cap (long (or max-total-bytes vcs-checkout/default-max-checkout-bytes))
+                    norm-items (->> cid-items
+                                    (map (fn [item]
+                                           (if (map? item)
+                                             {:cid (:cid item) :mult (long (max 1 (or (:mult item) 1)))}
+                                             {:cid item :mult 1})))
+                                    (reduce (fn [{:keys [seen items]} {:keys [cid mult]}]
+                                              (let [nc (when (string? cid) (str/lower-case (str/trim cid)))]
+                                                (if (and nc (contains? seen nc))
+                                                  {:seen seen :items items}
+                                                  {:seen (cond-> seen nc (conj nc))
+                                                   :items (conj items {:cid cid :mult mult})})))
+                                            {:seen #{} :items []})
+                                    :items)]
+                (letfn [(step [rem blobs-map fetched-n cached-n acc-bytes]
+                          (if (empty? rem)
+                            (cb {:ok? true
+                                 :blobs blobs-map
+                                 :fetched-blobs fetched-n
+                                 :cached-blobs cached-n
+                                 :total-bytes acc-bytes})
+                            (let [{:keys [cid mult]} (first rem)
+                                  rem-budget (max 0 (- cap acc-bytes))
+                                  per-blob-max (long (quot rem-budget mult))]
+                              (ensure-blob!
+                               blobs-map cid allow-remote? per-blob-max
+                               (fn [r]
+                                 (if-not (:ok? r)
+                                   (cb (assoc r :failed-cid cid))
+                                   (let [bsz (fressian/count-bytes (:bytes r))
+                                         next-bytes (+ acc-bytes (* mult bsz))]
+                                     (if (> next-bytes cap)
+                                       (cb {:ok? false
+                                            :error-kw :vcs-checkout-too-large
+                                            :failed-cid cid
+                                            :detail {:bytes next-bytes :max-checkout-bytes cap}})
+                                       (step (rest rem)
+                                             (:blobs r)
+                                             (if (= :fetched (:source r)) (inc fetched-n) fetched-n)
+                                             (if (= :cached (:source r)) (inc cached-n) cached-n)
+                                             next-bytes)))))))))]
+                  (step norm-items init-blobs 0 0 0))))
             persist-blobs-to-disk!
             (fn [blobs]
               (when (and state-file (fn? (:write-cache-blob! vcs-io)))
@@ -4037,21 +4075,46 @@
                                                                         (when (map? (:detail up-res)) (:detail up-res)))
                                                          :stage (if step-ptr :tree-or-pointer :file-blob)})))))))]
                                       (upload-step 0 ordered))))))))))]
-                (if (and ptr-path (nil? (:seq parsed)) (not local-only?)
-                         (not (str/blank? (str art-relay)))
-                         (fn? (:fetch-remote-pointer-seq! vcs-io)))
-                  ((:fetch-remote-pointer-seq! vcs-io) art-relay sub-id ptr-path
-                                                       (fn [rseq] (proceed-prep! (or rseq 0))))
+                (if (and ptr-path (nil? (:seq parsed)) (not local-only?))
+                  (cond
+                    (str/blank? (str art-relay))
+                    (finish-fail! :vcs-no-relay-configured {:op op-name :path ptr-path} op-name)
+
+                    (not (fn? (:fetch-remote-pointer-seq! vcs-io)))
+                    (finish-fail! :vcs-pointer-seq-lookup-failed
+                                  {:op op-name :path ptr-path :reason "pointer-seq-lookup-unsupported"}
+                                  op-name)
+
+                    :else
+                    ((:fetch-remote-pointer-seq! vcs-io)
+                     art-relay sub-id ptr-path
+                     (fn [rseq]
+                       (let [lookup-res (cond
+                                          (and (integer? rseq) (>= (long rseq) 0))
+                                          {:ok? true :seq (long rseq)}
+
+                                          (and (map? rseq) (true? (:ok? rseq)) (integer? (:seq rseq)) (>= (long (:seq rseq)) 0))
+                                          {:ok? true :seq (long (:seq rseq))}
+
+                                          (map? rseq) rseq
+                                          :else {:ok? false :error-kw :vcs-pointer-seq-lookup-failed})]
+                         (if (:ok? lookup-res)
+                           (proceed-prep! (:seq lookup-res))
+                           (finish-fail! (or (:error-kw lookup-res) :vcs-pointer-seq-lookup-failed)
+                                         (merge {:op op-name :path ptr-path}
+                                                (when (:status lookup-res) {:status (:status lookup-res)})
+                                                (when (map? (:detail lookup-res)) (:detail lookup-res)))
+                                         op-name))))))
                   (proceed-prep! (get cmd-map "min_remote_seq")))))]
         (case op
           (:vcs/fetch :vcs/checkout :vcs/export-git)
           (let [tcid (:tree-cid parsed)]
             (ensure-blob!
-             {} tcid true
+             {} tcid true vcs-patch/default-max-file-bytes
              (fn [t-res]
                (if-not (:ok? t-res)
-                 (finish-fail! (if (= :vcs-blob-hash-mismatch (:error-kw t-res))
-                                 :vcs-blob-hash-mismatch
+                 (finish-fail! (if (contains? #{:vcs-blob-hash-mismatch :vcs-checkout-too-large} (:error-kw t-res))
+                                 (:error-kw t-res)
                                  :vcs-missing-tree-blob)
                                (merge {:tree-cid tcid} (:detail t-res))
                                op-name)
@@ -4062,11 +4125,14 @@
                                    (merge {:tree-cid tcid} (:detail tree-res))
                                    op-name)
                      (let [tree (:tree tree-res)
-                           entry-cids (mapv (comp :cid val) (sort-by key (:entries tree)))
+                           eff-cap (long (or (:max-checkout-bytes parsed) vcs-checkout/default-max-checkout-bytes))
+                           cid-mults (frequencies (map (comp :cid val) (sort-by key (:entries tree))))
+                           entry-items (mapv (fn [c] {:cid c :mult (get cid-mults c 1)})
+                                             (distinct (map (comp :cid val) (sort-by key (:entries tree)))))
                            tree-fetched (if (= :fetched (:source t-res)) 1 0)
                            tree-cached (if (= :cached (:source t-res)) 1 0)]
                        (ensure-cids!
-                        (:blobs t-res) entry-cids true
+                        (:blobs t-res) entry-items true eff-cap
                         (fn [e-res]
                           (if-not (:ok? e-res)
                             (finish-fail! (or (:error-kw e-res) :vcs-missing-blob)
@@ -4084,7 +4150,7 @@
                                           (assoc resp0
                                                  "fetched_blobs" (+ tree-fetched (long (:fetched-blobs e-res)))
                                                  "cached_blobs" (+ tree-cached (long (:cached-blobs e-res)))
-                                                 "unique_blobs" (+ 1 (count (distinct entry-cids))))
+                                                 "unique_blobs" (+ 1 (count entry-items)))
                                           resp0)
                                   next-diags (get-in cmd-res [:state :diagnostics])
                                   clean-st (prune-if-disk (cond-> st0
@@ -4133,11 +4199,11 @@
               (finish-fail! (or (:error patch-res) :vcs-patch-read-failed) (:detail patch-res) "apply")
               (let [diff-str (:diff patch-res)]
                 (ensure-blob!
-                 {} btcid true
+                 {} btcid true vcs-patch/default-max-file-bytes
                  (fn [bt-res]
                    (if-not (:ok? bt-res)
-                     (finish-fail! (if (= :vcs-blob-hash-mismatch (:error-kw bt-res))
-                                     :vcs-blob-hash-mismatch
+                     (finish-fail! (if (contains? #{:vcs-blob-hash-mismatch :vcs-checkout-too-large} (:error-kw bt-res))
+                                     (:error-kw bt-res)
                                      :vcs-missing-tree-blob)
                                    (merge {:base-tree-cid btcid} (:detail bt-res))
                                    "apply")
@@ -4151,7 +4217,7 @@
                            (if-not (:ok? plan)
                              (finish-fail! (or (:error plan) :vcs-invalid-diff) (:detail plan) "apply")
                              (ensure-cids!
-                              (:blobs bt-res) (:required-cids plan) true
+                              (:blobs bt-res) (:required-cids plan) true vcs-checkout/default-max-checkout-bytes
                               (fn [b-res]
                                 (if-not (:ok? b-res)
                                   (finish-fail! (or (:error-kw b-res) :vcs-missing-base-blob)

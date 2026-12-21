@@ -349,18 +349,27 @@
              (is (true? (:ok? mat)))
              (is (false? (.exists (io/file checkout-dir ".git"))))
              (is (= "line1\nline2-patched\n" (slurp (io/file checkout-dir "README.md"))))
-             (is (.canExecute (io/file checkout-dir "bin" "hello.sh")))))
-         (testing "Symlink inside --in-dir fails closed with :vcs-symlink-not-supported"
-           (let [sym-dir (io/file tmp-root "sym-src")]
-             (.mkdirs sym-dir)
-             (Files/createSymbolicLink (.toPath (io/file sym-dir "link.txt"))
-                                       (.toPath (io/file src-dir "README.md"))
-                                       (into-array FileAttribute []))
-             (let [sym-res (jvm-shell/handle-jvm-vcs!
-                            (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath sym-dir) "--local-only"])
-                            sa ident state-file nil)]
-               (is (false? (get-in sym-res [:response "ok"])))
-               (is (= "vcs-symlink-not-supported" (get-in sym-res [:response "error"]))))))
+             (is (.canExecute (io/file checkout-dir "bin" "hello.sh"))))
+           (testing "Symlink inside --in-dir fails closed with :vcs-symlink-not-supported"
+             (let [sym-dir (io/file tmp-root "sym-src")]
+               (.mkdirs sym-dir)
+               (Files/createSymbolicLink (.toPath (io/file sym-dir "link.txt"))
+                                         (.toPath (io/file src-dir "README.md"))
+                                         (into-array FileAttribute []))
+               (let [sym-res (jvm-shell/handle-jvm-vcs!
+                              (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath sym-dir) "--local-only"])
+                              sa ident state-file nil)
+                     sym-patch (io/file tmp-root "sym.patch")]
+                 (Files/createSymbolicLink (.toPath sym-patch)
+                                           (.toPath patch-file)
+                                           (into-array FileAttribute []))
+                 (let [sym-app (jvm-shell/handle-jvm-vcs!
+                                (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath sym-patch) "--local-only"])
+                                sa ident state-file nil)]
+                   (is (false? (get-in sym-res [:response "ok"])))
+                   (is (= "vcs-symlink-not-supported" (get-in sym-res [:response "error"])))
+                   (is (false? (get-in sym-app [:response "ok"])))
+                   (is (= "vcs-symlink-not-supported" (get-in sym-app [:response "error"]))))))))
          (finally
            (delete-tree-rf! tmp-root))))))
 
@@ -410,15 +419,109 @@
                  (is (true? (:ok? mat)))
                  (is (false? (.existsSync fs (.join npath checkout-dir ".git"))))
                  (is (= "line1\nline2-node\n" (.readFileSync fs (.join npath checkout-dir "README.md") "utf8")))
-                 (is (pos? (bit-and (.-mode (.lstatSync fs (.join npath checkout-dir "bin" "hello.sh"))) 0111)))))))
-         (let [sym-dir (.join npath tmp-root "sym-src")
-               sym-res (atom nil)]
-           (.mkdirSync fs sym-dir #js {:recursive true})
-           (.symlinkSync fs (.join npath src-dir "README.md") (.join npath sym-dir "link.txt"))
-           (node-main/handle-node-vcs!
-            (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" sym-dir "--local-only"])
-            sa ident state-file nil #(reset! sym-res %))
-           (is (false? (get-in @sym-res [:response "ok"])))
-           (is (= "vcs-symlink-not-supported" (get-in @sym-res [:response "error"]))))
+                 (is (pos? (bit-and (.-mode (.lstatSync fs (.join npath checkout-dir "bin" "hello.sh"))) 0111))))
+               (let [sym-dir (.join npath tmp-root "sym-src")
+                     sym-res (atom nil)
+                     sym-patch (.join npath tmp-root "sym.patch")
+                     sym-app (atom nil)]
+                 (.mkdirSync fs sym-dir #js {:recursive true})
+                 (.symlinkSync fs (.join npath src-dir "README.md") (.join npath sym-dir "link.txt"))
+                 (.symlinkSync fs patch-file sym-patch)
+                 (node-main/handle-node-vcs!
+                  (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" sym-dir "--local-only"])
+                  sa ident state-file nil #(reset! sym-res %))
+                 (node-main/handle-node-vcs!
+                  (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" sym-patch "--local-only"])
+                  sa ident state-file nil #(reset! sym-app %))
+                 (is (false? (get-in @sym-res [:response "ok"])))
+                 (is (= "vcs-symlink-not-supported" (get-in @sym-res [:response "error"])))
+                 (is (false? (get-in @sym-app [:response "ok"])))
+                 (is (= "vcs-symlink-not-supported" (get-in @sym-app [:response "error"])))))))
          (finally
            (try (.rmSync fs tmp-root #js {:recursive true :force true}) (catch :default _ nil)))))))
+
+(deftest test-bip052-phase-a-hardening-m1-m2-l1-l2
+  (let [ident (make-test-identity "bip052-phase-a-hardening-seed")
+        file-a (fressian/utf8->bytes "twelve-bytes")
+        file-b (fressian/utf8->bytes "eighteen-bytes-abc")
+        built (vcs-checkout/build-vcs-tree-from-files
+               [{:path "a.txt" :bytes file-a :mode "100644"}
+                {:path "b.txt" :bytes file-b :mode "100644"}])
+        t-cid (:tree-cid built)
+        blob-a-cid (vcs-patch/blob-cid file-a)
+        blob-b-cid (vcs-patch/blob-cid file-b)]
+
+    (testing "M1: remote pointer seq lookup error fails closed when --path set without --seq, while explicit --seq proceeds"
+      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+            uploads (atom 0)
+            out-fail (atom nil)
+            out-ok (atom nil)
+            io-bad-seq {:read-cache-blob! (fn [_] {:ok? false})
+                        :write-cache-blob! (fn [_ _] {:ok? true})
+                        :fetch-remote-pointer-seq! (fn [_r _s _p cb]
+                                                     (cb {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :status 503}))
+                        :put-remote-artifact! (fn [_ _ _ _ _ _ cb]
+                                                (swap! uploads inc)
+                                                (cb {:ok? true}))
+                        :walk-import-dir! (fn [_ _] {:ok? true :entries [{:path "a.txt" :bytes file-a :mode "100644"}]})}]
+        (ln-shared/execute-vcs-async!
+         {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main"}
+         sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1"
+         io-bad-seq
+         #(reset! out-fail %))
+        (is (false? (get-in @out-fail [:response "ok"])))
+        (is (= "vcs-pointer-seq-lookup-failed" (get-in @out-fail [:response "error"])))
+        (is (zero? @uploads))
+        (is (pos? (get-in @sa [:diagnostics :vcs-pointer-seq-lookup-failed] 0)))
+
+        (ln-shared/execute-vcs-async!
+         {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main" "seq" 5}
+         sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1"
+         io-bad-seq
+         #(reset! out-ok %))
+        (is (true? (get-in @out-ok [:response "ok"])))
+        (is (= 5 (get-in @out-ok [:response "seq"])))))
+
+    (testing "L1: vcs fetch enforces max-checkout-bytes BEFORE caching oversized/over-budget entry blobs to disk"
+      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+            disk-cache (atom {})
+            remote {t-cid (:blob/bytes (:tree-blob built))
+                    blob-a-cid file-a
+                    blob-b-cid file-b}
+            out-cap (atom nil)
+            io-cap {:read-cache-blob! (fn [cid]
+                                        (if-let [bs (get @disk-cache cid)]
+                                          {:ok? true :bytes bs}
+                                          {:ok? false}))
+                    :write-cache-blob! (fn [cid bs]
+                                         (swap! disk-cache assoc cid bs)
+                                         {:ok? true})
+                    :fetch-remote-blob! (fn [_urls cid _sub cb]
+                                          (if-let [bs (get remote cid)]
+                                            (cb {:ok? true :bytes bs})
+                                            (cb {:ok? false :error-kw :vcs-missing-blob})))}]
+        (ln-shared/execute-vcs-async!
+         {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" 20}
+         sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1"
+         io-cap
+         #(reset! out-cap %))
+        (is (false? (get-in @out-cap [:response "ok"])))
+        (is (= "vcs-checkout-too-large" (get-in @out-cap [:response "error"])))
+        (is (false? (contains? @disk-cache blob-b-cid))
+            "Blob exceeding remaining aggregate max-checkout-bytes MUST NOT be persisted to disk cache")))
+
+    (testing "L2: remote --path pointer write without signing privkey-bytes fails closed instead of deriving predictable keypair"
+      (let [st (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})
+            prep (light-core/prepare-vcs-write
+                  st
+                  {:op :vcs/import
+                   :parsed {:path "vcs/l2/main" :burn 0 :local-only? false}
+                   :tree (:tree built)
+                   :tree-cid t-cid
+                   :tree-blob (:tree-blob built)
+                   :file-blobs (:file-blobs built)}
+                  nil
+                  "bitecho.org/dev")]
+        (is (false? (:ok? prep)))
+        (is (= "vcs-missing-signing-key" (get-in prep [:response "error"])))
+        (is (pos? (get-in prep [:state :diagnostics :vcs-missing-signing-key] 0)))))))

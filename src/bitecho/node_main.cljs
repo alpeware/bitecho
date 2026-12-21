@@ -5960,6 +5960,58 @@
           :else
           (fail! "missing-cid-or-path" "provide --cid or --path"))))))
 
+(defn- read-node-regular-nofollow-bounded
+  "TOCTOU-hardened O_NOFOLLOW + fstatSync + bounded-read regular file reader for Node VCS IO (Axiom M2)."
+  [file-path rel-or-label max-bytes too-large-err not-reg-err]
+  (let [p (str file-path)
+        max-b (long max-bytes)
+        cap (inc max-b)
+        const-obj (.-constants node-fs)
+        o-rdonly (if const-obj (or (.-O_RDONLY const-obj) 0) 0)
+        o-nofollow (if const-obj (or (.-O_NOFOLLOW const-obj) 0) 0)
+        flags (bit-or o-rdonly o-nofollow)
+        open-res (try
+                   {:ok? true :fd (.openSync ^js node-fs p flags)}
+                   (catch :default e
+                     (if (= "ELOOP" (.-code e))
+                       {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
+                       {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})))]
+    (if-not (:ok? open-res)
+      open-res
+      (let [fd (:fd open-res)]
+        (try
+          (let [fst (.fstatSync ^js node-fs fd)]
+            (cond
+              (not (.isFile fst))
+              {:ok? false :error not-reg-err :detail {:path (str rel-or-label)}}
+
+              (> (long (.-size fst)) max-b)
+              {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes (long (.-size fst)) :max-bytes max-b}}
+
+              :else
+              (let [chunk (.alloc (.-Buffer js/globalThis) (int (min 65536 cap)))]
+                (loop [acc []
+                       total 0]
+                  (let [rem (- cap total)]
+                    (if (<= rem 0)
+                      {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes total :max-bytes max-b}}
+                      (let [n (.readSync ^js node-fs fd chunk 0 (int (min 65536 rem)) nil)]
+                        (if (<= n 0)
+                          (let [buf (.concat (.-Buffer js/globalThis) (into-array acc) total)]
+                            {:ok? true
+                             :buf buf
+                             :bytes (crypto/compact-u8 buf)
+                             :size total
+                             :mode (if (pos? (bit-and (.-mode fst) 0111)) "100755" "100644")})
+                          (let [nt (+ total n)]
+                            (if (> nt max-b)
+                              {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes nt :max-bytes max-b}}
+                              (recur (conj acc (.from (.-Buffer js/globalThis) (.subarray chunk 0 n))) nt)))))))))))
+          (catch :default e
+            {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})
+          (finally
+            (try (.closeSync ^js node-fs fd) (catch :default _ nil))))))))
+
 (defn- make-node-vcs-io
   [state-file state-atom identity]
   (let [state-dir (when (and state-file (not (str/blank? (str state-file))))
@@ -6057,20 +6109,38 @@
        (let [base (ln-shared/artifact-endpoint-base-url rurl)
              clean-path (str/replace (str/trim (str ptr-path)) #"^/+" "")]
          (if-not (and base (not (str/blank? clean-path)))
-           (cb 0)
+           (cb {:ok? false
+                :error-kw :vcs-pointer-seq-lookup-failed
+                :detail {:reason "invalid-endpoint-or-path" :path ptr-path}})
            (let [url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str (or sub-id config/default-network-uri)))
                           "&prefix=" (js/encodeURIComponent clean-path))]
              (http-get-bytes!
               url nil 5000 nil
               (fn [res]
-                (let [parsed (when (and (:ok? res) (:bytes res))
-                               (parse-json-safe (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8")))
-                      ptrs (when (map? parsed) (or (get parsed "pointers") (:pointers parsed)))
-                      matched (some (fn [p]
-                                      (when (= clean-path (or (get p "path") (:path p)))
-                                        (or (get p "seq") (:seq p))))
-                                    ptrs)]
-                  (cb (if (some? matched) (js/parseInt (str matched) 10) 0)))))))))
+                (if-not (and (:ok? res) (:bytes res))
+                  (cb {:ok? false
+                       :error-kw :vcs-pointer-seq-lookup-failed
+                       :status (:status res)
+                       :detail {:reason "http-error" :error (or (:error res) "http-get-failed") :path clean-path}})
+                  (let [parsed (parse-json-safe (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8"))
+                        ptrs (when (map? parsed) (or (get parsed "pointers") (:pointers parsed)))]
+                    (if-not (sequential? ptrs)
+                      (cb {:ok? false
+                           :error-kw :vcs-pointer-seq-lookup-failed
+                           :detail {:reason "invalid-pointer-list" :path clean-path}})
+                      (let [matched (some (fn [p]
+                                            (when (= clean-path (or (get p "path") (:path p)))
+                                              (or (get p "seq") (:seq p))))
+                                          ptrs)]
+                        (if (nil? matched)
+                          (cb {:ok? true :seq 0 :found? false})
+                          (let [raw-s (str/trim (str matched))
+                                n (when (re-matches #"[0-9]{1,16}" raw-s) (js/parseInt raw-s 10))]
+                            (if (and (number? n) (js/Number.isSafeInteger n) (>= n 0))
+                              (cb {:ok? true :seq n :found? true})
+                              (cb {:ok? false
+                                   :error-kw :vcs-pointer-seq-lookup-failed
+                                   :detail {:reason "invalid-pointer-seq" :raw raw-s :path clean-path}}))))))))))))))
      :walk-import-dir!
      (fn [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]}]
        (try
@@ -6081,7 +6151,11 @@
              {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir root-str}}
 
              :else
-             (let [abs-root (.resolve node-path root-str)]
+             (let [abs-root (.resolve node-path root-str)
+                   abs-real-root (.realpathSync node-fs abs-root)
+                   real-prefix (if (str/ends-with? abs-real-root (.-sep node-path))
+                                 abs-real-root
+                                 (str abs-real-root (.-sep node-path)))]
                (loop [stack [abs-root]
                       entries []
                       total-bytes 0]
@@ -6089,62 +6163,66 @@
                    {:ok? true :entries entries}
                    (let [cur-dir (peek stack)
                          rem-stack (pop stack)
-                         names (vec (sort (.readdirSync node-fs cur-dir)))
-                         step-res
-                         (loop [ns names
-                                sub-dirs []
-                                acc-entries entries
-                                acc-bytes total-bytes]
-                           (if (empty? ns)
-                             {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
-                             (let [nm (first ns)]
-                               (if (= ".git" nm)
-                                 (recur (rest ns) sub-dirs acc-entries acc-bytes)
-                                 (let [full (.join node-path cur-dir nm)
-                                       st (.lstatSync node-fs full)
-                                       rel (.replace (.relative node-path abs-root full)
-                                                     (js/RegExp. "\\\\" "g") "/")]
-                                   (cond
-                                     (.isSymbolicLink st)
-                                     {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
-
-                                     (.isDirectory st)
-                                     (recur (rest ns) (conj sub-dirs full) acc-entries acc-bytes)
-
-                                     (not (.isFile st))
-                                     {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
-
-                                     (not (vcs-patch/valid-vcs-path? rel))
-                                     {:ok? false :error :vcs-invalid-path :detail {:path rel}}
-
-                                     (>= (count acc-entries) (long max-tree-entries))
-                                     {:ok? false :error :vcs-tree-too-large
-                                      :detail {:max-tree-entries max-tree-entries}}
-
-                                     :else
-                                     (let [sz (long (.-size st))
-                                           next-tot (+ acc-bytes sz)]
+                         cur-real (.realpathSync node-fs cur-dir)]
+                     (if-not (or (= cur-real abs-real-root)
+                                 (str/starts-with? cur-real real-prefix))
+                       {:ok? false :error :vcs-symlink-not-supported :detail {:path cur-dir}}
+                       (let [names (vec (sort (.readdirSync node-fs cur-dir)))
+                             step-res
+                             (loop [ns names
+                                    sub-dirs []
+                                    acc-entries entries
+                                    acc-bytes total-bytes]
+                               (if (empty? ns)
+                                 {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
+                                 (let [nm (first ns)]
+                                   (if (= ".git" nm)
+                                     (recur (rest ns) sub-dirs acc-entries acc-bytes)
+                                     (let [full (.join node-path cur-dir nm)
+                                           st (.lstatSync node-fs full)
+                                           rel (.replace (.relative node-path abs-root full)
+                                                         (js/RegExp. "\\\\" "g") "/")]
                                        (cond
-                                         (> sz (long max-file-bytes))
-                                         {:ok? false :error :vcs-file-too-large
-                                          :detail {:path rel :bytes sz :max-file-bytes max-file-bytes}}
+                                         (.isSymbolicLink st)
+                                         {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
 
-                                         (> next-tot (long max-checkout-bytes))
-                                         {:ok? false :error :vcs-checkout-too-large
-                                          :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+                                         (.isDirectory st)
+                                         (let [real-sub (.realpathSync node-fs full)]
+                                           (if-not (or (= real-sub abs-real-root)
+                                                       (str/starts-with? real-sub real-prefix))
+                                             {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
+                                             (recur (rest ns) (conj sub-dirs full) acc-entries acc-bytes)))
+
+                                         (not (.isFile st))
+                                         {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
+
+                                         (not (vcs-patch/valid-vcs-path? rel))
+                                         {:ok? false :error :vcs-invalid-path :detail {:path rel}}
+
+                                         (>= (count acc-entries) (long max-tree-entries))
+                                         {:ok? false :error :vcs-tree-too-large
+                                          :detail {:max-tree-entries max-tree-entries}}
 
                                          :else
-                                         (let [bs (crypto/compact-u8 (.readFileSync node-fs full))
-                                               mode (if (pos? (bit-and (.-mode st) 0111)) "100755" "100644")]
-                                           (recur (rest ns)
-                                                  sub-dirs
-                                                  (conj acc-entries {:path rel :bytes bs :mode mode})
-                                                  next-tot))))))))))]
-                     (if-not (:ok? step-res)
-                       step-res
-                       (recur (into rem-stack (rseq (:dirs step-res)))
-                              (:entries step-res)
-                              (:total-bytes step-res)))))))))
+                                         (let [rd (read-node-regular-nofollow-bounded
+                                                   full rel max-file-bytes :vcs-file-too-large :vcs-invalid-source-dir)]
+                                           (if-not (:ok? rd)
+                                             rd
+                                             (let [bs (:bytes rd)
+                                                   sz (long (:size rd))
+                                                   next-tot (+ acc-bytes sz)]
+                                               (if (> next-tot (long max-checkout-bytes))
+                                                 {:ok? false :error :vcs-checkout-too-large
+                                                  :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+                                                 (recur (rest ns)
+                                                        sub-dirs
+                                                        (conj acc-entries {:path rel :bytes bs :mode (:mode rd)})
+                                                        next-tot)))))))))))]
+                         (if-not (:ok? step-res)
+                           step-res
+                           (recur (into rem-stack (rseq (:dirs step-res)))
+                                  (:entries step-res)
+                                  (:total-bytes step-res)))))))))))
          (catch :default e
            {:ok? false :error :vcs-invalid-source-dir :detail {:message (or (.-message e) (str e))}})))
      :read-patch-file!
@@ -6154,13 +6232,15 @@
                st (when (.existsSync node-fs p) (.lstatSync node-fs p))]
            (cond
              (or (nil? st) (.isSymbolicLink st) (not (.isFile st)))
-             {:ok? false :error :vcs-patch-read-failed :detail {:patch-file p}}
-
-             (> (long (.-size st)) (long max-bytes))
-             {:ok? false :error :vcs-patch-too-large :detail {:patch-file p :bytes (long (.-size st))}}
+             {:ok? false :error (if (and st (.isSymbolicLink st)) :vcs-symlink-not-supported :vcs-patch-read-failed)
+              :detail {:patch-file p}}
 
              :else
-             {:ok? true :diff (.readFileSync node-fs p "utf8")}))
+             (let [rd (read-node-regular-nofollow-bounded
+                       p p max-bytes :vcs-patch-too-large :vcs-patch-read-failed)]
+               (if-not (:ok? rd)
+                 rd
+                 {:ok? true :diff (.toString ^js (:buf rd) "utf8")}))))
          (catch :default e
            {:ok? false :error :vcs-patch-read-failed :detail {:message (or (.-message e) (str e))}})))}))
 

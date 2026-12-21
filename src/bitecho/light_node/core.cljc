@@ -12500,35 +12500,40 @@
                                          0))
                 prev-seq (max local-prev-seq (long (or min-remote-seq 0)))
                 seq-num (long (if (some? (:seq parsed)) (:seq parsed) (inc prev-seq)))]
-            (if (<= seq-num prev-seq)
+            (cond
+              (<= seq-num prev-seq)
               (vcs-fail-response state :stale-pointer-seq
                                  {:seq seq-num :current-seq prev-seq :path ptr-path} op-name)
+
+              (and (not local-only?) (nil? privkey-bytes))
+              (vcs-fail-response state :vcs-missing-signing-key
+                                 {:op op-name :path ptr-path} op-name)
+
+              :else
               (let [my-pub (normalize-pubkey-hex (:pubkey state))
-                    fallback-kp (when-not privkey-bytes
-                                  (crypto/generate-keypair (str "artifact-authority-" my-pub)))
-                    eff-priv (or privkey-bytes (:private fallback-kp))
-                    eff-pub (if privkey-bytes my-pub (basalt/bytes->hex (:public fallback-kp)))
                     ts (now-utc-ms)
                     replicas (when (sequential? (:artifact-replicas state))
                                (vec (map str (:artifact-replicas state))))
-                    unsigned-ptr (cond-> {:pointer/subnet subnet
-                                          :pointer/path ptr-path
-                                          :pointer/authority eff-pub
-                                          :pointer/seq seq-num
-                                          :pointer/leader-term 1
-                                          :pointer/target tree-cid
-                                          :pointer/proof (artifact-put-pointer-proof state ptr-path)
-                                          :pointer/timestamp ts}
-                                   (seq replicas) (assoc :pointer/replicas replicas))
-                    ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
-                          (seq replicas) (assoc :pointer/replicas replicas))
-                    rep-payload {:protocol-version current-wire-version
-                                 :type :artifact-replicate
-                                 :subnet-id subnet
-                                 :blob tree-blob
-                                 :pointer ptr}
-                    gossip-env (when-not local-only?
-                                 (build-gossip-envelope eff-pub eff-priv (freeze-payload rep-payload) burn-amt subnet))
+                    ptr (when (and (not local-only?) privkey-bytes)
+                          (let [unsigned-ptr (cond-> {:pointer/subnet subnet
+                                                      :pointer/path ptr-path
+                                                      :pointer/authority my-pub
+                                                      :pointer/seq seq-num
+                                                      :pointer/leader-term 1
+                                                      :pointer/target tree-cid
+                                                      :pointer/proof (artifact-put-pointer-proof state ptr-path)
+                                                      :pointer/timestamp ts}
+                                               (seq replicas) (assoc :pointer/replicas replicas))]
+                            (cond-> (assoc (data/sign-pointer privkey-bytes unsigned-ptr) :pointer/timestamp ts)
+                              (seq replicas) (assoc :pointer/replicas replicas))))
+                    rep-payload (when ptr
+                                  {:protocol-version current-wire-version
+                                   :type :artifact-replicate
+                                   :subnet-id subnet
+                                   :blob tree-blob
+                                   :pointer ptr})
+                    gossip-env (when (and (not local-only?) rep-payload privkey-bytes)
+                                 (build-gossip-envelope my-pub privkey-bytes (freeze-payload rep-payload) burn-amt subnet))
                     committed-burn (if gossip-env burn-amt 0)]
                 {:ok? true
                  :state state
