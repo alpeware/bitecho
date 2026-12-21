@@ -2737,7 +2737,10 @@
                           (not (str/blank? blob-pk))
                           (some? rpc-sk))
             legacy-replicate!
-            (fn []
+            (fn [fallback-reason]
+              (swap! state-atom update-in [:diagnostics :capability-publish-legacy-http-fallback] (fnil inc 0))
+              (emit-stderr-diagnose! {:reason :capability-publish-legacy-http-fallback
+                                      :detail (str (or fallback-reason "legacy-http-fallback"))})
               (let [blob-url (str base "/artifact/v1/blob")
                     ptr-url (str base "/artifact/v1/pointer")
                     ptr-edn (pr-str (:pointer pub-art))
@@ -2811,8 +2814,8 @@
                         :body (or (:detail rpc-res) (name eff-rpc-err))}))
 
                  :else
-                 (legacy-replicate!)))))
-          (legacy-replicate!))))))
+                 (legacy-replicate! (name (or (:error rpc-res) :storage-rpc-transport-error)))))))
+          (legacy-replicate! "missing-signing-credentials"))))))
 
 (defn handle-node-faucet-claim!
   "BIP-038 onboarding DX (Node.js): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->

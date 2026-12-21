@@ -1263,48 +1263,109 @@
              @state-atom))))))
 
 (defn replicate-published-pointer!
-  "D2 / BIP-037 Wave 2 #1 (JVM): Replicates a locally published `anchor-subnet` or
-   `capability-publish` signed pointer + blob to `POST /artifact/v1/blob` and
-   `POST /artifact/v1/pointer` on `relay-url`, returning explicit `{:ok? bool :status int :stage kw}`."
+  "D2 / BIP-037 Wave 2 #1 + FIX-JVM-REPLICATE-PUBLISHED-POINTER-STORAGE-RPC (JVM):
+   Replicates a locally published `anchor-subnet` or `capability-publish` signed
+   pointer + blob via signed Storage RPC (`ln-shared/storage-rpc-put-artifact!`)
+   when signing credentials are available, failing closed loudly on HTTP 402 or
+   other enforcement/semantic errors without falling back to raw HTTP
+   `/artifact/v1/blob`. Falls back to legacy HTTP only when signing credentials
+   are absent or on non-enforcement/non-semantic transport errors (emitting a
+   counted `:capability-publish-legacy-http-fallback` diagnostic per Rule 5).
+   Returns explicit `{:ok? bool :status int :stage kw}`."
   [state-atom eff-verb res relay-url]
   (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
         base (relay/normalize-relay-base-url relay-url)]
     (if-not (and pub-art base)
       {:ok? true :skipped? true}
-      (try
-        (let [^bytes bs (:blob-bytes pub-art)
-              id-map (:blob-auth-identity res)
-              blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
-              blob-signer (or (:privkey-bytes id-map)
-                              (when-let [kprov (:key-provider id-map)]
-                                #(kp/sign kprov %)))
-              blob-pk (or (:pubkey-hex id-map)
-                          (when-let [kprov (:key-provider id-map)]
-                            (kp/public-key kprov)))
-              auth-hdrs (when (and blob-signer blob-pk blob-cid)
-                          (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (System/currentTimeMillis)))
-              b-bldr (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
-                         (.timeout (Duration/ofMillis 15000))
-                         (.header "Content-Type" (or (:media-type pub-art) "application/octet-stream")))
-              _ (when blob-cid (.header b-bldr "X-Bitecho-Blob-Cid" (str blob-cid)))
-              _ (doseq [[k v] auth-hdrs] (.header b-bldr k v))
-              b-req (-> b-bldr
-                        (.POST (HttpRequest$BodyPublishers/ofByteArray bs))
-                        (.build))
-              b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofString))]
-          (if-not (<= 200 (.statusCode b-resp) 299)
-            {:ok? false :status (.statusCode b-resp) :stage :put-blob :body (.body b-resp)}
-            (let [p-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/pointer")))
-                            (.timeout (Duration/ofMillis 15000))
-                            (.header "Content-Type" "application/edn")
-                            (.POST (HttpRequest$BodyPublishers/ofString (pr-str (:pointer pub-art))))
-                            (.build))
-                  p-resp (.send ^HttpClient @shared-http11-client p-req (HttpResponse$BodyHandlers/ofString))]
-              (if-not (<= 200 (.statusCode p-resp) 299)
-                {:ok? false :status (.statusCode p-resp) :stage :publish-pointer :body (.body p-resp)}
-                {:ok? true :status (.statusCode p-resp) :stage :publish-pointer}))))
-        (catch Exception e
-          {:ok? false :stage :put-blob :body (.getMessage e)})))))
+      (let [^bytes bs (:blob-bytes pub-art)
+            id-map (:blob-auth-identity res)
+            blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
+            blob-signer (or (:privkey-bytes id-map)
+                            (when-let [kprov (:key-provider id-map)]
+                              #(kp/sign kprov %)))
+            blob-pk (or (:pubkey-hex id-map)
+                        (:pubkey id-map)
+                        (when-let [kprov (:key-provider id-map)]
+                          (kp/public-key kprov)))
+            rpc-sk (:privkey-bytes id-map)
+            can-rpc? (and (string? blob-pk)
+                          (not (str/blank? blob-pk))
+                          (bytes? rpc-sk))
+            legacy-replicate!
+            (fn []
+              (swap! state-atom update-in [:diagnostics :capability-publish-legacy-http-fallback] (fnil inc 0))
+              (try
+                (let [auth-hdrs (when (and blob-signer blob-pk blob-cid)
+                                  (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (System/currentTimeMillis)))
+                      b-bldr (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
+                                 (.timeout (Duration/ofMillis 15000))
+                                 (.header "Content-Type" (or (:media-type pub-art) "application/octet-stream")))
+                      _ (when blob-cid (.header b-bldr "X-Bitecho-Blob-Cid" (str blob-cid)))
+                      _ (doseq [[k v] auth-hdrs] (.header b-bldr k v))
+                      b-req (-> b-bldr
+                                (.POST (HttpRequest$BodyPublishers/ofByteArray bs))
+                                (.build))
+                      b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofString))]
+                  (if-not (<= 200 (.statusCode b-resp) 299)
+                    (do
+                      (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                      {:ok? false :status (.statusCode b-resp) :stage :put-blob :body (.body b-resp)})
+                    (let [p-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/pointer")))
+                                    (.timeout (Duration/ofMillis 15000))
+                                    (.header "Content-Type" "application/edn")
+                                    (.POST (HttpRequest$BodyPublishers/ofString (pr-str (:pointer pub-art))))
+                                    (.build))
+                          p-resp (.send ^HttpClient @shared-http11-client p-req (HttpResponse$BodyHandlers/ofString))]
+                      (if-not (<= 200 (.statusCode p-resp) 299)
+                        (do
+                          (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                          {:ok? false :status (.statusCode p-resp) :stage :publish-pointer :body (.body p-resp)})
+                        {:ok? true :status (.statusCode p-resp) :stage :publish-pointer}))))
+                (catch Exception e
+                  (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                  {:ok? false :stage :put-blob :body (.getMessage e)})))]
+        (if can-rpc?
+          (let [st @state-atom
+                blob-map {:blob/cid blob-cid
+                          :blob/bytes bs
+                          :blob/media-type (or (:media-type pub-art) "application/octet-stream")}
+                resp (:response res)
+                rpc-res (call-sync-cb!
+                         #(ln-shared/storage-rpc-put-artifact!
+                           state-atom
+                           {:blob blob-map
+                            :pointer (:pointer pub-art)
+                            :subnet (or (:subnet pub-art) (get-in pub-art [:pointer :pointer/subnet]))
+                            :voucher (or (:voucher resp) (get resp "voucher"))
+                            :spend-dac-id (or (:spend-dac-id resp) (get resp "spend_dac_id"))}
+                           {:pubkey-hex blob-pk
+                            :privkey-bytes rpc-sk
+                            :relay-url base
+                            :relay-only? true
+                            :wire-available? false
+                            :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
+                           {:send-http-rpc! jvm-http-rpc-sender!}
+                           %))]
+            (cond
+              (:ok? rpc-res)
+              {:ok? true
+               :status 200
+               :stage :publish-pointer
+               :transport (:transport rpc-res)
+               :storage-rpc? true}
+
+              (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+              (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res) :payment-required)]
+                (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                {:ok? false
+                 :status (or (:status rpc-res) 402)
+                 :stage (or (:stage rpc-res) :storage-rpc)
+                 :error (name eff-rpc-err)
+                 :body (or (:detail rpc-res) (name eff-rpc-err))})
+
+              :else
+              (legacy-replicate!)))
+          (legacy-replicate!))))))
 
 (defn handle-jvm-faucet-claim!
   "BIP-038 onboarding DX (JVM): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->

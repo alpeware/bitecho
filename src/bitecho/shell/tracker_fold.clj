@@ -160,24 +160,28 @@
 
 (defn- not-found-storage-rpc-receipt?
   [parsed out err]
-  (let [err-code (when (map? parsed)
-                   (str/lower-case (str (or (get parsed "error") (get parsed "reason") ""))))
-        diag-reason (when (map? parsed)
-                      (str/lower-case (str (or (get-in parsed ["diagnose" "reason"]) ""))))
-        status (when (map? parsed)
-                 (or (get parsed "status") (get parsed "http_status")))
-        combined (str/lower-case (str out " " err))]
-    (and (not (contains? #{401 402 403} status))
-         (not (contains? #{"payment-required" "unauthorized" "forbidden" "spend-dac-denied"} err-code))
-         (or (= 404 status)
-             (true? (when (map? parsed) (get parsed "not_found")))
-             (contains? #{"missing-artifact" "pointer-not-found" "artifact-not-found"
-                          "not-found" "not_found" "blob-not-found"}
-                        err-code)
-             (= "artifact-missing-on-replicas" diag-reason)
-             (str/includes? combined "pointer-not-found")
-             (str/includes? combined "artifact-not-found")
-             (str/includes? combined "http 404")))))
+  (if (map? parsed)
+    (let [err-code (str/lower-case (str (or (get parsed "error") (get parsed "reason") "")))
+          diag-reason (str/lower-case (str (or (get-in parsed ["diagnose" "reason"]) "")))
+          status (or (get parsed "status") (get parsed "http_status"))]
+      (and (not (contains? #{401 402 403} status))
+           (not (contains? #{"payment-required" "unauthorized" "forbidden" "spend-dac-denied"} err-code))
+           (or (= 404 status)
+               (and (nil? status)
+                    (or (true? (get parsed "not_found"))
+                        (contains? #{"missing-artifact" "pointer-not-found" "artifact-not-found"
+                                     "not-found" "not_found" "blob-not-found"}
+                                   err-code)
+                        (= "artifact-missing-on-replicas" diag-reason))))))
+    (let [combined (str/lower-case (str out " " err))]
+      (and (not (str/includes? combined "http 401"))
+           (not (str/includes? combined "http 402"))
+           (not (str/includes? combined "http 403"))
+           (not (str/includes? combined "payment-required"))
+           (not (str/includes? combined "spend-dac-denied"))
+           (or (str/includes? combined "pointer-not-found")
+               (str/includes? combined "artifact-not-found")
+               (str/includes? combined "http 404"))))))
 
 (defn- exec-process-with-timeout!
   "Executes `cmd` via `ProcessBuilder` with a bounded `timeout-ms`, draining stdout and
@@ -193,6 +197,7 @@
        :err @err-fut}
       (do
         (.destroyForcibly proc)
+        (try (.waitFor proc 1000 TimeUnit/MILLISECONDS) (catch Exception _ nil))
         (future-cancel out-fut)
         (future-cancel err-fut)
         (throw (ex-info (str "Storage RPC artifact-get timed out after " timeout-ms " ms for " label " at " path)

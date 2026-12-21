@@ -7156,10 +7156,11 @@
             provider (active-browser-key-provider node)
             st (or (:light-state node) {})
             next-seq (inc (long (or (:backup-seq st) 0)))
+            sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
             relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))
             prep (backup/prepare-encrypted-backup-unsigned {:key-provider provider
                                                             :state st
-                                                            :subnet-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
+                                                            :subnet-id sub-id
                                                             :slot (or (:slot opts) backup/default-backup-slot)
                                                             :seq next-seq
                                                             :node-role :browser
@@ -7169,8 +7170,13 @@
             (record-browser-backup-diag! na (:error err) {:stage "backup-pack"})
             (js/Promise.resolve (clj->js (errors/canonical-error->wire err))))
           (let [fetch-fn (gobj/get js/globalThis "fetch")
-                own-pk (kp/public-key provider)]
-            (if-not (fn? fetch-fn)
+                auth-ctx (resolve-browser-read-auth-context na provider)
+                own-pk (or (:pk auth-ctx) (kp/public-key provider))
+                rpc-sk (:sk auth-ctx)
+                can-rpc? (and (string? own-pk)
+                              (not (str/blank? own-pk))
+                              (some? rpc-sk))]
+            (if-not (or can-rpc? (fn? fetch-fn))
               (do
                 (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :error "fetch-unavailable"})
                 (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob"})))))
@@ -7183,65 +7189,114 @@
                                  (clj->js (errors/canonical-error->wire err)))
                                (let [blob (:blob packed)
                                      ptr (:pointer packed)
-                                     blob-url (str relay-base "/artifact/v1/blob")
-                                     ptr-url (str relay-base "/artifact/v1/pointer")
-                                     blob-ts (.now js/Date)
-                                     blob-auth-bytes (core-infra/http-blob-auth-signing-bytes (:blob/cid blob) blob-ts)]
-                                 (-> (js/Promise.resolve (kp/sign-async provider blob-auth-bytes))
-                                     (.then (fn [blob-sig]
-                                              (if (or (nil? blob-sig)
-                                                      (and (map? blob-sig) (false? (:ok? blob-sig)))
-                                                      (not (fressian/bytes? blob-sig)))
-                                                (let [err-kw (or (when (and (map? blob-sig) (keyword? (:error blob-sig)))
-                                                                   (:error blob-sig))
-                                                                 :storage-publish-failed)
-                                                      err (errors/canonical-error err-kw {:stage "blob-auth"})]
-                                                  (record-browser-backup-diag! na :backup-publish-failed {:stage :blob-auth :error (name err-kw)})
-                                                  (clj->js (errors/canonical-error->wire err)))
-                                                (let [auth-hdrs (core-infra/format-http-blob-auth-headers own-pk blob-ts blob-sig)
-                                                      blob-headers (js-obj "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
-                                                                           "X-Bitecho-Blob-Cid" (:blob/cid blob)
-                                                                           "X-Bitecho-Pubkey" (get auth-hdrs "X-Bitecho-Pubkey")
-                                                                           "X-Bitecho-Blob-Ts" (get auth-hdrs "X-Bitecho-Blob-Ts")
-                                                                           "X-Bitecho-Blob-Sig" (get auth-hdrs "X-Bitecho-Blob-Sig"))
-                                                      blob-init (js-obj "method" "POST" "headers" blob-headers "body" (:blob/bytes blob))]
-                                                  (-> (fetch-fn blob-url blob-init)
-                                                      (.then (fn [resp]
-                                                               (let [ok? (boolean (gobj/get resp "ok"))
-                                                                     status (gobj/get resp "status")]
-                                                                 (if-not ok?
-                                                                   (do
-                                                                     (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :status status})
-                                                                     (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob" :status status}))))
-                                                                   (let [ptr-body (.stringify js/JSON
-                                                                                              (js-obj "subnet" (:pointer/subnet ptr)
-                                                                                                      "path" (:pointer/path ptr)
-                                                                                                      "authority" (:pointer/authority ptr)
-                                                                                                      "seq" (:pointer/seq ptr)
-                                                                                                      "leader_term" (:pointer/leader-term ptr)
-                                                                                                      "target" (:pointer/target ptr)
-                                                                                                      "proof" (js-obj "type" "self")
-                                                                                                      "sig" (:pointer/sig ptr)))
-                                                                         ptr-headers (js-obj "Content-Type" "application/json; charset=utf-8"
-                                                                                             "X-Bitecho-Pubkey" own-pk)
-                                                                         ptr-init (js-obj "method" "POST" "headers" ptr-headers "body" ptr-body)]
-                                                                     (-> (fetch-fn ptr-url ptr-init)
-                                                                         (.then (fn [p-resp]
-                                                                                  (let [p-ok? (boolean (gobj/get p-resp "ok"))
-                                                                                        p-status (gobj/get p-resp "status")]
-                                                                                    (if-not p-ok?
-                                                                                      (do
-                                                                                        (record-browser-backup-diag! na :backup-publish-failed {:stage :pointer :status p-status})
-                                                                                        (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "pointer" :status p-status}))))
-                                                                                      (do
-                                                                                        (swap! na update :light-state assoc
-                                                                                               :backup-seq next-seq
-                                                                                               :backup-last-cid (:cid packed)
-                                                                                               :backup-path (:path packed))
-                                                                                        (clj->js {"ok" true
-                                                                                                  "seq" next-seq
-                                                                                                  "cid" (:cid packed)
-                                                                                                  "path" (:path packed)})))))))))))))))))))))))
+                                     finish-ok! (fn [transport]
+                                                  (swap! na update :light-state assoc
+                                                         :backup-seq next-seq
+                                                         :backup-last-cid (:cid packed)
+                                                         :backup-path (:path packed))
+                                                  (clj->js (cond-> {"ok" true
+                                                                    "seq" next-seq
+                                                                    "cid" (:cid packed)
+                                                                    "path" (:path packed)}
+                                                             transport (assoc "transport" (name transport)))))
+                                     legacy-backup!
+                                     (fn [fallback-reason]
+                                       (record-browser-backup-diag! na :backup-put-legacy-http-fallback
+                                                                    {:reason fallback-reason})
+                                       (if-not (fn? fetch-fn)
+                                         (do
+                                           (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :error "fetch-unavailable"})
+                                           (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob"})))))
+                                         (let [blob-url (str relay-base "/artifact/v1/blob")
+                                               ptr-url (str relay-base "/artifact/v1/pointer")
+                                               blob-ts (.now js/Date)
+                                               blob-auth-bytes (core-infra/http-blob-auth-signing-bytes (:blob/cid blob) blob-ts)]
+                                           (-> (js/Promise.resolve (kp/sign-async provider blob-auth-bytes))
+                                               (.then (fn [blob-sig]
+                                                        (if (or (nil? blob-sig)
+                                                                (and (map? blob-sig) (false? (:ok? blob-sig)))
+                                                                (not (fressian/bytes? blob-sig)))
+                                                          (let [err-kw (or (when (and (map? blob-sig) (keyword? (:error blob-sig)))
+                                                                             (:error blob-sig))
+                                                                           :storage-publish-failed)
+                                                                err (errors/canonical-error err-kw {:stage "blob-auth"})]
+                                                            (record-browser-backup-diag! na :backup-publish-failed {:stage :blob-auth :error (name err-kw)})
+                                                            (clj->js (errors/canonical-error->wire err)))
+                                                          (let [auth-hdrs (core-infra/format-http-blob-auth-headers own-pk blob-ts blob-sig)
+                                                                blob-headers (js-obj "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
+                                                                                     "X-Bitecho-Blob-Cid" (:blob/cid blob)
+                                                                                     "X-Bitecho-Pubkey" (get auth-hdrs "X-Bitecho-Pubkey")
+                                                                                     "X-Bitecho-Blob-Ts" (get auth-hdrs "X-Bitecho-Blob-Ts")
+                                                                                     "X-Bitecho-Blob-Sig" (get auth-hdrs "X-Bitecho-Blob-Sig"))
+                                                                blob-init (js-obj "method" "POST" "headers" blob-headers "body" (:blob/bytes blob))]
+                                                            (-> (fetch-fn blob-url blob-init)
+                                                                (.then (fn [resp]
+                                                                         (let [ok? (boolean (gobj/get resp "ok"))
+                                                                               status (gobj/get resp "status")]
+                                                                           (if-not ok?
+                                                                             (do
+                                                                               (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :status status})
+                                                                               (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob" :status status}))))
+                                                                             (let [ptr-body (.stringify js/JSON
+                                                                                                        (js-obj "subnet" (:pointer/subnet ptr)
+                                                                                                                "path" (:pointer/path ptr)
+                                                                                                                "authority" (:pointer/authority ptr)
+                                                                                                                "seq" (:pointer/seq ptr)
+                                                                                                                "leader_term" (:pointer/leader-term ptr)
+                                                                                                                "target" (:pointer/target ptr)
+                                                                                                                "proof" (js-obj "type" "self")
+                                                                                                                "sig" (:pointer/sig ptr)))
+                                                                                   ptr-headers (js-obj "Content-Type" "application/json; charset=utf-8"
+                                                                                                       "X-Bitecho-Pubkey" own-pk)
+                                                                                   ptr-init (js-obj "method" "POST" "headers" ptr-headers "body" ptr-body)]
+                                                                               (-> (fetch-fn ptr-url ptr-init)
+                                                                                   (.then (fn [p-resp]
+                                                                                            (let [p-ok? (boolean (gobj/get p-resp "ok"))
+                                                                                                  p-status (gobj/get p-resp "status")]
+                                                                                              (if-not p-ok?
+                                                                                                (do
+                                                                                                  (record-browser-backup-diag! na :backup-publish-failed {:stage :pointer :status p-status})
+                                                                                                  (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "pointer" :status p-status}))))
+                                                                                                (finish-ok! nil))))))))))))))))))))]
+                                 (if can-rpc?
+                                   (js/Promise.
+                                    (fn [resolve reject]
+                                      (ln-shared/storage-rpc-put-artifact!
+                                       nil
+                                       {:blob blob
+                                        :pointer ptr
+                                        :subnet (or (:pointer/subnet ptr) sub-id)
+                                        :voucher (or (:voucher opts) (:voucher_id opts))
+                                        :spend-dac-id (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))}
+                                       {:pubkey-hex own-pk
+                                        :privkey-bytes rpc-sk
+                                        :relay-url relay-base
+                                        :relay-only? true
+                                        :wire-available? false
+                                        :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
+                                       {:send-http-rpc! browser-http-rpc-sender!}
+                                       (fn [rpc-res]
+                                         (cond
+                                           (:ok? rpc-res)
+                                           (resolve (finish-ok! (:transport rpc-res)))
+
+                                           (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                                           (let [stage (or (:stage rpc-res) :storage-rpc)
+                                                 status (or (:status rpc-res) 402)
+                                                 eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
+                                                 err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
+                                             (record-browser-backup-diag! na :backup-publish-failed
+                                                                          {:stage stage
+                                                                           :status status
+                                                                           :error (when eff-rpc-err (name eff-rpc-err))})
+                                             (resolve (clj->js (cond-> (errors/canonical-error->wire err)
+                                                                 eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
+
+                                           :else
+                                           (-> (legacy-backup! (name (or (:error rpc-res) :storage-rpc-transport-error)))
+                                               (.then resolve)
+                                               (.catch reject)))))))
+                                   (legacy-backup! "missing-signing-credentials")))))))
                   (.catch (fn [e]
                             (let [msg (or (when e (gobj/get e "message")) (str e))]
                               (record-browser-backup-diag! na :backup-publish-failed {:stage :network :error msg})

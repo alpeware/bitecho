@@ -159,7 +159,9 @@
          (is (and (map? @cb-arg)
                   (false? (:ok? @cb-arg))
                   (= 403 (:status @cb-arg)))
-             "F2 (CLJS): replicate-published-pointer-async! must pass {:ok? false :status 403} to callback instead of swallowing 403 with 0-arg (cb)")))))
+             "F2 (CLJS): replicate-published-pointer-async! must pass {:ok? false :status 403} to callback instead of swallowing 403 with 0-arg (cb)")
+         (is (= 1 (get-in @st-atom [:diagnostics :capability-publish-legacy-http-fallback]))
+             "Rule 5 (Prism L1/L2): missing signing credentials fallback to legacy-replicate! must emit counted :capability-publish-legacy-http-fallback diagnostic")))))
 
 #?(:cljs
    (deftest fix-capability-publish-storage-rpc-put-test
@@ -228,7 +230,36 @@
          (is (= 0 @raw-http-calls) "must NOT fall back to legacy HTTP on HTTP 402 enforcement error")
          (is (false? (:ok? @cb-arg)))
          (is (= 402 (:status @cb-arg)))
-         (is (= 1 (get-in @st-atom [:diagnostics :remote-pointer-publish-failed])))))))
+         (is (= 1 (get-in @st-atom [:diagnostics :remote-pointer-publish-failed])))))
+
+     (testing "Rule 5 (Prism L1/L2): non-enforce Storage RPC transport error fallback emits counted :capability-publish-legacy-http-fallback diagnostic"
+       (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc-fallback")
+             pub-res (-> (light-core/handle-command state
+                                                    {"cmd" "capability-publish"
+                                                     "subnet_id" "bitecho.org/lab-01"
+                                                     "capability_id" "cap-rpc-fb"
+                                                     "capability_type" "storage/blob-pinning"
+                                                     "price_echo" 10
+                                                     "burn_floor" 1
+                                                     "seq" 1}
+                                                    privkey)
+                         (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey}))
+             st-atom (atom (:state pub-res))
+             raw-http-calls (atom 0)
+             cb-arg (atom ::not-called)]
+         (with-redefs [ln-shared/storage-rpc-put-artifact!
+                       (fn [_sa _payload _opts _io on-done]
+                         (on-done {:ok? false :error :http-rpc-transport-error}))
+                       node-main/http-post-bytes-detailed!
+                       (fn [_url _body _headers _timeout cb]
+                         (swap! raw-http-calls inc)
+                         (cb {:status 200 :body "ok"}))]
+           (node-main/replicate-published-pointer-async!
+            st-atom "capability-publish" pub-res "https://ns1.bitecho.org"
+            (fn [outcome] (reset! cb-arg outcome))))
+         (is (= 2 @raw-http-calls) "non-enforce transport error falls back to legacy blob+pointer HTTP")
+         (is (true? (:ok? @cb-arg)))
+         (is (= 1 (get-in @st-atom [:diagnostics :capability-publish-legacy-http-fallback])))))))
 
 ;; =============================================================================
 ;; Rule 1 Generative Invariants (F1 Monotonic Pending Seq, Wave 2 #1/#8 Outcomes, F2 ACL)

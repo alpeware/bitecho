@@ -473,6 +473,43 @@
                           (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :prism "plans/tracker/actors/prism.edn"
                                                          {:fetch-artifact-fn fetch-fn :now-ms 1797350000100}))))))
 
+       (testing "Axiom M1: valid JSON non-404 status never overridden by raw out/err substring matching; raw fallback only on non-JSON"
+         (let [json-500-with-404-stderr (fn [& _cmd]
+                                          {:exit 1
+                                           :out "{\"ok\":false,\"status\":500,\"error\":\"internal-error\"}"
+                                           :err "debug: pointer-not-found http 404"})
+               fetch-500 (tracker-fold/make-storage-rpc-fetch-fn
+                          {:bundle "dist/bitecho-light-node.cjs"
+                           :state-dir "/tmp/fake-state"
+                           :subnet "bitecho.org/dev"
+                           :sh-fn json-500-with-404-stderr})
+               non-json-404 (fn [& _cmd]
+                              {:exit 1 :out "not-json" :err "ERROR: pointer-not-found"})
+               fetch-non-json-404 (tracker-fold/make-storage-rpc-fetch-fn
+                                   {:bundle "dist/bitecho-light-node.cjs"
+                                    :state-dir "/tmp/fake-state"
+                                    :subnet "bitecho.org/dev"
+                                    :sh-fn non-json-404})
+               non-json-402 (fn [& _cmd]
+                              {:exit 1 :out "not-json" :err "HTTP 402 payment-required pointer-not-found"})
+               fetch-non-json-402 (tracker-fold/make-storage-rpc-fetch-fn
+                                   {:bundle "dist/bitecho-light-node.cjs"
+                                    :state-dir "/tmp/fake-state"
+                                    :subnet "bitecho.org/dev"
+                                    :sh-fn non-json-402})]
+           (is (thrown? clojure.lang.ExceptionInfo
+                        (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :prism "plans/tracker/actors/prism.edn"
+                                                       {:fetch-artifact-fn fetch-500 :now-ms 1797350000100}))
+               "parsed JSON status 500 must fail closed even if stderr contains pointer-not-found / http 404")
+           (is (= {:actor :prism :optional-absent? true}
+                  (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :prism "plans/tracker/actors/prism.edn"
+                                                 {:fetch-artifact-fn fetch-non-json-404 :now-ms 1797350000100}))
+               "unparseable non-JSON output with pointer-not-found falls back to FileNotFoundException")
+           (is (thrown? clojure.lang.ExceptionInfo
+                        (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :prism "plans/tracker/actors/prism.edn"
+                                                       {:fetch-artifact-fn fetch-non-json-402 :now-ms 1797350000100}))
+               "unparseable non-JSON output mentioning HTTP 402 / payment-required must stay fail-closed")))
+
        (testing "Axiom M2: bounded subprocess timeout fails closed loudly instead of hanging indefinitely"
          (let [hang-sh (fn [& _cmd] (Thread/sleep 2000) {:exit 0 :out "{}" :err ""})
                fetch-fn (tracker-fold/make-storage-rpc-fetch-fn

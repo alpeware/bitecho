@@ -6,11 +6,16 @@
             [bitecho.fressian :as fressian]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing #?(:cljs async)]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?(:clj [bitecho.shell.light-node :as shell-light])))
+            #?(:clj [bitecho.light-node.core :as light-core])
+            #?(:clj [bitecho.shell.light-node :as shell-light])
+            #?(:clj [clojure.edn :as edn])
+            #?(:clj [clojure.java.io :as io])
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [goog.object :as gobj])))
 
 (deftest storage-rpc-payment-or-enforce-error-classification-test
   (testing "classifies HTTP 400/402/403/409/413/422 and enforcement/semantic errors as fail-closed"
@@ -273,3 +278,132 @@
            (is (= 1 @legacy-blob))
            (is (= 1 @legacy-ptr))
            (is (= 8 (get-in res [:state :backup-seq]))))))))
+
+#?(:clj
+   (deftest fix-bitecho-deps-resources-classpath-test
+     (testing "FIX-BITECHO-DEPS-RESOURCES-CLASSPATH: deps.edn top-level :paths includes resources and trusted-root-anchors.edn is on classpath"
+       (let [deps-map (edn/read-string (slurp "deps.edn"))]
+         (is (some #(= "resources" %) (:paths deps-map))
+             "deps.edn top-level :paths must include \"resources\" for :local/root consumers")
+         (is (some? (io/resource "trusted-root-anchors.edn"))
+             "resources/trusted-root-anchors.edn must be resolvable via clojure.java.io/resource")))))
+
+#?(:clj
+   (deftest jvm-replicate-published-pointer-storage-rpc-test
+     (let [seed (byte-array (map unchecked-byte (range 32)))
+           provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+           pubkey (kp/public-key provider)
+           init-state (light-core/init-light-state {:pubkey pubkey}
+                                                   {:subnet-id "bitecho.org/lab-01"
+                                                    :subscribed-subnets #{"bitecho.org/lab-01"}
+                                                    :epoch 10})
+           pub-res (-> (light-core/handle-command init-state
+                                                  {"cmd" "capability-publish"
+                                                   "subnet_id" "bitecho.org/lab-01"
+                                                   "capability_id" "cap-jvm-rpc"
+                                                   "capability_type" "storage/blob-pinning"
+                                                   "price_echo" 10
+                                                   "burn_floor" 1
+                                                   "seq" 1}
+                                                  seed)
+                       (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes seed}))]
+       (testing "FIX-JVM-REPLICATE-PUBLISHED-POINTER-STORAGE-RPC: routes capability-publish through signed storage-rpc-put-artifact!"
+         (let [st-atom (atom (:state pub-res))
+               rpc-calls (atom [])
+               res (with-redefs [ln-shared/storage-rpc-put-artifact!
+                                 (fn [_sa payload opts _io on-done]
+                                   (swap! rpc-calls conj {:payload payload :opts opts})
+                                   (on-done {:ok? true :storage-rpc? true :transport :http}))]
+                     (shell-light/replicate-published-pointer!
+                      st-atom "capability-publish" pub-res "https://ns1.bitecho.org"))]
+           (is (= 1 (count @rpc-calls)) "must invoke storage-rpc-put-artifact! once")
+           (is (true? (:ok? res)))
+           (is (true? (:storage-rpc? res)))
+           (is (= :http (:transport res)))
+           (is (= 200 (:status res)))
+           (is (= :publish-pointer (:stage res)))
+           (is (nil? (get-in @st-atom [:diagnostics :capability-publish-legacy-http-fallback])))))
+
+       (testing "FIX-JVM-REPLICATE-PUBLISHED-POINTER-STORAGE-RPC: HTTP 402 enforcement error fails closed loudly without legacy HTTP fallback"
+         (let [st-atom (atom (:state pub-res))
+               res (with-redefs [ln-shared/storage-rpc-put-artifact!
+                                 (fn [_sa _payload _opts _io on-done]
+                                   (on-done {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))]
+                     (shell-light/replicate-published-pointer!
+                      st-atom "capability-publish" pub-res "https://ns1.bitecho.org"))]
+           (is (false? (:ok? res)))
+           (is (= 402 (:status res)))
+           (is (= "payment-required" (:error res)))
+           (is (= 1 (get-in @st-atom [:diagnostics :remote-pointer-publish-failed])))
+           (is (nil? (get-in @st-atom [:diagnostics :capability-publish-legacy-http-fallback]))))))))
+
+#?(:cljs
+   (deftest browser-backup-put-storage-rpc-test
+     (async done
+            (let [seed (js/Uint8Array. (clj->js (vec (range 32))))
+                  provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+                  pub-hex (kp/public-key provider)
+                  pet-pk (apply str (repeat 64 "c"))
+                  na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                            :key-provider provider
+                            :identity {:pubkey-hex pub-hex
+                                       :privkey-bytes seed
+                                       :key-provider provider}
+                            :light-state {:pubkey pub-hex
+                                          :subnet-id "bitecho.org/infra"
+                                          :petnames (sorted-map "nexus" pet-pk)
+                                          :backup-seq 0
+                                          :diagnostics {}}})
+                  orig-na @browser-main/active-node-atom
+                  orig-fetch (gobj/get js/globalThis "fetch")
+                  orig-put ln-shared/storage-rpc-put-artifact!
+                  rpc-calls (atom [])
+                  raw-http-calls (atom 0)
+                  restore! (fn []
+                             (set! ln-shared/storage-rpc-put-artifact! orig-put)
+                             (if (some? orig-fetch)
+                               (gobj/set js/globalThis "fetch" orig-fetch)
+                               (js-delete js/globalThis "fetch"))
+                             (reset! browser-main/active-node-atom orig-na))]
+              (reset! browser-main/active-node-atom na)
+              (gobj/set js/globalThis "fetch"
+                        (fn [url _init]
+                          (swap! raw-http-calls inc)
+                          (js/Promise.resolve #js {:ok false :status 500 :url (str url)})))
+              (set! ln-shared/storage-rpc-put-artifact!
+                    (fn [_sa payload opts _io on-done]
+                      (swap! rpc-calls conj {:payload payload :opts opts})
+                      (on-done {:ok? true :storage-rpc? true :transport :http})))
+              (-> (.backupPut browser-main/light-node-api
+                              #js {:subnetId "bitecho.org/infra" :relayUrl "https://ns1.bitecho.org/relay/v1"})
+                  (.then (fn [put-res-js]
+                           (let [put-res (js->clj put-res-js)]
+                             (is (true? (get put-res "ok")) (str "browser backupPut via Storage RPC must succeed: " (pr-str put-res)))
+                             (is (= 1 (get put-res "seq")))
+                             (is (= "http" (get put-res "transport")))
+                             (is (= 1 (count @rpc-calls)) "must invoke storage-rpc-put-artifact! once")
+                             (is (= 0 @raw-http-calls) "must NOT call raw HTTP /artifact/v1/blob on Storage RPC success")
+                             (is (= 1 (get-in @na [:light-state :backup-seq]))))
+                           ;; Now verify HTTP 402 enforcement error fails closed without raw HTTP fallback
+                           (set! ln-shared/storage-rpc-put-artifact!
+                                 (fn [_sa _payload _opts _io on-done]
+                                   (on-done {:ok? false
+                                             :status 402
+                                             :stage :blob-put-chunk
+                                             :error :http-rpc-non-2xx
+                                             :rpc-error :payment-required})))
+                           (.backupPut browser-main/light-node-api
+                                       #js {:subnetId "bitecho.org/infra" :relayUrl "https://ns1.bitecho.org/relay/v1"})))
+                  (.then (fn [err-res-js]
+                           (let [err-res (js->clj err-res-js)]
+                             (is (false? (get err-res "ok")) (str "browser backupPut must fail closed on 402: " (pr-str err-res)))
+                             (is (= "storage-publish-failed" (get err-res "error")))
+                             (is (= "payment-required" (get err-res "rpc_error")))
+                             (is (= 0 @raw-http-calls) "must NOT fall back to raw HTTP /artifact/v1/blob on HTTP 402")
+                             (is (= 1 (get-in @na [:light-state :backup-seq])) "backup-seq must not advance on 402")
+                             (is (= 1 (get-in @na [:light-state :diagnostics :backup-publish-failed]))))))
+                  (.catch (fn [err]
+                            (is false (str "Unexpected error in browser-backup-put-storage-rpc-test: " err))))
+                  (.finally (fn []
+                              (restore!)
+                              (done))))))))
