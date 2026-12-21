@@ -16,6 +16,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.transport.rpc :as rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
             #?(:clj [bitecho.shell.light-node :as jvm-shell]
@@ -482,12 +483,17 @@
         (is (true? (get-in @out-ok [:response "ok"])))
         (is (= 5 (get-in @out-ok [:response "seq"])))))
 
-    (testing "L1: vcs fetch enforces max-checkout-bytes BEFORE caching oversized/over-budget entry blobs to disk"
+    (testing "L1 + Carried L2/M1: vcs fetch enforces max-checkout-bytes across tree-blob + entries BEFORE caching and passes per-blob fetch bound"
       (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+            tree-bytes (:blob/bytes (:tree-blob built))
+            tree-sz (fressian/count-bytes tree-bytes)
+            cap-with-a (+ tree-sz (fressian/count-bytes file-a) 5)
             disk-cache (atom {})
-            remote {t-cid (:blob/bytes (:tree-blob built))
+            seen-bounds (atom [])
+            remote {t-cid tree-bytes
                     blob-a-cid file-a
                     blob-b-cid file-b}
+            out-tree-cap (atom nil)
             out-cap (atom nil)
             io-cap {:read-cache-blob! (fn [cid]
                                         (if-let [bs (get @disk-cache cid)]
@@ -496,19 +502,65 @@
                     :write-cache-blob! (fn [cid bs]
                                          (swap! disk-cache assoc cid bs)
                                          {:ok? true})
-                    :fetch-remote-blob! (fn [_urls cid _sub cb]
-                                          (if-let [bs (get remote cid)]
-                                            (cb {:ok? true :bytes bs})
-                                            (cb {:ok? false :error-kw :vcs-missing-blob})))}]
+                    :fetch-remote-blob-bounded! (fn [_urls cid _sub max-b cb]
+                                                  (swap! seen-bounds conj [cid max-b])
+                                                  (if-let [bs (get remote cid)]
+                                                    (if (and max-b (> (fressian/count-bytes bs) (long max-b)))
+                                                      (cb {:ok? false :error-kw :vcs-checkout-too-large
+                                                           :detail {:cid cid :bytes (fressian/count-bytes bs) :max-bytes max-b}})
+                                                      (cb {:ok? true :bytes bs}))
+                                                    (cb {:ok? false :error-kw :vcs-missing-blob})))}]
         (ln-shared/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" 20}
+         sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1"
+         io-cap
+         #(reset! out-tree-cap %))
+        (is (false? (get-in @out-tree-cap [:response "ok"])))
+        (is (= "vcs-checkout-too-large" (get-in @out-tree-cap [:response "error"])))
+        (is (false? (contains? @disk-cache t-cid))
+            "Tree blob itself exceeding max-checkout-bytes MUST fail closed BEFORE disk caching")
+
+        (ln-shared/execute-vcs-async!
+         {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" cap-with-a}
          sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1"
          io-cap
          #(reset! out-cap %))
         (is (false? (get-in @out-cap [:response "ok"])))
         (is (= "vcs-checkout-too-large" (get-in @out-cap [:response "error"])))
+        (is (true? (contains? @disk-cache blob-a-cid)))
         (is (false? (contains? @disk-cache blob-b-cid))
-            "Blob exceeding remaining aggregate max-checkout-bytes MUST NOT be persisted to disk cache")))
+            "Blob exceeding remaining aggregate max-checkout-bytes (including tree-blob) MUST NOT be persisted to disk cache")
+        (is (= [blob-b-cid (- cap-with-a tree-sz (fressian/count-bytes file-a))] (last @seen-bounds)))))
+
+    (testing "Carried M1: storage-rpc-get-blob! aborts multi-chunk stream fail-closed before fetching extra slices when :max-bytes exceeded"
+      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+            slices-requested (atom 0)
+            res (atom nil)
+            chunk0 (fressian/utf8->bytes "0123456789abcdef")
+            fake-cid (vcs-patch/blob-cid (fressian/utf8->bytes "0123456789abcdef0123456789abcdef"))
+            io-rpc {:send-http-rpc!
+                    (fn [_ep _wb req cb]
+                      (swap! slices-requested inc)
+                      (cb {:ok? true
+                           :rpc-res (rpc/make-rpc-res
+                                     (:req-id req)
+                                     true
+                                     {:bytes chunk0
+                                      :total-bytes 4096}
+                                     nil)}))}]
+        (ln-shared/storage-rpc-get-blob!
+         sa
+         {:cid fake-cid :subnet "bitecho.org/dev" :max-bytes 64}
+         {:pubkey-hex (:pubkey-hex ident)
+          :privkey-bytes (:privkey-bytes ident)
+          :relay-url "https://relay.example/relay/v1"
+          :relay-only? true
+          :wire-available? false}
+         io-rpc
+         #(reset! res %))
+        (is (false? (:ok? @res)))
+        (is (= :vcs-checkout-too-large (:error @res)))
+        (is (= 1 @slices-requested) "Stream must abort on first chunk instead of downloading further slices")))
 
     (testing "L2: remote --path pointer write without signing privkey-bytes fails closed instead of deriving predictable keypair"
       (let [st (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})
@@ -525,3 +577,27 @@
         (is (false? (:ok? prep)))
         (is (= "vcs-missing-signing-key" (get-in prep [:response "error"])))
         (is (pos? (get-in prep [:state :diagnostics :vcs-missing-signing-key] 0)))))))
+
+#?(:cljs
+   (deftest test-bip052-phase-a-node-nofollow-zero-fallback
+     (let [fs (js/require "node:fs")
+           os (js/require "node:os")
+           npath (js/require "node:path")
+           tmp-root (.mkdtempSync fs (.join npath (.tmpdir os) "bitecho-vcs-nofo-"))
+           reg (.join npath tmp-root "real.txt")
+           sym (.join npath tmp-root "link.txt")]
+       (try
+         (.writeFileSync fs reg "hello-real\n")
+         (.symlinkSync fs reg sym)
+         (let [sym-res (node-main/read-node-regular-nofollow-bounded
+                        sym "link.txt" 1024 :vcs-file-too-large :vcs-invalid-source-dir
+                        {:force-zero-nofollow? true})
+               reg-res (node-main/read-node-regular-nofollow-bounded
+                        reg "real.txt" 1024 :vcs-file-too-large :vcs-invalid-source-dir
+                        {:force-zero-nofollow? true})]
+           (is (false? (:ok? sym-res)))
+           (is (= :vcs-symlink-not-supported (:error sym-res)))
+           (is (true? (:ok? reg-res)))
+           (is (= 11 (:size reg-res))))
+         (finally
+           (try (.rmSync fs tmp-root #js {:recursive true :force true}) (catch :default _ nil)))))))

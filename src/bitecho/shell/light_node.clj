@@ -538,7 +538,8 @@
    for `artifact-get --cid` / `storage-get` on local cache miss. When signing credentials
    are supplied in `rpc-opts`, prefers signed `:blob-get-chunk` storage RPC (wire-first
    with `/relay/v1/send` fallback) and falls back to legacy HTTP `GET /artifact/v1/blob/<cid>`
-   during the shadow soak window. Always verifies `data/compute-cid` against `cid`."
+   during the shadow soak window. Always verifies `data/compute-cid` against `cid`, and
+   enforces optional `:max-bytes` before full allocation or disk caching."
   ([state-dir state-atom relay-url cid]
    (fetch-and-hydrate-artifact-blob! state-dir state-atom relay-url cid nil))
   ([state-dir state-atom relay-url cid rpc-opts]
@@ -546,7 +547,8 @@
                 (or (relay/normalize-relay-base-url relay-url)
                     (str/replace (str/trim relay-url) #"/+$" "")))
          rpc-pk (or (:pubkey-hex rpc-opts) (:pubkey rpc-opts))
-         rpc-sk (:privkey-bytes rpc-opts)]
+         rpc-sk (:privkey-bytes rpc-opts)
+         max-b (when-let [mb (:max-bytes rpc-opts)] (long mb))]
      (if-not (and base (string? cid) (not (str/blank? cid)))
        {:ok? false :error "missing-artifact" :attempted (if base [base] [])}
        (let [rpc-hit (when (and (string? rpc-pk) (bytes? rpc-sk))
@@ -556,7 +558,8 @@
                           {:cid cid
                            :subnet (:subnet rpc-opts)
                            :voucher (:voucher rpc-opts)
-                           :spend-dac-id (:spend-dac-id rpc-opts)}
+                           :spend-dac-id (:spend-dac-id rpc-opts)
+                           :max-bytes max-b}
                           {:pubkey-hex rpc-pk
                            :privkey-bytes rpc-sk
                            :relay-url base
@@ -564,14 +567,35 @@
                            :wire-available? false}
                           {:send-http-rpc! jvm-http-rpc-sender!}
                           %)))]
-         (if (:ok? rpc-hit)
-           (let [^bytes bs (:bytes rpc-hit)
-                 blob (data/make-blob bs (or (:media-type rpc-hit) "application/octet-stream"))]
-             (when state-dir
-               (try (write-cache-blob! state-dir cid bs) (catch Exception _ nil)))
-             (when state-atom
-               (swap! state-atom assoc-in [:artifact-blobs cid] blob))
-             {:ok? true :cid cid :bytes bs :blob blob :source (str base "/relay/v1/send") :transport (:transport rpc-hit)})
+         (cond
+           (:ok? rpc-hit)
+           (let [^bytes bs (:bytes rpc-hit)]
+             (if (and max-b (> (alength bs) max-b))
+               {:ok? false :error "vcs-checkout-too-large" :error-kw :vcs-checkout-too-large
+                :bytes (alength bs) :max-bytes max-b :attempted [(str base "/relay/v1/send")]}
+               (let [blob (data/make-blob bs (or (:media-type rpc-hit) "application/octet-stream"))]
+                 (when state-dir
+                   (try (write-cache-blob! state-dir cid bs) (catch Exception _ nil)))
+                 (when state-atom
+                   (swap! state-atom assoc-in [:artifact-blobs cid] blob))
+                 {:ok? true :cid cid :bytes bs :blob blob :source (str base "/relay/v1/send") :transport (:transport rpc-hit)})))
+
+           (= :vcs-checkout-too-large (:error rpc-hit))
+           {:ok? false
+            :error "vcs-checkout-too-large"
+            :error-kw :vcs-checkout-too-large
+            :bytes (:bytes rpc-hit)
+            :max-bytes max-b
+            :attempted [(str base "/relay/v1/send")]}
+
+           (= :blob-cid-mismatch (:error rpc-hit))
+           {:ok? false
+            :error "blob-cid-mismatch"
+            :expected-cid cid
+            :actual-cid (:actual-cid rpc-hit)
+            :attempted [(str base "/relay/v1/send")]}
+
+           :else
            (try
              (let [sub-for-auth (or (:subnet rpc-opts) (when state-atom (:subnet-id @state-atom)))
                    blob-path (str "/artifact/v1/blob/" cid)
@@ -583,27 +607,52 @@
                             (.GET))
                    _ (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" blob-path sub-for-auth)
                    req (.build bldr)
-                   resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofByteArray))
+                   resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofInputStream))
                    status (.statusCode resp)]
-               (if (not= 200 status)
-                 {:ok? false :error "missing-artifact" :status status :attempted [url]}
-                 (let [^bytes bs (.body resp)
-                       actual-cid (data/compute-cid bs)]
-                   (if (not= actual-cid cid)
-                     (do
-                       (when state-atom
-                         (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0)))
+               (with-open [^java.io.InputStream is (.body resp)]
+                 (if (not= 200 status)
+                   {:ok? false :error "missing-artifact" :status status :attempted [url]}
+                   (let [cl-opt (.firstValueAsLong (.headers resp) "content-length")]
+                     (if (and max-b (.isPresent cl-opt) (> (.getAsLong cl-opt) max-b))
                        {:ok? false
-                        :error "blob-cid-mismatch"
-                        :expected-cid cid
-                        :actual-cid actual-cid
-                        :attempted [url]})
-                     (let [blob (data/make-blob bs)]
-                       (when state-dir
-                         (try (write-cache-blob! state-dir cid bs) (catch Exception _ nil)))
-                       (when state-atom
-                         (swap! state-atom assoc-in [:artifact-blobs cid] blob))
-                       {:ok? true :cid cid :bytes bs :blob blob :source url})))))
+                        :error "vcs-checkout-too-large"
+                        :error-kw :vcs-checkout-too-large
+                        :bytes (.getAsLong cl-opt)
+                        :max-bytes max-b
+                        :attempted [url]}
+                       (let [buf (byte-array (int (min 65536 (if max-b (max 1 (inc max-b)) 65536))))
+                             baos (ByteArrayOutputStream.)]
+                         (loop [total 0]
+                           (let [n (.read is buf)]
+                             (if (neg? n)
+                               (let [^bytes bs (.toByteArray baos)
+                                     actual-cid (data/compute-cid bs)]
+                                 (if (not= actual-cid cid)
+                                   (do
+                                     (when state-atom
+                                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0)))
+                                     {:ok? false
+                                      :error "blob-cid-mismatch"
+                                      :expected-cid cid
+                                      :actual-cid actual-cid
+                                      :attempted [url]})
+                                   (let [blob (data/make-blob bs)]
+                                     (when state-dir
+                                       (try (write-cache-blob! state-dir cid bs) (catch Exception _ nil)))
+                                     (when state-atom
+                                       (swap! state-atom assoc-in [:artifact-blobs cid] blob))
+                                     {:ok? true :cid cid :bytes bs :blob blob :source url})))
+                               (let [nt (+ total (long n))]
+                                 (if (and max-b (> nt max-b))
+                                   {:ok? false
+                                    :error "vcs-checkout-too-large"
+                                    :error-kw :vcs-checkout-too-large
+                                    :bytes nt
+                                    :max-bytes max-b
+                                    :attempted [url]}
+                                   (do
+                                     (.write baos buf 0 n)
+                                     (recur nt)))))))))))))
              (catch Exception e
                {:ok? false :error "missing-artifact" :detail (.getMessage e) :attempted [base]}))))))))
 
@@ -4339,6 +4388,30 @@
                (cond
                  (:ok? res)
                  (cb {:ok? true :bytes (:bytes res)})
+
+                 (= "blob-cid-mismatch" (:error res))
+                 (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
+                      :detail {:cid norm-cid :actual (:actual-cid res)}})
+
+                 :else
+                 (recur (rest rem))))))))
+     :fetch-remote-blob-bounded!
+     (fn [urls cid sub-id max-bytes cb]
+       (let [norm-cid (str/lower-case (str/trim (str cid)))
+             clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
+             eff-opts (cond-> (assoc rpc-opts :subnet sub-id)
+                        (some? max-bytes) (assoc :max-bytes (long max-bytes)))]
+         (loop [rem clean-urls]
+           (if (empty? rem)
+             (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
+             (let [res (fetch-and-hydrate-artifact-blob! state-dir state-atom (first rem) norm-cid eff-opts)]
+               (cond
+                 (:ok? res)
+                 (cb {:ok? true :bytes (:bytes res)})
+
+                 (= "vcs-checkout-too-large" (:error res))
+                 (cb {:ok? false :error-kw :vcs-checkout-too-large
+                      :detail {:cid norm-cid :bytes (:bytes res) :max-bytes max-bytes}})
 
                  (= "blob-cid-mismatch" (:error res))
                  (cb {:ok? false :error-kw :vcs-blob-hash-mismatch

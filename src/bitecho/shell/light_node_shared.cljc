@@ -2843,7 +2843,7 @@
    via `<= 192 KiB` `:blob-get-chunk` RPC slices (wire-first, `/relay/v1/send` fallback),
    reassembles the bytes, and verifies `SHA-256(bytes) == lowercase(cid)` fail-closed
    (Rule 5)."
-  [state-atom {:keys [cid subnet voucher spend-dac-id max-slices]} opts io on-done]
+  [state-atom {:keys [cid subnet voucher spend-dac-id max-slices max-bytes]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (fn [diag]
                        (when diag
@@ -2851,7 +2851,8 @@
                            (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
                          (when (fn? emit-diag!) (emit-diag! diag))))
         expected-cid (when (string? cid) (str/lower-case (str/trim cid)))
-        slice-limit (long (or max-slices 512))]
+        slice-limit (long (or max-slices 512))
+        max-b (when (some? max-bytes) (long max-bytes))]
     (if (or (nil? expected-cid) (str/blank? expected-cid))
       (on-done {:ok? false :error :invalid-cid})
       (letfn [(fetch-next! [offset chunks slices-seen last-transport last-mt]
@@ -2863,74 +2864,93 @@
                               :slices slices-seen}]
                     (record-diag! diag)
                     (on-done {:ok? false :error :blob-slice-limit-exceeded :diagnose diag}))
-                  (storage-rpc-blob-get-chunk!
-                   state-atom
-                   {:cid expected-cid
-                    :offset offset
-                    :length rpc/max-blob-chunk-bytes
-                    :subnet subnet
-                    :voucher voucher
-                    :spend-dac-id spend-dac-id}
-                   opts
-                   io
-                   (fn [res]
-                     (if-not (:ok? res)
-                       (on-done res)
-                       (let [data (:data res)
-                             chunk-bytes (:bytes data)
-                             chunk-len (if chunk-bytes (byte-len chunk-bytes) 0)
-                             total-bytes (long (or (:total-bytes data)
-                                                   (+ offset chunk-len)))
-                             next-offset (+ offset chunk-len)
-                             next-chunks (if (pos? chunk-len) (conj chunks chunk-bytes) chunks)
-                             transport (or (:transport res) last-transport)
-                             next-mt (rpc/merge-chunk-media-type last-mt data)]
-                         (cond
-                           (> chunk-len rpc/max-blob-chunk-bytes)
-                           (let [diag {:effect :diagnose
-                                       :type :diagnose
-                                       :reason :blob-slice-exceeds-mtu
-                                       :cid expected-cid
-                                       :offset offset
-                                       :slice-bytes chunk-len
-                                       :max-bytes rpc/max-blob-chunk-bytes}]
-                             (record-diag! diag)
-                             (on-done {:ok? false :error :blob-slice-exceeds-mtu :diagnose diag}))
-
-                           (and (< next-offset total-bytes) (zero? chunk-len))
-                           (let [diag {:effect :diagnose
-                                       :type :diagnose
-                                       :reason :blob-slice-stalled
-                                       :cid expected-cid
-                                       :offset offset
-                                       :total-bytes total-bytes}]
-                             (record-diag! diag)
-                             (on-done {:ok? false :error :blob-slice-stalled :diagnose diag}))
-
-                           (< next-offset total-bytes)
-                           (fetch-next! next-offset next-chunks (inc slices-seen) transport next-mt)
-
-                           :else
-                           (let [assembled (concat-byte-chunks next-chunks)
-                                 actual-cid (crypto/sha256-hex assembled)]
-                             (if (= actual-cid expected-cid)
-                               (on-done {:ok? true
+                  (let [req-len (if max-b
+                                  (long (max 1 (min rpc/max-blob-chunk-bytes (inc (- max-b offset)))))
+                                  rpc/max-blob-chunk-bytes)]
+                    (storage-rpc-blob-get-chunk!
+                     state-atom
+                     {:cid expected-cid
+                      :offset offset
+                      :length req-len
+                      :subnet subnet
+                      :voucher voucher
+                      :spend-dac-id spend-dac-id}
+                     opts
+                     io
+                     (fn [res]
+                       (if-not (:ok? res)
+                         (on-done res)
+                         (let [data (:data res)
+                               chunk-bytes (:bytes data)
+                               chunk-len (if chunk-bytes (byte-len chunk-bytes) 0)
+                               total-bytes (long (or (:total-bytes data)
+                                                     (+ offset chunk-len)))
+                               next-offset (+ offset chunk-len)
+                               transport (or (:transport res) last-transport)
+                               next-mt (rpc/merge-chunk-media-type last-mt data)]
+                           (cond
+                             (> chunk-len rpc/max-blob-chunk-bytes)
+                             (let [diag {:effect :diagnose
+                                         :type :diagnose
+                                         :reason :blob-slice-exceeds-mtu
                                          :cid expected-cid
-                                         :bytes assembled
-                                         :media-type next-mt
-                                         :size-bytes (byte-len assembled)
-                                         :transport transport})
-                               (let [diag {:effect :diagnose
-                                           :type :diagnose
-                                           :reason :blob-cid-mismatch
-                                           :expected-cid expected-cid
-                                           :actual-cid actual-cid}]
-                                 (record-diag! diag)
-                                 (on-done {:ok? false
-                                           :error :blob-cid-mismatch
-                                           :expected-cid expected-cid
-                                           :actual-cid actual-cid
-                                           :diagnose diag})))))))))))]
+                                         :offset offset
+                                         :slice-bytes chunk-len
+                                         :max-bytes rpc/max-blob-chunk-bytes}]
+                               (record-diag! diag)
+                               (on-done {:ok? false :error :blob-slice-exceeds-mtu :diagnose diag}))
+
+                             (and max-b (or (> total-bytes max-b) (> next-offset max-b)))
+                             (let [obs-bytes (long (max total-bytes next-offset))
+                                   diag {:effect :diagnose
+                                         :type :diagnose
+                                         :reason :blob-exceeds-max-bytes
+                                         :cid expected-cid
+                                         :bytes obs-bytes
+                                         :max-bytes max-b}]
+                               (record-diag! diag)
+                               (on-done {:ok? false
+                                         :error :vcs-checkout-too-large
+                                         :bytes obs-bytes
+                                         :max-bytes max-b
+                                         :diagnose diag}))
+
+                             (and (< next-offset total-bytes) (zero? chunk-len))
+                             (let [diag {:effect :diagnose
+                                         :type :diagnose
+                                         :reason :blob-slice-stalled
+                                         :cid expected-cid
+                                         :offset offset
+                                         :total-bytes total-bytes}]
+                               (record-diag! diag)
+                               (on-done {:ok? false :error :blob-slice-stalled :diagnose diag}))
+
+                             (< next-offset total-bytes)
+                             (let [next-chunks (if (pos? chunk-len) (conj chunks chunk-bytes) chunks)]
+                               (fetch-next! next-offset next-chunks (inc slices-seen) transport next-mt))
+
+                             :else
+                             (let [next-chunks (if (pos? chunk-len) (conj chunks chunk-bytes) chunks)
+                                   assembled (concat-byte-chunks next-chunks)
+                                   actual-cid (crypto/sha256-hex assembled)]
+                               (if (= actual-cid expected-cid)
+                                 (on-done {:ok? true
+                                           :cid expected-cid
+                                           :bytes assembled
+                                           :media-type next-mt
+                                           :size-bytes (byte-len assembled)
+                                           :transport transport})
+                                 (let [diag {:effect :diagnose
+                                             :type :diagnose
+                                             :reason :blob-cid-mismatch
+                                             :expected-cid expected-cid
+                                             :actual-cid actual-cid}]
+                                   (record-diag! diag)
+                                   (on-done {:ok? false
+                                             :error :blob-cid-mismatch
+                                             :expected-cid expected-cid
+                                             :actual-cid actual-cid
+                                             :diagnose diag}))))))))))))]
         (fetch-next! 0 [] 0 nil nil)))))
 
 (defn storage-rpc-reassemble-chunk-manifest!
@@ -3926,42 +3946,46 @@
                       (if-not (and allow-remote?
                                    (not local-only?)
                                    (seq art-relay-urls)
-                                   (fn? (:fetch-remote-blob! vcs-io)))
+                                   (or (fn? (:fetch-remote-blob-bounded! vcs-io))
+                                       (fn? (:fetch-remote-blob! vcs-io))))
                         (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
-                        ((:fetch-remote-blob! vcs-io)
-                         art-relay-urls norm-cid sub-id
-                         (fn [fres]
-                           (let [bs (:bytes fres)]
-                             (cond
-                               (not (:ok? fres))
-                               (cb {:ok? false
-                                    :error-kw (or (:error-kw fres) :vcs-missing-blob)
-                                    :detail (merge {:cid norm-cid} (:detail fres))})
+                        (let [fetch-cb
+                              (fn [fres]
+                                (let [bs (:bytes fres)]
+                                  (cond
+                                    (not (:ok? fres))
+                                    (cb {:ok? false
+                                         :error-kw (or (:error-kw fres) :vcs-missing-blob)
+                                         :detail (merge {:cid norm-cid} (:detail fres))})
 
-                               (not= norm-cid (vcs-patch/blob-cid bs))
-                               (cb {:ok? false
-                                    :error-kw :vcs-blob-hash-mismatch
-                                    :detail {:cid norm-cid :actual (vcs-patch/blob-cid bs)}})
+                                    (not= norm-cid (vcs-patch/blob-cid bs))
+                                    (cb {:ok? false
+                                         :error-kw :vcs-blob-hash-mismatch
+                                         :detail {:cid norm-cid :actual (vcs-patch/blob-cid bs)}})
 
-                               (and max-bytes (> (fressian/count-bytes bs) (long max-bytes)))
-                               (cb {:ok? false
-                                    :error-kw :vcs-checkout-too-large
-                                    :detail {:cid norm-cid
-                                             :bytes (fressian/count-bytes bs)
-                                             :max-bytes (long max-bytes)}})
+                                    (and max-bytes (> (fressian/count-bytes bs) (long max-bytes)))
+                                    (cb {:ok? false
+                                         :error-kw :vcs-checkout-too-large
+                                         :detail {:cid norm-cid
+                                                  :bytes (fressian/count-bytes bs)
+                                                  :max-bytes (long max-bytes)}})
 
-                               :else
-                               (do
-                                 (when (and state-file (fn? (:write-cache-blob! vcs-io)))
-                                   (try ((:write-cache-blob! vcs-io) norm-cid bs)
-                                        (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                 (cb {:ok? true
-                                      :bytes bs
-                                      :source :fetched
-                                      :blobs (assoc blobs-map norm-cid bs)}))))))))))))
+                                    :else
+                                    (do
+                                      (when (and state-file (fn? (:write-cache-blob! vcs-io)))
+                                        (try ((:write-cache-blob! vcs-io) norm-cid bs)
+                                             (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                      (cb {:ok? true
+                                           :bytes bs
+                                           :source :fetched
+                                           :blobs (assoc blobs-map norm-cid bs)})))))]
+                          (if (fn? (:fetch-remote-blob-bounded! vcs-io))
+                            ((:fetch-remote-blob-bounded! vcs-io) art-relay-urls norm-cid sub-id max-bytes fetch-cb)
+                            ((:fetch-remote-blob! vcs-io) art-relay-urls norm-cid sub-id fetch-cb)))))))))
             ensure-cids!
-            (fn [init-blobs cid-items allow-remote? max-total-bytes cb]
+            (fn [init-blobs cid-items allow-remote? max-total-bytes init-bytes cb]
               (let [cap (long (or max-total-bytes vcs-checkout/default-max-checkout-bytes))
+                    start-bytes (long (or init-bytes 0))
                     norm-items (->> cid-items
                                     (map (fn [item]
                                            (if (map? item)
@@ -4002,7 +4026,7 @@
                                              (if (= :fetched (:source r)) (inc fetched-n) fetched-n)
                                              (if (= :cached (:source r)) (inc cached-n) cached-n)
                                              next-bytes)))))))))]
-                  (step norm-items init-blobs 0 0 0))))
+                  (step norm-items init-blobs 0 0 start-bytes))))
             persist-blobs-to-disk!
             (fn [blobs]
               (when (and state-file (fn? (:write-cache-blob! vcs-io)))
@@ -4108,9 +4132,11 @@
                   (proceed-prep! (get cmd-map "min_remote_seq")))))]
         (case op
           (:vcs/fetch :vcs/checkout :vcs/export-git)
-          (let [tcid (:tree-cid parsed)]
+          (let [tcid (:tree-cid parsed)
+                eff-cap (long (or (:max-checkout-bytes parsed) vcs-checkout/default-max-checkout-bytes))
+                tree-cap (long (min vcs-patch/default-max-file-bytes eff-cap))]
             (ensure-blob!
-             {} tcid true vcs-patch/default-max-file-bytes
+             {} tcid true tree-cap
              (fn [t-res]
                (if-not (:ok? t-res)
                  (finish-fail! (if (contains? #{:vcs-blob-hash-mismatch :vcs-checkout-too-large} (:error-kw t-res))
@@ -4125,14 +4151,14 @@
                                    (merge {:tree-cid tcid} (:detail tree-res))
                                    op-name)
                      (let [tree (:tree tree-res)
-                           eff-cap (long (or (:max-checkout-bytes parsed) vcs-checkout/default-max-checkout-bytes))
+                           tree-bytes (fressian/count-bytes (:bytes t-res))
                            cid-mults (frequencies (map (comp :cid val) (sort-by key (:entries tree))))
                            entry-items (mapv (fn [c] {:cid c :mult (get cid-mults c 1)})
                                              (distinct (map (comp :cid val) (sort-by key (:entries tree)))))
                            tree-fetched (if (= :fetched (:source t-res)) 1 0)
                            tree-cached (if (= :cached (:source t-res)) 1 0)]
                        (ensure-cids!
-                        (:blobs t-res) entry-items true eff-cap
+                        (:blobs t-res) entry-items true eff-cap tree-bytes
                         (fn [e-res]
                           (if-not (:ok? e-res)
                             (finish-fail! (or (:error-kw e-res) :vcs-missing-blob)
@@ -4186,6 +4212,8 @@
 
           :vcs/apply
           (let [btcid (:base-tree-cid parsed)
+                eff-cap (long (or (:max-checkout-bytes parsed) vcs-checkout/default-max-checkout-bytes))
+                tree-cap (long (min vcs-patch/default-max-file-bytes eff-cap))
                 patch-res (cond
                             (some? (:patch parsed))
                             {:ok? true :diff (:patch parsed)}
@@ -4199,7 +4227,7 @@
               (finish-fail! (or (:error patch-res) :vcs-patch-read-failed) (:detail patch-res) "apply")
               (let [diff-str (:diff patch-res)]
                 (ensure-blob!
-                 {} btcid true vcs-patch/default-max-file-bytes
+                 {} btcid true tree-cap
                  (fn [bt-res]
                    (if-not (:ok? bt-res)
                      (finish-fail! (if (contains? #{:vcs-blob-hash-mismatch :vcs-checkout-too-large} (:error-kw bt-res))
@@ -4213,11 +4241,12 @@
                                        (merge {:base-tree-cid btcid} (:detail tree-res))
                                        "apply")
                          (let [base-tree (:tree tree-res)
+                               tree-bytes (fressian/count-bytes (:bytes bt-res))
                                plan (vcs-patch/collect-patch-target-paths base-tree diff-str)]
                            (if-not (:ok? plan)
                              (finish-fail! (or (:error plan) :vcs-invalid-diff) (:detail plan) "apply")
                              (ensure-cids!
-                              (:blobs bt-res) (:required-cids plan) true vcs-checkout/default-max-checkout-bytes
+                              (:blobs bt-res) (:required-cids plan) true eff-cap tree-bytes
                               (fn [b-res]
                                 (if-not (:ok? b-res)
                                   (finish-fail! (or (:error-kw b-res) :vcs-missing-base-blob)

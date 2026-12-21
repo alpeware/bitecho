@@ -922,7 +922,8 @@
                    (cb res)))
          total-deadline-ms (long (or (:total-timeout-ms extra-opts) timeout-ms 30000))
          inactivity-ms (long (min 15000 (or timeout-ms 15000)))
-         range-vec (:range extra-opts)]
+         range-vec (:range extra-opts)
+         max-b (when-let [mb (:max-bytes extra-opts)] (long mb))]
      (try
        (let [https? (str/starts-with? (str/lower-case (str url-str)) "https://")
              ^js url-obj (js/URL. url-str)
@@ -974,67 +975,96 @@
                                                  partial-u8 (fn []
                                                               (when (pos? @received-len)
                                                                 (crypto/compact-u8 (js/Buffer.concat chunks))))]
-                                             (.on res "data" (fn [^js c]
-                                                               (.push chunks c)
-                                                               (swap! received-len + (.-length c))))
-                                             (.on res "aborted"
-                                                  (fn []
-                                                    (let [n @received-len]
-                                                      (done! {:ok? false
-                                                              :status status-code
-                                                              :aborted-mid-body? (pos? n)
-                                                              :received-bytes n
-                                                              :total-bytes expected-len
-                                                              :partial-bytes (partial-u8)
-                                                              :etag etag
-                                                              :error "aborted"}))))
-                                             (.on res "close"
-                                                  (fn []
-                                                    (when (and (not @settled?)
-                                                               (not (boolean (gobj/get res "complete"))))
-                                                      (let [n @received-len]
-                                                        (done! {:ok? false
-                                                                :status status-code
-                                                                :aborted-mid-body? (pos? n)
-                                                                :received-bytes n
-                                                                :total-bytes expected-len
-                                                                :partial-bytes (partial-u8)
-                                                                :etag etag
-                                                                :error "premature-close"})))))
-                                             (.on res "end"
-                                                  (fn []
-                                                    (let [n @received-len]
-                                                      (if (and (>= status-code 200) (< status-code 300)
-                                                               (number? expected-len)
-                                                               (< (long n) (long expected-len)))
-                                                        (done! {:ok? false
-                                                                :status status-code
-                                                                :aborted-mid-body? true
-                                                                :received-bytes n
-                                                                :total-bytes expected-len
-                                                                :partial-bytes (partial-u8)
-                                                                :etag etag
-                                                                :error "truncated-body"})
-                                                        (let [buf (js/Buffer.concat chunks)
-                                                              u8 (crypto/compact-u8 buf)]
-                                                          (done! {:ok? (and (>= status-code 200) (< status-code 300))
+                                             (if (and max-b (number? expected-len) (> (long expected-len) max-b))
+                                               (do
+                                                 (done! {:ok? false
+                                                         :status status-code
+                                                         :aborted-mid-body? false
+                                                         :received-bytes 0
+                                                         :total-bytes expected-len
+                                                         :bytes-limit max-b
+                                                         :etag etag
+                                                         :error "response-too-large"})
+                                                 (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
+                                                 (try (.destroy res) (catch :default _ nil)))
+                                               (do
+                                                 (.on res "data"
+                                                      (fn [^js c]
+                                                        (when-not @settled?
+                                                          (let [next-len (+ @received-len (.-length c))]
+                                                            (if (and max-b (> next-len max-b))
+                                                              (do
+                                                                (done! {:ok? false
+                                                                        :status status-code
+                                                                        :aborted-mid-body? true
+                                                                        :received-bytes next-len
+                                                                        :total-bytes expected-len
+                                                                        :bytes-limit max-b
+                                                                        :etag etag
+                                                                        :error "response-too-large"})
+                                                                (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
+                                                                (try (.destroy res) (catch :default _ nil)))
+                                                              (do
+                                                                (.push chunks c)
+                                                                (reset! received-len next-len)))))))
+                                                 (.on res "aborted"
+                                                      (fn []
+                                                        (let [n @received-len]
+                                                          (done! {:ok? false
                                                                   :status status-code
-                                                                  :bytes u8
-                                                                  :content-range content-range
-                                                                  :etag etag
+                                                                  :aborted-mid-body? (pos? n)
+                                                                  :received-bytes n
                                                                   :total-bytes expected-len
-                                                                  :headers (js->clj res-hdrs)}))))))
-                                             (.on res "error"
-                                                  (fn [err]
-                                                    (let [n @received-len]
-                                                      (done! {:ok? false
-                                                              :status status-code
-                                                              :aborted-mid-body? (pos? n)
-                                                              :received-bytes n
-                                                              :total-bytes expected-len
-                                                              :partial-bytes (partial-u8)
-                                                              :etag etag
-                                                              :error (str err)})))))))]
+                                                                  :partial-bytes (partial-u8)
+                                                                  :etag etag
+                                                                  :error "aborted"}))))
+                                                 (.on res "close"
+                                                      (fn []
+                                                        (when (and (not @settled?)
+                                                                   (not (boolean (gobj/get res "complete"))))
+                                                          (let [n @received-len]
+                                                            (done! {:ok? false
+                                                                    :status status-code
+                                                                    :aborted-mid-body? (pos? n)
+                                                                    :received-bytes n
+                                                                    :total-bytes expected-len
+                                                                    :partial-bytes (partial-u8)
+                                                                    :etag etag
+                                                                    :error "premature-close"})))))
+                                                 (.on res "end"
+                                                      (fn []
+                                                        (let [n @received-len]
+                                                          (if (and (>= status-code 200) (< status-code 300)
+                                                                   (number? expected-len)
+                                                                   (< (long n) (long expected-len)))
+                                                            (done! {:ok? false
+                                                                    :status status-code
+                                                                    :aborted-mid-body? true
+                                                                    :received-bytes n
+                                                                    :total-bytes expected-len
+                                                                    :partial-bytes (partial-u8)
+                                                                    :etag etag
+                                                                    :error "truncated-body"})
+                                                            (let [buf (js/Buffer.concat chunks)
+                                                                  u8 (crypto/compact-u8 buf)]
+                                                              (done! {:ok? (and (>= status-code 200) (< status-code 300))
+                                                                      :status status-code
+                                                                      :bytes u8
+                                                                      :content-range content-range
+                                                                      :etag etag
+                                                                      :total-bytes expected-len
+                                                                      :headers (js->clj res-hdrs)}))))))
+                                                 (.on res "error"
+                                                      (fn [err]
+                                                        (let [n @received-len]
+                                                          (done! {:ok? false
+                                                                  :status status-code
+                                                                  :aborted-mid-body? (pos? n)
+                                                                  :received-bytes n
+                                                                  :total-bytes expected-len
+                                                                  :partial-bytes (partial-u8)
+                                                                  :etag etag
+                                                                  :error (str err)})))))))))]
                             (reset! active-req req)
                             (.on req "timeout" (fn [] (done! {:ok? false :status 408 :error "timeout"}) (try (.destroy req) (catch :default _ nil))))
                             (.on req "error" (fn [err] (done! {:ok? false :status 500 :error (str err)})))
@@ -5960,57 +5990,85 @@
           :else
           (fail! "missing-cid-or-path" "provide --cid or --path"))))))
 
-(defn- read-node-regular-nofollow-bounded
-  "TOCTOU-hardened O_NOFOLLOW + fstatSync + bounded-read regular file reader for Node VCS IO (Axiom M2)."
-  [file-path rel-or-label max-bytes too-large-err not-reg-err]
-  (let [p (str file-path)
-        max-b (long max-bytes)
-        cap (inc max-b)
-        const-obj (.-constants node-fs)
-        o-rdonly (if const-obj (or (.-O_RDONLY const-obj) 0) 0)
-        o-nofollow (if const-obj (or (.-O_NOFOLLOW const-obj) 0) 0)
-        flags (bit-or o-rdonly o-nofollow)
-        open-res (try
-                   {:ok? true :fd (.openSync ^js node-fs p flags)}
-                   (catch :default e
-                     (if (= "ELOOP" (.-code e))
-                       {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
-                       {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})))]
-    (if-not (:ok? open-res)
-      open-res
-      (let [fd (:fd open-res)]
-        (try
-          (let [fst (.fstatSync ^js node-fs fd)]
-            (cond
-              (not (.isFile fst))
-              {:ok? false :error not-reg-err :detail {:path (str rel-or-label)}}
+(defn read-node-regular-nofollow-bounded
+  "TOCTOU-hardened O_NOFOLLOW + fstatSync + bounded-read regular file reader for Node VCS IO (Axiom M2 + Carried L1).
+   When O_NOFOLLOW is unavailable (0, e.g. Windows) or `:force-zero-nofollow?` is set, verifies via `lstatSync`
+   before open and validates `(dev, ino)` continuity on `fstatSync` fail-closed."
+  ([file-path rel-or-label max-bytes too-large-err not-reg-err]
+   (read-node-regular-nofollow-bounded file-path rel-or-label max-bytes too-large-err not-reg-err nil))
+  ([file-path rel-or-label max-bytes too-large-err not-reg-err opts]
+   (let [p (str file-path)
+         max-b (long max-bytes)
+         cap (inc max-b)
+         const-obj (.-constants node-fs)
+         o-rdonly (if const-obj (or (.-O_RDONLY const-obj) 0) 0)
+         raw-nofollow (if const-obj (or (.-O_NOFOLLOW const-obj) 0) 0)
+         o-nofollow (if (:force-zero-nofollow? opts) 0 raw-nofollow)
+         flags (bit-or o-rdonly o-nofollow)
+         pre-check (if (pos? o-nofollow)
+                     {:ok? true :pre-lst nil}
+                     (try
+                       (let [lst (.lstatSync ^js node-fs p)]
+                         (cond
+                           (.isSymbolicLink lst)
+                           {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
 
-              (> (long (.-size fst)) max-b)
-              {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes (long (.-size fst)) :max-bytes max-b}}
+                           (not (.isFile lst))
+                           {:ok? false :error not-reg-err :detail {:path (str rel-or-label)}}
 
-              :else
-              (let [chunk (.alloc (.-Buffer js/globalThis) (int (min 65536 cap)))]
-                (loop [acc []
-                       total 0]
-                  (let [rem (- cap total)]
-                    (if (<= rem 0)
-                      {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes total :max-bytes max-b}}
-                      (let [n (.readSync ^js node-fs fd chunk 0 (int (min 65536 rem)) nil)]
-                        (if (<= n 0)
-                          (let [buf (.concat (.-Buffer js/globalThis) (into-array acc) total)]
-                            {:ok? true
-                             :buf buf
-                             :bytes (crypto/compact-u8 buf)
-                             :size total
-                             :mode (if (pos? (bit-and (.-mode fst) 0111)) "100755" "100644")})
-                          (let [nt (+ total n)]
-                            (if (> nt max-b)
-                              {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes nt :max-bytes max-b}}
-                              (recur (conj acc (.from (.-Buffer js/globalThis) (.subarray chunk 0 n))) nt)))))))))))
-          (catch :default e
-            {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})
-          (finally
-            (try (.closeSync ^js node-fs fd) (catch :default _ nil))))))))
+                           :else
+                           {:ok? true :pre-lst lst}))
+                       (catch :default e
+                         {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})))
+         open-res (if-not (:ok? pre-check)
+                    pre-check
+                    (try
+                      {:ok? true :fd (.openSync ^js node-fs p flags) :pre-lst (:pre-lst pre-check)}
+                      (catch :default e
+                        (if (= "ELOOP" (.-code e))
+                          {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
+                          {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}}))))]
+     (if-not (:ok? open-res)
+       open-res
+       (let [fd (:fd open-res)
+             pre-lst (:pre-lst open-res)]
+         (try
+           (let [fst (.fstatSync ^js node-fs fd)]
+             (cond
+               (not (.isFile fst))
+               {:ok? false :error not-reg-err :detail {:path (str rel-or-label)}}
+
+               (and pre-lst
+                    (or (not= (.-dev fst) (.-dev pre-lst))
+                        (not= (.-ino fst) (.-ino pre-lst))))
+               {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label) :reason "inode-changed"}}
+
+               (> (long (.-size fst)) max-b)
+               {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes (long (.-size fst)) :max-bytes max-b}}
+
+               :else
+               (let [chunk (.alloc (.-Buffer js/globalThis) (int (min 65536 cap)))]
+                 (loop [acc []
+                        total 0]
+                   (let [rem (- cap total)]
+                     (if (<= rem 0)
+                       {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes total :max-bytes max-b}}
+                       (let [n (.readSync ^js node-fs fd chunk 0 (int (min 65536 rem)) nil)]
+                         (if (<= n 0)
+                           (let [buf (.concat (.-Buffer js/globalThis) (into-array acc) total)]
+                             {:ok? true
+                              :buf buf
+                              :bytes (crypto/compact-u8 buf)
+                              :size total
+                              :mode (if (pos? (bit-and (.-mode fst) 0111)) "100755" "100644")})
+                           (let [nt (+ total n)]
+                             (if (> nt max-b)
+                               {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes nt :max-bytes max-b}}
+                               (recur (conj acc (.from (.-Buffer js/globalThis) (.subarray chunk 0 n))) nt)))))))))))
+           (catch :default e
+             {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})
+           (finally
+             (try (.closeSync ^js node-fs fd) (catch :default _ nil)))))))))
 
 (defn- make-node-vcs-io
   [state-file state-atom identity]
@@ -6018,7 +6076,89 @@
                     (.dirname node-path (str state-file)))
         rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
         rpc-sk (:privkey-bytes identity)
-        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))]
+        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
+        fetch-remote!
+        (fn [urls cid sub-id max-bytes cb]
+          (let [norm-cid (str/lower-case (str/trim (str cid)))
+                clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
+                max-b (when (some? max-bytes) (long max-bytes))]
+            (letfn [(try-url [rem]
+                      (if (empty? rem)
+                        (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
+                        (let [base (first rem)
+                              legacy-get!
+                              (fn []
+                                (let [bpath (str "/artifact/v1/blob/" norm-cid)
+                                      hdrs (when has-rpc-creds?
+                                             (node-read-auth-headers rpc-pk rpc-sk "GET" bpath sub-id))
+                                      q (when (and (string? sub-id) (not (str/blank? sub-id)))
+                                          (str "?subnet=" (js/encodeURIComponent sub-id)))
+                                      get-opts (cond-> {}
+                                                 hdrs (assoc :headers hdrs)
+                                                 max-b (assoc :max-bytes max-b))]
+                                  (http-get-bytes!
+                                   (str base bpath q) nil 15000 (when (seq get-opts) get-opts)
+                                   (fn [res]
+                                     (cond
+                                       (and (:ok? res) (:bytes res))
+                                       (let [u8 (crypto/compact-u8 (:bytes res))
+                                             actual (vcs-patch/blob-cid u8)]
+                                         (if (= actual norm-cid)
+                                           (cb {:ok? true :bytes u8})
+                                           (do
+                                             (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                             (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
+                                                  :detail {:cid norm-cid :actual actual}}))))
+
+                                       (= "response-too-large" (:error res))
+                                       (cb {:ok? false
+                                            :error-kw :vcs-checkout-too-large
+                                            :detail {:cid norm-cid
+                                                     :bytes (or (:total-bytes res) (:received-bytes res))
+                                                     :max-bytes max-b}})
+
+                                       :else
+                                       (try-url (rest rem)))))))]
+                          (if has-rpc-creds?
+                            (ln-shared/storage-rpc-get-blob!
+                             state-atom
+                             (cond-> {:cid norm-cid :subnet sub-id}
+                               max-b (assoc :max-bytes max-b))
+                             {:pubkey-hex rpc-pk
+                              :privkey-bytes rpc-sk
+                              :relay-url base
+                              :relay-only? true
+                              :wire-available? false
+                              :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])}
+                             {:send-http-rpc! node-http-rpc-sender!}
+                             (fn [rpc-res]
+                               (cond
+                                 (and (:ok? rpc-res) (:bytes rpc-res))
+                                 (let [u8 (crypto/compact-u8 (:bytes rpc-res))]
+                                   (if (= norm-cid (vcs-patch/blob-cid u8))
+                                     (cb {:ok? true :bytes u8})
+                                     (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
+                                          :detail {:cid norm-cid :actual (vcs-patch/blob-cid u8)}})))
+
+                                 (= :vcs-checkout-too-large (:error rpc-res))
+                                 (cb {:ok? false
+                                      :error-kw :vcs-checkout-too-large
+                                      :detail {:cid norm-cid :bytes (:bytes rpc-res) :max-bytes max-b}})
+
+                                 (= :blob-cid-mismatch (:error rpc-res))
+                                 (cb {:ok? false :error-kw :vcs-blob-hash-mismatch :detail {:cid norm-cid}})
+
+                                 (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                                 (cb {:ok? false
+                                      :error-kw :vcs-missing-blob
+                                      :detail {:cid norm-cid
+                                               :status (:status rpc-res)
+                                               :rpc_error (some-> (or (:rpc-error rpc-res) (:error rpc-res)) name)}})
+
+                                 :else
+                                 (legacy-get!))))
+                            (legacy-get!)))))]
+              (try-url clean-urls))))]
     {:read-cache-blob!
      (fn [cid]
        (if state-file
@@ -6033,66 +6173,9 @@
          (write-cache-blob! state-dir cid bs)))
      :fetch-remote-blob!
      (fn [urls cid sub-id cb]
-       (let [norm-cid (str/lower-case (str/trim (str cid)))
-             clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))]
-         (letfn [(try-url [rem]
-                   (if (empty? rem)
-                     (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
-                     (let [base (first rem)
-                           legacy-get!
-                           (fn []
-                             (let [bpath (str "/artifact/v1/blob/" norm-cid)
-                                   hdrs (when has-rpc-creds?
-                                          (node-read-auth-headers rpc-pk rpc-sk "GET" bpath sub-id))
-                                   q (when (and (string? sub-id) (not (str/blank? sub-id)))
-                                       (str "?subnet=" (js/encodeURIComponent sub-id)))]
-                               (http-get-bytes!
-                                (str base bpath q) nil 15000 (when hdrs {:headers hdrs})
-                                (fn [res]
-                                  (if (and (:ok? res) (:bytes res))
-                                    (let [u8 (crypto/compact-u8 (:bytes res))
-                                          actual (vcs-patch/blob-cid u8)]
-                                      (if (= actual norm-cid)
-                                        (cb {:ok? true :bytes u8})
-                                        (do
-                                          (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                                          (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
-                                               :detail {:cid norm-cid :actual actual}}))))
-                                    (try-url (rest rem)))))))]
-                       (if has-rpc-creds?
-                         (ln-shared/storage-rpc-get-blob!
-                          state-atom
-                          {:cid norm-cid :subnet sub-id}
-                          {:pubkey-hex rpc-pk
-                           :privkey-bytes rpc-sk
-                           :relay-url base
-                           :relay-only? true
-                           :wire-available? false
-                           :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])}
-                          {:send-http-rpc! node-http-rpc-sender!}
-                          (fn [rpc-res]
-                            (cond
-                              (and (:ok? rpc-res) (:bytes rpc-res))
-                              (let [u8 (crypto/compact-u8 (:bytes rpc-res))]
-                                (if (= norm-cid (vcs-patch/blob-cid u8))
-                                  (cb {:ok? true :bytes u8})
-                                  (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
-                                       :detail {:cid norm-cid :actual (vcs-patch/blob-cid u8)}})))
-
-                              (= :blob-cid-mismatch (:error rpc-res))
-                              (cb {:ok? false :error-kw :vcs-blob-hash-mismatch :detail {:cid norm-cid}})
-
-                              (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                              (cb {:ok? false
-                                   :error-kw :vcs-missing-blob
-                                   :detail {:cid norm-cid
-                                            :status (:status rpc-res)
-                                            :rpc_error (some-> (or (:rpc-error rpc-res) (:error rpc-res)) name)}})
-
-                              :else
-                              (legacy-get!))))
-                         (legacy-get!)))))]
-           (try-url clean-urls))))
+       (fetch-remote! urls cid sub-id nil cb))
+     :fetch-remote-blob-bounded!
+     fetch-remote!
      :put-remote-artifact!
      (fn [rurl blob ptr sub-id id-map st-snap cb]
        (post-artifact-to-relay!
@@ -6134,10 +6217,13 @@
                                           ptrs)]
                         (if (nil? matched)
                           (cb {:ok? true :seq 0 :found? false})
-                          (let [raw-s (str/trim (str matched))
-                                n (when (re-matches #"[0-9]{1,16}" raw-s) (js/parseInt raw-s 10))]
-                            (if (and (number? n) (js/Number.isSafeInteger n) (>= n 0))
-                              (cb {:ok? true :seq n :found? true})
+                          (let [raw-s (str/trim (str matched))]
+                            (if-let [n (when (re-matches #"[0-9]{1,16}" raw-s) (js/parseInt raw-s 10))]
+                              (if (and (js/Number.isSafeInteger n) (>= (long n) 0))
+                                (cb {:ok? true :seq n :found? true})
+                                (cb {:ok? false
+                                     :error-kw :vcs-pointer-seq-lookup-failed
+                                     :detail {:reason "invalid-pointer-seq" :raw raw-s :path clean-path}}))
                               (cb {:ok? false
                                    :error-kw :vcs-pointer-seq-lookup-failed
                                    :detail {:reason "invalid-pointer-seq" :raw raw-s :path clean-path}}))))))))))))))
