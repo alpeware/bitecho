@@ -7466,24 +7466,77 @@
                                                                :pointer/target cid
                                                                :pointer/proof {:proof/type :self}
                                                                :pointer/sig (gobj/get matched "sig")}
-                                                      blob-path (str "/artifact/v1/blob/" cid)
-                                                      blob-url (str relay-base blob-path "?subnet=" (js/encodeURIComponent (str sub-id)))]
-                                                  (-> (browser-read-auth-fetch-opts-async na "GET" blob-path (str sub-id) provider)
-                                                      (.then (fn [b-opts]
-                                                               (fetch-fn blob-url b-opts)))
-                                                      (.then (fn [b-resp]
-                                                               (if-not (boolean (gobj/get b-resp "ok"))
-                                                                 (let [st-code (gobj/get b-resp "status")]
-                                                                   (record-browser-backup-diag! na :backup-restore-failed {:stage :blob :status st-code})
-                                                                   (clj->js {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}))
-                                                                 (let [ab-fn (gobj/get b-resp "arrayBuffer")]
-                                                                   (.then (.call ab-fn b-resp)
-                                                                          (fn [ab]
-                                                                            (let [u8 (js/Uint8Array. ab)
-                                                                                  blob-map {:blob/cid cid
-                                                                                            :blob/media-type "application/x-bitecho-e2ee-fressian"
-                                                                                            :blob/bytes u8}]
-                                                                              (apply-browser-backup-restore! na provider st blob-map ptr-map opts))))))))))))))))))
+                                                      auth-ctx (resolve-browser-read-auth-context na provider)
+                                                      rpc-pk (or (:pk auth-ctx) own-pk)
+                                                      rpc-sk (:sk auth-ctx)
+                                                      can-rpc? (and (string? rpc-pk)
+                                                                    (not (str/blank? rpc-pk))
+                                                                    (some? rpc-sk))
+                                                      legacy-blob-fetch!
+                                                      (fn [fallback-reason]
+                                                        (record-browser-backup-diag! na :backup-restore-legacy-http-fallback
+                                                                                     {:reason fallback-reason :cid cid})
+                                                        (let [blob-path (str "/artifact/v1/blob/" cid)
+                                                              blob-url (str relay-base blob-path "?subnet=" (js/encodeURIComponent (str sub-id)))]
+                                                          (-> (browser-read-auth-fetch-opts-async na "GET" blob-path (str sub-id) provider)
+                                                              (.then (fn [b-opts]
+                                                                       (fetch-fn blob-url b-opts)))
+                                                              (.then (fn [b-resp]
+                                                                       (if-not (boolean (gobj/get b-resp "ok"))
+                                                                         (let [st-code (gobj/get b-resp "status")]
+                                                                           (record-browser-backup-diag! na :backup-restore-failed {:stage :blob :status st-code})
+                                                                           (clj->js {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}))
+                                                                         (let [ab-fn (gobj/get b-resp "arrayBuffer")]
+                                                                           (.then (.call ab-fn b-resp)
+                                                                                  (fn [ab]
+                                                                                    (let [u8 (js/Uint8Array. ab)
+                                                                                          blob-map {:blob/cid cid
+                                                                                                    :blob/media-type "application/x-bitecho-e2ee-fressian"
+                                                                                                    :blob/bytes u8}]
+                                                                                      (apply-browser-backup-restore! na provider st blob-map ptr-map opts)))))))))))]
+                                                  (if can-rpc?
+                                                    (js/Promise.
+                                                     (fn [resolve reject]
+                                                       (ln-shared/storage-rpc-get-blob!
+                                                        nil
+                                                        {:cid cid
+                                                         :subnet (or (:pointer/subnet ptr-map) sub-id)
+                                                         :voucher (or (:voucher opts) (:voucher_id opts))
+                                                         :spend-dac-id (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))}
+                                                        {:pubkey-hex rpc-pk
+                                                         :privkey-bytes rpc-sk
+                                                         :relay-url relay-base
+                                                         :relay-only? true
+                                                         :wire-available? false
+                                                         :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
+                                                        {:send-http-rpc! browser-http-rpc-sender!}
+                                                        (fn [rpc-res]
+                                                          (cond
+                                                            (and (:ok? rpc-res) (some? (:bytes rpc-res)))
+                                                            (resolve (apply-browser-backup-restore!
+                                                                      na provider st
+                                                                      {:blob/cid cid
+                                                                       :blob/media-type (or (:media-type rpc-res) "application/x-bitecho-e2ee-fressian")
+                                                                       :blob/bytes (:bytes rpc-res)}
+                                                                      ptr-map opts))
+
+                                                            (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                                                            (let [st-code (or (:status rpc-res) 402)
+                                                                  eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+                                                              (record-browser-backup-diag! na :backup-restore-failed
+                                                                                           {:stage :blob
+                                                                                            :status st-code
+                                                                                            :error (when eff-rpc-err (name eff-rpc-err))})
+                                                              (resolve (clj->js (cond-> {"ok" false
+                                                                                         "error" "backup-blob-fetch-failed"
+                                                                                         "status" st-code}
+                                                                                  eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
+
+                                                            :else
+                                                            (-> (legacy-blob-fetch! (name (or (:error rpc-res) :storage-rpc-transport-error)))
+                                                                (.then resolve)
+                                                                (.catch reject)))))))
+                                                    (legacy-blob-fetch! "missing-signing-credentials")))))))))))
                       (.catch (fn [e]
                                 (let [msg (or (when e (gobj/get e "message")) (str e))]
                                   (record-browser-backup-diag! na :backup-restore-failed {:stage :network :error msg})

@@ -12,6 +12,8 @@
             [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
             [bitecho.shell.blob-fs :as blob-fs]
+            [bitecho.shell.light-node :as ln-jvm]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -161,25 +163,73 @@
     (catch Exception _
       nil)))
 
-(defn- fetch-blob-bytes!
-  "Fetches and SHA-256-verifies blob bytes for `cid` from `cas-dir` or HTTP `relay-urls`."
-  [{:keys [cid cas-dir relay-urls timeout-ms] :or {timeout-ms 10000}}]
+(defn fetch-blob-bytes!
+  "Fetches and SHA-256-verifies blob bytes for `cid` from `cas-dir`, signed Storage RPC
+   (`storage-rpc-get-blob!` when both `:pubkey-hex` and `:privkey-bytes` are provided),
+   or legacy HTTP `GET /artifact/v1/blob/<cid>` fallback.
+   Fails closed immediately across all relays on Storage-RPC HTTP 402 / enforcement errors
+   without falling back to raw HTTP."
+  [{:keys [cid cas-dir relay-urls timeout-ms subnet pubkey-hex privkey-bytes voucher spend-dac-id
+           send-http-rpc! state-atom]
+    :or {timeout-ms 10000}}]
   (when (bip043/valid-cid-hex? cid)
     (let [local-res (when cas-dir (blob-fs/read-blob! cas-dir cid))
           local-bs (when (and local-res (:ok? local-res))
-                     (get-in local-res [:blob :blob/bytes]))]
+                     (get-in local-res [:blob :blob/bytes]))
+          can-rpc? (and (string? pubkey-hex)
+                        (not (str/blank? pubkey-hex))
+                        (some? privkey-bytes))
+          rpc-sender (or send-http-rpc! ln-jvm/jvm-http-rpc-sender!)]
       (if (and local-bs (= cid (data/compute-cid local-bs)))
         local-bs
-        (some (fn [rurl]
-                (let [url (str (base-artifact-url rurl) "/artifact/v1/blob/" cid)
-                      bs (http-get-bytes url timeout-ms)]
-                  (when (and bs (= cid (data/compute-cid bs)))
-                    (when cas-dir
-                      (blob-fs/write-blob! cas-dir {:blob/cid cid
-                                                    :blob/media-type "application/octet-stream"
-                                                    :blob/bytes bs}))
-                    bs)))
-              relay-urls)))))
+        (reduce (fn [_ rurl]
+                  (let [rpc-res (when can-rpc?
+                                  (let [p (promise)]
+                                    (ln-shared/storage-rpc-get-blob!
+                                     state-atom
+                                     {:cid cid
+                                      :subnet (or subnet "bitecho.org/dev")
+                                      :voucher voucher
+                                      :spend-dac-id spend-dac-id}
+                                     {:pubkey-hex pubkey-hex
+                                      :privkey-bytes privkey-bytes
+                                      :relay-url (base-artifact-url rurl)
+                                      :relay-only? true
+                                      :wire-available? false}
+                                     {:send-http-rpc! rpc-sender}
+                                     #(deliver p %))
+                                    (deref p timeout-ms {:ok? false :error :storage-rpc-timeout})))]
+                    (cond
+                      (and (:ok? rpc-res) (some? (:bytes rpc-res)) (= cid (data/compute-cid (:bytes rpc-res))))
+                      (let [bs (:bytes rpc-res)]
+                        (when cas-dir
+                          (blob-fs/write-blob! cas-dir {:blob/cid cid
+                                                        :blob/media-type (or (:media-type rpc-res) "application/octet-stream")
+                                                        :blob/bytes bs}))
+                        (reduced bs))
+
+                      (and (map? rpc-res) (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res))
+                      (do
+                        (when state-atom
+                          (swap! state-atom update-in [:diagnostics :repo-fetch-storage-rpc-payment-required] (fnil inc 0)))
+                        (reduced nil))
+
+                      :else
+                      (do
+                        (when state-atom
+                          (swap! state-atom update-in [:diagnostics :repo-fetch-legacy-http-blob-fallback] (fnil inc 0)))
+                        (let [url (str (base-artifact-url rurl) "/artifact/v1/blob/" cid)
+                              bs (http-get-bytes url timeout-ms)]
+                          (if (and bs (= cid (data/compute-cid bs)))
+                            (do
+                              (when cas-dir
+                                (blob-fs/write-blob! cas-dir {:blob/cid cid
+                                                              :blob/media-type "application/octet-stream"
+                                                              :blob/bytes bs}))
+                              (reduced bs))
+                            nil))))))
+                nil
+                relay-urls)))))
 
 (defn- fetch-pointer-manifest-cid
   [{:keys [subnet-id path authority relay-urls timeout-ms] :or {timeout-ms 10000}}]
@@ -325,9 +375,20 @@
    resolves and verifies the full `:base-bundle-cid` chain topologically, hydrates a
    bare Git mirror in `cache-dir`, extracts verified `.tar.gz` into `unpack-dir`, and
    enforces cross-format `GLEP 74` equivalence between mirror and tarball."
-  [{:keys [manifest-cid manifest-blob-cid cas-dir relay-urls subnet-id path authority
-           cache-dir unpack-dir trusted-owners quorum-threshold]}]
-  (let [fetch-opts {:cas-dir cas-dir :relay-urls relay-urls}
+  [{:keys [manifest-cid manifest-blob-cid cas-dir relay-urls subnet-id subnet path authority
+           cache-dir unpack-dir trusted-owners quorum-threshold
+           pubkey-hex privkey-bytes voucher spend-dac-id send-http-rpc! state-atom timeout-ms]}]
+  (let [eff-subnet (or subnet subnet-id)
+        fetch-opts (cond-> {:cas-dir cas-dir
+                            :relay-urls relay-urls}
+                     eff-subnet (assoc :subnet eff-subnet)
+                     pubkey-hex (assoc :pubkey-hex pubkey-hex)
+                     privkey-bytes (assoc :privkey-bytes privkey-bytes)
+                     voucher (assoc :voucher voucher)
+                     spend-dac-id (assoc :spend-dac-id spend-dac-id)
+                     send-http-rpc! (assoc :send-http-rpc! send-http-rpc!)
+                     state-atom (assoc :state-atom state-atom)
+                     timeout-ms (assoc :timeout-ms timeout-ms))
         tip-cid (or manifest-cid
                     manifest-blob-cid
                     (when (and subnet-id path (seq relay-urls))
@@ -552,17 +613,30 @@
                 :cas-dir (:cas-dir opts "/tmp/bitecho-repo-cas")
                 :signers (:signers s-res)})))
           "fetch"
-          (fetch-repo!
-           {:manifest-cid (:manifest-cid opts)
-            :cas-dir (:cas-dir opts)
-            :relay-urls relay-urls
-            :subnet-id (:subnet-id opts)
-            :path (:path opts)
-            :authority (:authority opts)
-            :cache-dir (:cache-dir opts)
-            :unpack-dir (:unpack-dir opts)
-            :trusted-owners owners
-            :quorum-threshold quorum})
+          (let [priv-res (if-let [sk-hex (:privkey-hex opts)]
+                           (try
+                             {:ok? true :bytes (fressian/hex->bytes sk-hex)}
+                             (catch Exception e
+                               {:ok? false :error :invalid-privkey-hex :detail (.getMessage e)}))
+                           {:ok? true :bytes nil})]
+            (if-not (:ok? priv-res)
+              priv-res
+              (fetch-repo!
+               {:manifest-cid (:manifest-cid opts)
+                :cas-dir (:cas-dir opts)
+                :relay-urls relay-urls
+                :subnet-id (:subnet-id opts)
+                :subnet (or (:subnet opts) (:subnet-id opts))
+                :path (:path opts)
+                :authority (:authority opts)
+                :cache-dir (:cache-dir opts)
+                :unpack-dir (:unpack-dir opts)
+                :trusted-owners owners
+                :quorum-threshold quorum
+                :pubkey-hex (:pubkey-hex opts)
+                :privkey-bytes (:bytes priv-res)
+                :voucher (:voucher opts)
+                :spend-dac-id (:spend-dac-id opts)})))
           {:ok? false :error :unknown-subcommand :subcmd subcmd})))))
 
 (defn -main
