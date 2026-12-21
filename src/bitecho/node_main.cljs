@@ -7514,13 +7514,13 @@
                                                           meta-map (when should-pack?
                                                                      (service-gw/build-rpc-service-capability-metadata
                                                                       (vals (:services gw1))))
-                                                          cap-sub (or (get cmd-map "subnet_id")
-                                                                      (get-in rt1 [:core :subnet-id])
-                                                                      "global")
+                                                          cap-sub (config/normalize-subnet-id
+                                                                   (or (get cmd-map "subnet_id")
+                                                                       (get-in rt1 [:core :subnet-id]))
+                                                                   (or (get-in rt1 [:core :network-uri])
+                                                                       config/default-network-uri))
                                                           cap-pk (:provider-principal gw1)
-                                                          cap-path (if (and cap-sub (not= cap-sub "global"))
-                                                                     (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")
-                                                                     (str "capability/" cap-pk "/rpc-services"))
+                                                          cap-path (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")
                                                           prev-cap (get-in rt1 [:core :capabilities [cap-sub cap-path]])
                                                           pack-res (when (and should-pack?
                                                                               (or (seq (:rpc-services meta-map)) (some? prev-cap)))

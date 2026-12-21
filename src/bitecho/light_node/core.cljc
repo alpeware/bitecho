@@ -815,12 +815,13 @@
                                        :last-unsupported-format nil
                                        :subnet-mismatch-dropped 0
                                        :last-error nil}
-            :subnet-id (:subnet-id (config/resolve-legacy-global-subnet
-                                    (or (:subnet-id opts) (:subnet-id identity-pub-map))
-                                    (or (config/resolve-network-uri (:network-uri opts))
-                                        (config/resolve-network-uri (:network opts))
-                                        (config/resolve-network-uri (:bootstrap opts))
-                                        config/default-network-uri)))
+            :subnet-id (let [active-net (or (config/resolve-network-uri (:network-uri opts))
+                                            (config/resolve-network-uri (:network opts))
+                                            (config/resolve-network-uri (:bootstrap opts))
+                                            config/default-network-uri)
+                             norm (config/normalize-subnet-id (or (:subnet-id opts) (:subnet-id identity-pub-map))
+                                                              active-net)]
+                         (if (= norm "global") active-net norm))
             :subscribed-subnets (let [raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
                                               (:subscribe-subnets opts) (:subscribe_subnets opts)
                                               default-subscribed-subnets)
@@ -860,7 +861,7 @@
                                            :governance-replication-rejected 0
                                            :pqc-suite-required-rejected 0}
                                           (:diagnostics opts))
-                             legacy-global? (update :legacy-global-subnet-compat (fnil inc 0))
+                             legacy-global? (update :legacy-global-subnet-rejected (fnil inc 0))
                              invalid-sub? (update :subscribe-subnets-invalid (fnil inc 0))))
             :governance (or (:governance opts) (gov/init-governance-state))
             :crypto-suites (or (:crypto-suites opts) sealed/default-crypto-suites)
@@ -918,102 +919,108 @@
    (let [active-net (or (config/resolve-network-uri (:network-uri state))
                         (config/resolve-network-uri (:bootstrap state))
                         config/default-network-uri)
-         compat-res (config/resolve-legacy-global-subnet (:subnet-id state) active-net)
-         compat-applied? (boolean (:compat-applied? compat-res))
-         compat-diag (:diagnose compat-res)
-         persisted-sub (:subnet-id compat-res)
+         persisted-sub (config/normalize-subnet-id (:subnet-id state) active-net)
          raw-explicit (when (and (some? explicit-subnet-id)
                                  (not (str/blank? (str explicit-subnet-id))))
                         (str/trim (str explicit-subnet-id)))
-         explicit-compat (when raw-explicit
-                           (config/resolve-legacy-global-subnet raw-explicit active-net))
-         explicit-compat-applied? (boolean (:compat-applied? explicit-compat))
-         explicit-compat-diag (:diagnose explicit-compat)
-         trimmed-explicit (when raw-explicit (:subnet-id explicit-compat))
-         any-compat? (or compat-applied? explicit-compat-applied?)
-         base-state (cond-> (assoc state :subnet-id persisted-sub)
-                      any-compat? (update-in [:diagnostics :legacy-global-subnet-compat] (fnil inc 0)))
-         extra-subs (->> (cond
-                           (coll? explicit-subscribe-subnets) explicit-subscribe-subnets
-                           (string? explicit-subscribe-subnets) (str/split explicit-subscribe-subnets #",")
-                           :else [])
-                         (map (comp str/trim str))
-                         (remove str/blank?)
-                         set)
-         invalid-sub-flag? (and (some? explicit-subscribe-subnets) (empty? extra-subs))
-         sub-diag (when invalid-sub-flag?
-                    {:effect :diagnose
-                     :type :diagnose
-                     :reason :subscribe-subnets-invalid
-                     :raw (str explicit-subscribe-subnets)})
-         sub-ev (when invalid-sub-flag?
-                  {"event" "subscribe-subnets-invalid"
-                   "raw" (str explicit-subscribe-subnets)})
-         merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
-     (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
-       {:ok? true
-        :reconciled? any-compat?
-        :blocked? false
-        :state (cond-> (assoc base-state
-                              :subscribed-subnets (cond-> merged-subs
-                                                    any-compat? (conj persisted-sub))
-                              :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
-                 invalid-sub-flag? (update-in [:diagnostics :subscribe-subnets-invalid] (fnil inc 0)))
-        :effects (vec (remove nil? [compat-diag explicit-compat-diag sub-diag]))
-        :stdout-events (if sub-ev [sub-ev] [])}
-       (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
-                         (canonical-network-uri-for-subnet persisted-sub)
-                         "devnet.bitecho.org")
-             new-net (or (canonical-network-uri-for-subnet trimmed-explicit)
-                         old-net)
-             cross-net? (not= old-net new-net)
-             reset? (boolean (:reset-network-state? opts))]
-         (if (and cross-net? (not reset?))
-           (let [diag {:effect :diagnose
-                       :type :diagnose
-                       :reason :cross-network-subnet-switch-blocked
-                       :from old-net
-                       :to new-net
-                       :from-subnet persisted-sub
-                       :to-subnet trimmed-explicit}
-                 st' (update-in state [:diagnostics :cross-network-subnet-switch-blocked] (fnil inc 0))]
-             {:ok? false
-              :reconciled? false
-              :blocked? true
-              :error :cross-network-subnet-switch-blocked
-              :state st'
-              :effects [diag]
-              :stdout-events []})
-           (let [evt (cond-> {"event" "subnet-id-reconciled"
-                              "from" persisted-sub
-                              "to" trimmed-explicit}
-                       reset? (assoc "reset_network_state" true))
-                 diag {:effect :diagnose
-                       :type :diagnose
-                       :reason :subnet-id-reconciled
-                       :from persisted-sub
-                       :to trimmed-explicit}
-                 st0 (-> base-state
-                         (assoc :subnet-id trimmed-explicit
-                                :subnet-id-overridden? true
-                                :subscribed-subnets (conj merged-subs trimmed-explicit))
-                         (cond-> cross-net?
-                           (assoc :network-uri new-net))
-                         (cond-> (and cross-net? reset?)
-                           (assoc :account nil
-                                  :chain-state-snapshots {}
-                                  :sessions {}
-                                  :pending-offers {}
-                                  :relay-since-broadcast-seq 0
-                                  :relay-cursors {}))
-                         (update-in [:diagnostics :subnet-id-reconciled] (fnil inc 0)))
-                 st1 (enqueue-actionable-events st0 [evt])]
-             {:ok? true
-              :reconciled? true
-              :blocked? false
-              :state st1
-              :effects (vec (remove nil? [compat-diag explicit-compat-diag sub-diag diag]))
-              :stdout-events (vec (remove nil? [sub-ev evt]))})))))))
+         persisted-global? (= persisted-sub "global")
+         explicit-global? (= raw-explicit "global")]
+     (if (or persisted-global? explicit-global?)
+       (let [diag {:effect :diagnose
+                   :type :diagnose
+                   :reason :legacy-global-subnet-rejected
+                   :legacy-value "global"
+                   :source (if explicit-global? :explicit-flag :persisted-state)}
+             st' (update-in state [:diagnostics :legacy-global-subnet-rejected] (fnil inc 0))]
+         {:ok? false
+          :reconciled? false
+          :blocked? true
+          :error :legacy-global-subnet-retired
+          :state st'
+          :effects [diag]
+          :stdout-events []})
+       (let [trimmed-explicit raw-explicit
+             base-state (assoc state :subnet-id persisted-sub)
+             extra-subs (->> (cond
+                               (coll? explicit-subscribe-subnets) explicit-subscribe-subnets
+                               (string? explicit-subscribe-subnets) (str/split explicit-subscribe-subnets #",")
+                               :else [])
+                             (map (comp str/trim str))
+                             (remove str/blank?)
+                             set)
+             invalid-sub-flag? (and (some? explicit-subscribe-subnets) (empty? extra-subs))
+             sub-diag (when invalid-sub-flag?
+                        {:effect :diagnose
+                         :type :diagnose
+                         :reason :subscribe-subnets-invalid
+                         :raw (str explicit-subscribe-subnets)})
+             sub-ev (when invalid-sub-flag?
+                      {"event" "subscribe-subnets-invalid"
+                       "raw" (str explicit-subscribe-subnets)})
+             merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
+         (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
+           {:ok? true
+            :reconciled? false
+            :blocked? false
+            :state (cond-> (assoc base-state
+                                  :subscribed-subnets merged-subs
+                                  :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
+                     invalid-sub-flag? (update-in [:diagnostics :subscribe-subnets-invalid] (fnil inc 0)))
+            :effects (vec (remove nil? [sub-diag]))
+            :stdout-events (if sub-ev [sub-ev] [])}
+           (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
+                             (canonical-network-uri-for-subnet persisted-sub)
+                             "devnet.bitecho.org")
+                 new-net (or (canonical-network-uri-for-subnet trimmed-explicit)
+                             old-net)
+                 cross-net? (not= old-net new-net)
+                 reset? (boolean (:reset-network-state? opts))]
+             (if (and cross-net? (not reset?))
+               (let [diag {:effect :diagnose
+                           :type :diagnose
+                           :reason :cross-network-subnet-switch-blocked
+                           :from old-net
+                           :to new-net
+                           :from-subnet persisted-sub
+                           :to-subnet trimmed-explicit}
+                     st' (update-in state [:diagnostics :cross-network-subnet-switch-blocked] (fnil inc 0))]
+                 {:ok? false
+                  :reconciled? false
+                  :blocked? true
+                  :error :cross-network-subnet-switch-blocked
+                  :state st'
+                  :effects [diag]
+                  :stdout-events []})
+               (let [evt (cond-> {"event" "subnet-id-reconciled"
+                                  "from" persisted-sub
+                                  "to" trimmed-explicit}
+                           reset? (assoc "reset_network_state" true))
+                     diag {:effect :diagnose
+                           :type :diagnose
+                           :reason :subnet-id-reconciled
+                           :from persisted-sub
+                           :to trimmed-explicit}
+                     st0 (-> base-state
+                             (assoc :subnet-id trimmed-explicit
+                                    :subnet-id-overridden? true
+                                    :subscribed-subnets (conj merged-subs trimmed-explicit))
+                             (cond-> cross-net?
+                               (assoc :network-uri new-net))
+                             (cond-> (and cross-net? reset?)
+                               (assoc :account nil
+                                      :chain-state-snapshots {}
+                                      :sessions {}
+                                      :pending-offers {}
+                                      :relay-since-broadcast-seq 0
+                                      :relay-cursors {}))
+                             (update-in [:diagnostics :subnet-id-reconciled] (fnil inc 0)))
+                     st1 (enqueue-actionable-events st0 [evt])]
+                 {:ok? true
+                  :reconciled? true
+                  :blocked? false
+                  :state st1
+                  :effects (vec (remove nil? [sub-diag diag]))
+                  :stdout-events (vec (remove nil? [sub-ev evt]))})))))))))
 
 (defn effective-signaling-burn-floor
   "Computes the effective signaling burn floor for P2P signaling envelopes.

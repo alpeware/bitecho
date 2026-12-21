@@ -95,8 +95,8 @@
     (is (not (str/includes? (slurp "src/bitecho/browser_main.cljs") "chat/simon-nexus-axiom"))
         "No hardcoded chat/simon-nexus-axiom literal may remain in browser_main.cljs")))
 
-(defspec ^{:doc "BIP-040 Wave B1: config/resolve-legacy-global-subnet resolves legacy \"global\" once with counted :diagnose, defaults nil/blank to active network URI, and never re-persists \"global\"."}
-  prop-b1-readonly-global-compat-shim 40
+(defspec ^{:doc "BIP-040 Wave B1 (Legacy Removal Wave 1): global compat shim is removed; normalize-subnet-id defaults nil/blank to active network URI; init-light-state never persists \"global\" and counts :legacy-global-subnet-rejected."}
+  prop-b1-global-compat-shim-removed-and-fail-closed 40
   (prop/for-all [net-uri (gen/elements ["devnet.bitecho.org" "testnet.bitecho.org" "mainnet.bitecho.org"])
                  input-mode (gen/elements [:legacy-global :nil :blank :explicit-child :explicit-root])]
                 (let [raw-sub (case input-mode
@@ -105,51 +105,50 @@
                                 :blank "   "
                                 :explicit-child "bitecho.org/dev"
                                 :explicit-root net-uri)
-                      res (config/resolve-legacy-global-subnet raw-sub net-uri)
+                      norm (config/normalize-subnet-id raw-sub net-uri)
                       kp (make-kp (str "b1-shim-" net-uri "-" (name input-mode)))
                       st (ln/init-light-state {:pubkey-hex (:pub kp)}
                                               {:subnet-id raw-sub
                                                :network-uri net-uri})]
                   (case input-mode
                     :legacy-global
-                    (and (= net-uri (:subnet-id res))
-                         (true? (:compat-applied? res))
-                         (= :legacy-global-subnet-compat (get-in res [:diagnose :reason]))
+                    (and (= "global" norm)
                          (= net-uri (:subnet-id st))
                          (not= "global" (:subnet-id st))
-                         (pos? (long (get-in st [:diagnostics :legacy-global-subnet-compat] 0))))
-
-                    (:nil :blank)
-                    (and (= net-uri (:subnet-id res))
-                         (false? (:compat-applied? res))
-                         (nil? (:diagnose res))
-                         (= net-uri (:subnet-id st))
+                         (pos? (long (get-in st [:diagnostics :legacy-global-subnet-rejected] 0)))
                          (zero? (long (get-in st [:diagnostics :legacy-global-subnet-compat] 0))))
 
-                    (:explicit-child :explicit-root)
-                    (and (= raw-sub (:subnet-id res))
-                         (false? (:compat-applied? res))
-                         (nil? (:diagnose res))
-                         (= raw-sub (:subnet-id st)))))))
+                    (:nil :blank)
+                    (and (= net-uri norm)
+                         (= net-uri (:subnet-id st))
+                         (zero? (long (get-in st [:diagnostics :legacy-global-subnet-rejected] 0))))
 
-(deftest test-b1-reconcile-startup-upgrades-legacy-global-readonly
-  (testing "reconcile-startup-subnet-id resolves persisted {:subnet-id \"global\"} once with counted :diagnose and never re-persists \"global\""
+                    (:explicit-child :explicit-root)
+                    (and (= raw-sub norm)
+                         (= raw-sub (:subnet-id st))
+                         (zero? (long (get-in st [:diagnostics :legacy-global-subnet-rejected] 0))))))))
+
+(deftest test-b1-reconcile-startup-fails-closed-on-retired-global
+  (testing "Legacy Removal Wave 1: reconcile-startup-subnet-id fails closed with counted :diagnose on persisted or explicit \"global\""
     (let [kp (make-kp "b1-reconcile-global")
           legacy-state (-> (ln/init-light-state {:pubkey-hex (:pub kp)} {:network-uri "devnet.bitecho.org"})
                            (assoc :subnet-id "global"))
-          {:keys [state effects]} (ln/reconcile-startup-subnet-id legacy-state nil nil)]
-      (is (= "devnet.bitecho.org" (:subnet-id state)))
-      (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-compat] 0))))
-      (is (some #(= :legacy-global-subnet-compat (:reason %)) effects)))
-    ;; Axiom L2 / Lumen L1: explicit --subnet-id "global" also normalizes via compat shim and never persists "global"
+          {:keys [ok? blocked? error state effects]} (ln/reconcile-startup-subnet-id legacy-state nil nil)]
+      (is (false? ok?))
+      (is (true? blocked?))
+      (is (= :legacy-global-subnet-retired error))
+      (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-rejected] 0))))
+      (is (some #(= :legacy-global-subnet-rejected (:reason %)) effects)))
     (let [kp (make-kp "b1-reconcile-explicit-global")
           cur-state (ln/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id "bitecho.org/dev"
                                                                   :network-uri "devnet.bitecho.org"})
-          {:keys [state effects]} (ln/reconcile-startup-subnet-id cur-state "global" nil)]
-      (is (= "devnet.bitecho.org" (:subnet-id state)))
-      (is (not= "global" (:subnet-id state)))
-      (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-compat] 0))))
-      (is (some #(= :legacy-global-subnet-compat (:reason %)) effects)))))
+          {:keys [ok? blocked? error state effects]} (ln/reconcile-startup-subnet-id cur-state "global" nil)]
+      (is (false? ok?))
+      (is (true? blocked?))
+      (is (= :legacy-global-subnet-retired error))
+      (is (= "bitecho.org/dev" (:subnet-id state)))
+      (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-rejected] 0))))
+      (is (some #(= :legacy-global-subnet-rejected (:reason %)) effects)))))
 
 (deftest test-m1-browser-main-zero-global-defaults-and-offer-network-uri
   (testing "Axiom M1: browser_main.cljs has zero \"global\" defaults and binds create-offer via resolve-offer-network-uri"
@@ -159,20 +158,22 @@
       (is (str/includes? src "light-core/resolve-offer-network-uri")
           "browser_main.cljs create-offer must bind :network-uri via light-core/resolve-offer-network-uri"))))
 
-(deftest test-b1-compat-shim-sunset-date-manifest-gate
-  (testing "BIP-040 Wave B1/B2: sunset dates are co-committed in bip-040-authority-cleanup.edn and fail loudly once expired"
+(deftest test-b1-compat-shim-removed-and-sunset-manifest-gate
+  (testing "BIP-040 Legacy Removal Wave 1: global compat shim & duplicate sunset vars are removed; canonical offer-hash sunset is co-committed"
     (let [manifest (edn/read-string (slurp "docs/bips/bip-040-authority-cleanup.edn"))
-          shim-sunset (:global-compat-shim-sunset manifest)
           offer-sunset (:offer-hash-unbound-tolerance-sunset manifest)
           today (LocalDate/now)]
-      (is (string? shim-sunset) "Manifest must declare :global-compat-shim-sunset")
+      (is (nil? (ns-resolve 'bitecho.config 'resolve-legacy-global-subnet))
+          "bitecho.config/resolve-legacy-global-subnet compat shim must be removed")
+      (is (nil? (ns-resolve 'bitecho.config 'global-compat-shim-sunset-date))
+          "bitecho.config/global-compat-shim-sunset-date must be removed")
+      (is (nil? (ns-resolve 'bitecho.config 'offer-hash-unbound-tolerance-sunset-date))
+          "bitecho.config/offer-hash-unbound-tolerance-sunset-date duplicate constant must be removed")
+      (is (= :removed-wave-1 (:global-compat-shim-status manifest))
+          "Manifest must record :global-compat-shim-status :removed-wave-1")
       (is (string? offer-sunset) "Manifest must declare :offer-hash-unbound-tolerance-sunset")
-      (is (= shim-sunset config/global-compat-shim-sunset-date)
-          "config/global-compat-shim-sunset-date must match bip-040-authority-cleanup.edn")
-      (is (= offer-sunset config/offer-hash-unbound-tolerance-sunset-date)
-          "config/offer-hash-unbound-tolerance-sunset-date must match bip-040-authority-cleanup.edn")
-      (is (not (.isAfter today (LocalDate/parse shim-sunset)))
-          (str "BIP-040 Wave B global compat shim exceeded sunset date " shim-sunset " — remove shim!"))
+      (is (= offer-sunset config/legacy-unbound-offer-hash-sunset)
+          "Manifest :offer-hash-unbound-tolerance-sunset must match canonical config/legacy-unbound-offer-hash-sunset")
       (is (not (.isAfter today (LocalDate/parse offer-sunset)))
           (str "BIP-040 Wave B unbound offer-hash tolerance exceeded sunset date " offer-sunset " — remove tolerance!")))))
 

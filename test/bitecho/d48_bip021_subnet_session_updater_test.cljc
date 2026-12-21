@@ -105,17 +105,28 @@
                                                       (not (str/blank? (str explicit-sub))))
                                              (str/trim (str explicit-sub)))
                       explicit-global? (= raw-explicit-trimmed "global")
-                      expected-explicit (when raw-explicit-trimmed
-                                          (if explicit-global? "devnet.bitecho.org" raw-explicit-trimmed))
+                      expected-explicit (when (and raw-explicit-trimmed (not explicit-global?))
+                                          raw-explicit-trimmed)
                       blank-or-same? (or (nil? expected-explicit)
                                          (= expected-explicit expected-persisted))
-                      cross-net? (and (not blank-or-same?)
+                      cross-net? (and (not explicit-global?)
+                                      (not blank-or-same?)
                                       (contains? #{"testnet.bitecho.org" "mainnet.bitecho.org"}
                                                  expected-explicit))]
                   (cond
+                    explicit-global?
+                    (and (false? (:ok? res))
+                         (true? (:blocked? res))
+                         (= :legacy-global-subnet-retired (:error res))
+                         (= expected-persisted (:subnet-id st'))
+                         (pos? (long (get-in st' [:diagnostics :legacy-global-subnet-rejected] 0)))
+                         (some #(and (= :diagnose (:effect %))
+                                     (= :legacy-global-subnet-rejected (:reason %)))
+                               effs))
+
                     blank-or-same?
                     (and (:ok? res)
-                         (= explicit-global? (boolean (:reconciled? res)))
+                         (false? (boolean (:reconciled? res)))
                          (= expected-persisted (:subnet-id st'))
                          (zero? (long (get-in st' [:diagnostics :subnet-id-reconciled] 0)))
                          (zero? (long (get-in st' [:diagnostics :cross-network-subnet-switch-blocked] 0))))

@@ -3151,9 +3151,9 @@
            burn (or (:burn opts-map) (:burn-amount opts-map) 100)
            price (or (:price opts-map) burn)
            memo (or (:memo opts-map) "")
-           sub-id (:subnet-id (config/resolve-legacy-global-subnet
-                               (or (:subnet-id node) (get-in node [:light-state :subnet-id]))
-                               (or (:network-uri node) (get-in node [:light-state :network-uri]) config/default-network-uri)))
+           sub-id (config/normalize-subnet-id
+                   (or (:subnet-id node) (get-in node [:light-state :subnet-id]))
+                   (or (:network-uri node) (get-in node [:light-state :network-uri]) config/default-network-uri))
            net-uri (light-core/resolve-offer-network-uri (merge (:light-state node) node))
            suites (browser/resolve-browser-default-offer-suites opts-map)
            sid (light-core/compute-session-id caller-pub callee-pub caller-eph)
