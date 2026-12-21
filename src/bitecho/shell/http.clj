@@ -48,8 +48,9 @@
            [java.net InetSocketAddress ServerSocket Socket SocketException URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio ByteBuffer]
+           [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file CopyOption Files StandardCopyOption]
+           [java.nio.file CopyOption Files OpenOption StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute PosixFilePermissions]
            [java.security KeyFactory KeyPair MessageDigest PrivateKey SecureRandom Signature]
            [java.security.cert CertificateFactory X509Certificate]
@@ -4377,3 +4378,81 @@
   "Returns generation-tagged HTTP shell lifecycle & diagnostic counters."
   [servers]
   (infra/shell-status-summary @(:shell-atom servers)))
+
+;; =============================================================================
+;; BIP-057 Phase 3 Dormant Enablement: 0600 Fsync WAL & Opt-In Gateway Init
+;; =============================================================================
+
+(defn load-service-gateway-wal-lines!
+  "BIP-057 Phase 3 (`L1`): Reads persisted EDN lines from `<state-dir>/rpc-receipts.wal.edn`,
+   returning `[]` when the file does not exist."
+  [state-dir]
+  (when (and (string? state-dir) (not (str/blank? state-dir)))
+    (let [f (io/file state-dir "rpc-receipts.wal.edn")]
+      (if (.exists f)
+        (vec (str/split-lines (slurp f)))
+        []))))
+
+(defn append-service-gateway-wal-effects!
+  "BIP-057 Phase 3 (`L1`): Persists every `:wal-append-fsync` effect in `effects` to
+   `0600` (`rw-------`) `<state-dir>/rpc-receipts.wal.edn` and calls `FileChannel/.force(true)`
+   (`fsync`) before returning. Fails closed loudly if `state-dir` is blank (Axiom M1)."
+  [state-dir effects]
+  (let [wal-recs (keep #(when (= :wal-append-fsync (:effect %)) (:record %)) effects)]
+    (when (seq wal-recs)
+      (when-not (and (string? state-dir) (not (str/blank? state-dir)))
+        (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
+                        {:error :service-gateway-wal-invalid-state-dir :state-dir state-dir})))
+      (let [dir (io/file state-dir)
+            _ (.mkdirs dir)
+            f (io/file dir "rpc-receipts.wal.edn")
+            p (.toPath f)
+            perms (PosixFilePermissions/fromString "rw-------")
+            _ (when-not (.exists f)
+                (Files/createFile p (into-array java.nio.file.attribute.FileAttribute
+                                                [(PosixFilePermissions/asFileAttribute perms)])))
+            _ (try (Files/setPosixFilePermissions p perms) (catch Exception _ nil))
+            payload (apply str (map #(str (pr-str %) "\n") wal-recs))
+            buf (ByteBuffer/wrap (.getBytes payload StandardCharsets/UTF_8))]
+        (with-open [ch (FileChannel/open p (into-array OpenOption [StandardOpenOption/CREATE
+                                                                   StandardOpenOption/WRITE
+                                                                   StandardOpenOption/APPEND]))]
+          (while (.hasRemaining buf)
+            (.write ch buf))
+          (.force ch true))))))
+
+(defn maybe-init-native-datalog-service-gateway!
+  "BIP-057 Phase 3 (`L1`–`L3`): Opt-in native `:datalog-query` service gateway initializer.
+   - Strictly **default-OFF**: returns `nil` (zero atoms, zero disk I/O) unless
+     `:enable-datalog-service-gateway?` is explicitly `true`.
+   - When explicitly enabled, fails closed on blank `:state-dir` or missing provider signing
+     identity (`Axiom M1`/`L2`), replays `<state-dir>/rpc-receipts.wal.edn`, registers
+     `core.datalog`, and surfaces `:boot-diagnostics` (`Nexus L1`)."
+  [cfg ident]
+  (let [pol (service-gw/resolve-native-datalog-gateway-policy cfg)]
+    (when (:enabled? pol)
+      (let [raw-sd (if (contains? cfg :state-dir) (:state-dir cfg) "data/infra")
+            _ (when-not (and (string? raw-sd) (not (str/blank? raw-sd)))
+                (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
+                                {:error :service-gateway-invalid-state-dir :state-dir raw-sd})))
+            prov-pk (or (:pubkey ident) (:pubkey-hex ident))
+            prov-sk (or (:privkey ident) (:privkey-bytes ident) (:private ident))
+            _ (when-not (and (string? prov-pk) (not (str/blank? prov-pk)) (some? prov-sk))
+                (throw (ex-info "Cannot enable service gateway: missing provider signing key"
+                                {:error :service-gateway-missing-provider-key})))
+            wal-lines (load-service-gateway-wal-lines! raw-sd)
+            gw-st (service-gw/init-native-datalog-gateway-state
+                   {:provider-principal prov-pk
+                    :provider-privkey prov-sk
+                    :price-ech (:price-ech pol)
+                    :settlement-mode (:settlement-mode pol)
+                    :advertise? (:advertise? pol)
+                    :wal-lines wal-lines
+                    :now-ms (System/currentTimeMillis)})
+            gw-atom (atom gw-st)
+            wal-fn (fn [effects]
+                     (append-service-gateway-wal-effects! raw-sd effects))]
+        {:service-gateway-atom gw-atom
+         :service-gateway-wal-fn wal-fn
+         :boot-diagnostics (:boot-diagnostics gw-st)
+         :policy pol}))))

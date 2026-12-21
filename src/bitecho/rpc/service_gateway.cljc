@@ -1368,3 +1368,130 @@
        :error (or (:error err-fx) (:reason diag-fx) :datalog-query-failed)
        :diagnose diag-fx
        :effects fx})))
+
+;; =============================================================================
+;; 11. Phase 3 Dormant Enablement Wiring (Default-OFF CLI Flags & WAL Init)
+;; =============================================================================
+
+(def service-gateway-cli-flags
+  "BIP-057 Phase 3 (`L1`–`L3`): Canonical operator CLI flags for opt-in native `:datalog-query`
+   service gateway enablement (strictly default-OFF)."
+  #{"--enable-datalog-service-gateway"
+    "--datalog-service-price-ech"
+    "--datalog-service-settlement-mode"
+    "--datalog-service-advertise"})
+
+(defn- parse-pos-ech-int-strict
+  [raw flag-name]
+  (let [s (str/trim (str raw))]
+    (when-not (re-matches #"[0-9]+" s)
+      (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected positive integer)")
+                      {:error :invalid-service-gateway-flag :flag flag-name :value raw})))
+    (let [n #?(:clj (Long/parseLong s) :cljs (js/parseInt s 10))]
+      (when-not (and (safe-ech-int? n) (pos? n))
+        (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected positive integer)")
+                        {:error :invalid-service-gateway-flag :flag flag-name :value raw})))
+      n)))
+
+(defn- parse-settlement-mode-strict
+  [raw flag-name]
+  (let [s (str/lower-case (str/trim (str (if (keyword? raw) (name raw) raw))))]
+    (case s
+      "burn" :burn
+      "escrow" :escrow
+      (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected burn or escrow)")
+                      {:error :invalid-service-gateway-flag :flag flag-name :value raw})))))
+
+(defn parse-service-gateway-cli-flags
+  "BIP-057 Phase 3 (`L1`–`L3`): Purely parses optional operator CLI flags for the native
+   `:datalog-query` service gateway (`--enable-datalog-service-gateway`,
+   `--datalog-service-price-ech <pos-int>`, `--datalog-service-settlement-mode burn|escrow`,
+   `--datalog-service-advertise`). Returns `{}` when omitted (strictly default-OFF); fails
+   closed with `ex-info` on invalid or missing flag values."
+  [args]
+  (let [argv (vec (or args []))]
+    (loop [i 0
+           acc {}]
+      (if (>= i (count argv))
+        acc
+        (let [a (str (nth argv i))]
+          (cond
+            (= a "--enable-datalog-service-gateway")
+            (recur (inc i) (assoc acc :enable-datalog-service-gateway? true))
+
+            (= a "--datalog-service-advertise")
+            (recur (inc i) (assoc acc :datalog-service-advertise? true))
+
+            (= a "--datalog-service-price-ech")
+            (if (< (inc i) (count argv))
+              (recur (+ i 2)
+                     (assoc acc :datalog-service-price-ech
+                            (parse-pos-ech-int-strict (nth argv (inc i)) "--datalog-service-price-ech")))
+              (throw (ex-info "Missing value for --datalog-service-price-ech"
+                              {:error :missing-flag-value :flag "--datalog-service-price-ech"})))
+
+            (str/starts-with? a "--datalog-service-price-ech=")
+            (let [v (subs a (count "--datalog-service-price-ech="))]
+              (recur (inc i)
+                     (assoc acc :datalog-service-price-ech
+                            (parse-pos-ech-int-strict v "--datalog-service-price-ech"))))
+
+            (= a "--datalog-service-settlement-mode")
+            (if (< (inc i) (count argv))
+              (recur (+ i 2)
+                     (assoc acc :datalog-service-settlement-mode
+                            (parse-settlement-mode-strict (nth argv (inc i)) "--datalog-service-settlement-mode")))
+              (throw (ex-info "Missing value for --datalog-service-settlement-mode"
+                              {:error :missing-flag-value :flag "--datalog-service-settlement-mode"})))
+
+            (str/starts-with? a "--datalog-service-settlement-mode=")
+            (let [v (subs a (count "--datalog-service-settlement-mode="))]
+              (recur (inc i)
+                     (assoc acc :datalog-service-settlement-mode
+                            (parse-settlement-mode-strict v "--datalog-service-settlement-mode"))))
+
+            :else
+            (recur (inc i) acc)))))))
+
+(defn resolve-native-datalog-gateway-policy
+  "BIP-057 Phase 3 (`L1`–`L3`): Purely validates and resolves the native `:datalog-query`
+   service gateway policy from `cfg`. Strictly default-OFF (`{:enabled? false}`) unless
+   `:enable-datalog-service-gateway?` is explicitly `true`."
+  [cfg]
+  (let [m (or cfg {})
+        raw-en (:enable-datalog-service-gateway? m)
+        _ (when (and (some? raw-en) (not (boolean? raw-en)))
+            (throw (ex-info (str "Invalid :enable-datalog-service-gateway?: " (pr-str raw-en))
+                            {:error :invalid-service-gateway-config :key :enable-datalog-service-gateway?})))
+        raw-adv (:datalog-service-advertise? m)
+        _ (when (and (some? raw-adv) (not (boolean? raw-adv)))
+            (throw (ex-info (str "Invalid :datalog-service-advertise?: " (pr-str raw-adv))
+                            {:error :invalid-service-gateway-config :key :datalog-service-advertise?})))
+        price (if (contains? m :datalog-service-price-ech)
+                (parse-pos-ech-int-strict (:datalog-service-price-ech m) ":datalog-service-price-ech")
+                100)
+        mode (if (contains? m :datalog-service-settlement-mode)
+               (parse-settlement-mode-strict (:datalog-service-settlement-mode m) ":datalog-service-settlement-mode")
+               :burn)]
+    {:enabled? (true? raw-en)
+     :price-ech price
+     :settlement-mode mode
+     :advertise? (true? raw-adv)}))
+
+(defn init-native-datalog-gateway-state
+  "BIP-057 Phase 3 (`L1`–`L3`): Purely initializes a native `:datalog-query` `service-gateway`
+   state, replaying any persisted `wal-lines` via `replay-wal-lines`, preserving replay
+   `:boot-diagnostics` (Rule 5), and registering `make-native-datalog-service-spec` (`core.datalog`)."
+  [{:keys [provider-principal provider-privkey price-ech settlement-mode advertise? wal-lines now-ms]}]
+  (let [init-opts {:provider-principal provider-principal
+                   :provider-privkey provider-privkey}
+        {:keys [state diagnostics]} (if (seq wal-lines)
+                                      (replay-wal-lines init-opts wal-lines (long (or now-ms 0)))
+                                      {:state (init-gateway-state init-opts) :diagnostics []})
+        spec (make-native-datalog-service-spec
+              (cond-> {:advertise? (true? advertise?)}
+                (some? price-ech) (assoc :price-ech price-ech)
+                (some? settlement-mode) (assoc :settlement-mode settlement-mode)))
+        [st' reg-fx] (transition-gateway state {:type :register-service :service spec})
+        reg-diags (filterv #(= :diagnose (:effect %)) reg-fx)]
+    (assoc st' :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))))

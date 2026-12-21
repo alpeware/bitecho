@@ -38,6 +38,7 @@
             [bitecho.bip057-phase1a-service-gateway-test]
             [bitecho.bip057-phase1b-shell-and-framing-test]
             [bitecho.bip057-phase2-capability-and-browser-test]
+            [bitecho.bip057-phase3-dormant-enablement-test]
             [bitecho.bip057-phase3-native-datalog-pilot-test]
             [bitecho.bip057-pre-gate-test]
             [bitecho.browser-bundle-sci-split-test]

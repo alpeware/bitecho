@@ -7931,6 +7931,73 @@
                     (name source) "\",\"digest\":\"" (:digest res) "\"}\n")))
      res)))
 
+(defn load-service-gateway-wal-lines!
+  "BIP-057 Phase 3 (`L1`, Node.js): Reads persisted EDN lines from
+   `<state-dir>/rpc-receipts.wal.edn`, returning `[]` when absent."
+  [state-dir]
+  (if (and (string? state-dir) (not (str/blank? state-dir)))
+    (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")]
+      (if (.existsSync ^js node-fs wfile)
+        (vec (str/split-lines (.readFileSync ^js node-fs wfile "utf8")))
+        []))
+    []))
+
+(defn append-service-gateway-wal-effects!
+  "BIP-057 Phase 3 (`L1`, Node.js): Appends every `:wal-append-fsync` effect in `effects`
+   to `0600` `<state-dir>/rpc-receipts.wal.edn` and calls `fsyncSync` before returning.
+   Fails closed loudly if `state-dir` is blank (Axiom M1)."
+  [state-dir effects]
+  (let [wal-recs (keep #(when (= :wal-append-fsync (:effect %)) (:record %)) effects)]
+    (when (seq wal-recs)
+      (when-not (and (string? state-dir) (not (str/blank? state-dir)))
+        (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
+                        {:error :service-gateway-wal-invalid-state-dir :state-dir state-dir})))
+      (when-not (.existsSync ^js node-fs state-dir)
+        (.mkdirSync ^js node-fs state-dir #js {:recursive true}))
+      (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")
+            payload (apply str (map #(str (pr-str %) "\n") wal-recs))
+            fd (.openSync ^js node-fs wfile "a" 0600)]
+        (try
+          (.writeSync ^js node-fs fd payload nil "utf8")
+          (.fsyncSync ^js node-fs fd)
+          (finally
+            (.closeSync ^js node-fs fd)))
+        (try (.chmodSync ^js node-fs wfile 0600) (catch :default _ nil))))))
+
+(defn maybe-init-native-datalog-service-gateway!
+  "BIP-057 Phase 3 (`L1`–`L3`, Node.js): Opt-in native `:datalog-query` service gateway
+   initializer. Strictly **default-OFF**: returns `nil` (zero atoms, zero disk I/O) unless
+   `:enable-datalog-service-gateway?` is explicitly `true`. Fails closed on blank `:state-dir`
+   or missing provider signing key (`Axiom M1`/`L2`)."
+  [cfg ident]
+  (let [pol (service-gw/resolve-native-datalog-gateway-policy cfg)]
+    (when (:enabled? pol)
+      (let [raw-sd (if (contains? cfg :state-dir) (:state-dir cfg) ".bitecho-node-infra")
+            _ (when-not (and (string? raw-sd) (not (str/blank? raw-sd)))
+                (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
+                                {:error :service-gateway-invalid-state-dir :state-dir raw-sd})))
+            prov-pk (or (:pubkey-hex ident) (:pubkey ident))
+            prov-sk (or (:privkey-bytes ident) (:privkey ident))
+            _ (when-not (and (string? prov-pk) (not (str/blank? prov-pk)) (some? prov-sk))
+                (throw (ex-info "Cannot enable service gateway: missing provider signing key"
+                                {:error :service-gateway-missing-provider-key})))
+            wal-lines (load-service-gateway-wal-lines! raw-sd)
+            gw-st (service-gw/init-native-datalog-gateway-state
+                   {:provider-principal prov-pk
+                    :provider-privkey prov-sk
+                    :price-ech (:price-ech pol)
+                    :settlement-mode (:settlement-mode pol)
+                    :advertise? (:advertise? pol)
+                    :wal-lines wal-lines
+                    :now-ms (.now js/Date)})
+            gw-atom (atom gw-st)
+            wal-fn (fn [effects]
+                     (append-service-gateway-wal-effects! raw-sd effects))]
+        {:service-gateway-atom gw-atom
+         :service-gateway-wal-fn wal-fn
+         :boot-diagnostics (:boot-diagnostics gw-st)
+         :policy pol}))))
+
 (defn start-infra-node!
   "Starts the complete Node.js infra-node stack (`runtime`, `dns`, `http`, `https`+`CONNECT`, `smtp`, `diag`, `heartbeat`).
    Enforces OS-atomic `serve.lock` single-instance guard (BIP-022 Stage B Row 10)."
@@ -7993,6 +8060,9 @@
                          (when-let [p (:seed-genesis-policy-path config)]
                            (when (.existsSync node-fs p)
                              (edn/read-string (.readFileSync node-fs p "utf8")))))
+            gw-ctx (when-not (:service-gateway-atom config)
+                     (maybe-init-native-datalog-service-gateway!
+                      (assoc config :state-dir state-dir) ident))
             eff-config (cond-> config
                          seed-pol (assoc :seed-genesis-policy seed-pol))
             {:keys [instance policy-boot]} (core-infra/hydrate-infra-subnet-instance eff-config node-id pk snap)
@@ -8038,35 +8108,37 @@
                        :mesh-chunk-handlers (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))
                        :smtp-line-buffer (fn [^js s] (when s (try (.destroy s) (catch :default _ nil))))
                        :persistence-writers (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))})))
-            rt {:config config
-                :node-id node-id
-                :state-dir state-dir
-                :lock-state lock-state
-                :state-root-atom state-root-atom
-                :shell-atom rt-shell-atom
-                :subnet-atom (atom inst0)
-                :staged-unhashed-bytes-atom (atom 0)
-                :compressed-cache-atom (atom (core-infra/new-compression-cache))
-                :app-release-atom (atom (app-release/init-release-state
-                                         {:genesis-anchor-cid (or (:genesis-anchor-cid config)
-                                                                  (get-in inst0 [:policy :subnet/genesis-policy-cid]))
-                                          :trusted-signers (or (:release-signers config)
-                                                               (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
-                                          :threshold (or (:release-threshold config) 2)
-                                          :require-pqc-identity? (boolean (:require-pqc-identity? config))
-                                          :max-bytes (:app-release-max-bytes config)}))
-                :epoch-atom (atom 1)
-                :peer-identity ident
-                :default-sender pk
-                :node-privkey sk
-                :key-provider (:key-provider ident)
-                :keystore-security-tier (:keystore-security-tier ident)
-                :principal-id (:principal-id ident)
-                :sig-alg (:sig-alg ident)
-                :mldsa65-ready? (boolean (:mldsa65-keypair ident))
-                :tls-secret tls-secret
-                :tls-ctx-atom tls-ctx-atom
-                :tls-pem-atom tls-pem-atom}
+            rt (cond-> {:config eff-config
+                        :node-id node-id
+                        :state-dir state-dir
+                        :lock-state lock-state
+                        :state-root-atom state-root-atom
+                        :shell-atom rt-shell-atom
+                        :subnet-atom (atom inst0)
+                        :staged-unhashed-bytes-atom (atom 0)
+                        :compressed-cache-atom (atom (core-infra/new-compression-cache))
+                        :app-release-atom (atom (app-release/init-release-state
+                                                 {:genesis-anchor-cid (or (:genesis-anchor-cid config)
+                                                                          (get-in inst0 [:policy :subnet/genesis-policy-cid]))
+                                                  :trusted-signers (or (:release-signers config)
+                                                                       (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
+                                                  :threshold (or (:release-threshold config) 2)
+                                                  :require-pqc-identity? (boolean (:require-pqc-identity? config))
+                                                  :max-bytes (:app-release-max-bytes config)}))
+                        :epoch-atom (atom 1)
+                        :peer-identity ident
+                        :default-sender pk
+                        :node-privkey sk
+                        :key-provider (:key-provider ident)
+                        :keystore-security-tier (:keystore-security-tier ident)
+                        :principal-id (:principal-id ident)
+                        :sig-alg (:sig-alg ident)
+                        :mldsa65-ready? (boolean (:mldsa65-keypair ident))
+                        :tls-secret tls-secret
+                        :tls-ctx-atom tls-ctx-atom
+                        :tls-pem-atom tls-pem-atom}
+                 (:service-gateway-atom gw-ctx) (assoc :service-gateway-atom (:service-gateway-atom gw-ctx)
+                                                       :service-gateway-wal-fn (:service-gateway-wal-fn gw-ctx)))
             _ (reset! rt-atom rt)
             ;; BIP-024 §2.5 (F4): Consume --cold-root-recovery-cid on Node infra-node startup
             _ (when-let [rec-cid (:cold-root-recovery-cid config)]
@@ -8757,7 +8829,8 @@
         strict-policy-boot? (boolean (some #{"--strict-policy-boot"} argv))
         pqc-flags (parse-window1-pqc-cli-flags argv)
         storage-rpc-flags (transport-rpc/parse-storage-rpc-cli-flags argv)
-        cfg (cond-> (merge base-cfg pqc-flags storage-rpc-flags)
+        svc-gw-flags (service-gw/parse-service-gateway-cli-flags argv)
+        cfg (cond-> (merge base-cfg pqc-flags storage-rpc-flags svc-gw-flags)
               strict-policy-boot? (assoc :strict-policy-boot? true)
               seed-genesis-policy-path (assoc :seed-genesis-policy-path seed-genesis-policy-path)
               node-id (assoc :node/id (keyword node-id))
@@ -8767,6 +8840,7 @@
               dns-port (assoc-in [:dns :port] (js/parseInt dns-port 10))
               smtp-port (assoc-in [:smtp :port] (js/parseInt smtp-port 10)))]
     (transport-rpc/resolve-storage-metering-policy cfg)
+    (service-gw/resolve-native-datalog-gateway-policy cfg)
     cfg))
 
 (defn- cmd-check-pointer!
@@ -8910,7 +8984,8 @@
       (= first-arg "run")
       (try
         (let [extra (cond-> (merge (parse-window1-pqc-cli-flags argv)
-                                   (transport-rpc/parse-storage-rpc-cli-flags argv))
+                                   (transport-rpc/parse-storage-rpc-cli-flags argv)
+                                   (service-gw/parse-service-gateway-cli-flags argv))
                       cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]
           (cmd-run! (second argv) (when (seq extra) extra)))
         (catch :default e

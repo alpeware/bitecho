@@ -4,6 +4,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.circle :as circle]
             [bitecho.light-node.core :as light-core]
+            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.acme :as acme-shell]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.dns :as dns-shell]
@@ -44,7 +45,7 @@
   (println "Bitecho Node CLI")
   (println "Usage:")
   (println "  bitecho run <config.edn>")
-  (println "  bitecho infra-node <config.edn> [--storage-rpc-enforce] [--storage-rpc-metering-mode shadow|enforce]")
+  (println "  bitecho infra-node <config.edn> [--storage-rpc-enforce] [--storage-rpc-metering-mode shadow|enforce] [--enable-datalog-service-gateway]")
   (println "  bitecho migrate-infra <config.edn>")
   (println "  bitecho print-fingerprint <config.edn>")
   (println "  bitecho list-mail <config.edn>")
@@ -145,9 +146,13 @@
                                  (when-let [snap (mesh/build-validator-chain-state-snapshot
                                                   st (:identity val-node) pubkey nonce)]
                                    [snap])))))
+        gw-ctx (when-not (:service-gateway-atom cfg)
+                 (http-shell/maybe-init-native-datalog-service-gateway! cfg ident))
         cfg (cond-> cfg
               epoch-fn (assoc :epoch-fn epoch-fn)
-              inband-fetcher (assoc :inband-snapshot-fetcher inband-fetcher))
+              inband-fetcher (assoc :inband-snapshot-fetcher inband-fetcher)
+              (:service-gateway-atom gw-ctx) (assoc :service-gateway-atom (:service-gateway-atom gw-ctx)
+                                                    :service-gateway-wal-fn (:service-gateway-wal-fn gw-ctx)))
         tls-mgr (http-shell/init-tls-manager! {:state-dir state-dir
                                                :domain (or (:domain cfg) "localhost")})
         {:keys [pubkey identity all-nodes runtime]}
@@ -534,8 +539,10 @@
        (System/exit 1))
      (let [cfg (try
                  (let [merged (merge (edn/read-string (slurp f))
-                                     (transport-rpc/parse-storage-rpc-cli-flags extra-args))]
+                                     (transport-rpc/parse-storage-rpc-cli-flags extra-args)
+                                     (service-gw/parse-service-gateway-cli-flags extra-args))]
                    (transport-rpc/resolve-storage-metering-policy merged)
+                   (service-gw/resolve-native-datalog-gateway-policy merged)
                    merged)
                  (catch clojure.lang.ExceptionInfo e
                    (binding [*out* *err*]

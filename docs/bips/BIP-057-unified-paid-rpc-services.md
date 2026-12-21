@@ -121,6 +121,7 @@ Single pure reducer `(transition-gateway state event) -> [new-state effects]` (`
 2. **Phase 1 (`BIP-056` Wave 3 — Paid Plugins):** Pure `bitecho.rpc.service-gateway`, `BPR1:` `:payment`/`:dac`/`:settlement-receipt` framing, `:burn` + `BIP-049` `:escrow` (`:flat`, `<= 1` active reserve/HWM channel, `25%` burn floor), `fsync` 3-table WAL, and `Rule 6` flag inventory.
 3. **Phase 2 (Capability Advertisement & Browser `:paid-mutation`):** `<= 192 KiB` descriptors + `:capability/rpc-service`, opt-in `:rpc-services`, `ctl service list/quote`, `/app/browser/` `:paid-mutation`.
 4. **Phase 3 (Native Core Convergence):** Pilot on `:datalog-query`, then `:blob-*`, `:pointer-*`, `:directory/*`, `:mealy/*` over P2P DTLS/WebRTC & `/relay/v1/send` with zero wire op-name changes.
+   - **Dormant Opt-In Wiring (`L1`–`L3`, strictly default-OFF):** Both JVM (`bitecho infra-node`) and Node (`full-node-main` `infra-node`/`run`) wire `--enable-datalog-service-gateway` (default `false`), `--datalog-service-price-ech <pos-int>` (default `100`), `--datalog-service-settlement-mode burn|escrow` (default `burn`), and `--datalog-service-advertise` (default `false`), persisting `:wal-append-fsync` receipts to `0600` `<state-dir>/rpc-receipts.wal.edn`. Omitting `--enable-datalog-service-gateway` keeps `:service-gateway-atom` strictly `nil` (zero live fleet impact until explicit operator/Simon GO).
 
 ---
 
