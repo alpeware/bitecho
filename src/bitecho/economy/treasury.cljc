@@ -321,6 +321,371 @@
              delta (mul-div-floor (- max-k base-k) smooth-bps 10000)]
          (min max-k (+ base-k delta)))))))
 
+;; ---------------------------------------------------------------------------
+;; BIP-058 §3 / §4 / §8 Active-Duty Weighting (isqrt, s_max=33%) & EIP-1559
+;; ---------------------------------------------------------------------------
+
+(def active-duty-s-max-bps
+  "BIP-058 §4 / §8 normative per-validator saturation cap in basis points (3300 bps = 33.00%)."
+  3300)
+
+(def default-fee-scale-bps
+  "BIP-058 §3 / §8 nominal EIP-1559 fee scale in basis points (10000 bps = 1.00x)."
+  10000)
+
+(def min-fee-scale-bps
+  "BIP-058 §3 starvation-safe minimum EIP-1559 fee scale in basis points (100 bps = 0.01x)."
+  100)
+
+(def max-fee-scale-bps
+  "BIP-058 §3 / §8 default maximum EIP-1559 fee scale in basis points (100000 bps = 10.00x)."
+  100000)
+
+(def default-fee-target-annual-bps
+  "BIP-058 §3 / §8 EIP-1559 annualized supply burn target in basis points (500 bps = 5%/yr of S_circ)."
+  500)
+
+(def default-fee-max-step-bps
+  "BIP-058 §3 / §8 EIP-1559 max per-adjustment step in basis points (+/-1250 bps = 1/8)."
+  1250)
+
+(def default-fee-deadband-bps
+  "BIP-058 §3 / §8 EIP-1559 symmetric hysteresis deadband around target in basis points (+/-1000 bps = +/-10%)."
+  1000)
+
+(def default-trailing-burn-epochs
+  "BIP-058 §3 / §8 default trailing burn window in epochs (168 epochs = 7 days @ 1h epochs)."
+  168)
+
+(def default-epochs-per-year
+  "Canonical 1-hour epochs per 365-day year (365 * 24 = 8,760)."
+  8760)
+
+(defn integer-sqrt
+  "BIP-058 §4 pure BigInt floor square root `floor(sqrt(n))` for non-negative integers.
+   Returns `0` for nil or `n <= 0`. Zero floating-point operations; bit-identical across
+   JVM and CLJS up to and beyond `42B @ 10^5` (`4.2e15 -> 64807406`)."
+  [n]
+  (let [safe-n (if (number? n) (max 0 (long n)) 0)]
+    (cond
+      (<= safe-n 0) 0
+      (= safe-n 1) 1
+      :else
+      #?(:clj (let [bn (bigint safe-n)
+                    shift (quot (inc (.bitLength (biginteger bn))) 2)
+                    x0 (bigint (.shiftLeft java.math.BigInteger/ONE (int shift)))]
+                (loop [x x0]
+                  (let [y (quot (+ x (quot bn x)) 2N)]
+                    (if (>= y x)
+                      (long x)
+                      (recur y)))))
+         :cljs (let [bn (js/BigInt (js/Math.trunc safe-n))
+                     x0 (js* "1n << BigInt(Math.ceil((~{}).toString(2).length / 2))" bn)
+                     two (js/BigInt 2)]
+                 (loop [x x0]
+                   (let [y (js* "(~{} + (~{} / ~{})) / ~{}" x bn x two)]
+                     (if (js* "~{} >= ~{}" y x)
+                       (js/Number x)
+                       (recur y)))))))))
+
+(defn- bigint-gte-prod?
+  "True iff integer `a * b >= c * d` using exact BigInt / js/BigInt arithmetic."
+  [a b c d]
+  #?(:clj (>= (* (bigint a) (bigint b)) (* (bigint c) (bigint d)))
+     :cljs (let [ba (js/BigInt (js/Math.trunc a))
+                 bb (js/BigInt (js/Math.trunc b))
+                 bc (js/BigInt (js/Math.trunc c))
+                 bd (js/BigInt (js/Math.trunc d))]
+             (boolean (js* "(~{} * ~{}) >= (~{} * ~{})" ba bb bc bd)))))
+
+(defn- mul-div-quot-rem
+  "Exact overflow-safe `[quot-long rem-bigint]` for non-negative `a * b / d`."
+  [a b d]
+  #?(:clj (let [prod (* (bigint a) (bigint b))
+                bd (bigint d)]
+            [(long (quot prod bd)) (rem prod bd)])
+     :cljs (let [ba (js/BigInt (js/Math.trunc a))
+                 bb (js/BigInt (js/Math.trunc b))
+                 bd (js/BigInt (js/Math.trunc d))
+                 prod (js* "(~{} * ~{})" ba bb)
+                 q (js* "~{} / ~{}" prod bd)
+                 r (js* "~{} % ~{}" prod bd)]
+             [(js/Number q) r])))
+
+(defn- compare-bigint-desc
+  [r1 r2]
+  #?(:clj (compare r2 r1)
+     :cljs (cond
+             (js* "~{} > ~{}" r2 r1) 1
+             (js* "~{} < ~{}" r2 r1) -1
+             :else 0)))
+
+(defn- extract-work-score
+  [v]
+  (cond
+    (nil? v) 0
+    (integer? v) (max 0 (long v))
+    (number? v) (max 0 (long v))
+    (map? v) (extract-work-score
+              (or (:attested-work v)
+                  (:work v)
+                  (:score v)
+                  (:routing-score v)))
+    :else 0))
+
+(defn- normalize-active-duty-entries
+  "Extracts positive attested-work entries `[[pubkey-key canon-key weight] ...]`
+   sorted canonically by `[canon-key (str pubkey-key)]`. Passive/zero-work entries
+   are strictly excluded (`0` mint)."
+  [attested-work weight-fn]
+  (let [raw-pairs (cond
+                    (map? attested-work)
+                    (map (fn [[k v]] [k (extract-work-score v)]) attested-work)
+
+                    (coll? attested-work)
+                    (keep (fn [item]
+                            (cond
+                              (and (map? item) (or (:pubkey item) (:node item) (:id item)))
+                              [(or (:pubkey item) (:node item) (:id item))
+                               (extract-work-score item)]
+
+                              (and (vector? item) (= 2 (count item)))
+                              [(first item) (extract-work-score (second item))]
+
+                              :else nil))
+                          attested-work)
+
+                    :else [])
+        xf (if (= :linear weight-fn)
+             identity
+             integer-sqrt)
+        positive (->> raw-pairs
+                      (keep (fn [[k raw-w]]
+                              (when (some? k)
+                                (let [w (xf (max 0 (long raw-w)))]
+                                  (when (pos? w)
+                                    [k (or (norm-acct-key k) (str k)) w]))))))]
+    (vec (sort-by (fn [[k canon _]] [canon (str k)]) positive))))
+
+(defn distribute-active-duty-shares
+  "BIP-058 §4 / §8 concave `isqrt` active-duty mint distributor with iterative
+   `s_max <= 3300 bps` (`33%`) anti-concentration saturation & H2 largest-remainder
+   canonical pubkey tie-breaking:
+   - Passive balances / zero attested work strictly receive `0` (omitted from result).
+   - Every recipient share obeys `share <= floor(total-amount * eff-s-max-bps / 10000)`
+     where `eff-s-max-bps` is normatively capped `<= 3300` bps (`33%`).
+   - Iterative water-filling caps nodes whose fractional allocation `>= cap` and
+     redistributes surplus across remaining nodes.
+   - Final uncapped pool uses exact BigInt `quot`/`rem` largest-remainder ordering
+     (descending remainder, tie-break ascending canonical pubkey), yielding zero dust
+     whenever `(count active) * cap >= total-amount` (e.g. `>= 4` active nodes at `33%`)."
+  ([total-amount attested-work]
+   (distribute-active-duty-shares total-amount attested-work {}))
+  ([total-amount attested-work opts]
+   (let [o (or opts {})
+         safe-amt (max 0 (long (or total-amount 0)))
+         weight-fn (or (:weight-fn o) :isqrt)
+         s-max-bps (max 1 (min active-duty-s-max-bps
+                               (long (or (:s-max-bps o) (:validator-stake-saturation-bps o) active-duty-s-max-bps))))
+         entries (normalize-active-duty-entries attested-work weight-fn)]
+     (if (or (zero? safe-amt) (empty? entries))
+       {}
+       (let [cap (mul-div-floor safe-amt s-max-bps 10000)]
+         (if (zero? cap)
+           {}
+           (loop [uncapped entries
+                  rem-amt safe-amt
+                  allocs {}]
+             (if (or (empty? uncapped) (<= rem-amt 0))
+               allocs
+               (let [tot-w (reduce (fn [acc [_ _ w]] (+ acc (long w))) 0 uncapped)]
+                 (if (<= tot-w 0)
+                   allocs
+                   (let [over (vec (filter (fn [[_ _ w]] (bigint-gte-prod? rem-amt w cap tot-w)) uncapped))]
+                     (if (seq over)
+                       (let [over-keys (into #{} (map first) over)
+                             max-by-budget (quot rem-amt cap)
+                             capped-list (if (<= (count over) max-by-budget)
+                                           over
+                                           (subvec over 0 max-by-budget))
+                             next-allocs (reduce (fn [m [k _ _]] (assoc m k cap)) allocs capped-list)
+                             next-rem (- rem-amt (* (count capped-list) cap))
+                             next-uncapped (vec (remove (fn [[k _ _]] (contains? over-keys k)) uncapped))]
+                         (if (and (= (count capped-list) (count over)) (seq next-uncapped) (pos? next-rem))
+                           (recur next-uncapped next-rem next-allocs)
+                           next-allocs))
+                       ;; No uncapped node reaches `cap`: H2 largest-remainder allocates 100% of `rem-amt` cleanly
+                       (let [qr-entries (mapv (fn [[k canon w]]
+                                                (let [[q r] (mul-div-quot-rem rem-amt w tot-w)]
+                                                  [k canon q r]))
+                                              uncapped)
+                             base-sum (reduce (fn [acc [_ _ q _]] (+ acc (long q))) 0 qr-entries)
+                             deficit (- rem-amt base-sum)
+                             ranked (sort (fn [[_ c1 _ r1] [_ c2 _ r2]]
+                                            (let [rc (compare-bigint-desc r1 r2)]
+                                              (if (zero? rc)
+                                                (compare c1 c2)
+                                                rc)))
+                                          qr-entries)
+                             bonus-keys (into #{} (map first) (take deficit ranked))]
+                         (reduce (fn [m [k _ q _]]
+                                   (let [final-amt (+ (long q) (if (contains? bonus-keys k) 1 0))]
+                                     (if (pos? final-amt)
+                                       (assoc m k final-amt)
+                                       m)))
+                                 allocs
+                                 qr-entries))))))))))))))
+
+(defn target-window-burn
+  "BIP-058 §3 / §8 integer target burn over a `window-epochs` window:
+     floor(S_circ * target-annual-bps * window-epochs / (10000 * epochs-per-year))
+   Overflow-safe via BigInt / js/BigInt intermediates (zero floats, bit-identical)."
+  ([s-circ-ech]
+   (target-window-burn s-circ-ech {}))
+  ([s-circ-ech opts]
+   (let [o (or opts {})
+         s-circ (max 0 (long (or s-circ-ech 0)))
+         annual-bps (max 0 (long (or (:target-annual-bps o)
+                                     (:fee-controller-target-annual-bps o)
+                                     default-fee-target-annual-bps)))
+         win-eps (max 1 (long (or (:window-epochs o)
+                                  (:n-epochs o)
+                                  (:treasury-trailing-epochs o)
+                                  default-trailing-burn-epochs)))
+         ep-yr (max 1 (long (or (:epochs-per-year o) default-epochs-per-year)))]
+     #?(:clj (long (quot (* (bigint s-circ) (bigint annual-bps) (bigint win-eps))
+                         (* 10000N (bigint ep-yr))))
+        :cljs (let [bs (js/BigInt (js/Math.trunc s-circ))
+                    ba (js/BigInt (js/Math.trunc annual-bps))
+                    bw (js/BigInt (js/Math.trunc win-eps))
+                    bd (js/BigInt (* 10000 ep-yr))]
+                (js/Number (js* "(~{} * ~{} * ~{}) / ~{}" bs ba bw bd)))))))
+
+(defn step-fee-scale-controller
+  "BIP-058 §3 / §8 pure integer EIP-1559 supply-target fee-scale controller with
+   symmetric `+/-10%` (`+/-1000 bps`) hysteresis deadband and `+/-1250 bps` (`1/8`) max step:
+   - Compares `:actual-burn` (or sum of padded `:trailing-burns` over `:window-epochs`)
+     against `:target-burn` (or `target-window-burn(S_circ)` at 500 bps/yr default).
+   - Within `[floor(target*(10000-deadband)/10000) .. floor(target*(10000+deadband)/10000)]`:
+     holds `:fee-scale-bps` unchanged (`:action :hold`, `:delta-bps 0`, 0 flips).
+   - Above upper threshold (over-burning > +10%): lowers `:fee-scale-bps` proportionally
+     by `<= max-step-bps` down to `:min-fee-scale-bps` (`100 bps`).
+   - Below lower threshold (under-burning < -10%): raises `:fee-scale-bps` proportionally
+     by `<= max-step-bps` up to `:max-fee-scale-bps` (`100000 bps`).
+   Tracks `:direction` (`:up`/`:down`/prior) and `:direction-flips` for hysteresis telemetry."
+  [ctx]
+  (let [c (or ctx {})
+        min-sc (max 1 (long (or (:min-fee-scale-bps c) min-fee-scale-bps)))
+        max-sc (max min-sc (long (or (:max-fee-scale-bps c) max-fee-scale-bps)))
+        cur-sc (max min-sc (min max-sc (long (or (:fee-scale-bps c) default-fee-scale-bps))))
+        deadband-bps (max 0 (min 9999 (long (or (:deadband-bps c)
+                                                (:fee-controller-deadband-bps c)
+                                                default-fee-deadband-bps))))
+        max-step-bps (max 1 (min 10000 (long (or (:max-step-bps c)
+                                                 (:fee-controller-max-step-bps c)
+                                                 default-fee-max-step-bps))))
+        trailing (or (:trailing-burns c) [])
+        s-circ (if (or (integer? (:circulating-supply-ech c)) (map? (:ledger c)))
+                 (circulating-supply-ech c)
+                 0)
+        target (max 0 (long (if (some? (:target-burn c))
+                              (:target-burn c)
+                              (target-window-burn s-circ c))))
+        actual (max 0 (long (cond
+                              (some? (:actual-burn c)) (:actual-burn c)
+                              (seq trailing) (reduce (fn [acc x] (+ acc (max 0 (long (or x 0))))) 0 trailing)
+                              :else 0)))
+        prev-dir (:direction c)
+        prev-flips (max 0 (long (or (:direction-flips c) 0)))]
+    (if (<= target 0)
+      {:fee-scale-bps cur-sc
+       :prev-fee-scale-bps cur-sc
+       :delta-bps 0
+       :action :hold
+       :in-deadband? true
+       :direction prev-dir
+       :direction-flips prev-flips
+       :target-burn target
+       :actual-burn actual
+       :low-threshold 0
+       :high-threshold 0}
+      (let [low-th (mul-div-floor target (- 10000 deadband-bps) 10000)
+            high-th (mul-div-floor target (+ 10000 deadband-bps) 10000)]
+        (cond
+          (and (>= actual low-th) (<= actual high-th))
+          {:fee-scale-bps cur-sc
+           :prev-fee-scale-bps cur-sc
+           :delta-bps 0
+           :action :hold
+           :in-deadband? true
+           :direction prev-dir
+           :direction-flips prev-flips
+           :target-burn target
+           :actual-burn actual
+           :low-threshold low-th
+           :high-threshold high-th}
+
+          (> actual high-th)
+          (let [err-bps (mul-div-floor (- actual target) 10000 target)
+                step-bps (min max-step-bps (max 1 (mul-div-floor err-bps max-step-bps 10000)))
+                mag (max 1 (mul-div-floor cur-sc step-bps 10000))
+                next-sc (max min-sc (- cur-sc mag))
+                flipped? (= :up prev-dir)]
+            {:fee-scale-bps next-sc
+             :prev-fee-scale-bps cur-sc
+             :delta-bps (- next-sc cur-sc)
+             :action :lower
+             :in-deadband? false
+             :direction :down
+             :direction-flips (+ prev-flips (if flipped? 1 0))
+             :target-burn target
+             :actual-burn actual
+             :low-threshold low-th
+             :high-threshold high-th})
+
+          :else
+          (let [err-bps (mul-div-floor (- target actual) 10000 target)
+                step-bps (min max-step-bps (max 1 (mul-div-floor err-bps max-step-bps 10000)))
+                mag (max 1 (mul-div-floor cur-sc step-bps 10000))
+                next-sc (min max-sc (+ cur-sc mag))
+                flipped? (= :down prev-dir)]
+            {:fee-scale-bps next-sc
+             :prev-fee-scale-bps cur-sc
+             :delta-bps (- next-sc cur-sc)
+             :action :raise
+             :in-deadband? false
+             :direction :up
+             :direction-flips (+ prev-flips (if flipped? 1 0))
+             :target-burn target
+             :actual-burn actual
+             :low-threshold low-th
+             :high-threshold high-th}))))))
+
+(defn evaluate-burn-and-recycle-controllers
+  "BIP-058 §3 normative controller precedence evaluator:
+   1. Primary: EIP-1559 supply-target fee-scale controller (`step-fee-scale-controller`)
+      maintains annualized burn near `500 bps/yr` (`5%/yr` of `S_circ`) with `+/-10%`
+      deadband hysteresis.
+   2. Backstop: `recycle-floor-k-bps` remains anchored at `5000 bps` while `S_circ >= floor + band`
+      (`6B` ECH default) and only engages smoothly (`5000 -> 9900 bps`) if `S_circ`
+      compresses below that threshold."
+  [ctx]
+  (let [c (or ctx {})
+        s-circ (if (or (integer? (:circulating-supply-ech c))
+                       (integer? (:total-supply-ech c))
+                       (map? (:ledger c)))
+                 (circulating-supply-ech c)
+                 0)
+        fee-res (step-fee-scale-controller (assoc c :circulating-supply-ech s-circ))
+        eff-k-bps (recycle-floor-k-bps s-circ c)
+        base-k (max 0 (min recycle-max-k-bps (long (or (:base-k-bps c) (:k-bps c) recycle-base-k-bps))))]
+    (assoc fee-res
+           :primary-controller :eip1559-fee-scale
+           :backstop-controller :recycle-floor-k-bps
+           :circulating-supply-ech s-circ
+           :effective-k-bps eff-k-bps
+           :backstop-active? (> eff-k-bps base-k))))
+
 (defn- quantize-weight
   "Quantizes a non-negative weight to a deterministic integer.
    When `all-int?` is true, uses exact integer weights; otherwise scales to micro-units (1e6)."
@@ -558,25 +923,71 @@
         m-mesh (:mesh split)
         active-validators (:validators treasury-ctx)
         active-mesh-nodes (:mesh-nodes treasury-ctx)
+        active-duty? (boolean (or (:active-duty-only? treasury-ctx)
+                                  (get-in treasury-ctx [:config :active-duty-only?])))
+        fee-ctl-enabled? (boolean (or (:fee-controller-enabled? treasury-ctx)
+                                      (get-in treasury-ctx [:config :fee-controller-enabled?])))
         routing-scores (or (:routing-scores treasury-ctx) (when (map? active-mesh-nodes) active-mesh-nodes) {})
-        has-validators? (boolean (seq active-validators))
-        has-mesh? (boolean (and (seq active-mesh-nodes)
-                                (if (map? active-mesh-nodes)
-                                  (some (fn [[_ w]] (pos? (long (or w 0)))) active-mesh-nodes)
-                                  (if (seq routing-scores)
-                                    (some pos? (map #(long (get routing-scores % 0)) active-mesh-nodes))
-                                    true))))
-        streamlet-shares (distribute-shares m-streamlet active-validators)
-        mesh-shares (distribute-shares m-mesh active-mesh-nodes)
+        val-work-input (or (:validator-attested-work treasury-ctx)
+                           (:attested-work treasury-ctx)
+                           (when (and active-duty?
+                                      (or (map? active-validators)
+                                          (and (coll? active-validators) (every? map? active-validators))))
+                             active-validators))
+        mesh-work-input (or (:mesh-attested-work treasury-ctx)
+                            (when (map? active-mesh-nodes) active-mesh-nodes)
+                            (when (seq routing-scores)
+                              (if (coll? active-mesh-nodes)
+                                (select-keys routing-scores active-mesh-nodes)
+                                routing-scores)))
+        streamlet-shares (if active-duty?
+                           (distribute-active-duty-shares m-streamlet (or val-work-input {}) treasury-ctx)
+                           (distribute-shares m-streamlet active-validators))
+        mesh-shares (if active-duty?
+                      (distribute-active-duty-shares m-mesh (or mesh-work-input {}) treasury-ctx)
+                      (distribute-shares m-mesh active-mesh-nodes))
         all-mint-shares (merge-with + streamlet-shares mesh-shares)
         streamlet-minted (reduce + 0 (vals streamlet-shares))
         mesh-minted (reduce + 0 (vals mesh-shares))
-        streamlet-dust (if has-validators? (- m-streamlet streamlet-minted) 0)
-        mesh-dust (if has-mesh? (- m-mesh mesh-minted) 0)
-        unclaimed-mint (+ (if has-validators? 0 m-streamlet)
-                          (if has-mesh? 0 m-mesh))
+        has-validators? (if active-duty?
+                          (boolean (seq streamlet-shares))
+                          (boolean (seq active-validators)))
+        has-mesh? (if active-duty?
+                    (boolean (seq mesh-shares))
+                    (boolean (and (seq active-mesh-nodes)
+                                  (if (map? active-mesh-nodes)
+                                    (some (fn [[_ w]] (pos? (long (or w 0)))) active-mesh-nodes)
+                                    (if (seq routing-scores)
+                                      (some pos? (map #(long (get routing-scores % 0)) active-mesh-nodes))
+                                      true)))))
+        eff-s-max-bps (max 1 (min active-duty-s-max-bps
+                                  (long (or (:s-max-bps treasury-ctx)
+                                            (:validator-stake-saturation-bps treasury-ctx)
+                                            active-duty-s-max-bps))))
+        streamlet-capped? (and active-duty?
+                               (seq streamlet-shares)
+                               (not (bigint-gte-prod? (count streamlet-shares)
+                                                      (mul-div-floor m-streamlet eff-s-max-bps 10000)
+                                                      1
+                                                      m-streamlet)))
+        mesh-capped? (and active-duty?
+                          (seq mesh-shares)
+                          (not (bigint-gte-prod? (count mesh-shares)
+                                                 (mul-div-floor m-mesh eff-s-max-bps 10000)
+                                                 1
+                                                 m-mesh)))
+        streamlet-rem (- m-streamlet streamlet-minted)
+        mesh-rem (- m-mesh mesh-minted)
+        streamlet-dust (if (and has-validators? (not streamlet-capped?)) streamlet-rem 0)
+        mesh-dust (if (and has-mesh? (not mesh-capped?)) mesh-rem 0)
+        unclaimed-mint (+ (cond (not has-validators?) m-streamlet streamlet-capped? streamlet-rem :else 0)
+                          (cond (not has-mesh?) m-mesh mesh-capped? mesh-rem :else 0))
         actual-minted (+ streamlet-minted mesh-minted)
         mint-dust (+ streamlet-dust mesh-dust)
+        fee-ctl-res (when fee-ctl-enabled?
+                      (step-fee-scale-controller
+                       (cond-> treasury-ctx
+                         (some? s-circ) (assoc :circulating-supply-ech s-circ))))
         c-pk-raw (:custody-pubkey treasury-ctx)
         custody-pub (when c-pk-raw (if (string? c-pk-raw) c-pk-raw (basalt/bytes->hex c-pk-raw)))
         ledger (:ledger treasury-ctx)
@@ -615,7 +1026,13 @@
              :effective-k-bps eff-k-bps
              :total-supply-ech total-supply
              :circulating-supply-ech s-circ
-             :conditional-reserve-ech cap-room))))
+             :conditional-reserve-ech cap-room)
+      active-duty?
+      (assoc :active-duty-only? true
+             :validator-stake-saturation-bps eff-s-max-bps)
+      fee-ctl-res
+      (assoc :fee-controller fee-ctl-res
+             :fee-scale-bps (:fee-scale-bps fee-ctl-res)))))
 
 (def genesis-custody-shares
   "Standard 45% Genesis custody allocations (18.9B ECHO total)."
