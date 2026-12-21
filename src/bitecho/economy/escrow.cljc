@@ -71,6 +71,88 @@
          b (fressian/utf8->bytes s)]
      (basalt/bytes->hex (crypto/sha256 b)))))
 
+(defn normalize-verdict
+  "Normalizes an escrow verdict keyword or string (`:pass` / \"PASS\" -> \"PASS\",
+   `:fail` / \"FAIL\" -> \"FAIL\"), returning nil on blank, whitespace-containing,
+   or delimiter-unsafe inputs (`|`, CR, LF)."
+  [verdict]
+  (let [raw (cond
+              (keyword? verdict) (name verdict)
+              (string? verdict) verdict
+              :else nil)]
+    (when (string? raw)
+      (let [trimmed (str/trim raw)]
+        (when (and (not (str/blank? trimmed))
+                   (not (re-find #"[\|\r\n\s]" trimmed)))
+          (str/upper-case trimmed))))))
+
+(defn- normalize-verdict-id-component
+  [v allow-blank?]
+  (let [norm (normalize-hex v)]
+    (cond
+      (or (nil? norm) (str/blank? norm))
+      (when allow-blank? "")
+
+      (re-find #"[\|\r\n\s]" norm)
+      nil
+
+      :else
+      norm)))
+
+(defn canonical-escrow-verdict-str
+  "Formats canonical domain-separated escrow verdict string binding `escrow-id`,
+   optional `deliverable-hash`, and normalized verdict:
+   `bitecho-escrow-verdict-v1|<escrow-id>|<deliverable-hash>|<VERDICT>`.
+   Fails closed (returns nil) on blank escrow-id/verdict or delimiter smuggling."
+  ([escrow-id verdict]
+   (canonical-escrow-verdict-str escrow-id "" verdict))
+  ([escrow-id deliverable-hash verdict]
+   (let [eid (normalize-verdict-id-component escrow-id false)
+         dh (normalize-verdict-id-component deliverable-hash true)
+         v (normalize-verdict verdict)]
+     (when (and (string? eid) (string? dh) (string? v))
+       (str "bitecho-escrow-verdict-v1|" eid "|" dh "|" v)))))
+
+(defn sign-escrow-verdict
+  "Signs canonical escrow-bound verdict payload (`canonical-escrow-verdict-str`) with
+   verifier private key bytes/hex. Returns lowercase hex signature string, or nil
+   if inputs are invalid (never signing blank or delimiter-unsafe escrow IDs)."
+  ([privkey-bytes escrow-id verdict]
+   (sign-escrow-verdict privkey-bytes escrow-id "" verdict))
+  ([privkey-bytes escrow-id deliverable-hash verdict]
+   (when-let [s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
+     (when (or (fressian/bytes? privkey-bytes)
+               (and (string? privkey-bytes) (not (str/blank? privkey-bytes))))
+       (try
+         (let [b (fressian/utf8->bytes s)
+               sk (if (string? privkey-bytes)
+                    (basalt/hex->bytes (str/trim privkey-bytes))
+                    privkey-bytes)
+               sig (crypto/sign sk b)]
+           (if (string? sig)
+             (str/lower-case sig)
+             (str/lower-case (basalt/bytes->hex sig))))
+         (catch #?(:clj Exception :cljs :default) _ nil))))))
+
+(defn verify-escrow-verdict-sig
+  "Verifies a verifier signature strictly against the canonical `escrow-id`-bound
+   verdict string (`canonical-escrow-verdict-str`). Fails closed (false) on blank
+   `escrow-id`, delimiter injection, bare \"PASS\" signatures, deliverable mismatch,
+   verdict mismatch, or invalid key/signature bytes."
+  ([verifier-pubkey-hex escrow-id verdict sig-hex]
+   (verify-escrow-verdict-sig verifier-pubkey-hex escrow-id "" verdict sig-hex))
+  ([verifier-pubkey-hex escrow-id deliverable-hash verdict sig-hex]
+   (try
+     (let [pk (normalize-hex verifier-pubkey-hex)
+           sig (normalize-hex sig-hex)
+           s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
+       (boolean
+        (and (string? pk) (not (str/blank? pk))
+             (string? sig) (not (str/blank? sig))
+             (string? s)
+             (crypto/verify pk (fressian/utf8->bytes s) sig))))
+     (catch #?(:clj Exception :cljs :default) _ false))))
+
 (defn canonical-escrow-release-str
   "Formats canonical outcome attestation string for payer Ed25519 release signature."
   [escrow-id deliverable-hash]
@@ -414,15 +496,25 @@
         (if (and (some? expected-sha) (not= actual-sha expected-sha))
           (settlement-failure :predicate-sha256-mismatch
                               {:expected expected-sha :actual actual-sha})
-          (let [env-ctx (cond-> {:amount (long amount-ech)
+          (let [eid (or (:escrow-id c) (:intent-id c))
+                dhash (:deliverable-hash c)
+                env-ctx (cond-> {:amount (long amount-ech)
                                  :epoch (long current-epoch)
                                  :claimant-pubkey norm-claimant
                                  :receiver norm-claimant
                                  :take-bps (long eff-take-bps)}
+                          (and (string? eid) (not (str/blank? eid)))
+                          (assoc :escrow-id eid :intent-id eid)
+                          (and (string? dhash) (not (str/blank? dhash)))
+                          (assoc :deliverable-hash dhash)
                           (contains? c :bounty-id) (assoc :bounty-id (:bounty-id c))
                           (some? (:puzzle-hash c)) (assoc :puzzle-hash (:puzzle-hash c)))
-                solution {:deliverable (:deliverable c)
-                          :traces (normalize-traces-for-eval (:traces c))}
+                sol-base (when (map? (:solution c)) (:solution c))
+                solution (cond-> (or sol-base {})
+                           (or (contains? c :deliverable) (not (contains? sol-base :deliverable)))
+                           (assoc :deliverable (:deliverable c))
+                           (or (contains? c :traces) (contains? sol-base :traces))
+                           (assoc :traces (normalize-traces-for-eval (if (contains? c :traces) (:traces c) (:traces sol-base)))))
                 eval-res (puzzle/eval-puzzle src solution env-ctx (:eval-opts c))]
             (if-not (:valid? eval-res)
               (settlement-failure (or (:error eval-res) :bounty-predicate-rejected)

@@ -7,6 +7,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]
@@ -244,6 +245,62 @@
                                   (string? sig)
                                   (crypto/verify-canonical pk (fressian/encode-canonical tuple) sig))))
                           (catch #?(:clj Throwable :cljs :default) _ false)))
+        verdict-verify-fn (fn
+                            ([verifier-pubkey sig-hex]
+                             (step! 20)
+                             (let [env-eid (:escrow-id norm-env)
+                                   env-dh (or (:deliverable-hash norm-env) "")]
+                               (if (or (not (string? env-eid)) (str/blank? env-eid))
+                                 false
+                                 (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh "PASS" sig-hex))))
+                            ([verifier-pubkey verdict-or-opts sig-hex]
+                             (step! 20)
+                             (let [env-eid (:escrow-id norm-env)
+                                   env-dh (or (:deliverable-hash norm-env) "")]
+                               (cond
+                                 (or (not (string? env-eid)) (str/blank? env-eid))
+                                 false
+
+                                 (map? verdict-or-opts)
+                                 (let [opt-eid (or (:escrow-id verdict-or-opts) (:intent-id verdict-or-opts))
+                                       opt-dh (:deliverable-hash verdict-or-opts)
+                                       v (or (:verdict verdict-or-opts) "PASS")
+                                       eid-ok? (if (some? opt-eid)
+                                                 (= (escrow/normalize-hex opt-eid) (escrow/normalize-hex env-eid))
+                                                 true)
+                                       dh-ok? (if (and (some? opt-dh) (string? env-dh) (not (str/blank? env-dh)))
+                                                (= (escrow/normalize-hex opt-dh) (escrow/normalize-hex env-dh))
+                                                true)]
+                                   (boolean
+                                    (and eid-ok?
+                                         dh-ok?
+                                         (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh v sig-hex))))
+
+                                 :else
+                                 (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh verdict-or-opts sig-hex))))
+                            ([verifier-pubkey expected-eid verdict sig-hex]
+                             (step! 20)
+                             (let [env-eid (:escrow-id norm-env)
+                                   env-dh (or (:deliverable-hash norm-env) "")]
+                               (boolean
+                                (and (string? env-eid) (not (str/blank? env-eid))
+                                     (string? expected-eid)
+                                     (= (escrow/normalize-hex expected-eid) (escrow/normalize-hex env-eid))
+                                     (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh verdict sig-hex)))))
+                            ([verifier-pubkey expected-eid expected-dh verdict sig-hex]
+                             (step! 20)
+                             (let [env-eid (:escrow-id norm-env)
+                                   env-dh (or (:deliverable-hash norm-env) "")
+                                   dh-match? (if (and (string? env-dh) (not (str/blank? env-dh)))
+                                               (and (string? expected-dh)
+                                                    (= (escrow/normalize-hex expected-dh) (escrow/normalize-hex env-dh)))
+                                               (= (or (escrow/normalize-hex expected-dh) "") ""))]
+                               (boolean
+                                (and (string? env-eid) (not (str/blank? env-eid))
+                                     (string? expected-eid)
+                                     (= (escrow/normalize-hex expected-eid) (escrow/normalize-hex env-eid))
+                                     dh-match?
+                                     (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh verdict sig-hex))))))
         safe-range (fn [& args]
                      (let [n (case (count args)
                                1 (first args)
@@ -266,6 +323,8 @@
      'verify-signature sig-fn
      'verify-sig sig-fn
      'verify-sla-attestation sla-verify-fn
+     'verify-escrow-verdict verdict-verify-fn
+     'verify-verdict verdict-verify-fn
      'bytes= (wrap-1 =)
      '= (wrap-1 =)
      'not= (wrap-1 not=)
@@ -420,6 +479,31 @@
                                      (catch #?(:clj Throwable :cljs :default) _ false))]
                     (if-not valid-sig?
                       {:valid? false :error :invalid-signature-condition}
+                      (recur (rest rem) out-conds)))
+
+                  :assert-verdict
+                  (let [env-eid (or (:escrow-id env-ctx) (:intent-id env-ctx))
+                        env-dh (or (:deliverable-hash env-ctx) "")
+                        pk (:pubkey c)
+                        sig (or (:signature c) (:sig c))
+                        opt-eid (or (:escrow-id c) (:intent-id c))
+                        opt-dh (:deliverable-hash c)
+                        exp-v (escrow/normalize-verdict (or (:expected-verdict c) "PASS"))
+                        sub-v (escrow/normalize-verdict (if (contains? c :verdict) (:verdict c) exp-v))
+                        eid-ok? (and (string? env-eid)
+                                     (not (str/blank? env-eid))
+                                     (or (nil? opt-eid)
+                                         (= (escrow/normalize-hex opt-eid) (escrow/normalize-hex env-eid))))
+                        dh-ok? (or (nil? opt-dh)
+                                   (str/blank? (str env-dh))
+                                   (= (escrow/normalize-hex opt-dh) (escrow/normalize-hex env-dh)))
+                        valid-verdict? (and eid-ok?
+                                            dh-ok?
+                                            (string? exp-v)
+                                            (= exp-v sub-v)
+                                            (escrow/verify-escrow-verdict-sig pk env-eid env-dh exp-v sig))]
+                    (if-not valid-verdict?
+                      {:valid? false :error :invalid-verdict-condition}
                       (recur (rest rem) out-conds)))
 
                   :assert-sha256
