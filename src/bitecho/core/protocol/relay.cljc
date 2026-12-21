@@ -384,14 +384,143 @@
               (valid-sub (:subnet-id decoded))
               (valid-sub (get decoded "subnet_id")))))))
 
+(def ^:private cold-boot-private-confidentiality-policy
+  {:confidentiality/mode :encrypted-members
+   :confidentiality/reject-cleartext? true})
+
+(def default-welcome-rate-limit
+  "Default per-pubkey sliding-window rate-limit for public zero-burn onboarding lobby
+   (`bitecho.org/welcome-01`): 5 broadcasts per 60s, max 2048 tracked senders."
+  {:max-per-window 5
+   :window-ms 60000
+   :max-tracked-senders 2048})
+
+(defn- normalize-lobby-sender-key
+  [pk]
+  (or (canonical-raw32-pubkey-hex pk)
+      (normalize-pubkey-hex pk)
+      "__anonymous__"))
+
+(defn check-and-record-welcome-lobby-admission
+  "Pure Sans-IO `DEV-SUBNET-LOCKDOWN-WELCOME01` admission guard for public zero-burn lobby
+   (`bitecho.org/welcome-01`, or any subnet explicitly configured with `:muted-pubkeys` /
+   `:welcome-rate-limit`):
+   - Normalizes sender and `:muted-pubkeys` via `canonical-raw32-pubkey-hex` (88-hex SPKI == 64-hex raw).
+   - Rejects muted senders with `:error :welcome-sender-muted` + counted `:diagnose`.
+   - Enforces a per-pubkey sliding-window burst cap (`default-welcome-rate-limit`), handling
+     missing/non-positive/backward-skewed `now-ms` monotonically without crashing or wedging.
+   - Bounds `:welcome-rate-windows` to `:max-tracked-senders` by pruning expired buckets first
+     and evicting oldest-seen senders FIFO/LRU (`[:diagnostics :welcome-rate-windows-evicted]`)."
+  [state subnet-id sender-pubkey now-ms]
+  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+                   (str/lower-case (str/trim subnet-id)))
+        policies (get state :subnet-policies {})
+        explicit-policy (when norm-sub
+                          (or (get policies subnet-id)
+                              (get policies norm-sub)))
+        welcome-lobby? (boolean (or (= norm-sub "bitecho.org/welcome-01")
+                                    (and (map? explicit-policy)
+                                         (or (seq (:muted-pubkeys explicit-policy))
+                                             (map? (:welcome-rate-limit explicit-policy))))))]
+    (if-not welcome-lobby?
+      {:admitted? true :state state}
+      (let [sender-key (normalize-lobby-sender-key sender-pubkey)
+            raw-muted (concat (when (coll? (:muted-pubkeys explicit-policy))
+                                (:muted-pubkeys explicit-policy))
+                              (when (coll? (:welcome-muted-pubkeys state))
+                                (:welcome-muted-pubkeys state)))
+            muted-set (into #{} (keep (fn [pk]
+                                        (or (canonical-raw32-pubkey-hex pk)
+                                            (normalize-pubkey-hex pk))))
+                            raw-muted)]
+        (if (contains? muted-set sender-key)
+          (let [diag {:effect :diagnose
+                      :reason :welcome-sender-muted
+                      :subnet-id norm-sub
+                      :sender sender-key
+                      :now-ms now-ms}
+                new-st (-> state
+                           (update-in [:diagnostics :rejected] (fnil inc 0))
+                           (update-in [:diagnostics :welcome-sender-muted] (fnil inc 0)))]
+            {:admitted? false
+             :error :welcome-sender-muted
+             :state new-st
+             :effects [diag]})
+          (let [rl-cfg (merge default-welcome-rate-limit
+                              (when (map? (:welcome-rate-limit state)) (:welcome-rate-limit state))
+                              (when (map? (:welcome-rate-limit explicit-policy)) (:welcome-rate-limit explicit-policy)))
+                max-per-win (max 1 (long (or (:max-per-window rl-cfg) 5)))
+                win-ms (max 1 (long (or (:window-ms rl-cfg) 60000)))
+                max-senders (max 1 (long (or (:max-tracked-senders rl-cfg) 2048)))
+                prev-now (long (or (:welcome-last-now-ms state) 0))
+                cand-now (if (and (number? now-ms) (pos? (long now-ms)))
+                           (long now-ms)
+                           (max 1 prev-now))
+                eff-now (max cand-now prev-now)
+                cutoff (- eff-now win-ms)
+                windows0 (or (:welcome-rate-windows state) {})
+                cur-ts (vec (filter #(>= (long %) cutoff) (get windows0 sender-key [])))
+                ;; Keep monotonic clock even when rejecting
+                st-clock (assoc state :welcome-last-now-ms eff-now)]
+            (if (>= (count cur-ts) max-per-win)
+              (let [oldest (long (first cur-ts))
+                    retry-after (max 1 (- (+ oldest win-ms) eff-now))
+                    diag {:effect :diagnose
+                          :reason :welcome-rate-limited
+                          :subnet-id norm-sub
+                          :sender sender-key
+                          :limit max-per-win
+                          :window-ms win-ms
+                          :retry-after-ms retry-after
+                          :now-ms eff-now}
+                    new-st (-> st-clock
+                               (assoc-in [:welcome-rate-windows sender-key] cur-ts)
+                               (update-in [:diagnostics :rejected] (fnil inc 0))
+                               (update-in [:diagnostics :welcome-rate-limited] (fnil inc 0)))]
+                {:admitted? false
+                 :error :welcome-rate-limited
+                 :retry-after-ms retry-after
+                 :state new-st
+                 :effects [diag]})
+              (let [updated-win (assoc windows0 sender-key (conj cur-ts eff-now))
+                    ;; Prune expired entries & cap to max-tracked-senders (evict oldest-seen first)
+                    [bounded-win evicted-cnt]
+                    (if (<= (count updated-win) max-senders)
+                      [updated-win 0]
+                      (let [pruned (reduce-kv
+                                    (fn [acc k ts]
+                                      (let [live (vec (filter #(>= (long %) cutoff) ts))]
+                                        (if (seq live) (assoc acc k live) acc)))
+                                    {}
+                                    updated-win)
+                            pruned-evicted (- (count updated-win) (count pruned))]
+                        (if (<= (count pruned) max-senders)
+                          [pruned pruned-evicted]
+                          (let [excess (- (count pruned) max-senders)
+                                ordered-old (->> pruned
+                                                 (remove (fn [[k _]] (= k sender-key)))
+                                                 (sort-by (fn [[_ ts]] (long (peek ts))))
+                                                 (take excess)
+                                                 (map first))
+                                trimmed (apply dissoc pruned ordered-old)]
+                            [trimmed (+ pruned-evicted (count ordered-old))]))))
+                    next-st (cond-> (assoc st-clock :welcome-rate-windows bounded-win)
+                              (pos? evicted-cnt)
+                              (update-in [:diagnostics :welcome-rate-windows-evicted]
+                                         (fnil + 0)
+                                         evicted-cnt))]
+                {:admitted? true
+                 :state next-st}))))))))
+
 (defn check-subnet-confidentiality-admission
-  "Pure Sans-IO BIP B Flip #3 server-side broadcast confidentiality gate (`T-ENC-3`, `T-ENC-4`).
-   Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id` and
-   delegates to `sb/check-broadcast-confidentiality`:
-   - Rejects cleartext `:p2p-broadcast` / `:broadcast` (normalizing both `:type` and `:bitecho/type`
-     to `:p2p-broadcast` per `Lumen H2a`) when `:confidentiality/mode :encrypted-members`
-     and `:confidentiality/reject-cleartext? true` -> `:cleartext-rejected-on-encrypted-subnet`.
-   - Rejects `:p2p-encrypted-broadcast` with `key-epoch < min-key-epoch` -> `:encrypted-broadcast-epoch-revoked`."
+  "Pure Sans-IO BIP B Flip #3 + DEV-SUBNET-LOCKDOWN-WELCOME01 server-side broadcast
+   confidentiality gate (`T-ENC-3`, `T-ENC-4`):
+   - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
+   - When an explicit policy map is present, delegates to `sb/check-broadcast-confidentiality`.
+   - On cold boot (no explicit policy entry), `config/private-by-default-subnet?` subnets
+     (`chat/*` and `bitecho.org/{team,dev,ops,infra,observability}`) fail closed to encrypted-only
+     (`:cleartext-rejected-on-encrypted-subnet`), while public subnets (`bitecho.org/welcome-01`,
+     `devnet.bitecho.org`) allow cleartext."
   [state subnet-id inner-type inner-msg]
   (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
                    (str/lower-case (str/trim subnet-id)))
@@ -399,53 +528,56 @@
         policy (when norm-sub
                  (or (get policies subnet-id)
                      (get policies norm-sub)))
+        eff-policy (cond
+                     (map? policy) policy
+                     (and norm-sub (config/private-by-default-subnet? norm-sub))
+                     cold-boot-private-confidentiality-policy
+                     :else nil)
         norm-type (when inner-type
                     (if (= inner-type :broadcast) :p2p-broadcast inner-type))
         env (cond-> (if (map? inner-msg) inner-msg {})
               norm-type (assoc :type norm-type :bitecho/type norm-type))]
-    (if (map? policy)
-      (sb/check-broadcast-confidentiality policy env)
+    (if (map? eff-policy)
+      (sb/check-broadcast-confidentiality eff-policy env)
       {:ok? true})))
 
 (defn check-gossip-wire-confidentiality
-  "Pure Sans-IO BIP B Flip #3 gate for direct WebRTC DataChannel gossip wire bytes or
-   cached gossip message maps (`Lumen H1`). Decodes `:receive-gossip` outer envelopes
-   and inner broadcast payloads, resolves the effective non-wildcard subnet-id, and
-   delegates to `check-subnet-confidentiality-admission`."
+  "Pure Sans-IO BIP B Flip #3 + DEV-SUBNET-LOCKDOWN-WELCOME01 gate for direct WebRTC
+   DataChannel gossip wire bytes or cached gossip message maps (`Lumen H1`). Always decodes
+   broadcast frames (even on cold boot with empty `subnet-policies`) so private-by-default
+   subnets fail closed on cleartext gossip."
   [subnet-policies wire-bytes-or-msg]
-  (if-not (and (map? subnet-policies) (seq subnet-policies))
-    {:ok? true}
-    (let [decoded (cond
-                    (map? wire-bytes-or-msg) wire-bytes-or-msg
-                    (bytes? wire-bytes-or-msg)
-                    (try (fressian/decode-wire wire-bytes-or-msg)
-                         (catch #?(:clj Exception :cljs :default) _ nil))
+  (let [decoded (cond
+                  (map? wire-bytes-or-msg) wire-bytes-or-msg
+                  (bytes? wire-bytes-or-msg)
+                  (try (fressian/decode-wire wire-bytes-or-msg)
+                       (catch #?(:clj Exception :cljs :default) _ nil))
+                  :else nil)
+        raw-inner (when (map? decoded)
+                    (or (get-in decoded [:event :message :payload])
+                        (get-in decoded [:message :payload])
+                        (:payload decoded)))
+        inner-msg (cond
+                    (bytes? raw-inner)
+                    (let [m (try (fressian/decode-wire raw-inner)
+                                 (catch #?(:clj Exception :cljs :default) _ nil))]
+                      (when (map? m) m))
+                    (map? raw-inner) raw-inner
                     :else nil)
-          raw-inner (when (map? decoded)
-                      (or (get-in decoded [:event :message :payload])
-                          (get-in decoded [:message :payload])
-                          (:payload decoded)))
-          inner-msg (cond
-                      (bytes? raw-inner)
-                      (let [m (try (fressian/decode-wire raw-inner)
-                                   (catch #?(:clj Exception :cljs :default) _ nil))]
-                        (when (map? m) m))
-                      (map? raw-inner) raw-inner
-                      :else nil)
-          raw-type (or (:bitecho/type inner-msg)
-                       (:type inner-msg)
-                       (:bitecho/type decoded)
-                       (get-in decoded [:event :type])
-                       (:type decoded))
-          inner-type (when raw-type (keyword raw-type))
-          broadcast-frame? (contains? #{:p2p-broadcast :p2p-encrypted-broadcast :broadcast} inner-type)]
-      (if-not broadcast-frame?
-        {:ok? true}
-        (let [eff-sub (resolve-effective-broadcast-subnet-id inner-msg decoded)]
-          (check-subnet-confidentiality-admission {:subnet-policies subnet-policies}
-                                                  eff-sub
-                                                  inner-type
-                                                  inner-msg))))))
+        raw-type (or (:bitecho/type inner-msg)
+                     (:type inner-msg)
+                     (:bitecho/type decoded)
+                     (get-in decoded [:event :type])
+                     (:type decoded))
+        inner-type (when raw-type (keyword raw-type))
+        broadcast-frame? (contains? #{:p2p-broadcast :p2p-encrypted-broadcast :broadcast} inner-type)]
+    (if-not broadcast-frame?
+      {:ok? true}
+      (let [eff-sub (resolve-effective-broadcast-subnet-id inner-msg decoded)]
+        (check-subnet-confidentiality-admission {:subnet-policies (if (map? subnet-policies) subnet-policies {})}
+                                                eff-sub
+                                                inner-type
+                                                inner-msg)))))
 
 (defn check-subnet-read-admission
   "Pure Sans-IO BIP A Wave 2 (U2/U3/U5) server-side `:read-policy` admission check for
@@ -1193,348 +1325,360 @@
                      :effects [diag]})
 
                   :else
-                  (let [snap? (or (= :chain-state-snapshot ev-type)
-                                  (= :chain-state-snapshot (:bitecho/type decoded))
-                                  (= "chain-state-snapshot" (:bitecho/type decoded))
-                                  (= "chain-state-snapshot" (:type decoded)))
-                        callee-response? (or (contains? #{:rendezvous-ack-voucher :channel-accept} inner-type)
-                                             (contains? #{"rendezvous-ack-voucher" "channel-accept"} (str inner-type)))
-                        sender (cond
-                                 callee-response?
-                                 (or (when-let [s (:callee inner-msg)] (normalize-pubkey-hex s))
-                                     (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
-                                     (when-let [s (:sender decoded)] (normalize-pubkey-hex s)))
-                                 :else
-                                 (or (when-let [s (:sender decoded)] (normalize-pubkey-hex s))
-                                     (when-let [s (get-in decoded [:message :sender])] (normalize-pubkey-hex s))
-                                     (when-let [s (:agent-pubkey decoded)] (normalize-pubkey-hex s))
-                                     (when-let [s (:from decoded)] (normalize-pubkey-hex s))
-                                     (when-let [s (:caller inner-msg)] (normalize-pubkey-hex s))
-                                     (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
-                                     (when snap?
-                                       (when-let [s (or (:validator-pubkey decoded)
-                                                        (get decoded "validator-pubkey")
-                                                        (get decoded "validator_pubkey")
-                                                        (:validator decoded)
-                                                        (get decoded "validator"))]
-                                         (normalize-pubkey-hex s)))))
-                        recipient (cond
-                                    callee-response?
-                                    (or (when-let [r (:caller inner-msg)] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:event :caller])] (normalize-pubkey-hex r))
-                                        (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
-                                        (when-let [r (:recipient decoded)] (normalize-pubkey-hex r)))
-                                    :else
-                                    (or (when-let [r (:recipient decoded)] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:event :to])] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:event :callee])] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:payload :recipient])] (normalize-pubkey-hex r))
-                                        (when-let [r (get-in decoded [:payload :to])] (normalize-pubkey-hex r))
-                                        (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
-                                        (when-let [r (:target-pubkey inner-msg)] (normalize-pubkey-hex r))
-                                        (when-let [r (:to inner-msg)] (normalize-pubkey-hex r))
-                                        (when-let [r (:callee inner-msg)] (normalize-pubkey-hex r))
-                                        (when snap?
-                                          (when-let [r (or (:pubkey decoded) (get decoded "pubkey"))]
-                                            (normalize-pubkey-hex r)))))
-                        raw-recip (or (:recipient decoded)
-                                      (get-in decoded [:event :recipient])
-                                      (when callee-response? (get-in decoded [:event :caller]))
-                                      (get-in decoded [:payload :recipient])
-                                      (when callee-response? (:caller inner-msg))
-                                      (:recipient inner-msg)
-                                      (:target-pubkey inner-msg)
-                                      (:callee inner-msg)
-                                      (when snap? (or (:pubkey decoded) (get decoded "pubkey"))))
-                        validator-only? (and (not snap?)
-                                             (or (and (some? ev-type)
-                                                      (contains? validator-only-relay-event-types (keyword ev-type)))
-                                                 (and (map? (:event decoded))
-                                                      (some? (:type (:event decoded)))
-                                                      (contains? validator-only-relay-event-types (keyword (:type (:event decoded)))))))
-                        unicast-inner? (contains? direct-unicast-relay-event-types inner-type)
-                        broadcast? (or (= raw-recip "*")
-                                       (and (not unicast-inner?) (nil? recipient))
-                                       (and (nil? recipient)
-                                            (or (= :broadcast (:type decoded))
-                                                (= :p2p-broadcast (:type decoded))
-                                                (= :broadcast (get-in decoded [:event :type]))
-                                                (= :receive-gossip (get-in decoded [:event :type]))))
-                                       (and (= :receive-gossip (get-in decoded [:event :type]))
-                                            (not unicast-inner?)
-                                            (nil? recipient)))
-                        from-val? (or (boolean (:from-validator? event)) snap?)
-                        forward-to-validators? (and (not from-val?)
-                                                    (not= :p2p-link-bind inner-type)
-                                                    (or (nil? gossip-msg)
-                                                        (>= (long (or burn-amt 0)) min-burn)))
-                        forward-to-agents? (not from-val?)
-                        bal-chk (if (and (= :receive-gossip ev-type)
-                                         (not p2p-relay-eligible?)
-                                         (not zero-burn-broadcast-exempt?)
-                                         (pos? (long (or burn-amt 0))))
-                                  (check-relay-balance-and-pending-burn state sender burn-amt event)
-                                  {:ok? true :state state})
-                        st-after-bal (if (:ok? bal-chk) (:state bal-chk) state)
-                        p2p-chk (if (and (:ok? bal-chk) p2p-relay-eligible? (not from-val?))
-                                  (check-unsolicited-p2p-cap st-after-bal sender now-ms)
-                                  {:ok? true :state st-after-bal})
-                        state' (if (:ok? p2p-chk) (:state p2p-chk) st-after-bal)]
-                    (cond
-                      (not (:ok? bal-chk))
-                      (let [diag {:effect :diagnose
-                                  :reason :insufficient-balance-at-relay
-                                  :sender sender
-                                  :required (:required bal-chk)
-                                  :available (:available bal-chk)
-                                  :spendable (:spendable bal-chk)
-                                  :reserved (:reserved bal-chk)
-                                  :now-ms now-ms}
-                            new-st (-> state
-                                       (update-in [:diagnostics :rejected] (fnil inc 0))
-                                       (update-in [:diagnostics :insufficient-balance] (fnil inc 0)))]
-                        {:state new-st
+                  (let [welcome-adm (when broadcast-frame?
+                                      (check-and-record-welcome-lobby-admission
+                                       state inner-subnet (or broadcast-sender outer-verified-sender) now-ms))]
+                    (if (and (some? welcome-adm) (not (:admitted? welcome-adm)))
+                      (let [err-kw (:error welcome-adm)]
+                        {:state (:state welcome-adm)
                          :ok? false
-                         :error :insufficient-balance-at-relay
-                         :response {"ok" false
-                                    "error" "insufficient-balance-at-relay"
-                                    "required" (:required bal-chk)
-                                    "available" (:available bal-chk)}
-                         :effects [diag]})
-
-                      (not (:ok? p2p-chk))
-                      (let [diag {:effect :diagnose
-                                  :reason :unsolicited-p2p-rate-limited
-                                  :sender sender
-                                  :count (:count p2p-chk)
-                                  :limit (:limit p2p-chk)
-                                  :now-ms now-ms}
-                            new-st (-> state
-                                       (update-in [:diagnostics :rejected] (fnil inc 0))
-                                       (update-in [:diagnostics :unsolicited-p2p-limited] (fnil inc 0)))]
-                        {:state new-st
-                         :ok? false
-                         :error :unsolicited-p2p-rate-limited
-                         :response {"ok" false
-                                    "error" "unsolicited-p2p-rate-limited"
-                                    "limit" (:limit p2p-chk)}
-                         :effects [diag]})
-
-                      (and snap? (seq (:known-validators state'))
-                           (let [kv (:known-validators state')
-                                 allowed (if (map? kv)
-                                           (set (concat (map normalize-pubkey-hex (vals kv))
-                                                        (map normalize-pubkey-hex (keys kv))))
-                                           (set (map normalize-pubkey-hex kv)))]
-                             (not (contains? allowed sender))))
-                      (let [diag {:effect :diagnose
-                                  :reason :unknown-validator
-                                  :validator-pubkey sender
-                                  :now-ms now-ms}
-                            new-st (-> state'
-                                       (update-in [:diagnostics :rejected] (fnil inc 0))
-                                       (update-in [:diagnostics :unknown-validator] (fnil inc 0)))]
-                        {:state new-st
-                         :ok? false
-                         :error :unknown-validator
-                         :response {"ok" false "error" "unknown-validator" "validator_pubkey" sender}
-                         :effects [diag]})
-
-                      validator-only?
-                      (let [eff {:effect :forward-to-validators
-                                 :envelope decoded
-                                 :wire-bytes wire-bytes
-                                 :envelope-id envelope-id
-                                 :broadcast? false}]
-                        {:state (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
-                                    (update-in [:diagnostics :submitted] (fnil inc 0)))
-                         :ok? true
-                         :duplicate? false
-                         :envelope-id envelope-id
-                         :response {"ok" true "envelope_id" envelope-id "status" "forwarded-validator-only"}
-                         :effects (if from-val? [] [eff])})
-
-                      broadcast?
-                      (let [inner-sub (when (map? inner-msg)
-                                        (or (:subnet-id inner-msg)
-                                            (get inner-msg "subnet_id")
-                                            (get inner-msg "subnet-id")))
-                            outer-sub (or (:subnet-id decoded)
-                                          (get decoded "subnet_id")
-                                          (get decoded "subnet-id")
-                                          (get-in decoded [:event :subnet-id])
-                                          (get-in decoded [:event "subnet_id"])
-                                          (get-in decoded [:event :message :subnet-id])
-                                          (get-in decoded [:event "message" "subnet_id"]))
-                            sub-id (str (or (when (and inner-sub (not= (str inner-sub) "*")) inner-sub)
-                                            outer-sub
-                                            "global"))
-                            tier (classify-broadcast-tier state' sub-id burn-amt)
-                            max-lobby-bytes (long (get state' :max-lobby-payload-bytes 16384))]
-                        (if (and (= :tier/lobby tier)
-                                 (not from-val?)
-                                 (> payload-size max-lobby-bytes))
+                         :error err-kw
+                         :response (cond-> {"ok" false "error" (name err-kw) "subnet_id" inner-subnet}
+                                     (:retry-after-ms welcome-adm) (assoc "retry_after_ms" (:retry-after-ms welcome-adm)))
+                         :effects (:effects welcome-adm)})
+                      (let [state (if (some? welcome-adm) (:state welcome-adm) state)
+                            snap? (or (= :chain-state-snapshot ev-type)
+                                      (= :chain-state-snapshot (:bitecho/type decoded))
+                                      (= "chain-state-snapshot" (:bitecho/type decoded))
+                                      (= "chain-state-snapshot" (:type decoded)))
+                            callee-response? (or (contains? #{:rendezvous-ack-voucher :channel-accept} inner-type)
+                                                 (contains? #{"rendezvous-ack-voucher" "channel-accept"} (str inner-type)))
+                            sender (cond
+                                     callee-response?
+                                     (or (when-let [s (:callee inner-msg)] (normalize-pubkey-hex s))
+                                         (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
+                                         (when-let [s (:sender decoded)] (normalize-pubkey-hex s)))
+                                     :else
+                                     (or (when-let [s (:sender decoded)] (normalize-pubkey-hex s))
+                                         (when-let [s (get-in decoded [:message :sender])] (normalize-pubkey-hex s))
+                                         (when-let [s (:agent-pubkey decoded)] (normalize-pubkey-hex s))
+                                         (when-let [s (:from decoded)] (normalize-pubkey-hex s))
+                                         (when-let [s (:caller inner-msg)] (normalize-pubkey-hex s))
+                                         (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
+                                         (when snap?
+                                           (when-let [s (or (:validator-pubkey decoded)
+                                                            (get decoded "validator-pubkey")
+                                                            (get decoded "validator_pubkey")
+                                                            (:validator decoded)
+                                                            (get decoded "validator"))]
+                                             (normalize-pubkey-hex s)))))
+                            recipient (cond
+                                        callee-response?
+                                        (or (when-let [r (:caller inner-msg)] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:event :caller])] (normalize-pubkey-hex r))
+                                            (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
+                                            (when-let [r (:recipient decoded)] (normalize-pubkey-hex r)))
+                                        :else
+                                        (or (when-let [r (:recipient decoded)] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:event :to])] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:event :callee])] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:payload :recipient])] (normalize-pubkey-hex r))
+                                            (when-let [r (get-in decoded [:payload :to])] (normalize-pubkey-hex r))
+                                            (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
+                                            (when-let [r (:target-pubkey inner-msg)] (normalize-pubkey-hex r))
+                                            (when-let [r (:to inner-msg)] (normalize-pubkey-hex r))
+                                            (when-let [r (:callee inner-msg)] (normalize-pubkey-hex r))
+                                            (when snap?
+                                              (when-let [r (or (:pubkey decoded) (get decoded "pubkey"))]
+                                                (normalize-pubkey-hex r)))))
+                            raw-recip (or (:recipient decoded)
+                                          (get-in decoded [:event :recipient])
+                                          (when callee-response? (get-in decoded [:event :caller]))
+                                          (get-in decoded [:payload :recipient])
+                                          (when callee-response? (:caller inner-msg))
+                                          (:recipient inner-msg)
+                                          (:target-pubkey inner-msg)
+                                          (:callee inner-msg)
+                                          (when snap? (or (:pubkey decoded) (get decoded "pubkey"))))
+                            validator-only? (and (not snap?)
+                                                 (or (and (some? ev-type)
+                                                          (contains? validator-only-relay-event-types (keyword ev-type)))
+                                                     (and (map? (:event decoded))
+                                                          (some? (:type (:event decoded)))
+                                                          (contains? validator-only-relay-event-types (keyword (:type (:event decoded)))))))
+                            unicast-inner? (contains? direct-unicast-relay-event-types inner-type)
+                            broadcast? (or (= raw-recip "*")
+                                           (and (not unicast-inner?) (nil? recipient))
+                                           (and (nil? recipient)
+                                                (or (= :broadcast (:type decoded))
+                                                    (= :p2p-broadcast (:type decoded))
+                                                    (= :broadcast (get-in decoded [:event :type]))
+                                                    (= :receive-gossip (get-in decoded [:event :type]))))
+                                           (and (= :receive-gossip (get-in decoded [:event :type]))
+                                                (not unicast-inner?)
+                                                (nil? recipient)))
+                            from-val? (or (boolean (:from-validator? event)) snap?)
+                            forward-to-validators? (and (not from-val?)
+                                                        (not= :p2p-link-bind inner-type)
+                                                        (or (nil? gossip-msg)
+                                                            (>= (long (or burn-amt 0)) min-burn)))
+                            forward-to-agents? (not from-val?)
+                            bal-chk (if (and (= :receive-gossip ev-type)
+                                             (not p2p-relay-eligible?)
+                                             (not zero-burn-broadcast-exempt?)
+                                             (pos? (long (or burn-amt 0))))
+                                      (check-relay-balance-and-pending-burn state sender burn-amt event)
+                                      {:ok? true :state state})
+                            st-after-bal (if (:ok? bal-chk) (:state bal-chk) state)
+                            p2p-chk (if (and (:ok? bal-chk) p2p-relay-eligible? (not from-val?))
+                                      (check-unsolicited-p2p-cap st-after-bal sender now-ms)
+                                      {:ok? true :state st-after-bal})
+                            state' (if (:ok? p2p-chk) (:state p2p-chk) st-after-bal)]
+                        (cond
+                          (not (:ok? bal-chk))
                           (let [diag {:effect :diagnose
-                                      :reason :lobby-payload-too-large
-                                      :subnet-id sub-id
-                                      :size payload-size
-                                      :max max-lobby-bytes
+                                      :reason :insufficient-balance-at-relay
+                                      :sender sender
+                                      :required (:required bal-chk)
+                                      :available (:available bal-chk)
+                                      :spendable (:spendable bal-chk)
+                                      :reserved (:reserved bal-chk)
+                                      :now-ms now-ms}
+                                new-st (-> state
+                                           (update-in [:diagnostics :rejected] (fnil inc 0))
+                                           (update-in [:diagnostics :insufficient-balance] (fnil inc 0)))]
+                            {:state new-st
+                             :ok? false
+                             :error :insufficient-balance-at-relay
+                             :response {"ok" false
+                                        "error" "insufficient-balance-at-relay"
+                                        "required" (:required bal-chk)
+                                        "available" (:available bal-chk)}
+                             :effects [diag]})
+
+                          (not (:ok? p2p-chk))
+                          (let [diag {:effect :diagnose
+                                      :reason :unsolicited-p2p-rate-limited
+                                      :sender sender
+                                      :count (:count p2p-chk)
+                                      :limit (:limit p2p-chk)
+                                      :now-ms now-ms}
+                                new-st (-> state
+                                           (update-in [:diagnostics :rejected] (fnil inc 0))
+                                           (update-in [:diagnostics :unsolicited-p2p-limited] (fnil inc 0)))]
+                            {:state new-st
+                             :ok? false
+                             :error :unsolicited-p2p-rate-limited
+                             :response {"ok" false
+                                        "error" "unsolicited-p2p-rate-limited"
+                                        "limit" (:limit p2p-chk)}
+                             :effects [diag]})
+
+                          (and snap? (seq (:known-validators state'))
+                               (let [kv (:known-validators state')
+                                     allowed (if (map? kv)
+                                               (set (concat (map normalize-pubkey-hex (vals kv))
+                                                            (map normalize-pubkey-hex (keys kv))))
+                                               (set (map normalize-pubkey-hex kv)))]
+                                 (not (contains? allowed sender))))
+                          (let [diag {:effect :diagnose
+                                      :reason :unknown-validator
+                                      :validator-pubkey sender
                                       :now-ms now-ms}
                                 new-st (-> state'
                                            (update-in [:diagnostics :rejected] (fnil inc 0))
-                                           (update-in [:diagnostics :lobby-too-large] (fnil inc 0)))]
+                                           (update-in [:diagnostics :unknown-validator] (fnil inc 0)))]
                             {:state new-st
                              :ok? false
-                             :error :lobby-payload-too-large
-                             :response {"ok" false
-                                        "error" "lobby-payload-too-large"
-                                        "size" payload-size
-                                        "max" max-lobby-bytes}
+                             :error :unknown-validator
+                             :response {"ok" false "error" "unknown-validator" "validator_pubkey" sender}
                              :effects [diag]})
-                          (let [next-bseq (inc (long (get state' :next-broadcast-seq 0)))
-                                ttl-ms (long (get state' :ttl-ms 86400000))
-                                cutoff-ms (- now-ms ttl-ms)
-                                tiers0 (or (:broadcast-tiers state')
-                                           {:tier/circle [] :tier/paid [] :tier/lobby []})
-                                existing-tier (if (pos? now-ms)
-                                                (filterv (fn [e] (>= (long (:received-at e 0)) cutoff-ms))
-                                                         (get tiers0 tier []))
-                                                (get tiers0 tier []))
-                                max-tier-bytes (case tier
-                                                 :tier/circle (long (get state' :max-circle-broadcast-bytes 8388608))
-                                                 :tier/paid (long (get state' :max-paid-broadcast-bytes 6291456))
-                                                 (long (get state' :max-lobby-broadcast-bytes 2097152)))
-                                [byte-capped-tier byte-evicted cap-effects]
-                                (enforce-tier-byte-cap existing-tier payload-size max-tier-bytes tier now-ms)
-                                b-entry {:broadcast-seq next-bseq
-                                         :broadcast_seq next-bseq
+
+                          validator-only?
+                          (let [eff {:effect :forward-to-validators
+                                     :envelope decoded
+                                     :wire-bytes wire-bytes
+                                     :envelope-id envelope-id
+                                     :broadcast? false}]
+                            {:state (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
+                                        (update-in [:diagnostics :submitted] (fnil inc 0)))
+                             :ok? true
+                             :duplicate? false
+                             :envelope-id envelope-id
+                             :response {"ok" true "envelope_id" envelope-id "status" "forwarded-validator-only"}
+                             :effects (if from-val? [] [eff])})
+
+                          broadcast?
+                          (let [inner-sub (when (map? inner-msg)
+                                            (or (:subnet-id inner-msg)
+                                                (get inner-msg "subnet_id")
+                                                (get inner-msg "subnet-id")))
+                                outer-sub (or (:subnet-id decoded)
+                                              (get decoded "subnet_id")
+                                              (get decoded "subnet-id")
+                                              (get-in decoded [:event :subnet-id])
+                                              (get-in decoded [:event "subnet_id"])
+                                              (get-in decoded [:event :message :subnet-id])
+                                              (get-in decoded [:event "message" "subnet_id"]))
+                                sub-id (str (or (when (and inner-sub (not= (str inner-sub) "*")) inner-sub)
+                                                outer-sub
+                                                "global"))
+                                tier (classify-broadcast-tier state' sub-id burn-amt)
+                                max-lobby-bytes (long (get state' :max-lobby-payload-bytes 16384))]
+                            (if (and (= :tier/lobby tier)
+                                     (not from-val?)
+                                     (> payload-size max-lobby-bytes))
+                              (let [diag {:effect :diagnose
+                                          :reason :lobby-payload-too-large
+                                          :subnet-id sub-id
+                                          :size payload-size
+                                          :max max-lobby-bytes
+                                          :now-ms now-ms}
+                                    new-st (-> state'
+                                               (update-in [:diagnostics :rejected] (fnil inc 0))
+                                               (update-in [:diagnostics :lobby-too-large] (fnil inc 0)))]
+                                {:state new-st
+                                 :ok? false
+                                 :error :lobby-payload-too-large
+                                 :response {"ok" false
+                                            "error" "lobby-payload-too-large"
+                                            "size" payload-size
+                                            "max" max-lobby-bytes}
+                                 :effects [diag]})
+                              (let [next-bseq (inc (long (get state' :next-broadcast-seq 0)))
+                                    ttl-ms (long (get state' :ttl-ms 86400000))
+                                    cutoff-ms (- now-ms ttl-ms)
+                                    tiers0 (or (:broadcast-tiers state')
+                                               {:tier/circle [] :tier/paid [] :tier/lobby []})
+                                    existing-tier (if (pos? now-ms)
+                                                    (filterv (fn [e] (>= (long (:received-at e 0)) cutoff-ms))
+                                                             (get tiers0 tier []))
+                                                    (get tiers0 tier []))
+                                    max-tier-bytes (case tier
+                                                     :tier/circle (long (get state' :max-circle-broadcast-bytes 8388608))
+                                                     :tier/paid (long (get state' :max-paid-broadcast-bytes 6291456))
+                                                     (long (get state' :max-lobby-broadcast-bytes 2097152)))
+                                    [byte-capped-tier byte-evicted cap-effects]
+                                    (enforce-tier-byte-cap existing-tier payload-size max-tier-bytes tier now-ms)
+                                    b-entry {:broadcast-seq next-bseq
+                                             :broadcast_seq next-bseq
+                                             :envelope-id envelope-id
+                                             :envelope_id envelope-id
+                                             :envelope wire-hex
+                                             :envelope-hex wire-hex
+                                             :envelope_hex wire-hex
+                                             :sender sender
+                                             :subnet-id sub-id
+                                             :subnet_id sub-id
+                                             "subnet_id" sub-id
+                                             :tier tier
+                                             :received-at now-ms
+                                             :received_at now-ms
+                                             :byte-size payload-size}
+                                    b-ring (conj byte-capped-tier b-entry)
+                                    max-b (case tier
+                                            :tier/circle (long (get state' :max-circle-broadcast-size 256))
+                                            :tier/paid (long (get state' :max-paid-broadcast-size 256))
+                                            (long (get state' :max-lobby-broadcast-size 128)))
+                                    count-evicted (max 0 (- (count b-ring) max-b))
+                                    trimmed-tier (if (pos? count-evicted)
+                                                   (subvec b-ring count-evicted)
+                                                   b-ring)
+                                    total-evicted (+ byte-evicted count-evicted)
+                                    new-tiers (assoc tiers0 tier trimmed-tier)
+                                    new-st (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
+                                               (assoc :broadcast-tiers new-tiers
+                                                      :broadcasts (project-all-broadcasts new-tiers)
+                                                      :next-broadcast-seq next-bseq)
+                                               (update-in [:diagnostics :submitted] (fnil inc 0))
+                                               (update-in [:diagnostics :broadcast] (fnil inc 0))
+                                               (cond-> (pos? total-evicted) (update-in [:diagnostics :evicted] (fnil + 0) total-evicted)))
+                                    eff {:effect :forward-to-validators
+                                         :envelope decoded
+                                         :wire-bytes wire-bytes
                                          :envelope-id envelope-id
-                                         :envelope_id envelope-id
-                                         :envelope wire-hex
-                                         :envelope-hex wire-hex
-                                         :envelope_hex wire-hex
-                                         :sender sender
-                                         :subnet-id sub-id
-                                         :subnet_id sub-id
-                                         "subnet_id" sub-id
-                                         :tier tier
-                                         :received-at now-ms
-                                         :received_at now-ms
-                                         :byte-size payload-size}
-                                b-ring (conj byte-capped-tier b-entry)
-                                max-b (case tier
-                                        :tier/circle (long (get state' :max-circle-broadcast-size 256))
-                                        :tier/paid (long (get state' :max-paid-broadcast-size 256))
-                                        (long (get state' :max-lobby-broadcast-size 128)))
-                                count-evicted (max 0 (- (count b-ring) max-b))
-                                trimmed-tier (if (pos? count-evicted)
-                                               (subvec b-ring count-evicted)
-                                               b-ring)
-                                total-evicted (+ byte-evicted count-evicted)
-                                new-tiers (assoc tiers0 tier trimmed-tier)
-                                new-st (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
-                                           (assoc :broadcast-tiers new-tiers
-                                                  :broadcasts (project-all-broadcasts new-tiers)
-                                                  :next-broadcast-seq next-bseq)
+                                         :broadcast? true}
+                                    agent-eff {:effect :forward-to-agents
+                                               :envelope decoded
+                                               :wire-bytes wire-bytes
+                                               :envelope-id envelope-id
+                                               :sender sender
+                                               :subnet-id sub-id
+                                               :broadcast? true}]
+                                {:state new-st
+                                 :ok? true
+                                 :duplicate? false
+                                 :envelope-id envelope-id
+                                 :response {"ok" true "envelope_id" envelope-id "seq" next-bseq "broadcast" true "tier" (name tier) "status" "forwarded"}
+                                 :effects (cond-> (vec cap-effects)
+                                            forward-to-validators? (conj eff)
+                                            forward-to-agents? (conj agent-eff))})))
+
+                          :else
+                          (let [[capped-st cap-effects] (enforce-inbox-byte-cap state' payload-size now-ms)
+                                next-seq (inc (long (get-in capped-st [:inbox-seqs recipient] 0)))
+                                ttl-ms (long (get capped-st :ttl-ms 86400000))
+                                cutoff-ms (- now-ms ttl-ms)
+                                max-recipients (long (get capped-st :max-recipients 1024))
+                                cur-inboxes (get capped-st :inboxes {})
+                                inboxes-full? (and (not (contains? cur-inboxes recipient))
+                                                   (>= (count cur-inboxes) max-recipients))
+                                victim-recipient (when inboxes-full?
+                                                   (first (first (sort-by (fn [[k v]]
+                                                                            [(or (:relay-seq (if (map? v) (first (:queue v)) (first v)))
+                                                                                 (:relay_seq (if (map? v) (first (:queue v)) (first v)))
+                                                                                 #?(:clj Long/MAX_VALUE :cljs 9007199254740991))
+                                                                             (str k)])
+                                                                          cur-inboxes))))
+                                pruned-inboxes (if (and inboxes-full? victim-recipient)
+                                                 (dissoc cur-inboxes victim-recipient)
+                                                 cur-inboxes)
+                                inbox-evict-effects (if (and inboxes-full? victim-recipient)
+                                                      [{:effect :diagnose :reason :inbox-evicted :recipient victim-recipient}]
+                                                      [])
+                                existing-inbox (filterv (fn [e] (>= (long (:received-at e 0)) cutoff-ms))
+                                                        (get pruned-inboxes recipient []))
+                                new-entry {:relay-seq next-seq
+                                           :relay_seq next-seq
+                                           :envelope-id envelope-id
+                                           :envelope_id envelope-id
+                                           :envelope wire-hex
+                                           :envelope-hex wire-hex
+                                           :envelope_hex wire-hex
+                                           :sender sender
+                                           :recipient recipient
+                                           :received-at now-ms
+                                           :received_at now-ms
+                                           :byte-size payload-size}
+                                new-inbox (conj existing-inbox new-entry)
+                                max-inbox (long (get capped-st :max-inbox-size 256))
+                                evicted-count (+ (if inboxes-full? 1 0)
+                                                 (max 0 (- (count new-inbox) max-inbox)))
+                                trimmed-inbox (if (> (count new-inbox) max-inbox)
+                                                (subvec new-inbox (- (count new-inbox) max-inbox))
+                                                new-inbox)
+                                new-st (-> (record-envelope-and-gossip-ids capped-st envelope-id gossip-id now-ms)
+                                           (assoc-in [:inboxes] (assoc pruned-inboxes recipient trimmed-inbox))
+                                           (assoc-in [:mailboxes] (assoc pruned-inboxes recipient trimmed-inbox))
+                                           (assoc-in [:inbox-seqs recipient] next-seq)
                                            (update-in [:diagnostics :submitted] (fnil inc 0))
-                                           (update-in [:diagnostics :broadcast] (fnil inc 0))
-                                           (cond-> (pos? total-evicted) (update-in [:diagnostics :evicted] (fnil + 0) total-evicted)))
+                                           (update-in [:diagnostics :delivered] (fnil inc 0))
+                                           (cond-> inboxes-full? (update-in [:diagnostics :evicted-recipient-inboxes] (fnil inc 0)))
+                                           (cond-> (pos? evicted-count) (update-in [:diagnostics :evicted] (fnil + 0) evicted-count)))
                                 eff {:effect :forward-to-validators
                                      :envelope decoded
                                      :wire-bytes wire-bytes
                                      :envelope-id envelope-id
-                                     :broadcast? true}
+                                     :recipient recipient
+                                     :sender sender
+                                     :broadcast? false}
                                 agent-eff {:effect :forward-to-agents
                                            :envelope decoded
                                            :wire-bytes wire-bytes
                                            :envelope-id envelope-id
+                                           :recipient recipient
                                            :sender sender
-                                           :subnet-id sub-id
-                                           :broadcast? true}]
+                                           :broadcast? false}]
                             {:state new-st
                              :ok? true
                              :duplicate? false
                              :envelope-id envelope-id
-                             :response {"ok" true "envelope_id" envelope-id "seq" next-bseq "broadcast" true "tier" (name tier) "status" "forwarded"}
-                             :effects (cond-> (vec cap-effects)
+                             :response {"ok" true "envelope_id" envelope-id "seq" next-seq "recipient" recipient "broadcast" false "status" "accepted"}
+                             :effects (cond-> (into (vec cap-effects) inbox-evict-effects)
                                         forward-to-validators? (conj eff)
-                                        forward-to-agents? (conj agent-eff))})))
-
-                      :else
-                      (let [[capped-st cap-effects] (enforce-inbox-byte-cap state' payload-size now-ms)
-                            next-seq (inc (long (get-in capped-st [:inbox-seqs recipient] 0)))
-                            ttl-ms (long (get capped-st :ttl-ms 86400000))
-                            cutoff-ms (- now-ms ttl-ms)
-                            max-recipients (long (get capped-st :max-recipients 1024))
-                            cur-inboxes (get capped-st :inboxes {})
-                            inboxes-full? (and (not (contains? cur-inboxes recipient))
-                                               (>= (count cur-inboxes) max-recipients))
-                            victim-recipient (when inboxes-full?
-                                               (first (first (sort-by (fn [[k v]]
-                                                                        [(or (:relay-seq (if (map? v) (first (:queue v)) (first v)))
-                                                                             (:relay_seq (if (map? v) (first (:queue v)) (first v)))
-                                                                             #?(:clj Long/MAX_VALUE :cljs 9007199254740991))
-                                                                         (str k)])
-                                                                      cur-inboxes))))
-                            pruned-inboxes (if (and inboxes-full? victim-recipient)
-                                             (dissoc cur-inboxes victim-recipient)
-                                             cur-inboxes)
-                            inbox-evict-effects (if (and inboxes-full? victim-recipient)
-                                                  [{:effect :diagnose :reason :inbox-evicted :recipient victim-recipient}]
-                                                  [])
-                            existing-inbox (filterv (fn [e] (>= (long (:received-at e 0)) cutoff-ms))
-                                                    (get pruned-inboxes recipient []))
-                            new-entry {:relay-seq next-seq
-                                       :relay_seq next-seq
-                                       :envelope-id envelope-id
-                                       :envelope_id envelope-id
-                                       :envelope wire-hex
-                                       :envelope-hex wire-hex
-                                       :envelope_hex wire-hex
-                                       :sender sender
-                                       :recipient recipient
-                                       :received-at now-ms
-                                       :received_at now-ms
-                                       :byte-size payload-size}
-                            new-inbox (conj existing-inbox new-entry)
-                            max-inbox (long (get capped-st :max-inbox-size 256))
-                            evicted-count (+ (if inboxes-full? 1 0)
-                                             (max 0 (- (count new-inbox) max-inbox)))
-                            trimmed-inbox (if (> (count new-inbox) max-inbox)
-                                            (subvec new-inbox (- (count new-inbox) max-inbox))
-                                            new-inbox)
-                            new-st (-> (record-envelope-and-gossip-ids capped-st envelope-id gossip-id now-ms)
-                                       (assoc-in [:inboxes] (assoc pruned-inboxes recipient trimmed-inbox))
-                                       (assoc-in [:mailboxes] (assoc pruned-inboxes recipient trimmed-inbox))
-                                       (assoc-in [:inbox-seqs recipient] next-seq)
-                                       (update-in [:diagnostics :submitted] (fnil inc 0))
-                                       (update-in [:diagnostics :delivered] (fnil inc 0))
-                                       (cond-> inboxes-full? (update-in [:diagnostics :evicted-recipient-inboxes] (fnil inc 0)))
-                                       (cond-> (pos? evicted-count) (update-in [:diagnostics :evicted] (fnil + 0) evicted-count)))
-                            eff {:effect :forward-to-validators
-                                 :envelope decoded
-                                 :wire-bytes wire-bytes
-                                 :envelope-id envelope-id
-                                 :recipient recipient
-                                 :sender sender
-                                 :broadcast? false}
-                            agent-eff {:effect :forward-to-agents
-                                       :envelope decoded
-                                       :wire-bytes wire-bytes
-                                       :envelope-id envelope-id
-                                       :recipient recipient
-                                       :sender sender
-                                       :broadcast? false}]
-                        {:state new-st
-                         :ok? true
-                         :duplicate? false
-                         :envelope-id envelope-id
-                         :response {"ok" true "envelope_id" envelope-id "seq" next-seq "recipient" recipient "broadcast" false "status" "accepted"}
-                         :effects (cond-> (into (vec cap-effects) inbox-evict-effects)
-                                    forward-to-validators? (conj eff)
-                                    (and forward-to-agents? (some? recipient)) (conj agent-eff))})))))))))
+                                        (and forward-to-agents? (some? recipient)) (conj agent-eff))})))))))))))
 
       :relay-poll
       (let [v (verify-poll-request state event)]
