@@ -12,7 +12,7 @@
 
 (def ^:const fast-group-version
   "Version identifier for the `:fast` cloud-VM test group & exclusion list."
-  "fast-group-v1")
+  "fast-group-v2")
 
 (def fast-excluded-prefixes
   "Namespace prefixes excluded from `:fast` by default (Jepsen/knossos, stress, e2e)."
@@ -75,7 +75,15 @@
    'bitecho.state-machine-test :socket-or-network
    'bitecho.state-machine-ttl-test :socket-or-network
    'bitecho.track-a-matrix-v3-07-08-test :socket-or-network
-   'bitecho.wire-first-statusz-chain-state-test :socket-or-network})
+   'bitecho.wire-first-statusz-chain-state-test :socket-or-network
+   'bitecho.economy.account-fuzz-test :fuzz-heavy
+   'bitecho.state-machine-fuzz-test :fuzz-heavy
+   'bitecho.streamlet.fuzz-test :fuzz-heavy})
+
+(def cljs-fast-excluded-namespaces
+  "Versioned exclusion map (`ns-sym -> reason-kw`) for CLJS `--fast` cloud-VM runs.
+   Full-rig seats (`Nexus`, `Vector`) run all CLJS namespaces via `clojure -M:test-cljs`."
+  {'bitecho.d46-bip019-fepoch1-test :slow-soak})
 
 (defn exclusion-reason
   "Returns the exclusion reason keyword for `ns-sym`, or `nil` if `ns-sym` is in `:fast`."
@@ -83,6 +91,17 @@
   (let [sym (if (symbol? ns-sym) ns-sym (symbol (str ns-sym)))
         s (name sym)]
     (or (get fast-excluded-namespaces sym)
+        (some (fn [[prefix reason]]
+                (when (str/starts-with? s prefix)
+                  reason))
+              fast-excluded-prefixes))))
+
+(defn cljs-exclusion-reason
+  "Returns the exclusion reason keyword for `ns-sym` in CLJS `--fast`, or `nil`."
+  [ns-sym]
+  (let [sym (if (symbol? ns-sym) ns-sym (symbol (str ns-sym)))
+        s (name sym)]
+    (or (get cljs-fast-excluded-namespaces sym)
         (some (fn [[prefix reason]]
                 (when (str/starts-with? s prefix)
                   reason))
@@ -110,12 +129,13 @@
            :diagnostics [{:reason :invalid-shard-spec :value raw :index k :total n}]})))))
 
 (defn parse-fast-args
-  "Pure, fail-closed CLI argument parser for `bitecho.fast-test-runner`.
+  "Pure, fail-closed CLI argument parser for `bitecho.fast-test-runner` & `bitecho.cljs-runner`.
    Supports:
    - `-n <ns>` / `--ns <ns>` (repeatable)
    - `--shard k/N` (1-based disjoint shard)
    - `--list` (print selected namespaces & exit 0 without executing)
-   - `--include-excluded` (do not filter `fast-excluded-namespaces`)
+   - `--fast` (enable fast exclusion filtering / CLJS fast env)
+   - `--include-excluded` (do not filter excluded namespaces)
    - `--include-integration` (do not skip `^:integration` vars)
    - `--skip-integration` (explicit default)"
   [args]
@@ -124,6 +144,7 @@
               :namespaces []
               :shard nil
               :list? false
+              :fast? false
               :include-excluded? false
               :skip-integration? true
               :diagnostics []}]
@@ -150,6 +171,9 @@
           (= tok "--list")
           (recur more (assoc acc :list? true))
 
+          (= tok "--fast")
+          (recur more (assoc acc :fast? true))
+
           (= tok "--include-excluded")
           (recur more (assoc acc :include-excluded? true))
 
@@ -167,14 +191,19 @@
            :error :unknown-flag
            :diagnostics [{:reason :unknown-flag :flag tok}]})))))
 
-(defn select-fast-namespaces
-  "Purely selects and optionally shards test namespaces from `discovered-nses`.
-   - When `:namespaces` is non-empty, runs ONLY those explicitly requested namespaces
-     (sorted & deduplicated) without eagerly loading the rest of the suite.
-   - Otherwise filters `discovered-nses` against `exclusion-reason` (unless `:include-excluded?`),
-     sorts deterministically, and applies `--shard k/N` via exact modulo partitioning
-     (`(= (dec k) (mod idx N))`)."
-  [discovered-nses {:keys [namespaces shard include-excluded?]}]
+(defn extract-cljs-runner-namespaces
+  "Purely extracts distinct sorted `bitecho.*-test` namespace symbols declared in
+   `cljs_test_runner.cljs` source text so CLJS `--fast`/`--shard` selection only compiles
+   portable CLJS namespaces."
+  [runner-src]
+  (->> (re-seq #"\[\s*(bitecho\.[a-zA-Z0-9_.*-]+-test)\s*\]" (str runner-src))
+       (map (comp symbol second))
+       distinct
+       (sort-by name)
+       vec))
+
+(defn- select-namespaces-with-exclusion
+  [exclusion-fn discovered-nses {:keys [namespaces shard include-excluded?]}]
   (let [explicit? (boolean (seq namespaces))
         uniq-discovered (->> discovered-nses
                              (map #(if (symbol? %) % (symbol (str %))))
@@ -192,7 +221,7 @@
                        uniq-discovered)
            :excluded []}
           (reduce (fn [m ns-sym]
-                    (if-let [reason (exclusion-reason ns-sym)]
+                    (if-let [reason (exclusion-fn ns-sym)]
                       (update m :excluded conj {:ns ns-sym :reason reason})
                       (update m :eligible conj ns-sym)))
                   {:eligible [] :excluded []}
@@ -214,3 +243,51 @@
      :excluded-count (count excluded)
      :shard shard
      :diagnostics []}))
+
+(defn select-fast-namespaces
+  "Purely selects and optionally shards test namespaces from `discovered-nses`.
+   - When `:namespaces` is non-empty, runs ONLY those explicitly requested namespaces
+     (sorted & deduplicated) without eagerly loading the rest of the suite.
+   - Otherwise filters `discovered-nses` against `exclusion-reason` (unless `:include-excluded?`),
+     sorts deterministically, and applies `--shard k/N` via exact modulo partitioning
+     (`(= (dec k) (mod idx N))`)."
+  [discovered-nses opts]
+  (select-namespaces-with-exclusion exclusion-reason discovered-nses opts))
+
+(defn select-cljs-fast-namespaces
+  "Purely selects and optionally shards CLJS test namespaces using `cljs-exclusion-reason`."
+  [discovered-nses opts]
+  (select-namespaces-with-exclusion cljs-exclusion-reason discovered-nses opts))
+
+(defn render-cljs-targeted-runner-source
+  "Purely renders a targeted/sharded Node.js CLJS test entrypoint `.cljs` source string
+   requiring ONLY `target-nses` so cloud VMs avoid compiling the entire 150+ namespace graph."
+  [target-nses & [{:keys [main-ns]}]]
+  (let [runner-sym (or main-ns 'bitecho.cljs-targeted-runner)
+        nses (->> target-nses
+                  (map #(if (symbol? %) % (symbol (str %))))
+                  distinct
+                  (sort-by name)
+                  vec)
+        req-lines (str/join "\n            "
+                            (concat ["[cljs.test :as test :refer-macros [run-tests]]"]
+                                    (mapv #(str "[" (name %) "]") nses)))
+        quoted-nses (str/join "\n             " (mapv #(str "'" (name %)) nses))]
+    (str "(ns " (name runner-sym) "\n"
+         "  (:require " req-lines "))\n\n"
+         "(defonce summary (atom {:fail 0 :error 0 :pass 0 :test 0}))\n\n"
+         "(defmethod test/report [::test/default :summary] [m]\n"
+         "  (reset! summary {:fail (:fail m 0) :error (:error m 0) :pass (:pass m 0) :test (:test m 0)})\n"
+         "  (println \"\\nRan\" (:test m) \"tests containing\" (+ (:pass m) (:fail m) (:error m)) \"assertions.\")\n"
+         "  (println (:fail m) \"failures,\" (:error m) \"errors.\"))\n\n"
+         "(defmethod test/report [::test/default :end-run-tests] [_m]\n"
+         "  (let [{:keys [test pass fail error]} @summary]\n"
+         "    (println \"CLJS-FAST-SUMMARY:\"\n"
+         "             (pr-str {:namespaces-run " (count nses)
+         " :tests test :assertions (+ pass fail error) :pass pass :fail fail :error error}))\n"
+         "    (if (and (zero? fail) (zero? error))\n"
+         "      (.exit js/process 0)\n"
+         "      (.exit js/process 1))))\n\n"
+         "(defn -main [& _args]\n"
+         "  (run-tests " quoted-nses "))\n\n"
+         "(set! *main-cli-fn* -main)\n")))

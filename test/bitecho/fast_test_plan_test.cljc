@@ -111,6 +111,7 @@
     (let [res (plan/parse-fast-args ["-n" "bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test"
                                      "--ns" "bitecho.shell.browser-test"
                                      "--shard" "2/4"
+                                     "--fast"
                                      "--list"])]
       (is (true? (:ok? res)))
       (is (= ['bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test
@@ -118,6 +119,7 @@
              (:namespaces res)))
       (is (= {:index 2 :total 4} (:shard res)))
       (is (true? (:list? res)))
+      (is (true? (:fast? res)))
       (is (true? (:skip-integration? res)))
       (is (empty? (:diagnostics res)))))
 
@@ -127,11 +129,34 @@
       (is (= :unknown-flag (:error res)))
       (is (= [{:reason :unknown-flag :flag "--bogus-flag"}] (:diagnostics res)))))
 
-  (testing "Versioned exclusion list explicitly covers knossos/soak/socket bottlenecks"
+  (testing "Versioned exclusion list explicitly covers knossos/soak/socket/fuzz bottlenecks"
     (is (some? (plan/exclusion-reason 'bitecho.d46-bip019-fepoch1-test)))
     (is (some? (plan/exclusion-reason 'bitecho.shell.http-relay-test)))
     (is (some? (plan/exclusion-reason 'bitecho.node-bundle-test)))
     (is (some? (plan/exclusion-reason 'bitecho.sim.vopr-test)))
     (is (some? (plan/exclusion-reason 'bitecho.stress.release-proof-test)))
+    (is (= :fuzz-heavy (plan/exclusion-reason 'bitecho.economy.account-fuzz-test)))
+    (is (= :fuzz-heavy (plan/exclusion-reason 'bitecho.state-machine-fuzz-test)))
+    (is (= :fuzz-heavy (plan/exclusion-reason 'bitecho.streamlet.fuzz-test)))
     (is (nil? (plan/exclusion-reason 'bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test)))
     (is (nil? (plan/exclusion-reason 'bitecho.shell.browser-test)))))
+
+(deftest test-cljs-fast-runner-discovery-selection-and-codegen
+  (testing "extract-cljs-runner-namespaces parses portable *-test namespaces cleanly"
+    (let [sample "(ns bitecho.cljs-test-runner\n  (:require [bitecho.d46-bip019-fepoch1-test]\n            [bitecho.economy.puzzle]\n            [bitecho.bip052-wave1-vcs-patch-and-gate-test]\n            [bitecho.fast-test-plan-test]\n            [cljs.test :as test]))"
+          extracted (plan/extract-cljs-runner-namespaces sample)
+          sel-fast (plan/select-cljs-fast-namespaces extracted {})
+          sel-explicit (plan/select-cljs-fast-namespaces extracted {:namespaces ['bitecho.d46-bip019-fepoch1-test]})
+          src (plan/render-cljs-targeted-runner-source (:namespaces sel-fast) {:main-ns 'bitecho.cljs-targeted-runner})]
+      (is (= ['bitecho.bip052-wave1-vcs-patch-and-gate-test
+              'bitecho.d46-bip019-fepoch1-test
+              'bitecho.fast-test-plan-test]
+             extracted))
+      (is (= ['bitecho.bip052-wave1-vcs-patch-and-gate-test
+              'bitecho.fast-test-plan-test]
+             (:namespaces sel-fast)))
+      (is (= 1 (:excluded-count sel-fast)))
+      (is (= ['bitecho.d46-bip019-fepoch1-test] (:namespaces sel-explicit)))
+      (is (re-find #"\(ns bitecho\.cljs-targeted-runner" src))
+      (is (re-find #"\[bitecho\.fast-test-plan-test\]" src))
+      (is (not (re-find #"d46-bip019-fepoch1-test" src))))))
