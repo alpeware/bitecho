@@ -6360,15 +6360,23 @@
                          :privkey-bytes rpc-sk
                          :current-epoch eff-ep
                          :dac-id-prefix "vdac-browser-storage"}))
-            _ (when (and (:provisioned? prov-res) na @na)
-                (let [new-dacs (get-in prov-res [:state :spend-dacs])]
-                  (swap! na assoc-in [:light-state :spend-dacs] new-dacs)
-                  (browser/persist-state! (browser/sanitize-state-for-persistence @na))))
+            updated-node (when (and (:provisioned? prov-res) na @na)
+                           (let [prov-dac-id (:dac-id prov-res)
+                                 prov-dac (get-in prov-res [:state :spend-dacs prov-dac-id])
+                                 prov-entry (if (and (some? prov-dac-id) (map? prov-dac))
+                                              {prov-dac-id prov-dac}
+                                              (or (get-in prov-res [:state :spend-dacs]) {}))
+                                 next-node (swap! na update-in [:light-state :spend-dacs]
+                                                  (fn [cur]
+                                                    (merge (if (map? cur) cur {}) prov-entry)))]
+                             (browser/persist-state! (browser/sanitize-state-for-persistence next-node))
+                             next-node))
             _ (when-let [diag (:diagnose prov-res)]
                 (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
-            eff-ls (if (:provisioned? prov-res)
-                     (:state prov-res)
-                     ls-base)
+            eff-ls (cond
+                     updated-node (:light-state updated-node)
+                     (:provisioned? prov-res) (:state prov-res)
+                     :else ls-base)
             state-snap (when (map? eff-ls)
                          (-> (select-keys eff-ls [:epoch :spend-dacs :faucet-spend-dacs])
                              (assoc :epoch eff-ep)))]

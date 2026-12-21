@@ -513,7 +513,7 @@
                                                        :verified-sender pk-hex})]
                                (and (true? (:ok? r1))
                                     (true? (:provisioned? r1))
-                                    (= (str "vdac-browser-storage-" ep) (:dac-id r1))
+                                    (= (rpc/auto-storage-voucher-dac-id "vdac-browser-storage" ep pk-hex) (:dac-id r1))
                                     (true? (:ok? r2))
                                     (false? (:provisioned? r2))
                                     (= (:dac-id r1) (:dac-id r2))

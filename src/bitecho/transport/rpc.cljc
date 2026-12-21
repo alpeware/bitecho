@@ -1127,6 +1127,21 @@
   "Default validity window for auto-provisioned self-signed storage Spend-DACs (~50k epochs)."
   50000)
 
+(defn auto-storage-voucher-dac-id
+  "FOLLOWUP-LUMEN0173: Mints a deterministic per-epoch, per-issuer storage voucher DAC ID
+   (`<prefix>-<epoch>-<pk12>`), canonicalizing 88-hex Ed25519 SPKI and raw 64-hex keys
+   identically so Circle / multi-tenant users never collide on `[:spent dac-id]`,
+   `[:seen-seq-hwm dac-id]`, or `[dac-id nonce]`."
+  [dac-id-prefix eff-ep pubkey-hex]
+  (let [prefix (let [p (some-> dac-id-prefix str str/trim not-empty)]
+                 (or p "vdac-browser-storage"))
+        ep (long (or eff-ep 0))
+        canon-pk (or (canonical-principal-str pubkey-hex)
+                     (norm-identity-str pubkey-hex)
+                     "")
+        pk-tag (subs (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canon-pk)))) 0 12)]
+    (str prefix "-" ep "-" pk-tag)))
+
 (defn ensure-self-signed-storage-voucher
   "lumen-0173 (BIP-UNIFIED-STORAGE-RPC-PHASE2): Pure Sans-IO helper that ensures a
    client state map has an eligible signed `:spend-dac` voucher for storage RPC `op`
@@ -1189,9 +1204,7 @@
           :else
           (let [eff-cap (long (max 1 (long (or cap default-auto-storage-voucher-cap-ech))))
                 eff-ttl (long (max 1 (long (or expiry-epochs default-auto-storage-voucher-expiry-epochs))))
-                prefix (let [p (some-> dac-id-prefix str str/trim not-empty)]
-                         (or p "vdac-browser-storage"))
-                dac-id (str prefix "-" eff-ep)
+                dac-id (auto-storage-voucher-dac-id dac-id-prefix eff-ep norm-pk)
                 rec (spend-dac/issue-spend-dac
                      norm-pk
                      privkey-bytes
