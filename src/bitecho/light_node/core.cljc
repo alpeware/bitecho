@@ -3062,164 +3062,324 @@
          :net-envelopes (:net-envelopes ack-res)
          :stdout-events []}))))
 
-(defn- exec-offer [state cmd-map privkey-bytes]
-  (let [resolved-sid (resolve-session-id state cmd-map :active)]
-    (cond
-      (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-      {:state state
-       :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)}
-       :net-envelopes []
-       :stdout-events []}
+(defn gross-up-vault-dac-draw
+  "Computes the minimum gross `:vault-spend-dac-spend` draw amount such that after
+   `escrow/calculate-escrow-settlement-take` (0.5% protocol settlement take, min 1),
+   the net credit `(- gross take)` is strictly `>= net-needed` (`BUG-FAUCET-SPEND-DAC` H1)."
+  [net-needed]
+  (let [need (max 0 (long (or net-needed 0)))]
+    (if (zero? need)
+      0
+      (loop [g (max 2 (+ need (quot (* need 50) 10000)))]
+        (let [take-amt (escrow/calculate-escrow-settlement-take g)]
+          (if (>= (- g take-amt) need)
+            g
+            (recur (inc g))))))))
 
-      :else
-      (let [callee-target (or (when (and (string? resolved-sid) (get-in state [:sessions resolved-sid]))
-                                (:peer (get-in state [:sessions resolved-sid])))
-                              (get cmd-map "callee") (get cmd-map "peer") (get cmd-map "to")
-                              (:callee cmd-map) (:peer cmd-map) (:to cmd-map))
-            resolved (resolve-counterparty state callee-target)]
-        (if-not (:ok? resolved)
-          {:state state
-           :response {"ok" false "error" (:error resolved)}
-           :net-envelopes []
-           :stdout-events []}
-          (let [raw-price (or (get cmd-map "price") (:price cmd-map))
-                raw-burn (or (get cmd-map "burn") (:burn cmd-map))
-                burn-floor (effective-signaling-burn-floor state)
-                parsed-price (if (some? raw-price) (parse-long-safe raw-price :invalid) 0)
-                parsed-burn (if (some? raw-burn) (parse-long-safe raw-burn :invalid) (max 500 burn-floor))]
-            (cond
-              (or (= parsed-price :invalid) (< parsed-price 0)
-                  (= parsed-burn :invalid) (< parsed-burn 0))
-              {:state state
-               :response {"ok" false "error" "invalid-numeric-parameter"}
-               :net-envelopes []
-               :stdout-events []}
+(defn- faucet-spend-dac-remaining-cap
+  "Returns remaining integer cap for a claimed `:faucet-spend-dacs` entry, or nil if `:cap` is absent."
+  [d]
+  (when (and (map? d) (some? (:cap d)))
+    (let [cap (long (or (parse-long-safe (:cap d) 0) 0))
+          drawn (long (or (parse-long-safe (:drawn d) 0) 0))]
+      (max 0 (- cap drawn)))))
 
-              (and (pos? burn-floor) (< (long parsed-burn) burn-floor))
-              {:state state
-               :response {"ok" false "error" "burn-below-floor" "required_floor" burn-floor}
-               :net-envelopes []
-               :stdout-events []}
+(defn- find-eligible-faucet-spend-dac
+  "Deterministically selects the first claimed `:faucet-spend-dacs` entry with a non-blank
+   `:vault-id` and remaining cap >= `required-gross-amt`."
+  [state required-gross-amt]
+  (let [req (max 0 (long (or required-gross-amt 0)))]
+    (when (pos? req)
+      (some (fn [d]
+              (let [rem-cap (faucet-spend-dac-remaining-cap d)]
+                (when (and (string? (:dac-id d)) (not (str/blank? (:dac-id d)))
+                           (string? (:vault-id d)) (not (str/blank? (:vault-id d)))
+                           (some? rem-cap)
+                           (>= rem-cap req))
+                  d)))
+            (sort-by #(str (:dac-id %)) (vals (:faucet-spend-dacs state {})))))))
 
-              :else
-              (let [callee (:pubkey resolved)
-                    pname (:petname resolved)
-                    price parsed-price
-                    default-home (or (first (keys (get-in state [:bootstrap :nodes]))) :node1)
-                    home-node (name (or (get cmd-map "home_node") (:home_node cmd-map) default-home))
-                    burn-amt parsed-burn
-                    caller (:pubkey state)
-                    offer-nonce (basalt/bytes->hex (crypto/random-bytes 32))
-                    kp-eph (if privkey-bytes
-                             (sealed/derive-offer-x25519-keypair privkey-bytes offer-nonce caller callee)
-                             (sealed/generate-x25519-keypair))
-                    eph-pub-hex (basalt/bytes->hex (:public kp-eph))
-                    session-id (compute-session-id caller callee eph-pub-hex)
-                    epoch (:epoch state)
-                    active-dac (when-let [d (:dac state)]
-                                 (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
-                                                            :current-epoch epoch
-                                                            :revoked-dac-ids (:revoked-dacs state)
-                                                            :required-scope "offer"}))
-                                   d))
-                    raw-suites (or (seq (:crypto-suites state)) sealed/default-crypto-suites)
-                    suites (if (true? (:require-pqc? state))
-                             (let [hyb (filterv sealed/hybrid-suite? raw-suites)]
-                               (if (seq hyb)
-                                 hyb
-                                 (filterv sealed/hybrid-suite? sealed/default-crypto-suites)))
-                             (vec raw-suites))
-                    hybrid-offered? (boolean (some sealed/hybrid-suite? suites))
-                    kem-kp (when hybrid-offered?
-                             (if (and offer-nonce privkey-bytes)
-                               (sealed/derive-offer-mlkem768-keypair privkey-bytes offer-nonce caller callee)
-                               (pqc/mlkem768-keygen (pqc/default-mlkem768-provider))))
-                    sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) config/default-network-uri))
-                    net-uri (resolve-offer-network-uri state)
-                    offer-hash (compute-offer-hash (cond-> {:session-id session-id
-                                                            :caller caller
-                                                            :callee callee
-                                                            :caller-ephemeral-pub eph-pub-hex
-                                                            :epoch epoch
-                                                            :price price
-                                                            :home-node home-node
-                                                            :crypto-suites suites
-                                                            :dac active-dac
-                                                            :subnet-id sub-id}
-                                                     net-uri (assoc :network-uri net-uri)))
-                    sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes offer-hash)))
-                    caller-mlkem-ek (when (and hybrid-offered? (:ok? kem-kp))
-                                      (basalt/bytes->hex (:public-key kem-kp)))
-                    caller-mlkem-sig (when caller-mlkem-ek
-                                       (basalt/bytes->hex (crypto/sign privkey-bytes
-                                                                       (fressian/utf8->bytes (str offer-hash "|" caller-mlkem-ek)))))]
-                (if (and hybrid-offered? (not (:ok? kem-kp)))
-                  {:state (update-in state [:diagnostics :pqc-offer-kem-invalid] (fnil inc 0))
-                   :response {"ok" false "error" "pqc-kem-keygen-failed"}
-                   :net-envelopes []
-                   :stdout-events []}
-                  (let [offer-payload (cond-> {:protocol-version current-wire-version
-                                               :wire-format current-wire-format
-                                               :subnet-id sub-id
-                                               :bitecho/type :channel-offer
-                                               :session-id session-id
-                                               :caller caller
-                                               :callee callee
-                                               :caller-ephemeral-pub eph-pub-hex
-                                               :epoch epoch
-                                               :price price
-                                               :home-node home-node
-                                               :crypto-suites suites
-                                               :offer-hash offer-hash
-                                               :burn burn-amt
-                                               :signature sig-hex}
-                                        net-uri (assoc :network-uri net-uri)
-                                        active-dac (assoc :dac active-dac)
-                                        caller-mlkem-ek (assoc :caller-mlkem-ek caller-mlkem-ek
-                                                               :caller-mlkem-sig caller-mlkem-sig))
-                        outer-sub (if (pos? (long burn-amt)) "*" sub-id)
-                        gossip-env (build-gossip-envelope caller privkey-bytes (freeze-payload offer-payload) burn-amt outer-sub)
-                        header-event {:type :receive-offer-header
-                                      :subnet-id sub-id
-                                      :caller caller
-                                      :callee callee
-                                      :home-node home-node
-                                      :epoch epoch
-                                      :price price
-                                      :offer-hash offer-hash
-                                      :session-id session-id}
-                        header-env (wrap-agent-event header-event caller privkey-bytes)
-                        session-entry (cond-> {:session-id session-id
-                                               :subnet-id sub-id
-                                               :peer callee
-                                               :role :initiator
-                                               :state "offered"
-                                               :tx-seq 0
-                                               :epoch epoch
-                                               :crypto-suites suites
-                                               :ephemeral-pub (:public kp-eph)
-                                               :ephemeral-priv (:private kp-eph)
-                                               :offer-nonce offer-nonce
-                                               :price price
-                                               :home-node home-node
-                                               :offer-hash offer-hash}
-                                        (and hybrid-offered? (:ok? kem-kp))
-                                        (assoc :ephemeral-kem-dk (:private-key kem-kp)))
-                        new-state (cond-> (-> state
-                                              (assoc-in [:sessions session-id] session-entry)
-                                              (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
-                                    (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
-                                    (update-in [:account :spendable] - burn-amt))]
-                    {:state new-state
-                     :response (cond-> {"ok" true
-                                        "session_id" session-id
-                                        "state" "offered"
-                                        "callee" callee
-                                        "price" price
-                                        "burn" burn-amt}
-                                 pname (assoc "callee_petname" pname "peer_petname" pname))
-                     :net-envelopes [header-env gossip-env]
-                     :stdout-events []}))))))))))
+(declare effective-chain-epoch effective-network-domain)
+
+(defn- build-faucet-vault-draw
+  "Pure helper building a signed consensus `:vault-spend-dac-spend` envelope drawing `amount`
+   from a claimed faucet Spend-DAC (`dac-id`, `vault-id`) to `recip-pk`.
+   Attaches `:principal-proof` when the account is rotated (`echp1...`) and ML-DSA-65 opts are present."
+  [state {:keys [dac-id vault-id recip-pk amount nonce holder-priv privkey-bytes opts]}]
+  (let [cur-ep (effective-chain-epoch state)
+        {:keys [network-uri network-genesis-cid]} (effective-network-domain state)
+        eff-nonce (str (or nonce
+                           (str cur-ep "-" amount "-" (count (or (:used-spend-dac-nonces state) #{})))))
+        tuple (vault/dac-spend-signing-tuple
+               {:network-uri network-uri
+                :network-genesis-cid network-genesis-cid
+                :dac-id (str dac-id)
+                :vault-id (str vault-id)
+                :receiver recip-pk
+                :amount amount
+                :epoch cur-ep})
+        sig-hex (basalt/bytes->hex (crypto/sign-canonical holder-priv tuple))
+        principal-id (or (:principal-id state) (:principal-id opts))
+        rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
+        has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
+                        (some? (:mldsa65-pk-hex opts)))
+        pqc-proof (when (and rotated? has-mldsa?)
+                    (let [pk-raw (:mldsa65-pk-hex opts)
+                          pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
+                          dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                          res (principal/sign-principal-proof
+                               {:signer-alg :mldsa65
+                                :signer-pk pk-bytes
+                                :signer-sk (:mldsa65-privkey-bytes opts)
+                                :context :tx}
+                               (crypto/canonical-signing-bytes tuple)
+                               dsa-prov)]
+                      (when (:ok? res) (:proof res))))
+        payload (cond-> {:type :vault-spend-dac-spend
+                         :dac-id (str dac-id)
+                         :vault-id (str vault-id)
+                         :receiver recip-pk
+                         :amount amount
+                         :epoch cur-ep
+                         :nonce eff-nonce
+                         :signature sig-hex
+                         :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" eff-nonce)}
+                  pqc-proof (assoc :principal-proof pqc-proof))
+        envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)
+        tracked? (contains? (:faucet-spend-dacs state {}) (str dac-id))
+        next-st (cond-> (update state :used-spend-dac-nonces (fnil conj #{}) eff-nonce)
+                  tracked? (update-in [:faucet-spend-dacs (str dac-id) :drawn] (fnil + 0) amount))]
+    {:state next-st
+     :envelope envelope
+     :payload payload
+     :epoch cur-ep
+     :nonce eff-nonce}))
+
+(defn- exec-offer
+  ([state cmd-map privkey-bytes]
+   (exec-offer state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes opts]
+   (let [resolved-sid (resolve-session-id state cmd-map :active)]
+     (cond
+       (and (map? resolved-sid) (false? (:ok? resolved-sid)))
+       {:state state
+        :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)}
+        :net-envelopes []
+        :stdout-events []}
+
+       :else
+       (let [callee-target (or (when (and (string? resolved-sid) (get-in state [:sessions resolved-sid]))
+                                 (:peer (get-in state [:sessions resolved-sid])))
+                               (get cmd-map "callee") (get cmd-map "peer") (get cmd-map "to")
+                               (:callee cmd-map) (:peer cmd-map) (:to cmd-map))
+             resolved (resolve-counterparty state callee-target)]
+         (if-not (:ok? resolved)
+           {:state state
+            :response {"ok" false "error" (:error resolved)}
+            :net-envelopes []
+            :stdout-events []}
+           (let [raw-price (or (get cmd-map "price") (:price cmd-map))
+                 raw-burn (or (get cmd-map "burn") (:burn cmd-map))
+                 burn-floor (effective-signaling-burn-floor state)
+                 parsed-price (if (some? raw-price) (parse-long-safe raw-price :invalid) 0)
+                 parsed-burn (if (some? raw-burn) (parse-long-safe raw-burn :invalid) (max 500 burn-floor))]
+             (cond
+               (or (= parsed-price :invalid) (< parsed-price 0)
+                   (= parsed-burn :invalid) (< parsed-burn 0))
+               {:state state
+                :response {"ok" false "error" "invalid-numeric-parameter"}
+                :net-envelopes []
+                :stdout-events []}
+
+               (and (pos? burn-floor) (< (long parsed-burn) burn-floor))
+               {:state state
+                :response {"ok" false "error" "burn-below-floor" "required_floor" burn-floor}
+                :net-envelopes []
+                :stdout-events []}
+
+               :else
+               (let [callee (:pubkey resolved)
+                     pname (:petname resolved)
+                     price parsed-price
+                     default-home (or (first (keys (get-in state [:bootstrap :nodes]))) :node1)
+                     home-node (name (or (get cmd-map "home_node") (:home_node cmd-map) default-home))
+                     burn-amt parsed-burn
+                     caller (:pubkey state)
+                     acct (:account state)
+                     has-bal? (and (map? acct) (or (some? (:spendable acct)) (some? (:balance acct))))
+                     spendable (when has-bal? (max 0 (long (parse-long-safe (or (:spendable acct) (:balance acct)) 0))))
+                     needs-faucet? (and (pos? burn-amt) has-bal? (< spendable burn-amt))
+                     shortfall (when needs-faucet? (- burn-amt spendable))
+                     gross-amt (when shortfall (gross-up-vault-dac-draw shortfall))
+                     net-credit (when gross-amt (- gross-amt (escrow/calculate-escrow-settlement-take gross-amt)))
+                     faucet-rec (when (and needs-faucet? privkey-bytes gross-amt)
+                                  (find-eligible-faucet-spend-dac state gross-amt))]
+                 (cond
+                   (and needs-faucet? faucet-rec)
+                  ;; 2-phase submit (BUG-FAUCET-SPEND-DAC H2): emit ONLY the grossed-up
+                  ;; :vault-spend-dac-spend draw now so validators credit :ledger before the
+                  ;; caller retries `offer` (avoids same-block gossip admission rejection).
+                   (let [draw (build-faucet-vault-draw
+                               state
+                               {:dac-id (:dac-id faucet-rec)
+                                :vault-id (:vault-id faucet-rec)
+                                :recip-pk caller
+                                :amount gross-amt
+                                :holder-priv privkey-bytes
+                                :privkey-bytes privkey-bytes
+                                :opts opts})
+                         diag {:effect :diagnose
+                               :type :diagnose
+                               :reason :faucet-draw-submitted-retry-after-sync
+                               :dac-id (:dac-id faucet-rec)
+                               :shortfall shortfall
+                               :gross-amount gross-amt
+                               :estimated-net-credit net-credit}]
+                     {:state (update-in (:state draw) [:diagnostics :faucet-draw-submitted-retry-after-sync] (fnil inc 0))
+                      :response {"ok" false
+                                 "error" "faucet-draw-submitted-retry-after-sync"
+                                 "faucet_draw_submitted" true
+                                 "retry_after_sync" true
+                                 "faucet_dac_id" (:dac-id faucet-rec)
+                                 "faucet_vault_id" (:vault-id faucet-rec)
+                                 "shortfall" shortfall
+                                 "gross_amount" gross-amt
+                                 "estimated_net_credit" net-credit}
+                      :effects [diag]
+                      :net-envelopes [(:envelope draw)]
+                      :stdout-events []})
+
+                   needs-faucet?
+                   (let [diag {:effect :diagnose
+                               :type :diagnose
+                               :reason :insufficient-funds
+                               :required-burn burn-amt
+                               :spendable spendable
+                               :shortfall shortfall
+                               :required-gross-draw gross-amt}]
+                     {:state (update-in state [:diagnostics :insufficient-funds] (fnil inc 0))
+                      :response {"ok" false
+                                 "error" "insufficient-funds"
+                                 "required_burn" burn-amt
+                                 "spendable" spendable
+                                 "shortfall" shortfall
+                                 "required_gross_draw" gross-amt}
+                      :effects [diag]
+                      :net-envelopes []
+                      :stdout-events []})
+
+                   :else
+                   (let [offer-nonce (basalt/bytes->hex (crypto/random-bytes 32))
+                         kp-eph (if privkey-bytes
+                                  (sealed/derive-offer-x25519-keypair privkey-bytes offer-nonce caller callee)
+                                  (sealed/generate-x25519-keypair))
+                         eph-pub-hex (basalt/bytes->hex (:public kp-eph))
+                         session-id (compute-session-id caller callee eph-pub-hex)
+                         epoch (:epoch state)
+                         active-dac (when-let [d (:dac state)]
+                                      (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                 :current-epoch epoch
+                                                                 :revoked-dac-ids (:revoked-dacs state)
+                                                                 :required-scope "offer"}))
+                                        d))
+                         raw-suites (or (seq (:crypto-suites state)) sealed/default-crypto-suites)
+                         suites (if (true? (:require-pqc? state))
+                                  (let [hyb (filterv sealed/hybrid-suite? raw-suites)]
+                                    (if (seq hyb)
+                                      hyb
+                                      (filterv sealed/hybrid-suite? sealed/default-crypto-suites)))
+                                  (vec raw-suites))
+                         hybrid-offered? (boolean (some sealed/hybrid-suite? suites))
+                         kem-kp (when hybrid-offered?
+                                  (if (and offer-nonce privkey-bytes)
+                                    (sealed/derive-offer-mlkem768-keypair privkey-bytes offer-nonce caller callee)
+                                    (pqc/mlkem768-keygen (pqc/default-mlkem768-provider))))
+                         sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) config/default-network-uri))
+                         net-uri (resolve-offer-network-uri state)
+                         offer-hash (compute-offer-hash (cond-> {:session-id session-id
+                                                                 :caller caller
+                                                                 :callee callee
+                                                                 :caller-ephemeral-pub eph-pub-hex
+                                                                 :epoch epoch
+                                                                 :price price
+                                                                 :home-node home-node
+                                                                 :crypto-suites suites
+                                                                 :dac active-dac
+                                                                 :subnet-id sub-id}
+                                                          net-uri (assoc :network-uri net-uri)))
+                         sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes offer-hash)))
+                         caller-mlkem-ek (when (and hybrid-offered? (:ok? kem-kp))
+                                           (basalt/bytes->hex (:public-key kem-kp)))
+                         caller-mlkem-sig (when caller-mlkem-ek
+                                            (basalt/bytes->hex (crypto/sign privkey-bytes
+                                                                            (fressian/utf8->bytes (str offer-hash "|" caller-mlkem-ek)))))]
+                     (if (and hybrid-offered? (not (:ok? kem-kp)))
+                       {:state (update-in state [:diagnostics :pqc-offer-kem-invalid] (fnil inc 0))
+                        :response {"ok" false "error" "pqc-kem-keygen-failed"}
+                        :net-envelopes []
+                        :stdout-events []}
+                       (let [offer-payload (cond-> {:protocol-version current-wire-version
+                                                    :wire-format current-wire-format
+                                                    :subnet-id sub-id
+                                                    :bitecho/type :channel-offer
+                                                    :session-id session-id
+                                                    :caller caller
+                                                    :callee callee
+                                                    :caller-ephemeral-pub eph-pub-hex
+                                                    :epoch epoch
+                                                    :price price
+                                                    :home-node home-node
+                                                    :crypto-suites suites
+                                                    :offer-hash offer-hash
+                                                    :burn burn-amt
+                                                    :signature sig-hex}
+                                             net-uri (assoc :network-uri net-uri)
+                                             active-dac (assoc :dac active-dac)
+                                             caller-mlkem-ek (assoc :caller-mlkem-ek caller-mlkem-ek
+                                                                    :caller-mlkem-sig caller-mlkem-sig))
+                             outer-sub (if (pos? (long burn-amt)) "*" sub-id)
+                             gossip-env (build-gossip-envelope caller privkey-bytes (freeze-payload offer-payload) burn-amt outer-sub)
+                             header-event {:type :receive-offer-header
+                                           :subnet-id sub-id
+                                           :caller caller
+                                           :callee callee
+                                           :home-node home-node
+                                           :epoch epoch
+                                           :price price
+                                           :offer-hash offer-hash
+                                           :session-id session-id}
+                             header-env (wrap-agent-event header-event caller privkey-bytes)
+                             session-entry (cond-> {:session-id session-id
+                                                    :subnet-id sub-id
+                                                    :peer callee
+                                                    :role :initiator
+                                                    :state "offered"
+                                                    :tx-seq 0
+                                                    :epoch epoch
+                                                    :crypto-suites suites
+                                                    :ephemeral-pub (:public kp-eph)
+                                                    :ephemeral-priv (:private kp-eph)
+                                                    :offer-nonce offer-nonce
+                                                    :price price
+                                                    :home-node home-node
+                                                    :offer-hash offer-hash}
+                                             (and hybrid-offered? (:ok? kem-kp))
+                                             (assoc :ephemeral-kem-dk (:private-key kem-kp)))
+                             new-state (cond-> (-> state
+                                                   (assoc-in [:sessions session-id] session-entry)
+                                                   (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
+                                         (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
+                                         (update-in [:account :spendable] - burn-amt))]
+                         {:state new-state
+                          :response (cond-> {"ok" true
+                                             "session_id" session-id
+                                             "state" "offered"
+                                             "callee" callee
+                                             "price" price
+                                             "burn" burn-amt}
+                                      pname (assoc "callee_petname" pname "peer_petname" pname))
+                          :net-envelopes [header-env gossip-env]
+                          :stdout-events []})))))))))))))
 
 (defn- exec-accept [state cmd-map privkey-bytes]
   (let [session-id (resolve-accept-session-id state cmd-map)]
@@ -6840,130 +7000,165 @@
 
 (defn- exec-spend-dac-spend
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler for Spend-DAC spends.
-   - When `vault_id` is supplied: signs and emits a consensus `:vault-spend-dac-spend`
-     envelope (`:mode \"consensus-vault\"`).
+   - When `vault_id` is supplied (or resolved from claimed `:faucet-spend-dacs`):
+     signs and emits a consensus `:vault-spend-dac-spend` envelope (`:mode \"consensus-vault\"`).
    - Otherwise: validates and applies local off-chain `bitecho-spend-dac-v1` debit
      (`:mode \"local-only\"`, `:net-envelopes []`)."
-  [state cmd-map privkey-bytes]
-  (let [dac-id (or (get cmd-map "dac_id") (get cmd-map "dac-id")
-                   (:dac_id cmd-map) (:dac-id cmd-map))
-        vault-id (or (get cmd-map "vault_id") (get cmd-map "vault-id")
-                     (:vault_id cmd-map) (:vault-id cmd-map))
-        cur-ep (effective-chain-epoch state)
-        raw-recip (or (get cmd-map "recipient") (get cmd-map "receiver") (get cmd-map "to")
-                      (:recipient cmd-map) (:receiver cmd-map) (:to cmd-map) (:pubkey state))
-        resolved (when raw-recip (resolve-counterparty state raw-recip))
-        recip-pk (if (and (map? resolved) (:pubkey resolved))
-                   (:pubkey resolved)
-                   (str raw-recip))
-        amount (long (or (parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)) nil) 0))
-        holder-priv-hex (or (get cmd-map "holder_privkey_hex") (get cmd-map "holder-privkey-hex")
-                            (:holder_privkey_hex cmd-map) (:holder-privkey-hex cmd-map))
-        holder-priv (if (and (string? holder-priv-hex) (not (str/blank? holder-priv-hex)))
-                      (basalt/hex->bytes holder-priv-hex)
-                      privkey-bytes)]
-    (if (and (string? vault-id) (not (str/blank? vault-id)))
-      (cond
-        (or (nil? dac-id) (str/blank? (str dac-id)))
-        {:state state :response {"ok" false "error" "missing-dac-id"} :net-envelopes [] :stdout-events []}
+  ([state cmd-map privkey-bytes]
+   (exec-spend-dac-spend state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes opts]
+   (let [dac-id (or (get cmd-map "dac_id") (get cmd-map "dac-id")
+                    (:dac_id cmd-map) (:dac-id cmd-map))
+         faucet-rec (when (and (some? dac-id) (not (str/blank? (str dac-id))))
+                      (get-in state [:faucet-spend-dacs (str dac-id)]))
+         explicit-vault-id (or (get cmd-map "vault_id") (get cmd-map "vault-id")
+                               (:vault_id cmd-map) (:vault-id cmd-map))
+         has-explicit-vault? (and (string? explicit-vault-id) (not (str/blank? explicit-vault-id)))
+         vault-mismatch? (and faucet-rec
+                              has-explicit-vault?
+                              (string? (:vault-id faucet-rec))
+                              (not (str/blank? (:vault-id faucet-rec)))
+                              (not= explicit-vault-id (:vault-id faucet-rec)))
+         vault-id (if has-explicit-vault?
+                    explicit-vault-id
+                    (:vault-id faucet-rec))
+         cur-ep (effective-chain-epoch state)
+         raw-recip (or (get cmd-map "recipient") (get cmd-map "receiver") (get cmd-map "to")
+                       (:recipient cmd-map) (:receiver cmd-map) (:to cmd-map) (:pubkey state))
+         resolved (when raw-recip (resolve-counterparty state raw-recip))
+         recip-pk (if (and (map? resolved) (:pubkey resolved))
+                    (:pubkey resolved)
+                    (str raw-recip))
+         amount (long (or (parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)) nil) 0))
+         holder-priv-hex (or (get cmd-map "holder_privkey_hex") (get cmd-map "holder-privkey-hex")
+                             (:holder_privkey_hex cmd-map) (:holder-privkey-hex cmd-map))
+         holder-priv (if (and (string? holder-priv-hex) (not (str/blank? holder-priv-hex)))
+                       (basalt/hex->bytes holder-priv-hex)
+                       privkey-bytes)
+         faucet-rem-cap (faucet-spend-dac-remaining-cap faucet-rec)]
+     (if (and (string? vault-id) (not (str/blank? vault-id)))
+       (cond
+         (or (nil? dac-id) (str/blank? (str dac-id)))
+         {:state state :response {"ok" false "error" "missing-dac-id"} :net-envelopes [] :stdout-events []}
 
-        (not (pos? amount))
-        {:state state :response {"ok" false "error" "invalid-amount"} :net-envelopes [] :stdout-events []}
+         vault-mismatch?
+         (let [diag {:effect :diagnose
+                     :type :diagnose
+                     :reason :faucet-vault-id-mismatch
+                     :dac-id (str dac-id)
+                     :expected-vault-id (:vault-id faucet-rec)
+                     :provided-vault-id explicit-vault-id}]
+           {:state (update-in state [:diagnostics :faucet-vault-id-mismatch] (fnil inc 0))
+            :response {"ok" false
+                       "error" "faucet-vault-id-mismatch"
+                       "dac_id" (str dac-id)
+                       "expected_vault_id" (:vault-id faucet-rec)
+                       "provided_vault_id" explicit-vault-id}
+            :effects [diag]
+            :net-envelopes []
+            :stdout-events []})
 
-        :else
-        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
-              nonce (str (or (get cmd-map "nonce") (:nonce cmd-map)
-                             (str cur-ep "-" amount "-" (count (or (:used-spend-dac-nonces state) #{})))))
-              tuple (vault/dac-spend-signing-tuple
-                     {:network-uri network-uri
-                      :network-genesis-cid network-genesis-cid
-                      :dac-id (str dac-id)
-                      :vault-id (str vault-id)
-                      :receiver recip-pk
-                      :amount amount
-                      :epoch cur-ep})
-              sig-hex (basalt/bytes->hex (crypto/sign-canonical holder-priv tuple))
-              payload {:type :vault-spend-dac-spend
-                       :dac-id (str dac-id)
-                       :vault-id (str vault-id)
-                       :receiver recip-pk
-                       :amount amount
-                       :epoch cur-ep
-                       :nonce nonce
-                       :signature sig-hex
-                       :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" nonce)}
-              envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)
-              next-st (update state :used-spend-dac-nonces (fnil conj #{}) nonce)]
-          {:state next-st
-           :response {"ok" true
-                      "mode" "consensus-vault"
-                      "status" "submitted"
-                      "dac_id" (str dac-id)
-                      "vault_id" (str vault-id)
-                      "receiver" recip-pk
-                      "amount" amount
-                      "epoch" cur-ep
-                      "nonce" nonce}
-           :net-envelopes [envelope]
-           :stdout-events []}))
-      (let [rec (when dac-id (get-in state [:spend-dacs (str dac-id)]))]
-        (if-not rec
-          {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
-           :response {"ok" false "error" "unknown-spend-dac"}
-           :net-envelopes []
-           :stdout-events []}
-          (let [raw-op (or (get cmd-map "op") (:op cmd-map) :transfer)
-                op-kw (if (keyword? raw-op)
-                        raw-op
-                        (keyword (str/replace (str/trim (str raw-op)) #"^:+" "")))
-                burn-fee (long (or (parse-long-safe (or (get cmd-map "burn_fee") (get cmd-map "burn-fee")
-                                                        (get cmd-map "burn") (:burn-fee cmd-map) (:burn cmd-map))
-                                                    nil)
-                                   0))
-                nonce (str (or (get cmd-map "nonce") (:nonce cmd-map) (str "sdac-" cur-ep "-" amount)))
-                intent (spend-dac/sign-spend-dac-intent
-                        holder-priv
-                        {:dac-id (str dac-id)
-                         :holder (:holder rec)
-                         :op op-kw
-                         :recipient recip-pk
-                         :amount amount
-                         :burn-fee burn-fee
-                         :epoch cur-ep
-                         :nonce nonce})
-                issuer-pk (:issuer rec)
-                issuer-bal (long (or (get-in state [:account :spendable])
-                                     (get-in state [:account :balance])
-                                     (:cap rec)
-                                     0))
-                ledger-ctx {:epoch cur-ep
-                            :ledger {issuer-pk {:balance issuer-bal}}
-                            :spend-dacs (:spend-dacs state)
-                            :used-spend-dac-nonces (or (:used-spend-dac-nonces state) #{})}
-                res (spend-dac/validate-and-apply-spend-dac-debit ledger-ctx intent)]
-            (if (:ok? res)
-              (let [st-after (:state res)
-                    upd-rec (get-in st-after [:spend-dacs (str dac-id)])
-                    next-st (-> state
-                                (assoc :spend-dacs (:spend-dacs st-after)
-                                       :used-spend-dac-nonces (:used-spend-dac-nonces st-after)))]
-                {:state next-st
-                 :response {"ok" true
-                            "mode" "local-only"
-                            "dac_id" (str dac-id)
-                            "op" (name op-kw)
-                            "amount" amount
-                            "burn_fee" burn-fee
-                            "spent" (long (or (:spent upd-rec) 0))
-                            "remaining" (max 0 (- (long (or (:cap upd-rec) 0))
-                                                  (long (or (:spent upd-rec) 0))))}
-                 :net-envelopes []
-                 :stdout-events []})
-              {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
-               :response {"ok" false
-                          "error" (name (or (:error res) :spend-dac-rejected))}
-               :net-envelopes []
-               :stdout-events []})))))))
+         (not (pos? amount))
+         {:state state :response {"ok" false "error" "invalid-amount"} :net-envelopes [] :stdout-events []}
+
+         (and (some? faucet-rem-cap) (> amount faucet-rem-cap))
+         {:state (update-in state [:diagnostics :spend-dac-cap-exceeded] (fnil inc 0))
+          :response {"ok" false
+                     "error" "spend-dac-cap-exceeded"
+                     "dac_id" (str dac-id)
+                     "requested" amount
+                     "remaining_cap" faucet-rem-cap}
+          :effects [{:effect :diagnose
+                     :type :diagnose
+                     :reason :spend-dac-cap-exceeded
+                     :dac-id (str dac-id)
+                     :requested amount
+                     :remaining-cap faucet-rem-cap}]
+          :net-envelopes []
+          :stdout-events []}
+
+         :else
+         (let [{next-st :state envelope :envelope draw-ep :epoch draw-nonce :nonce}
+               (build-faucet-vault-draw
+                state
+                {:dac-id (str dac-id)
+                 :vault-id (str vault-id)
+                 :recip-pk recip-pk
+                 :amount amount
+                 :nonce (or (get cmd-map "nonce") (:nonce cmd-map))
+                 :holder-priv holder-priv
+                 :privkey-bytes privkey-bytes
+                 :opts opts})]
+           {:state next-st
+            :response {"ok" true
+                       "mode" "consensus-vault"
+                       "status" "submitted"
+                       "dac_id" (str dac-id)
+                       "vault_id" (str vault-id)
+                       "receiver" recip-pk
+                       "amount" amount
+                       "epoch" draw-ep
+                       "nonce" draw-nonce}
+            :net-envelopes [envelope]
+            :stdout-events []}))
+       (let [rec (when dac-id (get-in state [:spend-dacs (str dac-id)]))]
+         (if-not rec
+           {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
+            :response {"ok" false "error" "unknown-spend-dac"}
+            :net-envelopes []
+            :stdout-events []}
+           (let [raw-op (or (get cmd-map "op") (:op cmd-map) :transfer)
+                 op-kw (if (keyword? raw-op)
+                         raw-op
+                         (keyword (str/replace (str/trim (str raw-op)) #"^:+" "")))
+                 burn-fee (long (or (parse-long-safe (or (get cmd-map "burn_fee") (get cmd-map "burn-fee")
+                                                         (get cmd-map "burn") (:burn-fee cmd-map) (:burn cmd-map))
+                                                     nil)
+                                    0))
+                 nonce (str (or (get cmd-map "nonce") (:nonce cmd-map) (str "sdac-" cur-ep "-" amount)))
+                 intent (spend-dac/sign-spend-dac-intent
+                         holder-priv
+                         {:dac-id (str dac-id)
+                          :holder (:holder rec)
+                          :op op-kw
+                          :recipient recip-pk
+                          :amount amount
+                          :burn-fee burn-fee
+                          :epoch cur-ep
+                          :nonce nonce})
+                 issuer-pk (:issuer rec)
+                 issuer-bal (long (or (get-in state [:account :spendable])
+                                      (get-in state [:account :balance])
+                                      (:cap rec)
+                                      0))
+                 ledger-ctx {:epoch cur-ep
+                             :ledger {issuer-pk {:balance issuer-bal}}
+                             :spend-dacs (:spend-dacs state)
+                             :used-spend-dac-nonces (or (:used-spend-dac-nonces state) #{})}
+                 res (spend-dac/validate-and-apply-spend-dac-debit ledger-ctx intent)]
+             (if (:ok? res)
+               (let [st-after (:state res)
+                     upd-rec (get-in st-after [:spend-dacs (str dac-id)])
+                     next-st (-> state
+                                 (assoc :spend-dacs (:spend-dacs st-after)
+                                        :used-spend-dac-nonces (:used-spend-dac-nonces st-after)))]
+                 {:state next-st
+                  :response {"ok" true
+                             "mode" "local-only"
+                             "dac_id" (str dac-id)
+                             "op" (name op-kw)
+                             "amount" amount
+                             "burn_fee" burn-fee
+                             "spent" (long (or (:spent upd-rec) 0))
+                             "remaining" (max 0 (- (long (or (:cap upd-rec) 0))
+                                                   (long (or (:spent upd-rec) 0))))}
+                  :net-envelopes []
+                  :stdout-events []})
+               {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
+                :response {"ok" false
+                           "error" (name (or (:error res) :spend-dac-rejected))}
+                :net-envelopes []
+                :stdout-events []}))))))))
 
 (defn- exec-spend-dac-revoke
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler revoking a Spend-DAC fail-closed.
@@ -7394,11 +7589,15 @@
                               "faucet_spend_dacs" (->> (vals (:faucet-spend-dacs state {}))
                                                        (sort-by #(str (:dac-id %)))
                                                        (mapv (fn [d]
-                                                               (cond-> {"dac_id" (:dac-id d)}
-                                                                 (:vault-id d) (assoc "vault_id" (:vault-id d))
-                                                                 (some? (:cap d)) (assoc "cap" (:cap d))
-                                                                 (:network-uri d) (assoc "network_uri" (:network-uri d))
-                                                                 (:faucet-url d) (assoc "faucet_url" (:faucet-url d))))))
+                                                               (let [drawn (long (or (:drawn d) 0))
+                                                                     rem-cap (faucet-spend-dac-remaining-cap d)]
+                                                                 (cond-> {"dac_id" (:dac-id d)
+                                                                          "drawn" drawn}
+                                                                   (:vault-id d) (assoc "vault_id" (:vault-id d))
+                                                                   (some? (:cap d)) (assoc "cap" (:cap d))
+                                                                   (some? rem-cap) (assoc "remaining_cap" rem-cap)
+                                                                   (:network-uri d) (assoc "network_uri" (:network-uri d))
+                                                                   (:faucet-url d) (assoc "faucet_url" (:faucet-url d)))))))
                               "revoked_dacs_count" (count (:revoked-dacs state #{}))
                               "directory_cache_count" (count (:directory-cache state {}))
                               "escrows_count" (count (:escrows state {}))
@@ -13477,7 +13676,7 @@
                          "register-home-set" (exec-register-home-set state effective-map privkey-bytes)
                          "offer" (cond
                                    (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
-                                   (exec-offer state effective-map privkey-bytes)
+                                   (exec-offer state effective-map privkey-bytes opts)
 
                                    (= "accept" offer-action)
                                    (exec-accept state effective-map privkey-bytes)
@@ -13540,7 +13739,7 @@
                          "vault-status" (exec-vault-status state effective-map)
                          "spend-dac-issue" (exec-spend-dac-issue state effective-map privkey-bytes)
                          "spend-dac-list" (exec-spend-dac-list state effective-map)
-                         "spend-dac-spend" (exec-spend-dac-spend state effective-map privkey-bytes)
+                         "spend-dac-spend" (exec-spend-dac-spend state effective-map privkey-bytes opts)
                          "spend-dac-revoke" (exec-spend-dac-revoke state effective-map privkey-bytes)
                          "directory-verify" (exec-directory-verify state effective-map)
                          "directory-register" (exec-directory-register state effective-map privkey-bytes)
