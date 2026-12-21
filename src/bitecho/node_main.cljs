@@ -2446,6 +2446,9 @@
                            (commit-blob! (:bytes res))
                            (cb @state-atom)))))))))))]
     (cond
+      (and explicit-cid norm-path)
+      (cb @state-atom)
+
       explicit-cid
       (if-let [hot (or (get-in @state-atom [:artifact-blobs explicit-cid])
                        (get-in @state-atom [:blobs explicit-cid]))]
@@ -5927,6 +5930,10 @@
                                 (fetch-one! idx 0 on-ok! on-fail! cancelled?))
                               finish-assembly!))))))))))]
         (cond
+          (and (some? raw-cid) (not (str/blank? (str raw-cid)))
+               (some? path-str) (not (str/blank? (str path-str))))
+          (fail! "conflicting-artifact-targets" "Pass either --cid <cid> or --path <path>, not both.")
+
           (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid)))
           (fetch-manifest! (str/lower-case (str/trim raw-cid)))
 

@@ -12,6 +12,7 @@
       (`application/x-bitecho-e2ee-fressian`) at both top-level `hint` and `diagnose.hint`."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.cache.core :as cache]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.args :as args]
@@ -189,3 +190,58 @@
                                       (and (nil? top-hint)
                                            (not (str/includes? diag-hint "storage-put"))))))))]
       (is (true? (:pass? res)) (pr-str res)))))
+
+(deftest prop-artifact-get-cid-path-mutual-exclusion-test
+  (testing "Prism 5/5 DX: combining non-blank --cid and --path fails closed across core, cache, and planner; runtime routes get --cid to artifact-get"
+    (let [id (make-id "d89-cid-path-conflict")
+          st0 (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
+          cid-gen (gen/fmap (fn [c] (apply str (repeat 64 c)))
+                            (gen/elements ["a" "b" "c" "d" "e" "f" "1" "2" "9"]))
+          res (tc/quick-check
+               30
+               (prop/for-all [cid cid-gen
+                              path (gen/elements ["plans/tracker.edn" "docs/a.md" "/leading/slash.txt"])
+                              sync? gen/boolean]
+                             (let [cm {"cmd" "artifact-get"
+                                       "subnet_id" "bitecho.org/dev"
+                                       "path" path
+                                       "cid" cid
+                                       "sync" sync?}
+                                   hres (light-core/handle-command st0 cm (:privkey-bytes id))
+                                   resp (:response hres)
+                                   plan (light-core/plan-pointer-readthrough st0 "artifact-get" cm)
+                                   rt-cid-verb (light-rt/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
+                               (and (= "artifact-get" rt-cid-verb)
+                                    (true? (cache/conflicting-artifact-targets? cm))
+                                    (nil? (cache/resolve-read-target-cid st0 "artifact-get" cm))
+                                    (empty? (cache/resolve-read-chain-cids st0 "artifact-get" cm))
+                                    (false? (:needed? plan))
+                                    (false? (get resp "ok"))
+                                    (= "conflicting-artifact-targets" (get resp "error"))
+                                    (= 1 (get-in hres [:state :diagnostics :artifact-get-conflicting-targets]))
+                                    (= :artifact-get-conflicting-targets (some-> hres :effects first :reason))))))]
+      (is (true? (:pass? res)) (pr-str res)))
+    ;; Blank cid with path remains valid pointer-based readthrough
+    (is (false? (cache/conflicting-artifact-targets? {"path" "plans/tracker.edn" "cid" "  "})))
+    (is (false? (cache/conflicting-artifact-targets? {"cid" (apply str (repeat 64 "a"))})))))
+
+(deftest get-bare-domain-unsupported-flag-test
+  (testing "Prism 5/5 DX: bare `get --domain ...` without --name/--nickname fails closed with unsupported-cli-flag rather than dumping status"
+    (let [id (make-id "d89-get-bare-domain")
+          st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          cm-tok (cli/build-cmd-map "get" ["--domain" "bitecho.org"])
+          parsed-map (cli/parse-cli-command {"cmd" "get" "domain" "bitecho.org"})
+          cm-map (:cmd-map parsed-map)
+          ok-dir (cli/build-cmd-map "get" ["--nickname" "nexus" "--domain" "bitecho.org"])
+          ok-name (cli/build-cmd-map "get" ["--name" "bitecho.org/nexus"])
+          res-tok (light-core/handle-command st0 cm-tok (:privkey-bytes id))
+          res-map (light-core/handle-command st0 cm-map (:privkey-bytes id))]
+      (is (= "unsupported-cli-flag" (get cm-tok "cmd")))
+      (is (= "unsupported-cli-flag" (get cm-map "cmd")))
+      (is (= "directory-lookup" (get ok-dir "cmd")))
+      (is (= "directory-lookup" (get ok-name "cmd")))
+      (is (false? (get-in res-tok [:response "ok"])))
+      (is (= "unsupported-cli-flag" (get-in res-tok [:response "error"])))
+      (is (= 1 (get-in res-tok [:state :diagnostics :unsupported-cli-flag])))
+      (is (false? (get-in res-map [:response "ok"])))
+      (is (= "unsupported-cli-flag" (get-in res-map [:response "error"]))))))

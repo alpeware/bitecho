@@ -4777,6 +4777,19 @@
                                                    "Content-Length" (.-length (.from js/Buffer body "utf8"))})))
               (if (= method "HEAD") (.end res) (.end res body)))
 
+            ;; Onboarding Wizard alias redirects: /onboard, /chat -> /app/
+            (contains? #{"/onboard" "/onboard/" "/chat" "/chat/"} raw-path)
+            (let [loc (if (and (string? query-str) (not (str/blank? query-str)))
+                        (str "/app/?" query-str)
+                        "/app/")
+                  body (str "Found: " loc "\n")]
+              (.writeHead res 302 (clj->js (merge extra-hdrs
+                                                  {"Location" loc
+                                                   "Cache-Control" "public, max-age=300"
+                                                   "Content-Type" "text/plain; charset=utf-8"
+                                                   "Content-Length" (.-length (.from js/Buffer body "utf8"))})))
+              (if (= method "HEAD") (.end res) (.end res body)))
+
             (or (= subpath "app") (str/starts-with? subpath "app/"))
             (let [rel-res (resolve-app-release-asset! rt raw-path now-ms)]
               (cond

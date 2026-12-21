@@ -2295,9 +2295,15 @@
               (has-flag? clean-tokens "--chain-state")
               "query-chain-state"
 
+              (has-flag? clean-tokens "--domain")
+              "unsupported-cli-flag"
+
               :else
               "status")]
-        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "get"))
+        (cond-> (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "get")
+          (= "unsupported-cli-flag" domain-verb)
+          (assoc "unsupported_flag" "--domain"
+                 "hint" "Directory lookup uses 'get --name <domain/nickname>' (or 'get --nickname <n> --domain <d>'); '--domain' alone is not valid for 'get'.")))
 
       "list"
       (let [domain-verb
@@ -2716,6 +2722,7 @@
                            (or (get m "path") (get m "cid")) "artifact-get"
                            (or (get m "sync") (get m "balance")) "account"
                            (get m "identity") "identity"
+                           (get m "domain") "unsupported-cli-flag"
                            :else "status")
               "list"     (cond
                            (get m "subnets") "subscribe-subnets"
@@ -2774,9 +2781,12 @@
               "serve"    "serve"
               "ctl"      "ctl"
               raw-verb)]
-        (assoc m
-               "cmd" inferred-domain
-               "canonical_cmd" raw-verb))
+        (cond-> (assoc m
+                       "cmd" inferred-domain
+                       "canonical_cmd" raw-verb)
+          (and (= "get" raw-verb) (= "unsupported-cli-flag" inferred-domain))
+          (assoc "unsupported_flag" "--domain"
+                 "hint" "Directory lookup uses 'get --name <domain/nickname>' (or 'get --nickname <n> --domain <d>'); '--domain' alone is not valid for 'get'.")))
 
       :else
       (assoc m "canonical_cmd" raw-verb))))
@@ -2799,9 +2809,9 @@
     "key_flags" ["--state-dir" "--cmd-file" "--timeout-ms" "--out"]
     "example" "bitecho-light-node ctl --state-dir /tmp/ln get"}
    "get"
-   {"summary" "Read local node status, identity, account balance, directory entries, or artifacts."
-    "usage" "bitecho-light-node get [--state-dir <dir>] [--path <p> | --cid <c> | --nickname <n> | --sync]"
-    "key_flags" ["--state-dir" "--subnet-id" "--path" "--cid" "--nickname" "--sync" "--relay-url"]
+   {"summary" "Read local node status, identity, account balance, directory entries (--name), or artifacts (pass --path OR --cid, never both)."
+    "usage" "bitecho-light-node get [--state-dir <dir>] [--path <p> | --cid <c> | --name <domain/nick> | --sync]"
+    "key_flags" ["--state-dir" "--subnet-id" "--path" "--cid" "--name" "--nickname" "--sync" "--relay-url"]
     "example" "bitecho-light-node get --state-dir /tmp/ln --sync"}
    "inbox"
    {"summary" "Inspect received direct messages and session inbox entries."

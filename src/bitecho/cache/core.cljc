@@ -217,11 +217,23 @@
            (dissoc :artifact-blobs :storage-blobs :capability-blobs)
            (assoc :blobs trimmed-blobs))))))
 
+(defn conflicting-artifact-targets?
+  "Returns true iff `cmd-map` supplies BOTH a non-blank `path` AND a non-blank `cid`,
+   which are mutually exclusive for `artifact-get` / `artifact-get-chunked`."
+  [cmd-map]
+  (when (map? cmd-map)
+    (let [raw-path (or (get cmd-map "path") (:path cmd-map))
+          norm-path (when (and (some? raw-path) (not (str/blank? (str raw-path))))
+                      (str/replace (str/trim (str raw-path)) #"^/+" ""))
+          raw-cid (or (get cmd-map "cid") (:cid cmd-map))
+          has-cid? (boolean (and (some? raw-cid) (not (str/blank? (str raw-cid)))))]
+      (boolean (and norm-path (not (str/blank? norm-path)) has-cid?)))))
+
 (defn resolve-read-target-cid
   "BIP-025 F7 (Pure Sans-IO): Given `state`, normalized domain verb (`\"storage-get\"` or
    `\"artifact-get\"`), and `cmd-map`, resolves the target CID that needs Tier-2 cache hydration.
    Returns normalized lowercase 64-hex CID if missing from in-memory `:blobs`/`:storage-blobs`/
-   `:artifact-blobs`, or `nil` if already hot in memory or not a blob read."
+   `:artifact-blobs`, or `nil` if already hot in memory, conflicting `--cid`+`--path`, or not a blob read."
   [state eff-verb cmd-map]
   (when (and (map? state) (map? cmd-map))
     (let [v (str (or eff-verb (get cmd-map "cmd") (:cmd cmd-map) ""))
@@ -243,17 +255,18 @@
             target-cid))
 
         "artifact-get"
-        (let [raw-path (str (or (get cmd-map "path") (:path cmd-map) ""))
-              path (str/replace (str/trim raw-path) #"^/+" "")
-              explicit-cid (normalize-cid (or (get cmd-map "cid") (:cid cmd-map)))
-              ptr (when-not (str/blank? path)
-                    (or (get-in state [:artifact-pointers [subnet path]])
-                        (get-in state [:pointers [subnet path]])))
-              target-cid (or explicit-cid (normalize-cid (:pointer/target ptr)))]
-          (when (and target-cid
-                     (nil? (get-in state [:artifact-blobs target-cid]))
-                     (nil? (get-in state [:blobs target-cid])))
-            target-cid))
+        (when-not (conflicting-artifact-targets? cmd-map)
+          (let [raw-path (str (or (get cmd-map "path") (:path cmd-map) ""))
+                path (str/replace (str/trim raw-path) #"^/+" "")
+                explicit-cid (normalize-cid (or (get cmd-map "cid") (:cid cmd-map)))
+                ptr (when-not (str/blank? path)
+                      (or (get-in state [:artifact-pointers [subnet path]])
+                          (get-in state [:pointers [subnet path]])))
+                target-cid (or explicit-cid (normalize-cid (:pointer/target ptr)))]
+            (when (and target-cid
+                       (nil? (get-in state [:artifact-blobs target-cid]))
+                       (nil? (get-in state [:blobs target-cid])))
+              target-cid)))
 
         nil))))
 

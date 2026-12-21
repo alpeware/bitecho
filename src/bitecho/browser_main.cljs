@@ -4502,6 +4502,7 @@
 
                            (and (= "artifact-get" eff-verb)
                                 (not (true? (get resp "ok")))
+                                (not= "conflicting-artifact-targets" (get resp "error"))
                                 (exists? js/fetch)
                                 (not (get cmd-map "local_only")))
                            (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
@@ -6302,6 +6303,14 @@
                                    (.catch (fn [_] (try-pointer-base! (inc idx) saw-404? true))))))))
                   (.catch (fn [_] (try-pointer-base! (inc idx) saw-404? true)))))))]
     (cond
+      (and cid clean-path)
+      (resolve (clj->js {"ok" false
+                         "error" "conflicting-artifact-targets"
+                         "subnet_id" sub
+                         "path" clean-path
+                         "cid" (str/lower-case cid)
+                         "hint" "Pass either --cid <cid> or --path <path>, not both."}))
+
       explicit-rejected?
       (resolve (clj->js {"ok" false "error" "untrusted-artifact-base-url"}))
 

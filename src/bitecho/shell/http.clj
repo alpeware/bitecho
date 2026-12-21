@@ -1132,6 +1132,18 @@
                                       "Content-Type" "text/plain; charset=utf-8"}
                    :response/body (when (not= method :HEAD) (str "Moved Permanently: " loc "\n"))})
 
+                ;; Onboarding Wizard alias redirects: /onboard, /chat -> /app/
+                (contains? #{"/onboard" "/onboard/" "/chat" "/chat/"} raw-path)
+                (let [q (get-in req [:request/uri :query])
+                      loc (if (and (string? q) (not (str/blank? q)))
+                            (str "/app/?" q)
+                            "/app/")]
+                  {:response/status 302
+                   :response/headers {"Location" loc
+                                      "Cache-Control" "public, max-age=300"
+                                      "Content-Type" "text/plain; charset=utf-8"}
+                   :response/body (when (not= method :HEAD) (str "Found: " loc "\n"))})
+
                 (or (= subpath "app") (str/starts-with? subpath "app/"))
                 (let [rel-res (infra/resolve-app-release-asset! rt raw-path now-ms)]
                   (cond

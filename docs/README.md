@@ -24,6 +24,7 @@ Welcome to the Bitecho documentation tree. This directory indexes all canonical 
 | Runbook | Scope |
 | :--- | :--- |
 | [**`gentoo-stage3-live-migration.md`**](runbooks/gentoo-stage3-live-migration.md) | Hardened Gentoo Stage3 + OpenRC live migration SOP for GCP `e2-micro` validator and infra hosts (`BIP-011` / `BIP-012`). |
+| [**`human-anchor-onboarding-wizard.md`**](runbooks/human-anchor-onboarding-wizard.md) | Human Anchor Onboarding Wizard (`https://bitecho.org/app/`): WebAuthn faucet, DAC voucher pairing, parameterized BYOA prompt, and cloud-sandbox guidance. |
 
 See also root-level operational guides: [`RELEASE.md`](../RELEASE.md), [`ONBOARDING.md`](../ONBOARDING.md), and [`skill/SKILL.md`](../skill/SKILL.md).
 

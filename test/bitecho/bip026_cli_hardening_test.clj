@@ -621,10 +621,11 @@
   (testing "B11-c (S6.3): all 4 node_main.cljs HTTP/TLS helpers attach .once socket/error guards"
     (let [node-src (slurp "src/bitecho/node_main.cljs")
           fn-slice (fn [fn-name]
-                     (let [start (.indexOf node-src (str "(defn- " fn-name))
-                           end (when (>= start 0)
-                                 (.indexOf node-src "\n(defn" (inc start)))]
-                       (when (>= start 0)
+                     (let [pat (re-pattern (str "\\(defn(?:\\-|\\s+\\^:no-doc)?\\s+" (java.util.regex.Pattern/quote fn-name)))
+                           m (re-matcher pat node-src)
+                           start (when (.find m) (.start m))
+                           end (when start (.indexOf node-src "\n(defn" (inc start)))]
+                       (when start
                          (if (and end (pos? end))
                            (subs node-src start end)
                            (subs node-src start)))))]
@@ -643,7 +644,11 @@
     (let [full-node-src (slurp "src/bitecho/full_node_main.cljs")]
       (is (and (str/includes? full-node-src "301")
                (str/includes? full-node-src "\"/app/\""))
-          "S6.4: full_node_main.cljs MUST implement HTTP 301 redirect for GET /app -> /app/"))
+          "S6.4: full_node_main.cljs MUST implement HTTP 301 redirect for GET /app -> /app/")
+      (is (and (str/includes? full-node-src "\"/onboard\"")
+               (str/includes? full-node-src "\"/chat\"")
+               (str/includes? full-node-src "302"))
+          "Onboarding Wizard aliases: full_node_main.cljs MUST redirect /onboard and /chat -> /app/"))
     (let [sd (temp-dir "bip026-s64-app-")
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath sd)
@@ -664,7 +669,17 @@
                                                {:request/method :GET
                                                 :request/uri {:path "/app" :query "foo=1&bar=2"}
                                                 :request/headers {}}
-                                               now-ms)]
+                                               now-ms)
+              resp-onboard (http/serve-subnet-request {} shell-atom rt
+                                                      {:request/method :GET
+                                                       :request/uri {:path "/onboard" :query "ref=wizard"}
+                                                       :request/headers {}}
+                                                      now-ms)
+              resp-chat (http/serve-subnet-request {} shell-atom rt
+                                                   {:request/method :GET
+                                                    :request/uri {:path "/chat/"}
+                                                    :request/headers {}}
+                                                   now-ms)]
           (is (= 301 (:response/status resp1))
               (str "S6.4: GET /app MUST return HTTP 301 (got " (:response/status resp1) ")"))
           (is (= "/app/" (get-in resp1 [:response/headers "Location"]))
@@ -672,7 +687,11 @@
           (is (= 301 (:response/status resp2))
               (str "S6.4: GET /app?foo=1&bar=2 MUST return HTTP 301 (got " (:response/status resp2) ")"))
           (is (= "/app/?foo=1&bar=2" (get-in resp2 [:response/headers "Location"]))
-              "S6.4: GET /app?query MUST preserve query string in Location header"))
+              "S6.4: GET /app?query MUST preserve query string in Location header")
+          (is (= 302 (:response/status resp-onboard)))
+          (is (= "/app/?ref=wizard" (get-in resp-onboard [:response/headers "Location"])))
+          (is (= 302 (:response/status resp-chat)))
+          (is (= "/app/" (get-in resp-chat [:response/headers "Location"]))))
         (finally
           (delete-tree! sd))))))
 

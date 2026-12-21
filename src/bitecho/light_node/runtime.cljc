@@ -158,7 +158,7 @@
   (let [v (str (or verb (when (map? cmd-map) (get cmd-map "cmd")) ""))]
     (case v
       "put" (if (or (get cmd-map "path") (:path cmd-map)) "artifact-put" "storage-put")
-      "get" (if (or (get cmd-map "path") (:path cmd-map)) "artifact-get" "storage-get")
+      "get" (if (or (get cmd-map "path") (:path cmd-map) (get cmd-map "cid") (:cid cmd-map)) "artifact-get" "storage-get")
       "list" (if (or (get cmd-map "prefix") (:prefix cmd-map)) "artifact-list" "storage-list")
       v)))
 

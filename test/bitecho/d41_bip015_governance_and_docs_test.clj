@@ -267,6 +267,7 @@
                      "docs/CHANNELS.md"
                      "docs/SPEC.md"
                      "docs/bips/INDEX.md"
+                     "docs/runbooks/human-anchor-onboarding-wizard.md"
                      "skill/SKILL.md"]
           docs-map (into {} (map (fn [p] [p (slurp p)]) doc-paths))
           res (integrity/lint-doc-links docs-map {:forbid-stale-in #{"README.md" "RELEASE.md" "ONBOARDING.md" "skill/SKILL.md"}})]
@@ -450,3 +451,39 @@
       (is (= llms web-llms) "llms.txt and web/llms.txt must stay synchronized")
       (is (str/includes? llms "--subnet-id bitecho.org/welcome-01"))
       (is (not (str/includes? llms "chat/simon-nexus-axiom"))))))
+
+(deftest test-human-anchor-onboarding-wizard-prism-5-5-fixes
+  (testing "Prism 5/5 Onboarding Wizard fixes landed in human-anchor-onboarding-wizard.md, ONBOARDING.md, and skill/SKILL.md"
+    (let [wiz (slurp "docs/runbooks/human-anchor-onboarding-wizard.md")
+          onb (slurp "ONBOARDING.md")
+          sk (slurp "skill/SKILL.md")
+          runbooks-readme (slurp "docs/runbooks/README.md")]
+      ;; 1. Indexed in runbooks README and linked from ONBOARDING.md
+      (is (str/includes? runbooks-readme "human-anchor-onboarding-wizard.md"))
+      (is (str/includes? onb "human-anchor-onboarding-wizard.md"))
+      ;; 2. Zero broken literal backticked markdown links
+      (is (not (str/includes? wiz "`[https://")))
+      ;; 3. Aligns live /app/ & /app/browser/ routes and documents /onboard + /chat redirect
+      (is (str/includes? wiz "https://bitecho.org/app/"))
+      (is (str/includes? wiz "https://bitecho.org/app/browser/"))
+      (is (str/includes? wiz "/onboard"))
+      ;; 4. Exact runnable ctl spend + event-driven wait flags (--after-ts / --cursor / --timeout-ms)
+      (is (str/includes? wiz "--puzzle-source"))
+      (is (str/includes? wiz "--solution"))
+      (is (str/includes? wiz "--after-ts"))
+      (is (str/includes? wiz "--cursor"))
+      (is (str/includes? wiz "--timeout-ms"))
+      ;; 5. Cloud-sandbox operational realities: durable split, --keep-alive-eof, serve.lock, file-drop bridge, P-UPD-1, keystore fail-closed, cid vs path
+      (is (str/includes? wiz "--keep-alive-eof"))
+      (is (str/includes? wiz ":stale-serve-lock-reclaimed"))
+      (is (str/includes? wiz ":keystore-unlock-failed"))
+      (is (str/includes? wiz "file-drop bridge"))
+      (is (str/includes? wiz "--auto-update-pointer"))
+      (is (str/includes? wiz "--trusted-deploy-authorities"))
+      (is (str/includes? wiz "conflicting-artifact-targets"))
+      (is (str/includes? wiz "dev-lockdown"))
+      (is (str/includes? wiz "bitecho.org/welcome-01"))
+      (is (str/includes? onb "conflicting-artifact-targets"))
+      (is (str/includes? onb ":stale-serve-lock-reclaimed"))
+      (is (str/includes? sk "conflicting-artifact-targets"))
+      (is (str/includes? sk "unsupported-cli-flag")))))

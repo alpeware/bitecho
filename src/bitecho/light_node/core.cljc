@@ -9364,10 +9364,27 @@
                         "global"))
         raw-path (str (or (get effective-map "path") (:path effective-map) ""))
         path (str/replace (str/trim raw-path) #"^/+" "")
-        explicit-cid (let [c (or (get effective-map "cid") (:cid effective-map))]
-                       (when (and (string? c) (not (str/blank? c)))
-                         (str/lower-case (str/trim c))))]
-    (if (and (str/blank? path) explicit-cid)
+        raw-cid (or (get effective-map "cid") (:cid effective-map))
+        explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
+                       (str/lower-case (str/trim (str raw-cid))))]
+    (cond
+      (and (not (str/blank? path)) explicit-cid)
+      {:state (update-in state [:diagnostics :artifact-get-conflicting-targets] (fnil inc 0))
+       :response {"ok" false
+                  "error" "conflicting-artifact-targets"
+                  "subnet_id" subnet
+                  "path" path
+                  "cid" explicit-cid
+                  "hint" "Pass either --cid <cid> or --path <path>, not both."}
+       :effects [{:effect :diagnose
+                  :reason :artifact-get-conflicting-targets
+                  :subnet subnet
+                  :path path
+                  :cid explicit-cid}]
+       :net-envelopes []
+       :stdout-events []}
+
+      (and (str/blank? path) explicit-cid)
       (let [blob (or (get-in state [:artifact-blobs explicit-cid])
                      (get-in state [:blobs explicit-cid]))
             ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p))
@@ -9408,6 +9425,8 @@
                                 "manifest_cid" (:manifest-cid resolved)))
              :net-envelopes []
              :stdout-events []})))
+
+      :else
       (let [tomb (or (get-in state [:artifact-tombstones [subnet path]])
                      (some (fn [[[_ p] t]] (when (= p path) t)) (:artifact-tombstones state)))
             ptr (or (get-in state [:artifact-pointers [subnet path]])
@@ -10106,6 +10125,9 @@
               has-blob? (fn [c] (and c (or (get-in state [:artifact-blobs c])
                                            (get-in state [:blobs c]))))]
           (cond
+            (and cid path)
+            {:needed? false}
+
             (and cid (nil? (has-blob? cid)))
             {:needed? true
              :kind :artifact-cid
@@ -13298,6 +13320,20 @@
                          "datalog-query" (exec-datalog-query state effective-map)
                          "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
                          "vcs" (exec-vcs state effective-map)
+                         "unsupported-cli-flag"
+                         {:state (update-in state [:diagnostics :unsupported-cli-flag] (fnil inc 0))
+                          :response {"ok" false
+                                     "error" "unsupported-cli-flag"
+                                     "verb" (or (get effective-map "canonical_cmd") "get")
+                                     "flag" (or (get effective-map "unsupported_flag") "--domain")
+                                     "hint" (or (get effective-map "hint")
+                                                "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
+                          :effects [{:effect :diagnose
+                                     :reason :unsupported-cli-flag
+                                     :verb (or (get effective-map "canonical_cmd") "get")
+                                     :flag (or (get effective-map "unsupported_flag") "--domain")}]
+                          :net-envelopes []
+                          :stdout-events []}
                          "help" {:state state
                                  :response (cli/public-help-payload)
                                  :net-envelopes []

@@ -970,10 +970,12 @@
                             (true? (:sync cmd-map))
                             (true? (:sync? cmd-map))))
          raw-cid (or (get cmd-map "cid") (:cid cmd-map))
-         explicit-cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
-                        (str/lower-case (str/trim raw-cid)))
+         explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
+                        (str/lower-case (str/trim (str raw-cid))))
+         conflicting? (and (= eff-verb "artifact-get") (cache/conflicting-artifact-targets? cmd-map))
          sync-attempted? (volatile! false)]
      (when (and (= eff-verb "artifact-get")
+                (not conflicting?)
                 (seq urls)
                 (nil? explicit-cid)
                 (or sync?
@@ -4063,8 +4065,17 @@
                                       (.GET))]
                          (apply-jvm-read-auth-headers bldr id-pk id-sk "GET" path sub)
                          (.build bldr)))]
-    (if (nil? base-url)
+    (cond
+      (nil? base-url)
       {:response {"ok" false "error" "no-relay-configured" "detail" "missing-relay-url"}}
+
+      (and (some? raw-cid) (not (str/blank? (str raw-cid)))
+           (some? path-str) (not (str/blank? (str path-str))))
+      {:response {"ok" false
+                  "error" "conflicting-artifact-targets"
+                  "detail" "Pass either --cid <cid> or --path <path>, not both."}}
+
+      :else
       (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 15)) (.build))
             manifest-blob-cid
             (cond
