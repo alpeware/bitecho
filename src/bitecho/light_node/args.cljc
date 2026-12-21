@@ -214,6 +214,16 @@
           (and (= cmd "bounty-settle") (nil? (get raw-map "claim_edn")) claim-file)
           (assoc "claim_edn" (read-str claim-file))
 
+          (and (= cmd "bounty-settle")
+               (nil? (get raw-map "deliverable"))
+               (exists? (extract-flag-value args "--deliverable-file" nil)))
+          (assoc "deliverable" (read-str (extract-flag-value args "--deliverable-file" nil)))
+
+          (and (= cmd "bounty-settle")
+               (nil? (get raw-map "traces"))
+               (exists? (extract-flag-value args "--traces-file" nil)))
+          (assoc "traces" (read-str (extract-flag-value args "--traces-file" nil)))
+
           (and (= cmd "artifact-put")
                (nil? (get raw-map "hex"))
                (nil? (get raw-map "text"))

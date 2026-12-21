@@ -321,6 +321,8 @@
    "--state-hex" "--sha256" "--in"
    "--faucet-url" "--invite-code"
    "--passphrase-file" "--passphrase" "--kem-seq" "--rotate"
+   "--claimant" "--claimant-pubkey" "--required-keys" "--min-traces" "--generalized"
+   "--deliverable" "--deliverable-file" "--traces" "--traces-file" "--predicate-source"
    "--keep-alive-eof" "--foreground" "--no-stdio"])
 
 (def ctl-allowed-flags-set
@@ -900,6 +902,139 @@
           tms (assoc "timeout_ms" tms))
         (assoc-relay-pool-flags clean-tokens))))
 
+(defn- build-lock-intent-cmd-map
+  [clean-tokens]
+  (let [recv (or (extract-flag-value clean-tokens "--receiver" nil)
+                 (extract-flag-value clean-tokens "--recipient" nil)
+                 (extract-flag-value clean-tokens "--to" nil))
+        amt (extract-long-flag clean-tokens "--amount" nil)
+        dh (extract-flag-value clean-tokens "--deliverable-hash" nil)
+        ph (extract-flag-value clean-tokens "--puzzle-hash" nil)
+        psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
+        ep (or (extract-long-flag clean-tokens "--timeout-epoch" nil)
+               (extract-long-flag clean-tokens "--expires-epoch" nil))
+        eid (or (extract-flag-value clean-tokens "--intent-id" nil)
+                (extract-flag-value clean-tokens "--escrow-id" nil))
+        bid (extract-flag-value clean-tokens "--bounty-id" nil)
+        take-bps (extract-long-flag clean-tokens "--take-bps" nil)
+        m {"cmd" "lock-intent"}]
+    (cond-> m
+      recv (assoc "receiver" recv "recipient" recv)
+      amt (assoc "amount" amt)
+      dh (assoc "deliverable_hash" dh)
+      ph (assoc "puzzle_hash" ph)
+      psrc (assoc "puzzle_source" psrc)
+      ep (assoc "expires_epoch" ep "timeout_epoch" ep)
+      eid (assoc "escrow_id" eid "intent_id" eid)
+      bid (assoc "bounty_id" bid)
+      (some? take-bps) (assoc "take_bps" take-bps))))
+
+(defn- build-release-intent-cmd-map
+  [clean-tokens]
+  (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)
+                (extract-flag-value clean-tokens "--escrow-id" nil))
+        bid (extract-flag-value clean-tokens "--bounty-id" nil)
+        pre (extract-flag-value clean-tokens "--preimage" nil)
+        psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
+        sol (extract-flag-value clean-tokens "--solution" nil)
+        amt (extract-long-flag clean-tokens "--amount" nil)
+        m {"cmd" "release-intent"}]
+    (cond-> m
+      eid (assoc "escrow_id" eid "intent_id" eid)
+      bid (assoc "bounty_id" bid)
+      pre (assoc "preimage" pre)
+      psrc (assoc "puzzle_source" psrc)
+      sol (assoc "solution" sol)
+      (some? amt) (assoc "amount" amt))))
+
+(defn- build-bounty-create-cmd-map
+  [clean-tokens]
+  (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                (extract-flag-value clean-tokens "--subnet" nil))
+        bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
+        target-cid (or (extract-flag-value clean-tokens "--bip-cid" nil)
+                       (extract-flag-value clean-tokens "--target-bip-cid" nil)
+                       (extract-flag-value clean-tokens "--bip-id" nil))
+        gross (or (extract-long-flag clean-tokens "--gross-amount" nil)
+                  (extract-long-flag clean-tokens "--amount" nil))
+        m-pub (extract-flag-value clean-tokens "--maintainer-pubkey" nil)
+        claimant (or (extract-flag-value clean-tokens "--claimant" nil)
+                     (extract-flag-value clean-tokens "--claimant-pubkey" nil)
+                     (extract-flag-value clean-tokens "--receiver" nil)
+                     (extract-flag-value clean-tokens "--recipient" nil))
+        req-keys (extract-flag-value clean-tokens "--required-keys" nil)
+        min-traces (extract-long-flag clean-tokens "--min-traces" nil)
+        expires-ep (or (extract-long-flag clean-tokens "--expires-epoch" nil)
+                       (extract-long-flag clean-tokens "--timeout-epoch" nil))
+        gen-flag (explicit-bool-flag clean-tokens "--generalized")
+        take-bps (extract-long-flag clean-tokens "--take-bps" nil)
+        builder-bps (extract-long-flag clean-tokens "--builder-bps" nil)
+        auditor-bps (extract-long-flag clean-tokens "--auditor-bps" nil)
+        b (extract-long-flag clean-tokens "--burn" nil)
+        m {"cmd" "bounty-create"}]
+    (cond-> m
+      sub (assoc "subnet_id" sub)
+      bounty-id (assoc "bounty_id" bounty-id)
+      target-cid (assoc "target_bip_cid" target-cid "bip_id" target-cid "bip-cid" target-cid "bip_cid" target-cid)
+      (some? gross) (assoc "gross_amount" gross "amount" gross)
+      m-pub (assoc "maintainer_pubkey" m-pub)
+      claimant (assoc "claimant" claimant)
+      req-keys (assoc "required_keys" req-keys)
+      (some? min-traces) (assoc "min_traces" min-traces)
+      (some? expires-ep) (assoc "expires_epoch" expires-ep)
+      (some? gen-flag) (assoc "generalized" gen-flag)
+      (some? take-bps) (assoc "take_bps" take-bps)
+      (some? builder-bps) (assoc "builder_bps" builder-bps)
+      (some? auditor-bps) (assoc "auditor_bps" auditor-bps)
+      (some? b) (assoc "burn" b))))
+
+(defn- build-bounty-settle-cmd-map
+  [clean-tokens]
+  (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                (extract-flag-value clean-tokens "--subnet" nil))
+        bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
+        escrow-id (or (extract-flag-value clean-tokens "--escrow-id" nil)
+                      (extract-flag-value clean-tokens "--intent-id" nil))
+        claim-edn (extract-flag-value clean-tokens "--claim-edn" nil)
+        claim-file (extract-flag-value clean-tokens "--claim-file" nil)
+        builder (extract-flag-value clean-tokens "--builder" nil)
+        auditor (extract-flag-value clean-tokens "--auditor" nil)
+        patch-cid (extract-flag-value clean-tokens "--patch-cid" nil)
+        sha256 (extract-flag-value clean-tokens "--sha256" nil)
+        deliverable (extract-flag-value clean-tokens "--deliverable" nil)
+        deliverable-file (extract-flag-value clean-tokens "--deliverable-file" nil)
+        traces (extract-flag-value clean-tokens "--traces" nil)
+        traces-file (extract-flag-value clean-tokens "--traces-file" nil)
+        psrc (or (extract-flag-value clean-tokens "--puzzle-source" nil)
+                 (extract-flag-value clean-tokens "--predicate-source" nil))
+        gen-flag (explicit-bool-flag clean-tokens "--generalized")
+        claimant (or (extract-flag-value clean-tokens "--claimant" nil)
+                     (extract-flag-value clean-tokens "--claimant-pubkey" nil))
+        amount (extract-long-flag clean-tokens "--amount" nil)
+        take-bps (extract-long-flag clean-tokens "--take-bps" nil)
+        b (extract-long-flag clean-tokens "--burn" nil)
+        m {"cmd" "bounty-settle"}]
+    (cond-> m
+      sub (assoc "subnet_id" sub)
+      bounty-id (assoc "bounty_id" bounty-id)
+      escrow-id (assoc "escrow_id" escrow-id)
+      claim-edn (assoc "claim_edn" claim-edn)
+      claim-file (assoc "claim_file" claim-file)
+      builder (assoc "builder" builder)
+      auditor (assoc "auditor" auditor)
+      patch-cid (assoc "patch_cid" patch-cid)
+      sha256 (assoc "sha256" sha256)
+      deliverable (assoc "deliverable" deliverable)
+      deliverable-file (assoc "deliverable_file" deliverable-file)
+      traces (assoc "traces" traces)
+      traces-file (assoc "traces_file" traces-file)
+      psrc (assoc "puzzle_source" psrc)
+      claimant (assoc "claimant" claimant)
+      (some? amount) (assoc "amount" amount)
+      (some? take-bps) (assoc "take_bps" take-bps)
+      (some? gen-flag) (assoc "generalized" gen-flag)
+      (some? b) (assoc "burn" b))))
+
 (def ^:private domain-command-specs
   "Spec-driven CLI argument map for domain subverbs not in legacy `supported-cli-verbs`."
   {"telemetry-reconstruct"
@@ -1070,41 +1205,10 @@
         {"cmd" "settle-intent" "receiver" recv "recipient" recv "to" recv "amount" amt})
 
       "lock-intent"
-      (let [recv (or (extract-flag-value clean-tokens "--receiver" nil)
-                     (extract-flag-value clean-tokens "--recipient" nil)
-                     (extract-flag-value clean-tokens "--to" nil))
-            amt (extract-long-flag clean-tokens "--amount" nil)
-            dh (extract-flag-value clean-tokens "--deliverable-hash" nil)
-            ph (extract-flag-value clean-tokens "--puzzle-hash" nil)
-            psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
-            ep (or (extract-long-flag clean-tokens "--timeout-epoch" nil)
-                   (extract-long-flag clean-tokens "--expires-epoch" nil))
-            eid (or (extract-flag-value clean-tokens "--intent-id" nil)
-                    (extract-flag-value clean-tokens "--escrow-id" nil))
-            m {"cmd" "lock-intent"}]
-        (cond-> m
-          recv (assoc "receiver" recv "recipient" recv)
-          amt (assoc "amount" amt)
-          dh (assoc "deliverable_hash" dh)
-          ph (assoc "puzzle_hash" ph)
-          psrc (assoc "puzzle_source" psrc)
-          ep (assoc "expires_epoch" ep "timeout_epoch" ep)
-          eid (assoc "escrow_id" eid "intent_id" eid)))
+      (build-lock-intent-cmd-map clean-tokens)
 
       "release-intent"
-      (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)
-                    (extract-flag-value clean-tokens "--escrow-id" nil))
-            pre (extract-flag-value clean-tokens "--preimage" nil)
-            psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
-            sol (extract-flag-value clean-tokens "--solution" nil)
-            amt (extract-long-flag clean-tokens "--amount" nil)
-            m {"cmd" "release-intent"}]
-        (cond-> m
-          eid (assoc "escrow_id" eid "intent_id" eid)
-          pre (assoc "preimage" pre)
-          psrc (assoc "puzzle_source" psrc)
-          sol (assoc "solution" sol)
-          (some? amt) (assoc "amount" amt)))
+      (build-release-intent-cmd-map clean-tokens)
 
       "unsubscribe-subnets"
       (let [raw (or (extract-flag-value clean-tokens "--subscribe-subnets" nil)
@@ -1922,53 +2026,10 @@
           st (assoc "status" st)))
 
       "bounty-create"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
-            target-cid (or (extract-flag-value clean-tokens "--bip-cid" nil)
-                           (extract-flag-value clean-tokens "--target-bip-cid" nil)
-                           (extract-flag-value clean-tokens "--bip-id" nil))
-            gross (or (extract-long-flag clean-tokens "--gross-amount" nil)
-                      (extract-long-flag clean-tokens "--amount" nil))
-            m-pub (extract-flag-value clean-tokens "--maintainer-pubkey" nil)
-            take-bps (extract-long-flag clean-tokens "--take-bps" nil)
-            builder-bps (extract-long-flag clean-tokens "--builder-bps" nil)
-            auditor-bps (extract-long-flag clean-tokens "--auditor-bps" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "bounty-create"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          bounty-id (assoc "bounty_id" bounty-id)
-          target-cid (assoc "target_bip_cid" target-cid "bip_id" target-cid "bip-cid" target-cid "bip_cid" target-cid)
-          (some? gross) (assoc "gross_amount" gross "amount" gross)
-          m-pub (assoc "maintainer_pubkey" m-pub)
-          (some? take-bps) (assoc "take_bps" take-bps)
-          (some? builder-bps) (assoc "builder_bps" builder-bps)
-          (some? auditor-bps) (assoc "auditor_bps" auditor-bps)
-          (some? b) (assoc "burn" b)))
+      (build-bounty-create-cmd-map clean-tokens)
 
       "bounty-settle"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
-            claim-edn (extract-flag-value clean-tokens "--claim-edn" nil)
-            claim-file (extract-flag-value clean-tokens "--claim-file" nil)
-            builder (extract-flag-value clean-tokens "--builder" nil)
-            auditor (extract-flag-value clean-tokens "--auditor" nil)
-            patch-cid (extract-flag-value clean-tokens "--patch-cid" nil)
-            sha256 (extract-flag-value clean-tokens "--sha256" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "bounty-settle"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          bounty-id (assoc "bounty_id" bounty-id)
-          claim-edn (assoc "claim_edn" claim-edn)
-          claim-file (assoc "claim_file" claim-file)
-          builder (assoc "builder" builder)
-          auditor (assoc "auditor" auditor)
-          patch-cid (assoc "patch_cid" patch-cid)
-          sha256 (assoc "sha256" sha256)
-          (some? b) (assoc "burn" b)))
+      (build-bounty-settle-cmd-map clean-tokens)
 
       "artifact-put-chunked"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)

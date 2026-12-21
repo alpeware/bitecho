@@ -2484,6 +2484,92 @@
                  (not (string/blank? (:receiver c)))))
           conditions))
 
+(defn- configured-settlement-floor-bps
+  [state]
+  (max 1 (long (or (:settlement-take-bps state)
+                   (get-in state [:config :settlement-take-bps])
+                   burn/default-settlement-take-bps))))
+
+(defn- valid-bounty-escrow-id-str?
+  [v]
+  (boolean (and (string? v)
+                (not (string/blank? v))
+                (not (re-find #"[\|\r\n]" v)))))
+
+(defn- lock-intent-bounty-opts
+  [state lock-map]
+  (let [has-bid? (contains? lock-map :bounty-id)
+        bid (:bounty-id lock-map)
+        has-tb? (contains? lock-map :take-bps)
+        tb (:take-bps lock-map)
+        floor-bps (configured-settlement-floor-bps state)]
+    (cond
+      (and has-bid? (not (valid-bounty-escrow-id-str? bid)))
+      {:ok? false :error :invalid-bounty-id}
+
+      (and has-tb? (or (not (integer? tb))
+                       (< (long tb) floor-bps)
+                       (> (long tb) burn/max-settlement-take-bps)))
+      {:ok? false :error :invalid-take-bps}
+
+      :else
+      (cond-> {:ok? true}
+        has-bid? (assoc :bounty-id bid)
+        has-tb? (assoc :take-bps (long tb))))))
+
+(defn- resolve-escrow-release-take-bps
+  [state escrow configured-bps]
+  (let [floor-bps (long (max 1 (long (or configured-bps (configured-settlement-floor-bps state)))))]
+    (if-not (contains? escrow :take-bps)
+      {:ok? true :take-bps floor-bps}
+      (let [tb (:take-bps escrow)]
+        (if (and (integer? tb)
+                 (<= floor-bps (long tb) burn/max-settlement-take-bps))
+          {:ok? true :take-bps (long tb)}
+          {:ok? false :error :invalid-take-bps})))))
+
+(defn- release-bounty-replay-safe?
+  [escrow receipt raw-solution]
+  (let [esc-bid (:bounty-id escrow)
+        esc-id (:escrow-id escrow)
+        has-rcpt-bid? (contains? receipt :bounty-id)
+        rcpt-bid (:bounty-id receipt)
+        sol-bid-ok? (if (and (map? raw-solution) (contains? raw-solution :bounty-id))
+                      (and (some? esc-bid) (= (:bounty-id raw-solution) esc-bid))
+                      true)
+        sol-eid-ok? (if (and (map? raw-solution) (contains? raw-solution :escrow-id))
+                      (and (some? esc-id)
+                           (= (escrow/normalize-hex (str (:escrow-id raw-solution)))
+                              (escrow/normalize-hex (str esc-id))))
+                      true)
+        rcpt-bid-ok? (if has-rcpt-bid?
+                       (and (valid-bounty-escrow-id-str? rcpt-bid)
+                            (= rcpt-bid esc-bid))
+                       true)]
+    (boolean (and rcpt-bid-ok? sol-bid-ok? sol-eid-ok?))))
+
+(defn- build-release-puzzle-env
+  [escrow escrow-id amount payer receiver d-hash p-hash current-epoch eff-take-bps]
+  (cond-> {:amount amount
+           :receiver receiver
+           :claimant-pubkey (escrow/normalize-party receiver)
+           :payer payer
+           :deliverable-hash d-hash
+           :puzzle-hash p-hash
+           :epoch current-epoch
+           :escrow-id escrow-id
+           :take-bps (long eff-take-bps)}
+    (:bounty-id escrow) (assoc :bounty-id (:bounty-id escrow))))
+
+(defn- normalize-release-solution
+  [raw-solution]
+  (let [sol1 (if (and (map? raw-solution) (string? (:mode raw-solution)))
+               (assoc raw-solution :mode (keyword (:mode raw-solution)))
+               raw-solution)]
+    (if (and (map? sol1) (contains? sol1 :traces))
+      (update sol1 :traces escrow/normalize-traces-for-eval)
+      sol1)))
+
 (defn- apply-escrow-puzzle-conditions
   "Applies verified puzzle conditions on a one-shot escrow using Hamilton largest-remainder
    apportionment for `:release` outputs and 0-take for `:refund`/`:refund-remainder` (BIP-026 P3.1, P3.2)."
@@ -2704,10 +2790,12 @@
                                              payer-acct (when payer-hex (get-in s [:ledger payer-hex]))
                                              payer-bal (or (:balance payer-acct) 0)
                                              already-exists? (or (contains? (or (:escrows s) #{}) escrow-id)
-                                                                 (contains? (or (:settled-escrow-ids s) #{}) escrow-id))]
+                                                                 (contains? (or (:settled-escrow-ids s) #{}) escrow-id))
+                                             bounty-opts (lock-intent-bounty-opts s r)]
                                          (if (and (string? escrow-id)
                                                   (not (string/blank? escrow-id))
                                                   (not already-exists?)
+                                                  (:ok? bounty-opts)
                                                   payer-hex receiver-hex (not= payer-hex receiver-hex)
                                                   (pos? amount)
                                                   effective-d-hash
@@ -2718,15 +2806,19 @@
                                                   (<= (- expires-epoch created-epoch) 168)
                                                   payer-acct (>= payer-bal amount))
                                            (let [new-payer (assoc payer-acct :balance (- payer-bal amount))
-                                                 escrow-entry {:escrow-id escrow-id
-                                                               :payer payer-hex
-                                                               :receiver receiver-hex
-                                                               :amount amount
-                                                               :deliverable-hash (escrow/normalize-hex effective-d-hash)
-                                                               :puzzle-hash (when puzzle-hash (escrow/normalize-hex puzzle-hash))
-                                                               :created-epoch created-epoch
-                                                               :expires-epoch expires-epoch
-                                                               :status :locked}]
+                                                 escrow-entry (cond-> {:escrow-id escrow-id
+                                                                       :payer payer-hex
+                                                                       :receiver receiver-hex
+                                                                       :amount amount
+                                                                       :deliverable-hash (escrow/normalize-hex effective-d-hash)
+                                                                       :puzzle-hash (when puzzle-hash (escrow/normalize-hex puzzle-hash))
+                                                                       :created-epoch created-epoch
+                                                                       :expires-epoch expires-epoch
+                                                                       :status :locked}
+                                                                (contains? bounty-opts :bounty-id)
+                                                                (assoc :bounty-id (:bounty-id bounty-opts))
+                                                                (contains? bounty-opts :take-bps)
+                                                                (assoc :take-bps (:take-bps bounty-opts)))]
                                              (-> s
                                                  (assoc-in [:ledger payer-hex] new-payer)
                                                  (assoc-in [:escrows escrow-id] escrow-entry)))
@@ -2750,23 +2842,23 @@
                                                  d-hash (:deliverable-hash escrow)
                                                  p-hash (:puzzle-hash escrow)
                                                  expires-epoch (long (or (:expires-epoch escrow) 0))
-                                                 amount (long (:amount escrow))
+                                                 raw-amount (:amount escrow)
+                                                 amount (if (integer? raw-amount) (long raw-amount) 0)
+                                                 tb-res (resolve-escrow-release-take-bps s escrow configured-bps)
+                                                 replay-ok? (release-bounty-replay-safe? escrow r solution)
                                                  htlc-cid (puzzle/standard-htlc-cid)
                                                  custom-puzzle? (and (some? p-hash) (not= p-hash htlc-cid))
                                                  eff-puzzle-src (or puzzle-src
                                                                     (when (= p-hash htlc-cid)
                                                                       puzzle/standard-htlc-puzzle-source))
-                                                 norm-solution (if (and (map? solution) (string? (:mode solution)))
-                                                                 (assoc solution :mode (keyword (:mode solution)))
-                                                                 solution)
-                                                 env-ctx {:amount amount
-                                                          :receiver receiver
-                                                          :payer payer
-                                                          :deliverable-hash d-hash
-                                                          :puzzle-hash p-hash
-                                                          :epoch closing-ep
-                                                          :escrow-id escrow-id}
-                                                 puzzle-res (when (and p-hash eff-puzzle-src (some? norm-solution) (<= closing-ep expires-epoch))
+                                                 norm-solution (normalize-release-solution solution)
+                                                 eff-take-bps (if (:ok? tb-res) (:take-bps tb-res) configured-bps)
+                                                 env-ctx (build-release-puzzle-env
+                                                          escrow escrow-id amount payer receiver d-hash p-hash closing-ep eff-take-bps)
+                                                 puzzle-res (when (and (:ok? tb-res)
+                                                                       replay-ok?
+                                                                       (pos? amount)
+                                                                       p-hash eff-puzzle-src (some? norm-solution) (<= closing-ep expires-epoch))
                                                               (puzzle/eval-puzzle eff-puzzle-src norm-solution env-ctx))
                                                  puzzle-auth? (boolean (and puzzle-res (:valid? puzzle-res)))
                                                  payer-id (resolve-ledger-id s payer)
@@ -2780,17 +2872,23 @@
                                                                           (string? preimage)
                                                                           (<= closing-ep expires-epoch)
                                                                           (or (nil? sender-hex) (= sender-id receiver-id) (= sender-id payer-id)))
-                                                 payer-auth? (and payer-sig-valid?
+                                                 payer-auth? (and (:ok? tb-res)
+                                                                  replay-ok?
+                                                                  (pos? amount)
+                                                                  payer-sig-valid?
                                                                   (not puzzle-auth?)
                                                                   (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
-                                                 preimage-auth? (and preimage-sig-valid?
+                                                 preimage-auth? (and (:ok? tb-res)
+                                                                     replay-ok?
+                                                                     (pos? amount)
+                                                                     preimage-sig-valid?
                                                                      (not puzzle-auth?)
                                                                      (not payer-auth?)
                                                                      (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :preimage :preimage preimage} env-ctx)))]
                                              (if (or payer-auth? preimage-auth? puzzle-auth?)
                                                (if puzzle-auth?
                                                  (let [conditions (:conditions puzzle-res)
-                                                       settled-res (apply-escrow-puzzle-conditions (:ledger s) conditions configured-bps)]
+                                                       settled-res (apply-escrow-puzzle-conditions (:ledger s) conditions eff-take-bps)]
                                                    (if-not (:ok? settled-res)
                                                      (-> s
                                                          (update :failed-receipts-count (fnil inc 0))
@@ -2816,7 +2914,7 @@
                                                                   :settled-escrow-order next-settled-ord)
                                                            (update :total-burned (fnil + 0) total-take)
                                                            (update-in [:epoch-settlement-takes closing-ep] (fnil + 0) total-take)))))
-                                                 (let [take-amt (escrow/calculate-escrow-settlement-take amount configured-bps)
+                                                 (let [take-amt (escrow/calculate-escrow-settlement-take amount eff-take-bps)
                                                        net-amt (- amount take-amt)
                                                        receiver-id (resolve-ledger-id s receiver)
                                                        receiver-acct (get-in s [:ledger receiver-id]
@@ -4057,7 +4155,7 @@
 (defn- handle-lock-intent
   "Handles request to lock funds into deterministic verified-outcome escrow.
    Enforces sender authentication, positive integer amount, valid deliverable-hash or puzzle-hash,
-   expires-epoch > created-epoch, and sufficient payer balance."
+   expires-epoch > created-epoch, optional generalized bounty-id / take-bps bounds, and sufficient payer balance."
   [state event]
   (if-not (and (or (nil? (:epoch event)) (integer? (:epoch event)))
                (or (nil? (:created-epoch event)) (integer? (:created-epoch event)))
@@ -4080,6 +4178,7 @@
           payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
           raw-receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
           receiver-hex (resolve-ledger-id state raw-receiver-hex)
+          bounty-opts (lock-intent-bounty-opts state event)
           escrow-id (or (:escrow-id event)
                         (when (and payer-hex receiver-hex (integer? amount) (pos? amount)
                                    effective-d-hash (escrow/valid-deliverable-hash? effective-d-hash)
@@ -4096,58 +4195,78 @@
             {:state (update-in state [:diagnostics :retired-principal-write-rejected] (fnil inc 0))
              :commands [{:type :diagnose :effect :diagnose :reason :retired-principal-write-rejected :verb :lock-intent :payer payer-hex}]}
             {:state state :commands []}))
-        (if (or (nil? payer-hex) (nil? receiver-hex) (= payer-hex receiver-hex)
-                (not (integer? amount)) (not (pos? amount))
-                (not (escrow/valid-deliverable-hash? effective-d-hash))
-                (<= expires-epoch created-epoch)
-                (< created-epoch (- current-epoch 168))
-                (> (- expires-epoch created-epoch) 168)
-                (nil? escrow-id)
-                already-exists?)
+        (cond
+          (not (:ok? bounty-opts))
+          {:state (update-in state [:diagnostics :invalid-bounty-escrow-lock] (fnil inc 0))
+           :commands [{:type :diagnose
+                       :effect :diagnose
+                       :reason :invalid-bounty-escrow-lock
+                       :error (:error bounty-opts)}]}
+
+          (or (nil? payer-hex) (nil? receiver-hex) (= payer-hex receiver-hex)
+              (not (integer? amount)) (not (pos? amount))
+              (not (escrow/valid-deliverable-hash? effective-d-hash))
+              (<= expires-epoch created-epoch)
+              (< created-epoch (- current-epoch 168))
+              (> (- expires-epoch created-epoch) 168)
+              (nil? escrow-id)
+              already-exists?)
           {:state state :commands []}
-          (if (consensus-mode? state)
-            (let [payer-acct (get-in state [:ledger payer-hex])]
-              (if (and payer-acct (>= (spendable-balance state payer-hex) amount))
-                (let [rid (or (:receipt-id event) (str "lock:" escrow-id))
-                      pproof (or (:principal-proof event) (get event "principal_proof"))
-                      rcpt (cond-> {:receipt-id rid
-                                    :type :lock-intent
-                                    :escrow-id escrow-id
-                                    :payer payer-hex
-                                    :receiver (if pproof raw-receiver-hex receiver-hex)
-                                    :amount amount
-                                    :created-epoch created-epoch
-                                    :expires-epoch expires-epoch}
-                             deliverable-hash (assoc :deliverable-hash (escrow/normalize-hex deliverable-hash))
-                             puzzle-hash (assoc :puzzle-hash (escrow/normalize-hex puzzle-hash))
-                             (some? (:epoch event)) (assoc :epoch (:epoch event))
-                             (map? pproof) (assoc :principal-proof pproof))]
-                  (if (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt payer-hex)))
-                    {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
-                     :commands [{:type :diagnose :effect :diagnose :reason :non-proof-preserving-pqc-receipt :verb :lock-intent :payer payer-hex}]}
-                    (let [staged (stage-receipt state rcpt)]
-                      (if (:ok? staged)
-                        {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                        {:state state :commands []}))))
-                {:state state :commands []}))
-            (let [payer-acct (get-in state [:ledger payer-hex])
-                  payer-bal (or (:balance payer-acct) 0)]
-              (if (and payer-acct (>= payer-bal amount))
-                (let [new-payer (assoc payer-acct :balance (- payer-bal amount))
-                      escrow-entry {:escrow-id escrow-id
-                                    :payer payer-hex
-                                    :receiver receiver-hex
-                                    :amount amount
-                                    :deliverable-hash (escrow/normalize-hex effective-d-hash)
-                                    :puzzle-hash (when puzzle-hash (escrow/normalize-hex puzzle-hash))
-                                    :created-epoch created-epoch
-                                    :expires-epoch expires-epoch
-                                    :status :locked}]
-                  {:state (-> state
-                              (assoc-in [:ledger payer-hex] new-payer)
-                              (assoc-in [:escrows escrow-id] escrow-entry))
-                   :commands []})
-                {:state state :commands []}))))))))
+
+          (consensus-mode? state)
+          (let [payer-acct (get-in state [:ledger payer-hex])]
+            (if (and payer-acct (>= (spendable-balance state payer-hex) amount))
+              (let [rid (or (:receipt-id event) (str "lock:" escrow-id))
+                    pproof (or (:principal-proof event) (get event "principal_proof"))
+                    sig (or (:signature event) (get event "signature"))
+                    rcpt (cond-> {:receipt-id rid
+                                  :type :lock-intent
+                                  :escrow-id escrow-id
+                                  :payer payer-hex
+                                  :receiver (if pproof raw-receiver-hex receiver-hex)
+                                  :amount amount
+                                  :created-epoch created-epoch
+                                  :expires-epoch expires-epoch}
+                           deliverable-hash (assoc :deliverable-hash (escrow/normalize-hex deliverable-hash))
+                           puzzle-hash (assoc :puzzle-hash (escrow/normalize-hex puzzle-hash))
+                           (contains? bounty-opts :bounty-id) (assoc :bounty-id (:bounty-id bounty-opts))
+                           (contains? bounty-opts :take-bps) (assoc :take-bps (:take-bps bounty-opts))
+                           (some? (:epoch event)) (assoc :epoch (:epoch event))
+                           (some? sig) (assoc :signature sig)
+                           (map? pproof) (assoc :principal-proof pproof))]
+                (if (and (or (map? pproof) (some? sig))
+                         (not (receipt-sig-valid-or-exempt? state rcpt payer-hex)))
+                  {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+                   :commands [{:type :diagnose :effect :diagnose :reason :non-proof-preserving-pqc-receipt :verb :lock-intent :payer payer-hex}]}
+                  (let [staged (stage-receipt state rcpt)]
+                    (if (:ok? staged)
+                      {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                      {:state state :commands []}))))
+              {:state state :commands []}))
+
+          :else
+          (let [payer-acct (get-in state [:ledger payer-hex])
+                payer-bal (or (:balance payer-acct) 0)]
+            (if (and payer-acct (>= payer-bal amount))
+              (let [new-payer (assoc payer-acct :balance (- payer-bal amount))
+                    escrow-entry (cond-> {:escrow-id escrow-id
+                                          :payer payer-hex
+                                          :receiver receiver-hex
+                                          :amount amount
+                                          :deliverable-hash (escrow/normalize-hex effective-d-hash)
+                                          :puzzle-hash (when puzzle-hash (escrow/normalize-hex puzzle-hash))
+                                          :created-epoch created-epoch
+                                          :expires-epoch expires-epoch
+                                          :status :locked}
+                                   (contains? bounty-opts :bounty-id)
+                                   (assoc :bounty-id (:bounty-id bounty-opts))
+                                   (contains? bounty-opts :take-bps)
+                                   (assoc :take-bps (:take-bps bounty-opts)))]
+                {:state (-> state
+                            (assoc-in [:ledger payer-hex] new-payer)
+                            (assoc-in [:escrows escrow-id] escrow-entry))
+                 :commands []})
+              {:state state :commands []})))))))
 
 (defn handle-release-intent
   "Handles request to release escrowed funds upon verified outcome or payer authorization."
@@ -4158,24 +4277,24 @@
           pending-lock (some (fn [r]
                                (when (and (= (:type r) :lock-intent)
                                           (= (:escrow-id r) escrow-id))
-                                 {:escrow-id escrow-id
-                                  :payer (:payer r)
-                                  :receiver (:receiver r)
-                                  :amount (:amount r)
-                                  :deliverable-hash (or (:deliverable-hash r) (:puzzle-hash r))
-                                  :puzzle-hash (:puzzle-hash r)
-                                  :created-epoch (:created-epoch r)
-                                  :expires-epoch (:expires-epoch r)
-                                  :status :locked}))
+                                 (cond-> {:escrow-id escrow-id
+                                          :payer (:payer r)
+                                          :receiver (:receiver r)
+                                          :amount (:amount r)
+                                          :deliverable-hash (or (:deliverable-hash r) (:puzzle-hash r))
+                                          :puzzle-hash (:puzzle-hash r)
+                                          :created-epoch (:created-epoch r)
+                                          :expires-epoch (:expires-epoch r)
+                                          :status :locked}
+                                   (contains? r :bounty-id) (assoc :bounty-id (:bounty-id r))
+                                   (contains? r :take-bps) (assoc :take-bps (:take-bps r)))))
                              (or (:pending-receipts state) []))
           escrow (or (get-in state [:escrows escrow-id]) pending-lock)
           preimage (:preimage event)
           payer-sig (:payer-signature event)
           puzzle-src (:puzzle-source event)
           raw-solution (:solution event)
-          solution (if (and (map? raw-solution) (string? (:mode raw-solution)))
-                     (assoc raw-solution :mode (keyword (:mode raw-solution)))
-                     raw-solution)
+          solution (normalize-release-solution raw-solution)
           event-sender (:sender event)
           sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
           current-epoch (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
@@ -4189,20 +4308,25 @@
               d-hash (:deliverable-hash escrow)
               p-hash (:puzzle-hash escrow)
               expires-epoch (long (or (:expires-epoch escrow) 0))
-              amount (long (:amount escrow))
+              raw-amount (:amount escrow)
+              amount (if (integer? raw-amount) (long raw-amount) 0)
+              configured-bps (or (:settlement-take-bps state)
+                                 (get-in state [:config :settlement-take-bps])
+                                 burn/default-settlement-take-bps)
+              tb-res (resolve-escrow-release-take-bps state escrow configured-bps)
+              replay-ok? (release-bounty-replay-safe? escrow event raw-solution)
               htlc-cid (puzzle/standard-htlc-cid)
               custom-puzzle? (and (some? p-hash) (not= p-hash htlc-cid))
               eff-puzzle-src (or puzzle-src
                                  (when (= p-hash htlc-cid)
                                    puzzle/standard-htlc-puzzle-source))
-              env-ctx {:amount amount
-                       :receiver receiver
-                       :payer payer
-                       :deliverable-hash d-hash
-                       :puzzle-hash p-hash
-                       :epoch current-epoch
-                       :escrow-id escrow-id}
-              puzzle-res (when (and p-hash eff-puzzle-src (some? solution) (<= current-epoch expires-epoch))
+              eff-take-bps (if (:ok? tb-res) (:take-bps tb-res) configured-bps)
+              env-ctx (build-release-puzzle-env
+                       escrow escrow-id amount payer receiver d-hash p-hash current-epoch eff-take-bps)
+              puzzle-res (when (and (:ok? tb-res)
+                                    replay-ok?
+                                    (pos? amount)
+                                    p-hash eff-puzzle-src (some? solution) (<= current-epoch expires-epoch))
                            (puzzle/eval-puzzle eff-puzzle-src solution env-ctx))
               puzzle-auth? (boolean (and puzzle-res (:valid? puzzle-res)))
               payer-id (resolve-ledger-id state payer)
@@ -4220,112 +4344,128 @@
                                        (string? preimage)
                                        (<= current-epoch expires-epoch)
                                        (or (nil? sender-hex) (= sender-id receiver-id) (= sender-id payer-id)))
-              payer-auth? (and payer-sig-valid?
+              payer-auth? (and (:ok? tb-res)
+                               replay-ok?
+                               (pos? amount)
+                               payer-sig-valid?
                                (not puzzle-auth?)
                                (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
-              preimage-auth? (and preimage-sig-valid?
+              preimage-auth? (and (:ok? tb-res)
+                                  replay-ok?
+                                  (pos? amount)
+                                  preimage-sig-valid?
                                   (not puzzle-auth?)
                                   (not payer-auth?)
                                   (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :preimage :preimage preimage} env-ctx)))]
-          (if-not (or payer-auth? preimage-auth? puzzle-auth?)
+          (cond
+            (not replay-ok?)
+            {:state (update-in state [:diagnostics :bounty-escrow-replay-rejected] (fnil inc 0))
+             :commands [{:type :diagnose :effect :diagnose :reason :bounty-escrow-replay-rejected :escrow-id escrow-id}]}
+
+            (or (not (:ok? tb-res)) (not (pos? amount)))
+            {:state (update-in state [:diagnostics :rejected-release-intents] (fnil inc 0))
+             :commands [{:type :diagnose :effect :diagnose :reason (or (:error tb-res) :invalid-escrow-amount) :escrow-id escrow-id}]}
+
+            (not (or payer-auth? preimage-auth? puzzle-auth?))
             {:state (-> state
                         (update-in [:diagnostics :rejected-release-intents] (fnil inc 0))
                         (cond-> (and puzzle-res (not (:valid? puzzle-res)))
                           (assoc-in [:diagnostics :last-puzzle-error] (:error puzzle-res))))
              :commands []}
-            (if (consensus-mode? state)
-              (let [pending-receipts (or (:pending-receipts state) [])
-                    conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "refund:" escrow-id))
-                                     (some (fn [r] (and (= (:type r) :refund-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
-                (if conflicting?
-                  {:state (update-in state [:diagnostics :conflicting-escrow-intent] (fnil inc 0))
-                   :commands []}
-                  (let [rid (or (:receipt-id event) (str "release:" escrow-id))
-                        pproof (or (:principal-proof event) (get event "principal_proof"))
-                        rcpt (cond-> {:receipt-id rid
-                                      :type :release-intent
-                                      :escrow-id escrow-id
-                                      :sender (if (map? pproof) (resolve-ledger-id state sender-hex) sender-hex)}
-                               (some? preimage) (assoc :preimage preimage)
-                               (some? payer-sig) (assoc :payer-signature payer-sig)
-                               (some? puzzle-src) (assoc :puzzle-source puzzle-src)
-                               (some? solution) (assoc :solution solution)
-                               (some? (:epoch event)) (assoc :epoch (:epoch event))
-                               (map? pproof) (assoc :principal-proof pproof))]
-                    (if (and (map? pproof)
-                             (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
-                      {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
-                       :commands [{:type :diagnose
-                                   :effect :diagnose
-                                   :reason :non-proof-preserving-pqc-receipt
-                                   :verb :release-intent
-                                   :sender (:sender rcpt)}]}
-                      (let [staged (stage-receipt state rcpt)]
-                        (if (:ok? staged)
-                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                          {:state state :commands []}))))))
-              (let [configured-bps (or (:settlement-take-bps state)
-                                       (get-in state [:config :settlement-take-bps])
-                                       burn/default-settlement-take-bps)]
-                (if puzzle-auth?
-                  (let [conditions (:conditions puzzle-res)
-                        settled-res (apply-escrow-puzzle-conditions (:ledger state) conditions configured-bps)]
-                    (if-not (:ok? settled-res)
-                      (let [err-reason (or (:error settled-res) :escrow-vault-condition-forbidden)]
-                        {:state (-> state
-                                    (update :failed-receipts-count (fnil inc 0))
-                                    (update-in [:diagnostics err-reason] (fnil inc 0)))
-                         :commands [{:type :diagnose
-                                     :effect :diagnose
-                                     :reason err-reason
-                                     :escrow-id escrow-id}]})
-                      (let [total-take (:total-take settled-res)
-                            total-net (:total-net settled-res)
-                            updated-escrow (assoc escrow
-                                                  :status :released
-                                                  :settled-epoch current-epoch
-                                                  :take-amount total-take
-                                                  :net-amount total-net
-                                                  :conditions conditions
-                                                  :settlement-mode :puzzle-verified)
-                            max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
-                            [next-settled-ids next-settled-ord] (fifo-track (:settled-escrow-ids state)
-                                                                            (:settled-escrow-order state)
-                                                                            escrow-id
-                                                                            max-tracked)]
-                        {:state (-> state
-                                    (assoc :ledger (:ledger settled-res))
-                                    (assoc-in [:escrows escrow-id] updated-escrow)
-                                    (assoc :settled-escrow-ids next-settled-ids
-                                           :settled-escrow-order next-settled-ord)
-                                    (update :total-burned (fnil + 0) total-take)
-                                    (update-in [:epoch-settlement-takes current-epoch] (fnil + 0) total-take))
-                         :commands []})))
-                  (let [take-amt (escrow/calculate-escrow-settlement-take amount configured-bps)
-                        net-amt (- amount take-amt)
-                        receiver-id (resolve-ledger-id state receiver)
-                        receiver-acct (get-in state [:ledger receiver-id]
-                                              (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                        new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))
+
+            (consensus-mode? state)
+            (let [pending-receipts (or (:pending-receipts state) [])
+                  conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "refund:" escrow-id))
+                                   (some (fn [r] (and (= (:type r) :refund-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
+              (if conflicting?
+                {:state (update-in state [:diagnostics :conflicting-escrow-intent] (fnil inc 0))
+                 :commands []}
+                (let [rid (or (:receipt-id event) (str "release:" escrow-id))
+                      pproof (or (:principal-proof event) (get event "principal_proof"))
+                      rcpt (cond-> {:receipt-id rid
+                                    :type :release-intent
+                                    :escrow-id escrow-id
+                                    :sender (if (map? pproof) (resolve-ledger-id state sender-hex) sender-hex)}
+                             (contains? event :bounty-id) (assoc :bounty-id (:bounty-id event))
+                             (some? preimage) (assoc :preimage preimage)
+                             (some? payer-sig) (assoc :payer-signature payer-sig)
+                             (some? puzzle-src) (assoc :puzzle-source puzzle-src)
+                             (some? solution) (assoc :solution solution)
+                             (some? (:epoch event)) (assoc :epoch (:epoch event))
+                             (map? pproof) (assoc :principal-proof pproof))]
+                  (if (and (map? pproof)
+                           (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
+                    {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+                     :commands [{:type :diagnose
+                                 :effect :diagnose
+                                 :reason :non-proof-preserving-pqc-receipt
+                                 :verb :release-intent
+                                 :sender (:sender rcpt)}]}
+                    (let [staged (stage-receipt state rcpt)]
+                      (if (:ok? staged)
+                        {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                        {:state state :commands []}))))))
+
+            :else
+            (if puzzle-auth?
+              (let [conditions (:conditions puzzle-res)
+                    settled-res (apply-escrow-puzzle-conditions (:ledger state) conditions eff-take-bps)]
+                (if-not (:ok? settled-res)
+                  (let [err-reason (or (:error settled-res) :escrow-vault-condition-forbidden)]
+                    {:state (-> state
+                                (update :failed-receipts-count (fnil inc 0))
+                                (update-in [:diagnostics err-reason] (fnil inc 0)))
+                     :commands [{:type :diagnose
+                                 :effect :diagnose
+                                 :reason err-reason
+                                 :escrow-id escrow-id}]})
+                  (let [total-take (:total-take settled-res)
+                        total-net (:total-net settled-res)
                         updated-escrow (assoc escrow
                                               :status :released
                                               :settled-epoch current-epoch
-                                              :take-amount take-amt
-                                              :net-amount net-amt
-                                              :settlement-mode (if payer-auth? :payer-authorized :preimage-verified))
+                                              :take-amount total-take
+                                              :net-amount total-net
+                                              :conditions conditions
+                                              :settlement-mode :puzzle-verified)
                         max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
                         [next-settled-ids next-settled-ord] (fifo-track (:settled-escrow-ids state)
                                                                         (:settled-escrow-order state)
                                                                         escrow-id
                                                                         max-tracked)]
                     {:state (-> state
-                                (assoc-in [:ledger receiver-id] new-receiver)
+                                (assoc :ledger (:ledger settled-res))
                                 (assoc-in [:escrows escrow-id] updated-escrow)
                                 (assoc :settled-escrow-ids next-settled-ids
                                        :settled-escrow-order next-settled-ord)
-                                (update :total-burned (fnil + 0) take-amt)
-                                (update-in [:epoch-settlement-takes current-epoch] (fnil + 0) take-amt))
-                     :commands []}))))))))))
+                                (update :total-burned (fnil + 0) total-take)
+                                (update-in [:epoch-settlement-takes current-epoch] (fnil + 0) total-take))
+                     :commands []})))
+              (let [take-amt (escrow/calculate-escrow-settlement-take amount eff-take-bps)
+                    net-amt (- amount take-amt)
+                    receiver-id (resolve-ledger-id state receiver)
+                    receiver-acct (get-in state [:ledger receiver-id]
+                                          (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                    new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))
+                    updated-escrow (assoc escrow
+                                          :status :released
+                                          :settled-epoch current-epoch
+                                          :take-amount take-amt
+                                          :net-amount net-amt
+                                          :settlement-mode (if payer-auth? :payer-authorized :preimage-verified))
+                    max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
+                    [next-settled-ids next-settled-ord] (fifo-track (:settled-escrow-ids state)
+                                                                    (:settled-escrow-order state)
+                                                                    escrow-id
+                                                                    max-tracked)]
+                {:state (-> state
+                            (assoc-in [:ledger receiver-id] new-receiver)
+                            (assoc-in [:escrows escrow-id] updated-escrow)
+                            (assoc :settled-escrow-ids next-settled-ids
+                                   :settled-escrow-order next-settled-ord)
+                            (update :total-burned (fnil + 0) take-amt)
+                            (update-in [:epoch-settlement-takes current-epoch] (fnil + 0) take-amt))
+                 :commands []}))))))))
 
 (defn- handle-refund-intent
   "Handles request to refund escrowed funds on timeout or receiver voluntary refund."
@@ -4536,10 +4676,12 @@
                  created-ep (:created-epoch receipt)
                  expires-ep (:expires-epoch receipt)
                  already? (or (contains? (or (:escrows state) #{}) escrow-id)
-                              (contains? (or (:settled-escrow-ids state) #{}) escrow-id))]
+                              (contains? (or (:settled-escrow-ids state) #{}) escrow-id))
+                 bounty-opts (lock-intent-bounty-opts state receipt)]
              (and (string? escrow-id)
                   (not (string/blank? escrow-id))
                   (not already?)
+                  (:ok? bounty-opts)
                   (string? payer)
                   (receipt-sig-valid-or-exempt? state receipt payer)
                   (string? receiver)
@@ -4560,15 +4702,17 @@
                  pending-lock (some (fn [r]
                                       (when (and (= (:type r) :lock-intent)
                                                  (= (:escrow-id r) escrow-id))
-                                        {:escrow-id escrow-id
-                                         :payer (:payer r)
-                                         :receiver (:receiver r)
-                                         :amount (:amount r)
-                                         :deliverable-hash (or (:deliverable-hash r) (:puzzle-hash r))
-                                         :puzzle-hash (:puzzle-hash r)
-                                         :created-epoch (:created-epoch r)
-                                         :expires-epoch (:expires-epoch r)
-                                         :status :locked}))
+                                        (cond-> {:escrow-id escrow-id
+                                                 :payer (:payer r)
+                                                 :receiver (:receiver r)
+                                                 :amount (:amount r)
+                                                 :deliverable-hash (or (:deliverable-hash r) (:puzzle-hash r))
+                                                 :puzzle-hash (:puzzle-hash r)
+                                                 :created-epoch (:created-epoch r)
+                                                 :expires-epoch (:expires-epoch r)
+                                                 :status :locked}
+                                          (contains? r :bounty-id) (assoc :bounty-id (:bounty-id r))
+                                          (contains? r :take-bps) (assoc :take-bps (:take-bps r)))))
                                     (or (:pending-receipts state) []))
                  escrow (or (get-in state [:escrows escrow-id]) pending-lock)
                  current-ep (long (or (:epoch state) 0))]
@@ -4579,28 +4723,31 @@
                      d-hash (:deliverable-hash escrow)
                      p-hash (:puzzle-hash escrow)
                      expires-ep (long (or (:expires-epoch escrow) 0))
-                     amount (long (:amount escrow))
+                     raw-amount (:amount escrow)
+                     amount (if (integer? raw-amount) (long raw-amount) 0)
+                     configured-bps (or (:settlement-take-bps state)
+                                        (get-in state [:config :settlement-take-bps])
+                                        burn/default-settlement-take-bps)
+                     tb-res (resolve-escrow-release-take-bps state escrow configured-bps)
                      preimage (:preimage receipt)
                      payer-sig (:payer-signature receipt)
                      puzzle-src (:puzzle-source receipt)
                      raw-solution (:solution receipt)
-                     solution (if (and (map? raw-solution) (string? (:mode raw-solution)))
-                                (assoc raw-solution :mode (keyword (:mode raw-solution)))
-                                raw-solution)
+                     solution (normalize-release-solution raw-solution)
+                     replay-ok? (release-bounty-replay-safe? escrow receipt raw-solution)
                      sender (:sender receipt)
                      htlc-cid (puzzle/standard-htlc-cid)
                      custom-puzzle? (and (some? p-hash) (not= p-hash htlc-cid))
                      eff-puzzle-src (or puzzle-src
                                         (when (= p-hash htlc-cid)
                                           puzzle/standard-htlc-puzzle-source))
-                     env-ctx {:amount amount
-                              :receiver receiver
-                              :payer payer
-                              :deliverable-hash d-hash
-                              :puzzle-hash p-hash
-                              :epoch current-ep
-                              :escrow-id escrow-id}
-                     puzzle-res (when (and p-hash eff-puzzle-src (some? solution) (<= current-ep expires-ep))
+                     eff-take-bps (if (:ok? tb-res) (:take-bps tb-res) configured-bps)
+                     env-ctx (build-release-puzzle-env
+                              escrow escrow-id amount payer receiver d-hash p-hash current-ep eff-take-bps)
+                     puzzle-res (when (and (:ok? tb-res)
+                                           replay-ok?
+                                           (pos? amount)
+                                           p-hash eff-puzzle-src (some? solution) (<= current-ep expires-ep))
                                   (puzzle/eval-puzzle eff-puzzle-src solution env-ctx))
                      puzzle-auth? (boolean (and puzzle-res
                                                 (:valid? puzzle-res)
@@ -4618,10 +4765,16 @@
                      preimage-sig-valid? (and (not custom-puzzle?)
                                               (string? preimage)
                                               (<= current-ep expires-ep))
-                     payer-auth? (and payer-sig-valid?
+                     payer-auth? (and (:ok? tb-res)
+                                      replay-ok?
+                                      (pos? amount)
+                                      payer-sig-valid?
                                       (not puzzle-auth?)
                                       (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
-                     preimage-auth? (and preimage-sig-valid?
+                     preimage-auth? (and (:ok? tb-res)
+                                         replay-ok?
+                                         (pos? amount)
+                                         preimage-sig-valid?
                                          (not puzzle-auth?)
                                          (not payer-auth?)
                                          (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :preimage :preimage preimage} env-ctx)))]

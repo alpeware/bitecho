@@ -17,6 +17,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
+            [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -750,8 +751,19 @@
                            amount (:amount base-event)
                            deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
                            expires-epoch (:expires-epoch base-event)
-                           created-epoch (or (:created-epoch base-event) (:epoch base-event))]
+                           created-epoch (or (:created-epoch base-event) (:epoch base-event))
+                           bounty-id-ok? (or (not (contains? base-event :bounty-id))
+                                             (let [bid (:bounty-id base-event)]
+                                               (and (string? bid)
+                                                    (not (str/blank? bid))
+                                                    (not (re-find #"[\|\r\n]" bid)))))
+                           take-bps-ok? (or (not (contains? base-event :take-bps))
+                                            (let [tb (:take-bps base-event)]
+                                              (and (integer? tb)
+                                                   (<= 1 (long tb) burn/max-settlement-take-bps))))]
                        (when (and payer-ok?
+                                  bounty-id-ok?
+                                  take-bps-ok?
                                   (string? receiver)
                                   (not (str/blank? receiver))
                                   (not= agent-pub-hex receiver)
@@ -777,9 +789,15 @@
                      :release-intent
                      (let [escrow-id (:escrow-id base-event)
                            preimage (:preimage base-event)
-                           payer-sig (:payer-signature base-event)]
+                           payer-sig (:payer-signature base-event)
+                           bounty-id-ok? (or (not (contains? base-event :bounty-id))
+                                             (let [bid (:bounty-id base-event)]
+                                               (and (string? bid)
+                                                    (not (str/blank? bid))
+                                                    (not (re-find #"[\|\r\n]" bid)))))]
                        (when (and (string? escrow-id)
                                   (not (str/blank? escrow-id))
+                                  bounty-id-ok?
                                   (or (nil? preimage) (string? preimage))
                                   (or (nil? payer-sig) (string? payer-sig)))
                          (-> base-event

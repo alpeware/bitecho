@@ -182,9 +182,23 @@
                                  "escrow_id" {"type" "string"
                                               "description" "Target escrow ID for release or refund."}
                                  "bounty_id" {"type" "string"
-                                              "description" "Target bounty ID for bounty_create or bounty_settle."}
+                                              "description" "Target bounty ID for bounty_create, bounty_settle, or lock."}
                                  "bip_cid" {"type" "string"
-                                            "description" "Target BIP CID for bounty_create."}
+                                            "description" "Target BIP CID for 3-of-3 governance bounty_create."}
+                                 "claimant" {"type" "string"
+                                             "description" "Designated claimant pubkey/petname for generalized bounty_create."}
+                                 "required_keys" {"type" "string"
+                                                  "description" "Required deliverable keys (CSV or EDN/JSON list) for generalized bounty_create."}
+                                 "min_traces" {"type" "integer"
+                                               "description" "Minimum bound trace count for generalized bounty_create."}
+                                 "take_bps" {"type" "integer"
+                                             "description" "Settlement protocol take in basis points (default 50, max 200)."}
+                                 "generalized" {"type" "boolean"
+                                                "description" "Explicitly select generalized SCI bounty predicate mode."}
+                                 "deliverable" {"type" "string"
+                                                "description" "EDN/JSON deliverable map for generalized bounty_settle."}
+                                 "traces" {"type" "string"
+                                           "description" "EDN/JSON trace list for generalized bounty_settle."}
                                  "preimage" {"type" "string"
                                              "description" "HTLC preimage for release."}
                                  "puzzle_source" {"type" "string"
@@ -484,6 +498,8 @@
                                    "amount" (get args "amount")
                                    "puzzle_source" (get args "puzzle_source")
                                    "deliverable_hash" (get args "deliverable_hash")
+                                   "bounty_id" (get args "bounty_id")
+                                   "take_bps" (get args "take_bps")
                                    "timeout_epoch" ep
                                    "expires_epoch" ep
                                    "burn" (get args "burn")))
@@ -491,7 +507,9 @@
                   ("release" "release_intent" "release-intent")
                   (assoc-if-some {"cmd" "release-intent"}
                                  "escrow_id" (get args "escrow_id")
+                                 "bounty_id" (get args "bounty_id")
                                  "preimage" (get args "preimage")
+                                 "puzzle_source" (get args "puzzle_source")
                                  "solution" (get args "solution")
                                  "burn" (get args "burn"))
 
@@ -507,22 +525,34 @@
                                  "amount" (get args "amount"))
 
                   ("bounty_create" "bounty-create")
-                  (assoc-if-some {"cmd" "bounty-create"}
-                                 "bounty_id" (get args "bounty_id")
-                                 "bip_cid" (get args "bip_cid")
-                                 "bip_id" (get args "bip_id")
-                                 "amount" (get args "amount")
-                                 "subnet_id" (get args "subnet_id")
-                                 "burn" (get args "burn"))
+                  (let [ep (or (get args "expires_epoch") (get args "timeout_epoch") (get args "expiry_epoch"))]
+                    (assoc-if-some {"cmd" "bounty-create"}
+                                   "bounty_id" (get args "bounty_id")
+                                   "bip_cid" (get args "bip_cid")
+                                   "bip_id" (get args "bip_id")
+                                   "claimant" (or (get args "claimant") (get args "claimant_pubkey") to)
+                                   "required_keys" (get args "required_keys")
+                                   "min_traces" (get args "min_traces")
+                                   "expires_epoch" ep
+                                   "take_bps" (get args "take_bps")
+                                   "generalized" (get args "generalized")
+                                   "amount" (get args "amount")
+                                   "subnet_id" (get args "subnet_id")
+                                   "burn" (get args "burn")))
 
                   ("bounty_settle" "bounty-settle")
                   (assoc-if-some {"cmd" "bounty-settle"}
                                  "bounty_id" (get args "bounty_id")
+                                 "escrow_id" (get args "escrow_id")
                                  "builder" (get args "builder")
                                  "auditor" (get args "auditor")
                                  "patch_cid" (get args "patch_cid")
                                  "sha256" (get args "sha256")
                                  "claim_edn" (get args "claim_edn")
+                                 "deliverable" (get args "deliverable")
+                                 "traces" (get args "traces")
+                                 "puzzle_source" (or (get args "puzzle_source") (get args "predicate_source"))
+                                 "generalized" (get args "generalized")
                                  "subnet_id" (get args "subnet_id")
                                  "burn" (get args "burn"))
 

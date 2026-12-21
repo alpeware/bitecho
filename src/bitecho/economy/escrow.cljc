@@ -436,14 +436,34 @@
                   :take-bps (long eff-take-bps)}
            :diagnostics []})))))
 
-(defn- normalize-traces-for-eval
+(defn normalize-traces-for-eval
+  "Normalizes generalized bounty trace entries across keyword and JSON string keys and
+   lowercases/trims `:trace/actor-pubkey` via `normalize-party`."
   [traces]
   (if (or (vector? traces) (seq? traces))
     (mapv (fn [t]
             (if (map? t)
-              (if-let [norm-actor (normalize-party (:trace/actor-pubkey t))]
-                (assoc t :trace/actor-pubkey norm-actor)
-                t)
+              (let [raw-id (or (:trace/id t) (get t "trace/id") (:id t) (get t "id"))
+                    raw-actor (or (:trace/actor-pubkey t)
+                                  (get t "trace/actor-pubkey")
+                                  (get t "trace/actor_pubkey")
+                                  (:actor-pubkey t)
+                                  (get t "actor_pubkey")
+                                  (get t "actor-pubkey"))
+                    raw-dcid (or (:trace/deliverable-cid t)
+                                 (get t "trace/deliverable-cid")
+                                 (get t "trace/deliverable_cid")
+                                 (:deliverable-cid t)
+                                 (get t "deliverable_cid")
+                                 (get t "deliverable-cid"))
+                    norm-actor (normalize-party raw-actor)]
+                (cond-> t
+                  (and (some? raw-id) (nil? (:trace/id t)))
+                  (assoc :trace/id raw-id)
+                  norm-actor
+                  (assoc :trace/actor-pubkey norm-actor)
+                  (and (some? raw-dcid) (nil? (:trace/deliverable-cid t)))
+                  (assoc :trace/deliverable-cid raw-dcid)))
               t))
           traces)
     traces))
@@ -473,6 +493,9 @@
         norm-claimant (normalize-party (or (:claimant-pubkey c) (:claimant c) (:spender c) (:receiver c)))
         expected-sha (some-> (:expected-sha256 c) normalize-hex)
         embedded-bps (extract-embedded-take-bps src)
+        min-take-bps (:min-take-bps c)
+        missing-required-take-bps? (and (true? (:require-take-bps? c))
+                                        (not (contains? c :take-bps)))
         eff-take-bps (cond
                        (contains? c :take-bps) (:take-bps c)
                        (some? embedded-bps) embedded-bps
@@ -487,8 +510,13 @@
       (not (integer? current-epoch))
       (settlement-failure :invalid-current-epoch {:current-epoch current-epoch})
 
-      (or (not (integer? eff-take-bps)) (< eff-take-bps 0) (> eff-take-bps burn/max-settlement-take-bps))
+      (or missing-required-take-bps?
+          (not (integer? eff-take-bps))
+          (< eff-take-bps 0)
+          (> eff-take-bps burn/max-settlement-take-bps)
+          (and (integer? min-take-bps) (< (long eff-take-bps) (long min-take-bps))))
       (settlement-failure :invalid-take-bps {:take-bps eff-take-bps
+                                             :min-take-bps min-take-bps
                                              :max-take-bps burn/max-settlement-take-bps})
 
       :else

@@ -736,14 +736,25 @@
          :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
                     :expected-path expected-path :pointer-path ptr-path}}
 
-        (and (some? norm-path-pk)
-             (or (not= norm-auth norm-path-pk)
-                 (not= norm-auth norm-prov)))
+        (or (nil? norm-auth)
+            (nil? norm-prov)
+            (not= norm-auth norm-prov))
         {:ok? false :error :capability-authority-mismatch
          :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
                     :authority norm-auth :path-pk norm-path-pk :provider norm-prov}}
 
-        (and (some? expected-path) (nil? norm-path-pk))
+        (and (some? norm-path-pk)
+             (not= norm-auth norm-path-pk))
+        {:ok? false :error :capability-authority-mismatch
+         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
+                    :authority norm-auth :path-pk norm-path-pk :provider norm-prov}}
+
+        (and (some? expected-path)
+             (nil? norm-path-pk)
+             (not (and (= :governance/bounty cap-type)
+                       (string? ptr-path)
+                       (str/starts-with? ptr-path "bounty/")
+                       (> (count ptr-path) 7))))
         {:ok? false :error :capability-authority-mismatch
          :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
                     :expected-path expected-path :pointer-path ptr-path}}

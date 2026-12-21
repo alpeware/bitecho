@@ -340,6 +340,19 @@
                                  state))
       (assoc state :read-index (read-index/hydrate-read-index state)))))
 
+(defn- sync-read-index-bounty
+  ([state prev-state subnet bounty-id entry]
+   (sync-read-index-bounty state prev-state subnet bounty-id entry nil nil nil))
+  ([state prev-state subnet bounty-id entry cap-path cap-ptr cap-blob]
+   (let [prev-ri (:read-index prev-state)]
+     (if (read-index/source-refs-fresh? prev-ri prev-state)
+       (let [ri-1 (if (and cap-path cap-ptr)
+                    (read-index/upsert-capability prev-ri subnet cap-path cap-ptr cap-blob)
+                    prev-ri)
+             ri-2 (read-index/upsert-bounty ri-1 subnet bounty-id entry)]
+         (assoc state :read-index (read-index/with-source-refs ri-2 state)))
+       (assoc state :read-index (read-index/hydrate-read-index state))))))
+
 (defn should-attempt-inband-chain-state-fallback?
   "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only`, `http-relay`,
    or `--transport connect` proxy-only mode (e.g. sandboxed egress without direct UDP/TCP),
@@ -6294,62 +6307,103 @@
                                        nonce (str (inc (long (count (:escrows state {})))))
                                        escrow-id (or (when (and (string? raw-eid) (not (str/blank? raw-eid))) raw-eid)
                                                      (escrow/compute-escrow-id payer-id receiver-pub amount deliverable-hash curr-ep expires-epoch nonce))
-                                       base-payload (cond-> {:type :lock-intent
-                                                             :escrow-id escrow-id
-                                                             :payer payer-id
-                                                             :receiver receiver-pub
-                                                             :amount amount
-                                                             :deliverable-hash deliverable-hash
-                                                             :created-epoch curr-ep
-                                                             :expires-epoch expires-epoch
-                                                             :epoch curr-ep
-                                                             :receipt-id (str "lock:" escrow-id)}
-                                                      puzzle-hash (assoc :puzzle-hash puzzle-hash))]
-                                   (if (and rotated? (not has-mldsa?))
-                                     {:state (update-in state [:diagnostics :lock-intent-missing-mldsa65-keypair] (fnil inc 0))
-                                      :response {"ok" false "error" "missing-mldsa65-keypair"}
-                                      :effects [{:type :diagnose :effect :diagnose :reason :lock-intent-missing-mldsa65-keypair}]
+                                       raw-bid (or (get cmd-map "bounty_id") (get cmd-map "bounty-id")
+                                                   (:bounty_id cmd-map) (:bounty-id cmd-map))
+                                       has-bid? (or (contains? cmd-map "bounty_id")
+                                                    (contains? cmd-map "bounty-id")
+                                                    (contains? cmd-map :bounty_id)
+                                                    (contains? cmd-map :bounty-id))
+                                       bid (when (string? raw-bid) (str/trim raw-bid))
+                                       raw-tb (if (contains? cmd-map "take_bps")
+                                                (get cmd-map "take_bps")
+                                                (or (get cmd-map "take-bps") (:take_bps cmd-map) (:take-bps cmd-map)))
+                                       has-tb? (or (contains? cmd-map "take_bps")
+                                                   (contains? cmd-map "take-bps")
+                                                   (contains? cmd-map :take_bps)
+                                                   (contains? cmd-map :take-bps))
+                                       tb-val (when has-tb? (parse-long-safe raw-tb :invalid))
+                                       floor-bps (long (max 1 (long (or (:settlement-take-bps state)
+                                                                        (get-in state [:bootstrap :settlement-take-bps])
+                                                                        burn/default-settlement-take-bps))))]
+                                   (cond
+                                     (and has-bid? (or (not (string? bid)) (str/blank? bid) (boolean (re-find #"[\|\r\n]" bid))))
+                                     {:state (update-in state [:diagnostics :invalid-bounty-escrow-lock] (fnil inc 0))
+                                      :response {"ok" false "error" "invalid-bounty-id"}
                                       :net-envelopes []
                                       :stdout-events []}
-                                     (let [intent-payload (if rotated?
-                                                            (attach-event-principal-proof base-payload opts)
-                                                            base-payload)
-                                           active-dac (when-let [d (:dac state)]
-                                                        (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
-                                                                                   :current-epoch curr-ep
-                                                                                   :revoked-dac-ids (:revoked-dacs state)}))
-                                                          d))
-                                           envelope (wrap-agent-event intent-payload (:pubkey state) privkey-bytes active-dac)
-                                           local-escrow (cond-> {:escrow-id escrow-id
+
+                                     (and has-tb? (or (= tb-val :invalid)
+                                                      (not (integer? tb-val))
+                                                      (< (long tb-val) floor-bps)
+                                                      (> (long tb-val) burn/max-settlement-take-bps)))
+                                     {:state (update-in state [:diagnostics :invalid-bounty-escrow-lock] (fnil inc 0))
+                                      :response {"ok" false "error" "invalid-take-bps"}
+                                      :net-envelopes []
+                                      :stdout-events []}
+
+                                     :else
+                                     (let [base-payload (cond-> {:type :lock-intent
+                                                                 :escrow-id escrow-id
                                                                  :payer payer-id
                                                                  :receiver receiver-pub
                                                                  :amount amount
                                                                  :deliverable-hash deliverable-hash
                                                                  :created-epoch curr-ep
                                                                  :expires-epoch expires-epoch
-                                                                 :status :locked}
+                                                                 :epoch curr-ep
+                                                                 :receipt-id (str "lock:" escrow-id)}
                                                           puzzle-hash (assoc :puzzle-hash puzzle-hash)
-                                                          (and (string? raw-psrc) (not (str/blank? raw-psrc)))
-                                                          (assoc :puzzle-source raw-psrc))
-                                           new-state (cond-> (-> state
-                                                                 (assoc-in [:escrows escrow-id] local-escrow)
-                                                                 (assoc :dac-spend (:new-dac-spend dac-auth)))
-                                                       acct (update-in [:account :spendable] - amount))]
-                                       {:state new-state
-                                        :response (cond-> {"ok" true
-                                                           "escrow_id" escrow-id
-                                                           "intent_id" escrow-id
-                                                           "payer" payer-id
-                                                           "receiver" receiver-pub
-                                                           "amount" amount
-                                                           "deliverable_hash" deliverable-hash
-                                                           "expires_epoch" expires-epoch
-                                                           "timeout_epoch" expires-epoch
-                                                           "status" "locked"}
-                                                    puzzle-hash (assoc "puzzle_hash" puzzle-hash)
-                                                    pname (assoc "receiver_petname" pname))
-                                        :net-envelopes [envelope]
-                                        :stdout-events []}))))))))))))))))))))
+                                                          has-bid? (assoc :bounty-id bid)
+                                                          has-tb? (assoc :take-bps (long tb-val)))]
+                                       (if (and rotated? (not has-mldsa?))
+                                         {:state (update-in state [:diagnostics :lock-intent-missing-mldsa65-keypair] (fnil inc 0))
+                                          :response {"ok" false "error" "missing-mldsa65-keypair"}
+                                          :effects [{:type :diagnose :effect :diagnose :reason :lock-intent-missing-mldsa65-keypair}]
+                                          :net-envelopes []
+                                          :stdout-events []}
+                                         (let [intent-payload (if rotated?
+                                                                (attach-event-principal-proof base-payload opts)
+                                                                base-payload)
+                                               active-dac (when-let [d (:dac state)]
+                                                            (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                                       :current-epoch curr-ep
+                                                                                       :revoked-dac-ids (:revoked-dacs state)}))
+                                                              d))
+                                               envelope (wrap-agent-event intent-payload (:pubkey state) privkey-bytes active-dac)
+                                               local-escrow (cond-> {:escrow-id escrow-id
+                                                                     :payer payer-id
+                                                                     :receiver receiver-pub
+                                                                     :amount amount
+                                                                     :deliverable-hash deliverable-hash
+                                                                     :created-epoch curr-ep
+                                                                     :expires-epoch expires-epoch
+                                                                     :status :locked}
+                                                              puzzle-hash (assoc :puzzle-hash puzzle-hash)
+                                                              has-bid? (assoc :bounty-id bid)
+                                                              has-tb? (assoc :take-bps (long tb-val))
+                                                              (and (string? raw-psrc) (not (str/blank? raw-psrc)))
+                                                              (assoc :puzzle-source raw-psrc))
+                                               new-state (cond-> (-> state
+                                                                     (assoc-in [:escrows escrow-id] local-escrow)
+                                                                     (assoc :dac-spend (:new-dac-spend dac-auth)))
+                                                           acct (update-in [:account :spendable] - amount))]
+                                           {:state new-state
+                                            :response (cond-> {"ok" true
+                                                               "escrow_id" escrow-id
+                                                               "intent_id" escrow-id
+                                                               "payer" payer-id
+                                                               "receiver" receiver-pub
+                                                               "amount" amount
+                                                               "deliverable_hash" deliverable-hash
+                                                               "expires_epoch" expires-epoch
+                                                               "timeout_epoch" expires-epoch
+                                                               "status" "locked"}
+                                                        puzzle-hash (assoc "puzzle_hash" puzzle-hash)
+                                                        has-bid? (assoc "bounty_id" bid)
+                                                        has-tb? (assoc "take_bps" (long tb-val))
+                                                        pname (assoc "receiver_petname" pname))
+                                            :net-envelopes [envelope]
+                                            :stdout-events []}))))))))))))))))))))))
 
 (defn- exec-release-intent
   ([state cmd-map privkey-bytes]
@@ -6375,15 +6429,31 @@
                             (:puzzle_source cmd-map) (:puzzle-source cmd-map))
                raw-sol (or (get cmd-map "solution") (:solution cmd-map))
                parsed-sol (when (some? raw-sol) (parse-structured-arg raw-sol))
-               solution (if (and (map? parsed-sol)
-                                 (or (string? (:mode parsed-sol))
-                                     (string? (get parsed-sol "mode"))))
-                          (let [m-str (or (:mode parsed-sol) (get parsed-sol "mode"))]
-                            (-> parsed-sol
-                                (dissoc "mode")
-                                (assoc :mode (keyword m-str))))
-                          parsed-sol)
+               solution0 (if (and (map? parsed-sol)
+                                  (or (string? (:mode parsed-sol))
+                                      (string? (get parsed-sol "mode"))))
+                           (let [m-str (or (:mode parsed-sol) (get parsed-sol "mode"))]
+                             (-> parsed-sol
+                                 (dissoc "mode")
+                                 (assoc :mode (keyword m-str))))
+                           parsed-sol)
+               solution (if (and (map? solution0) (contains? solution0 :traces))
+                          (update solution0 :traces escrow/normalize-traces-for-eval)
+                          solution0)
                local-escrow (get-in state [:escrows escrow-id])
+               explicit-bid (or (get cmd-map "bounty_id") (get cmd-map "bounty-id")
+                                (:bounty_id cmd-map) (:bounty-id cmd-map))
+               eff-bounty-id (or explicit-bid (:bounty-id local-escrow))
+               replay-mismatch? (or (and (some? explicit-bid)
+                                         (some? (:bounty-id local-escrow))
+                                         (not= explicit-bid (:bounty-id local-escrow)))
+                                    (and (map? solution)
+                                         (contains? solution :bounty-id)
+                                         (not= (:bounty-id solution) eff-bounty-id))
+                                    (and (map? solution)
+                                         (contains? solution :escrow-id)
+                                         (not= (escrow/normalize-hex (str (:escrow-id solution)))
+                                               (escrow/normalize-hex (str escrow-id)))))
                d-hash (or (when local-escrow (:deliverable-hash local-escrow))
                           (get cmd-map "deliverable_hash") (get cmd-map "deliverable-hash")
                           (:deliverable_hash cmd-map) (:deliverable-hash cmd-map))
@@ -6408,21 +6478,32 @@
                eff-payer (or (when local-escrow (:payer local-escrow))
                              (get cmd-map "payer") (:payer cmd-map)
                              (:pubkey state))
-            ;; BIP-026 S1.3 (B8) + D3: Receiver-safe local fail-closed eval-puzzle pre-validation.
-            ;; Runs whenever `eff-psrc` is known (both local puzzle escrows, even with missing solution,
-            ;; and remote/unseen escrows supplied with `puzzle_source`).
-               local-eval (when (and eff-psrc (not sci-missing?))
+               eff-take-bps (long (or (when local-escrow (:take-bps local-escrow))
+                                      (parse-long-safe (or (get cmd-map "take_bps") (:take-bps cmd-map)) nil)
+                                      burn/default-settlement-take-bps))
+               local-eval (when (and (not replay-mismatch?) eff-psrc (not sci-missing?))
                             (executor/eval-puzzle-via-boundary
                              eff-psrc
                              (or solution {})
-                             {:amount eff-amount
-                              :receiver eff-receiver
-                              :payer eff-payer
-                              :deliverable-hash d-hash
-                              :puzzle-hash p-hash
-                              :epoch (effective-chain-epoch state)
-                              :escrow-id escrow-id}))]
-           (if (or sci-missing? (and local-eval (not (:valid? local-eval))))
+                             (cond-> {:amount eff-amount
+                                      :receiver eff-receiver
+                                      :claimant-pubkey (escrow/normalize-party eff-receiver)
+                                      :payer eff-payer
+                                      :deliverable-hash d-hash
+                                      :puzzle-hash p-hash
+                                      :epoch (effective-chain-epoch state)
+                                      :escrow-id escrow-id
+                                      :take-bps eff-take-bps}
+                               eff-bounty-id (assoc :bounty-id eff-bounty-id))))]
+           (cond
+             replay-mismatch?
+             {:state (update-in state [:diagnostics :bounty-escrow-replay-rejected] (fnil inc 0))
+              :response {"ok" false "error" "bounty-escrow-replay-rejected" "escrow_id" escrow-id}
+              :effects [{:type :diagnose :effect :diagnose :reason :bounty-escrow-replay-rejected :escrow-id escrow-id}]
+              :net-envelopes []
+              :stdout-events []}
+
+             (or sci-missing? (and local-eval (not (:valid? local-eval))))
              {:state (update-in state [:diagnostics :release-intent-preeval-rejected] (fnil inc 0))
               :response (cond-> {"ok" false
                                  "error" (if sci-missing?
@@ -6431,6 +6512,8 @@
                           (:message local-eval) (assoc "detail" (:message local-eval)))
               :net-envelopes []
               :stdout-events []}
+
+             :else
              (let [local-payer (when local-escrow (:payer local-escrow))
                    is-payer? (or (= (:pubkey state) local-payer)
                                  (and (some? principal-id) (= principal-id local-payer)))
@@ -6452,6 +6535,7 @@
                                              :escrow-id escrow-id
                                              :epoch (effective-chain-epoch state)
                                              :receipt-id (str "release:" escrow-id)}
+                                      eff-bounty-id (assoc :bounty-id eff-bounty-id)
                                       preimage (assoc :preimage preimage)
                                       final-sig (assoc :payer-signature final-sig)
                                       raw-psrc (assoc :puzzle-source raw-psrc)
@@ -12296,6 +12380,498 @@
                                    rcpt-env (conj rcpt-env))
                   :stdout-events []})))))))))
 
+(defn- parse-generalized-required-keys
+  [raw]
+  (let [parsed (if (string? raw)
+                 (let [t (str/trim raw)]
+                   (if (or (str/starts-with? t "[") (str/starts-with? t "{") (str/starts-with? t "#"))
+                     (parse-structured-arg t)
+                     (remove str/blank? (map str/trim (str/split t #",")))))
+                 raw)]
+    (when (or (sequential? parsed) (set? parsed))
+      (->> parsed
+           (keep (fn [k]
+                   (cond
+                     (keyword? k) k
+                     (and (string? k) (not (str/blank? k)))
+                     (keyword (str/replace (str/trim k) #"^:+" ""))
+                     :else nil)))
+           distinct
+           vec))))
+
+(defn- generalized-bounty-create-cmd?
+  [cmd-map]
+  (let [has-bip? (or (some? (get cmd-map "bip_cid"))
+                     (some? (get cmd-map "bip-cid"))
+                     (some? (:bip-cid cmd-map))
+                     (some? (get cmd-map "target_bip_cid"))
+                     (some? (:target-bip-cid cmd-map))
+                     (some? (get cmd-map "bip_id"))
+                     (some? (:bip-id cmd-map)))
+        explicit-gen? (or (true? (get cmd-map "generalized"))
+                          (true? (:generalized cmd-map)))
+        has-gen-param? (or (some? (get cmd-map "claimant"))
+                           (some? (:claimant cmd-map))
+                           (some? (get cmd-map "claimant_pubkey"))
+                           (some? (:claimant-pubkey cmd-map))
+                           (some? (get cmd-map "required_keys"))
+                           (some? (:required-keys cmd-map))
+                           (some? (get cmd-map "min_traces"))
+                           (some? (:min-traces cmd-map))
+                           (some? (get cmd-map "expires_epoch"))
+                           (some? (:expires-epoch cmd-map))
+                           (some? (get cmd-map "demand_query"))
+                           (some? (:demand-query cmd-map)))]
+    (boolean (or explicit-gen? (and (not has-bip?) has-gen-param?)))))
+
+(defn- generalized-bounty-settle-cmd?
+  [state cmd-map sub-id]
+  (let [subnet (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) sub-id gov/dev-subnet-id))
+        bounty-id (str (or (get cmd-map "bounty_id") (get cmd-map "bounty-id") (:bounty-id cmd-map) ""))
+        stored (or (get-in state [:bounties [subnet bounty-id]])
+                   (get-in state [:bounties bounty-id])
+                   (get-in state [:governance :bounties [subnet bounty-id]])
+                   (get-in state [:governance :bounties bounty-id])
+                   (get-in state [:bounty-escrows bounty-id]))
+        explicit-gen? (or (true? (get cmd-map "generalized"))
+                          (true? (:generalized cmd-map)))
+        has-gen-param? (or (some? (get cmd-map "deliverable"))
+                           (some? (:deliverable cmd-map))
+                           (some? (get cmd-map "traces"))
+                           (some? (:traces cmd-map)))]
+    (boolean (or explicit-gen?
+                 (true? (:generalized? stored))
+                 (and has-gen-param?
+                      (nil? (get cmd-map "builder"))
+                      (nil? (get cmd-map "auditor"))
+                      (nil? (get cmd-map "claim_edn")))))))
+
+(defn- exec-generalized-bounty-create
+  [state effective-map privkey-bytes sub-id opts]
+  (if (nil? privkey-bytes)
+    (keystore-locked-result state "bounty-create")
+    (let [principal-id (or (:principal-id state) (:principal-id opts))
+          rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
+          has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
+                          (some? (:mldsa65-pk-hex opts)))
+          subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
+          bounty-id (str (or (get effective-map "bounty_id") (get effective-map "bounty-id") (:bounty-id effective-map) ""))
+          payer-id (if rotated? principal-id (normalize-pubkey-hex (:pubkey state)))
+          raw-claimant (or (get effective-map "claimant")
+                           (get effective-map "claimant_pubkey")
+                           (:claimant effective-map)
+                           (:claimant-pubkey effective-map)
+                           (get effective-map "receiver")
+                           (:receiver effective-map)
+                           (get effective-map "recipient")
+                           (:recipient effective-map))
+          raw-amount (or (get effective-map "amount") (get effective-map "gross_amount")
+                         (:amount effective-map) (:gross-amount effective-map))
+          amount (when (some? raw-amount) (parse-long-safe raw-amount :invalid))
+          curr-ep (long (effective-chain-epoch state))
+          raw-exp (or (get effective-map "expires_epoch") (get effective-map "expires-epoch")
+                      (:expires_epoch effective-map) (:expires-epoch effective-map)
+                      (get effective-map "timeout_epoch") (:timeout-epoch effective-map))
+          expires-ep (if (some? raw-exp) (parse-long-safe raw-exp :invalid) (+ curr-ep 10))
+          floor-bps (long (max 1 (long (or (:settlement-take-bps state)
+                                           (get-in state [:bootstrap :settlement-take-bps])
+                                           burn/default-settlement-take-bps))))
+          raw-tb (if (contains? effective-map "take_bps")
+                   (get effective-map "take_bps")
+                   (or (get effective-map "take-bps") (:take_bps effective-map) (:take-bps effective-map)))
+          has-tb? (or (contains? effective-map "take_bps")
+                      (contains? effective-map "take-bps")
+                      (contains? effective-map :take_bps)
+                      (contains? effective-map :take-bps))
+          take-bps (if has-tb? (parse-long-safe raw-tb :invalid) floor-bps)
+          raw-min-tr (if (contains? effective-map "min_traces")
+                       (get effective-map "min_traces")
+                       (or (get effective-map "min-traces") (:min_traces effective-map) (:min-traces effective-map)))
+          min-traces (if (some? raw-min-tr) (parse-long-safe raw-min-tr :invalid) 1)
+          raw-req-keys (or (get effective-map "required_keys") (get effective-map "required-keys")
+                           (:required_keys effective-map) (:required-keys effective-map))
+          req-keys (if (some? raw-req-keys)
+                     (parse-generalized-required-keys raw-req-keys)
+                     [:deliverable])
+          burn-amt (max 0 (long (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+          fail-gen (fn [err-str & [extra-diag]]
+                     {:state (-> state
+                                 (update-in [:diagnostics :bounty-predicate-create-rejected] (fnil inc 0))
+                                 (update-in [:diagnostics (keyword err-str)] (fnil inc 0)))
+                      :response (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
+                                  extra-diag (assoc "detail" extra-diag))
+                      :effects [(merge {:type :diagnose :effect :diagnose :reason (keyword err-str) :bounty-id bounty-id}
+                                       (when extra-diag {:detail extra-diag}))]
+                      :net-envelopes []
+                      :stdout-events []})]
+      (cond
+        (and rotated? (not has-mldsa?))
+        {:state (update-in state [:diagnostics :bounty-create-missing-mldsa65-keypair] (fnil inc 0))
+         :response {"ok" false "error" "missing-mldsa65-keypair"}
+         :effects [{:type :diagnose :effect :diagnose :reason :bounty-create-missing-mldsa65-keypair}]
+         :net-envelopes []
+         :stdout-events []}
+
+        (or (str/blank? bounty-id) (boolean (re-find #"[\|\r\n]" bounty-id)))
+        (fail-gen "invalid-bounty-id")
+
+        (or (some? (get-in state [:bounties [subnet bounty-id]]))
+            (some? (get-in state [:bounty-escrows bounty-id])))
+        (fail-gen "bounty-already-exists")
+
+        (or (nil? raw-claimant) (and (string? raw-claimant) (str/blank? raw-claimant)))
+        (fail-gen "missing-claimant")
+
+        (or (nil? amount) (= amount :invalid) (<= (long amount) 0))
+        (fail-gen "invalid-amount")
+
+        (or (= expires-ep :invalid) (<= (long expires-ep) curr-ep) (> (- (long expires-ep) curr-ep) 168))
+        (fail-gen "invalid-expires-epoch")
+
+        (or (= take-bps :invalid) (not (integer? take-bps))
+            (< (long take-bps) floor-bps) (> (long take-bps) burn/max-settlement-take-bps))
+        (fail-gen "invalid-take-bps")
+
+        (or (= min-traces :invalid) (not (integer? min-traces)) (<= (long min-traces) 0))
+        (fail-gen "invalid-bounty-predicate-spec")
+
+        (not (vector? req-keys))
+        (fail-gen "invalid-bounty-predicate-spec")
+
+        :else
+        (let [resolved (resolve-counterparty state raw-claimant)]
+          (if-not (:ok? resolved)
+            (fail-gen (name (or (:error resolved) :invalid-claimant)))
+            (let [claimant-pub (escrow/normalize-party (:pubkey resolved))]
+              (if (or (= payer-id claimant-pub) (= (normalize-pubkey-hex (:pubkey state)) claimant-pub))
+                (fail-gen "cannot-escrow-self")
+                (let [total-spend (+ (long amount) burn-amt)
+                      dac-auth (check-dac-spend-authorization state total-spend ["bounty-create" "lock-intent" "settle" "settle-intent"])]
+                  (if-not (:ok? dac-auth)
+                    (fail-gen (name (or (:error dac-auth) :dac-spend-denied)))
+                    (let [burn-chk (check-and-deduct-burn state total-spend)]
+                      (if-not (:ok? burn-chk)
+                        (fail-gen (name (or (:error burn-chk) :insufficient-balance)))
+                        (let [pred (escrow/build-bounty-escrow-predicate
+                                    (escrow/bounty->escrow-predicate-spec
+                                     {:bounty/id bounty-id
+                                      :bounty/requester payer-id
+                                      :bounty/deliverable-pred {:required-keys req-keys
+                                                                :min-traces (long min-traces)}
+                                      :bounty/escrow {:claimant-pubkey claimant-pub
+                                                      :amount-ech (long amount)
+                                                      :expires-epoch (long expires-ep)
+                                                      :take-bps (long take-bps)}}))]
+                          (if-not (:ok? pred)
+                            (fail-gen (name (or (:error pred) :invalid-bounty-predicate-spec)))
+                            (let [st-after-deduct (assoc (:state burn-chk) :dac-spend (:new-dac-spend dac-auth))
+                                  puzzle-cid (:puzzle-cid pred)
+                                  pred-src (:predicate-src pred)
+                                  pred-sha (:predicate-sha256 pred)
+                                  nonce (str "bounty:" bounty-id ":" (inc (long (count (:escrows state {})))))
+                                  escrow-id (escrow/compute-escrow-id
+                                             payer-id claimant-pub (long amount) puzzle-cid curr-ep (long expires-ep) nonce)
+                                  base-lock {:type :lock-intent
+                                             :escrow-id escrow-id
+                                             :bounty-id bounty-id
+                                             :take-bps (long take-bps)
+                                             :payer payer-id
+                                             :receiver claimant-pub
+                                             :amount (long amount)
+                                             :deliverable-hash puzzle-cid
+                                             :puzzle-hash puzzle-cid
+                                             :created-epoch curr-ep
+                                             :expires-epoch (long expires-ep)
+                                             :epoch curr-ep
+                                             :receipt-id (str "lock:" escrow-id)}
+                                  lock-payload (if rotated?
+                                                 (attach-event-principal-proof base-lock opts)
+                                                 base-lock)
+                                  active-dac (when-let [d (:dac state)]
+                                               (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                          :current-epoch curr-ep
+                                                                          :revoked-dac-ids (:revoked-dacs state)}))
+                                                 d))
+                                  lock-env (wrap-agent-event lock-payload (:pubkey state) privkey-bytes active-dac)
+                                  cap-path (str "bounty/" bounty-id)
+                                  prev-cap-ptr (or (:pointer (get-in st-after-deduct [:capabilities [subnet cap-path]]))
+                                                   (get-in st-after-deduct [:capabilities [subnet cap-path]]))
+                                  cap-seq (inc (long (:pointer/seq prev-cap-ptr 0)))
+                                  packed-cap (storage/pack-capability-descriptor
+                                              {:privkey privkey-bytes
+                                               :pubkey (normalize-pubkey-hex (:pubkey state))
+                                               :capability-id bounty-id
+                                               :path cap-path
+                                               :subnet-id subnet
+                                               :capability-type :governance/bounty
+                                               :price-echo (long amount)
+                                               :burn-floor 0
+                                               :target-cid puzzle-cid
+                                               :metadata {:generalized? true
+                                                          :bounty-id bounty-id
+                                                          :escrow-id escrow-id
+                                                          :puzzle-cid puzzle-cid
+                                                          :predicate-sha256 pred-sha
+                                                          :required-keys req-keys
+                                                          :min-traces (long min-traces)
+                                                          :claimant-pubkey claimant-pub
+                                                          :expires-epoch (long expires-ep)
+                                                          :take-bps (long take-bps)}
+                                               :seq cap-seq})
+                                  cap-cid (:cid packed-cap)
+                                  cap-blob (:blob packed-cap)
+                                  cap-ptr (:pointer packed-cap)
+                                  local-escrow {:escrow-id escrow-id
+                                                :bounty-id bounty-id
+                                                :take-bps (long take-bps)
+                                                :payer payer-id
+                                                :receiver claimant-pub
+                                                :amount (long amount)
+                                                :deliverable-hash puzzle-cid
+                                                :puzzle-hash puzzle-cid
+                                                :puzzle-source pred-src
+                                                :created-epoch curr-ep
+                                                :expires-epoch (long expires-ep)
+                                                :status :locked}
+                                  bounty-entry {:bounty-id bounty-id
+                                                :subnet-id subnet
+                                                :generalized? true
+                                                :escrowed? true
+                                                :escrow-id escrow-id
+                                                :requester payer-id
+                                                :creator payer-id
+                                                :maintainer-pubkey payer-id
+                                                :claimant-pubkey claimant-pub
+                                                :amount (long amount)
+                                                :gross-amount (long amount)
+                                                :take-bps (long take-bps)
+                                                :required-keys req-keys
+                                                :min-traces (long min-traces)
+                                                :expires-epoch (long expires-ep)
+                                                :puzzle-cid puzzle-cid
+                                                :predicate-src pred-src
+                                                :predicate-sha256 pred-sha
+                                                :capability-cid cap-cid
+                                                :capability-pointer cap-ptr
+                                                :status :locked}
+                                  cap-rep-payload {:protocol-version current-wire-version
+                                                   :wire-format current-wire-format
+                                                   :bitecho/type :capability-replicate
+                                                   :subnet-id subnet
+                                                   :path cap-path
+                                                   :blob cap-blob
+                                                   :pointer cap-ptr
+                                                   :sender (:pubkey state)
+                                                   :epoch curr-ep
+                                                   :timestamp (now-utc-ms)}
+                                  cap-outer-sub (if (pos? burn-amt) "*" subnet)
+                                  cap-rep-env (when privkey-bytes
+                                                (let [gossip-env (build-gossip-envelope
+                                                                  (normalize-pubkey-hex (:pubkey state))
+                                                                  privkey-bytes
+                                                                  (freeze-payload cap-rep-payload)
+                                                                  burn-amt
+                                                                  cap-outer-sub)]
+                                                  (merge cap-rep-payload gossip-env {:p2p-broadcast? true})))
+                                  next-st (-> st-after-deduct
+                                              (assoc-in [:escrows escrow-id] local-escrow)
+                                              (assoc-in [:blobs cap-cid] cap-blob)
+                                              (assoc-in [:pointers [subnet cap-path]] cap-ptr)
+                                              (assoc-in [:capabilities [subnet cap-path]] cap-ptr)
+                                              (assoc-in [:capability-blobs cap-cid] cap-blob)
+                                              (assoc-in [:bounties [subnet bounty-id]] bounty-entry)
+                                              (assoc-in [:bounties bounty-id] bounty-entry)
+                                              (assoc-in [:governance :bounties [subnet bounty-id]] bounty-entry)
+                                              (assoc-in [:governance :bounties bounty-id] bounty-entry)
+                                              (assoc-in [:bounty-escrows bounty-id] bounty-entry)
+                                              (sync-read-index-bounty state subnet bounty-id bounty-entry cap-path cap-ptr cap-blob))]
+                              {:state next-st
+                               :response {"ok" true
+                                          "generalized" true
+                                          "subnet_id" subnet
+                                          "bounty_id" bounty-id
+                                          "escrow_id" escrow-id
+                                          "claimant_pubkey" claimant-pub
+                                          "gross_amount" (long amount)
+                                          "amount" (long amount)
+                                          "take_bps" (long take-bps)
+                                          "expires_epoch" (long expires-ep)
+                                          "puzzle_cid" puzzle-cid
+                                          "predicate_sha256" pred-sha
+                                          "capability_cid" cap-cid
+                                          "capability_path" cap-path
+                                          "path" cap-path
+                                          "status" "locked"
+                                          "burn" burn-amt}
+                               :net-envelopes (cond-> [lock-env]
+                                                cap-rep-env (conj cap-rep-env))
+                               :stdout-events []})))))))))))))))
+
+(defn- exec-generalized-bounty-settle
+  [state effective-map privkey-bytes sub-id opts]
+  (if (nil? privkey-bytes)
+    (keystore-locked-result state "bounty-settle")
+    (let [principal-id (or (:principal-id state) (:principal-id opts))
+          rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
+          has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
+                          (some? (:mldsa65-pk-hex opts)))
+          subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
+          bounty-id (str (or (get effective-map "bounty_id") (get effective-map "bounty-id") (:bounty-id effective-map) ""))
+          stored (or (get-in state [:bounties [subnet bounty-id]])
+                     (get-in state [:bounties bounty-id])
+                     (get-in state [:governance :bounties [subnet bounty-id]])
+                     (get-in state [:governance :bounties bounty-id])
+                     (get-in state [:bounty-escrows bounty-id]))
+          explicit-eid (or (get effective-map "escrow_id") (get effective-map "escrow-id")
+                           (:escrow_id effective-map) (:escrow-id effective-map)
+                           (get effective-map "intent_id") (:intent-id effective-map))
+          escrow-id (or (:escrow-id stored) explicit-eid)
+          raw-deliv (or (get effective-map "deliverable") (:deliverable effective-map))
+          parsed-deliv (when (some? raw-deliv) (parse-structured-arg raw-deliv))
+          deliv (if (map? parsed-deliv)
+                  (cond-> parsed-deliv
+                    (string? (get parsed-deliv "trace_head_hash"))
+                    (-> (dissoc "trace_head_hash")
+                        (assoc :trace-head-hash (get parsed-deliv "trace_head_hash")))
+                    (string? (:trace_head_hash parsed-deliv))
+                    (-> (dissoc :trace_head_hash)
+                        (assoc :trace-head-hash (:trace_head_hash parsed-deliv))))
+                  parsed-deliv)
+          raw-traces (or (get effective-map "traces") (:traces effective-map))
+          parsed-traces (when (some? raw-traces) (parse-structured-arg raw-traces))
+          norm-traces (if (some? parsed-traces)
+                        (escrow/normalize-traces-for-eval parsed-traces)
+                        [])
+          pred-src (or (:predicate-src stored)
+                       (get effective-map "puzzle_source")
+                       (get effective-map "predicate_source")
+                       (:puzzle-source effective-map)
+                       (:predicate-source effective-map))
+          amount (or (:gross-amount stored) (:amount stored)
+                     (parse-long-safe (or (get effective-map "amount") (:amount effective-map)) nil))
+          raw-claimant (or (:claimant-pubkey stored)
+                           (get effective-map "claimant")
+                           (get effective-map "claimant_pubkey")
+                           (:claimant effective-map)
+                           (:claimant-pubkey effective-map)
+                           (if rotated? principal-id (normalize-pubkey-hex (:pubkey state))))
+          claimant-pub (escrow/normalize-party raw-claimant)
+          floor-bps (long (max 1 (long (or (:settlement-take-bps state)
+                                           (get-in state [:bootstrap :settlement-take-bps])
+                                           burn/default-settlement-take-bps))))
+          raw-tb (or (:take-bps stored)
+                     (parse-long-safe (or (get effective-map "take_bps") (:take-bps effective-map)) nil))
+          take-bps (if (some? raw-tb) raw-tb floor-bps)
+          curr-ep (long (effective-chain-epoch state))
+          burn-amt (max 0 (long (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+          replay-mismatch? (and (some? explicit-eid)
+                                (some? (:escrow-id stored))
+                                (not= (escrow/normalize-hex (str explicit-eid))
+                                      (escrow/normalize-hex (str (:escrow-id stored)))))
+          fail-settle (fn [err-str & [detail]]
+                        {:state (-> state
+                                    (update-in [:diagnostics :bounty-predicate-settle-rejected] (fnil inc 0))
+                                    (update-in [:diagnostics (keyword err-str)] (fnil inc 0)))
+                         :response (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
+                                     detail (assoc "detail" detail))
+                         :effects [(merge {:type :diagnose :effect :diagnose :reason (keyword err-str) :bounty-id bounty-id}
+                                          (when detail {:detail detail}))]
+                         :net-envelopes []
+                         :stdout-events []})]
+      (cond
+        (or (str/blank? bounty-id) (boolean (re-find #"[\|\r\n]" bounty-id)))
+        (fail-settle "invalid-bounty-id")
+
+        replay-mismatch?
+        (fail-settle "bounty-escrow-replay-rejected")
+
+        (or (nil? escrow-id) (str/blank? (str escrow-id)))
+        (fail-settle "missing-escrow-id")
+
+        (and stored (not= :locked (:status stored)))
+        (fail-settle "bounty-not-locked")
+
+        (and rotated? (not has-mldsa?))
+        {:state (update-in state [:diagnostics :release-intent-missing-mldsa65-keypair] (fnil inc 0))
+         :response {"ok" false "error" "missing-mldsa65-keypair"}
+         :effects [{:type :diagnose :effect :diagnose :reason :release-intent-missing-mldsa65-keypair}]
+         :net-envelopes []
+         :stdout-events []}
+
+        :else
+        (let [burn-chk (check-and-deduct-burn state burn-amt)]
+          (if-not (:ok? burn-chk)
+            (fail-settle (name (or (:error burn-chk) :insufficient-balance)))
+            (let [eval-ctx (cond-> {:bounty-id bounty-id
+                                    :escrow-id escrow-id
+                                    :amount-ech amount
+                                    :claimant-pubkey claimant-pub
+                                    :current-epoch curr-ep
+                                    :deliverable deliv
+                                    :traces norm-traces
+                                    :take-bps take-bps
+                                    :min-take-bps floor-bps
+                                    :require-take-bps? true}
+                             (:predicate-sha256 stored) (assoc :expected-sha256 (:predicate-sha256 stored))
+                             (:puzzle-cid stored) (assoc :puzzle-hash (:puzzle-cid stored)))
+                  eval-res (escrow/eval-bounty-escrow-settlement pred-src eval-ctx)]
+              (if-not (:ok? eval-res)
+                (fail-settle (name (or (:error eval-res) :bounty-predicate-rejected))
+                             {:predicate-sha256 (:predicate-sha256 stored)})
+                (let [st-after-burn (:state burn-chk)
+                      consensus-take (escrow/calculate-escrow-settlement-take (long amount) (long (:take-bps eval-res)))
+                      consensus-payout (- (long amount) consensus-take)
+                      sol {:deliverable deliv :traces norm-traces}
+                      base-release {:type :release-intent
+                                    :escrow-id escrow-id
+                                    :bounty-id bounty-id
+                                    :puzzle-source pred-src
+                                    :solution sol
+                                    :epoch curr-ep
+                                    :receipt-id (str "release:" escrow-id)}
+                      rel-payload (if rotated?
+                                    (attach-event-principal-proof base-release opts)
+                                    base-release)
+                      active-dac (when-let [d (:dac state)]
+                                   (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                              :current-epoch curr-ep
+                                                              :revoked-dac-ids (:revoked-dacs state)}))
+                                     d))
+                      rel-env (wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac)
+                      updated-bounty (when stored
+                                       (assoc stored
+                                              :status :settled
+                                              :settled-epoch curr-ep
+                                              :payout-ech consensus-payout
+                                              :protocol-take consensus-take))
+                      next-st (cond-> st-after-burn
+                                (get-in st-after-burn [:escrows escrow-id])
+                                (assoc-in [:escrows escrow-id :status] :release-submitted)
+                                updated-bounty
+                                (-> (assoc-in [:bounties [subnet bounty-id]] updated-bounty)
+                                    (assoc-in [:bounties bounty-id] updated-bounty)
+                                    (assoc-in [:governance :bounties [subnet bounty-id]] updated-bounty)
+                                    (assoc-in [:governance :bounties bounty-id] updated-bounty)
+                                    (assoc-in [:bounty-escrows bounty-id] updated-bounty)
+                                    (sync-read-index-bounty state subnet bounty-id updated-bounty)))]
+                  {:state next-st
+                   :response {"ok" true
+                              "generalized" true
+                              "subnet_id" subnet
+                              "bounty_id" bounty-id
+                              "escrow_id" escrow-id
+                              "claimant_pubkey" claimant-pub
+                              "gross_amount" (long amount)
+                              "payout_ech" consensus-payout
+                              "protocol_take" consensus-take
+                              "take_bps" (long (:take-bps eval-res))
+                              "puzzle_cid" (:puzzle-cid eval-res)
+                              "predicate_sha256" (:predicate-sha256 eval-res)
+                              "status" "settled"
+                              "burn" burn-amt}
+                   :net-envelopes [rel-env]
+                   :stdout-events []})))))))))
+
 (defn exec-bounties
   "Returns list of on-chain / replicated bounty escrows optionally filtered by subnet_id."
   ([state]
@@ -14066,8 +14642,12 @@
                          "bip-consent" (exec-bip-consent state effective-map privkey-bytes sub-id-str)
                          "bip-object" (exec-bip-object state effective-map privkey-bytes sub-id-str)
                          "bip-status" (exec-bip-status state effective-map sub-id-str)
-                         "bounty-create" (exec-bounty-create state effective-map privkey-bytes sub-id-str opts)
-                         "bounty-settle" (exec-bounty-settle state effective-map privkey-bytes sub-id-str opts)
+                         "bounty-create" (if (generalized-bounty-create-cmd? effective-map)
+                                           (exec-generalized-bounty-create state effective-map privkey-bytes sub-id-str opts)
+                                           (exec-bounty-create state effective-map privkey-bytes sub-id-str opts))
+                         "bounty-settle" (if (generalized-bounty-settle-cmd? state effective-map sub-id-str)
+                                           (exec-generalized-bounty-settle state effective-map privkey-bytes sub-id-str opts)
+                                           (exec-bounty-settle state effective-map privkey-bytes sub-id-str opts))
                          "bounties" (exec-bounties state effective-map)
                          "status" (exec-status state)
                          "datalog-query" (exec-datalog-query state effective-map)
