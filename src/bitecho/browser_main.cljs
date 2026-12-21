@@ -121,6 +121,7 @@
 (declare hydrate-browser-live-mldsa65!)
 (declare active-browser-key-provider)
 (declare handle-peer-rpc-sci-request!)
+(declare save-state-to-indexed-db)
 
 (defn browser-hardware-locked?
   "Returns true iff `node` has no unlocked signing capability according to `kp/security-tier`
@@ -862,7 +863,7 @@
        (when (and (not defer-conn?) (not (false? (:auto-sync? opts-map))))
          (start-browser-auto-sync! node-atom))
        (when (:persist? opts-map)
-         (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom)))
+         (save-state-to-indexed-db node-atom))
        (when (and (not defer-conn?)
                   (not (false? (:relay-poll? opts-map))))
          (start-browser-relay-poll! node-atom)))
@@ -1135,10 +1136,31 @@
              (some? prf-secret))
     (make-browser-webcrypto-key-provider pub-bytes crypto-priv-key prf-secret :webauthn-prf-non-extractable)))
 
-(defn- persist-webcrypto-keypair-idb!
-  "Best-effort stores a non-extractable WebCrypto `CryptoKey` handle in IndexedDB (`bitecho-keystore`)."
+(def ^:private ed25519-spki-hex-prefix "302a300506032b6570032100")
+
+(defn normalize-ed25519-spki-hex
+  "Normalizes an Ed25519 public key hex string to canonical lowercase 88-hex SPKI DER format.
+   Raw 32-byte (64-hex) WebCrypto public keys are wrapped with the Ed25519 SPKI prefix
+   (`302a300506032b6570032100`) so they compare identically against light-node SPKI `:pubkey`."
+  [pk]
+  (when (and (string? pk) (not (str/blank? pk)))
+    (let [s (str/lower-case (str/trim pk))]
+      (cond
+        (and (= 64 (count s)) (re-matches #"[0-9a-f]{64}" s))
+        (str ed25519-spki-hex-prefix s)
+
+        (and (= 88 (count s)) (str/starts-with? s ed25519-spki-hex-prefix)
+             (re-matches #"[0-9a-f]{88}" s))
+        s
+
+        :else nil))))
+
+(defn persist-webcrypto-keypair-idb!
+  "Best-effort stores a non-extractable WebCrypto `CryptoKey` handle in IndexedDB (`bitecho-keystore`)
+   under canonical 88-hex SPKI pubkey format."
   [pub-hex crypto-priv-key]
-  (let [gt js/globalThis
+  (let [spki-hex (or (normalize-ed25519-spki-hex pub-hex) pub-hex)
+        gt js/globalThis
         idb (when gt (gobj/get gt "indexedDB"))]
     (if-not (and idb (fn? (gobj/get idb "open")))
       (js/Promise.resolve false)
@@ -1157,12 +1179,249 @@
                            (let [db (gobj/get (gobj/get ev "target") "result")
                                  tx (.call (gobj/get db "transaction") db "keys" "readwrite")
                                  store (.call (gobj/get tx "objectStore") tx "keys")]
-                             (.call (gobj/get store "put") store #js {"pubkey" pub-hex "privateKey" crypto-priv-key} "primary")
+                             (.call (gobj/get store "put") store #js {"pubkey" spki-hex "privateKey" crypto-priv-key} "primary")
                              (gobj/set tx "oncomplete" (fn [_] (resolve true)))
                              (gobj/set tx "onerror" (fn [_] (resolve false))))
                            (catch :default _ (resolve false)))))
              (gobj/set req "onerror" (fn [_] (resolve false))))
            (catch :default _ (resolve false))))))))
+
+(defn persist-wrapped-seed-webcrypto-idb!
+  "Encrypts `privkey-bytes` (and optional `domain-sec`) under a newly generated non-extractable
+   WebCrypto AES-GCM-256 `CryptoKey` and stores the wrapped ciphertext + non-extractable `wrapKey`
+   in IndexedDB (`bitecho-keystore`). Raw private key bytes never touch plaintext storage, while
+   allowing full synchronous signing + deterministic `derive-domain-key` across page refreshes
+   (`BROWSER-WEBCRYPTO-EPHEMERAL-GAP` M2 + L1)."
+  ([pub-hex privkey-bytes]
+   (persist-wrapped-seed-webcrypto-idb! pub-hex privkey-bytes nil))
+  ([pub-hex privkey-bytes domain-sec]
+   (let [spki-hex (or (normalize-ed25519-spki-hex pub-hex) pub-hex)
+         gt js/globalThis
+         c (when gt (gobj/get gt "crypto"))
+         subtle (when c (gobj/get c "subtle"))
+         idb (when gt (gobj/get gt "indexedDB"))
+         gen-fn (when subtle (gobj/get subtle "generateKey"))
+         enc-fn (when subtle (gobj/get subtle "encrypt"))
+         grv (when c (gobj/get c "getRandomValues"))]
+     (if-not (and idb (fn? (gobj/get idb "open")) (fn? gen-fn) (fn? enc-fn) (fn? grv) (some? privkey-bytes))
+       (js/Promise.resolve false)
+       (let [iv (js/Uint8Array. 12)
+             _ (.call grv c iv)
+             dom-u8 (or domain-sec
+                        (let [b (js/Uint8Array. 32)]
+                          (.call grv c b)
+                          b))
+             dom-iv (js/Uint8Array. 12)
+             _ (.call grv c dom-iv)]
+         (-> (.call gen-fn subtle #js {:name "AES-GCM" :length 256} false #js ["encrypt" "decrypt"])
+             (.then (fn [wrap-key]
+                      (-> (.call enc-fn subtle #js {:name "AES-GCM" :iv iv} wrap-key privkey-bytes)
+                          (.then (fn [ct-seed]
+                                   (-> (.call enc-fn subtle #js {:name "AES-GCM" :iv dom-iv} wrap-key dom-u8)
+                                       (.then (fn [ct-dom]
+                                                (js/Promise.
+                                                 (fn [resolve _]
+                                                   (try
+                                                     (let [req (.call (gobj/get idb "open") idb "bitecho-keystore" 1)]
+                                                       (gobj/set req "onupgradeneeded"
+                                                                 (fn [ev]
+                                                                   (let [db (gobj/get (gobj/get ev "target") "result")]
+                                                                     (when (and db (not (.contains (gobj/get db "objectStoreNames") "keys")))
+                                                                       (.call (gobj/get db "createObjectStore") db "keys")))))
+                                                       (gobj/set req "onsuccess"
+                                                                 (fn [ev]
+                                                                   (try
+                                                                     (let [db (gobj/get (gobj/get ev "target") "result")
+                                                                           tx (.call (gobj/get db "transaction") db "keys" "readwrite")
+                                                                           store (.call (gobj/get tx "objectStore") tx "keys")
+                                                                           rec #js {"pubkey" spki-hex
+                                                                                    "wrapKey" wrap-key
+                                                                                    "iv" iv
+                                                                                    "wrappedSeed" (js/Uint8Array. ct-seed)
+                                                                                    "domainIv" dom-iv
+                                                                                    "wrappedDomainSec" (js/Uint8Array. ct-dom)}]
+                                                                       (.call (gobj/get store "put") store rec "primary")
+                                                                       (gobj/set tx "oncomplete" (fn [_] (resolve true)))
+                                                                       (gobj/set tx "onerror" (fn [_] (resolve false))))
+                                                                     (catch :default _ (resolve false)))))
+                                                       (gobj/set req "onerror" (fn [_] (resolve false))))
+                                                     (catch :default _ (resolve false)))))))))))))
+             (.catch (fn [_] false))))))))
+
+(defn load-webcrypto-keypair-idb!
+  "Loads a persisted WebCrypto keystore record (wrapped AES-GCM seed or legacy non-extractable
+   Ed25519 `CryptoKey`) from IndexedDB (`bitecho-keystore`)."
+  []
+  (let [gt js/globalThis
+        idb (when gt (gobj/get gt "indexedDB"))]
+    (if-not (and idb (fn? (gobj/get idb "open")))
+      (js/Promise.resolve {:ok? false :error :indexeddb-unavailable})
+      (js/Promise.
+       (fn [resolve _]
+         (try
+           (let [req (.call (gobj/get idb "open") idb "bitecho-keystore" 1)]
+             (gobj/set req "onupgradeneeded"
+                       (fn [ev]
+                         (let [db (gobj/get (gobj/get ev "target") "result")]
+                           (when (and db (not (.contains (gobj/get db "objectStoreNames") "keys")))
+                             (.call (gobj/get db "createObjectStore") db "keys")))))
+             (gobj/set req "onsuccess"
+                       (fn [ev]
+                         (try
+                           (let [db (gobj/get (gobj/get ev "target") "result")]
+                             (if (or (nil? db) (not (.contains (gobj/get db "objectStoreNames") "keys")))
+                               (resolve {:ok? false :error :webcrypto-idb-empty})
+                               (let [tx (.call (gobj/get db "transaction") db "keys" "readonly")
+                                     store (.call (gobj/get tx "objectStore") tx "keys")
+                                     greq (.call (gobj/get store "get") store "primary")]
+                                 (gobj/set greq "onsuccess"
+                                           (fn [gev]
+                                             (let [rec (gobj/get (gobj/get gev "target") "result")
+                                                   pk (when rec (gobj/get rec "pubkey"))
+                                                   norm-pk (normalize-ed25519-spki-hex pk)
+                                                   priv-k (when rec (gobj/get rec "privateKey"))
+                                                   wrap-k (when rec (gobj/get rec "wrapKey"))
+                                                   iv (when rec (gobj/get rec "iv"))
+                                                   wrapped-seed (when rec (gobj/get rec "wrappedSeed"))
+                                                   dom-iv (when rec (gobj/get rec "domainIv"))
+                                                   wrapped-dom (when rec (gobj/get rec "wrappedDomainSec"))]
+                                               (cond
+                                                 (and (string? norm-pk) (some? wrap-k) (some? iv) (some? wrapped-seed))
+                                                 (resolve {:ok? true
+                                                           :mode :wrapped-seed
+                                                           :pubkey norm-pk
+                                                           :wrap-key wrap-k
+                                                           :iv iv
+                                                           :wrapped-seed wrapped-seed
+                                                           :domain-iv dom-iv
+                                                           :wrapped-domain-sec wrapped-dom})
+
+                                                 (and (string? norm-pk) (some? priv-k))
+                                                 (resolve {:ok? true
+                                                           :mode :ed25519-cryptokey
+                                                           :pubkey norm-pk
+                                                           :private-key priv-k})
+
+                                                 :else
+                                                 (resolve {:ok? false :error :webcrypto-idb-empty})))))
+                                 (gobj/set greq "onerror" (fn [_] (resolve {:ok? false :error :webcrypto-idb-read-error}))))))
+                           (catch :default _ (resolve {:ok? false :error :webcrypto-idb-read-error})))))
+             (gobj/set req "onerror" (fn [_] (resolve {:ok? false :error :webcrypto-idb-open-error}))))
+           (catch :default _ (resolve {:ok? false :error :webcrypto-idb-open-error}))))))))
+
+(defn restore-webcrypto-key-provider-from-idb!
+  "Restores a persisted WebCrypto keystore record from IndexedDB (`bitecho-keystore`) onto
+   `node-atom` when its canonical SPKI pubkey matches the node's restored `:pubkey` (or when
+   the node has no pubkey yet).
+   - For `:wrapped-seed` records: decrypts with the non-extractable AES-GCM `wrapKey`, restoring
+     both synchronous `[:keypair :private-key]` (unblocking post-refresh transfers/offers/broadcasts)
+     and deterministic `domain-sec` across reloads.
+   - For legacy `:ed25519-cryptokey` records: restores `make-browser-webcrypto-key-provider`.
+   Fails closed with a counted `:webcrypto-idb-pubkey-mismatch` diagnostic on mismatch and
+   notifies UI listeners after restoring."
+  [node-atom]
+  (-> (load-webcrypto-keypair-idb!)
+      (.then (fn [res]
+               (if-not (:ok? res)
+                 res
+                 (let [stored-pk (:pubkey res)
+                       cur-node (when node-atom @node-atom)
+                       expected-pk (normalize-ed25519-spki-hex
+                                    (or (:pubkey cur-node)
+                                        (get-in cur-node [:light-state :pubkey])))]
+                   (if (and (string? expected-pk)
+                            (not= expected-pk stored-pk))
+                     (do
+                       (when node-atom
+                         (swap! node-atom update-in [:light-state :diagnostics :webcrypto-idb-pubkey-mismatch] (fnil inc 0)))
+                       {:ok? false
+                        :error :webcrypto-idb-pubkey-mismatch
+                        :expected-pubkey expected-pk
+                        :stored-pubkey stored-pk})
+                     (if (= :wrapped-seed (:mode res))
+                       (let [gt js/globalThis
+                             c (when gt (gobj/get gt "crypto"))
+                             subtle (when c (gobj/get c "subtle"))
+                             dec-fn (when subtle (gobj/get subtle "decrypt"))]
+                         (if-not (fn? dec-fn)
+                           (js/Promise.resolve {:ok? false :error :webcrypto-decrypt-unavailable})
+                           (-> (.call dec-fn subtle #js {:name "AES-GCM" :iv (:iv res)} (:wrap-key res) (:wrapped-seed res))
+                               (.then (fn [seed-ab]
+                                        (let [seed-u8 (js/Uint8Array. seed-ab)
+                                              pub-u8 (fressian/hex->bytes stored-pk)
+                                              dom-prom (if (and (:domain-iv res) (:wrapped-domain-sec res))
+                                                         (-> (.call dec-fn subtle #js {:name "AES-GCM" :iv (:domain-iv res)}
+                                                                    (:wrap-key res) (:wrapped-domain-sec res))
+                                                             (.then #(js/Uint8Array. %))
+                                                             (.catch (fn [_]
+                                                                       (when node-atom
+                                                                         (swap! node-atom update-in [:light-state :diagnostics :webcrypto-domain-sec-unwrap-failed] (fnil inc 0)))
+                                                                       nil)))
+                                                         (js/Promise.resolve nil))]
+                                          (.then dom-prom
+                                                 (fn [dom-u8]
+                                                   (let [provider (kp/make-memory-key-provider seed-u8 :webcrypto-non-extractable)
+                                                         kp-map {:public-key pub-u8 :private-key seed-u8}]
+                                                     (when node-atom
+                                                       (swap! node-atom
+                                                              (fn [n]
+                                                                (-> n
+                                                                    (assoc :pubkey stored-pk
+                                                                           :keypair kp-map
+                                                                           :key-provider provider
+                                                                           :webcrypto-non-extractable? true
+                                                                           :webcrypto-domain-secret dom-u8
+                                                                           :keystore-security-tier :webcrypto-non-extractable)
+                                                                    (assoc-in [:light-state :pubkey] stored-pk)
+                                                                    (assoc-in [:light-state :keystore-security-tier] :webcrypto-non-extractable)))))
+                                                     (notify-ui-listeners!)
+                                                     {:ok? true
+                                                      :mode :wrapped-seed
+                                                      :provider provider
+                                                      :pubkey stored-pk
+                                                      :domain-secret dom-u8
+                                                      :tier :webcrypto-non-extractable}))))))
+                               (.catch (fn [_]
+                                         {:ok? false :error :webcrypto-unwrap-failed})))))
+                       (let [priv-k (:private-key res)
+                             pub-u8 (fressian/hex->bytes stored-pk)
+                             gt js/globalThis
+                             c (when gt (gobj/get gt "crypto"))
+                             domain-sec (let [grv (when c (gobj/get c "getRandomValues"))]
+                                          (when (fn? grv)
+                                            (let [buf (js/Uint8Array. 32)]
+                                              (.call grv c buf)
+                                              buf)))
+                             provider (make-browser-webcrypto-key-provider pub-u8 priv-k domain-sec :webcrypto-non-extractable)]
+                         (when node-atom
+                           (swap! node-atom
+                                  (fn [n]
+                                    (-> n
+                                        (assoc :pubkey stored-pk
+                                               :key-provider provider
+                                               :webcrypto-non-extractable? true
+                                               :webcrypto-key priv-k
+                                               :keystore-security-tier :webcrypto-non-extractable)
+                                        (assoc-in [:light-state :pubkey] stored-pk)
+                                        (assoc-in [:light-state :keystore-security-tier] :webcrypto-non-extractable)))))
+                         (notify-ui-listeners!)
+                         {:ok? true
+                          :mode :ed25519-cryptokey
+                          :provider provider
+                          :pubkey stored-pk
+                          :tier :webcrypto-non-extractable})))))))))
+
+(defn recover-from-webcrypto
+  "Public JS/CLJS helper to recover a persisted non-extractable WebCrypto key handle from IndexedDB
+   after page refresh (`BROWSER-WEBCRYPTO-EPHEMERAL-GAP`). Returns a Promise resolving to a JS object."
+  ([] (recover-from-webcrypto @active-node-atom))
+  ([node-atom]
+   (-> (restore-webcrypto-key-provider-from-idb! (or node-atom @active-node-atom))
+       (.then (fn [res]
+                (clj->js (cond-> {"ok" (boolean (:ok? res))}
+                           (:pubkey res) (assoc "pubkey" (:pubkey res))
+                           (:tier res) (assoc "keystore_security_tier" (name (:tier res)))
+                           (:error res) (assoc "error" (name (:error res))))))))))
 
 (defn- create-browser-webcrypto-key-provider!
   "Asynchronously creates a non-extractable Ed25519 WebCrypto `BrowserWebCryptoKeyProvider`
@@ -1186,24 +1445,33 @@
                      (-> (.call exp-fn subtle "raw" pub-k)
                          (.then (fn [pub-ab]
                                   (let [pub-u8 (js/Uint8Array. pub-ab)
-                                        pub-hex (str/lower-case (fressian/bytes->hex pub-u8))
+                                        raw-hex (str/lower-case (fressian/bytes->hex pub-u8))
+                                        spki-hex (normalize-ed25519-spki-hex raw-hex)
+                                        spki-u8 (fressian/hex->bytes spki-hex)
                                         domain-sec (let [grv (when c (gobj/get c "getRandomValues"))]
                                                      (when (fn? grv)
                                                        (let [buf (js/Uint8Array. 32)]
                                                          (.call grv c buf)
                                                          buf)))
-                                        provider (make-browser-webcrypto-key-provider pub-u8 priv-k domain-sec :webcrypto-non-extractable)]
-                                    (-> (persist-webcrypto-keypair-idb! pub-hex priv-k)
+                                        provider (make-browser-webcrypto-key-provider spki-u8 priv-k domain-sec :webcrypto-non-extractable)]
+                                    (-> (persist-webcrypto-keypair-idb! spki-hex priv-k)
                                         (.then (fn [persisted?]
                                                  (when node-atom
-                                                   (swap! node-atom assoc
-                                                          :key-provider provider
-                                                          :webcrypto-non-extractable? true
-                                                          :webcrypto-key priv-k
-                                                          :keystore-security-tier :webcrypto-non-extractable))
+                                                   (swap! node-atom
+                                                          (fn [n]
+                                                            (-> n
+                                                                (assoc :pubkey spki-hex
+                                                                       :key-provider provider
+                                                                       :webcrypto-non-extractable? true
+                                                                       :webcrypto-key priv-k
+                                                                       :keystore-security-tier :webcrypto-non-extractable)
+                                                                (assoc-in [:keypair :public-key] spki-u8)
+                                                                (assoc-in [:light-state :pubkey] spki-hex)
+                                                                (assoc-in [:light-state :keystore-security-tier] :webcrypto-non-extractable)))))
+                                                 (notify-ui-listeners!)
                                                  {:ok? true
                                                   :provider provider
-                                                  :pubkey pub-hex
+                                                  :pubkey spki-hex
                                                   :tier :webcrypto-non-extractable
                                                   :persisted-idb? persisted?}))))))))))
           (.catch (fn [e]
@@ -3049,24 +3317,47 @@
                  :effects effects})))))
 
 (defn save-state-to-indexed-db
-  "Persists current sanitized node state into IndexedDB. Returns a Promise."
+  "Persists current sanitized node state into IndexedDB and, when an active non-WebAuthn
+   in-memory private key is present, wraps it under a non-extractable WebCrypto AES-GCM-256
+   `CryptoKey` in IndexedDB (`bitecho-keystore`) so post-refresh synchronous signing works
+   without ever storing plaintext private keys (`BROWSER-WEBCRYPTO-EPHEMERAL-GAP` M1+M2).
+   Returns a Promise."
   ([] (save-state-to-indexed-db @active-node-atom))
   ([node-atom]
    (js/Promise.
     (fn [resolve reject]
       (if-not node-atom
         (reject (js/Error. "no-active-node"))
-        (let [clean (-> (browser/sanitize-state-for-persistence @node-atom)
-                        (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses))]
+        (let [snap @node-atom
+              clean (-> (browser/sanitize-state-for-persistence snap)
+                        (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses))
+              pub-hex (or (:pubkey snap) (get-in snap [:light-state :pubkey]))
+              priv-bytes (get-in snap [:keypair :private-key])
+              dom-sec (:webcrypto-domain-secret snap)
+              should-wrap? (and (string? pub-hex) (not (str/blank? pub-hex))
+                                (some? priv-bytes)
+                                (not (contains? #{:webauthn-prf-non-extractable :webauthn-locked}
+                                                (detect-browser-keystore-tier snap))))]
           (browser/persist-state!
            clean
            (fn [err res]
              (if err
                (reject (js/Error. (str (or (:error err) err))))
-               (resolve (clj->js (redact-for-js (or res {:ok true})))))))))))))
+               (let [base-res (if (map? res) res {:ok true})]
+                 (if should-wrap?
+                   (-> (persist-wrapped-seed-webcrypto-idb! pub-hex priv-bytes dom-sec)
+                       (.then (fn [wrapped?]
+                                (resolve (clj->js (assoc (redact-for-js base-res)
+                                                         "idb_wrapped" (boolean wrapped?))))))
+                       (.catch (fn [_]
+                                 (resolve (clj->js (assoc (redact-for-js base-res)
+                                                          "idb_wrapped" false))))))
+                   (resolve (clj->js (redact-for-js base-res))))))))))))))
 
 (defn restore-from-indexed-db!
   "Loads persisted sanitized state from IndexedDB and applies it to node-atom and anchor-state-atom.
+   Also attempts automatic WebCrypto CryptoKey restoration from IndexedDB (`bitecho-keystore`) when
+   the restored node has no active signing key provider (`BROWSER-WEBCRYPTO-EPHEMERAL-GAP`).
    Invokes optional callback (cb [err restored-map])."
   ([] (restore-from-indexed-db! @active-node-atom nil))
   ([node-atom] (restore-from-indexed-db! node-atom nil))
@@ -3076,9 +3367,14 @@
       (fn [err loaded]
         (let [restored (if (and (nil? err) na (map? loaded))
                          (apply-restored-state! na loaded)
-                         loaded)]
-          (when cb
-            (cb err restored))))))))
+                         loaded)
+              needs-webcrypto? (and (nil? err) na (nil? (:key-provider @na)))]
+          (if needs-webcrypto?
+            (-> (restore-webcrypto-key-provider-from-idb! na)
+                (.then (fn [_] (when cb (cb err restored))))
+                (.catch (fn [_] (when cb (cb err restored)))))
+            (when cb
+              (cb err restored)))))))))
 
 (defn load-state-from-indexed-db
   "Loads persisted sanitized state from IndexedDB and restores public identity continuity. Returns a Promise."
@@ -5152,6 +5448,7 @@
        "getAnchorDashboard" get-anchor-dashboard
        "registerYubiKey" register-yubikey
        "recoverFromYubiKey" recover-from-yubikey
+       "recoverFromWebCrypto" recover-from-webcrypto
        "createDiscoverableCredential" create-discoverable-credential
        "getDiscoverableCredential" get-discoverable-credential
        "derivePrfMldsa65Seat" derive-prf-mldsa65-seat
@@ -6752,17 +7049,25 @@
    (js/Promise.resolve (recover-from-yubikey opts))))
 
 (defn save-identity-v11
-  "BIP-017a v1.1.0: Explicitly persists sanitized active node identity & state to IndexedDB."
+  "BIP-017a v1.1.0 + BROWSER-WEBCRYPTO-EPHEMERAL-GAP: Explicitly persists sanitized active node
+   identity & state to IndexedDB and wraps any active non-WebAuthn private key under a
+   non-extractable WebCrypto AES-GCM-256 `CryptoKey` via `save-state-to-indexed-db`."
   ([] (save-identity-v11 nil))
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
          na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
      (if-not (and na @na)
        (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
-       (let [node @na
-             pk (get-in node [:light-state :pubkey])]
-         (browser/persist-state! (browser/sanitize-state-for-persistence node))
-         (js/Promise.resolve #js {"ok" true "pubkey" pk}))))))
+       (let [pk (or (:pubkey @na) (get-in @na [:light-state :pubkey]))]
+         (-> (save-state-to-indexed-db na)
+             (.then (fn [res]
+                      #js {"ok" true
+                           "pubkey" pk
+                           "idb_wrapped" (boolean (when res (gobj/get res "idb_wrapped")))}))
+             (.catch (fn [e]
+                       #js {"ok" false
+                            "pubkey" pk
+                            "error" (str (or (.-message e) e))}))))))))
 
 (defn- concat-uint8-arrays
   "Concatenates a vector of Uint8Arrays into a single Uint8Array."
@@ -7602,6 +7907,7 @@
     (gobj/set obj "listPendingOffers" list-pending-offers-v11)
     (gobj/set obj "registerYubiKey" register-yubikey-v11)
     (gobj/set obj "recoverYubiKey" recover-yubikey-v11)
+    (gobj/set obj "recoverFromWebCrypto" recover-from-webcrypto)
     (gobj/set obj "rotatePrincipal" rotate-principal!)
     (gobj/set obj "saveIdentity" save-identity-v11)
     (gobj/set obj "getChunkedArtifact" get-chunked-artifact-v11)

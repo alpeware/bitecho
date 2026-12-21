@@ -5914,18 +5914,37 @@
 
 (defn- keystore-locked-result
   "Fail-closed result with counted `:diagnose` effect when a signing verb is invoked
-   with `nil` private key bytes (Rule 5: Zero Silent Failures)."
+   with `nil` private key bytes (Rule 5: Zero Silent Failures).
+   Surfaces `:keystore-security-tier` and an actionable hint distinguishing
+   `:ephemeral-readonly-orphaned`, `:webcrypto-non-extractable`, and `:webauthn-locked`."
   [state verb]
-  {:state (update-in state [:diagnostics :keystore-locked-write-rejected] (fnil inc 0))
-   :response {"ok" false
-              "error" "keystore-locked"
-              "verb" (str verb)}
-   :effects [{:type :diagnose
-              :effect :diagnose
-              :reason :keystore-locked-write-rejected
-              :verb (str verb)}]
-   :net-envelopes []
-   :stdout-events []})
+  (let [raw-tier (or (:keystore-security-tier state) :keystore-locked)
+        tier (cond
+               (keyword? raw-tier) raw-tier
+               (and (string? raw-tier) (not (str/blank? raw-tier))) (keyword (str/trim raw-tier))
+               :else :keystore-locked)
+        tier-str (name tier)
+        hint (case tier
+               :ephemeral-readonly-orphaned
+               "Read-only ephemeral browser identity after refresh: private key is not in memory. Call recoverFromWebCrypto() if a WebCrypto key was persisted, or create/unlock a hardware-backed identity before funding."
+               :webcrypto-non-extractable
+               "Non-extractable WebCrypto key is active for async auth/reads, but synchronous signing verbs require a wrapped WebCrypto keystore or hardware YubiKey unlock."
+               :webauthn-locked
+               "Hardware-backed keystore is locked. Tap your YubiKey/WebAuthn authenticator (recoverFromYubiKey) to unlock signing."
+               "Private signing key is unavailable or locked. Unlock keystore before invoking signing verbs.")]
+    {:state (update-in state [:diagnostics :keystore-locked-write-rejected] (fnil inc 0))
+     :response {"ok" false
+                "error" "keystore-locked"
+                "verb" (str verb)
+                "keystore_security_tier" tier-str
+                "hint" hint}
+     :effects [{:type :diagnose
+                :effect :diagnose
+                :reason :keystore-locked-write-rejected
+                :keystore-security-tier tier
+                :verb (str verb)}]
+     :net-envelopes []
+     :stdout-events []}))
 
 (defn- exec-transfer
   ([state cmd-map privkey-bytes]
