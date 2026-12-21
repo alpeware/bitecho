@@ -15,6 +15,7 @@
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.edn :as edn]
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
@@ -1999,22 +2000,55 @@
    (some #(public-web-artifact-path? (:subnet %) (:path %))
          (matching-hosted-pointers-for-cid inst cid))))
 
-(def ^:private config-pointer-public-asset-keys
-  [:code-target-cid :light-node-cid :full-node-cid :browser-cid])
+(def ^:private config-pointer-public-manifest-keys
+  [:light-node-manifest-cid :full-node-manifest-cid :jvm-jar-manifest-cid
+   :browser-manifest-cid :chunk-manifest-cid :manifest-cid])
 
-(defn extract-config-pointer-public-cids
-  "Pure helper (`lumen-0198`) extracting normalized 64-hex deploy asset CIDs
-   (`:code-target-cid`, `:light-node-cid`, `:full-node-cid`, `:browser-cid`) from
-   a parsed `config/*` deploy manifest EDN map. Ignores nil/malformed values fail-closed."
-  [manifest-map]
-  (if-not (map? manifest-map)
+(def ^:private config-pointer-public-asset-keys
+  (into [:code-target-cid :light-node-cid :full-node-cid :jvm-jar-cid :browser-cid]
+        config-pointer-public-manifest-keys))
+
+(defn- extract-cids-for-keys
+  [m ks]
+  (if-not (map? m)
     #{}
     (into #{}
           (keep (fn [k]
-                  (let [v (get manifest-map k)
-                        ncid (normalize-cid v)]
+                  (let [ncid (normalize-cid (get m k))]
                     (when (valid-cid? ncid) ncid))))
-          config-pointer-public-asset-keys)))
+          ks)))
+
+(defn extract-config-pointer-public-cids
+  "Pure helper (`lumen-0198` + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL`) extracting normalized
+   64-hex deploy asset and chunk-manifest CIDs from a parsed `config/*` deploy manifest EDN map.
+   Ignores nil/malformed values fail-closed."
+  [manifest-map]
+  (extract-cids-for-keys manifest-map config-pointer-public-asset-keys))
+
+(defn extract-chunk-manifest-public-cids
+  "Pure fail-closed extractor returning the set of normalized 64-hex chunk CIDs from a
+   valid BIP-017a v1 chunk manifest JSON string (`raw-str`). Returns `#{}` for nil,
+   non-manifest text, or malformed/invalid manifests without throwing."
+  [raw-str]
+  (if-not (and (string? raw-str) (not (str/blank? raw-str)))
+    #{}
+    (try
+      (if-let [parsed (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes raw-str))]
+        (let [chunks (get-in parsed [:manifest "chunks"])]
+          (into #{}
+                (keep (fn [c]
+                        (let [ncid (normalize-cid (or (get c "cid") (:cid c)))]
+                          (when (valid-cid? ncid) ncid))))
+                chunks))
+        #{})
+      (catch #?(:clj Exception :cljs :default) _
+        #{}))))
+
+(defn- authoritative-hosted-pointers
+  [inst]
+  (if (contains? (:data inst) :pointers)
+    (get-in inst [:data :pointers] {})
+    (:pointers inst {})))
 
 (defn public-config-pointer-targets
   "Pure helper (`lumen-0198`) returning the set of normalized manifest CIDs targeted by
@@ -2024,58 +2058,113 @@
    when `[:data :pointers]` is absent) so stale entries can never resurrect revoked manifests.
    Steward-only write ACL on `bitecho.org/infra @ config/*` is enforced upstream."
   [inst]
-  (let [raw-ptrs (if (contains? (:data inst) :pointers)
-                   (get-in inst [:data :pointers] {})
-                   (:pointers inst {}))]
-    (into #{}
-          (keep (fn [[k ptr]]
-                  (let [subnet (or (:pointer/subnet ptr)
-                                   (when (vector? k) (str (first k)))
-                                   (:subnet-id inst))
-                        path (or (:pointer/path ptr)
-                                 (if (vector? k) (str (second k)) (str k)))
-                        clean (sanitize-web-subpath path)
-                        target (normalize-cid (:pointer/target ptr))]
-                    (when (and (valid-cid? target)
-                               (some? clean)
-                               (str/starts-with? clean "config/")
-                               (public-web-artifact-path? subnet clean))
-                      target))))
-          raw-ptrs)))
+  (into #{}
+        (keep (fn [[k ptr]]
+                (let [subnet (or (:pointer/subnet ptr)
+                                 (when (vector? k) (str (first k)))
+                                 (:subnet-id inst))
+                      path (or (:pointer/path ptr)
+                               (if (vector? k) (str (second k)) (str k)))
+                      clean (sanitize-web-subpath path)
+                      target (normalize-cid (:pointer/target ptr))]
+                  (when (and (valid-cid? target)
+                             (some? clean)
+                             (str/starts-with? clean "config/")
+                             (public-web-artifact-path? subnet clean))
+                    target))))
+        (authoritative-hosted-pointers inst)))
 
-(def ^:private max-config-manifest-cache-entries 64)
+(defn public-web-manifest-pointer-targets
+  "Pure helper returning normalized target CIDs of authoritative public hosted pointers
+   on `bitecho.org/infra` outside `config/*` (e.g. `dist/*`, `docs/*`, `web/app/*`,
+   `incidents/*`) whose targets may be BIP-017a chunk manifests."
+  [inst]
+  (into #{}
+        (keep (fn [[k ptr]]
+                (let [subnet (or (:pointer/subnet ptr)
+                                 (when (vector? k) (str (first k)))
+                                 (:subnet-id inst))
+                      path (or (:pointer/path ptr)
+                               (if (vector? k) (str (second k)) (str k)))
+                      clean (sanitize-web-subpath path)
+                      target (normalize-cid (:pointer/target ptr))]
+                  (when (and (valid-cid? target)
+                             (some? clean)
+                             (not (str/starts-with? clean "config/"))
+                             (public-web-artifact-path? subnet clean))
+                    target))))
+        (authoritative-hosted-pointers inst)))
+
+(def ^:private max-config-manifest-cache-entries 128)
+
+(defn- assoc-bounded-cache
+  [cache k v]
+  (let [base (if (and (not (contains? cache k))
+                      (>= (count cache) max-config-manifest-cache-entries))
+               (dissoc cache (first (keys cache)))
+               cache)]
+    (assoc base k v)))
 
 (defn resolve-public-config-asset-cids-cached
-  "Pure cached resolver (`lumen-0198` + Axiom/Prism M1) returning `{:cids #{...} :cache cache'}`.
+  "Pure cached resolver (`lumen-0198` + Axiom/Prism M1 + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL`)
+   returning `{:cids #{...} :cache cache'}`.
+   Resolves:
+   1. Deploy asset and `:*-manifest-cid` references inside public `config/*` EDN pointers.
+   2. BIP-017a v1 chunk CIDs referenced by those `:*-manifest-cid` blobs and by public
+      `bitecho.org/infra` (`dist/*`, `docs/*`, `web/app/*`, `incidents/*`) chunk-manifest pointers.
    Because manifest CIDs are content-addressed and immutable, cache hits skip
-   `read-blob-utf8-fn` and EDN parsing completely (zero disk IO on repeated blob GETs).
-   Bounded to `max-config-manifest-cache-entries` (64) entries."
+   `read-blob-utf8-fn` and parsing completely (zero repeat disk IO on hot blob GETs).
+   Missing/unreplicated blobs (`nil` read) are not cached so delayed replication succeeds."
   [inst cache-map read-blob-utf8-fn]
   (let [init-cache (if (map? cache-map) cache-map {})
-        targets (public-config-pointer-targets inst)]
+        cfg-targets (public-config-pointer-targets inst)
+        web-targets (public-web-manifest-pointer-targets inst)]
     (if-not (fn? read-blob-utf8-fn)
       {:cids #{} :cache init-cache}
-      (reduce
-       (fn [{:keys [cids cache]} manifest-cid]
-         (if (contains? cache manifest-cid)
-           {:cids (into cids (get cache manifest-cid))
-            :cache cache}
-           (let [parsed-cids
-                 (try
-                   (let [raw (read-blob-utf8-fn manifest-cid)]
-                     (when (and (string? raw) (not (str/blank? raw)))
-                       (extract-config-pointer-public-cids (edn/read-string raw))))
-                   (catch #?(:clj Exception :cljs :default) _
-                     nil))]
-             (if (some? parsed-cids)
-               (let [base-cache (if (>= (count cache) max-config-manifest-cache-entries)
-                                  (dissoc cache (first (keys cache)))
-                                  cache)]
-                 {:cids (into cids parsed-cids)
-                  :cache (assoc base-cache manifest-cid parsed-cids)})
-               {:cids cids :cache cache}))))
-       {:cids #{} :cache init-cache}
-       targets))))
+      (let [{cfg-cids :cids
+             cfg-man-cids :manifest-cids
+             cache1 :cache}
+            (reduce
+             (fn [{:keys [cids manifest-cids cache]} cfg-cid]
+               (let [ck [:cfg cfg-cid]]
+                 (if (contains? cache ck)
+                   (let [entry (get cache ck)]
+                     {:cids (into cids (:cids entry))
+                      :manifest-cids (into manifest-cids (:manifest-cids entry))
+                      :cache cache})
+                   (let [parsed-entry
+                         (try
+                           (let [raw (read-blob-utf8-fn cfg-cid)]
+                             (when (and (string? raw) (not (str/blank? raw)))
+                               (let [m (edn/read-string raw)]
+                                 (when (map? m)
+                                   {:cids (extract-config-pointer-public-cids m)
+                                    :manifest-cids (extract-cids-for-keys m config-pointer-public-manifest-keys)}))))
+                           (catch #?(:clj Exception :cljs :default) _
+                             nil))]
+                     (if (some? parsed-entry)
+                       {:cids (into cids (:cids parsed-entry))
+                        :manifest-cids (into manifest-cids (:manifest-cids parsed-entry))
+                        :cache (assoc-bounded-cache cache ck parsed-entry)}
+                       {:cids cids :manifest-cids manifest-cids :cache cache})))))
+             {:cids #{} :manifest-cids #{} :cache init-cache}
+             cfg-targets)
+            chunk-man-targets (into web-targets cfg-man-cids)]
+        (reduce
+         (fn [{:keys [cids cache]} man-cid]
+           (let [mk [:chunk-man man-cid]]
+             (if (contains? cache mk)
+               {:cids (into cids (get cache mk))
+                :cache cache}
+               (let [raw (try (read-blob-utf8-fn man-cid)
+                              (catch #?(:clj Exception :cljs :default) _ nil))]
+                 (if (string? raw)
+                   (let [chunk-cids (extract-chunk-manifest-public-cids raw)]
+                     {:cids (into cids chunk-cids)
+                      :cache (assoc-bounded-cache cache mk chunk-cids)})
+                   {:cids cids :cache cache})))))
+         {:cids cfg-cids :cache cache1}
+         chunk-man-targets)))))
 
 (defn resolve-public-config-asset-cids
   "Pure helper (`lumen-0198`) resolving all deploy bundle CIDs referenced by public

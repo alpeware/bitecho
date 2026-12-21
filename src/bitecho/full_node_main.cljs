@@ -2251,13 +2251,14 @@
       :replicated? replicated?})))
 
 (defn- read-local-config-blob-utf8
-  "Reads a small (`<= 65536 B`) local config manifest blob by CID from hot cache or disk
-   for `lumen-0198` public-blob-cid resolution. Returns nil on missing/oversized/IO error."
+  "Reads a small (`<= 262144 B`) local config or BIP-017a chunk manifest blob by CID from
+   hot cache or disk for `lumen-0198` + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL` public-blob-cid
+   resolution. Returns nil on missing/oversized/IO error."
   [rt inst cid]
   (let [ncid (core-infra/normalize-cid cid)
         hot-bs (get-in inst [:data :blobs :entries ncid :bytes])]
     (cond
-      (and hot-bs (<= (.-length hot-bs) 65536))
+      (and hot-bs (<= (.-length hot-bs) 262144))
       (.toString (u8->buf hot-bs) "utf8")
 
       (string? (:state-dir rt))
@@ -2265,7 +2266,7 @@
         (when-let [p (node-shell/blob-file-path (:state-dir rt) ncid)]
           (when (.existsSync node-fs p)
             (let [st (.statSync node-fs p)]
-              (when (<= (.-size st) 65536)
+              (when (<= (.-size st) 262144)
                 (.readFileSync node-fs p "utf8")))))
         (catch :default _
           nil))

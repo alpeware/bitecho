@@ -15,6 +15,7 @@
             #?(:clj [bitecho.shell.jvm :as jvm-shell])
             #?(:cljs [bitecho.shell.node :as node-shell])
             [bitecho.shell.sim :as sim]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
@@ -704,6 +705,159 @@
       (is (= #{ln-cid} (:cids r3)))
       (is (not (contains? (:cids r1) stale-cid)) "stale :pointers must never resurrect revoked manifest")
       (is (= 1 @reads) "immutable manifest CID must be read/parsed exactly once across repeated calls"))))
+
+(deftest public-chunk-manifest-blob-acl-prop-test
+  (testing "FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL: public config/* :*-manifest-cid and public dist/* BIP-017a chunk manifests admit their chunk CIDs while private chunk manifests remain fail-closed 403"
+    (let [hex-char-gen (gen/elements (vec "0123456789abcdef"))
+          cid-gen (gen/fmap #(apply str %) (gen/vector hex-char-gen 64))
+          chunks-gen (gen/vector cid-gen 1 4)
+          sample-owner "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+          mk-manifest (fn [artifact-name chunk-cids total-sha]
+                        (let [chunk-size 196608
+                              chunks (vec (map-indexed (fn [idx cid]
+                                                         {"index" idx
+                                                          "size" chunk-size
+                                                          "cid" cid})
+                                                       chunk-cids))
+                              res (chunk-const/build-chunk-manifest
+                                   {:artifact-name artifact-name
+                                    :content-type "application/octet-stream"
+                                    :chunk-size chunk-size
+                                    :total-bytes (* chunk-size (count chunks))
+                                    :total-sha256 total-sha
+                                    :state-owner sample-owner
+                                    :chunks chunks})]
+                          {:ok? (:ok? res)
+                           :blob-cid (:blob-cid res)
+                           :jcs-json (:jcs-json res)}))
+          res (tc/quick-check
+               40
+               (prop/for-all [cfg-chunks chunks-gen
+                              dist-chunks chunks-gen
+                              priv-chunks chunks-gen
+                              cfg-total-sha cid-gen
+                              dist-total-sha cid-gen
+                              priv-total-sha cid-gen
+                              cfg-ptr-cid cid-gen]
+                             (let [cfg-man (mk-manifest "bitecho-light-node.cjs" cfg-chunks cfg-total-sha)
+                                   dist-man (mk-manifest "bitecho-light-node.cjs" dist-chunks dist-total-sha)
+                                   priv-man (mk-manifest "secret.bin" priv-chunks priv-total-sha)
+                                   cfg-edn (pr-str {:code-target-cid cfg-total-sha
+                                                    :light-node-cid cfg-total-sha
+                                                    :light-node-manifest-cid (:blob-cid cfg-man)})
+                                   inst {:subnet-id "bitecho.org/infra"
+                                         :data {:pointers {["bitecho.org/infra" "config/devnet/canary.edn"]
+                                                           {:pointer/subnet "bitecho.org/infra"
+                                                            :pointer/path "config/devnet/canary.edn"
+                                                            :pointer/target cfg-ptr-cid}
+                                                           ["bitecho.org/infra" "dist/bitecho-light-node.cjs"]
+                                                           {:pointer/subnet "bitecho.org/infra"
+                                                            :pointer/path "dist/bitecho-light-node.cjs"
+                                                            :pointer/target (:blob-cid dist-man)}
+                                                           ["bitecho.org/dev" "dist/secret.bin"]
+                                                           {:pointer/subnet "bitecho.org/dev"
+                                                            :pointer/path "dist/secret.bin"
+                                                            :pointer/target (:blob-cid priv-man)}}}}
+                                   blobs {cfg-ptr-cid cfg-edn
+                                          (:blob-cid cfg-man) (:jcs-json cfg-man)
+                                          (:blob-cid dist-man) (:jcs-json dist-man)
+                                          (:blob-cid priv-man) (:jcs-json priv-man)}
+                                   pub-cids (core-infra/resolve-public-config-asset-cids inst #(get blobs %))
+                                   expected-pub (into #{cfg-total-sha (:blob-cid cfg-man)}
+                                                      (concat cfg-chunks dist-chunks))
+                                   all-pub-admitted?
+                                   (every? (fn [c]
+                                             (and (contains? pub-cids c)
+                                                  (true? (:admitted?
+                                                          (core-infra/evaluate-blob-read-acl
+                                                           {:cid c
+                                                            :matching-ptrs []
+                                                            :default-subnet "bitecho.org/infra"
+                                                            :public-blob-cids pub-cids
+                                                            :enforce-read-acl? true})))
+                                                  (true? (:admitted?
+                                                          (core-infra/evaluate-http-artifact-enforcement
+                                                           {:method "GET"
+                                                            :path (str "/artifact/v1/blob/" c)
+                                                            :metering-mode :enforce
+                                                            :public-blob-cids pub-cids})))))
+                                           expected-pub)
+                                   all-priv-denied?
+                                   (every? (fn [c]
+                                             (or (contains? expected-pub c)
+                                                 (and (not (contains? pub-cids c))
+                                                      (false? (:admitted?
+                                                               (core-infra/evaluate-blob-read-acl
+                                                                {:cid c
+                                                                 :matching-ptrs []
+                                                                 :default-subnet "bitecho.org/infra"
+                                                                 :public-blob-cids pub-cids
+                                                                 :enforce-read-acl? true}))))))
+                                           (conj priv-chunks (:blob-cid priv-man)))]
+                               (and all-pub-admitted? all-priv-denied?)))
+               :seed 20261221)]
+      (is (:pass? res) (pr-str res)))
+    ;; Delayed replication (nil on first call) must NOT poison cache; once present, resolves & caches with zero repeat IO.
+    ;; Malformed JSON / wrong version / tampered total_bytes must fail closed (#{}) without throwing.
+    (let [c0 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          c1 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          stale-c "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          total-sha "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          sample-owner "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+          man-res (chunk-const/build-chunk-manifest
+                   {:artifact-name "bitecho-light-node.cjs"
+                    :content-type "application/octet-stream"
+                    :chunk-size 196608
+                    :total-bytes (* 2 196608)
+                    :total-sha256 total-sha
+                    :state-owner sample-owner
+                    :chunks [{"index" 0 "size" 196608 "cid" c0}
+                             {"index" 1 "size" 196608 "cid" c1}]})
+          stale-res (chunk-const/build-chunk-manifest
+                     {:artifact-name "stale.cjs"
+                      :content-type "application/octet-stream"
+                      :chunk-size 196608
+                      :total-bytes 196608
+                      :total-sha256 stale-c
+                      :state-owner sample-owner
+                      :chunks [{"index" 0 "size" 196608 "cid" stale-c}]})
+          man-cid (:blob-cid man-res)
+          stale-man-cid (:blob-cid stale-res)
+          cfg-cid "1111111111111111111111111111111111111111111111111111111111111111"
+          inst {:subnet-id "bitecho.org/infra"
+                :data {:pointers {["bitecho.org/infra" "config/devnet/canary.edn"]
+                                  {:pointer/subnet "bitecho.org/infra"
+                                   :pointer/path "config/devnet/canary.edn"
+                                   :pointer/target cfg-cid}
+                                  ["bitecho.org/infra" "dist/bitecho-light-node.cjs"]
+                                  {:pointer/subnet "bitecho.org/infra"
+                                   :pointer/path "dist/bitecho-light-node.cjs"
+                                   :pointer/target man-cid}}}
+                :pointers {["bitecho.org/infra" "dist/bitecho-light-node.cjs"]
+                           {:pointer/subnet "bitecho.org/infra"
+                            :pointer/path "dist/bitecho-light-node.cjs"
+                            :pointer/target stale-man-cid}}}
+          blobs-atom (atom {cfg-cid (pr-str {:light-node-cid total-sha
+                                             :light-node-manifest-cid man-cid})
+                            stale-man-cid (:jcs-json stale-res)})
+          reads (atom 0)
+          reader (fn [cid] (swap! reads inc) (get @blobs-atom cid))
+          ;; Call 1: manifest blob not yet replicated -> cfg-cid resolved, chunks missing, man-cid NOT cached as empty
+          r1 (core-infra/resolve-public-config-asset-cids-cached inst {} reader)]
+      (is (= #{total-sha man-cid} (:cids r1)))
+      ;; Now manifest blob finishes replicating
+      (swap! blobs-atom assoc man-cid (:jcs-json man-res))
+      (let [r2 (core-infra/resolve-public-config-asset-cids-cached inst (:cache r1) reader)
+            reads-after-r2 @reads
+            r3 (core-infra/resolve-public-config-asset-cids-cached inst (:cache r2) reader)]
+        (is (= #{total-sha man-cid c0 c1} (:cids r2)))
+        (is (= #{total-sha man-cid c0 c1} (:cids r3)))
+        (is (not (contains? (:cids r2) stale-c)) "stale :pointers must never resurrect revoked chunk manifests")
+        (is (= reads-after-r2 @reads) "cached chunk manifest must incur zero repeat disk IO"))
+      ;; Malformed / tampered chunk manifests fail closed
+      (is (= #{} (core-infra/extract-chunk-manifest-public-cids "{not-json")))
+      (is (= #{} (core-infra/extract-chunk-manifest-public-cids "{\"version\":2,\"chunks\":[]}")))
+      (is (= #{} (core-infra/extract-chunk-manifest-public-cids nil))))))
 
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test
