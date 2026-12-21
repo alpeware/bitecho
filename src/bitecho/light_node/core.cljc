@@ -4898,7 +4898,16 @@
                                                               :required-scope "broadcast"}))))
              floor (long (effective-broadcast-burn-floor state sub-id has-valid-dac?))
              raw-burn (or (get cmd-map "burn") (:burn cmd-map))
-             parsed-burn (if (some? raw-burn) (parse-long-safe raw-burn :invalid) nil)]
+             parsed-burn (if (some? raw-burn) (parse-long-safe raw-burn :invalid) nil)
+             principal-id (or (:principal-id state) (:principal-id opts))
+             rotated? (and (string? principal-id)
+                           (str/starts-with? (str/lower-case (str/trim principal-id)) "echp1"))
+             dsa-pk (or (:mldsa65-pk opts) (:mldsa65-pk-hex opts)
+                        (:mldsa65-pk cmd-map) (:mldsa65-pk-hex cmd-map))
+             dsa-sk (or (:mldsa65-sk opts) (:mldsa65-privkey-bytes opts)
+                        (:mldsa65-sk cmd-map) (:mldsa65-privkey-bytes cmd-map))
+             has-dsa? (boolean (and (some? dsa-pk) (not (str/blank? (str dsa-pk))) (some? dsa-sk)))
+             missing-rot-pqc? (and rotated? (or (not has-dsa?) (= :ed25519 (:sig-alg opts))))]
          (cond
            (or (= parsed-burn :invalid) (and (number? parsed-burn) (neg? (long parsed-burn))))
            (let [diag {:effect :diagnose
@@ -4932,6 +4941,23 @@
               :effects [diag]
               :net-envelopes []
               :stdout-events []})
+
+           missing-rot-pqc?
+           {:ok? false
+            :state (update-in state [:diagnostics :broadcast-missing-mldsa65-keypair] (fnil inc 0))
+            :response {"ok" false
+                       "error" "missing-mldsa65-keypair"
+                       "subnet_id" sub-id
+                       "mesh_submitted" false
+                       "p2p" false
+                       "peers_targeted" 0}
+            :effects [{:type :diagnose
+                       :effect :diagnose
+                       :reason :broadcast-missing-mldsa65-keypair
+                       :subnet-id sub-id
+                       :principal-id principal-id}]
+            :net-envelopes []
+            :stdout-events []}
 
            :else
            (let [burn-amt (long (or parsed-burn floor))

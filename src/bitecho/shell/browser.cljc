@@ -15,6 +15,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
@@ -3206,3 +3207,114 @@
                                   "failure_type" "protocol-mismatch")
                  :effects [{:effect :diagnose
                             :reason :directory-lookup-verify-failed}]}))))))))
+
+;; =============================================================================
+;; 12. PQC Live ML-DSA-65 Divergence Guard (FOLLOWUP-LUMEN0174-LIVE-KEY-DIVERGENCE-GUARD)
+;; =============================================================================
+
+(defn verify-live-mldsa65-principal-binding
+  "Verifies that an unlocked/derived `:live-mldsa65` credential matches any rotated v1
+   on-chain `[:light-state :principal-id]` (`echp1...`) via `:mldsa65` OR `:hybrid-ed25519-mldsa65`
+   principal derivation. Legacy unrotated v0 accounts (`nil` / blank / 88-hex / `ech1...`)
+   continue permitting ephemeral `:live-mldsa65` with `:bound? false`.
+   Fails closed with a structured counted `:diagnose` map on divergence or invalid `echp1...`."
+  ([expected-principal-id live-mldsa65]
+   (verify-live-mldsa65-principal-binding expected-principal-id live-mldsa65 nil))
+  ([expected-principal-id live-mldsa65 ed25519-pk]
+   (cond
+     (nil? expected-principal-id)
+     {:ok? true :bound? false :live live-mldsa65}
+
+     (not (string? expected-principal-id))
+     {:ok? false
+      :error :invalid-expected-principal-id
+      :diagnose {:effect :diagnose
+                 :reason :live-mldsa65-principal-divergence
+                 :cause :non-string-expected-principal-id
+                 :expected-principal-id (pr-str expected-principal-id)
+                 :guidance "Malformed non-string principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}
+
+     (str/blank? expected-principal-id)
+     {:ok? true :bound? false :live live-mldsa65}
+
+     :else
+     (let [exp-raw (str/lower-case (str/trim expected-principal-id))]
+       (if-not (str/starts-with? exp-raw "echp1")
+         (let [v0-chk (principal/normalize-id exp-raw {:allow-v0? true})]
+           (if (and (:ok? v0-chk) (= :v0 (:version v0-chk)))
+             {:ok? true :bound? false :live live-mldsa65}
+             {:ok? false
+              :error :invalid-expected-principal-id
+              :diagnose {:effect :diagnose
+                         :reason :live-mldsa65-principal-divergence
+                         :cause :invalid-expected-principal-id
+                         :expected-principal-id exp-raw
+                         :guidance "Malformed principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}))
+         (let [v1-chk (principal/normalize-id exp-raw {:allow-v0? false})]
+           (if-not (:ok? v1-chk)
+             {:ok? false
+              :error :invalid-expected-principal-id
+              :diagnose {:effect :diagnose
+                         :reason :live-mldsa65-principal-divergence
+                         :cause (or (:error v1-chk) :invalid-expected-principal-id)
+                         :expected-principal-id exp-raw
+                         :guidance "Invalid echp1 principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}
+             (let [norm-exp (:principal-id v1-chk)
+                   pk (when (map? live-mldsa65)
+                        (or (:mldsa65-pk-hex live-mldsa65) (:public-key live-mldsa65)))
+                   dsa-res (when (some? pk)
+                             (try
+                               (principal/derive-principal-id :mldsa65 pk)
+                               (catch #?(:clj Throwable :cljs :default) _ nil)))
+                   hyb-res (when (and (some? pk) (some? ed25519-pk))
+                             (try
+                               (principal/derive-principal-id :hybrid-ed25519-mldsa65
+                                                              {:ed25519-pk ed25519-pk
+                                                               :mldsa65-pk pk})
+                               (catch #?(:clj Throwable :cljs :default) _ nil)))
+                   dsa-pid (when (:ok? dsa-res) (:principal-id dsa-res))
+                   hyb-pid (when (:ok? hyb-res) (:principal-id hyb-res))]
+               (if (and (some? dsa-pid) (or (= norm-exp dsa-pid) (= norm-exp hyb-pid)))
+                 {:ok? true
+                  :bound? true
+                  :principal-id norm-exp
+                  :live (assoc live-mldsa65 :principal-id norm-exp)}
+                 {:ok? false
+                  :error :live-mldsa65-principal-divergence
+                  :expected-principal-id norm-exp
+                  :derived-principal-id dsa-pid
+                  :hybrid-principal-id hyb-pid
+                  :diagnose {:effect :diagnose
+                             :reason :live-mldsa65-principal-divergence
+                             :expected-principal-id norm-exp
+                             :derived-principal-id dsa-pid
+                             :hybrid-principal-id hyb-pid
+                             :guidance "Derived :live-mldsa65 key diverges from rotated [:light-state :principal-id]; unlock with original WebAuthn PRF tap or re-run rotatePrincipal."}})))))))))
+
+(defn guard-browser-live-mldsa65-node
+  "Pure node-map guard verifying `live-candidate` against `[:light-state :principal-id]`.
+   On match or unrotated v0 identity, returns `{:ok? true :live ... :node (assoc node :live-mldsa65 ...)}`.
+   On divergence, strips `:live-mldsa65`, increments `[:light-state :diagnostics :live-mldsa65-principal-divergence]`,
+   and returns `{:ok? false :error ... :live nil :diagnose ... :node ...}` fail-closed."
+  [node live-candidate]
+  (if-not (map? live-candidate)
+    {:ok? true :live nil :node node}
+    (let [exp-pid (get-in node [:light-state :principal-id])
+          ed-pk (or (get-in node [:light-state :pubkey])
+                    (when-let [pk (get-in node [:keypair :public-key])]
+                      (str/lower-case (basalt/bytes->hex pk))))
+          chk (verify-live-mldsa65-principal-binding exp-pid live-candidate ed-pk)]
+      (if (:ok? chk)
+        {:ok? true
+         :bound? (:bound? chk)
+         :principal-id (:principal-id chk)
+         :live (:live chk)
+         :node (assoc node :live-mldsa65 (:live chk))}
+        {:ok? false
+         :error (:error chk)
+         :live nil
+         :diagnose (:diagnose chk)
+         :node (-> node
+                   (dissoc :live-mldsa65)
+                   (update-in [:light-state :diagnostics :live-mldsa65-principal-divergence] (fnil inc 0))
+                   (assoc-in [:light-state :last-live-mldsa65-error] (name (:error chk))))}))))

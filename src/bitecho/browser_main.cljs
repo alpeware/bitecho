@@ -1380,7 +1380,12 @@
                            "address" (when pubkey-hex (bech32m/pubkey->bech32m pubkey-hex "ech"))
                            "principal_id" (:principal-id light-st)
                            "sig_alg" (or (:sig-alg light-st) "ed25519")
-                           "hybrid_broadcast_pqc" (map? (:live-mldsa65 node))
+                           "hybrid_broadcast_pqc" (boolean
+                                                   (when-let [live (:live-mldsa65 node)]
+                                                     (:ok? (browser/verify-live-mldsa65-principal-binding
+                                                            (:principal-id light-st)
+                                                            live
+                                                            pubkey-hex))))
                            "hardwareLocked" (browser-hardware-locked? node)
                            "transport" tr-str
                            "visibilityState" (or (:visibility-state mesh-summary) (:visibility-state conn) "visible")
@@ -3486,6 +3491,28 @@
                            :response resp}
                     (not cmd-ok?) (assoc :error (get resp "error")))))))))
 
+(defn- reject-browser-broadcast-if-pqc-missing!
+  "Returns a fail-closed error map (recording diagnostics & persisting) when the node has a
+   rotated `echp1...` or invalid non-string `:principal-id` while `pqc-opts` is `nil`, or
+   `nil` when unrotated legacy or verified PQC broadcast may proceed."
+  [na pqc-opts]
+  (let [cur-node @na
+        pid (get-in cur-node [:light-state :principal-id])
+        pqc-req? (and (some? pid)
+                      (or (not (string? pid))
+                          (and (not (str/blank? pid))
+                               (str/starts-with? (str/lower-case (str/trim pid)) "echp1"))))]
+    (when (and pqc-req? (nil? pqc-opts))
+      (let [err-str (or (get-in cur-node [:light-state :last-live-mldsa65-error])
+                        "missing-mldsa65-keypair")
+            updated-st (swap! na (fn [n]
+                                   (cond-> (update-in n [:light-state :diagnostics :broadcast-missing-mldsa65-keypair] (fnil inc 0))
+                                     (not (get-in n [:light-state :last-live-mldsa65-error]))
+                                     (assoc-in [:light-state :last-live-mldsa65-error] err-str))))]
+        (browser/persist-state! (browser/sanitize-state-for-persistence updated-st))
+        (notify-ui-listeners!)
+        {:error err-str}))))
+
 (defn broadcast-message
   "Broadcasts a zero-burn message across a mesh subnet (default node's subnet or `devnet.bitecho.org`)."
   ([text] (broadcast-message @active-node-atom text nil))
@@ -3503,11 +3530,22 @@
              eff-subnet (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
                             (:subnet-id node)
                             (get-in node [:light-state :subnet-id])
-                            "devnet.bitecho.org")]
-         (if-not privkey
+                            "devnet.bitecho.org")
+             pqc-opts (when privkey (hydrate-browser-live-mldsa65! na))
+             pqc-fail (when privkey (reject-browser-broadcast-if-pqc-missing! na pqc-opts))]
+         (cond
+           (not privkey)
            (clj->js {:ok false :error "hardware-unlock-required"})
-           (let [pqc-opts (or (:live-mldsa65 node) (hydrate-browser-live-mldsa65! na))
-                 cmd-res (light-core/handle-command (:light-state node)
+
+           pqc-fail
+           (clj->js {:ok false
+                     :subnetId eff-subnet
+                     :text (str text)
+                     :envelopesSent 0
+                     :error (:error pqc-fail)})
+
+           :else
+           (let [cmd-res (light-core/handle-command (:light-state @na)
                                                     {"cmd" "broadcast"
                                                      "text" (str text)
                                                      "message" (str text)
@@ -5621,21 +5659,47 @@
   "Returns unlocked in-memory `:live-mldsa65` signing credentials for `na`, lazily deriving
    a deterministic ML-DSA-65 keypair from `(kp/derive-domain-key provider \"bitecho-bip047-mldsa65-seed-v2\")`
    when absent so Browser outbound `:p2p-encrypted-broadcast` messages sign with Hybrid
-   Ed25519+ML-DSA-65. Never persists `:live-mldsa65` to IndexedDB/localStorage."
+   Ed25519+ML-DSA-65. Validates both cached and derived `:live-mldsa65` keys against rotated
+   on-chain `[:light-state :principal-id]`, failing closed (`nil` + counted `:diagnose`) on
+   divergence instead of silently swapping a mismatched key. Never persists `:live-mldsa65`
+   to IndexedDB/localStorage."
   [na]
   (when (and na @na)
-    (let [node @na]
-      (or (:live-mldsa65 node)
-          (when-let [provider (active-browser-key-provider node)]
-            (try
-              (when-let [dsa-seed (kp/derive-domain-key provider "bitecho-bip047-mldsa65-seed-v2")]
-                (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
-                  (when (:ok? dsa-kp)
-                    (let [live {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
-                                :mldsa65-privkey-bytes (:private-key dsa-kp)}]
-                      (swap! na assoc :live-mldsa65 live)
-                      live))))
-              (catch :default _ nil)))))))
+    (let [node @na
+          emit-diag! (fn [chk]
+                       (when-let [d (:diagnose chk)]
+                         (try
+                           (emit-browser-event! na (assoc d
+                                                          :type "diagnose"
+                                                          :timestamp-ms (.now js/Date)))
+                           (catch :default _ nil))))
+          guard-and-commit!
+          (fn [candidate fallback-to-existing?]
+            (let [win-outcome (volatile! nil)]
+              (swap! na (fn [curr]
+                          (let [target (if fallback-to-existing?
+                                         (or (:live-mldsa65 curr) candidate)
+                                         candidate)
+                                chk (browser/guard-browser-live-mldsa65-node curr target)]
+                            (vreset! win-outcome chk)
+                            (:node chk))))
+              (let [chk @win-outcome]
+                (when-not (:ok? chk)
+                  (emit-diag! chk))
+                (:live chk))))]
+      (if-let [existing (:live-mldsa65 node)]
+        (guard-and-commit! existing true)
+        (when-let [provider (active-browser-key-provider node)]
+          (let [candidate
+                (try
+                  (when-let [dsa-seed (kp/derive-domain-key provider "bitecho-bip047-mldsa65-seed-v2")]
+                    (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
+                      (when (:ok? dsa-kp)
+                        {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+                         :mldsa65-privkey-bytes (:private-key dsa-kp)})))
+                  (catch :default _ nil))]
+            (when candidate
+              (guard-and-commit! candidate false))))))))
 
 (defn send-broadcast-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe subnet broadcast sender accepting either
@@ -5670,16 +5734,30 @@
              privkey (or (get-in node [:keypair :private-key])
                          (when @anchor-state-atom (:privkey-bytes @anchor-state-atom)))
              sub-id (:subnet-id parsed)
-             text (:text parsed)]
-         (if-not privkey
+             text (:text parsed)
+             pqc-opts (when privkey (hydrate-browser-live-mldsa65! na))
+             pqc-fail (when privkey (reject-browser-broadcast-if-pqc-missing! na pqc-opts))]
+         (cond
+           (not privkey)
            (js/Promise.resolve #js {"ok" false
                                     "subnetId" sub-id
                                     "seq" nil
                                     "burn" 0
                                     "error" "hardware-unlock-required"})
+
+           pqc-fail
+           (js/Promise.resolve #js {"ok" false
+                                    "subnetId" sub-id
+                                    "seq" nil
+                                    "burn" 0
+                                    "meshSubmitted" false
+                                    "p2pDirect" false
+                                    "peersTargeted" 0
+                                    "error" (:error pqc-fail)})
+
+           :else
            (let [now-ms (.now js/Date)
-                 pqc-opts (or (:live-mldsa65 node) (hydrate-browser-live-mldsa65! na))
-                 prep-res (light-core/prepare-broadcast (:light-state node)
+                 prep-res (light-core/prepare-broadcast (:light-state @na)
                                                         {"subnet_id" sub-id
                                                          "text" text
                                                          "message" text
@@ -5691,6 +5769,7 @@
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
                  (swap! na assoc :light-state (:state prep-res))
+                 (browser/persist-state! (browser/sanitize-state-for-persistence @na))
                  (notify-ui-listeners!)
                  (js/Promise.resolve #js {"ok" false
                                           "subnetId" sub-id
