@@ -244,6 +244,77 @@
           m)
     {}))
 
+(defn validate-blocked-by-graph
+  "Pure Rule-5 graph validator over folded tracker items.
+   - Emits fail-closed `:dangling-blocked-by-ref` for any `:blocked-by` ID missing from `items`.
+   - Emits `:severity :warning` `:dangling-milestone-ref` for any `:milestone-refs` ID missing from `items`.
+   - Emits fail-closed `:blocked-by-cycle` when deterministic DFS over `:blocked-by` detects a cycle."
+  [items]
+  (let [by-id (into {} (map (juxt :item-id identity) items))
+        dangling-blocked
+        (for [it items
+              dep (sort (or (:blocked-by it) #{}))
+              :when (not (contains? by-id dep))]
+          {:effect :diagnose
+           :type :diagnose
+           :reason :dangling-blocked-by-ref
+           :item-id (:item-id it)
+           :missing-ref dep})
+        dangling-milestone
+        (for [it items
+              :when (map? (:milestone-refs it))
+              [tier refs] (sort-by (comp str key) (:milestone-refs it))
+              dep (sort (or refs #{}))
+              :when (not (contains? by-id dep))]
+          {:effect :diagnose
+           :type :diagnose
+           :severity :warning
+           :reason :dangling-milestone-ref
+           :item-id (:item-id it)
+           :tier tier
+           :missing-ref dep})
+        ;; Deterministic 3-color DFS (white / gray / black) for cycle detection
+        cycle-diags
+        (loop [roots (mapv :item-id items)
+               visited #{}
+               seen-cycles #{}
+               diags []]
+          (if (empty? roots)
+            diags
+            (let [r (first roots)]
+              (if (contains? visited r)
+                (recur (subvec roots 1) visited seen-cycles diags)
+                (let [dfs (fn dfs [node path path-set vis sc ds]
+                            (let [deps (sort (filter #(contains? by-id %) (or (:blocked-by (get by-id node)) #{})))]
+                              (reduce
+                               (fn [[v s d] dep]
+                                 (cond
+                                   (contains? path-set dep)
+                                   (let [idx (or (some (fn [[i x]] (when (= x dep) i))
+                                                       (map-indexed vector path))
+                                                 0)
+                                         cyc (conj (subvec path idx) dep)
+                                         cyc-key (vec (sort (butlast cyc)))]
+                                     (if (contains? s cyc-key)
+                                       [v s d]
+                                       [v (conj s cyc-key)
+                                        (conj d {:effect :diagnose
+                                                 :type :diagnose
+                                                 :reason :blocked-by-cycle
+                                                 :item-id (first cyc)
+                                                 :cycle cyc})]))
+
+                                   (contains? v dep)
+                                   [v s d]
+
+                                   :else
+                                   (dfs dep (conj path dep) (conj path-set dep) v s d)))
+                               [(conj vis node) sc ds]
+                               deps)))
+                      [vis' sc' ds'] (dfs r [r] #{r} visited seen-cycles diags)]
+                  (recur (subvec roots 1) vis' sc' ds'))))))]
+    (vec (concat dangling-blocked dangling-milestone cycle-diags))))
+
 (defn fold-actor-logs
   "Deterministically folds a collection of `bitecho/tracker-actor-log-v1` maps.
    - Events across all actors are sorted strictly by `[:ts-ms :actor :event-id]`.
@@ -394,6 +465,7 @@
          {:items {} :diagnostics []}
          tagged-events)
         sorted-items (vec (sort-by :item-id (vals items)))
+        graph-diags (validate-blocked-by-graph sorted-items)
         by-state (frequencies (map :state sorted-items))
         by-kind (frequencies (map :kind sorted-items))
         actors (vec (sort (into #{} (keep #(some-> (:actor %) normalize-owner)) (or actor-logs []))))]
@@ -404,7 +476,7 @@
                          :by-kind by-kind}
                 :actors actors
                 :event-count (count tagged-events)}
-     :diagnostics diagnostics}))
+     :diagnostics (into diagnostics graph-diags)}))
 
 ;; =============================================================================
 ;; 3. Ephemeral `clj-datalog` Derived Read Index & Queries (BIP-034 Pattern)
@@ -629,6 +701,66 @@
                   :median-ms (median-long ds) :max-ms (apply max ds)})))
            (partition 2 1 stage-order)))))
 
+(defn milestone-summaries
+  "Computes transitive `:blocked-by` critical-path summaries for active milestone items
+   (open items whose `:item-id` starts with \"MILESTONE-\" or that carry a `:milestone-refs` map)."
+  [snapshot]
+  (let [items (or (:items snapshot) [])
+        by-id (into {} (map (juxt :item-id identity) items))
+        milestones (->> items
+                        (filter (fn [it]
+                                  (and (open-state? (:state it))
+                                       (or (str/starts-with? (str (:item-id it)) "MILESTONE-")
+                                           (and (map? (:milestone-refs it))
+                                                (seq (:milestone-refs it)))))))
+                        (sort-by queue-sort-key))]
+    (mapv
+     (fn [ms]
+       (let [transitive-ids
+             (loop [queue (vec (sort (or (:blocked-by ms) #{})))
+                    seen #{}]
+               (if (empty? queue)
+                 seen
+                 (let [cur (first queue)
+                       rest-q (subvec queue 1)]
+                   (if (or (contains? seen cur) (not (contains? by-id cur)))
+                     (recur rest-q seen)
+                     (let [more (remove seen (sort (or (:blocked-by (get by-id cur)) #{})))]
+                       (recur (into rest-q more) (conj seen cur)))))))
+             dep-items (->> transitive-ids (keep by-id) (sort-by queue-sort-key) vec)
+             closed-deps (filterv #(not (open-state? (:state %))) dep-items)
+             open-deps (filterv #(open-state? (:state %)) dep-items)
+             ready-deps (filterv (fn [it]
+                                   (every? (fn [b]
+                                             (let [bi (get by-id b)]
+                                               (or (nil? bi) (not (open-state? (:state bi))))))
+                                           (or (:blocked-by it) #{})))
+                                 open-deps)
+             blocked-deps (filterv (fn [it]
+                                     (some (fn [b]
+                                             (when-let [bi (get by-id b)]
+                                               (open-state? (:state bi))))
+                                           (or (:blocked-by it) #{})))
+                                   open-deps)
+             ref-counts (when (map? (:milestone-refs ms))
+                          (into {}
+                                (for [[tier ids] (:milestone-refs ms)
+                                      :let [resolved (keep by-id (or ids #{}))
+                                            open-c (count (filter #(open-state? (:state %)) resolved))
+                                            closed-c (- (count resolved) open-c)]]
+                                  [tier {:total (count resolved) :open open-c :closed closed-c}])))]
+         {:item-id (:item-id ms)
+          :title (:title ms)
+          :owner (:owner ms)
+          :state (:state ms)
+          :total-deps (count dep-items)
+          :closed-count (count closed-deps)
+          :open-count (count open-deps)
+          :ready-deps ready-deps
+          :blocked-deps blocked-deps
+          :ref-counts ref-counts}))
+     milestones)))
+
 (defn render-markdown
   "Renders a deterministic canonical human-readable `plans/tracker.md` view from a folded snapshot:
    - Calls `open-bips-result` (L6) and surfaces any Datalog query failure explicitly.
@@ -653,6 +785,40 @@
                                  (when (and (string? baseline) (not (str/blank? baseline)))
                                    (str " Baseline ledger `" baseline "`.")))]))
          {:keys [actionable blocked awaiting-simon-go]} (actionable-queue snapshot)
+         milestones (milestone-summaries snapshot)
+         milestone-section
+         (when (seq milestones)
+           (vec
+            (mapcat
+             (fn [{:keys [item-id title total-deps closed-count open-count ready-deps blocked-deps ref-counts]}]
+               (let [ready-lines (if (empty? ready-deps)
+                                   ["- _None (all open P0s blocked or complete)._"]
+                                   (mapv (fn [it]
+                                           (str "- **" (:item-id it) "** [`" (name (:state it))
+                                                "`, owner: `" (name (:owner it)) "`] — " (:title it)))
+                                         ready-deps))
+                     blocked-lines (when (seq blocked-deps)
+                                     (into ["" "### Blocked P0 Dependencies" ""]
+                                           (map (fn [it]
+                                                  (str "- **" (:item-id it) "** (owner: `" (name (:owner it))
+                                                       "`, blocked by: " (str/join ", " (sort (:blocked-by it)))
+                                                       ") — " (:title it))))
+                                           blocked-deps))
+                     refs-line (when (seq ref-counts)
+                                 (str "- **Non-blocking refs:** "
+                                      (str/join " | "
+                                                (for [[tier {:keys [total open closed]}] (sort-by (comp name key) ref-counts)]
+                                                  (str "`" (str/upper-case (name tier)) "`: " closed "/" total " closed (" open " open)")))))]
+                 (concat
+                  [""
+                   (str "## Milestone: " item-id)
+                   ""
+                   (str "- **" title "** — **" closed-count "/" total-deps "** P0 dependencies closed (`" open-count "` remaining).")]
+                  (when refs-line [refs-line])
+                  ["" "### Ready-to-Work P0 Dependencies" ""]
+                  ready-lines
+                  blocked-lines)))
+             milestones)))
          by-state (sort-by (comp name key) (get-in snapshot [:counts :by-state] {}))
          by-kind (sort-by (comp name key) (get-in snapshot [:counts :by-kind] {}))
          open-bip-lines (cond
@@ -736,6 +902,7 @@
                      (str "- **By kind:** "
                           (str/join ", " (map (fn [[k v]] (str (name k) ": " v)) by-kind)))]
                     sweep-section
+                    milestone-section
                     ["" "## Waiting on Simon" ""]
                     waiting-lines
                     ["" "## Top Priority Next" ""]
