@@ -86,8 +86,47 @@
      (default-bootstrap-sunset-epoch-for-length epoch-length-ms))))
 
 (def hard-cap
-  "Canonical v2.1 hard supply cap: 42,000,000,000 ECHO."
+  "Canonical v2.1 / BIP-058 §1 hard supply cap: 42,000,000,000 ECHO."
   42000000000)
+
+(def sub-units-per-ech
+  "BIP-058 §2 binding divisibility: 10^5 (100,000) atomic sub-units per ECH."
+  100000)
+
+(def js-max-safe-integer
+  "IEEE-754 / JS Number.MAX_SAFE_INTEGER (2^53 - 1 = 9,007,199,254,740,991)."
+  9007199254740991)
+
+(def hard-cap-sub-units
+  "BIP-058 §2 maximum atomic supply: 42B * 10^5 = 4.2e15 (46.6% of JS MAX_SAFE_INTEGER;
+   2.14x safe-integer headroom so any two balance/supply sums stay exact without BigInt ledger)."
+  (* hard-cap sub-units-per-ech))
+
+(def recycle-base-k-bps
+  "BIP-058 §3 baseline burn-and-recycle ratio in basis points (5000 bps = 0.50)."
+  5000)
+
+(def recycle-max-k-bps
+  "BIP-058 §3 normative anti-Sybil H1 ceiling for k(S_circ) in basis points (9900 bps = 0.99, strictly < 1.0)."
+  9900)
+
+(def default-recycle-floor-ech
+  "BIP-058 §3 / §8 default circulating supply safety floor: 3,000,000,000 ECH."
+  3000000000)
+
+(def default-recycle-glide-band-ech
+  "BIP-058 §3 / §8 default smoothstep glide band above safety floor: 3,000,000,000 ECH (6B -> 3B)."
+  3000000000)
+
+(defn ech->sub-units
+  "Converts integer ECH to exact integer 10^5 atomic sub-units (clamped >= 0)."
+  [ech]
+  (* (max 0 (long (or ech 0))) sub-units-per-ech))
+
+(defn sub-units->ech-floor
+  "Converts integer 10^5 atomic sub-units back to floor integer ECH (clamped >= 0)."
+  [sub-units]
+  (quot (max 0 (long (or sub-units 0))) sub-units-per-ech))
 
 (def genesis-custody-supply
   "Canonical v2.1 Genesis custody supply: 18,900,000,000 ECHO (45% pre-minted)."
@@ -149,6 +188,139 @@
                    bd (js/BigInt (js/Math.trunc nd))]
                (js/Number (js* "(~{} * ~{}) / ~{}" ba bb bd))))))
 
+(defn- norm-acct-key
+  "Normalizes an account or custody key to a lowercase hex string for deterministic matching."
+  [k]
+  (cond
+    (string? k) (string/lower-case k)
+    (fressian/bytes? k) (string/lower-case (basalt/bytes->hex k))
+    (and (seqable? k) (seq k))
+    (string/lower-case
+     (basalt/bytes->hex #?(:clj (byte-array (map byte k))
+                           :cljs (js/Uint8Array. (clj->js k)))))
+    :else nil))
+
+(defn- ledger-balance-sum
+  [ledger]
+  (if (map? ledger)
+    (reduce-kv (fn [acc _ acct]
+                 (let [bal (if (map? acct) (or (:balance acct) 0) (or acct 0))]
+                   (+ acc (max 0 (long bal)))))
+               0
+               ledger)
+    0))
+
+(defn- locked-escrow-sum
+  [escrows]
+  (if (map? escrows)
+    (reduce-kv (fn [acc _ esc]
+                 (if (and (map? esc) (= :locked (:status esc)))
+                   (+ acc (max 0 (long (or (:amount esc) 0))))
+                   acc))
+               0
+               escrows)
+    0))
+
+(defn total-supply-ech
+  "Computes total supply across `:ledger` balances plus active `:locked` `:escrows`
+   (or returns explicit `:total-supply-ech` when provided). Clamped >= 0."
+  [state-or-ctx]
+  (cond
+    (integer? state-or-ctx) (max 0 (long state-or-ctx))
+    (map? state-or-ctx)
+    (if (integer? (:total-supply-ech state-or-ctx))
+      (max 0 (long (:total-supply-ech state-or-ctx)))
+      (+ (ledger-balance-sum (:ledger state-or-ctx))
+         (locked-escrow-sum (:escrows state-or-ctx))))
+    :else 0))
+
+(defn circulating-supply-ech
+  "BIP-058 §3 circulating supply `S_circ` excluding Association custody accounts and locked escrows:
+   - 1-arity `[state-or-ctx]`:
+     * If `:circulating-supply-ech` is an integer, returns `(max 0 ...)`.
+     * If `:total-supply-ech` is an integer, subtracts `:locked-custody-ech` and `:locked-escrow-ech`.
+     * Otherwise computes `(max 0 (- (ledger-balance-sum ledger) custody-sum))` where custody accounts
+       are matched case-insensitively from `:custody-pubkeys` (or `:custody-pubkey`). Since locked escrows
+       are already deducted from `:ledger` balances, this equals `total_supply - locked_custody - locked_escrows`
+       without double-subtracting locked escrows.
+   - 3-arity `[total-supply locked-custody locked-escrow]`:
+     Returns `(max 0 (- total-supply locked-custody locked-escrow))`."
+  ([state-or-ctx]
+   (cond
+     (not (map? state-or-ctx)) 0
+     (integer? (:circulating-supply-ech state-or-ctx))
+     (max 0 (long (:circulating-supply-ech state-or-ctx)))
+     (integer? (:total-supply-ech state-or-ctx))
+     (circulating-supply-ech (:total-supply-ech state-or-ctx)
+                             (or (:locked-custody-ech state-or-ctx) 0)
+                             (or (:locked-escrow-ech state-or-ctx) 0))
+     :else
+     (let [ledger (:ledger state-or-ctx)
+           raw-cust (cond
+                      (coll? (:custody-pubkeys state-or-ctx)) (:custody-pubkeys state-or-ctx)
+                      (some? (:custody-pubkey state-or-ctx)) [(:custody-pubkey state-or-ctx)]
+                      (coll? (get-in state-or-ctx [:config :custody-pubkeys]))
+                      (get-in state-or-ctx [:config :custody-pubkeys])
+                      :else [])
+           cust-set (into #{} (keep norm-acct-key) raw-cust)
+           cust-bal (if (and (map? ledger) (seq cust-set))
+                      (reduce-kv (fn [acc k acct]
+                                   (if (contains? cust-set (norm-acct-key k))
+                                     (let [bal (if (map? acct) (or (:balance acct) 0) (or acct 0))]
+                                       (+ acc (max 0 (long bal))))
+                                     acc))
+                                 0
+                                 ledger)
+                      (max 0 (long (or (:locked-custody-ech state-or-ctx) 0))))
+           led-sum (ledger-balance-sum ledger)]
+       (max 0 (- led-sum cust-bal)))))
+  ([total-supply locked-custody locked-escrow]
+   (max 0 (- (max 0 (long (or total-supply 0)))
+             (max 0 (long (or locked-custody 0)))
+             (max 0 (long (or locked-escrow 0)))))))
+
+(defn conditional-reserve-room
+  "BIP-058 §1 / §3 burn-and-recycle conditional reserve: `max(0, HARD_CAP - total_supply)`.
+   Burns replenish this reserve rather than exhausting a one-time pool."
+  [total-supply]
+  (max 0 (- hard-cap (max 0 (long (or total-supply 0))))))
+
+(defn recycle-floor-k-bps
+  "BIP-058 §3 pure integer-bps smoothstep floor curve `k(S_circ)` via exact BigInt intermediates
+   (zero floats, bit-identical across JVM, Node, and Browser):
+   - Locked at `:base-k-bps` (default 5000 = 0.50) whenever `S_circ >= floor + glide-band` (default 6B).
+   - Glides via cubic smoothstep `3t^2 - 2t^3` toward `:recycle-max-k-bps` (normatively capped <= 9900 bps
+     = 0.99, strictly < 1.0 anti-Sybil H1 bound) as `S_circ` compresses toward `:recycle-floor-ech` (default 3B).
+   - Pinned endpoints (defaults): 6B -> 5000, 5.25B -> 5765, 4.5B -> 7450, 3.75B -> 9134, 3B -> 9900."
+  ([s-circ-ech]
+   (recycle-floor-k-bps s-circ-ech {}))
+  ([s-circ-ech opts]
+   (let [o (or opts {})
+         raw-base (or (:base-k-bps o) (:k-bps o) recycle-base-k-bps)
+         base-k (max 0 (min recycle-max-k-bps (long raw-base)))
+         raw-max (or (:recycle-max-k-bps o) recycle-max-k-bps)
+         max-k (max base-k (min recycle-max-k-bps (long raw-max)))
+         fl (max 0 (long (or (:recycle-floor-ech o) default-recycle-floor-ech)))
+         band (max 1 (long (or (:recycle-glide-band-ech o) default-recycle-glide-band-ech)))
+         s (max 0 (long (or s-circ-ech 0)))
+         hi (+ fl band)]
+     (cond
+       (>= s hi) base-k
+       (<= s fl) max-k
+       :else
+       (let [t (mul-div-floor (- hi s) 10000 band)
+             smooth-bps #?(:clj (let [t-bi (bigint t)
+                                      num (* t-bi t-bi (- 30000N (* 2N t-bi)))]
+                                  (long (quot num 100000000N)))
+                           :cljs (let [t-bi (js/BigInt (js/Math.trunc t))
+                                       three (js/BigInt 30000)
+                                       two (js/BigInt 2)
+                                       denom (js/BigInt 100000000)
+                                       num (js* "(~{} * ~{}) * (~{} - (~{} * ~{}))" t-bi t-bi three two t-bi)]
+                                   (js/Number (js* "~{} / ~{}" num denom))))
+             delta (mul-div-floor (- max-k base-k) smooth-bps 10000)]
+         (min max-k (+ base-k delta)))))))
+
 (defn- quantize-weight
   "Quantizes a non-negative weight to a deterministic integer.
    When `all-int?` is true, uses exact integer weights; otherwise scales to micro-units (1e6)."
@@ -164,12 +336,19 @@
 
 (defn calculate-demand-gated-mint
   "Calculates the demand-gated mint M_t = floor(R_trailing * k-bps / 10000) using overflow-safe integer math.
-   k-bps defaults to default-k-bps (5000) and is capped at max-k-bps (5000)."
+   In legacy mode (1/2-arity or `:emission-mode` != `:burn-and-recycle`), k-bps defaults to `default-k-bps` (5000)
+   and is capped at `max-k-bps` (5000). In `:burn-and-recycle` mode (3-arity), k-bps is strictly capped at
+   `recycle-max-k-bps` (9900 bps = 0.99)."
   ([r-trailing]
    (calculate-demand-gated-mint r-trailing default-k-bps))
   ([r-trailing k-bps]
-   (let [effective-k (min max-k-bps (max 0 (or k-bps default-k-bps)))
-         safe-r (max 0 (or r-trailing 0))]
+   (calculate-demand-gated-mint r-trailing k-bps nil))
+  ([r-trailing k-bps opts]
+   (let [k-cap (if (= :burn-and-recycle (:emission-mode opts))
+                 recycle-max-k-bps
+                 max-k-bps)
+         effective-k (min k-cap (max 0 (long (or k-bps default-k-bps))))
+         safe-r (max 0 (long (or r-trailing 0)))]
      (mul-div-floor safe-r effective-k 10000))))
 
 (defn split-mint
@@ -341,19 +520,37 @@
 
 (defn process-treasury-epoch
   "Processes an epoch's demand-gated treasury minting, 20/80 split, and Genesis custody drawdowns.
-   Caps mint by remaining conditional mint room under the 23.1B cap.
+   - Default (legacy) mode: caps mint by remaining conditional mint room under the 23.1B cap and k <= 5000 bps.
+   - Opt-in `:emission-mode :burn-and-recycle` (BIP-058 Draft 4): computes `k(S_circ)` via pure integer-bps
+     `recycle-floor-k-bps` (capped strictly <= 9900 bps, excluding Association custody & locked escrows from
+     `S_circ`) and caps mint by the replenishing conditional reserve `hard-cap - total-supply`.
    Accounts for rounding dust explicitly (:actual-minted + :mint-dust == :epoch-mint).
    Reads custody balance from :ledger when provided, and executes any custody transfers
    or bootstrap sunset burns directly against :ledger without increasing :total-minted."
   [treasury-ctx]
-  (let [trailing-burns (or (:trailing-burns treasury-ctx) [])
+  (let [emission-mode (or (:emission-mode treasury-ctx) :legacy-cap)
+        burn-and-recycle? (= :burn-and-recycle emission-mode)
+        trailing-burns (or (:trailing-burns treasury-ctx) [])
         n (or (:n-epochs treasury-ctx) (count trailing-burns))
         r-trailing (calculate-trailing-revenue trailing-burns n)
-        k-bps (or (:k-bps treasury-ctx) default-k-bps)
-        demand-gate (calculate-demand-gated-mint r-trailing k-bps)
+        total-supply (when burn-and-recycle?
+                       (if (or (integer? (:total-supply-ech treasury-ctx))
+                               (map? (:ledger treasury-ctx)))
+                         (total-supply-ech treasury-ctx)
+                         genesis-custody-supply))
+        s-circ (when burn-and-recycle?
+                 (circulating-supply-ech treasury-ctx))
+        eff-k-bps (if burn-and-recycle?
+                    (recycle-floor-k-bps s-circ treasury-ctx)
+                    (min max-k-bps (max 0 (long (or (:k-bps treasury-ctx) default-k-bps)))))
+        demand-gate (if burn-and-recycle?
+                      (calculate-demand-gated-mint r-trailing eff-k-bps {:emission-mode :burn-and-recycle})
+                      (calculate-demand-gated-mint r-trailing eff-k-bps))
         carry-dust (max 0 (or (:carry-dust treasury-ctx) (:mint-dust treasury-ctx) 0))
         total-minted (or (:total-minted treasury-ctx) 0)
-        cap-room (max 0 (- max-conditional-mint-supply total-minted))
+        cap-room (if burn-and-recycle?
+                   (conditional-reserve-room total-supply)
+                   (max 0 (- max-conditional-mint-supply total-minted)))
         m-t (min (+ demand-gate carry-dust) cap-room)
         streamlet-pct (:streamlet-share-pct treasury-ctx streamlet-share-pct)
         split (split-mint m-t streamlet-pct)
@@ -393,26 +590,32 @@
         effective-custody-bal (if sunset? 0 custody-bal)
         custody-state (resolve-epoch-custody treasury-ctx custody-pub effective-custody-bal sunset?)
         custody-res (:custody-res custody-state)]
-    {:r-trailing r-trailing
-     :epoch-mint m-t
-     :m-t m-t
-     :demand-gate demand-gate
-     :actual-minted actual-minted
-     :mint-dust mint-dust
-     :unclaimed-mint unclaimed-mint
-     :m-streamlet m-streamlet
-     :m-mesh m-mesh
-     :streamlet-shares streamlet-shares
-     :mesh-shares mesh-shares
-     :all-mint-shares all-mint-shares
-     :sunset-custody-burned (+ (long (or (:sunset-custody-burned treasury-ctx) 0)) sunset-burned-now)
-     :seq (:seq custody-res)
-     :deps (:deps custody-res)
-     :custody-commands (:commands custody-res)
-     :commands (:commands custody-res)
-     :remaining-custody-balance (:remaining-balance custody-res)
-     :skipped-allocations (or (:skipped-allocations custody-res) [])
-     :ledger (:updated-ledger custody-state)}))
+    (cond-> {:r-trailing r-trailing
+             :epoch-mint m-t
+             :m-t m-t
+             :demand-gate demand-gate
+             :actual-minted actual-minted
+             :mint-dust mint-dust
+             :unclaimed-mint unclaimed-mint
+             :m-streamlet m-streamlet
+             :m-mesh m-mesh
+             :streamlet-shares streamlet-shares
+             :mesh-shares mesh-shares
+             :all-mint-shares all-mint-shares
+             :sunset-custody-burned (+ (long (or (:sunset-custody-burned treasury-ctx) 0)) sunset-burned-now)
+             :seq (:seq custody-res)
+             :deps (:deps custody-res)
+             :custody-commands (:commands custody-res)
+             :commands (:commands custody-res)
+             :remaining-custody-balance (:remaining-balance custody-res)
+             :skipped-allocations (or (:skipped-allocations custody-res) [])
+             :ledger (:updated-ledger custody-state)}
+      burn-and-recycle?
+      (assoc :emission-mode :burn-and-recycle
+             :effective-k-bps eff-k-bps
+             :total-supply-ech total-supply
+             :circulating-supply-ech s-circ
+             :conditional-reserve-ech cap-room))))
 
 (def genesis-custody-shares
   "Standard 45% Genesis custody allocations (18.9B ECHO total)."
@@ -576,7 +779,9 @@
           state
 
           ;; 7. Hard supply cap check
-          (> (+ total-minted actual-minted) max-conditional-mint-supply)
+          (if (= :burn-and-recycle (or (:emission-mode mint-ctx) (get-in state [:config :emission-mode])))
+            (> (+ (total-supply-ech state) actual-minted) hard-cap)
+            (> (+ total-minted actual-minted) max-conditional-mint-supply))
           state
 
           ;; Valid: credit allocations to ledger, persist mint-dust and unclaimed-mint
@@ -692,9 +897,12 @@
         k-bps (long (if telemetry-present?
                       (apply max reported-k-vals)
                       (or (:k-bps opts) default-k-bps)))
-        demand-gate-compliant? (<= k-bps max-k-bps)
-        supply-cap-compliant? (and (<= max-minted max-conditional-mint-supply)
-                                   (or (zero? max-supply) (<= max-supply hard-cap)))
+        bme-mode? (= :burn-and-recycle (:emission-mode opts))
+        demand-gate-compliant? (<= k-bps (if bme-mode? recycle-max-k-bps max-k-bps))
+        supply-cap-compliant? (if bme-mode?
+                                (<= max-supply hard-cap)
+                                (and (<= max-minted max-conditional-mint-supply)
+                                     (or (zero? max-supply) (<= max-supply hard-cap))))
         redundant-infra? (>= active-validators min-validators)
         quorum-met? (>= active-validators quorum-size)
         finality-healthy? (<= fin-epoch-skew 2)
