@@ -8,6 +8,7 @@
             [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.fx :as fx]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
@@ -69,19 +70,7 @@
 
 (defn- normalize-physics-effects
   [effects]
-  (mapv (fn [fx]
-          (case (:effect fx)
-            :fx/diagnose {:fx/type :fx/diagnose
-                          :code (or (:reason fx) :physics-error)
-                          :detail (dissoc fx :effect :reason)}
-            :fx/cas (assoc (dissoc fx :effect) :fx/type :fx/cas)
-            :fx/persist (assoc (dissoc fx :effect) :fx/type :fx/persist)
-            :fx/stream-open (assoc (dissoc fx :effect) :fx/type :fx/stream :op :open)
-            :fx/stream-send (assoc (dissoc fx :effect) :fx/type :fx/stream :op :send)
-            :fx/stream-recv (assoc (dissoc fx :effect) :fx/type :fx/stream :op :recv)
-            :fx/stream-close (assoc (dissoc fx :effect) :fx/type :fx/stream :op :close)
-            (assoc fx :fx/type (or (:fx/type fx) (:effect fx) :fx/telemetry))))
-        effects))
+  (fx/normalize-effects effects))
 
 (defmethod apply-verb :storage/get
   [state event]

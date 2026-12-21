@@ -43,6 +43,7 @@
             [bitecho.bip057-phase3-native-datalog-pilot-test]
             [bitecho.bip057-pre-gate-test]
             [bitecho.bip059-s0-safety-and-metrics-test]
+            [bitecho.bip059-s1-step-effect-algebra-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
