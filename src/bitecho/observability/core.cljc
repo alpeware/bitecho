@@ -216,6 +216,50 @@
 (def default-network-publish-interval-ms
   "Default publish interval for P-OBS-4 network telemetry digests (60s)."
   60000)
+(def default-max-frozen-ms
+  "Wave 11B: Default maximum allowed time with unchanged `finalized-epoch` before opening a
+   `:finalization-stall` interval (60s), ensuring joint `head == finalized` freezes are detected."
+  60000)
+(def default-daily-rollup-retention-days
+  "Wave 11B: Default number of UTC days retained in per-node `:daily-rollups` (>= 35d for 30d SLA)."
+  35)
+(def ^:const utc-day-ms
+  "Exact duration of a UTC day in milliseconds."
+  86400000)
+
+(defn- pad2
+  [n]
+  (let [v (long n)]
+    (if (< v 10) (str "0" v) (str v))))
+
+(defn- pad4
+  [n]
+  (let [v (long n)]
+    (cond
+      (< v 10) (str "000" v)
+      (< v 100) (str "00" v)
+      (< v 1000) (str "0" v)
+      :else (str v))))
+
+(defn epoch-ms->day-utc
+  "Pure Sans-IO UTC calendar date converter (`epoch-ms -> \"YYYY-MM-DD\"`) using integer
+   civil-from-days arithmetic (identical across JVM & CLJS, zero host timezone/locale drift)."
+  [epoch-ms]
+  (let [ms (max 0 (long (or epoch-ms 0)))
+        z (+ (quot ms utc-day-ms) 719468)
+        era (quot (if (>= z 0) z (- z 146096)) 146097)
+        doe (- z (* era 146097))
+        yoe (quot (+ (- doe (quot doe 1460))
+                     (quot doe 36524)
+                     (- (quot doe 146096)))
+                  365)
+        y (+ yoe (* era 400))
+        doy (- doe (+ (* 365 yoe) (quot yoe 4) (- (quot yoe 100))))
+        mp (quot (+ (* 5 doy) 2) 153)
+        d (+ (- doy (quot (+ (* 153 mp) 2) 5)) 1)
+        m (+ mp (if (< mp 10) 3 -9))
+        yr (+ y (if (<= m 2) 1 0))]
+    (str (pad4 yr) "-" (pad2 m) "-" (pad2 d))))
 
 (defn observability-paths
   "Canonical P-OBS-2 / P-OBS-4 Blob+Pointer paths on the `bitecho.org/observability` subnet."
@@ -529,13 +573,19 @@
 (defn build-telemetry-digest
   "Builds a privacy-preserving P-OBS-4 published telemetry digest (<= 16 KiB).
    Explicitly names BOTH `:head-epoch` and `:finalized-epoch`, computes `:epoch-finality-gap`,
-   includes `:version` / `:bundle-sha256`, and strips any raw client IPs."
+   includes `:version` / `:bundle-sha256` / `:daily-rollups` (<= 35d bounded), and strips raw IPs."
   [{:keys [node-id version bundle-sha256 uptime-ms restart-count restart-causes
            head-epoch finalized-epoch attest-root service-counters defense-counters
-           crash-context-cid downtime-events runtime-summary]}]
+           crash-context-cid downtime-events daily-rollups runtime-summary]}]
   (let [head (long (or head-epoch 0))
         fin (long (or finalized-epoch 0))
         gap (if (and (pos? head) (pos? fin)) (max 0 (- head fin)) 0)
+        clean-rollups (when (seq daily-rollups)
+                        (->> (strip-raw-ip-fields daily-rollups)
+                             (filter #(and (map? %) (string? (:day-utc %))))
+                             (sort-by :day-utc)
+                             (take-last default-daily-rollup-retention-days)
+                             vec))
         base (cond-> {:schema "bitecho-telemetry-digest-v1"
                       :subnet "bitecho.org/observability"
                       :node-id (str (or node-id "unknown"))
@@ -552,13 +602,17 @@
                       :crash-context-cid (when crash-context-cid (str crash-context-cid))
                       :downtime-events (vec (take 64 (strip-raw-ip-fields (or downtime-events []))))}
                version (assoc :version (str version))
-               bundle-sha256 (assoc :bundle-sha256 (str bundle-sha256)))]
+               bundle-sha256 (assoc :bundle-sha256 (str bundle-sha256))
+               (seq clean-rollups) (assoc :daily-rollups clean-rollups))]
     (if (<= (estimate-record-bytes base) default-network-digest-max-bytes)
       base
-      (assoc base
-             :service-counters {:truncated? true}
-             :runtime-summary {:truncated? true}
-             :truncated? true))))
+      (let [t1 (assoc base
+                      :service-counters {:truncated? true}
+                      :runtime-summary {:truncated? true}
+                      :truncated? true)]
+        (if (<= (estimate-record-bytes t1) default-network-digest-max-bytes)
+          t1
+          (assoc t1 :downtime-events (vec (take-last 16 (:downtime-events t1)))))))))
 
 (def deploy-attributable-causes
   "Restart/downtime causes attributable to planned deployments rather than service faults."
@@ -799,10 +853,54 @@
       (subvec v (- (count v) max-n))
       v)))
 
+(defn record-daily-sla-rollup
+  "Wave 11B: Pure bounded UTC-day SLA rollup accumulator matching the locked `Nexus 2325` / 11C
+   contract (`:day-utc`, `:observed-ms`, `:stall-ms`, `:deploy-ms`, `:crash-ms`, `:stall-count`,
+   `:max-stall-ms`, `:first-sample-ms`, `:last-sample-ms`). Retains up to `max-days` (default 35)
+   most recent UTC days sorted ascending by `:day-utc`."
+  [rollups {:keys [now-ms dt-ms stalled? stall-closed-duration-ms restart-cause restart-duration-ms max-days]}]
+  (let [ts (max 0 (long (or now-ms 0)))
+        day (epoch-ms->day-utc ts)
+        cap (max 1 (long (or max-days default-daily-rollup-retention-days)))
+        dt (max 0 (min 120000 (long (or dt-ms 0))))
+        r-dur (max 0 (min utc-day-ms (long (or restart-duration-ms 0))))
+        r-cause (when restart-cause (keyword restart-cause))
+        deploy-add (if (and (pos? r-dur) (contains? deploy-attributable-causes r-cause)) r-dur 0)
+        crash-add (if (and (pos? r-dur) (not (contains? deploy-attributable-causes r-cause))) r-dur 0)
+        stall-add (if stalled? dt 0)
+        closed-dur (when (some? stall-closed-duration-ms) (max 0 (long stall-closed-duration-ms)))
+        by-day (reduce (fn [m r]
+                         (if (and (map? r) (string? (:day-utc r)))
+                           (assoc m (:day-utc r) r)
+                           m))
+                       {}
+                       (or rollups []))
+        prev (get by-day day)
+        first-ms (if prev (min (long (or (:first-sample-ms prev) ts)) ts) ts)
+        last-ms (if prev (max (long (or (:last-sample-ms prev) ts)) ts) ts)
+        obs-ms (min utc-day-ms (+ (long (or (:observed-ms prev) 0)) dt))
+        stall-ms (min utc-day-ms (+ (long (or (:stall-ms prev) 0)) stall-add))
+        deploy-ms (min utc-day-ms (+ (long (or (:deploy-ms prev) 0)) deploy-add))
+        crash-ms (min utc-day-ms (+ (long (or (:crash-ms prev) 0)) crash-add))
+        stall-cnt (+ (long (or (:stall-count prev) 0)) (if (some? closed-dur) 1 0))
+        max-stall (max (long (or (:max-stall-ms prev) 0)) (long (or closed-dur 0)))
+        updated {:day-utc day
+                 :observed-ms obs-ms
+                 :stall-ms stall-ms
+                 :deploy-ms deploy-ms
+                 :crash-ms crash-ms
+                 :stall-count stall-cnt
+                 :max-stall-ms max-stall
+                 :first-sample-ms first-ms
+                 :last-sample-ms last-ms}
+        sorted (vec (sort-by :day-utc (vals (assoc by-day day updated))))]
+    (bounded-tail sorted cap)))
+
 (defn record-startup-event
-  "Pure D39.5 telemetry lifecycle transition on node startup.
+  "Pure D39.5 / Wave 11B telemetry lifecycle transition on node startup.
    Classifies restarts as planned (`:clean-shutdown-cause` or `:planned-deploy`) when a
-   graceful shutdown marker was persisted prior to exit, or `:unplanned-crash` otherwise."
+   graceful shutdown marker was persisted prior to exit, or `:unplanned-crash` otherwise,
+   and preserves/updates bounded 35-day `:daily-rollups` across restarts."
   [prev-ledger {:keys [node-id now-ms]}]
   (let [nid (str (or node-id (:node-id prev-ledger) "unknown"))
         ts (max 0 (long (or now-ms 0)))]
@@ -812,6 +910,7 @@
        :restart-count 0
        :restart-causes []
        :downtime-events []
+       :daily-rollups []
        :last-heartbeat-ms ts
        :clean-shutdown-ms nil
        :clean-shutdown-cause nil
@@ -829,12 +928,18 @@
                 :ended-ms ts
                 :duration-ms dur-ms}
             prev-causes (or (:restart-causes prev-ledger) [])
-            prev-events (or (:downtime-events prev-ledger) [])]
+            prev-events (or (:downtime-events prev-ledger) [])
+            next-rollups (record-daily-sla-rollup (:daily-rollups prev-ledger)
+                                                  {:now-ms ts
+                                                   :dt-ms 0
+                                                   :restart-cause cause
+                                                   :restart-duration-ms dur-ms})]
         {:schema "bitecho-telemetry-lifecycle-v1"
          :node-id nid
          :restart-count (inc (max 0 (long (or (:restart-count prev-ledger) 0))))
          :restart-causes (bounded-tail (conj (vec prev-causes) cause) 16)
          :downtime-events (bounded-tail (conj (vec prev-events) ev) 64)
+         :daily-rollups next-rollups
          :last-heartbeat-ms ts
          :clean-shutdown-ms nil
          :clean-shutdown-cause nil
@@ -855,17 +960,23 @@
            :last-heartbeat-ms ts)))
 
 (defn record-stall-sample
-  "Pure D39.5 / BIP-019 heartbeat & consensus finalization-stall detector.
+  "Pure D39.5 / BIP-019 / Wave 11B heartbeat & consensus finalization-stall detector.
    Opens a `:finalization-stall` interval when `head-epoch - finalized-epoch > max-healthy-lag`
-   (default 10) OR when `:max-frozen-ms` is specified and `finalized-epoch` has not advanced
-   for `>= max-frozen-ms`, and closes it into `:downtime-events` once finalization catches up."
-  [ledger {:keys [node-id now-ms head-epoch finalized-epoch max-healthy-lag max-frozen-ms]}]
+   (default 10) OR when `finalized-epoch` has not advanced for `>= eff-max-frozen-ms`
+   (defaults to `default-max-frozen-ms` = 60s unless caller explicitly passes `:max-frozen-ms nil`),
+   closes it into `:downtime-events` once finalization catches up, and updates bounded 35-day `:daily-rollups`."
+  [ledger {:keys [node-id now-ms head-epoch finalized-epoch max-healthy-lag] :as opts}]
   (let [base (or ledger (record-startup-event nil {:node-id node-id :now-ms now-ms}))
         nid (str (or node-id (:node-id base) "unknown"))
         ts (max 0 (long (or now-ms 0)))
+        prev-hb (long (or (:last-heartbeat-ms base) ts))
+        dt-ms (max 0 (min 120000 (- ts prev-hb)))
         head (long (or head-epoch 0))
         fin (long (or finalized-epoch 0))
         max-lag (max 1 (long (or max-healthy-lag 10)))
+        eff-max-frozen (if (contains? opts :max-frozen-ms)
+                         (:max-frozen-ms opts)
+                         default-max-frozen-ms)
         prev-fin (:last-finalized-epoch base)
         prev-adv-ms (:last-finalized-advanced-ms base)
         fin-advanced? (and (pos? fin) (or (nil? prev-fin) (> fin (long prev-fin))))
@@ -875,28 +986,36 @@
                       (some? prev-adv-ms) (long prev-adv-ms)
                       (pos? fin) ts
                       :else nil)
-        frozen-stalled? (and (some? max-frozen-ms)
+        frozen-stalled? (and (some? eff-max-frozen)
                              (pos? fin)
                              (not fin-advanced?)
                              (some? next-adv-ms)
-                             (>= (- ts (long next-adv-ms)) (long max-frozen-ms)))
+                             (>= (- ts (long next-adv-ms)) (long eff-max-frozen)))
         lag-stalled? (and (pos? head) (pos? fin) (> (- head fin) max-lag))
         stalled? (or lag-stalled? frozen-stalled?)
         active-start (:active-stall-started-ms base)
+        closing? (and (not stalled?) (some? active-start))
+        closed-dur (when closing? (max 0 (- ts (long active-start))))
+        next-rollups (record-daily-sla-rollup (:daily-rollups base)
+                                              {:now-ms ts
+                                               :dt-ms dt-ms
+                                               :stalled? stalled?
+                                               :stall-closed-duration-ms closed-dur})
         base' (assoc base
                      :last-heartbeat-ms ts
                      :last-finalized-epoch next-fin
-                     :last-finalized-advanced-ms next-adv-ms)]
+                     :last-finalized-advanced-ms next-adv-ms
+                     :daily-rollups next-rollups)]
     (cond
       (and stalled? (nil? active-start))
       (assoc base' :active-stall-started-ms ts)
 
-      (and (not stalled?) (some? active-start))
+      closing?
       (let [ev {:node-id nid
                 :cause :finalization-stall
                 :started-ms (long active-start)
                 :ended-ms ts
-                :duration-ms (max 0 (- ts (long active-start)))}]
+                :duration-ms closed-dur}]
         (-> base'
             (assoc :active-stall-started-ms nil)
             (update :downtime-events #(bounded-tail (conj (vec (or % [])) ev) 64))))
@@ -921,10 +1040,144 @@
                       64))
       events)))
 
-(defn prepare-sla-publication
-  "Pure D39.5 rolling SLA report builder (`sla/latest.edn`) over published node digests."
+(defn- compute-window-rollup-sla
+  [digests win-ms now-ts]
+  (let [w-ms (max 1 (long win-ms))
+        win-start (max 0 (- (long now-ts) w-ms))
+        node-summaries
+        (keep (fn [d]
+                (let [rollups (or (:daily-rollups d) [])
+                      slices (keep (fn [r]
+                                     (let [r-start (long (or (:first-sample-ms r) 0))
+                                           r-end (long (or (:last-sample-ms r) r-start))
+                                           r-obs (min utc-day-ms (max 0 (long (or (:observed-ms r) 0))))
+                                           r-stall (min utc-day-ms (max 0 (long (or (:stall-ms r) 0))))
+                                           r-dep (min utc-day-ms (max 0 (long (or (:deploy-ms r) 0))))
+                                           r-crash (min utc-day-ms (max 0 (long (or (:crash-ms r) 0))))
+                                           r-cnt (max 0 (long (or (:stall-count r) 0)))
+                                           r-max (max 0 (long (or (:max-stall-ms r) 0)))
+                                           lo (max r-start win-start)
+                                           hi (min r-end (long now-ts))
+                                           span (max 0 (- r-end r-start))
+                                           ov (max 0 (- hi lo))]
+                                       (cond
+                                         (and (pos? span) (= ov span))
+                                         {:obs r-obs :stall r-stall :deploy r-dep :crash r-crash :cnt r-cnt :max r-max}
+
+                                         (pos? ov)
+                                         (let [frac (min 1.0 (/ (double ov) (double span)))]
+                                           {:obs (long (Math/round (* (double r-obs) frac)))
+                                            :stall (long (Math/round (* (double r-stall) frac)))
+                                            :deploy (long (Math/round (* (double r-dep) frac)))
+                                            :crash (long (Math/round (* (double r-crash) frac)))
+                                            :cnt r-cnt
+                                            :max r-max})
+
+                                         (and (zero? span) (<= win-start r-start (long now-ts)))
+                                         {:obs (min r-obs w-ms) :stall r-stall :deploy r-dep :crash r-crash :cnt r-cnt :max r-max}
+
+                                         :else nil)))
+                                   rollups)]
+                  (when (seq slices)
+                    {:node-id (str (or (:node-id d) "unknown"))
+                     :observed-ms (min w-ms (reduce + 0 (map :obs slices)))
+                     :stall-ms (reduce + 0 (map :stall slices))
+                     :deploy-ms (reduce + 0 (map :deploy slices))
+                     :crash-ms (reduce + 0 (map :crash slices))
+                     :stall-count (reduce + 0 (map :cnt slices))
+                     :max-stall-ms (reduce max 0 (map :max slices))})))
+              digests)
+        n-rollups (count node-summaries)
+        tot-obs (reduce + 0 (map :observed-ms node-summaries))
+        tot-stall (reduce + 0 (map :stall-ms node-summaries))
+        tot-deploy (reduce + 0 (map :deploy-ms node-summaries))
+        tot-crash (reduce + 0 (map :crash-ms node-summaries))
+        tot-unplanned (+ tot-stall tot-crash)
+        expected-ms (* w-ms (max 1 (count digests)))
+        cov (if (and (pos? expected-ms) (pos? tot-obs))
+              (max 0.0 (min 1.0 (/ (double tot-obs) (double expected-ms))))
+              0.0)
+        avail (when (pos? tot-obs)
+                (max 0.0 (min 1.0 (/ (double (max 0 (- tot-obs tot-unplanned)))
+                                     (double tot-obs)))))]
+    {:window-ms w-ms
+     :window-start-ms win-start
+     :computed-at-ms (long now-ts)
+     :observed-ms tot-obs
+     :expected-ms expected-ms
+     :coverage-ratio cov
+     :window-complete? (>= cov 0.95)
+     :availability avail
+     :unplanned-downtime-ms tot-unplanned
+     :stall-ms tot-stall
+     :deploy-ms tot-deploy
+     :crash-ms tot-crash
+     :stall-count (reduce + 0 (map :stall-count node-summaries))
+     :max-stall-ms (reduce max 0 (map :max-stall-ms node-summaries))
+     :nodes-with-rollups n-rollups}))
+
+(defn compute-multi-window-sla
+  "Wave 11B: Pure multi-window (`24h` / `7d` / `30d`) SLA summary over published digests'
+   `:daily-rollups` with honest `:observed-ms` and `:coverage-ratio` (never inventing
+   unobserved history; `:availability` is `nil` when `:observed-ms == 0`)."
+  [digests {:keys [now-ms]}]
+  (let [ts (long (or now-ms 0))
+        d-list (vec (or digests []))]
+    {:computed-at-ms ts
+     :digest-count (count d-list)
+     :windows {:24h (compute-window-rollup-sla d-list utc-day-ms ts)
+               :7d (compute-window-rollup-sla d-list (* 7 utc-day-ms) ts)
+               :30d (compute-window-rollup-sla d-list (* 30 utc-day-ms) ts)}}))
+
+(defn build-telemetry-index
+  "Wave 11B: Builds a compact privacy-preserving `telemetry/index.edn` summary (<= 16 KiB,
+   zero raw IPs) indexing every reporting fleet node's digest path, epochs, version, and
+   retained `:daily-rollups` day count."
+  [digests {:keys [now-ms subnet]}]
+  (let [ts (long (or now-ms 0))
+        sub (str (or subnet "bitecho.org/infra"))
+        entries (->> (or digests [])
+                     (filter map?)
+                     (map (fn [d]
+                            (let [nid (str (or (:node-id d) "unknown"))
+                                  paths (observability-paths nid)
+                                  rollups (or (:daily-rollups d) [])]
+                              (cond-> {:node-id nid
+                                       :digest-path (:digest-path paths)
+                                       :head-epoch (long (or (:head-epoch d) 0))
+                                       :finalized-epoch (long (or (:finalized-epoch d) 0))
+                                       :daily-rollup-days (count rollups)}
+                                (:version d) (assoc :version (str (:version d)))
+                                (:bundle-sha256 d) (assoc :bundle-sha256 (str (:bundle-sha256 d)))))))
+                     (sort-by :node-id)
+                     vec)]
+    (strip-raw-ip-fields
+     {:schema "bitecho-telemetry-index-v1"
+      :subnet sub
+      :computed-at-ms ts
+      :node-count (count entries)
+      :nodes entries})))
+
+(defn prepare-telemetry-index-publication
+  "Wave 11B: Pure builder for `bitecho.org/infra @ telemetry/index.edn` (`<= 16 KiB`, zero raw IPs)."
   [digests opts]
-  (let [sla (compute-six-nines-sla digests opts)
+  (let [idx (build-telemetry-index digests opts)
+        edn-str (pr-str idx)
+        edn-bytes (fressian/utf8->bytes edn-str)]
+    {:subnet (:subnet idx)
+     :path "telemetry/index.edn"
+     :index idx
+     :edn-str edn-str
+     :edn-bytes edn-bytes
+     :byte-size (fressian/count-bytes edn-bytes)}))
+
+(defn prepare-sla-publication
+  "Pure D39.5 / Wave 11B rolling SLA report builder (`sla/latest.edn`) over published node digests,
+   preserving all 24h six-nines sweepline fields and attaching honest `24h`/`7d`/`30d` `:windows`."
+  [digests opts]
+  (let [sla0 (compute-six-nines-sla digests opts)
+        mw (compute-multi-window-sla digests opts)
+        sla (assoc sla0 :windows (:windows mw))
         edn-str (pr-str sla)
         edn-bytes (fressian/utf8->bytes edn-str)]
     {:subnet "bitecho.org/infra"

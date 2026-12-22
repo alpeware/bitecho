@@ -3679,6 +3679,12 @@
         dl-atom (or (:datalog-conn-atom rt) (root-key-cursor :datalog-conn))
         base-cfg (or (:config rt) {})
         eff-config (cond-> base-cfg
+                     (empty? (:trusted-dac-anchors base-cfg))
+                     (assoc :trusted-dac-anchors
+                            (into (transport-rpc/resolve-trusted-dac-anchors base-cfg (subnet-st-fn))
+                                  [core-infra/k-node1-validator-pubkey
+                                   core-infra/k-node2-validator-pubkey
+                                   core-infra/k-node3-validator-pubkey]))
                      (some? (:paid-reads-enabled? rt))
                      (assoc :paid-reads-enabled? (boolean (:paid-reads-enabled? rt)))
                      (and (nil? (:datalog-ech-cost-opts base-cfg)) (:datalog-ech-cost-opts rt))
@@ -6324,10 +6330,11 @@
         (catch :default _ nil)))))
 
 (defn- start-validator-telemetry-publisher!
-  "P-OBS-4 / D38.1 / D39.5 / D39.6: Periodically publishes signed privacy-preserving
+  "P-OBS-4 / D38.1 / D39.5 / D39.6 / Wave 11B: Periodically publishes signed privacy-preserving
    `telemetry/<node-id>/digest.edn` blobs & pointers from standalone validator nodes
-   (`node1..node3`) with real restart/stall downtime tracking, peer-conn diagnostics,
-   and all 6 priority operational metrics."
+   (`node1..node3`) via signed Storage RPC (`POST /relay/v1/send` `:blob-put-chunk` + `:pointer-put`),
+   with 10s in-memory `:max-frozen-ms` stall sampling, bounded 35-day `:daily-rollups`,
+   peer-conn diagnostics, and all 6 priority operational metrics."
   [node-id identity state-atom peer-conns state-dir]
   (start-event-loop-lag-sampler!)
   (let [started-ms (.now js/Date)
@@ -6335,8 +6342,45 @@
         auth-pub (:pubkey-hex identity)
         auth-priv (:privkey-bytes identity)
         targets ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org"]
-        pub-atom (atom {:seq 0 :prev-rates nil})
+        pub-atom (atom {:seq 0 :prev-rates nil :voucher-state {}})
         ledger-atom (atom (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
+        sample-stall-10s!
+        (fn []
+          (try
+            (let [now-ms (.now js/Date)
+                  st @state-atom
+                  head-ep (long (or (:epoch st) 0))
+                  fin-ep (long (or (:last-executed-finalized-epoch st) 0))
+                  prev-active? (some? (:active-stall-started-ms @ledger-atom))
+                  ledger (swap! ledger-atom obs/record-stall-sample
+                                {:node-id nid
+                                 :now-ms now-ms
+                                 :head-epoch head-ep
+                                 :finalized-epoch fin-ep
+                                 :max-frozen-ms obs/default-max-frozen-ms})
+                  next-active? (some? (:active-stall-started-ms ledger))]
+              ;; Flush disk strictly on stall state transition (or 60s publish tick) to avoid 10s I/O churn
+              (when (not= prev-active? next-active?)
+                (persist-telemetry-lifecycle-async! state-dir nid ledger)))
+            (catch :default _ nil)))
+        mint-rpc-voucher!
+        (fn [op fin-ep head-ep now-ms req-id]
+          (let [day-tag (obs/epoch-ms->day-utc now-ms)
+                v-st (assoc (:voucher-state @pub-atom)
+                            :epoch head-ep
+                            :finalized-epoch fin-ep)
+                res (transport-rpc/ensure-self-signed-storage-voucher
+                     v-st
+                     {:op op
+                      :pubkey-hex auth-pub
+                      :privkey-bytes auth-priv
+                      :current-epoch fin-ep
+                      :req-id req-id
+                      :dac-id-prefix (str "vdac-val-telemetry-" nid "-" day-tag)})]
+            (when (:ok? res)
+              (when (:provisioned? res)
+                (swap! pub-atom assoc :voucher-state (:state res)))
+              (:voucher res))))
         publish-once!
         (fn []
           (when (and auth-pub auth-priv)
@@ -6364,7 +6408,8 @@
                                   {:node-id nid
                                    :now-ms now-ms
                                    :head-epoch head-ep
-                                   :finalized-epoch fin-ep})
+                                   :finalized-epoch fin-ep
+                                   :max-frozen-ms obs/default-max-frozen-ms})
                     _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
                     pub (obs/prepare-telemetry-publication
                          {:node-id nid
@@ -6374,6 +6419,7 @@
                           :restart-count (:restart-count ledger)
                           :restart-causes (:restart-causes ledger)
                           :downtime-events (obs/effective-downtime-events ledger now-ms)
+                          :daily-rollups (:daily-rollups ledger)
                           :head-epoch head-ep
                           :finalized-epoch fin-ep
                           :runtime-summary {:rss-bytes (.-rss mem)
@@ -6417,26 +6463,43 @@
                                     :node-id nid
                                     :path (:path pub)})
                   (let [ptr (:pointer ptr-res)
-                        blob-buf (u8->buf (:blob/bytes blob))
-                        ptr-buf (.from js/Buffer (pr-str ptr) "utf8")
-                        try-host! (fn try-host! [idx]
-                                    (if (>= idx (count targets))
-                                      (log-diagnostic! {:effect :diagnose
-                                                        :reason :telemetry-digest-publish-failed
-                                                        :node-id nid
-                                                        :path (:path pub)})
-                                      (let [h (nth targets idx)
-                                            blob-auth (core-infra/sign-http-blob-auth auth-priv auth-pub (:blob/cid blob) now-ms {:epoch fin-ep})]
-                                        (post-https-artifact!
-                                         h "/artifact/v1/blob" "application/edn" blob-buf blob-auth
-                                         (fn [ok1 _]
-                                           (if-not ok1
-                                             (try-host! (inc idx))
-                                             (post-https-artifact!
-                                              h "/artifact/v1/pointer" "application/edn" ptr-buf
-                                              (fn [ok2 _]
-                                                (when-not ok2
-                                                  (try-host! (inc idx)))))))))))]
+                        try-host!
+                        (fn try-host! [idx]
+                          (if (>= idx (count targets))
+                            (log-diagnostic! {:effect :diagnose
+                                              :reason :telemetry-digest-publish-failed
+                                              :node-id nid
+                                              :path (:path pub)})
+                            (let [h (nth targets idx)
+                                  blob-req-id (str "val-tel-blob-" nid "-" next-seq "-" idx)
+                                  ptr-req-id (str "val-tel-ptr-" nid "-" next-seq "-" idx)
+                                  b-voucher (mint-rpc-voucher! :blob-put-chunk fin-ep head-ep now-ms blob-req-id)
+                                  p-voucher (mint-rpc-voucher! :pointer-put fin-ep head-ep now-ms ptr-req-id)
+                                  b-req (transport-rpc/make-rpc-req
+                                         blob-req-id :blob-put-chunk
+                                         {:cid (:blob/cid blob)
+                                          :bytes (:blob/bytes blob)
+                                          :media-type "application/edn"
+                                          :subnet "bitecho.org/infra"}
+                                         b-voucher)
+                                  p-req (transport-rpc/make-rpc-req
+                                         ptr-req-id :pointer-put
+                                         {:pointer ptr
+                                          :subnet-id "bitecho.org/infra"
+                                          :path (:path pub)}
+                                         p-voucher)
+                                  b-wire (u8->buf (fressian/encode-wire (core-mesh/wrap-agent-event b-req auth-pub auth-priv)))
+                                  p-wire (u8->buf (fressian/encode-wire (core-mesh/wrap-agent-event p-req auth-pub auth-priv)))]
+                              (post-https-artifact!
+                               h "/relay/v1/send" "application/octet-stream" b-wire nil
+                               (fn [ok1 _]
+                                 (if-not ok1
+                                   (try-host! (inc idx))
+                                   (post-https-artifact!
+                                    h "/relay/v1/send" "application/octet-stream" p-wire nil
+                                    (fn [ok2 _]
+                                      (when-not ok2
+                                        (try-host! (inc idx)))))))))))]
                     (try-host! 0))))
               (catch :default e
                 (log-diagnostic! {:effect :diagnose
@@ -6444,9 +6507,11 @@
                                   :node-id nid
                                   :detail (.-message e)})))))
         t0 (js/setTimeout publish-once! 15000)
+        iv-sample (js/setInterval sample-stall-10s! 10000)
         iv (js/setInterval publish-once! 60000)]
     (fn []
       (js/clearTimeout t0)
+      (js/clearInterval iv-sample)
       (js/clearInterval iv)
       (persist-telemetry-shutdown-marker! state-dir nid ledger-atom))))
 
@@ -7331,8 +7396,9 @@
 ;; =============================================================================
 
 (defn- collect-published-telemetry-digests
-  "Reads all replicated `telemetry/*/digest.edn` blobs from the local infra subnet instance."
-  [inst]
+  "Reads all replicated `telemetry/*/digest.edn` blobs from the local infra subnet instance,
+   resolving cold on-disk blobs via `resolve-cid-blob!` when not resident in hot memory."
+  [rt inst now-ms]
   (let [pointers (get-in inst [:data :pointers] {})
         blobs (get-in inst [:data :blobs :entries] {})]
     (reduce-kv
@@ -7340,29 +7406,57 @@
        (if (and (string? path)
                 (str/starts-with? path "telemetry/")
                 (str/ends-with? path "/digest.edn"))
-         (if-let [blob (get blobs (:pointer/target ptr))]
-           (let [bs (or (:bytes blob) (:blob/bytes blob))
-                 parsed (try
-                          (when bs
-                            (edn/read-string (fressian/bytes->utf8 bs)))
-                          (catch :default _ nil))]
-             (if (map? parsed) (conj acc parsed) acc))
-           acc)
+         (let [cid (:pointer/target ptr)
+               hot-blob (get blobs cid)
+               bs (or (:bytes hot-blob)
+                      (:blob/bytes hot-blob)
+                      (when (and rt cid)
+                        (let [r (resolve-cid-blob! rt cid now-ms)]
+                          (when (:ok? r)
+                            (or (get-in r [:blob :blob/bytes])
+                                (get-in r [:blob :bytes]))))))]
+           (if bs
+             (let [parsed (try
+                            (edn/read-string (fressian/bytes->utf8 bs))
+                            (catch :default _ nil))]
+               (if (map? parsed) (conj acc parsed) acc))
+             acc))
          acc))
      []
      pointers)))
 
 (defn- start-infra-telemetry-publisher!
-  "P-OBS-4 / D38.1 / D39.5 / D39.6: Periodically publishes signed privacy-preserving
-   `telemetry/<node-id>/digest.edn` AND rolling `sla/latest.edn` reports from infra nodes
-   (`ns1..ns3`) directly into the local subnet instance."
+  "P-OBS-4 / D38.1 / D39.5 / D39.6 / Wave 11B: Periodically publishes signed privacy-preserving
+   `telemetry/<node-id>/digest.edn`, `telemetry/index.edn`, AND rolling multi-window (`24h`/`7d`/`30d`)
+   `sla/latest.edn` reports from infra nodes (`ns1..ns3`), with 10s in-memory `:max-frozen-ms` stall
+   sampling and bounded 35-day `:daily-rollups`."
   [node-id rt waiters-atom]
   (start-event-loop-lag-sampler!)
   (let [started-ms (.now js/Date)
         nid (if (keyword? node-id) (name node-id) (str node-id))
         state-dir (:state-dir rt)
-        pub-atom (atom {:seq 0 :sla-seq 0 :prev-rates nil})
+        pub-atom (atom {:seq 0 :sla-seq 0 :idx-seq 0 :prev-rates nil})
         ledger-atom (atom (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
+        sample-stall-10s!
+        (fn []
+          (try
+            (let [now-ms (.now js/Date)
+                  inst @(:subnet-atom rt)
+                  vnode (:validator-node rt)
+                  vst (when-let [sa (:state-atom vnode)] @sa)
+                  head-ep (long (or (:epoch vst) (:epoch inst) 0))
+                  fin-ep (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
+                  prev-active? (some? (:active-stall-started-ms @ledger-atom))
+                  ledger (swap! ledger-atom obs/record-stall-sample
+                                {:node-id nid
+                                 :now-ms now-ms
+                                 :head-epoch head-ep
+                                 :finalized-epoch fin-ep
+                                 :max-frozen-ms obs/default-max-frozen-ms})
+                  next-active? (some? (:active-stall-started-ms ledger))]
+              (when (not= prev-active? next-active?)
+                (persist-telemetry-lifecycle-async! state-dir nid ledger)))
+            (catch :default _ nil)))
         publish-once!
         (fn []
           (let [auth-pub (:default-sender rt)
@@ -7402,7 +7496,8 @@
                                     {:node-id nid
                                      :now-ms now-ms
                                      :head-epoch head-ep
-                                     :finalized-epoch fin-ep})
+                                     :finalized-epoch fin-ep
+                                     :max-frozen-ms obs/default-max-frozen-ms})
                       _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
                       pub (obs/prepare-telemetry-publication
                            {:node-id nid
@@ -7412,6 +7507,7 @@
                             :restart-count (:restart-count ledger)
                             :restart-causes (:restart-causes ledger)
                             :downtime-events (obs/effective-downtime-events ledger now-ms)
+                            :daily-rollups (:daily-rollups ledger)
                             :head-epoch head-ep
                             :finalized-epoch fin-ep
                             :runtime-summary {:rss-bytes (.-rss mem)
@@ -7462,47 +7558,65 @@
                                                :reason :telemetry-digest-publish-rejected
                                                :error (:error res)
                                                :path (:path pub)})))))
-                  ;; Publish rolling 24h six-nines SLA rollup (`sla/latest.edn`)
+                  ;; Publish cluster-wide `sla/latest.edn` (24h/7d/30d) + `telemetry/index.edn`
+                  ;; from the current infra leader (replicated 3/3 via submit-subnet-event!)
                   (let [fresh-inst @(:subnet-atom rt)
-                        digests (collect-published-telemetry-digests fresh-inst)]
+                        leader-id (get-in fresh-inst [:leader-election :leader-id])
+                        publish-cluster-rollups? (or (nil? leader-id)
+                                                     (= (if (keyword? leader-id) (name leader-id) (str leader-id)) nid))
+                        digests (when publish-cluster-rollups?
+                                  (collect-published-telemetry-digests rt fresh-inst now-ms))]
                     (when (seq digests)
-                      (let [sla-pub (obs/prepare-sla-publication digests {:window-ms 86400000 :now-ms now-ms})
-                            sla-existing (get-in fresh-inst [:data :pointers [(str sid) (:path sla-pub)]])
-                            prev-sla-seq (long (or (:pointer/seq sla-existing) 0))
-                            next-sla-seq (:sla-seq (swap! pub-atom update :sla-seq (fn [prev] (max (inc (long prev)) (inc prev-sla-seq) (quot now-ms 1000)))))
-                            sla-blob (data/make-blob (:edn-bytes sla-pub) "application/edn")
-                            sla-ptr-res (rc/sign-record-pointer
-                                         auth-priv
-                                         {:pointer/authority auth-pub
-                                          :pointer/subnet (str sid)
-                                          :pointer/path (:path sla-pub)
-                                          :pointer/seq next-sla-seq
-                                          :pointer/target (:blob/cid sla-blob)
-                                          :pointer/proof {:proof/type :self}})]
-                        (if-not (:ok? sla-ptr-res)
-                          (apply-shell-event! (:shell-atom rt)
-                                              {:type :diagnose
-                                               :reason :sla-report-publish-rejected
-                                               :error (:error sla-ptr-res)
-                                               :path (:path sla-pub)})
-                          (let [sla-ptr (:pointer sla-ptr-res)]
-                            (submit-subnet-event! rt {:type :put-blob :blob sla-blob :sender auth-pub :now-ms now-ms})
-                            (let [sla-res (submit-subnet-event! rt {:type :publish-pointer :pointer sla-ptr :sender auth-pub :now-ms now-ms})]
-                              (when-not (:applied? sla-res)
-                                (apply-shell-event! (:shell-atom rt)
-                                                    {:type :diagnose
-                                                     :reason :sla-report-publish-rejected
-                                                     :error (:error sla-res)
-                                                     :path (:path sla-pub)})))))))))
+                      (let [publish-cluster-artifact!
+                            (fn [art-pub seq-key diag-reason]
+                              (let [art-existing (get-in fresh-inst [:data :pointers [(str sid) (:path art-pub)]])
+                                    prev-seq (long (or (:pointer/seq art-existing) 0))
+                                    next-s (get (swap! pub-atom update seq-key
+                                                       (fn [prev] (max (inc (long (or prev 0))) (inc prev-seq) (quot now-ms 1000))))
+                                                seq-key)
+                                    art-blob (data/make-blob (:edn-bytes art-pub) "application/edn")
+                                    art-ptr-res (rc/sign-record-pointer
+                                                 auth-priv
+                                                 {:pointer/authority auth-pub
+                                                  :pointer/subnet (str sid)
+                                                  :pointer/path (:path art-pub)
+                                                  :pointer/seq next-s
+                                                  :pointer/target (:blob/cid art-blob)
+                                                  :pointer/proof {:proof/type :self}})]
+                                (if-not (:ok? art-ptr-res)
+                                  (apply-shell-event! (:shell-atom rt)
+                                                      {:type :diagnose
+                                                       :reason diag-reason
+                                                       :error (:error art-ptr-res)
+                                                       :path (:path art-pub)})
+                                  (let [art-ptr (:pointer art-ptr-res)]
+                                    (submit-subnet-event! rt {:type :put-blob :blob art-blob :sender auth-pub :now-ms now-ms})
+                                    (let [art-res (submit-subnet-event! rt {:type :publish-pointer :pointer art-ptr :sender auth-pub :now-ms now-ms})]
+                                      (when-not (:applied? art-res)
+                                        (apply-shell-event! (:shell-atom rt)
+                                                            {:type :diagnose
+                                                             :reason diag-reason
+                                                             :error (:error art-res)
+                                                             :path (:path art-pub)})))))))]
+                        (publish-cluster-artifact!
+                         (obs/prepare-sla-publication digests {:window-ms 86400000 :now-ms now-ms})
+                         :sla-seq
+                         :sla-report-publish-rejected)
+                        (publish-cluster-artifact!
+                         (obs/prepare-telemetry-index-publication digests {:now-ms now-ms :subnet (str sid)})
+                         :idx-seq
+                         :telemetry-index-publish-rejected)))))
                 (catch :default e
                   (apply-shell-event! (:shell-atom rt)
                                       {:type :diagnose
                                        :reason :telemetry-digest-build-failed
                                        :detail (.-message e)}))))))
         t0 (js/setTimeout publish-once! 10000)
+        iv-sample (js/setInterval sample-stall-10s! 10000)
         iv (js/setInterval publish-once! 60000)]
     (fn []
       (js/clearTimeout t0)
+      (js/clearInterval iv-sample)
       (js/clearInterval iv)
       (persist-telemetry-shutdown-marker! state-dir nid ledger-atom))))
 
