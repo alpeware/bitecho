@@ -363,7 +363,53 @@
                 :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
                 :log (edn/read-string (String. ^bytes bs "UTF-8"))}))))))))
 
-(defn- parse-args
+(defn- parse-nat-long-flag
+  [flag v]
+  (when (or (nil? v) (not (string? v)) (str/blank? v))
+    (throw (ex-info (str "Missing value for flag " flag) {:flag flag :reason :missing-flag-value})))
+  (let [n (try
+            (Long/parseLong (str/trim v))
+            (catch NumberFormatException _
+              (throw (ex-info (str "Expected non-negative integer for " flag ": " v)
+                              {:flag flag :value v :reason :invalid-flag-value}))))]
+    (when (neg? n)
+      (throw (ex-info (str "Expected non-negative integer for " flag ": " v)
+                      {:flag flag :value v :reason :invalid-flag-value})))
+    n))
+
+(defn- parse-prev-marker-epochs-flag
+  [v]
+  (when (or (nil? v) (not (string? v)) (str/blank? v))
+    (throw (ex-info "Missing value for flag --prev-marker-epochs"
+                    {:flag "--prev-marker-epochs" :reason :missing-flag-value})))
+  (let [parsed (try
+                 (edn/read-string v)
+                 (catch Throwable t
+                   (throw (ex-info (str "Malformed EDN for --prev-marker-epochs: " (.getMessage t))
+                                   {:flag "--prev-marker-epochs" :value v :reason :invalid-flag-value}))))]
+    (when-not (map? parsed)
+      (throw (ex-info "Expected EDN map for --prev-marker-epochs"
+                      {:flag "--prev-marker-epochs" :value v :reason :invalid-flag-value})))
+    (into (sorted-map)
+          (map (fn [[actor ep]]
+                 (when-not (and (or (keyword? actor) (and (string? actor) (not (str/blank? actor))))
+                                (integer? ep)
+                                (>= (long ep) 1))
+                   (throw (ex-info "Invalid entry in --prev-marker-epochs (expected {actor pos-int})"
+                                   {:flag "--prev-marker-epochs" :actor actor :epoch ep :reason :invalid-flag-value})))
+                 [(tracker/normalize-owner actor) (long ep)]))
+          parsed)))
+
+(defn- require-flag-value
+  [flag v]
+  (when (nil? v)
+    (throw (ex-info (str "Missing value for flag " flag) {:flag flag :reason :missing-flag-value})))
+  v)
+
+(defn parse-args
+  "Parses CLI arguments for `bitecho.shell.tracker-fold/-main` (fail-closed on unknown,
+   missing, or malformed values, including S5b-3 `--finalized-epoch`, `--max-chain-epoch`,
+   and `--prev-marker-epochs`)."
   [args]
   (loop [xs args
          opts {:relay-url "https://ns1.bitecho.org"
@@ -376,16 +422,19 @@
       opts
       (let [[k v & more] xs]
         (case k
-          "--relay-url" (recur more (assoc opts :relay-url v))
-          "--subnet" (recur more (assoc opts :subnet v))
-          "--steward" (recur more (assoc opts :steward (keyword v)))
-          "--out-edn" (recur more (assoc opts :out-edn v))
-          "--out-md" (recur more (assoc opts :out-md v))
-          "--query" (recur more (assoc opts :query v))
-          "--state-dir" (recur more (assoc opts :state-dir v))
-          "--keystore-passphrase-file" (recur more (assoc opts :keystore-passphrase-file v))
-          "--bundle" (recur more (assoc opts :bundle v))
-          "--burn" (recur more (assoc opts :burn (Long/parseLong v)))
+          "--relay-url" (recur more (assoc opts :relay-url (require-flag-value k v)))
+          "--subnet" (recur more (assoc opts :subnet (require-flag-value k v)))
+          "--steward" (recur more (assoc opts :steward (keyword (require-flag-value k v))))
+          "--out-edn" (recur more (assoc opts :out-edn (require-flag-value k v)))
+          "--out-md" (recur more (assoc opts :out-md (require-flag-value k v)))
+          "--query" (recur more (assoc opts :query (require-flag-value k v)))
+          "--state-dir" (recur more (assoc opts :state-dir (require-flag-value k v)))
+          "--keystore-passphrase-file" (recur more (assoc opts :keystore-passphrase-file (require-flag-value k v)))
+          "--bundle" (recur more (assoc opts :bundle (require-flag-value k v)))
+          "--burn" (recur more (assoc opts :burn (parse-nat-long-flag k v)))
+          "--finalized-epoch" (recur more (assoc opts :finalized-epoch (parse-nat-long-flag k v)))
+          "--max-chain-epoch" (recur more (assoc opts :max-chain-epoch (parse-nat-long-flag k v)))
+          "--prev-marker-epochs" (recur more (assoc opts :prev-marker-epochs (parse-prev-marker-epochs-flag v)))
           "--dry-run" (recur (rest xs) (assoc opts :dry-run? true :publish? false))
           "--publish" (recur (rest xs) (assoc opts :publish? true :dry-run? false))
           (throw (ex-info (str "Unknown flag: " k) {:flag k})))))))
@@ -455,6 +504,7 @@
                                  (pr-str (:diagnostics built)))
                             {:diagnostics (:diagnostics built)})))
         warnings (filterv #(= :warning (:severity %)) (:diagnostics built))
+        mixed-era? (boolean (some #(= :tracker-mixed-era-fold (:reason %)) warnings))
         _ (doseq [w warnings]
             (binding [*out* *err*]
               (println "WARN tracker-fold:" (pr-str w))))
@@ -478,6 +528,7 @@
                       :awaiting-count (count (get-in snap [:next-queue :awaiting-simon-go]))
                       :diagnostics-count (count (:diagnostics built))
                       :warning-count (count warnings)
+                      :mixed-era? mixed-era?
                       :optional-absent-actors (vec (sort-by name absent-actors))
                       :actor-log-cids actor-cids}))
     (when-let [q-str (:query opts)]

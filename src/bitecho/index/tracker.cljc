@@ -371,28 +371,244 @@
    (str/lower-case (str/trim (str (:grandfathered-digest marker))))
    (long (:seq-start marker))])
 
+(defn- coerce-key-bytes
+  [k]
+  (cond
+    (fressian/bytes? k) k
+    (and (string? k) (not (str/blank? k))) (fressian/hex->bytes (str/lower-case (str/trim k)))
+    :else nil))
+
 (defn sign-epoch-marker
-  "Pure helper (for Phase B `S5b` and tests; Phase A writers do NOT emit markers yet) that
-   constructs and Ed25519-signs a `bitecho/tracker-epoch-marker-v1` freezing `pre-events`."
-  [privkey {:keys [actor authority marker-epoch cutover-ts-ms cutover-chain-epoch seq-start]
-            :or {marker-epoch 1 seq-start 1}} pre-events]
-  (let [norm-actor (normalize-owner actor)
-        norm-auth (str/lower-case (str/trim (str authority)))
-        pre-vec (vec (or pre-events []))
-        digest (compute-grandfathered-digest norm-actor pre-vec)
-        base {:schema epoch-marker-schema
-              :actor norm-actor
-              :authority norm-auth
-              :marker-epoch (long marker-epoch)
-              :cutover-ts-ms (long cutover-ts-ms)
-              :cutover-chain-epoch (long cutover-chain-epoch)
-              :grandfathered-count (count pre-vec)
-              :grandfathered-digest digest
-              :seq-start (long seq-start)
-              :sig-alg :ed25519}
-        sig-bytes (crypto/sign-canonical privkey (canonical-epoch-marker-signing-payload base))
-        sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (fressian/bytes->hex sig-bytes)))]
-    (assoc base :sig sig-hex)))
+  "Pure helper (`BIP-059 S5b-3`) that constructs and signs a `bitecho/tracker-epoch-marker-v1`
+   freezing `pre-events`.
+   Supports:
+   - 3-arity `[privkey opts pre-events]`: Ed25519 (100% backwards-compatible with Phase A tests).
+   - 4-arity `[signer-or-privkey opts pre-events sign-opts]`: `:sig-alg` in `#{:ed25519 :mldsa65 :hybrid-ed25519-mldsa65}`.
+     - `:mldsa65`: `signer-or-privkey` map `{:signer-pk :signer-sk}` (or `{:public :private}` / `{:mldsa65-pk :mldsa65-sk}`);
+       signs via `principal/sign-principal-proof` with `:context :pointer` and attaches `:principal-proof`.
+       If `:authority` is omitted, derives the canonical `echp1` principal-id; if provided, verifies exact match.
+     - `:hybrid-ed25519-mldsa65`: `signer-or-privkey` map `{:ed25519-sk :mldsa65-pk :mldsa65-sk}`;
+       requires Ed25519 `:authority` and emits `:sig`, `:mldsa65-pk`, `:mldsa65-sig`, and `:mldsa65-pk-sig`
+       matching `verify-epoch-marker-signature` bit-for-bit."
+  ([privkey opts pre-events]
+   (sign-epoch-marker privkey opts pre-events {}))
+  ([signer-or-privkey
+    {:keys [actor authority marker-epoch cutover-ts-ms cutover-chain-epoch seq-start sig-alg]
+     :or {marker-epoch 1 seq-start 1}}
+    pre-events
+    {:keys [dsa-provider]}]
+   (let [norm-actor (normalize-owner actor)
+         eff-alg (or sig-alg
+                     (when (map? signer-or-privkey) (:sig-alg signer-or-privkey))
+                     :ed25519)
+         pre-vec (vec (or pre-events []))
+         digest (compute-grandfathered-digest norm-actor pre-vec)
+         provider (or dsa-provider (pqc/default-mldsa65-provider))]
+     (case eff-alg
+       :ed25519
+       (let [norm-auth (str/lower-case (str/trim (str authority)))
+             sk (if (map? signer-or-privkey)
+                  (or (:ed25519-sk signer-or-privkey) (:signer-sk signer-or-privkey) (:private signer-or-privkey))
+                  signer-or-privkey)
+             base {:schema epoch-marker-schema
+                   :actor norm-actor
+                   :authority norm-auth
+                   :marker-epoch (long marker-epoch)
+                   :cutover-ts-ms (long cutover-ts-ms)
+                   :cutover-chain-epoch (long cutover-chain-epoch)
+                   :grandfathered-count (count pre-vec)
+                   :grandfathered-digest digest
+                   :seq-start (long seq-start)
+                   :sig-alg :ed25519}
+             sig-bytes (crypto/sign-canonical sk (canonical-epoch-marker-signing-payload base))
+             sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (fressian/bytes->hex sig-bytes)))]
+         (assoc base :sig sig-hex))
+
+       :mldsa65
+       (let [dsa-pk (when (map? signer-or-privkey)
+                      (coerce-key-bytes (or (:mldsa65-pk signer-or-privkey)
+                                            (:signer-pk signer-or-privkey)
+                                            (:public-key signer-or-privkey)
+                                            (:public signer-or-privkey))))
+             dsa-sk (when (map? signer-or-privkey)
+                      (coerce-key-bytes (or (:mldsa65-sk signer-or-privkey)
+                                            (:signer-sk signer-or-privkey)
+                                            (:private-key signer-or-privkey)
+                                            (:private signer-or-privkey))))
+             _ (when-not (and dsa-pk dsa-sk)
+                 (throw (ex-info "ML-DSA-65 epoch marker requires :signer-pk/:signer-sk bytes"
+                                 {:reason :pqc-dsa-invalid-key :actor norm-actor})))
+             pid-res (principal/derive-principal-id :mldsa65 dsa-pk)
+             _ (when-not (:ok? pid-res)
+                 (throw (ex-info "Failed to derive ML-DSA-65 principal-id for epoch marker" pid-res)))
+             derived-auth (str/lower-case (:principal-id pid-res))
+             norm-auth (if (and (string? authority) (not (str/blank? authority)))
+                         (str/lower-case (str/trim authority))
+                         derived-auth)
+             _ (when-not (= norm-auth derived-auth)
+                 (throw (ex-info "ML-DSA-65 epoch marker :authority does not match signing key"
+                                 {:reason :tracker-epoch-marker-authority-mismatch
+                                  :expected derived-auth :actual norm-auth})))
+             base {:schema epoch-marker-schema
+                   :actor norm-actor
+                   :authority norm-auth
+                   :marker-epoch (long marker-epoch)
+                   :cutover-ts-ms (long cutover-ts-ms)
+                   :cutover-chain-epoch (long cutover-chain-epoch)
+                   :grandfathered-count (count pre-vec)
+                   :grandfathered-digest digest
+                   :seq-start (long seq-start)
+                   :sig-alg :mldsa65}
+             payload-bytes (crypto/canonical-signing-bytes (canonical-epoch-marker-signing-payload base))
+             p-res (principal/sign-principal-proof
+                    {:signer-alg :mldsa65
+                     :signer-pk dsa-pk
+                     :signer-sk dsa-sk
+                     :context :pointer}
+                    payload-bytes
+                    provider)]
+         (when-not (:ok? p-res)
+           (throw (ex-info "ML-DSA-65 epoch marker signing failed" p-res)))
+         (let [to-hex (fn [x]
+                        (cond
+                          (fressian/bytes? x) (str/lower-case (fressian/bytes->hex x))
+                          (string? x) (str/lower-case (str/trim x))
+                          :else x))
+               norm-proof (-> (:proof p-res)
+                              (update :signer-pk to-hex)
+                              (update :sig to-hex))]
+           (assoc base :principal-proof norm-proof)))
+
+       :hybrid-ed25519-mldsa65
+       (let [norm-auth (str/lower-case (str/trim (str authority)))
+             norm-auth64 (kp/normalize-pubkey-hex norm-auth)
+             ed-sk (when (map? signer-or-privkey)
+                     (or (:ed25519-sk signer-or-privkey) (:private signer-or-privkey)))
+             dsa-pk (when (map? signer-or-privkey)
+                      (coerce-key-bytes (or (:mldsa65-pk signer-or-privkey)
+                                            (:signer-pk signer-or-privkey)
+                                            (:public-key signer-or-privkey))))
+             dsa-sk (when (map? signer-or-privkey)
+                      (coerce-key-bytes (or (:mldsa65-sk signer-or-privkey)
+                                            (:signer-sk signer-or-privkey)
+                                            (:private-key signer-or-privkey))))
+             _ (when-not (and norm-auth64 ed-sk dsa-pk dsa-sk)
+                 (throw (ex-info "Hybrid epoch marker requires Ed25519 :authority, :ed25519-sk, :mldsa65-pk, and :mldsa65-sk"
+                                 {:reason :pqc-dsa-invalid-key :actor norm-actor})))
+             base {:schema epoch-marker-schema
+                   :actor norm-actor
+                   :authority norm-auth
+                   :marker-epoch (long marker-epoch)
+                   :cutover-ts-ms (long cutover-ts-ms)
+                   :cutover-chain-epoch (long cutover-chain-epoch)
+                   :grandfathered-count (count pre-vec)
+                   :grandfathered-digest digest
+                   :seq-start (long seq-start)
+                   :sig-alg :hybrid-ed25519-mldsa65}
+             payload (canonical-epoch-marker-signing-payload base)
+             payload-bytes (crypto/canonical-signing-bytes payload)
+             ed-sig-raw (crypto/sign-canonical ed-sk payload)
+             ed-sig-hex (str/lower-case (if (string? ed-sig-raw) ed-sig-raw (fressian/bytes->hex ed-sig-raw)))
+             dsa-pk-hex (str/lower-case (fressian/bytes->hex dsa-pk))
+             bind-sig-raw (crypto/sign ed-sk (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex))
+             bind-sig-hex (str/lower-case (if (string? bind-sig-raw) bind-sig-raw (fressian/bytes->hex bind-sig-raw)))
+             dsa-res (pqc/mldsa65-sign provider dsa-sk payload-bytes)]
+         (when-not (:ok? dsa-res)
+           (throw (ex-info "Hybrid ML-DSA-65 epoch marker signing failed" dsa-res)))
+         (assoc base
+                :sig ed-sig-hex
+                :mldsa65-pk dsa-pk-hex
+                :mldsa65-sig (str/lower-case (fressian/bytes->hex (:signature dsa-res)))
+                :mldsa65-pk-sig bind-sig-hex))
+
+       (throw (ex-info (str "Unsupported epoch marker :sig-alg: " eff-alg)
+                       {:reason :unsupported-epoch-marker-sig-alg :sig-alg eff-alg}))))))
+
+(defn mint-actor-epoch-marker
+  "Pure cutover helper (`BIP-059 S5b-3`) for all 5 seats to attach a signed
+   `bitecho/tracker-epoch-marker-v1` to an Era-0 actor log WITHOUT mutating any Era-0 event.
+   Fails closed returning `{:ok? false :error <kw> :diagnose {...}}` on malformed log,
+   non-integer Era-0 `:ts-ms`, backdated `:cutover-ts-ms`, future `:cutover-chain-epoch`,
+   or existing `:event-seq` events (unless `:allow-existing-post? true`)."
+  ([log signer-or-privkey opts]
+   (mint-actor-epoch-marker log signer-or-privkey opts {}))
+  ([log signer-or-privkey
+    {:keys [actor authority marker-epoch cutover-ts-ms cutover-chain-epoch seq-start sig-alg
+            finalized-epoch max-chain-epoch max-chain-epoch-skew allow-existing-post?]
+     :or {marker-epoch 1 seq-start 1}}
+    sign-opts]
+   (let [norm-actor (normalize-owner (or actor (when (map? log) (:actor log))))
+         fail (fn [reason extra]
+                {:ok? false
+                 :error reason
+                 :diagnose (merge {:effect :diagnose
+                                   :type :diagnose
+                                   :reason reason
+                                   :actor norm-actor}
+                                  extra)})]
+     (if-not (map? log)
+       (fail :tracker-epoch-marker-invalid {:detail :log-not-map})
+       (let [raw-events (vec (or (:events log) []))
+             pre-events (filterv #(not (contains? % :event-seq)) raw-events)
+             post-events (filterv #(contains? % :event-seq) raw-events)
+             max-ep (cond
+                      (schema/safe-long-int? max-chain-epoch) (long max-chain-epoch)
+                      (schema/safe-long-int? finalized-epoch)
+                      (+ (long finalized-epoch)
+                         (long (if (schema/safe-long-int? max-chain-epoch-skew)
+                                 max-chain-epoch-skew
+                                 default-max-chain-epoch-skew)))
+                      :else nil)
+             eff-cutover-ts (when (schema/safe-long-int? cutover-ts-ms) (long cutover-ts-ms))
+             max-pre-ts (when (and (seq pre-events) (every? #(schema/safe-long-int? (:ts-ms %)) pre-events))
+                          (apply max (map #(long (:ts-ms %)) pre-events)))]
+         (cond
+           (and (seq post-events) (not (true? allow-existing-post?)))
+           (fail :tracker-existing-era1-events {:post-count (count post-events)})
+
+           (not (schema/pos-int-val? marker-epoch))
+           (fail :tracker-epoch-marker-invalid {:detail :invalid-marker-epoch})
+
+           (not (schema/pos-int-val? seq-start))
+           (fail :tracker-epoch-marker-invalid {:detail :invalid-seq-start})
+
+           (not (schema/nat-int-val? cutover-chain-epoch))
+           (fail :tracker-epoch-marker-invalid {:detail :invalid-cutover-chain-epoch})
+
+           (nil? eff-cutover-ts)
+           (fail :tracker-epoch-marker-invalid {:detail :invalid-cutover-ts-ms})
+
+           (some #(not (schema/safe-long-int? (:ts-ms %))) pre-events)
+           (fail :tracker-epoch-marker-invalid {:detail :non-integer-pre-ts-ms})
+
+           (and (some? max-pre-ts) (< eff-cutover-ts (long max-pre-ts)))
+           (fail :tracker-pre-marker-ts-exceeds-cutover {:cutover-ts-ms eff-cutover-ts :max-pre-ts-ms (long max-pre-ts)})
+
+           (and (some? max-ep) (> (long cutover-chain-epoch) (long max-ep)))
+           (fail :tracker-future-chain-epoch {:cutover-chain-epoch (long cutover-chain-epoch) :max-chain-epoch (long max-ep)})
+
+           :else
+           (try
+             (let [marker (sign-epoch-marker
+                           signer-or-privkey
+                           (cond-> {:actor norm-actor
+                                    :authority authority
+                                    :marker-epoch (long marker-epoch)
+                                    :cutover-ts-ms eff-cutover-ts
+                                    :cutover-chain-epoch (long cutover-chain-epoch)
+                                    :seq-start (long seq-start)}
+                             (some? sig-alg) (assoc :sig-alg sig-alg))
+                           pre-events
+                           sign-opts)]
+               {:ok? true
+                :actor norm-actor
+                :marker marker
+                :log (assoc log :epoch-marker marker)})
+             (catch #?(:clj Throwable :cljs :default) e
+               (let [data (ex-data e)
+                     reason (or (:reason data) :tracker-epoch-marker-sign-failed)]
+                 (fail reason (merge {:message #?(:clj (.getMessage e) :cljs (.-message e))}
+                                     (dissoc data :reason))))))))))))
 
 (defn- normalize-authority-str
   [s]
