@@ -273,6 +273,9 @@
       :inbox-seqs {}
       :broadcast-tiers {:tier/circle [] :tier/paid [] :tier/lobby []}
       :broadcasts []
+      :broadcasts-sorted? true
+      :broadcasts-ts-monotonic? true
+      :last-broadcast-received-at 0
       :next-broadcast-seq 0
       :seen-ids {}
       :seen-id-order []
@@ -668,8 +671,125 @@
         sig (crypto/sign privkey-bytes (fressian/utf8->bytes s))]
     (if (string? sig) sig (basalt/bytes->hex sig))))
 
+(defn- lower-bound-idx
+  "Pure O(log N) binary search over vector `v` in `[lo, hi)` returning the smallest
+   index `i` where `(pred (nth v i))` is truthy, or `hi` if none match."
+  [v lo hi pred]
+  (loop [l (long lo)
+         h (long hi)]
+    (if (>= l h)
+      l
+      (let [mid (+ l (quot (- h l) 2))]
+        (if (pred (nth v mid))
+          (recur l mid)
+          (recur (inc mid) h))))))
+
+(defn- filter-broadcasts-by-subnet
+  [entries sub-filter-set]
+  (if (seq sub-filter-set)
+    (if (contains? sub-filter-set "*")
+      (vec entries)
+      (filterv (fn [e]
+                 (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))]
+                   (contains? sub-filter-set esub)))
+               entries))
+    (vec entries)))
+
+(defn select-poll-broadcasts
+  "Wave 9C (Track 1C): Pure Sans-IO indexed broadcast delta selector shared by
+   `reduce-relay :relay-poll` and `full_node_main.cljs` long-poll `finish!`.
+   Uses O(1) caught-up fast-path + O(log N) binary search on `:broadcast-seq`-sorted
+   monotonic `:broadcasts` (never O(N) per poll on live relay states), with an exact
+   linear fallback for synthetic/unsorted states (`Axiom 2920 M1` + `L1`)."
+  [state raw-since-bseq now-ms sub-filter-set]
+  (let [max-bcast-seq (long (get state :next-broadcast-seq 0))
+        raw-sb (long (or raw-since-bseq 0))
+        since-bseq (if (> raw-sb max-bcast-seq) 0 raw-sb)
+        now (long (or now-ms 0))
+        ttl-ms (long (get state :ttl-ms 86400000))
+        cutoff-ms (- now ttl-ms)
+        bcasts (get state :broadcasts [])
+        fast-eligible? (and (true? (:broadcasts-sorted? state))
+                            (true? (:broadcasts-ts-monotonic? state))
+                            (vector? bcasts))]
+    (if fast-eligible?
+      (let [n (count bcasts)]
+        (if (zero? n)
+          {:eff-since-bseq since-bseq
+           :min-available-broadcast-seq (if (pos? max-bcast-seq) (inc max-bcast-seq) 0)
+           :last-broadcast-seq since-bseq
+           :all-bcasts []
+           :filtered-bcasts []}
+          (let [lo-ttl (cond
+                         (<= now 0) 0
+                         (>= (long (:received-at (nth bcasts 0) 0)) cutoff-ms) 0
+                         (< (long (:received-at (nth bcasts (dec n)) 0)) cutoff-ms) n
+                         :else (lower-bound-idx
+                                bcasts 1 n
+                                #(>= (long (:received-at % 0)) cutoff-ms)))]
+            (if (>= lo-ttl n)
+              {:eff-since-bseq since-bseq
+               :min-available-broadcast-seq (if (pos? max-bcast-seq) (inc max-bcast-seq) 0)
+               :last-broadcast-seq since-bseq
+               :all-bcasts []
+               :filtered-bcasts []}
+              (let [min-avail-bseq (long (:broadcast-seq (nth bcasts lo-ttl)))
+                    last-seq (long (:broadcast-seq (nth bcasts (dec n))))]
+                (if (<= last-seq since-bseq)
+                  {:eff-since-bseq since-bseq
+                   :min-available-broadcast-seq min-avail-bseq
+                   :last-broadcast-seq since-bseq
+                   :all-bcasts []
+                   :filtered-bcasts []}
+                  (let [lo-seq (if (> (long (:broadcast-seq (nth bcasts lo-ttl))) since-bseq)
+                                 lo-ttl
+                                 (lower-bound-idx
+                                  bcasts (inc lo-ttl) n
+                                  #(> (long (:broadcast-seq %)) since-bseq)))
+                        all-bcasts (subvec bcasts lo-seq n)
+                        filtered-bcasts (filter-broadcasts-by-subnet all-bcasts sub-filter-set)]
+                    {:eff-since-bseq since-bseq
+                     :min-available-broadcast-seq min-avail-bseq
+                     :last-broadcast-seq last-seq
+                     :all-bcasts all-bcasts
+                     :filtered-bcasts filtered-bcasts})))))))
+      ;; Synthetic / unsorted / backward-clock fallback: exact verbatim linear scan
+      (let [retained-bcasts (filterv (fn [e]
+                                       (or (<= now 0)
+                                           (>= (long (:received-at e 0)) cutoff-ms)))
+                                     bcasts)
+            min-avail-bseq (if (seq retained-bcasts)
+                             (long (apply min (map :broadcast-seq retained-bcasts)))
+                             (if (pos? max-bcast-seq) (inc max-bcast-seq) 0))
+            all-bcasts (filterv (fn [e] (> (long (:broadcast-seq e)) since-bseq))
+                                retained-bcasts)
+            max-bseq (if (seq all-bcasts)
+                       (long (apply max (map :broadcast-seq all-bcasts)))
+                       since-bseq)
+            filtered-bcasts (filter-broadcasts-by-subnet all-bcasts sub-filter-set)]
+        {:eff-since-bseq since-bseq
+         :min-available-broadcast-seq min-avail-bseq
+         :last-broadcast-seq max-bseq
+         :all-bcasts all-bcasts
+         :filtered-bcasts filtered-bcasts}))))
+
+(defn- prune-expired-poll-nonces
+  [used-nonces now cutoff]
+  (if (pos? now)
+    (persistent!
+     (reduce-kv
+      (fn [acc k t]
+        (if (>= (long t) cutoff)
+          (assoc! acc k t)
+          acc))
+      (transient {})
+      used-nonces))
+    used-nonces))
+
 (defn verify-poll-request
-  "Verifies a canonical poll Proof-of-Possession (PoP) request map against relay state."
+  "Verifies a canonical poll Proof-of-Possession (PoP) request map against relay state.
+   Wave 9C: O(1) nonce replay check and amortized cap-bounded pruning (never evicts
+   fresh nonces inside the replay window and fails closed at `max-nonces`)."
   ([req]
    (verify-poll-request {} req nil))
   ([state-or-req req-or-now]
@@ -692,9 +812,14 @@
          cutoff (- now max-skew)
          used-nonces (let [un (get state :used-poll-nonces {})]
                        (if (map? un) un (into {} (map (fn [p] [p now])) un)))
-         active-nonces (if (pos? now)
-                         (into {} (filter (fn [[_k t]] (>= (long t) cutoff))) used-nonces)
-                         used-nonces)]
+         pair [norm-pk nonce-str]
+         existing-ts (when norm-pk (get used-nonces pair))
+         replay? (and (some? existing-ts)
+                      (or (<= now 0) (>= (long existing-ts) cutoff)))
+         ;; Amortized pruning: only scan/prune when map has reached `max-nonces` cap
+         pruned-nonces (when (and (not replay?) (>= (count used-nonces) max-n))
+                         (prune-expired-poll-nonces used-nonces now cutoff))
+         at-cap? (and (some? pruned-nonces) (>= (count pruned-nonces) max-n))]
      (cond
        (or (nil? norm-pk) (not (re-matches #"(?:302a300506032b6570032100)?[0-9a-f]{64}" norm-pk)))
        {:ok? false :error :poll-auth-failed :reason :invalid-pubkey}
@@ -706,10 +831,10 @@
            (and (pos? now) (> (Math/abs (- now ts)) max-skew)))
        {:ok? false :error :poll-skew-exceeded :skew-ms (if (pos? ts) (Math/abs (- now ts)) now) :max-skew-ms max-skew}
 
-       (contains? active-nonces [norm-pk nonce-str])
+       replay?
        {:ok? false :error :poll-replay-rejected :pubkey norm-pk :nonce nonce-str}
 
-       (>= (count active-nonces) max-n)
+       at-cap?
        {:ok? false :error :poll-rate-limited :pubkey norm-pk}
 
        :else
@@ -719,7 +844,8 @@
                          (try (crypto/verify norm-pk (fressian/utf8->bytes signing-str) sig-bytes)
                               (catch #?(:clj Exception :cljs :default) _ false)))]
          (if valid?
-           {:ok? true :pubkey norm-pk :nonce nonce-str :now-ms (if (pos? now) now ts)}
+           (cond-> {:ok? true :pubkey norm-pk :nonce nonce-str :now-ms (if (pos? now) now ts)}
+             (some? pruned-nonces) (assoc :pruned-nonces pruned-nonces))
            {:ok? false :error :poll-auth-failed :reason :invalid-signature}))))))
 
 ;; =============================================================================
@@ -728,18 +854,26 @@
 
 (defn- record-poll-nonce
   ([state pubkey nonce]
-   (record-poll-nonce state pubkey nonce 0))
+   (record-poll-nonce state pubkey nonce 0 nil))
   ([state pubkey nonce now-ms]
+   (record-poll-nonce state pubkey nonce now-ms nil))
+  ([state pubkey nonce now-ms pre-pruned-nonces]
    (let [now (long (or now-ms 0))
          max-skew (long (get state :max-skew-ms 300000))
+         max-n (long (get state :max-nonces 2048))
          cutoff (- now max-skew)
-         used-nonces (let [un (get state :used-poll-nonces {})]
-                       (if (map? un) un (into {} (map (fn [p] [p now])) un)))
-         active (if (pos? now)
-                  (into {} (filter (fn [[_k t]] (>= (long t) cutoff))) used-nonces)
-                  used-nonces)
-         pair [pubkey (str nonce)]]
-     (assoc state :used-poll-nonces (assoc active pair now)))))
+         pair [pubkey (str nonce)]
+         base (cond
+                (map? pre-pruned-nonces)
+                pre-pruned-nonces
+
+                :else
+                (let [un (get state :used-poll-nonces {})
+                      m (if (map? un) un (into {} (map (fn [p] [p now])) un))]
+                  (if (>= (count m) max-n)
+                    (prune-expired-poll-nonces m now cutoff)
+                    m)))]
+     (assoc state :used-poll-nonces (assoc base pair now)))))
 
 (defn- record-seen-id
   [state envelope-id now-ms]
@@ -1578,9 +1712,18 @@
                                                    b-ring)
                                     total-evicted (+ byte-evicted count-evicted)
                                     new-tiers (assoc tiers0 tier trimmed-tier)
+                                    new-bcasts (project-all-broadcasts new-tiers)
+                                    prev-ts (long (or (:last-broadcast-received-at state') 0))
+                                    ts-mono? (if (empty? new-bcasts)
+                                               true
+                                               (and (not= false (:broadcasts-ts-monotonic? state'))
+                                                    (>= now-ms prev-ts)))
                                     new-st (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
                                                (assoc :broadcast-tiers new-tiers
-                                                      :broadcasts (project-all-broadcasts new-tiers)
+                                                      :broadcasts new-bcasts
+                                                      :broadcasts-sorted? true
+                                                      :broadcasts-ts-monotonic? ts-mono?
+                                                      :last-broadcast-received-at (max now-ms prev-ts)
                                                       :next-broadcast-seq next-bseq)
                                                (update-in [:diagnostics :submitted] (fnil inc 0))
                                                (update-in [:diagnostics :broadcast] (fnil inc 0))
@@ -1699,7 +1842,7 @@
 
           (let [norm-pk (:pubkey v)
                 nonce (:nonce v)
-                state-with-nonce (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms))
+                state-with-nonce (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms) (:pruned-nonces v))
                 raw-since-seq (long (or (:since-seq event) 0))
                 raw-since-bseq (long (or (:since-broadcast-seq event) 0))
                 max-inbox-seq (long (get-in state [:inbox-seqs norm-pk] 0))
@@ -1707,35 +1850,24 @@
                 reset-seq? (> raw-since-seq max-inbox-seq)
                 reset-bseq? (> raw-since-bseq max-bcast-seq)
                 since-seq (if reset-seq? 0 raw-since-seq)
-                since-bseq (if reset-bseq? 0 raw-since-bseq)
                 ttl-ms (long (get state :ttl-ms 86400000))
                 cutoff-ms (- now-ms ttl-ms)
-                inbox (filterv (fn [e] (and (> (long (:relay-seq e)) since-seq)
-                                            (or (<= now-ms 0) (>= (long (:received-at e 0)) cutoff-ms))))
-                               (get-in state [:inboxes norm-pk] []))
+                raw-inbox (get-in state [:inboxes norm-pk] [])
+                inbox (if (empty? raw-inbox)
+                        []
+                        (filterv (fn [e] (and (> (long (:relay-seq e)) since-seq)
+                                              (or (<= now-ms 0) (>= (long (:received-at e 0)) cutoff-ms))))
+                                 raw-inbox))
                 raw-subs (or (:subnets event) (:subnet-ids event) (get event "subnets"))
                 sub-filter-set (when (and raw-subs (seq (cond (coll? raw-subs) raw-subs
                                                               (string? raw-subs) (str/split raw-subs #",")
                                                               :else [])))
                                  (set (map (comp str/trim str)
                                            (if (coll? raw-subs) raw-subs (str/split raw-subs #",")))))
-                retained-bcasts (filterv (fn [e] (or (<= now-ms 0) (>= (long (:received-at e 0)) cutoff-ms)))
-                                         (get state :broadcasts []))
-                min-avail-bseq (if (seq retained-bcasts)
-                                 (long (apply min (map :broadcast-seq retained-bcasts)))
-                                 (if (pos? max-bcast-seq) (inc max-bcast-seq) 0))
-                all-bcasts (filterv (fn [e] (> (long (:broadcast-seq e)) since-bseq))
-                                    retained-bcasts)
-                max-bseq (if (seq all-bcasts)
-                           (apply max (map :broadcast-seq all-bcasts))
-                           since-bseq)
-                filtered-bcasts (if sub-filter-set
-                                  (filterv (fn [e]
-                                             (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))]
-                                               (or (contains? sub-filter-set esub)
-                                                   (contains? sub-filter-set "*"))))
-                                           all-bcasts)
-                                  all-bcasts)
+                bcast-sel (select-poll-broadcasts state raw-since-bseq now-ms sub-filter-set)
+                min-avail-bseq (:min-available-broadcast-seq bcast-sel)
+                max-bseq (:last-broadcast-seq bcast-sel)
+                filtered-bcasts (:filtered-bcasts bcast-sel)
                 poll-dac (or (:dac event) (get event "dac"))
                 poll-epoch (:current-epoch event)
                 {:keys [admitted-bcasts denied-bcast-count denied-subnets]}

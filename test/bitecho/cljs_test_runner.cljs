@@ -184,6 +184,7 @@
             [bitecho.v02322-hotfix-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
+            [bitecho.wave9c-relay-poll-cursor-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
             [bitecho.window1-step2b-fleet-mldsa65-test]
@@ -422,6 +423,7 @@
                'bitecho.hub-wire-ingress-test
                'bitecho.kernel-direct-hub-routes-test
                'bitecho.track1b-agent-conns-tombstone-reap-test
+               'bitecho.wave9c-relay-poll-cursor-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

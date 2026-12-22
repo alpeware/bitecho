@@ -3249,31 +3249,20 @@
                                             (when-not (:finished? prev)
                                               (when-let [t (:timer-id prev)] (js/clearTimeout t))
                                               (let [st @relay-atom
-                                                    cutoff (- (.now js/Date) (long (get st :ttl-ms 86400000)))
+                                                    now-fin (.now js/Date)
+                                                    cutoff (- now-fin (long (get st :ttl-ms 86400000)))
                                                     max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
-                                                    max-bcast-seq (long (get st :next-broadcast-seq 0))
                                                     eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
-                                                    eff-since-bseq (if (> since-bseq max-bcast-seq) 0 since-bseq)
-                                                    fresh-m (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
-                                                                           (>= (long (:received-at % 0)) cutoff))
-                                                                     (get-in st [:inboxes norm-pk] []))
-                                                    retained-b (filterv #(>= (long (:received-at % 0)) cutoff)
-                                                                        (get st :broadcasts []))
-                                                    min-avail-bseq (if (seq retained-b)
-                                                                     (long (apply min (map :broadcast-seq retained-b)))
-                                                                     (if (pos? max-bcast-seq) (inc max-bcast-seq) 0))
-                                                    all-b (filterv #(> (long (:broadcast-seq %)) eff-since-bseq)
-                                                                   retained-b)
-                                                    max-bseq (if (seq all-b)
-                                                               (apply max (map :broadcast-seq all-b))
-                                                               eff-since-bseq)
-                                                    fresh-b (if sub-filter-set
-                                                              (filterv (fn [e]
-                                                                         (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))]
-                                                                           (or (contains? sub-filter-set esub)
-                                                                               (contains? sub-filter-set "*"))))
-                                                                       all-b)
-                                                              all-b)]
+                                                    raw-inbox (get-in st [:inboxes norm-pk] [])
+                                                    fresh-m (if (empty? raw-inbox)
+                                                              []
+                                                              (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
+                                                                             (>= (long (:received-at % 0)) cutoff))
+                                                                       raw-inbox))
+                                                    bcast-sel (relay/select-poll-broadcasts st since-bseq now-fin sub-filter-set)
+                                                    min-avail-bseq (:min-available-broadcast-seq bcast-sel)
+                                                    max-bseq (:last-broadcast-seq bcast-sel)
+                                                    fresh-b (:filtered-bcasts bcast-sel)]
                                                 (when-not (.-writableEnded res)
                                                   (send-json! res 200 {"ok" true
                                                                        "pubkey" norm-pk
