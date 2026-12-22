@@ -153,6 +153,7 @@
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
             [bitecho.http-compression-test]
+            [bitecho.hub-persistence-test]
             [bitecho.hub-wire-ingress-test]
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
@@ -408,6 +409,7 @@
                'bitecho.bip059-s6-5e-session-hub-test
                'bitecho.bip059-s6-5f-airgap-hub-test
                'bitecho.bip059-s6-6c-federation-hub-test
+               'bitecho.hub-persistence-test
                'bitecho.bip059-s5-envelope-v2-test
                'bitecho.bip059-s5b1-grant-issuance-test
                'bitecho.bip059-s5b2-record-codec-test
