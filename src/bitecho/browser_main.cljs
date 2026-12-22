@@ -2529,12 +2529,15 @@
 
 (defn- dispatch-redial-event!
   [node-atom ev dial-validator-fn]
-  (let [effs-box (volatile! [])]
+  (let [effs-box (volatile! [])
+        vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")]
     (swap! node-atom
            (fn [st]
              (let [r0 (or (:redial-state st)
                           (browser/initial-redial-state
                            {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                            :visibility-state vis-str
+                            :dial-timeout-ms browser/default-redial-dial-timeout-ms
                             :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms}))
                    [r1 effs] (browser/transition-redial r0 ev)]
                (vreset! effs-box effs)
@@ -2547,10 +2550,42 @@
           (when dial-validator-fn
             (dial-validator-fn (:peer-id eff) ncfg)))
 
+        :close-peer-transport
+        (let [pid (:peer-id eff)
+              cur-gen (long (or (get-in @node-atom [:mesh-conns :peers pid :generation]) 0))]
+          (dispatch-mesh-peer-event!
+           node-atom
+           pid
+           {:type :close
+            :peer-id pid
+            :generation (inc cur-gen)
+            :cause (or (:cause eff) "redial-dial-timeout")
+            :timestamp-ms (.now js/Date)}
+           (fn [ceff]
+             (case (:type ceff)
+               :close-node (browser/close-webrtc-handles! (:channel ceff) nil)
+               :close-transport (browser/close-webrtc-handles! (:channel ceff) (:transport ceff))
+               nil))))
+
         :diagnose
         (emit-browser-event! node-atom (assoc eff :type "diagnose" :timestamp-ms (.now js/Date)))
 
         nil))))
+
+(defn- apply-http-relay-cooldown!
+  "Wave 15A: When an HTTP relay response returns 429/503 (with optional Retry-After header),
+   propagates a bounded `:peer-cooldown` event into single-authority `:redial-state`."
+  [node-atom status res relay-url]
+  (when (and node-atom @node-atom (contains? #{429 503} status))
+    (let [ra-hdr (try
+                   (when-let [hdrs (and res (.-headers res))]
+                     (when (fn? (.-get hdrs))
+                       (.get hdrs "Retry-After")))
+                   (catch :default _ nil))
+          peer-id (or (when relay-url (browser/relay-url->peer-id relay-url)) :all)
+          cd-ev (browser/extract-http-cooldown-event status ra-hdr peer-id (.now js/Date))]
+      (when cd-ev
+        (dispatch-redial-event! node-atom cd-ev nil)))))
 
 (defn- on-validator-channel-open!
   "Handles validator DataChannel open: records channel, registers home set, queries chain state, and starts keepalive."
@@ -2673,15 +2708,21 @@
              _ (clear-mesh-timers!)
              _ (close-all-mesh-peer-transports! node-atom "connect-mesh-reset")
              _ (swap! node-atom (fn [curr]
-                                  (-> curr
-                                      (assoc :active-channels {}
-                                             :user-disconnected? false
-                                             :redial-state (browser/initial-redial-state
-                                                            {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
-                                                             :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms
-                                                             :max-concurrent 2
-                                                             :max-attempts 6}))
-                                      (assoc-in [:conn :phase] :dialing))))
+                                  (let [prev-tgen (long (or (get-in curr [:redial-state :timer-generation]) 0))
+                                        vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")]
+                                    (-> curr
+                                        (assoc :active-channels {}
+                                               :user-disconnected? false
+                                               :redial-state (browser/initial-redial-state
+                                                              {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                                                               :timer-generation (inc prev-tgen)
+                                                               :visibility-state vis-str
+                                                               :dial-timeout-ms browser/default-redial-dial-timeout-ms
+                                                               :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms
+                                                               :max-concurrent 2
+                                                               :max-attempts 6}))
+                                        (assoc-in [:conn :phase] :dialing)))))
+             redial-timer-gen (long (or (get-in @node-atom [:redial-state :timer-generation]) 1))
              _ (start-browser-auto-sync! node-atom)
              _ (when-not (:relay-poll-timer @node-atom)
                  (start-browser-relay-poll! node-atom))
@@ -2704,20 +2745,23 @@
                                {:type :peer-open :peer-id nid-str :generation (:generation open-info) :now-ms (.now js/Date)}
                                dial-validator!)
                               (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
-                   :on-close (fn [_close-info]
+                   :on-close (fn [close-info]
                                (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid-str])]
                                  (try (js/clearInterval tid) (catch :default _ nil))
                                  (swap! browser-runtime-atom update :keepalive-timers dissoc nid-str))
                                (dispatch-redial-event!
                                 node-atom
-                                {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
+                                (cond-> {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
+                                  (some? (:generation close-info)) (assoc :generation (:generation close-info)))
                                 dial-validator!)
                                (notify-ui-listeners!))
                    :on-diagnose (fn [diag-eff]
                                   (when (contains? #{:ice-disconnected :ice-failed :ice-closed :connection-failed :connection-closed :dial-failed} (:kind diag-eff))
                                     (dispatch-redial-event!
                                      node-atom
-                                     {:type (if (= :dial-failed (:kind diag-eff)) :dial-failed :peer-down)
+                                     {:type (if (contains? #{:dial-failed :ice-failed :connection-failed} (:kind diag-eff))
+                                              :dial-failed
+                                              :peer-down)
                                       :peer-id nid-str
                                       :generation (:generation diag-eff)
                                       :now-ms (.now js/Date)}
@@ -2746,7 +2790,7 @@
                      (let [now-ms (.now js/Date)
                            mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
                            zero-open? (empty? (:open-peers mesh-summary))]
-                       (dispatch-redial-event! node-atom {:type :tick :now-ms now-ms} dial-validator!)
+                       (dispatch-redial-event! node-atom {:type :tick :timer-gen redial-timer-gen :now-ms now-ms} dial-validator!)
                        (swap! node-atom assoc :relay-fallback-active? zero-open?)
                        (when zero-open?
                          (try
@@ -3401,21 +3445,25 @@
           (execute-browser-tab-lock-effects! node-atom l-effs))))))
 
 (defn handle-visibility-change!
-  "Dispatches visibility change ('visible' | 'hidden') into active node's connection state, mesh-conns, and auto-sync."
+  "Dispatches visibility change ('visible' | 'hidden') into active node's connection state,
+   mesh-conns, auto-sync, and single-authority `:redial-state` (Wave 15A)."
   ([vis-state] (handle-visibility-change! @active-node-atom vis-state))
   ([node-atom vis-state]
    (when node-atom
      (let [state-str (if (= (str vis-state) "hidden") "hidden" "visible")
            vis-kw (if (= state-str "hidden") :hidden :visible)
+           now-ms (.now js/Date)
            [new-conn effects] (browser/transition-conn (:conn @node-atom)
                                                        {:type :visibility-change :state state-str})
            [new-mesh _mesh-effs] (browser/transition-mesh-visibility (:mesh-conns @node-atom) state-str)
            [new-as as-effs] (sync-core/step-auto-sync (:auto-sync @node-atom)
                                                       {:type :visibility-change
                                                        :generation (get-in @node-atom [:auto-sync :generation] 1)
-                                                       :now-ms (.now js/Date)
+                                                       :now-ms now-ms
                                                        :visibility vis-kw})]
        (swap! node-atom assoc :conn new-conn :mesh-conns new-mesh :auto-sync new-as)
+       (when (:redial-state @node-atom)
+         (dispatch-redial-event! node-atom {:type :visibility-change :state state-str :now-ms now-ms} nil))
        (execute-browser-auto-sync-effects! node-atom as-effs)
        (clj->js {:visibilityState (:visibility-state new-conn)
                  :effects effects})))))
@@ -4428,6 +4476,7 @@
                                        :headers (clj->js headers)})
                     (.then (fn [res]
                              (let [st (gobj/get res "status")]
+                               (apply-http-relay-cooldown! na st res relay-url)
                                (-> (.json res)
                                    (.then (fn [data]
                                             {:status st
@@ -4507,6 +4556,7 @@
                                        :body payload})
                     (.then (fn [res]
                              (let [st (gobj/get res "status")]
+                               (apply-http-relay-cooldown! na st res relay-url)
                                (-> (.json res)
                                    (.then (fn [data]
                                             {:status st
@@ -4599,7 +4649,9 @@
             (fn [diag]
               (record-diag! diag)
               (-> (js/fetch url #js {:method "GET"})
-                  (.then (fn [res] (.json res)))
+                  (.then (fn [res]
+                           (apply-http-relay-cooldown! node-atom (gobj/get res "status") res clean)
+                           (.json res)))
                   (.then (fn [data]
                            (let [resp (js->clj data :keywordize-keys true)]
                              (resolve (verify-and-apply! resp :http)))))

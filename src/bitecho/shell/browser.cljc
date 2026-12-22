@@ -753,6 +753,99 @@
   "Maximum per-peer browser mesh auto-redial backoff in milliseconds (60s, Wave 13A)."
   60000)
 
+(def default-redial-sustained-open-ms
+  "Minimum continuous open duration (15s) before resetting a peer's backoff & attempt streak (Wave 15A)."
+  15000)
+
+(def default-redial-dial-timeout-ms
+  "Maximum duration (15s) a peer may remain in :dialing before timing out and closing stale transport (Wave 15A)."
+  15000)
+
+(def default-redial-cooldown-min-ms
+  "Minimum clamped Retry-After / rate-limit cooldown duration in milliseconds (5s, Wave 15A)."
+  5000)
+
+(def default-redial-ban-cooldown-ms
+  "Default cooldown (60s) applied on HTTP 429 / DTLS ban responses when Retry-After is absent (Wave 15A)."
+  60000)
+
+(def default-redial-shedding-cooldown-ms
+  "Default cooldown (30s) applied on HTTP 503 shedding responses when Retry-After is absent (Wave 15A)."
+  30000)
+
+(def default-redial-cooldown-max-ms
+  "Maximum clamped Retry-After / rate-limit cooldown duration in milliseconds (300s / 5m, Wave 15A)."
+  300000)
+
+(def default-redial-focus-stagger-ms
+  "Minimum stagger delay (1.5s) when re-arming peers on tab focus so 6 peers never thundering-herd (Wave 15A)."
+  1500)
+
+(def ^:private redial-ipv4-re
+  #"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
+
+(def ^:private redial-ipv6-re
+  #"(?i)\[?(?:(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}|::1|::ffff:[0-9a-f.:]+)\]?(?::\d{1,5})?")
+
+(defn sanitize-redial-diag-map
+  "Recursively strips raw IPv4/IPv6 literals from diagnostic maps/strings so browser redial
+   Rule 5 diagnostics NEVER leak raw relay or client IPs (Wave 15A / Prism 192 Flag #2)."
+  [x]
+  (cond
+    (string? x)
+    (-> x
+        (str/replace redial-ipv6-re "[redacted-ip]")
+        (str/replace redial-ipv4-re "[redacted-ip]"))
+
+    (map? x)
+    (reduce-kv (fn [acc k v]
+                 (assoc acc k (sanitize-redial-diag-map v)))
+               {}
+               x)
+
+    (vector? x)
+    (mapv sanitize-redial-diag-map x)
+
+    (seq? x)
+    (mapv sanitize-redial-diag-map x)
+
+    :else x))
+
+(defn parse-retry-after-ms
+  "Pure fail-closed parser for HTTP Retry-After header values (integer seconds, clamped to
+   [default-redial-cooldown-min-ms, default-redial-cooldown-max-ms]). Returns nil on
+   missing/malformed/negative input without ever throwing (Wave 15A)."
+  [raw-val _now-ms]
+  (when (some? raw-val)
+    (let [s (str/trim (str raw-val))]
+      (when (re-matches #"\d{1,9}" s)
+        (let [secs #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
+                      :cljs (let [n (js/parseInt s 10)] (when-not (js/isNaN n) n)))]
+          (when (and (some? secs) (pos? (long secs)))
+            (min default-redial-cooldown-max-ms
+                 (max default-redial-cooldown-min-ms
+                      (* (long secs) 1000)))))))))
+
+(defn extract-http-cooldown-event
+  "Pure classifier converting HTTP 429 / 503 responses (with optional Retry-After header) into
+   a `:peer-cooldown` event for `transition-redial`. Returns nil for other statuses (Wave 15A)."
+  [status retry-after-header peer-id now-ms]
+  (let [st (when (number? status) (long status))]
+    (when (contains? #{429 503} st)
+      (let [parsed-ms (parse-retry-after-ms retry-after-header now-ms)
+            default-ms (if (= st 429)
+                         default-redial-ban-cooldown-ms
+                         default-redial-shedding-cooldown-ms)
+            cd-ms (min default-redial-cooldown-max-ms
+                       (max default-redial-cooldown-min-ms
+                            (long (or parsed-ms default-ms))))]
+        {:type :peer-cooldown
+         :peer-id (or peer-id :all)
+         :status st
+         :cooldown-ms cd-ms
+         :reason (if (= st 429) "http-429-rate-limited" "http-503-shedding")
+         :now-ms (long (or now-ms 0))}))))
+
 (defn deterministic-redial-jitter-ms
   "Pure deterministic bounded jitter in `[0, min(1000, base-ms / 2)]` keyed on `[peer-id attempt]`
    so browser redials desynchronize across peers without nondeterministic RNG (Rules 1 & 2)."
@@ -764,6 +857,17 @@
                   17
                   s)]
     (mod (Math/abs (long h)) (inc cap))))
+
+(defn compute-redial-backoff-ms
+  "Pure bounded exponential backoff with deterministic jitter strictly within `[base-bo, max-bo]`."
+  [prev-backoff-ms base-bo max-bo peer-id attempt jitter-ms]
+  (let [base (max 100 (long (or base-bo default-redial-base-backoff-ms)))
+        ceil (max base (long (or max-bo default-redial-max-backoff-ms)))
+        prev (max base (long (or prev-backoff-ms base)))
+        j (if (some? jitter-ms)
+            (max 0 (long jitter-ms))
+            (deterministic-redial-jitter-ms peer-id attempt base))]
+    (min ceil (max base (+ (* 2 prev) j)))))
 
 (defn plan-mesh-disconnect-events
   "Pure single-authority teardown planner (Wave 13A): produces generation-bumped `:close`
@@ -791,70 +895,108 @@
 
 (defn initial-redial-state
   "Initializes single-authority generation-tagged bounded auto-redial state.
-   Enforces e2-micro bounds: backoff 2s -> 30s, max 5 attempts/outage, <= 2 concurrent dials."
+   Enforces e2-micro bounds: backoff 2s -> 30s/60s, max 5/6 attempts/outage, <= 2 concurrent dials,
+   sustained-open stability reset (15s), stuck-dial timeout (15s), HTTP 429/503/Retry-After cooldowns,
+   and generation-fenced timer ticks (Wave 15A)."
   [& [opts]]
   (let [peer-ids (mapv (fn [p] (if (or (keyword? p) (symbol? p)) (name p) (str p)))
-                       (or (:peers opts) []))]
+                       (or (:peers opts) []))
+        base-bo (max 100 (long (or (:base-backoff-ms opts) default-redial-base-backoff-ms)))
+        max-bo (max base-bo (long (or (:max-backoff-ms opts) default-redial-max-backoff-ms)))]
     {:peers (into {}
                   (map (fn [pid]
                          [pid {:peer-id pid
                                :status :open
                                :generation 0
                                :attempts 0
-                               :backoff-ms default-redial-base-backoff-ms
-                               :next-retry-ms 0}]))
+                               :backoff-ms base-bo
+                               :next-retry-ms 0
+                               :cooldown-until-ms 0
+                               :opened-at-ms nil
+                               :dial-started-at-ms nil}]))
                   peer-ids)
      :in-flight #{}
-     :visibility-state (or (:visibility-state opts) "visible")
+     :timer-generation (max 1 (long (or (:timer-generation opts) 1)))
+     :visibility-state (if (= (str (:visibility-state opts)) "hidden") "hidden" "visible")
      :max-concurrent (max 1 (long (or (:max-concurrent opts) default-redial-max-concurrent)))
      :max-attempts (max 1 (long (or (:max-attempts opts) default-redial-max-attempts)))
-     :base-backoff-ms (max 100 (long (or (:base-backoff-ms opts) default-redial-base-backoff-ms)))
-     :max-backoff-ms (max 1000 (long (or (:max-backoff-ms opts) default-redial-max-backoff-ms)))
+     :base-backoff-ms base-bo
+     :max-backoff-ms max-bo
+     :sustained-open-ms (max 1000 (long (or (:sustained-open-ms opts) default-redial-sustained-open-ms)))
+     :dial-timeout-ms (when (some? (:dial-timeout-ms opts))
+                        (max 1000 (long (:dial-timeout-ms opts))))
      :disconnected? false
      :diagnostics {:redials-started 0
                    :redials-exhausted 0
                    :duplicate-suppressed 0
                    :ignored-stale 0
-                   :hidden-throttled 0}}))
+                   :stale-timer-ignored 0
+                   :hidden-throttled 0
+                   :cooldown-honored 0
+                   :dial-timeouts 0
+                   :flap-backoff-preserved 0}}))
 
 (defn transition-redial
   "Pure single-authority generation-tagged reducer `(transition-redial state event) -> [new-state effects]`.
    Events:
    - `{:type :dial-started :peer-id pid :now-ms ms}` (enforces single-in-flight dial cap per peer)
-   - `{:type :disconnect-all :now-ms ms}` (cancels all in-flight/scheduled redials & bumps peer gens)
-   - `{:type :peer-down :peer-id pid :now-ms ms}`
+   - `{:type :disconnect-all :now-ms ms}` (cancels all in-flight/scheduled redials, bumps peer & timer gens)
+   - `{:type :peer-down :peer-id pid :generation gen :now-ms ms :jitter-ms j}`
    - `{:type :peer-open :peer-id pid :generation gen :now-ms ms}`
    - `{:type :dial-failed :peer-id pid :generation gen :now-ms ms :jitter-ms j}`
-   - `{:type :tick :now-ms ms}`
+   - `{:type :peer-cooldown :peer-id pid|:all :cooldown-ms ms :status 429|503 :reason s :now-ms ms}`
+   - `{:type :tick :timer-gen tg :now-ms ms}`
    - `{:type :visibility-change :state \"visible\"|\"hidden\" :now-ms ms}`"
   [state event]
   (let [st0 (or state (initial-redial-state))
         ev-type (:type event)
         now-ms (long (or (:now-ms event) 0))
         raw-pid (:peer-id event)
-        pid (when raw-pid (if (or (keyword? raw-pid) (symbol? raw-pid)) (name raw-pid) (str raw-pid)))
+        pid (when (and raw-pid (not= raw-pid :all))
+              (if (or (keyword? raw-pid) (symbol? raw-pid)) (name raw-pid) (str raw-pid)))
         base-bo (long (or (:base-backoff-ms st0) default-redial-base-backoff-ms))
         max-bo (long (or (:max-backoff-ms st0) default-redial-max-backoff-ms))
         max-att (long (or (:max-attempts st0) default-redial-max-attempts))
         max-conc (long (or (:max-concurrent st0) default-redial-max-concurrent))
-        bump-rd-diag (fn [s k] (update s :diagnostics #(update (or % {}) k (fnil inc 0))))]
+        sustain-ms (long (or (:sustained-open-ms st0) default-redial-sustained-open-ms))
+        dial-to-ms (when (some? (:dial-timeout-ms st0)) (long (:dial-timeout-ms st0)))
+        cur-tgen (long (or (:timer-generation st0) 1))
+        bump-rd-diag (fn [s k] (update s :diagnostics #(update (or % {}) k (fnil inc 0))))
+        diag-eff (fn [m] (sanitize-redial-diag-map (assoc m :type :diagnose)))
+        default-peer (fn [p-id init-status]
+                       {:peer-id p-id
+                        :status init-status
+                        :generation 0
+                        :attempts 0
+                        :backoff-ms base-bo
+                        :next-retry-ms 0
+                        :cooldown-until-ms 0
+                        :opened-at-ms nil
+                        :dial-started-at-ms nil})]
     (case ev-type
       :dial-started
-      (let [prev (or (get-in st0 [:peers pid])
-                     {:peer-id pid :status :down :generation 0 :attempts 0 :backoff-ms base-bo :next-retry-ms 0})
-            cur-gen (long (or (:generation prev) 0))]
+      (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :down))
+            cur-gen (long (or (:generation prev) 0))
+            cd-until (long (or (:cooldown-until-ms prev) 0))]
         (cond
           (:disconnected? st0)
           [(bump-rd-diag st0 :duplicate-suppressed)
-           [{:type :diagnose :kind :redial-suppressed-disconnected :peer-id pid :generation cur-gen}]]
+           [(diag-eff {:kind :redial-suppressed-disconnected :peer-id pid :generation cur-gen})]]
 
           (contains? (:in-flight st0) pid)
           [(bump-rd-diag st0 :duplicate-suppressed)
-           [{:type :diagnose :kind :redial-duplicate-suppressed :peer-id pid :generation cur-gen}]]
+           [(diag-eff {:kind :redial-duplicate-suppressed :peer-id pid :generation cur-gen})]]
+
+          (> cd-until now-ms)
+          [(bump-rd-diag st0 :cooldown-honored)
+           [(diag-eff {:kind :redial-cooldown-active :peer-id pid :generation cur-gen :retry-after-ms (- cd-until now-ms)})]]
 
           :else
           (let [next-gen (inc cur-gen)
-                updated-p (assoc prev :status :dialing :generation next-gen)]
+                updated-p (assoc prev
+                                 :status :dialing
+                                 :generation next-gen
+                                 :dial-started-at-ms now-ms)]
             [(-> st0
                  (assoc-in [:peers pid] updated-p)
                  (update :in-flight conj pid))
@@ -871,137 +1013,310 @@
                                               :generation (inc (long (or (:generation p) 0)))
                                               :attempts 0
                                               :backoff-ms base-bo
-                                              :next-retry-ms 0)))
+                                              :next-retry-ms 0
+                                              :opened-at-ms nil
+                                              :dial-started-at-ms nil)))
                           {}
                           (:peers st0))]
         [(assoc st0
                 :disconnected? true
+                :timer-generation (inc cur-tgen)
                 :in-flight #{}
                 :peers bumped-peers)
          []])
 
+      :peer-cooldown
+      (if (:disconnected? st0)
+        [st0 []]
+        (let [raw-cd (long (or (:cooldown-ms event) default-redial-ban-cooldown-ms))
+              cd-ms (min default-redial-cooldown-max-ms (max default-redial-cooldown-min-ms raw-cd))
+              cd-until (+ now-ms cd-ms)
+              targets (if (or (= raw-pid :all) (nil? pid))
+                        (vec (sort (keys (:peers st0))))
+                        [pid])
+              reason-str (or (:reason event) "rate-limited")
+              status-code (:status event)]
+          (reduce
+           (fn [[s effs] p-id]
+             (let [prev (or (get-in s [:peers p-id]) (default-peer p-id :down))
+                   cur-gen (long (or (:generation prev) 0))
+                   att (long (or (:attempts prev) 0))
+                   prev-cd (long (or (:cooldown-until-ms prev) 0))
+                   eff-cd (max prev-cd cd-until)
+                   next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo p-id (inc att) (:jitter-ms event))
+                   next-status (if (= :exhausted (:status prev)) :exhausted :down)
+                   updated-p (assoc prev
+                                    :status next-status
+                                    :backoff-ms next-bo
+                                    :cooldown-until-ms eff-cd
+                                    :next-retry-ms (max (long (or (:next-retry-ms prev) 0)) eff-cd)
+                                    :opened-at-ms nil
+                                    :dial-started-at-ms nil)]
+               [(-> s
+                    (assoc-in [:peers p-id] updated-p)
+                    (update :in-flight disj p-id)
+                    (bump-rd-diag :cooldown-honored))
+                (conj effs (diag-eff {:kind :redial-cooldown-honored
+                                      :peer-id p-id
+                                      :generation cur-gen
+                                      :status status-code
+                                      :cooldown-ms cd-ms
+                                      :reason reason-str}))]))
+           [st0 []]
+           targets)))
+
       :peer-down
       (if (:disconnected? st0)
         [st0 []]
-        (let [prev (or (get-in st0 [:peers pid])
-                       {:peer-id pid :status :open :generation 0 :attempts 0 :backoff-ms base-bo :next-retry-ms 0})
-              next-peer (if (= :down (:status prev))
-                          prev
-                          (assoc prev
-                                 :status :down
-                                 :next-retry-ms (+ now-ms (long (or (:backoff-ms prev) base-bo)))))]
-          [(-> st0
-               (assoc-in [:peers pid] next-peer)
-               (update :in-flight disj pid))
-           []]))
+        (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :open))
+              ev-gen (:generation event)
+              cur-gen (long (or (:generation prev) 0))]
+          (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
+            [(bump-rd-diag st0 :ignored-stale)
+             [(diag-eff {:kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen})]]
+            (let [prev-status (:status prev)
+                  opened-at (:opened-at-ms prev)
+                  sustained-open? (and (= :open prev-status)
+                                       (or (nil? opened-at)
+                                           (>= (- now-ms (long opened-at)) sustain-ms)))
+                  short-flap? (and (= :open prev-status)
+                                   (some? opened-at)
+                                   (< (- now-ms (long opened-at)) sustain-ms))
+                  cd-until (long (or (:cooldown-until-ms prev) 0))]
+              (if sustained-open?
+                ;; Clean drop from a healthy sustained-open peer -> start fresh at base backoff
+                (let [jitter (if (some? (:jitter-ms event))
+                               (max 0 (long (:jitter-ms event)))
+                               (deterministic-redial-jitter-ms pid 0 base-bo))
+                      next-peer (assoc prev
+                                       :status :down
+                                       :attempts 0
+                                       :backoff-ms base-bo
+                                       :next-retry-ms (max cd-until (+ now-ms base-bo jitter))
+                                       :opened-at-ms nil
+                                       :dial-started-at-ms nil)]
+                  [(-> st0
+                       (assoc-in [:peers pid] next-peer)
+                       (update :in-flight disj pid))
+                   []])
+                ;; Drop while :dialing, already :down/:exhausted, or short-lived flap (< 15s):
+                ;; MUST exponentially double backoff and advance attempts so ICE/DTLS storms cannot loop at 2s!
+                (let [prev-att (long (or (:attempts prev) 0))
+                      next-att (min max-att (inc prev-att))
+                      next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo pid next-att (:jitter-ms event))
+                      exhausted? (>= next-att max-att)
+                      next-retry (max cd-until (+ now-ms next-bo))
+                      next-peer (assoc prev
+                                       :status (if exhausted? :exhausted :down)
+                                       :attempts next-att
+                                       :backoff-ms next-bo
+                                       :next-retry-ms next-retry
+                                       :opened-at-ms nil
+                                       :dial-started-at-ms nil)
+                      st1 (-> st0
+                              (assoc-in [:peers pid] next-peer)
+                              (update :in-flight disj pid)
+                              (cond-> short-flap? (bump-rd-diag :flap-backoff-preserved))
+                              (cond-> exhausted? (bump-rd-diag :redials-exhausted)))
+                      effs (cond-> [(diag-eff {:kind (if short-flap?
+                                                       :redial-flap-backoff-preserved
+                                                       :redial-backoff-scheduled)
+                                               :peer-id pid
+                                               :generation cur-gen
+                                               :attempts next-att
+                                               :backoff-ms next-bo})]
+                             exhausted?
+                             (conj (diag-eff {:kind :redial-exhausted
+                                              :peer-id pid
+                                              :attempts next-att
+                                              :generation cur-gen})))]
+                  [st1 effs]))))))
 
       :peer-open
-      (let [prev (get-in st0 [:peers pid])
+      (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :down))
             ev-gen (:generation event)
             cur-gen (long (or (:generation prev) 0))]
         (if (or (:disconnected? st0)
                 (and (some? ev-gen) (< (long ev-gen) cur-gen)))
-          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
-           [{:type :diagnose :kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen}]]
+          [(bump-rd-diag st0 :ignored-stale)
+           [(diag-eff {:kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen})]]
+          ;; Preserve :attempts and :backoff-ms until sustained-open-ms elapses on :tick (Wave 15A)
           [(-> st0
-               (assoc-in [:peers pid] {:peer-id pid
-                                       :status :open
-                                       :generation (max cur-gen (long (or ev-gen cur-gen)))
-                                       :attempts 0
-                                       :backoff-ms base-bo
-                                       :next-retry-ms 0})
+               (assoc-in [:peers pid] (assoc prev
+                                             :peer-id pid
+                                             :status :open
+                                             :generation (max cur-gen (long (or ev-gen cur-gen)))
+                                             :next-retry-ms 0
+                                             :opened-at-ms now-ms
+                                             :dial-started-at-ms nil))
                (update :in-flight disj pid))
            []]))
 
       :dial-failed
-      (let [prev (or (get-in st0 [:peers pid])
-                     {:peer-id pid :status :down :generation 0 :attempts 0 :backoff-ms base-bo :next-retry-ms 0})
+      (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :down))
             ev-gen (:generation event)
             cur-gen (long (or (:generation prev) 0))]
         (if (or (:disconnected? st0)
                 (and (some? ev-gen) (< (long ev-gen) cur-gen)))
-          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
-           [{:type :diagnose :kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen}]]
-          (let [prev-bo (long (or (:backoff-ms prev) base-bo))
-                att (long (or (:attempts prev) 0))
-                jitter (if (some? (:jitter-ms event))
-                         (long (:jitter-ms event))
-                         (deterministic-redial-jitter-ms pid (inc att) base-bo))
-                next-bo (min max-bo (max base-bo (+ (* 2 prev-bo) jitter)))
+          [(bump-rd-diag st0 :ignored-stale)
+           [(diag-eff {:kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen})]]
+          (let [att (long (or (:attempts prev) 0))
+                next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo pid (inc att) (:jitter-ms event))
+                cd-until (long (or (:cooldown-until-ms prev) 0))
                 exhausted? (>= att max-att)
                 next-peer (assoc prev
                                  :status (if exhausted? :exhausted :down)
                                  :backoff-ms next-bo
-                                 :next-retry-ms (+ now-ms next-bo))
+                                 :next-retry-ms (max cd-until (+ now-ms next-bo))
+                                 :opened-at-ms nil
+                                 :dial-started-at-ms nil)
                 st1 (-> st0
                         (assoc-in [:peers pid] next-peer)
                         (update :in-flight disj pid)
                         (cond-> exhausted? (bump-rd-diag :redials-exhausted)))
                 effs (if exhausted?
-                       [{:type :diagnose :kind :redial-exhausted :peer-id pid :attempts att :generation cur-gen}]
+                       [(diag-eff {:kind :redial-exhausted :peer-id pid :attempts att :generation cur-gen})]
                        [])]
             [st1 effs])))
 
       :visibility-change
       (let [new-vis (if (= (str (:state event)) "hidden") "hidden" "visible")
+            prev-vis (:visibility-state st0)
             st1 (assoc st0 :visibility-state new-vis)]
-        (if (and (= new-vis "visible") (not (:disconnected? st1)))
-          ;; Re-arm exhausted/down peers when tab becomes visible
+        (cond
+          (and (= new-vis "hidden") (not= prev-vis "hidden"))
+          [st1 [(diag-eff {:kind :redial-paused-hidden :state "hidden"})]]
+
+          (and (= new-vis "visible") (not (:disconnected? st1)))
+          ;; Never wipe active backoff or cooldown on tab focus! Only gently re-arm
+          ;; :exhausted peers whose cooldown has expired for 1 staggered probe.
           (let [rearmed-peers (reduce-kv
                                (fn [m k p]
-                                 (if (contains? #{:down :exhausted} (:status p))
-                                   (assoc m k (assoc p
-                                                     :status :down
-                                                     :attempts 0
-                                                     :backoff-ms base-bo
-                                                     :next-retry-ms now-ms))
-                                   (assoc m k p)))
+                                 (let [cd-until (long (or (:cooldown-until-ms p) 0))
+                                       jitter (deterministic-redial-jitter-ms k (long (or (:attempts p) 0)) base-bo)
+                                       stagger (+ now-ms (max default-redial-focus-stagger-ms jitter))]
+                                   (cond
+                                     (and (= :exhausted (:status p)) (>= now-ms cd-until))
+                                     (assoc m k (assoc p
+                                                       :status :down
+                                                       :attempts (max 0 (dec max-att))
+                                                       :next-retry-ms (max (long (or (:next-retry-ms p) 0)) stagger)))
+
+                                     (= :down (:status p))
+                                     (assoc m k (assoc p
+                                                       :next-retry-ms (max (long (or (:next-retry-ms p) 0))
+                                                                           cd-until
+                                                                           stagger)))
+
+                                     :else
+                                     (assoc m k p))))
                                {}
                                (:peers st1))]
             [(assoc st1 :peers rearmed-peers) []])
+
+          :else
           [st1 []]))
 
       :tick
-      (cond
-        (:disconnected? st0)
-        [st0 []]
+      (let [ev-tgen (:timer-gen event)]
+        (cond
+          (and (some? ev-tgen) (< (long ev-tgen) cur-tgen))
+          [(bump-rd-diag st0 :stale-timer-ignored)
+           [(diag-eff {:kind :redial-stale-timer-ignored :event-timer-gen ev-tgen :current-timer-gen cur-tgen})]]
 
-        (= "hidden" (:visibility-state st0))
-        [(update-in st0 [:diagnostics :hidden-throttled] (fnil inc 0)) []]
+          (:disconnected? st0)
+          [st0 []]
 
-        :else
-        (let [in-flight (or (:in-flight st0) #{})
-              avail-slots (max 0 (- max-conc (count in-flight)))]
-          (if (zero? avail-slots)
-            [st0 []]
-            (let [eligible (->> (sort (keys (:peers st0)))
-                                (map #(get-in st0 [:peers %]))
-                                (filter (fn [p]
-                                          (and (= :down (:status p))
-                                               (not (contains? in-flight (:peer-id p)))
-                                               (< (long (or (:attempts p) 0)) max-att)
-                                               (>= now-ms (long (or (:next-retry-ms p) 0))))))
-                                (take avail-slots)
-                                vec)]
-              (reduce
-               (fn [[s effs] p]
-                 (let [p-id (:peer-id p)
-                       next-gen (inc (long (or (:generation p) 0)))
-                       next-att (inc (long (or (:attempts p) 0)))
-                       updated-p (assoc p
-                                        :status :dialing
-                                        :generation next-gen
-                                        :attempts next-att)]
-                   [(-> s
-                        (assoc-in [:peers p-id] updated-p)
-                        (update :in-flight conj p-id)
-                        (update-in [:diagnostics :redials-started] (fnil inc 0)))
-                    (conj effs {:type :start-dial
-                                :peer-id p-id
-                                :generation next-gen
-                                :attempt next-att})]))
-               [st0 []]
-               eligible)))))
+          :else
+          ;; Step 1: Promote sustained-open peers (>= sustained-open-ms) -> cleanly reset backoff/attempts.
+          ;; Step 2: Sweep stuck in-flight dials (>= dial-timeout-ms) -> emit :close-peer-transport & escalate backoff.
+          (let [[st-swept sweep-effs]
+                (reduce
+                 (fn [[s effs] p-id]
+                   (let [p (get-in s [:peers p-id])]
+                     (cond
+                       (and (= :open (:status p))
+                            (some? (:opened-at-ms p))
+                            (>= (- now-ms (long (:opened-at-ms p))) sustain-ms)
+                            (or (pos? (long (or (:attempts p) 0)))
+                                (> (long (or (:backoff-ms p) base-bo)) base-bo)
+                                (pos? (long (or (:cooldown-until-ms p) 0)))))
+                       [(assoc-in s [:peers p-id] (assoc p :attempts 0 :backoff-ms base-bo :cooldown-until-ms 0))
+                        effs]
+
+                       (and (some? dial-to-ms)
+                            (= :dialing (:status p))
+                            (some? (:dial-started-at-ms p))
+                            (>= (- now-ms (long (:dial-started-at-ms p))) dial-to-ms))
+                       (let [next-gen (inc (long (or (:generation p) 0)))
+                             next-att (min max-att (inc (long (or (:attempts p) 0))))
+                             next-bo (compute-redial-backoff-ms (:backoff-ms p) base-bo max-bo p-id next-att nil)
+                             cd-until (long (or (:cooldown-until-ms p) 0))
+                             exhausted? (>= next-att max-att)
+                             updated-p (assoc p
+                                              :status (if exhausted? :exhausted :down)
+                                              :generation next-gen
+                                              :attempts next-att
+                                              :backoff-ms next-bo
+                                              :next-retry-ms (max cd-until (+ now-ms next-bo))
+                                              :dial-started-at-ms nil)]
+                         [(-> s
+                              (assoc-in [:peers p-id] updated-p)
+                              (update :in-flight disj p-id)
+                              (bump-rd-diag :dial-timeouts)
+                              (cond-> exhausted? (bump-rd-diag :redials-exhausted)))
+                          (-> effs
+                              (conj {:type :close-peer-transport
+                                     :peer-id p-id
+                                     :generation next-gen
+                                     :cause "redial-dial-timeout"})
+                              (conj (diag-eff {:kind :redial-dial-timeout
+                                               :peer-id p-id
+                                               :generation next-gen
+                                               :attempts next-att
+                                               :backoff-ms next-bo})))])
+
+                       :else
+                       [s effs])))
+                 [st0 []]
+                 (sort (keys (:peers st0))))]
+            (if (= "hidden" (:visibility-state st-swept))
+              [(bump-rd-diag st-swept :hidden-throttled) sweep-effs]
+              (let [in-flight (or (:in-flight st-swept) #{})
+                    avail-slots (max 0 (- max-conc (count in-flight)))]
+                (if (zero? avail-slots)
+                  [st-swept sweep-effs]
+                  (let [eligible (->> (sort (keys (:peers st-swept)))
+                                      (map #(get-in st-swept [:peers %]))
+                                      (filter (fn [p]
+                                                (let [cd-until (long (or (:cooldown-until-ms p) 0))
+                                                      ready-at (max (long (or (:next-retry-ms p) 0)) cd-until)]
+                                                  (and (= :down (:status p))
+                                                       (not (contains? in-flight (:peer-id p)))
+                                                       (< (long (or (:attempts p) 0)) max-att)
+                                                       (>= now-ms ready-at)))))
+                                      (take avail-slots)
+                                      vec)]
+                    (reduce
+                     (fn [[s effs] p]
+                       (let [p-id (:peer-id p)
+                             next-gen (inc (long (or (:generation p) 0)))
+                             next-att (inc (long (or (:attempts p) 0)))
+                             updated-p (assoc p
+                                              :status :dialing
+                                              :generation next-gen
+                                              :attempts next-att
+                                              :dial-started-at-ms now-ms)]
+                         [(-> s
+                              (assoc-in [:peers p-id] updated-p)
+                              (update :in-flight conj p-id)
+                              (bump-rd-diag :redials-started))
+                          (conj effs {:type :start-dial
+                                      :peer-id p-id
+                                      :generation next-gen
+                                      :attempt next-att})]))
+                     [st-swept sweep-effs]
+                     eligible))))))))
 
       [st0 []])))
 

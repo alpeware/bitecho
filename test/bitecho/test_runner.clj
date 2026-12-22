@@ -269,6 +269,7 @@
             [bitecho.wave14a-jvm-p2p-udp-ice-lite-parity-test]
             [bitecho.wave14b-defense-hardening-test]
             [bitecho.wave14c-event-and-inventory-hardening-test]
+            [bitecho.wave15a-browser-webrtc-redial-backoff-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]
