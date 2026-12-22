@@ -176,6 +176,10 @@
         {:ok? false :error :rpc-invalid-retention-mode
          :effects [(diag-fx :rpc-invalid-retention-mode {:service-id sid :settlement-mode smode :retention ret})]}
 
+        (and (not= :free smode) (not= :wal-pinned ret))
+        {:ok? false :error :rpc-invalid-retention-mode
+         :effects [(diag-fx :rpc-invalid-retention-mode {:service-id sid :settlement-mode smode :retention ret})]}
+
         (or (empty? roles) (not (every? valid-roles roles)))
         {:ok? false :error :rpc-invalid-allowed-roles :effects [(diag-fx :rpc-invalid-allowed-roles {:service-id sid})]}
 

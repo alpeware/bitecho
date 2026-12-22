@@ -8297,19 +8297,23 @@
                          (fn [rt]
                            (let [gw0 (or (:service-gateway rt) (service-gw/init-gateway-state {}))
                                  [gw1 g-fx] (service-gw/transition-gateway
-                                             gw0 {:type :admit-paid-rpc
-                                                  :sender sender
-                                                  :service-id svc-name
-                                                  :op op-kw
-                                                  :req-id req-id
-                                                  :payload raw-payload
-                                                  :current-epoch cur-ep
-                                                  :now-ms now-ms
-                                                  :channel-id local-ch-id
-                                                  :channel-cap local-cap
-                                                  :channel-expiry-epoch local-exp
-                                                  :faucet-dac? local-faucet?
-                                                  :payment wire-payment})]
+                                             gw0 (cond-> {:type :admit-paid-rpc
+                                                          :sender sender
+                                                          :service-id svc-name
+                                                          :op op-kw
+                                                          :req-id req-id
+                                                          :payload raw-payload
+                                                          :current-epoch cur-ep
+                                                          :now-ms now-ms
+                                                          :channel-id local-ch-id
+                                                          :channel-cap local-cap
+                                                          :channel-expiry-epoch local-exp
+                                                          :faucet-dac? local-faucet?
+                                                          :payment wire-payment}
+                                                   (some? (:channel-raw-cap ch-meta))
+                                                   (assoc :channel-raw-cap (:channel-raw-cap ch-meta))
+                                                   (some? (:channel-spent ch-meta))
+                                                   (assoc :channel-spent (:channel-spent ch-meta))))]
                              (reset! gw-admit-cell g-fx)
                              (assoc rt :service-gateway gw1)))))
               gw-admit-fx @gw-admit-cell
@@ -8377,6 +8381,7 @@
                                              :dac verified-dac
                                              :op op-kw
                                              :req-id req-id
+                                             :skip-idempotency? paid-svc?
                                              :payload raw-payload
                                              :now-ms now-ms})
                              queued-or-exec? (and (not (some #(= :diagnose (:effect %)) fx))
@@ -8496,14 +8501,16 @@
                                                                :sender (:sender cur-exec)
                                                                :req-id (:req-id cur-exec)
                                                                :generation (:generation cur-exec)
+                                                               :service-generation (:service-generation cur-exec)
                                                                :now-ms (.now js/Date)}
                                                               eval-res))
+                                       res-accepted? (boolean (some #(= :send-peer-rpc-res (:effect %)) cfx))
                                        rinfo (get-in rt [:plugin-rpc :reply-routes rkey])
-                                       [gw' gcfx] (if-let [lid (:lease-id rinfo)]
+                                       [gw' gcfx] (if (and res-accepted? (:lease-id rinfo))
                                                     (service-gw/transition-gateway
                                                      (:service-gateway rt)
                                                      (cond-> {:type :complete-paid-rpc
-                                                              :lease-id lid
+                                                              :lease-id (:lease-id rinfo)
                                                               :generation (:gw-generation rinfo)
                                                               :ok? (boolean (:ok? eval-res))
                                                               :result (:data eval-res)
@@ -8517,10 +8524,11 @@
                                    (reset! cfx-cell cfx)
                                    (reset! route-cell rinfo)
                                    (reset! gw-comp-cell gcfx)
-                                   (-> rt
-                                       (assoc-in [:plugin-rpc :registry] reg')
-                                       (assoc :service-gateway gw')
-                                       (update-in [:plugin-rpc :reply-routes] dissoc rkey)))))
+                                   (cond-> (-> rt
+                                               (assoc-in [:plugin-rpc :registry] reg')
+                                               (assoc :service-gateway gw'))
+                                     res-accepted?
+                                     (update-in [:plugin-rpc :reply-routes] dissoc rkey)))))
                         (let [gcfx @gw-comp-cell
                               wal-comp-res (if (seq gcfx)
                                              (flush-gateway-wal-effects! runtime-atom state-dir gcfx)

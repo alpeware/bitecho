@@ -20,6 +20,7 @@
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.registry :as rpc-reg]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.set :as set]
@@ -992,10 +993,20 @@
   ([] (init-plugin-registry nil))
   ([opts]
    {:generation 1
+    :service-generations {}
     :allow-describe? (boolean (:allow-describe? opts))
     :allow-paid-billing? (boolean (:allow-paid-billing? opts))
     :plugins {}
     :diagnostics {:last-error nil}}))
+
+(defn plugin-service-generation
+  "Returns the per-service generation integer for `svc` (BIP-059 S4a-2 H2b)."
+  [state svc]
+  (long (get-in state [:service-generations svc] 1)))
+
+(defn- bump-service-generation
+  [state svc]
+  (update-in state [:service-generations svc] #(inc (long (or % 1)))))
 
 (defn- inc-diag
   [state reason]
@@ -1127,10 +1138,10 @@
       [(apply dissoc applied evict-ks) keep-order])))
 
 (defn canonical-plugin-payload-sha256
-  "BIP-059 S0: Computes canonical Fressian SHA-256 hex digest of a plugin RPC payload map,
-   matching `bitecho.rpc.service-gateway` (key-order invariant across JVM/Node/Browser)."
+  "BIP-059 S0/S4a-2: Computes canonical Fressian SHA-256 hex digest of a plugin RPC payload map,
+   delegating to `bitecho.rpc.registry/canonical-payload-sha256` (key-order invariant, `0` `pr-str`)."
   [payload]
-  (crypto/sha256-hex (fressian/encode-canonical (if (some? payload) payload {}))))
+  (rpc-reg/canonical-payload-sha256 (if (some? payload) payload {})))
 
 (defn- make-plugin-audit
   [{:keys [service-id op version generation caller req-id payload-sha256 result-sha256
@@ -1267,7 +1278,7 @@
                                          [st []])
                       st' (-> st-c
                               (assoc-in [:plugins svc] entry)
-                              (update :generation inc))]
+                              (bump-service-generation svc))]
                   [st' (into [{:effect :persist-plugin-pins
                                :installed-service-id svc
                                :pins (build-durable-pins (:plugins st'))}]
@@ -1283,7 +1294,7 @@
                                   (assoc-in [:plugins svc :enabled?] true)
                                   (assoc-in [:plugins svc :in-flight] nil)
                                   (assoc-in [:plugins svc :queue] [])
-                                  (update :generation inc))
+                                  (bump-service-generation svc))
                         (contains? event :advertise?)
                         (assoc-in [:plugins svc :advertise?] (boolean (:advertise? event))))]
               [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
@@ -1299,7 +1310,7 @@
                           (assoc-in [:plugins svc :enabled?] false)
                           (assoc-in [:plugins svc :in-flight] nil)
                           (assoc-in [:plugins svc :queue] [])
-                          (update :generation inc))]
+                          (bump-service-generation svc))]
               [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
                          cancel-fx)])))
 
@@ -1318,7 +1329,7 @@
                           (assoc-in [:plugins svc :lkg-pricing-override] nil)
                           (assoc-in [:plugins svc :in-flight] nil)
                           (assoc-in [:plugins svc :queue] [])
-                          (update :generation inc))]
+                          (bump-service-generation svc))]
               [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
                          cancel-fx)])))
 
@@ -1330,7 +1341,7 @@
             (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
                   st' (-> st-c
                           (update :plugins dissoc svc)
-                          (update :generation inc))]
+                          (bump-service-generation svc))]
               [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
                          cancel-fx)])))
 
@@ -1405,8 +1416,10 @@
               (if-not (:ok? auth)
                 (fail (:error auth) (:detail auth))
                 (let [idem-key [pk svc op req-id]
-                      cached (get-in p [:applied-req-ids idem-key])
-                      pending-dup (when-not cached (find-pending-invoke p pk op req-id))]
+                      skip-idemp? (true? (:skip-idempotency? event))
+                      cached (when-not skip-idemp? (get-in p [:applied-req-ids idem-key]))
+                      pending-dup (when-not cached (find-pending-invoke p pk op req-id))
+                      svc-gen (plugin-service-generation st svc)]
                   (cond
                     (and cached (= payload-sha (:payload-sha256 cached)))
                     [st [{:effect :return-cached-plugin-response
@@ -1436,6 +1449,8 @@
                                    :payload payload
                                    :payload-sha256 payload-sha
                                    :service-seq next-seq
+                                   :service-generation svc-gen
+                                   :skip-idempotency? skip-idemp?
                                    :now-ms (long (or (:now-ms event) 0))}
                           st' (-> st
                                   (assoc-in [:plugins svc :in-flight] req-rec)
@@ -1446,6 +1461,7 @@
                              :sender pk
                              :req-id req-id
                              :generation cur-gen
+                             :service-generation svc-gen
                              :service-seq next-seq
                              :payload payload
                              :payload-sha256 payload-sha
@@ -1463,6 +1479,8 @@
                                  :op op
                                  :payload payload
                                  :payload-sha256 payload-sha
+                                 :service-generation svc-gen
+                                 :skip-idempotency? skip-idemp?
                                  :now-ms (long (or (:now-ms event) 0))}
                           st' (update-in st [:plugins svc :queue] conj q-rec)]
                       [st' []])))))))
@@ -1472,8 +1490,28 @@
               p (get-in st [:plugins svc])
               inflight (:in-flight p)
               pk (norm-pk (:sender event))
-              req-id (:req-id event)]
+              req-id (:req-id event)
+              cur-sgen (plugin-service-generation st svc)
+              ev-sgen (:service-generation event)]
           (cond
+            ;; Per-service generation fence (H2b): enforces exact match whenever :service-generation is supplied
+            ;; (all S4a-2 shell callers) or when live inflight was stamped under a prior service generation
+            ;; (preserving legacy unit-test compat where :service-generation is omitted and inflight matches cur-sgen).
+            (or (and (some? ev-sgen)
+                     (or (not (integer? ev-sgen))
+                         (not= (long ev-sgen) cur-sgen)
+                         (and inflight
+                              (some? (:service-generation inflight))
+                              (not= (long ev-sgen) (long (:service-generation inflight))))))
+                (and inflight
+                     (some? (:service-generation inflight))
+                     (not= (long (:service-generation inflight)) cur-sgen)))
+            (fail :stale-generation-ignored
+                  {:service-id svc
+                   :event-service-gen ev-sgen
+                   :current-service-gen cur-sgen
+                   :event-type :complete-invoke})
+
             (or (nil? p) (nil? inflight) (not= req-id (:req-id inflight)) (not= pk (:sender inflight)))
             (fail :plugin-unknown-or-stale-completion {:service-id svc :req-id req-id})
 
@@ -1501,20 +1539,22 @@
                   resp (if eff-ok?
                          {:ok? true :data redacted-data}
                          {:ok? false :error eff-err})
-                  result-sha (crypto/sha256-hex (utf8-bytes (pr-str resp)))
+                  result-sha (rpc-reg/canonical-payload-sha256 resp)
                   idem-key [pk svc op req-id]
-                  [applied' order'] (evict-applied-ring
-                                     (assoc (:applied-req-ids p)
-                                            idem-key
-                                            {:payload-sha256 (:payload-sha256 inflight)
-                                             :response resp})
-                                     (conj (:applied-order p) idem-key))
+                  [applied' order'] (if (true? (:skip-idempotency? inflight))
+                                      [(:applied-req-ids p) (:applied-order p)]
+                                      (evict-applied-ring
+                                       (assoc (:applied-req-ids p)
+                                              idem-key
+                                              {:payload-sha256 (:payload-sha256 inflight)
+                                               :response resp})
+                                       (conj (:applied-order p) idem-key)))
                   q (:queue p)
                   [next-inflight rem-q next-seq next-exec-fx]
                   (if (seq q)
                     (let [head-q (first q)
                           nsq (inc (long (or (:service-seq p) 0)))
-                          inf (assoc head-q :service-seq nsq)]
+                          inf (assoc head-q :service-seq nsq :service-generation cur-sgen)]
                       [inf (vec (rest q)) nsq
                        [{:effect :execute-plugin-invoke
                          :service-id svc
@@ -1522,6 +1562,7 @@
                          :sender (:sender head-q)
                          :req-id (:req-id head-q)
                          :generation cur-gen
+                         :service-generation cur-sgen
                          :service-seq nsq
                          :payload (:payload head-q)
                          :payload-sha256 (:payload-sha256 head-q)

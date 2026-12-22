@@ -345,10 +345,18 @@
    :paid-admission-halted? false
    :provider-principal (when provider-principal (rpc/canonical-principal-str provider-principal))
    :signing-configured? (boolean (or signing-configured? (some? provider-privkey) (fn? provider-sign-fn)))
-   :committed-ring-cap (long (or committed-ring-cap default-committed-ring-cap))
-   :active-reserve-cap (long (or active-reserve-cap default-active-reserve-cap))
-   :max-pinned-escrows (long (or max-pinned-escrows default-max-pinned-escrows))
-   :replay-window-epochs (long (or replay-window-epochs default-replay-window-epochs))
+   :committed-ring-cap (if (and (safe-ech-int? committed-ring-cap) (pos? (long committed-ring-cap)))
+                         (long committed-ring-cap)
+                         default-committed-ring-cap)
+   :active-reserve-cap (if (and (safe-ech-int? active-reserve-cap) (pos? (long active-reserve-cap)))
+                         (long active-reserve-cap)
+                         default-active-reserve-cap)
+   :max-pinned-escrows (if (and (safe-ech-int? max-pinned-escrows) (pos? (long max-pinned-escrows)))
+                         (long max-pinned-escrows)
+                         default-max-pinned-escrows)
+   :replay-window-epochs (if (safe-ech-int? replay-window-epochs)
+                           (long replay-window-epochs)
+                           default-replay-window-epochs)
    :lease-seq 0
    :replay-hits-count 0
    :services {}

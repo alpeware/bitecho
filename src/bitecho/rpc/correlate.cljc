@@ -62,7 +62,9 @@
   "Resets client correlation generation and aborts affected pending calls cleanly:
    - 1-arity `(bump-generation state)`: global transport reset; bumps `:generation` and aborts all pending calls.
    - 2-arity `(bump-generation state peer-key)`: per-peer session reset; bumps `[:peer-generations peer-key]`
-     and aborts ONLY `peer-key`'s pending calls (leaving sibling peers completely untouched)."
+     and aborts ONLY `peer-key`'s pending calls (leaving sibling peers completely untouched).
+     Idle peer generation entries are FIFO-evicted down to `:max-peer-generations` while active peers
+     with live pending calls are retained (bounded by `:max-pending`)."
   ([state]
    (let [next-gen (inc (long (or (:generation state) 1)))
          dropped (vals (:pending state))

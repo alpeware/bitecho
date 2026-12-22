@@ -13,6 +13,7 @@
      inner sender, expired grant, or invalid admin op emits a counted `:diagnose`
      and redacted audit record."
   (:require [bitecho.crypto :as crypto]
+            [bitecho.rpc.registry :as rpc-reg]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -757,6 +758,7 @@
     :rate-buckets {}
     :devops-admin-idempotency {}
     :devops-admin-idempotency-order []
+    :devops-inflight {}
     :replay-window-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
     :max-seen-req-ids (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
     :max-rate-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)
@@ -771,6 +773,24 @@
                   :devops-idempotency-key-required 0
                   :devops-idempotency-replayed 0
                   :last-error nil}}))
+
+(defn devops-service-descriptor
+  "BIP-059 S4a-2 (`Axiom 2854 L1`): Canonical immutable descriptor for structured `:devops/*`
+   host ops enforcing `:retention :durable-ring` and `:require-grant? true`."
+  []
+  {:service-id "devops"
+   :ops allowed-structured-devops-ops
+   :pricing-model :free
+   :settlement-mode :free
+   :price-ech 0
+   :retention :durable-ring
+   :require-grant? true
+   :executor-id :exec/devops-argv
+   :allowed-roles #{:relay :node :light-node}})
+
+(defn- bump-peer-diag
+  [st k]
+  (update-in st [:diagnostics k] (fnil inc 0)))
 
 (defn devops-idempotency-cache-key
   "Returns canonical scoped cache key `[peer-or-global norm-op trimmed-key]`."
@@ -791,10 +811,12 @@
         [idem' keep-order]))))
 
 (defn check-and-record-devops-idempotency
-  "Pure durable `:devops-admin` / `:devops/*` bounded ring-buffer idempotency check (`Axiom L1` / BIP-053 M1).
+  "Pure durable `:devops-admin` / `:devops/*` bounded ring-buffer idempotency check (`Axiom L1` / BIP-053 M1 / BIP-059 S4a-2).
    Survives `seen-req-ids` eviction so admin mutations cannot be replayed.
    - Missing/invalid key -> `[st' {:ok? false :duplicate? false :error :devops-idempotency-key-required :state st'}]`
+   - Payload mismatch -> `[st' {:ok? false :duplicate? false :error :rpc-idempotency-payload-mismatch :state st'}]`
    - Replay -> `[st' {:ok? false :duplicate? true :error :devops-admin-idempotency-replay :idempotency-key k :cache-key ck :cached-response ... :state st'}]`
+   - Saturated ring -> `[st' {:ok? false :duplicate? false :error :devops-idempotency-ring-full :state st'}]`
    - Fresh -> `[st' {:ok? true :duplicate? false :idempotency-key k :cache-key ck :state st'}]`."
   ([state idempotency-key op now-ms]
    (check-and-record-devops-idempotency state idempotency-key op now-ms nil))
@@ -804,7 +826,7 @@
              (str/trim idempotency-key))]
      (if (nil? k)
        (let [st' (-> st
-                     (update-in [:diagnostics :devops-idempotency-key-required] (fnil inc 0))
+                     (bump-peer-diag :devops-idempotency-key-required)
                      (assoc-in [:diagnostics :last-error] :devops-idempotency-key-required))]
          [st' {:ok? false
                :duplicate? false
@@ -814,24 +836,56 @@
              peer (normalize-pubkey (:peer opts))
              cache-key (devops-idempotency-cache-key peer norm-op k)
              idem (or (:devops-admin-idempotency st) {})
+             win-ms (long (or (:replay-window-ms st) default-replay-window-ms))
+             inflight-cutoff (- (long (or now-ms 0)) win-ms)
+             inflight (into {}
+                            (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) inflight-cutoff)))
+                            (or (:devops-inflight st) {}))
              order (vec (or (:devops-admin-idempotency-order st) (keys idem)))
-             max-cap (long (or (:max-devops-idempotency st) 4096))]
-         (if (contains? idem cache-key)
+             max-cap (long (or (:max-devops-idempotency st) 4096))
+             incoming-sha (:payload-sha256 opts)]
+         (cond
+           (contains? idem cache-key)
            (let [entry (get idem cache-key)
-                 st' (-> st
-                         (update-in [:diagnostics :devops-idempotency-replayed] (fnil inc 0))
-                         (assoc-in [:diagnostics :last-error] :devops-admin-idempotency-replay))]
+                 stored-sha (:payload-sha256 entry)]
+             (if (and stored-sha incoming-sha (not= stored-sha incoming-sha))
+               (let [st' (-> st
+                             (bump-peer-diag :rpc-idempotency-payload-mismatch)
+                             (assoc-in [:diagnostics :last-error] :rpc-idempotency-payload-mismatch))]
+                 [st' {:ok? false
+                       :duplicate? false
+                       :error :rpc-idempotency-payload-mismatch
+                       :idempotency-key k
+                       :cache-key cache-key
+                       :state st'}])
+               (let [st' (-> st
+                             (bump-peer-diag :devops-idempotency-replayed)
+                             (assoc-in [:diagnostics :last-error] :devops-admin-idempotency-replay))]
+                 [st' {:ok? false
+                       :duplicate? true
+                       :error :devops-admin-idempotency-replay
+                       :idempotency-key k
+                       :cache-key cache-key
+                       :cached-response (:response entry)
+                       :state st'}])))
+
+           (>= (+ (count idem) (count inflight)) max-cap)
+           (let [st' (-> st
+                         (bump-peer-diag :devops-idempotency-ring-full)
+                         (assoc-in [:diagnostics :last-error] :devops-idempotency-ring-full))]
              [st' {:ok? false
-                   :duplicate? true
-                   :error :devops-admin-idempotency-replay
+                   :duplicate? false
+                   :error :devops-idempotency-ring-full
                    :idempotency-key k
                    :cache-key cache-key
-                   :cached-response (:response entry)
                    :state st'}])
+
+           :else
            (let [entry (cond-> {:ts-ms (long (or now-ms 0))
                                 :op norm-op
                                 :peer peer
                                 :idempotency-key k}
+                         incoming-sha (assoc :payload-sha256 incoming-sha)
                          (contains? opts :cached-response)
                          (assoc :response (redact-devops-response (:cached-response opts))))
                  [idem' order'] (evict-devops-idempotency-ring
@@ -849,8 +903,8 @@
 
 (defn record-devops-idempotency-response
   "Atomically records a secret-redacted devops host-op response into the bounded
-   idempotency ring buffer so subsequent replays return the cached response without
-   re-executing the host operation."
+   idempotency ring buffer (moving from `:devops-inflight` and preserving `:payload-sha256`)
+   so subsequent replays return the cached response without re-executing the host operation."
   ([state idempotency-key op response now-ms]
    (record-devops-idempotency-response state idempotency-key op response now-ms nil))
   ([state idempotency-key op response now-ms opts]
@@ -863,28 +917,38 @@
              peer (normalize-pubkey (:peer opts))
              cache-key (devops-idempotency-cache-key peer norm-op k)
              idem (or (:devops-admin-idempotency st) {})
+             inflight (or (:devops-inflight st) {})
+             inf-entry (get inflight cache-key)
              order (vec (or (:devops-admin-idempotency-order st) (keys idem)))
              max-cap (long (or (:max-devops-idempotency st) 4096))
              redacted (redact-devops-response response)
              existing (get idem cache-key)
-             entry (assoc (or existing {:ts-ms (long (or now-ms 0))
-                                        :op norm-op
-                                        :peer peer
-                                        :idempotency-key k})
-                          :response redacted
-                          :completed-at-ms (long (or now-ms 0)))
-             order1 (if (contains? idem cache-key) order (conj order cache-key))
-             [idem' order'] (evict-devops-idempotency-ring
-                             (assoc idem cache-key entry)
-                             order1
-                             max-cap)
-             st' (assoc st
-                        :devops-admin-idempotency idem'
-                        :devops-admin-idempotency-order order')]
-         [st' {:ok? true
-               :idempotency-key k
-               :cache-key cache-key
-               :cached-response redacted}])))))
+             psha (or (:payload-sha256 opts) (:payload-sha256 inf-entry) (:payload-sha256 existing))
+             entry (cond-> (assoc (or existing inf-entry {:ts-ms (long (or now-ms 0))
+                                                          :op norm-op
+                                                          :peer peer
+                                                          :idempotency-key k})
+                                  :response redacted
+                                  :completed-at-ms (long (or now-ms 0)))
+                     psha (assoc :payload-sha256 psha))
+             order1 (if (contains? idem cache-key) order (conj order cache-key))]
+         (if (and (not (contains? idem cache-key)) (>= (count idem) max-cap))
+           [(-> (assoc st :devops-inflight (dissoc inflight cache-key))
+                (bump-peer-diag :devops-idempotency-ring-full)
+                (assoc-in [:diagnostics :last-error] :devops-idempotency-ring-full))
+            {:ok? false :error :devops-idempotency-ring-full :idempotency-key k :cache-key cache-key}]
+           (let [[idem' order'] (evict-devops-idempotency-ring
+                                 (assoc idem cache-key entry)
+                                 order1
+                                 max-cap)
+                 st' (assoc st
+                            :devops-admin-idempotency idem'
+                            :devops-admin-idempotency-order order'
+                            :devops-inflight (dissoc inflight cache-key))]
+             [st' {:ok? true
+                   :idempotency-key k
+                   :cache-key cache-key
+                   :cached-response redacted}])))))))
 
 (defn- prune-seen-req-ids
   [seen now-ms window-ms max-entries]
@@ -1074,48 +1138,128 @@
                                                  :app-origin (:app-origin event)
                                                  :capability-scope (:capability-scope event)})}]])
                 (let [idem-key (or (:idempotency-key plan) req-id)
-                      cache-key (devops-idempotency-cache-key sender norm-op idem-key)]
-                  (if (contains? (:devops-admin-idempotency st) cache-key)
-                  ;; Live replay hit: return cached redacted response WITHOUT re-executing host op!
+                      cache-key (devops-idempotency-cache-key sender norm-op idem-key)
+                      payload-sha (rpc-reg/canonical-payload-sha256 (or (:payload event) {}))
+                      idem (or (:devops-admin-idempotency st) {})
+                      inflight-cutoff (- now-ms (long win-ms))
+                      inflight (into {}
+                                     (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) inflight-cutoff)))
+                                     (or (:devops-inflight st) {}))
+                      max-cap (long (or (:max-devops-idempotency st) 4096))
+                      committed-entry (get idem cache-key)
+                      inflight-entry (get inflight cache-key)]
+                  (cond
+                    ;; 1. Already committed in durable DevOps ring -> verify payload-sha256 before replay!
+                    (some? committed-entry)
                     (let [[st-dup dup-res] (check-and-record-devops-idempotency
                                             (assoc st :seen-req-ids seen1)
-                                            idem-key norm-op now-ms {:peer sender})]
-                      [(-> st-dup
-                           (update-in [:diagnostics :replayed] (fnil inc 0)))
+                                            idem-key norm-op now-ms {:peer sender :payload-sha256 payload-sha})]
+                      (if (= :rpc-idempotency-payload-mismatch (:error dup-res))
+                        [(bump-peer-diag st-dup :denied)
+                         [{:effect :diagnose
+                           :type :diagnose
+                           :reason :rpc-idempotency-payload-mismatch
+                           :sender sender
+                           :op norm-op
+                           :req-id req-id
+                           :idempotency-key idem-key}
+                          {:effect :audit
+                           :record (make-audit-record {:sender sender
+                                                       :op norm-op
+                                                       :tier (:sci-tier auth-res)
+                                                       :req-id req-id
+                                                       :ok? false
+                                                       :error :rpc-idempotency-payload-mismatch
+                                                       :now-ms now-ms
+                                                       :app-origin (:app-origin event)
+                                                       :capability-scope (:capability-scope event)})}]]
+                        [(bump-peer-diag st-dup :replayed)
+                         [{:effect :diagnose
+                           :type :diagnose
+                           :reason :devops-admin-idempotency-replay
+                           :sender sender
+                           :op norm-op
+                           :req-id req-id
+                           :idempotency-key idem-key
+                           :duplicate? true}
+                          {:effect :return-cached-devops-response
+                           :req-id req-id
+                           :sender sender
+                           :op norm-op
+                           :idempotency-key idem-key
+                           :cache-key cache-key
+                           :duplicate? true
+                           :cached-response (:cached-response dup-res)}
+                          {:effect :audit
+                           :record (make-audit-record {:sender sender
+                                                       :op norm-op
+                                                       :tier (:sci-tier auth-res)
+                                                       :req-id req-id
+                                                       :ok? true
+                                                       :error :devops-admin-idempotency-replay
+                                                       :now-ms now-ms
+                                                       :app-origin (:app-origin event)
+                                                       :capability-scope (:capability-scope event)})}]]))
+
+                    ;; 2. Concurrent retry while DevOps op is STILL in-flight -> fail closed :rpc-request-in-flight!
+                    (some? inflight-entry)
+                    (let [mismatch? (and (:payload-sha256 inflight-entry)
+                                         (not= (:payload-sha256 inflight-entry) payload-sha))
+                          err (if mismatch? :rpc-idempotency-payload-mismatch :rpc-request-in-flight)]
+                      [(-> (assoc st :seen-req-ids seen1)
+                           (bump-peer-diag err)
+                           (assoc-in [:diagnostics :last-error] err))
                        [{:effect :diagnose
                          :type :diagnose
-                         :reason :devops-admin-idempotency-replay
+                         :reason err
                          :sender sender
                          :op norm-op
                          :req-id req-id
-                         :idempotency-key idem-key
-                         :duplicate? true}
-                        {:effect :return-cached-devops-response
-                         :req-id req-id
-                         :sender sender
-                         :op norm-op
-                         :idempotency-key idem-key
-                         :cache-key cache-key
-                         :duplicate? true
-                         :cached-response (:cached-response dup-res)}
+                         :idempotency-key idem-key}
                         {:effect :audit
                          :record (make-audit-record {:sender sender
                                                      :op norm-op
                                                      :tier (:sci-tier auth-res)
                                                      :req-id req-id
-                                                     :ok? true
-                                                     :error :devops-admin-idempotency-replay
+                                                     :ok? false
+                                                     :error err
                                                      :now-ms now-ms
                                                      :app-origin (:app-origin event)
                                                      :capability-scope (:capability-scope event)})}]])
-                  ;; Fresh devops execution: enforce rate limit BEFORE recording in idempotency ring
+
+                    ;; 3. Saturated bounded durable DevOps ring (committed + in-flight) -> fail closed!
+                    (>= (+ (count idem) (count inflight)) max-cap)
+                    [(-> (assoc st :seen-req-ids seen1)
+                         (bump-peer-diag :devops-idempotency-ring-full)
+                         (assoc-in [:diagnostics :last-error] :devops-idempotency-ring-full))
+                     [{:effect :diagnose
+                       :type :diagnose
+                       :reason :devops-idempotency-ring-full
+                       :sender sender
+                       :op norm-op
+                       :req-id req-id
+                       :idempotency-key idem-key
+                       :cap max-cap}
+                      {:effect :audit
+                       :record (make-audit-record {:sender sender
+                                                   :op norm-op
+                                                   :tier (:sci-tier auth-res)
+                                                   :req-id req-id
+                                                   :ok? false
+                                                   :error :devops-idempotency-ring-full
+                                                   :now-ms now-ms
+                                                   :app-origin (:app-origin event)
+                                                   :capability-scope (:capability-scope event)})}]]
+
+                    ;; 4. Fresh DevOps execution: enforce rate limit, then track in :devops-inflight
+                    :else
                     (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
                           peer-ts (get buckets1 sender [])
                           max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
                       (if (>= (count peer-ts) max-pm)
                         [(-> st
                              (assoc :seen-req-ids seen1 :rate-buckets buckets1)
-                             (update-in [:diagnostics :rate-limited] (fnil inc 0))
+                             (bump-peer-diag :rate-limited)
                              (assoc-in [:diagnostics :last-error] :peer-rpc-rate-limited))
                          [{:effect :diagnose :type :diagnose :reason :peer-rpc-rate-limited :sender sender :req-id req-id}
                           {:effect :audit
@@ -1130,10 +1274,18 @@
                                                        :capability-scope (:capability-scope event)})}]]
                         (let [seen2 (assoc seen1 dedup-key now-ms)
                               buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
-                              [st-idem idem-res] (check-and-record-devops-idempotency
-                                                  (assoc st :seen-req-ids seen2 :rate-buckets buckets2)
-                                                  idem-key norm-op now-ms {:peer sender})]
-                          [(update-in st-idem [:diagnostics :allowed] (fnil inc 0))
+                              inf-rec {:ts-ms now-ms
+                                       :op norm-op
+                                       :peer sender
+                                       :req-id req-id
+                                       :idempotency-key idem-key
+                                       :payload-sha256 payload-sha}
+                              st-inf (-> st
+                                         (assoc :seen-req-ids seen2
+                                                :rate-buckets buckets2
+                                                :devops-inflight (assoc inflight cache-key inf-rec))
+                                         (bump-peer-diag :allowed))]
+                          [st-inf
                            [{:effect :execute-peer-rpc
                              :req-id req-id
                              :sender sender
@@ -1142,8 +1294,9 @@
                              :bounds (:bounds auth-res)
                              :grant-source (:grant-source auth-res)
                              :devops-plan plan
-                             :idempotency-key (:idempotency-key idem-res)
-                             :cache-key (:cache-key idem-res)}]])))))))
+                             :idempotency-key idem-key
+                             :payload-sha256 payload-sha
+                             :cache-key cache-key}]])))))))
 
             (and replayed? (not (plugin-op? norm-op)))
             [(-> st

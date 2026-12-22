@@ -55,6 +55,7 @@
             [bitecho.bip059-s2-trust-grant-test]
             [bitecho.bip059-s3-record-internal-test]
             [bitecho.bip059-s4-call-pipeline-model-test]
+            [bitecho.bip059-s4a2-live-wiring-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -368,6 +369,7 @@
                'bitecho.bip059-s2-trust-grant-test
                'bitecho.bip059-s3-record-internal-test
                'bitecho.bip059-s4-call-pipeline-model-test
+               'bitecho.bip059-s4a2-live-wiring-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

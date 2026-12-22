@@ -17,6 +17,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.core :as core]
+            [bitecho.rpc.registry :as rpc-reg]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -233,6 +234,7 @@
                                                             {:idempotency-key req-id})
                                                   k [peer op req-id]
                                                   in-ring? (contains? (:devops-admin-idempotency st) k)
+                                                  ring-full? (>= (count (:devops-admin-idempotency st)) max-cap)
                                                   [st1 fx1] (peer-rpc/reduce-peer-rpc-server
                                                              st
                                                              {:type :admit-req
@@ -247,20 +249,40 @@
                                                   diag-fx (some #(when (= :diagnose (:effect %)) %) fx1)
                                                   bounded? (and (<= (count (:devops-admin-idempotency st1)) max-cap)
                                                                 (<= (count (:devops-admin-idempotency-order st1)) max-cap))]
-                                              (if in-ring?
-                                                ;; Must hit cache, NEVER execute again, and return exact cached redacted response
-                                                (let [step-ok? (and bounded?
+                                              (cond
+                                                in-ring?
+                                                ;; Must hit cache iff payload matches, else fail closed :rpc-idempotency-payload-mismatch!
+                                                (let [expected-same? (= (rpc-reg/canonical-payload-sha256 payload)
+                                                                        (get-in st [:devops-admin-idempotency k :payload-sha256]))
+                                                      step-ok? (and bounded?
                                                                     (nil? exec-fx)
-                                                                    (some? cached-fx)
-                                                                    (true? (:duplicate? cached-fx))
-                                                                    (= :devops-admin-idempotency-replay (:reason diag-fx))
-                                                                    (= (get cached-by-key k) (:cached-response cached-fx)))]
+                                                                    (if expected-same?
+                                                                      (and (some? cached-fx)
+                                                                           (true? (:duplicate? cached-fx))
+                                                                           (= :devops-admin-idempotency-replay (:reason diag-fx))
+                                                                           (= (get cached-by-key k) (:cached-response cached-fx)))
+                                                                      (and (nil? cached-fx)
+                                                                           (= :rpc-idempotency-payload-mismatch (:reason diag-fx)))))]
                                                   {:st st1
                                                    :exec-counts exec-counts
                                                    :cached-by-key cached-by-key
                                                    :ok? step-ok?
                                                    :t (+ t 10)})
-                                                ;; Fresh execution (or evicted from ring): executes once and records redacted response
+
+                                                ring-full?
+                                                ;; BIP-059 S4a-2 (Axiom 2847 M1): saturated durable DevOps ring fails closed :devops-idempotency-ring-full!
+                                                (let [step-ok? (and bounded?
+                                                                    (nil? exec-fx)
+                                                                    (nil? cached-fx)
+                                                                    (= :devops-idempotency-ring-full (:reason diag-fx)))]
+                                                  {:st st1
+                                                   :exec-counts exec-counts
+                                                   :cached-by-key cached-by-key
+                                                   :ok? step-ok?
+                                                   :t (+ t 10)})
+
+                                                :else
+                                                ;; Fresh execution: executes once and records redacted response
                                                 (let [raw-resp {:ok? true
                                                                 :op op
                                                                 :output (str "executed " req-id " token=SUPERSECRET999")
@@ -384,14 +406,16 @@
           _ (is (true? (:duplicate? r1-dup)))
           _ (is (= true (get-in r1-dup [:cached-response :ok?])))
           _ (is (not (str/includes? (str (get-in r1-dup [:cached-response :output])) "LEAKME")))
-          ;; Fill past max-devops-idempotency = 3 -> k1 must be evicted, count stays 3
+          ;; Fill past max-devops-idempotency = 3 -> BIP-059 S4a-2 (Axiom 2847 M1): fails closed :devops-idempotency-ring-full, k1 stays pinned!
           [st2 _] (peer-rpc/check-and-record-devops-idempotency st1r "k2" :devops/service-restart 1004 {:peer pk-admin})
           [st3 _] (peer-rpc/check-and-record-devops-idempotency st2 "k3" :devops/service-restart 1005 {:peer pk-admin})
-          [st4 _] (peer-rpc/check-and-record-devops-idempotency st3 "k4" :devops/service-restart 1006 {:peer pk-admin})]
+          [st4 r4] (peer-rpc/check-and-record-devops-idempotency st3 "k4" :devops/service-restart 1006 {:peer pk-admin})]
       (is (= 3 (count (:devops-admin-idempotency st4))))
       (is (= 3 (count (:devops-admin-idempotency-order st4))))
-      (is (not (contains? (:devops-admin-idempotency st4)
-                          (peer-rpc/devops-idempotency-cache-key pk-admin :devops/service-restart "k1"))))))
+      (is (false? (:ok? r4)))
+      (is (= :devops-idempotency-ring-full (:error r4)))
+      (is (contains? (:devops-admin-idempotency st4)
+                     (peer-rpc/devops-idempotency-cache-key pk-admin :devops/service-restart "k1")))))
 
   (testing "CLI args/parse-light-node-args parses --enable-peer-devops-admin (default false)"
     (let [p-default (args/parse-light-node-args ["serve"] {})

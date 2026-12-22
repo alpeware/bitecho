@@ -39,6 +39,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
@@ -5759,29 +5760,89 @@
           :net-envelopes []
           :stdout-events []})))))
 
+(defn- ensure-peer-rpc-correlate
+  "Hydrates the single-authority `bitecho.rpc.correlate` client table from `:peer-rpc-correlate`
+   (or seamlessly from legacy `:peer-rpc-pending`/`:peer-rpc-generation`/`:peer-rpc-session-generation`)."
+  [state]
+  (if (map? (:peer-rpc-correlate state))
+    (:peer-rpc-correlate state)
+    (let [g (long (or (:peer-rpc-generation state) 1))
+          pgs (into {}
+                    (map (fn [[k v]] [k (long (or v 1))]))
+                    (or (:peer-rpc-session-generation state) {}))
+          pend (reduce-kv
+                (fn [acc req-id entry]
+                  (let [sid (or (:session-id entry) "default")
+                        sg (long (or (:session-generation entry) (get pgs sid 1)))
+                        eg (long (or (:generation entry) g))
+                        dl (or (:deadline-ms entry)
+                               (when (integer? (:ts-ms entry))
+                                 (+ (long (:ts-ms entry))
+                                    (long (or (:timeout-ms entry) 30000))))
+                               0)]
+                    (assoc acc [sid req-id]
+                           {:peer-key sid
+                            :req-id req-id
+                            :op (:op entry)
+                            :gen-tuple [eg sg]
+                            :sent-ms (long (or (:ts-ms entry) 0))
+                            :deadline-ms (long dl)
+                            :meta {:session-id sid
+                                   :peer (:peer entry)
+                                   :ts-ms (long (or (:ts-ms entry) 0))
+                                   :timeout-ms (long (or (:timeout-ms entry) 30000))}})))
+                {}
+                (or (:peer-rpc-pending state) {}))]
+      (assoc (rpc-correlate/init-correlate-state {:max-pending 256 :default-timeout-ms 30000})
+             :generation g
+             :peer-generations pgs
+             :peer-gen-order (vec (keys pgs))
+             :pending pend))))
+
+(defn- sync-peer-rpc-correlate-view
+  "Projects `bitecho.rpc.correlate` state back onto `:peer-rpc-correlate` and the legacy view keys."
+  [state corr]
+  (let [legacy-pend (reduce-kv
+                     (fn [acc [sid req-id] entry]
+                       (let [[eg sg] (:gen-tuple entry)
+                             m (:meta entry)]
+                         (assoc acc req-id
+                                {:session-id (or (:session-id m) sid)
+                                 :peer (:peer m)
+                                 :op (:op entry)
+                                 :ts-ms (or (:ts-ms m) (:sent-ms entry))
+                                 :timeout-ms (or (:timeout-ms m) 30000)
+                                 :deadline-ms (:deadline-ms entry)
+                                 :generation eg
+                                 :session-generation sg})))
+                     {}
+                     (:pending corr))]
+    (assoc state
+           :peer-rpc-correlate corr
+           :peer-rpc-generation (:generation corr)
+           :peer-rpc-session-generation (or (:peer-generations corr) {})
+           :peer-rpc-pending legacy-pend)))
+
 (defn bump-peer-rpc-generation
-  "BIP-059 S0 (Rule 4 / Axiom L1): Advances the peer-RPC client correlation generation fence.
+  "BIP-059 S0/S4a-2 (Rule 4 / Axiom L1): Advances the peer-RPC client correlation generation fence
+   via `bitecho.rpc.correlate/bump-generation`.
    - 1-arity `[state]`: bumps global `:peer-rpc-generation` (used on reconnect/reset), fencing
      all prior pending RPCs across all sessions.
    - 2-arity `[state session-id]`: bumps per-session `[:peer-rpc-session-generation session-id]`
      and evicts pending RPCs belonging to `session-id` with counted `:peer-rpc-session-closed`
      diagnostics without disturbing other open sessions."
   ([state]
-   (update state :peer-rpc-generation #(inc (long (or % 1)))))
+   (let [corr (ensure-peer-rpc-correlate state)
+         [corr' _] (rpc-correlate/bump-generation corr)]
+     (sync-peer-rpc-correlate-view state corr')))
   ([state session-id]
-   (let [pending (or (:peer-rpc-pending state) {})
-         evict-ids (keep (fn [[req-id entry]]
-                           (when (= session-id (:session-id entry)) req-id))
-                         pending)
-         st1 (update-in state [:peer-rpc-session-generation session-id] #(inc (long (or % 1))))]
-     (if (empty? evict-ids)
-       st1
-       (reduce (fn [acc req-id]
-                 (-> acc
-                     (update :peer-rpc-pending dissoc req-id)
-                     (update-in [:diagnostics :peer-rpc-session-closed] (fnil inc 0))))
-               st1
-               evict-ids)))))
+   (let [corr (ensure-peer-rpc-correlate state)
+         [corr' fx] (rpc-correlate/bump-generation corr session-id)
+         aborted-n (count (filter #(= :rpc-pending-aborted-by-reset (:code %)) fx))
+         st1 (sync-peer-rpc-correlate-view state corr')]
+     (if (pos? aborted-n)
+       (update-in st1 [:diagnostics :peer-rpc-session-closed] (fnil + 0) aborted-n)
+       st1))))
 
 (defn- exec-close [state cmd-map privkey-bytes]
   (let [resolved-sid (resolve-session-id state cmd-map :active)]
@@ -14110,34 +14171,29 @@
   30000)
 
 (defn sweep-expired-peer-rpc-pending
-  "BIP-059 S0: Purely evicts timed-out `:peer-rpc-pending` entries (`now-ms >= deadline-ms`),
-   incrementing `[:diagnostics :peer-rpc-timeout]` and emitting counted diagnostic events."
+  "BIP-059 S0/S4a-2: Purely evicts timed-out client correlation entries (`now-ms >= deadline-ms`)
+   via `bitecho.rpc.correlate/transition :call/tick`, incrementing `[:diagnostics :peer-rpc-timeout]`
+   and emitting counted diagnostic events."
   [state now-ms]
-  (let [pending (or (:peer-rpc-pending state) {})
+  (let [corr0 (ensure-peer-rpc-correlate state)
         now-l (long (or now-ms 0))]
-    (if (empty? pending)
+    (if (empty? (:pending corr0))
       {:state state :events [] :expired-ids []}
-      (reduce-kv
-       (fn [acc req-id entry]
-         (let [deadline (or (:deadline-ms entry)
-                            (when (integer? (:ts-ms entry))
-                              (+ (long (:ts-ms entry))
-                                 (long (or (:timeout-ms entry) default-peer-rpc-timeout-ms)))))]
-           (if (and (integer? deadline) (>= now-l (long deadline)))
-             (-> acc
-                 (update :state (fn [st]
-                                  (-> st
-                                      (update :peer-rpc-pending dissoc req-id)
-                                      (update-in [:diagnostics :peer-rpc-timeout] (fnil inc 0)))))
-                 (update :expired-ids conj req-id)
-                 (update :events conj {"event" "diagnostic"
-                                       "reason" "peer-rpc-timeout"
-                                       "req_id" req-id
-                                       "session_id" (:session-id entry)
-                                       "generation" (long (or (:generation entry) 1))}))
-             acc)))
-       {:state state :events [] :expired-ids []}
-       pending))))
+      (let [[corr1 fx] (rpc-correlate/transition corr0 {:type :call/tick :now-ms now-l})
+            timeouts (filterv #(= :rpc-call-timeout (:code %)) fx)]
+        (if (empty? timeouts)
+          {:state state :events [] :expired-ids []}
+          (let [st1 (-> (sync-peer-rpc-correlate-view state corr1)
+                        (update-in [:diagnostics :peer-rpc-timeout] (fnil + 0) (count timeouts)))
+                evts (mapv (fn [d]
+                             {"event" "diagnostic"
+                              "reason" "peer-rpc-timeout"
+                              "req_id" (:req-id d)
+                              "session_id" (:peer-key d)
+                              "generation" (:generation corr1)})
+                           timeouts)
+                eids (mapv :req-id timeouts)]
+            {:state st1 :events evts :expired-ids eids}))))))
 
 (defn- exec-peer-rpc-send
   [state cmd-map privkey-bytes]
@@ -14200,43 +14256,60 @@
            :response {"ok" false "error" "peer-rpc-frame-too-large"}
            :net-envelopes []
            :stdout-events []}
-          (let [send-res (exec-send state
-                                    (assoc cmd-map
-                                           "cmd" "send"
-                                           "session_id" session-id
-                                           "text" wire-str
-                                           "now_ms" now-ms)
-                                    privkey-bytes)]
-            (if-not (true? (get-in send-res [:response "ok"]))
-              send-res
-              (let [timeout-ms (long (max 1000 (or (parse-long-safe (or (get cmd-map "timeout_ms") (:timeout-ms cmd-map)) nil)
-                                                   default-peer-rpc-timeout-ms)))
-                    cur-gen (long (or (:peer-rpc-generation state) 1))
-                    sess-gen (long (or (get-in state [:peer-rpc-session-generation session-id]) 1))
-                    swept (sweep-expired-peer-rpc-pending (:state send-res) now-ms)
-                    st' (-> (:state swept)
-                            (assoc :peer-rpc-req-seq next-seq
-                                   :peer-rpc-generation cur-gen)
-                            (update :peer-rpc-pending append-bounded-rpc-map
-                                    req-id {:session-id session-id
-                                            :peer (:peer session)
-                                            :op op
-                                            :ts-ms now-ms
-                                            :timeout-ms timeout-ms
-                                            :deadline-ms (+ now-ms timeout-ms)
-                                            :generation cur-gen
-                                            :session-generation sess-gen}
-                                    256))]
-                (assoc send-res
-                       :state st'
-                       :stdout-events (into (vec (:stdout-events send-res)) (:events swept))
-                       :response (assoc (:response send-res)
-                                        "req_id" req-id
-                                        "timeout_ms" timeout-ms
-                                        "generation" cur-gen
-                                        "op" (if-let [ns-p (namespace op)]
-                                               (str ns-p "/" (name op))
-                                               (name op))))))))))))
+          (let [timeout-ms (long (max 1000 (or (parse-long-safe (or (get cmd-map "timeout_ms") (:timeout-ms cmd-map)) nil)
+                                               default-peer-rpc-timeout-ms)))
+                swept (sweep-expired-peer-rpc-pending state now-ms)
+                corr0 (ensure-peer-rpc-correlate (:state swept))
+                [corr1 corr-fx] (rpc-correlate/transition
+                                 corr0 {:type :call/send
+                                        :peer-key session-id
+                                        :req-id req-id
+                                        :op op
+                                        :payload payload
+                                        :now-ms now-ms
+                                        :timeout-ms timeout-ms
+                                        :meta {:session-id session-id
+                                               :peer (:peer session)
+                                               :ts-ms now-ms
+                                               :timeout-ms timeout-ms}})
+                admitted? (boolean (some #(= :fx/send (:fx/type %)) corr-fx))
+                corr-diag (first (filter #(= :fx/diagnose (:fx/type %)) corr-fx))
+                corr-diag-evts (mapv (fn [d]
+                                       {"event" "diagnostic"
+                                        "reason" (name (:code d))
+                                        "session_id" session-id
+                                        "req_id" req-id})
+                                     (filter #(= :fx/diagnose (:fx/type %)) corr-fx))]
+            (if-not admitted?
+              {:state (sync-peer-rpc-correlate-view (:state swept) corr1)
+               :response {"ok" false
+                          "error" (if (:code corr-diag) (name (:code corr-diag)) "rpc-correlate-rejected")
+                          "session_id" session-id
+                          "req_id" req-id}
+               :net-envelopes []
+               :stdout-events (into (vec (:events swept)) corr-diag-evts)}
+              (let [send-res (exec-send (:state swept)
+                                        (assoc cmd-map
+                                               "cmd" "send"
+                                               "session_id" session-id
+                                               "text" wire-str
+                                               "now_ms" now-ms)
+                                        privkey-bytes)]
+                (if-not (true? (get-in send-res [:response "ok"]))
+                  (update send-res :stdout-events #(into (vec (:events swept)) %))
+                  (let [cur-gen (:generation corr1)
+                        st' (-> (sync-peer-rpc-correlate-view (:state send-res) corr1)
+                                (assoc :peer-rpc-req-seq next-seq))]
+                    (assoc send-res
+                           :state st'
+                           :stdout-events (into (into (vec (:events swept)) (:stdout-events send-res)) corr-diag-evts)
+                           :response (assoc (:response send-res)
+                                            "req_id" req-id
+                                            "timeout_ms" timeout-ms
+                                            "generation" cur-gen
+                                            "op" (if-let [ns-p (namespace op)]
+                                                   (str ns-p "/" (name op))
+                                                   (name op))))))))))))))
 
 (defn- exec-peer-rpc-respond
   [state cmd-map privkey-bytes]
@@ -14273,41 +14346,51 @@
             wire-str (peer-rpc/encode-peer-rpc-frame frame)
             peer-pk (peer-rpc/normalize-pubkey (get-in state [:sessions session-id :peer]))
             skip-record? (true? (:skip-devops-record? cmd-map))
-            state1 (if (and is-devops? (not skip-record?) peer-pk)
-                     (let [inflight-k [peer-pk op req-id]
-                           idem-key (or (get cmd-map "idempotency_key")
-                                        (:idempotency-key cmd-map)
-                                        (get-in state [:peer-rpc-devops-inflight inflight-k])
-                                        req-id)
-                           rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
-                           cached-payload (cond-> {:ok? ok? :op op}
-                                            ok? (assoc :result sanitized-res)
-                                            (not ok?) (assoc :error (:error frame)))
-                           [rpc-st' _] (peer-rpc/reduce-peer-rpc-server
-                                        rpc-st
-                                        {:type :record-devops-response
-                                         :sender peer-pk
-                                         :op op
-                                         :req-id req-id
-                                         :idempotency-key idem-key
-                                         :response cached-payload
-                                         :now-ms now-ms})]
-                       (-> state
-                           (assoc :peer-rpc-state rpc-st')
-                           (update :peer-rpc-devops-inflight dissoc inflight-k)))
-                     state)]
+            [state1 devops-diag-evts]
+            (if (and is-devops? (not skip-record?) peer-pk)
+              (let [inflight-k [peer-pk op req-id]
+                    idem-key (or (get cmd-map "idempotency_key")
+                                 (:idempotency-key cmd-map)
+                                 (get-in state [:peer-rpc-devops-inflight inflight-k])
+                                 req-id)
+                    rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+                    cached-payload (cond-> {:ok? ok? :op op}
+                                     ok? (assoc :result sanitized-res)
+                                     (not ok?) (assoc :error (:error frame)))
+                    [rpc-st' rec-fx] (peer-rpc/reduce-peer-rpc-server
+                                      rpc-st
+                                      {:type :record-devops-response
+                                       :sender peer-pk
+                                       :op op
+                                       :req-id req-id
+                                       :idempotency-key idem-key
+                                       :response cached-payload
+                                       :now-ms now-ms})
+                    diag-evts (mapv (fn [d]
+                                      {"event" "diagnostic"
+                                       "reason" (if (keyword? (:reason d)) (name (:reason d)) (str (:reason d)))
+                                       "session_id" session-id
+                                       "req_id" req-id})
+                                    (filter #(= :diagnose (:effect %)) rec-fx))]
+                [(-> state
+                     (assoc :peer-rpc-state rpc-st')
+                     (update :peer-rpc-devops-inflight dissoc inflight-k))
+                 diag-evts])
+              [state []])]
         (if-not wire-str
           {:state state1
            :response {"ok" false "error" "peer-rpc-response-too-large"}
            :net-envelopes []
-           :stdout-events []}
-          (exec-send state1
-                     (assoc cmd-map
-                            "cmd" "send"
-                            "session_id" session-id
-                            "text" wire-str
-                            "now_ms" now-ms)
-                     privkey-bytes))))))
+           :stdout-events devops-diag-evts}
+          (update (exec-send state1
+                             (assoc cmd-map
+                                    "cmd" "send"
+                                    "session_id" session-id
+                                    "text" wire-str
+                                    "now_ms" now-ms)
+                             privkey-bytes)
+                  :stdout-events
+                  #(into (vec devops-diag-evts) %)))))))
 
 (defn- exec-peer-rpc-policy
   [state cmd-map]
@@ -14611,15 +14694,15 @@
             swept (sweep-expired-peer-rpc-pending state now-ms)
             st-swept (:state swept)
             swept-evts (:events swept)
-            cur-gen (long (or (:peer-rpc-generation st-swept) 1))
-            cur-sess-gen (long (or (get-in st-swept [:peer-rpc-session-generation session-id]) 1))
-            pending (get-in st-swept [:peer-rpc-pending req-id])
-            pend-gen (long (or (:generation pending) cur-gen))
-            pend-sess-gen (long (or (:session-generation pending) cur-sess-gen))]
+            corr (ensure-peer-rpc-correlate st-swept)
+            cur-gen (:generation corr)
+            cur-sess-gen (second (rpc-correlate/peer-generation corr session-id))
+            corr-entry (get-in corr [:pending [session-id req-id]])
+            [pend-gen pend-sess-gen] (or (:gen-tuple corr-entry) [cur-gen cur-sess-gen])
+            pend-peer (get-in corr-entry [:meta :peer])]
         (cond
-          (not (and pending
-                    (= session-id (:session-id pending))
-                    (= (normalize-pubkey-hex sender) (normalize-pubkey-hex (:peer pending)))))
+          (not (and corr-entry
+                    (= (normalize-pubkey-hex sender) (normalize-pubkey-hex pend-peer))))
           {:state (update-in st-swept [:diagnostics :peer-rpc-unsolicited-response] (fnil inc 0))
            :net-envelopes (if ack-env [ack-env] [])
            :stdout-events (conj swept-evts
@@ -14629,8 +14712,8 @@
                                  "req_id" req-id})}
 
           (or (< pend-gen cur-gen) (< pend-sess-gen cur-sess-gen))
-          {:state (-> st-swept
-                      (update :peer-rpc-pending dissoc req-id)
+          {:state (-> (sync-peer-rpc-correlate-view
+                       st-swept (update corr :pending dissoc [session-id req-id]))
                       (update-in [:diagnostics :peer-rpc-stale-generation] (fnil inc 0)))
            :net-envelopes (if ack-env [ack-env] [])
            :stdout-events (conj swept-evts
@@ -14642,8 +14725,16 @@
                                  "current_generation" cur-gen})}
 
           :else
-          (let [st' (-> st-swept
-                        (update :peer-rpc-pending dissoc req-id)
+          (let [[corr' _] (rpc-correlate/transition
+                           corr {:type :call/reply
+                                 :peer-key session-id
+                                 :req-id req-id
+                                 :generation [cur-gen cur-sess-gen]
+                                 :ok? (boolean (:ok? frame))
+                                 :result (:result frame)
+                                 :error (:error frame)
+                                 :settlement-receipt (:settlement-receipt frame)})
+                st' (-> (sync-peer-rpc-correlate-view st-swept corr')
                         (update :peer-rpc-responses append-bounded-rpc-map req-id frame 256))
                 res-evt (cond-> {"event" "peer-rpc-response"
                                  "session_id" session-id

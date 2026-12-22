@@ -2403,7 +2403,7 @@
             (handle-peer-rpc-sci-request! ev)))
         (browser/persist-state!
          (-> (browser/sanitize-state-for-persistence @node-atom)
-             (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses)))
+             (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate)))
         (notify-ui-listeners!)))))
 
 (defn- send-chain-state-query!
@@ -3328,7 +3328,7 @@
         (reject (js/Error. "no-active-node"))
         (let [snap @node-atom
               clean (-> (browser/sanitize-state-for-persistence snap)
-                        (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses))
+                        (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate))
               pub-hex (or (:pubkey snap) (get-in snap [:light-state :pubkey]))
               priv-bytes (get-in snap [:keypair :private-key])
               dom-sec (:webcrypto-domain-secret snap)
