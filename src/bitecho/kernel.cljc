@@ -11,6 +11,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
             [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
@@ -497,6 +498,16 @@
              :action (:action event)
              :ingress (:ingress event)}]]
     (hub-storage/mount-storage-hub state event)))
+
+(defmethod apply-verb :hub.sync/exec
+  [state event]
+  (if (contains? #{:wire :rpc :mcp} (:ingress event))
+    [state [{:fx/type :fx/diagnose
+             :code :hub-sync-untrusted-ingress
+             :op :hub.sync/exec
+             :action (:action event)
+             :ingress (:ingress event)}]]
+    (hub-sync/mount-sync-hub state event)))
 
 (defmethod apply-verb :hub.storage/seed-policies
   [state event]

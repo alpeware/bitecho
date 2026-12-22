@@ -366,7 +366,23 @@
     :req {:op [:= :hub.storage/seed-policies]
           :genesis-cid :genesis-cid}
     :opt {:policies :map
-          :source-state :map}}})
+          :source-state :map}}
+
+   :hub.sync/exec
+   {:doc "BIP-059-S6-3 mounted pure Sync/Chain-State/Faucet/Governance/Bounty Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.sync/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :prep :map
+          :outcome :map
+          :snapshot :map
+          :opts :map
+          :privkey-bytes :bytes
+          :subnet-uri :subnet-uri
+          :subnet-id :subnet-uri
+          :now-ms :nat-int}}})
 
 (def legacy-cli-aliases
   "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops."
