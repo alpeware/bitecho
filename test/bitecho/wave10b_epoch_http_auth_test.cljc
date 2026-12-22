@@ -285,3 +285,127 @@
           (is (= :invalid-blob-epoch (:error br)))
           (is (false? (:ok? rr)))
           (is (= :invalid-read-epoch (:error rr))))))))
+
+;; =============================================================================
+;; Wave 10B-r2: Narrow N-1 Client Fallback + Nonce Expiry + Cold-Boot 503 Tests
+;; =============================================================================
+
+(defspec ^{:doc "Wave 10B-r2: should-fallback-http-auth-v1? NEVER falls back on non-403 statuses or Wave 10+ epoch/skew/sig/nonce/acl errors."}
+  prop-http-auth-v1-fallback-fail-closed-on-wave10-and-non-403 100
+  (prop/for-all [kind (gen/elements [:read :blob])
+                 status (gen/elements [200 400 401 403 404 429 500 503])
+                 w10-err (gen/elements ["invalid-read-epoch"
+                                        "read-epoch-skew-exceeded"
+                                        "invalid-read-signature"
+                                        "http-read-nonce-replayed"
+                                        "http-read-nonce-rate-limited"
+                                        "invalid-blob-epoch"
+                                        "blob-epoch-skew-exceeded"
+                                        "invalid-blob-signature"
+                                        "storage-rpc-enforcement-required"
+                                        "server-epoch-unsynced"
+                                        "not-in-allowlist"])]
+                (let [body-direct (str "{\"ok\":false,\"error\":\"" w10-err "\"}")
+                      body-reason (str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"reason\":\"" w10-err "\"}")]
+                  (and (false? (core-infra/should-fallback-http-auth-v1?
+                                {:kind kind :status status :body-str body-direct}))
+                       (false? (core-infra/should-fallback-http-auth-v1?
+                                {:kind kind :status status :body-str body-reason}))
+                       (if (not= 403 status)
+                         (and (false? (core-infra/should-fallback-http-auth-v1?
+                                       {:kind :read :status status :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"}))
+                              (false? (core-infra/should-fallback-http-auth-v1?
+                                       {:kind :read :status status :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"}))
+                              (false? (core-infra/should-fallback-http-auth-v1?
+                                       {:kind :blob :status status :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"})))
+                         true)))))
+
+(deftest http-auth-v1-fallback-narrow-n1-signatures-and-force-v1-test
+  (testing "should-fallback-http-auth-v1? returns true ONLY on exact Wave 9 N-1 403 rejection signatures"
+    ;; Read N-1: Wave 9 relay returns bare 403 {"ok":false,"error":"subnet-read-denied"} (no reason) OR invalid-read-timestamp
+    (is (true? (core-infra/should-fallback-http-auth-v1?
+                {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"})))
+    (is (true? (core-infra/should-fallback-http-auth-v1?
+                {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"})))
+    ;; Wave 10B-r2 relay ALWAYS attaches uniform anti-oracle "auth_v2": true on 403 subnet-read-denied -> NEVER fallback!
+    (is (false? (core-infra/should-fallback-http-auth-v1?
+                 {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"auth_v2\":true}"})))
+    (is (false? (core-infra/should-fallback-http-auth-v1?
+                 {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"reason\":\"invalid-read-epoch\"}"})))
+    (is (false? (core-infra/should-fallback-http-auth-v1?
+                 {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"reason\":\"not-in-allowlist\"}"})))
+    ;; Blob N-1: ONLY invalid-blob-timestamp on 403
+    (is (true? (core-infra/should-fallback-http-auth-v1?
+                {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"})))
+    (is (false? (core-infra/should-fallback-http-auth-v1?
+                 {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"})))
+    (is (false? (core-infra/should-fallback-http-auth-v1?
+                 {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"storage-rpc-enforcement-required\"}"}))))
+  (testing "sign-http-read-auth and sign-http-blob-auth honor :force-v1? true even when :epoch > 0"
+    (let [now-ms 1797947000000
+          r-hdrs (core-infra/sign-http-read-auth
+                  (:priv-bytes test-signer) (:pub-hex test-signer)
+                  {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
+                   :timestamp-ms now-ms :epoch 336200 :nonce "n1-fallback-1" :force-v1? true})
+          b-hdrs (core-infra/sign-http-blob-auth
+                  (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms
+                  {:epoch 336200 :force-v1? true})]
+      (is (nil? (get r-hdrs "X-Bitecho-Read-Epoch")))
+      (is (= (str now-ms) (get r-hdrs "X-Bitecho-Read-Ts")))
+      (is (nil? (get b-hdrs "X-Bitecho-Blob-Epoch")))
+      (is (= (str now-ms) (get b-hdrs "X-Bitecho-Blob-Ts"))))))
+
+(deftest read-nonce-behind-head-epoch-and-cold-boot-503-acl-test
+  (testing "Behind-head client epoch (server-epoch - skew) stays protected in replay table for full server skew window"
+    (let [srv-ep 336200
+          client-ep (- srv-ep 180)
+          r1 (core-infra/check-and-record-http-read-nonce
+              {}
+              {:reader (:pub-hex test-signer) :nonce "behind-1" :auth-version :v2
+               :epoch client-ep :server-epoch srv-ep :max-skew-epochs 180 :max-nonces 1})
+          ;; Advancing server-epoch by 1 must NOT evict behind-1 prematurely!
+          r2 (core-infra/check-and-record-http-read-nonce
+              (:nonces r1)
+              {:reader (:pub-hex test-signer) :nonce "behind-1" :auth-version :v2
+               :epoch client-ep :server-epoch (inc srv-ep) :max-skew-epochs 180 :max-nonces 1})]
+      (is (true? (:ok? r1)))
+      (is (false? (:ok? r2)))
+      (is (= :http-read-nonce-replayed (:error r2)))))
+  (testing "evaluate-artifact-read-acl & evaluate-blob-read-acl surface 503 on :server-epoch-unsynced and :auth-error on 403"
+    (let [priv-policies {"chat/simon-nexus-axiom" {:read-policy :allowlist :allowlist #{(:pub-hex test-signer)}}}
+          r503 (core-infra/evaluate-artifact-read-acl
+                {:subnet-id "chat/simon-nexus-axiom"
+                 :artifact-path "keys/abc/2/bundle.edn"
+                 :subnet-policies priv-policies
+                 :read-auth-ok? false
+                 :read-auth-error :server-epoch-unsynced
+                 :current-epoch 0
+                 :enforce-read-acl? true})
+          b503 (core-infra/evaluate-blob-read-acl
+                {:cid sample-cid
+                 :matching-ptrs [{:subnet "chat/simon-nexus-axiom" :path "keys/abc/2/bundle.edn"}]
+                 :requested-subnet "chat/simon-nexus-axiom"
+                 :default-subnet "bitecho.org/infra"
+                 :subnet-policies priv-policies
+                 :read-auth-ok? false
+                 :read-auth-error :server-epoch-unsynced
+                 :current-epoch 0
+                 :enforce-read-acl? true})
+          r403 (core-infra/evaluate-artifact-read-acl
+                {:subnet-id "chat/simon-nexus-axiom"
+                 :artifact-path "keys/abc/2/bundle.edn"
+                 :subnet-policies priv-policies
+                 :read-auth-ok? false
+                 :read-auth-error :invalid-read-epoch
+                 :current-epoch 336200
+                 :enforce-read-acl? true})]
+      (is (false? (:admitted? r503)))
+      (is (= 503 (:status r503)))
+      (is (= :server-epoch-unsynced (:error r503)))
+      (is (true? (:retryable? r503)))
+      (is (false? (:admitted? b503)))
+      (is (= 503 (:status b503)))
+      (is (= :server-epoch-unsynced (:error b503)))
+      (is (false? (:admitted? r403)))
+      (is (= 403 (:status r403)))
+      (is (= :invalid-read-epoch (:auth-error r403))))))

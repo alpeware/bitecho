@@ -215,7 +215,7 @@
     (seq? x) (mapv redact-for-js x)
     :else x))
 
-(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async)
+(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async browser-read-auth-fetch-async!)
 
 (defn- prune-ghost-sessions
   "Removes restored sessions whose ephemeral/session keys (:tx-key, :ephemeral-priv)
@@ -2217,11 +2217,11 @@
                                                                :timestamp-ms (.now js/Date)})))
                            (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
                            (notify-ui-listeners!))))]
-                 (-> (browser-read-auth-fetch-opts-async node-atom "GET" "/artifact/v1/pointer" sub)
-                     (.then (fn [ptr-opts]
-                              (js/fetch (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
-                                             "&path=" (js/encodeURIComponent (str path)))
-                                        ptr-opts)))
+                 (-> (browser-read-auth-fetch-async!
+                      node-atom
+                      (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
+                           "&path=" (js/encodeURIComponent (str path)))
+                      "GET" "/artifact/v1/pointer" sub)
                      (.then (fn [pr]
                               (if-not (and pr (.-ok pr))
                                 (commit! {:ok? false :error :keybox-bundle-pointer-failed})
@@ -2237,10 +2237,10 @@
                                                  (commit! {:ok? false :error :keybox-bundle-pointer-failed})
                                                  (let [cid (:pointer/target (:pointer v))
                                                        blob-path (str "/artifact/v1/blob/" cid)]
-                                                   (-> (browser-read-auth-fetch-opts-async node-atom "GET" blob-path sub)
-                                                       (.then (fn [blob-opts]
-                                                                (js/fetch (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
-                                                                          blob-opts)))
+                                                   (-> (browser-read-auth-fetch-async!
+                                                        node-atom
+                                                        (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
+                                                        "GET" blob-path sub)
                                                        (.then (fn [br]
                                                                 (if-not (and br (.-ok br))
                                                                   (commit! {:ok? false :error :keybox-bundle-fetch-failed})
@@ -6246,14 +6246,16 @@
   "Async Promise variant of `browser-read-auth-fetch-opts` supporting non-extractable WebCrypto /
    WebAuthn PRF `IAsyncKeyProvider` via `kp/sign-async` as well as synchronous memory keys.
    Resolves to `fetch` init object with `X-Bitecho-Read-Sig` headers (v2 `X-Bitecho-Read-Epoch`
-   when synced, else legacy v1 `X-Bitecho-Read-Ts`; unsigned `{\"method\" method}` when locked)."
+   when synced unless `force-v1?`, else legacy v1 `X-Bitecho-Read-Ts`; unsigned when locked)."
   ([na method path subnet]
-   (browser-read-auth-fetch-opts-async na method path subnet nil))
+   (browser-read-auth-fetch-opts-async na method path subnet nil false))
   ([na method path subnet provider-override]
+   (browser-read-auth-fetch-opts-async na method path subnet provider-override false))
+  ([na method path subnet provider-override force-v1?]
    (let [m-str (str (or method "GET"))
          base #js {"method" m-str}
          {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na provider-override)
-         ep (browser-synced-epoch na)]
+         ep (when-not (true? force-v1?) (browser-synced-epoch na))]
      (if-not (and (string? pk) (not (str/blank? pk)) (or sk (and provider (not locked?))))
        (js/Promise.resolve base)
        (let [ts (.now js/Date)
@@ -6267,7 +6269,8 @@
                           :subnet (str (or subnet ""))
                           :timestamp-ms ts
                           :epoch ep
-                          :nonce nonce})]
+                          :nonce nonce
+                          :force-v1? (boolean force-v1?)})]
                (gobj/set base "headers" (clj->js hdrs))
                (js/Promise.resolve base))
              (catch :default _ (js/Promise.resolve base)))
@@ -6288,6 +6291,44 @@
                               (gobj/set base "headers" (clj->js hdrs))
                               base))))
                  (.catch (fn [_] base))))))))))
+
+(defn browser-read-auth-fetch-async!
+  "Wave 10B-r2: Executes a signed browser `fetch` using v2 `X-Bitecho-Read-Epoch` when synced;
+   if an N-1 Wave 9 relay returns an exact legacy 403 rejection (`should-fallback-http-auth-v1?`),
+   emits counted Rule 5 `:http-auth-v1-n1-fallback` and retries ONCE with legacy v1."
+  ([na url method path subnet]
+   (browser-read-auth-fetch-async! na url method path subnet nil nil))
+  ([na url method path subnet provider-override]
+   (browser-read-auth-fetch-async! na url method path subnet provider-override nil))
+  ([na url method path subnet provider-override fetch-fn]
+   (let [do-fetch! (or fetch-fn js/fetch)
+         ep (browser-synced-epoch na)]
+     (-> (browser-read-auth-fetch-opts-async na method path subnet provider-override false)
+         (.then (fn [opts] (do-fetch! url opts)))
+         (.then (fn [resp]
+                  (if (and ep resp (= 403 (gobj/get resp "status")))
+                    (let [clone-fn (gobj/get resp "clone")
+                          probe-resp (if (fn? clone-fn) (.call clone-fn resp) resp)
+                          text-fn (when probe-resp (gobj/get probe-resp "text"))]
+                      (if-not (fn? text-fn)
+                        resp
+                        (-> (.call text-fn probe-resp)
+                            (.then (fn [body-str]
+                                     (if (core-infra/should-fallback-http-auth-v1?
+                                          {:kind :read :status 403 :body-str body-str})
+                                       (do
+                                         (when (and na @na)
+                                           (swap! na update :light-state core-infra/bump-diagnostic-counter :http-auth-v1-n1-fallback))
+                                         (emit-browser-event! na {:type "diagnose"
+                                                                  :reason "http-auth-v1-n1-fallback"
+                                                                  :kind "read"
+                                                                  :path (str (or path ""))
+                                                                  :timestamp-ms (.now js/Date)})
+                                         (-> (browser-read-auth-fetch-opts-async na method path subnet provider-override true)
+                                             (.then (fn [v1-opts] (do-fetch! url v1-opts)))))
+                                       resp)))
+                            (.catch (fn [_] resp)))))
+                    resp)))))))
 
 (defn- ensure-browser-storage-voucher-snapshot!
   "BIP-059 Phase A Hygiene (T0-1): Ensures an unlocked browser node has an eligible
@@ -6384,8 +6425,7 @@
                   u-sub (or (try (.get (.-searchParams (js/URL. u)) "subnet") (catch :default _ nil))
                             "")
                   u-base (second (re-matches #"^(https?://[^/]+).*$" (str u)))]
-              (-> (browser-read-auth-fetch-opts-async na "GET" u-path u-sub)
-                  (.then (fn [fetch-opts] (js/fetch u fetch-opts)))
+              (-> (browser-read-auth-fetch-async! na u "GET" u-path u-sub)
                   (.then (fn [resp]
                            (if-not (and resp (.-ok resp))
                              (try-url! (inc idx) (str "http-" (when resp (.-status resp))))
@@ -6697,8 +6737,7 @@
             (let [b (nth bases idx)
                   ptr-url (str b "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub)
                                "&path=" (js/encodeURIComponent clean-path))]
-              (-> (browser-read-auth-fetch-opts-async node-atom "GET" "/artifact/v1/pointer" sub)
-                  (.then (fn [ptr-opts] (js/fetch ptr-url ptr-opts)))
+              (-> (browser-read-auth-fetch-async! node-atom ptr-url "GET" "/artifact/v1/pointer" sub)
                   (.then (fn [pr]
                            (let [st (when pr (.-status pr))]
                              (if-not (and pr (.-ok pr))
@@ -7187,8 +7226,7 @@
                                 (resolve {:ok? false :error (or last-err "manifest-fetch-failed")})
                                 (let [m-path (str "/artifact/v1/blob/" raw-cid)
                                       url (str (str/replace (nth mirrors idx) #"/+$" "") m-path)]
-                                  (-> (browser-read-auth-fetch-opts-async na "GET" m-path "")
-                                      (.then (fn [m-opts] (fetch-fn url m-opts)))
+                                  (-> (browser-read-auth-fetch-async! na url "GET" m-path "" nil fetch-fn)
                                       (.then (fn [resp]
                                                (if (and resp (.-ok resp))
                                                  (-> (.json resp)
@@ -7299,8 +7337,7 @@
                                                  pool-gen (:generation cur-pool)
                                                  c-path (str "/artifact/v1/blob/" cid)
                                                  url (str (str/replace mirror #"/+$" "") c-path)]
-                                             (-> (browser-read-auth-fetch-opts-async na "GET" c-path "")
-                                                 (.then (fn [c-opts] (fetch-fn url c-opts)))
+                                             (-> (browser-read-auth-fetch-async! na url "GET" c-path "" nil fetch-fn)
                                                  (.then (fn [resp]
                                                           (if (and resp (.-ok resp))
                                                             (-> (.arrayBuffer resp)
@@ -7803,9 +7840,7 @@
                   (do
                     (record-browser-backup-diag! na :backup-restore-fetch-unavailable {:stage :backup-restore})
                     (js/Promise.resolve (clj->js {"ok" false "error" "fetch-unavailable"})))
-                  (-> (browser-read-auth-fetch-opts-async na "GET" "/artifact/v1/list" (str sub-id) provider)
-                      (.then (fn [l-opts]
-                               (fetch-fn list-url l-opts)))
+                  (-> (browser-read-auth-fetch-async! na list-url "GET" "/artifact/v1/list" (str sub-id) provider fetch-fn)
                       (.then (fn [resp]
                                (if-not (boolean (gobj/get resp "ok"))
                                  (let [status (gobj/get resp "status")]
@@ -7846,9 +7881,7 @@
                                                                                      {:reason fallback-reason :cid cid})
                                                         (let [blob-path (str "/artifact/v1/blob/" cid)
                                                               blob-url (str relay-base blob-path "?subnet=" (js/encodeURIComponent (str sub-id)))]
-                                                          (-> (browser-read-auth-fetch-opts-async na "GET" blob-path (str sub-id) provider)
-                                                              (.then (fn [b-opts]
-                                                                       (fetch-fn blob-url b-opts)))
+                                                          (-> (browser-read-auth-fetch-async! na blob-url "GET" blob-path (str sub-id) provider fetch-fn)
                                                               (.then (fn [b-resp]
                                                                        (if-not (boolean (gobj/get b-resp "ok"))
                                                                          (let [st-code (gobj/get b-resp "status")]

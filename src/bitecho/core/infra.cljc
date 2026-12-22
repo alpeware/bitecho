@@ -1936,14 +1936,15 @@
 (defn sign-http-blob-auth
   "Signs HTTP `POST /artifact/v1/blob` auth headers using raw private key bytes or a 1-arg
    signing function `(fn [payload-bytes] sig-bytes)`.
-   When 5-arity `opts` supplies a positive bounded `:epoch`, emits Wave 10B v2 epoch-bound
-   headers (`X-Bitecho-Blob-Epoch`, domain `bitecho-http-blob-auth-v2`); otherwise emits
-   legacy v1 wall-clock headers (`X-Bitecho-Blob-Ts`) for cold-boot / N-1 compatibility."
+   When 5-arity `opts` supplies a positive bounded `:epoch` (and `:force-v1?` is not true),
+   emits Wave 10B v2 epoch-bound headers (`X-Bitecho-Blob-Epoch`, domain `bitecho-http-blob-auth-v2`);
+   otherwise emits legacy v1 wall-clock headers (`X-Bitecho-Blob-Ts`) for cold-boot / N-1 compatibility."
   ([signer pubkey-hex cid ts-ms]
    (sign-http-blob-auth signer pubkey-hex cid ts-ms nil))
   ([signer pubkey-hex cid ts-ms opts]
    (let [norm-cid (normalize-cid cid)
-         ep (positive-bounded-epoch (:epoch opts))]
+         ep (when-not (true? (:force-v1? opts))
+              (positive-bounded-epoch (:epoch opts)))]
      (if ep
        (let [payload (http-blob-auth-v2-signing-payload norm-cid ep)
              sig-bytes (if (fn? signer)
@@ -2375,12 +2376,13 @@
 (defn sign-http-read-auth
   "Signs HTTP `/artifact/v1/*` read auth headers using raw Ed25519 private key bytes or a
    1-arg signing function `(fn [payload-bytes] sig-bytes)`.
-   When `:epoch` is a positive bounded integer, emits Wave 10B v2 epoch-bound headers
-   (`X-Bitecho-Read-Epoch`, domain `bitecho-http-read-auth-v2`); otherwise emits legacy v1
-   wall-clock headers (`X-Bitecho-Read-Ts`) for cold-boot / N-1 compatibility."
-  [signer pubkey-hex {:keys [method path subnet timestamp-ms epoch nonce]}]
+   When `:epoch` is a positive bounded integer (and `:force-v1?` is not true), emits Wave 10B
+   v2 epoch-bound headers (`X-Bitecho-Read-Epoch`, domain `bitecho-http-read-auth-v2`); otherwise
+   emits legacy v1 wall-clock headers (`X-Bitecho-Read-Ts`) for cold-boot / N-1 compatibility."
+  [signer pubkey-hex {:keys [method path subnet timestamp-ms epoch nonce force-v1?]}]
   (let [n (str (or nonce ""))
-        ep (positive-bounded-epoch epoch)]
+        ep (when-not (true? force-v1?)
+             (positive-bounded-epoch epoch))]
     (if ep
       (let [payload (http-read-auth-v2-signing-payload method path subnet ep n)
             sig-bytes (if (fn? signer)
@@ -2544,8 +2546,63 @@
                       :cap cap}}
           {:ok? true
            :nonces (assoc base k (if v2?
-                                   {:ver :v2 :val (long (or epoch 0))}
-                                   {:ver :v1 :val (long (or ts-ms 0))}))})))))
+                                   {:ver :v2 :val (max (long (or epoch 0))
+                                                       (long (or server-epoch 0)))}
+                                   {:ver :v1 :val (max (long (or ts-ms 0))
+                                                       (long (or now-ms 0)))}))})))))
+
+(defn- extract-json-str-field
+  [s field-name]
+  (when (and (string? s) (not (str/blank? s)))
+    (let [pat (re-pattern (str "\"" field-name "\"\\s*:\\s*\"([^\"]+)\""))]
+      (second (re-find pat s)))))
+
+(defn should-fallback-http-auth-v1?
+  "Wave 10B-r2 pure N-1 rolling-upgrade fallback predicate for Wave 10+ HTTP clients talking to
+   Wave 9 N-1 relays that do not understand `X-Bitecho-{Read,Blob}-Epoch` yet.
+   Returns `true` ONLY for exact Wave 9 N-1 HTTP 403 rejection signatures:
+   - `:kind :read`: HTTP 403 with `error == \"invalid-read-timestamp\"`, OR bare Wave 9
+     `error == \"subnet-read-denied\"` with NO `auth_v2: true`, NO `reason`, and NO `auth_error`
+     (Wave 10B-r2+ relays always emit uniform anti-oracle `auth_v2: true` on `403 subnet-read-denied`,
+     preventing both membership oracles and v2->v1 downgrade).
+   - `:kind :blob`: HTTP 403 with `error == \"invalid-blob-timestamp\"`.
+   Returns strictly `false` (fail-closed, ZERO downgrade) on all non-403 statuses (including 503
+   `server-epoch-unsynced`) and all Wave 10+ epoch/skew/signature/nonce/ACL errors."
+  [{:keys [kind status error reason auth-error auth-v2? body-str]}]
+  (let [st (when (number? status) (long status))
+        err-s (some-> (or (when (keyword? error) (name error))
+                          (when (string? error) error)
+                          (extract-json-str-field body-str "error"))
+                      str/trim str/lower-case)
+        reason-s (some-> (or (when (keyword? reason) (name reason))
+                             (when (string? reason) reason)
+                             (extract-json-str-field body-str "reason"))
+                         str/trim str/lower-case)
+        auth-err-s (some-> (or (when (keyword? auth-error) (name auth-error))
+                               (when (string? auth-error) auth-error)
+                               (extract-json-str-field body-str "auth_error"))
+                           str/trim str/lower-case)
+        body-auth-v2? (boolean (and (string? body-str)
+                                    (re-find #"\"auth_v2\"\s*:\s*true" body-str)))
+        w10-server? (boolean (or (true? auth-v2?)
+                                 body-auth-v2?
+                                 (and (string? reason-s) (not (str/blank? reason-s)))
+                                 (and (string? auth-err-s) (not (str/blank? auth-err-s)))))]
+    (and (= 403 st)
+         (case kind
+           :read (or (= "invalid-read-timestamp" err-s)
+                     (and (= "subnet-read-denied" err-s)
+                          (not w10-server?)))
+           :blob (= "invalid-blob-timestamp" err-s)
+           false))))
+
+(defn bump-diagnostic-counter
+  "Pure helper to increment a counted Rule 5 diagnostic key inside `(:diagnostics state)`."
+  [state diag-key]
+  (if (map? state)
+    (let [diags (if (map? (:diagnostics state)) (:diagnostics state) {})]
+      (assoc state :diagnostics (update diags diag-key (fnil inc 0))))
+    state))
 
 (defn self-storage-path-owner?
   "Pure predicate returning true iff `artifact-path` is a traversal-free `storage/<owner-pk>/...`
@@ -2616,10 +2673,18 @@
                           :reader reader-pubkey
                           :auth-error read-auth-error}]
                 (if enforce?
-                  {:admitted? false
-                   :status 403
-                   :error :subnet-read-denied
-                   :diagnose diag}
+                  (if (= :server-epoch-unsynced read-auth-error)
+                    {:admitted? false
+                     :status 503
+                     :retryable? true
+                     :error :server-epoch-unsynced
+                     :auth-error :server-epoch-unsynced
+                     :diagnose (assoc diag :reason :server-epoch-unsynced)}
+                    {:admitted? false
+                     :status 403
+                     :error :subnet-read-denied
+                     :auth-error read-auth-error
+                     :diagnose diag})
                   {:admitted? true
                    :shadow-denied? true
                    :policy :shadow-compat
@@ -2712,10 +2777,18 @@
                       :reader reader-pubkey
                       :auth-error read-auth-error}]
             (if enforce?
-              {:admitted? false
-               :status 403
-               :error :subnet-read-denied
-               :diagnose diag}
+              (if (= :server-epoch-unsynced read-auth-error)
+                {:admitted? false
+                 :status 503
+                 :retryable? true
+                 :error :server-epoch-unsynced
+                 :auth-error :server-epoch-unsynced
+                 :diagnose (assoc diag :reason :server-epoch-unsynced)}
+                {:admitted? false
+                 :status 403
+                 :error :subnet-read-denied
+                 :auth-error read-auth-error
+                 :diagnose diag})
               {:admitted? true
                :shadow-denied? true
                :policy :shadow-compat

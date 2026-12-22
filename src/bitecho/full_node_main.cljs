@@ -2396,6 +2396,18 @@
       (apply-shell-event! (:shell-atom rt) (:diagnose read-acl)))
     read-acl))
 
+(defn- send-read-acl-denied!
+  "Wave 10B-r2: Emits HTTP 503 + Retry-After on `:server-epoch-unsynced`, or uniform anti-oracle
+   HTTP 403 `subnet-read-denied` tagged with `:auth_v2 true` so Wave 10+ clients never downgrade."
+  [res read-acl err-label]
+  (if (= 503 (:status read-acl))
+    (do
+      (.setHeader res "Retry-After" "5")
+      (send-json! res 503 {:ok false :error "server-epoch-unsynced"}))
+    (send-json! res 403 {:ok false
+                         :error (or err-label "subnet-read-denied")
+                         :auth_v2 true})))
+
 (defn- handle-artifact-endpoint!
   [req res rt clean-path query-str method]
   (let [now-ms (.now js/Date)
@@ -2606,7 +2618,7 @@
           (when (and (:shell-atom rt) (:diagnose read-acl))
             (apply-shell-event! (:shell-atom rt) (:diagnose read-acl)))
           (if-not (:admitted? read-acl)
-            (send-json! res 403 {:ok false :error "subnet-read-denied"})
+            (send-read-acl-denied! res read-acl "subnet-read-denied")
             (let [enf-gate (core-infra/evaluate-http-artifact-enforcement
                             {:method method
                              :path clean-path
@@ -2738,7 +2750,7 @@
               req-subnet (or (get qparams "subnet") (get qparams "subnet_id") (:subnet-id inst))
               read-acl (check-artifact-read-acl! rt req method clean-path req-subnet req-path nil nil now-ms)]
           (if-not (:admitted? read-acl)
-            (send-json! res 403 {:ok false :error "subnet-read-denied"})
+            (send-read-acl-denied! res read-acl "subnet-read-denied")
             (let [ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
               (if-not ptr
                 (send-json! res 404 {:ok false
@@ -2849,7 +2861,7 @@
               (send-json! res 400 {:ok false :error "subnet-required"}))
             (let [read-acl (check-artifact-read-acl! rt req method clean-path subnet-filter prefix nil nil now-ms)]
               (if-not (:admitted? read-acl)
-                (send-json! res 403 {:ok false :error "subnet-read-denied"})
+                (send-read-acl-denied! res read-acl "subnet-read-denied")
                 (let [st @(:subnet-atom rt)
                       raw-ptrs (core-infra/authoritative-hosted-pointers st)
                       ptrs (->> raw-ptrs

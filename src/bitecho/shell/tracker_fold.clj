@@ -22,6 +22,7 @@
             [clojure.string :as str])
   (:import [java.io File]
            [java.net URL URLEncoder]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Files]
            [java.security MessageDigest]
            [java.util.concurrent TimeUnit]))
@@ -60,7 +61,8 @@
          :subnet (str subnet)
          :timestamp-ms (long now-ms)
          :epoch ep
-         :nonce nonce})))))
+         :nonce nonce
+         :force-v1? (boolean (:force-v1? opts))})))))
 
 (defn- load-read-auth-identity-readonly!
   "Opens an existing encrypted keystore under `state-dir` read-only (never mutating
@@ -87,19 +89,45 @@
   ([url-str]
    (http-get-bytes! url-str nil))
   ([url-str extra-headers]
-   (let [conn (.openConnection (URL. url-str))]
+   (let [^java.net.HttpURLConnection conn (.openConnection (URL. url-str))]
      (.setConnectTimeout conn 10000)
      (.setReadTimeout conn 15000)
      (doseq [[k v] extra-headers]
        (.setRequestProperty conn (str k) (str v)))
-     (with-open [in (.getInputStream conn)]
-       (.readAllBytes in)))))
+     (let [status (.getResponseCode conn)]
+       (if (<= 200 status 299)
+         (with-open [in (.getInputStream conn)]
+           (.readAllBytes in))
+         (let [err-body (try
+                          (when-let [es (.getErrorStream conn)]
+                            (with-open [in es]
+                              (String. (.readAllBytes in) StandardCharsets/UTF_8)))
+                          (catch Exception _ nil))]
+           (throw (ex-info (str "HTTP " status " for " url-str)
+                           {:status status :url url-str :body err-body}))))))))
 
 (defn- make-http-get-bytes-fn
   [subnet read-auth-identity]
   (if read-auth-identity
     (fn [url-str]
-      (http-get-bytes! url-str (build-read-auth-headers read-auth-identity subnet url-str)))
+      (let [hdrs (build-read-auth-headers read-auth-identity subnet url-str)]
+        (try
+          (http-get-bytes! url-str hdrs)
+          (catch clojure.lang.ExceptionInfo ex
+            (let [{:keys [status body]} (ex-data ex)]
+              (if (and (contains? hdrs "X-Bitecho-Read-Epoch")
+                       (core-infra/should-fallback-http-auth-v1?
+                        {:kind :read :status status :body-str body}))
+                (do
+                  (binding [*out* *err*]
+                    (println (pr-str {:effect :diagnose
+                                      :reason :http-auth-v1-n1-fallback
+                                      :kind :read
+                                      :url url-str})))
+                  (http-get-bytes! url-str (build-read-auth-headers
+                                            read-auth-identity subnet url-str
+                                            (System/currentTimeMillis) {:force-v1? true})))
+                (throw ex)))))))
     http-get-bytes!))
 
 (defn fetch-blob-bytes-verified!
