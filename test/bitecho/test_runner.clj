@@ -264,6 +264,7 @@
             [bitecho.wave12a-p2p-force-redial-and-teardown-test]
             [bitecho.wave12c-p2p-ring-and-keybox-ux-test]
             [bitecho.wave13a-browser-disconnect-and-backoff-test]
+            [bitecho.wave13b-dtls-flood-defense-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

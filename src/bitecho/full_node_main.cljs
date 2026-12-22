@@ -5585,16 +5585,45 @@
   ([agent-conns]
    (reap-idle-anon-agent-conns! agent-conns core-infra/default-anon-agent-idle-ms))
   ([agent-conns max-age-ms]
-   (mesh-shared/reap-idle-anon-agent-conns!
-    agent-conns max-age-ms core-infra/default-auth-agent-idle-ms (.now js/Date)
-    {:apply-event! (fn [a k ev]
-                     (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
-     :max-tombstones core-mesh/default-max-agent-conn-tombstones
-     :on-diagnostics! (fn [effs]
-                        (swap! runtime-metrics-atom update-in [:diagnostics :agent-conn-idle-reaped]
-                               (fnil + 0) (count effs))
-                        (doseq [eff effs]
-                          (log-diagnostic! eff)))})))
+   (let [now-ms (.now js/Date)
+         anon-hashes-snapshot (:anon-source-hashes @runtime-metrics-atom)]
+     (mesh-shared/reap-idle-anon-agent-conns!
+      agent-conns max-age-ms core-infra/default-auth-agent-idle-ms now-ms
+      {:apply-event! (fn [a k ev]
+                       (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
+       :max-tombstones core-mesh/default-max-agent-conn-tombstones
+       :on-diagnostics! (fn [effs]
+                          (let [def-effs-box (volatile! [])]
+                            (swap! runtime-metrics-atom
+                                   (fn [m]
+                                     (let [m1 (update m :diagnostics
+                                                      (fn [d]
+                                                        (update (or d {}) :agent-conn-idle-reaped (fnil + 0) (count effs))))
+                                           reaped-keys (keep :conn-key effs)
+                                           m2 (update m1 :anon-source-hashes
+                                                      (fn [h] (apply dissoc (or h {}) reaped-keys)))
+                                           [m3 deffs]
+                                           (reduce
+                                            (fn [[acc acc-effs] eff]
+                                              (let [k (:conn-key eff)
+                                                    sh (or (get (:anon-source-hashes m1) k)
+                                                           (get anon-hashes-snapshot k))]
+                                                (if (and (false? (:authenticated? eff)) (string? sh))
+                                                  (let [[dst' _ reffs] (defense/record-dtls-unauth-idle-reap
+                                                                        (:defense-state acc)
+                                                                        {:source-hash sh
+                                                                         :route "/dtls/agent-idle-reap"
+                                                                         :now-ms now-ms})]
+                                                    [(assoc acc :defense-state dst') (into acc-effs reffs)])
+                                                  [acc acc-effs])))
+                                            [m2 []]
+                                            effs)]
+                                       (vreset! def-effs-box deffs)
+                                       m3)))
+                            (doseq [eff effs]
+                              (log-diagnostic! eff))
+                            (doseq [deff @def-effs-box]
+                              (log-diagnostic! deff))))}))))
 
 (defn- forward-gossip-to-agents!
   [agent-conns frozen-evt exclude-sender]
@@ -5852,6 +5881,8 @@
           (let [conn-key (atom [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq (fnil inc 0)))])
                 init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns @agent-conns) {}))))))
                 node-gen (atom init-gen)]
+            (when-let [sh (:source-hash conn-dec)]
+              (swap! runtime-metrics-atom assoc-in [:anon-source-hashes @conn-key] sh))
             (try (api/set-max-message-size! agent-node) (catch :default _ nil))
             (when agent-conns
               (apply-mesh-conn-event! agent-conns @conn-key
@@ -5969,6 +6000,18 @@
                                     chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
                                     rpc-req? (= (:type unwrapped) :rpc-req)
                                     ephemeral-rpc? (or query-only? chunk-req? rpc-req?)]
+                                (when (and sender (core-mesh/anon-conn-key? @conn-key))
+                                  (let [anon-k @conn-key
+                                        auth-now-ms (.now js/Date)]
+                                    (swap! runtime-metrics-atom
+                                           (fn [m]
+                                             (let [sh (get-in m [:anon-source-hashes anon-k])
+                                                   m1 (update m :anon-source-hashes dissoc anon-k)]
+                                               (if (string? sh)
+                                                 (update m1 :defense-state
+                                                         defense/record-dtls-auth-verified
+                                                         {:source-hash sh :now-ms auth-now-ms})
+                                                 m1))))))
                                 (when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))
                                   (let [old-key @conn-key]
                                     (if agent-conns
@@ -6166,9 +6209,12 @@
                                                                  (some? (:on-message bconn)))]
                                                 (try ((:on-message bconn) dm-bytes) (catch :default _ nil)))))))))))))))))))
               :on-close (fn [_]
-                          (when agent-conns
-                            (apply-mesh-conn-event! agent-conns @conn-key
-                                                    {:type :on-close :generation @node-gen :node agent-node})))})))))))
+                          (let [k @conn-key]
+                            (when (core-mesh/anon-conn-key? k)
+                              (swap! runtime-metrics-atom update :anon-source-hashes dissoc k))
+                            (when agent-conns
+                              (apply-mesh-conn-event! agent-conns k
+                                                      {:type :on-close :generation @node-gen :node agent-node}))))})))))))
 
 (defn- enrich-conns-with-dtls
   "Enriches each connection map in `conns-map` with live negotiated `:dtls-version` and `:dtls-group`
