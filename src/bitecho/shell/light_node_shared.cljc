@@ -236,15 +236,22 @@
 
 (defn dispatch-wire-effects!
   "Drains bounded wire-ingress effects (e.g. `:http/fetch-keybox-bundle`) when `io`
-   supplies `:fetch-keybox-bundle!`."
+   supplies `:fetch-keybox-bundle!`. Rule 5: never silently drops effects when the
+   handler is missing or throws — emits counted `:keybox-fetch-handler-missing` or
+   `:keybox-fetch-dispatch-failed` diagnostics."
   [effects io identity state-atom state-file event-out relay-url]
   (when (seq effects)
-    (when-let [fetch-fn (:fetch-keybox-bundle! io)]
+    (let [fetch-fn (:fetch-keybox-bundle! io)]
       (doseq [eff effects]
         (when (= :http/fetch-keybox-bundle (:effect eff))
-          (try
-            (fetch-fn eff identity state-atom state-file event-out relay-url)
-            (catch #?(:clj Throwable :cljs :default) _ nil)))))))
+          (if fetch-fn
+            (try
+              (fetch-fn eff identity state-atom state-file event-out relay-url)
+              (catch #?(:clj Throwable :cljs :default) _
+                (when state-atom
+                  (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-dispatch-failed))))
+            (when state-atom
+              (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-handler-missing))))))))
 
 ;; =============================================================================
 ;; 1. Shared Envelope Routing (`route-net-envelope!`, `send-routed-envelopes!`)

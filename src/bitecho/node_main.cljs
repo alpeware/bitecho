@@ -6458,6 +6458,7 @@
                                         (post-artifact-to-relay! rurl verb resp (fn [_] nil)))
       :execute-cache-effects! (fn [sf effs sa]
                                 (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+      :fetch-keybox-bundle! fetch-keybox-bundle-node!
       :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
       :execute-planned-effects! (fn [sa verb m res rurl on-done]
                                   (execute-planned-effects-async! sa verb m res rurl nil on-done))

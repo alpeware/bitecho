@@ -21,6 +21,7 @@
             [bitecho.hub.persistence :as hub-persist]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -281,4 +282,30 @@
 
   (testing "Rule 6 CLI flag inventory includes --p2p-ring-peers"
     (is (some #{"--p2p-ring-peers"} cli/known-command-flags))
-    (is (contains? cli/pre-verb-valued-flags "--p2p-ring-peers"))))
+    (is (contains? cli/pre-verb-valued-flags "--p2p-ring-peers")))
+
+  (testing "Wave 12C hotfix: dispatch-wire-effects! invokes :fetch-keybox-bundle! and emits Rule 5 diagnostics when missing or failing"
+    (let [eff {:effect :http/fetch-keybox-bundle
+               :subnet-id "chat/simon-nexus-axiom"
+               :key-epoch 2
+               :path "keys/test/2/bundle.edn"}
+          seen (atom [])
+          st-atom (atom (light-core/init-light-state {:pubkey-hex self-pk} {}))]
+      ;; 1. Present handler is invoked cleanly
+      (ln-shared/dispatch-wire-effects!
+       [eff]
+       {:fetch-keybox-bundle! (fn [e _id _sa _sf _eo rurl]
+                                (swap! seen conj [(:subnet-id e) (:key-epoch e) rurl]))}
+       {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
+      (is (= [["chat/simon-nexus-axiom" 2 "https://bitecho.org/relay/v1"]] @seen))
+      (is (nil? (get-in @st-atom [:diagnostics :keybox-fetch-handler-missing])))
+      ;; 2. Missing handler bumps counted Rule 5 diagnostic (never silent no-op)
+      (ln-shared/dispatch-wire-effects!
+       [eff] {} {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
+      (is (= 1 (get-in @st-atom [:diagnostics :keybox-fetch-handler-missing])))
+      ;; 3. Throwing handler bumps counted Rule 5 diagnostic (never silent catch)
+      (ln-shared/dispatch-wire-effects!
+       [eff]
+       {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] (throw (ex-info "boom" {})))}
+       {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
+      (is (= 1 (get-in @st-atom [:diagnostics :keybox-fetch-dispatch-failed]))))))

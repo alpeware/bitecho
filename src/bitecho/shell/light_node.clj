@@ -4832,6 +4832,7 @@
       :post-artifact-fire-and-forget! post-artifact-to-relay!
       :execute-cache-effects! (fn [sf effs sa]
                                 (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
+      :fetch-keybox-bundle! fetch-keybox-bundle-jvm!
       :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
       :execute-planned-effects! (fn [sa verb m res rurl on-done]
                                   (on-done (execute-planned-effects! sa verb m res rurl)))
