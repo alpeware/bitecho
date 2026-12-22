@@ -17,6 +17,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -1069,13 +1070,15 @@
                              :pointer/proof (or proof {:proof/type :self})}
                       (some? le-term) (assoc :pointer/leader-term (long le-term))
                       (some? expires) (assoc :pointer/expires (long expires)))
-            signed-ptr (data/sign-pointer authority-privkey ptr-map)]
-        (submit-event! rt (cond-> {:type :publish-pointer
-                                   :sender authority-pubkey
-                                   :pointer signed-ptr
-                                   :now-ms t}
-                            dac (assoc :dac dac)
-                            (some? epoch) (assoc :epoch epoch)))))))
+            ptr-res (rc/sign-record-pointer authority-privkey ptr-map)]
+        (if-not (:ok? ptr-res)
+          ptr-res
+          (submit-event! rt (cond-> {:type :publish-pointer
+                                     :sender authority-pubkey
+                                     :pointer (:pointer ptr-res)
+                                     :now-ms t}
+                              dac (assoc :dac dac)
+                              (some? epoch) (assoc :epoch epoch))))))))
 
 (defn resolve-cid-blob!
   "Resolves an immutable `cid` in `rt` (checking `:subnet/denied-cids` first and hydrating from `blob-fs` if cold)."
@@ -2039,22 +2042,30 @@
         sid (:subnet-id inst)
         le-term (get-in inst [:leader-election :term])
         auth-pub (:default-sender rt)
-        auth-priv (:node-privkey rt)]
-    (doseq [m selected]
-      (let [tomb (data/sign-pointer auth-priv
-                                    (cond-> {:pointer/authority auth-pub
-                                             :pointer/subnet sid
-                                             :pointer/path (:path m)
-                                             :pointer/seq (next-seq-for-path rt (:path m))
-                                             :pointer/target nil
-                                             :pointer/proof {:proof/type :self}}
-                                      (some? le-term) (assoc :pointer/leader-term (long le-term))))]
-        (submit-event! rt {:type :publish-pointer
-                           :sender auth-pub
-                           :pointer tomb
-                           :now-ms (System/currentTimeMillis)})))
-    {:deleted (mapv :id selected)
-     :count (count selected)}))
+        auth-priv (:node-privkey rt)
+        deleted-ids (reduce
+                     (fn [acc m]
+                       (let [tomb-res (rc/sign-record-pointer
+                                       auth-priv
+                                       (cond-> {:pointer/authority auth-pub
+                                                :pointer/subnet sid
+                                                :pointer/path (:path m)
+                                                :pointer/seq (next-seq-for-path rt (:path m))
+                                                :pointer/target nil
+                                                :pointer/proof {:proof/type :self}}
+                                         (some? le-term) (assoc :pointer/leader-term (long le-term))))]
+                         (if-not (:ok? tomb-res)
+                           acc
+                           (do
+                             (submit-event! rt {:type :publish-pointer
+                                                :sender auth-pub
+                                                :pointer (:pointer tomb-res)
+                                                :now-ms (System/currentTimeMillis)})
+                             (conj acc (:id m))))))
+                     []
+                     selected)]
+    {:deleted deleted-ids
+     :count (count deleted-ids)}))
 
 (defn start-stun-server!
   "Starts an RFC 5389 UDP STUN Binding responder on `(:bind-ip opts \"0.0.0.0\")` and

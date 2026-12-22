@@ -12,6 +12,7 @@
      leaf DER SHA-256 fingerprint proof (`F2`) so followers verify and hot-reload TLS automatically."
   (:require [bitecho.core.data :as data]
             [bitecho.core.protocol.acme :as acme-proto]
+            [bitecho.core.record-codec :as rc]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.infra :as infra]
@@ -244,19 +245,22 @@
           le-term (get-in inst [:leader-election :term])
           seq-num (next-path-seq subnet-runtime path)]
       (when (and auth-pub auth-priv)
-        (let [tomb (data/sign-pointer auth-priv
-                                      (cond-> {:pointer/authority auth-pub
-                                               :pointer/subnet sid
-                                               :pointer/path path
-                                               :pointer/seq seq-num
-                                               :pointer/target nil
-                                               :pointer/proof {:proof/type :self}}
-                                        (some? le-term) (assoc :pointer/leader-term (long le-term))))]
-          (infra/submit-event! subnet-runtime
-                               {:type :publish-pointer
-                                :sender auth-pub
-                                :pointer tomb
-                                :now-ms (System/currentTimeMillis)}))))))
+        (let [tomb-res (rc/sign-record-pointer
+                        auth-priv
+                        (cond-> {:pointer/authority auth-pub
+                                 :pointer/subnet sid
+                                 :pointer/path path
+                                 :pointer/seq seq-num
+                                 :pointer/target nil
+                                 :pointer/proof {:proof/type :self}}
+                          (some? le-term) (assoc :pointer/leader-term (long le-term))))]
+          (if-not (:ok? tomb-res)
+            tomb-res
+            (infra/submit-event! subnet-runtime
+                                 {:type :publish-pointer
+                                  :sender auth-pub
+                                  :pointer (:pointer tomb-res)
+                                  :now-ms (System/currentTimeMillis)})))))))
 
 (defn provision-certificate!
   "Executes full RFC 8555 issuance against `directory-url`, publishing `acme/challenge/<token>` Pointers

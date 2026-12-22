@@ -20,6 +20,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
@@ -2702,22 +2703,26 @@
                                      ""]
                           pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
                           pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                          ptr (data/sign-pointer auth-priv
-                                                 {:pointer/subnet sid
-                                                  :pointer/path ptr-path
-                                                  :pointer/authority auth-pub
-                                                  :pointer/seq (inc prev-seq)
-                                                  :pointer/leader-term 1
-                                                  :pointer/target (:blob/cid blob)
-                                                  :pointer/proof {:proof/type :pop
-                                                                  :agent-pubkey auth-pub
-                                                                  :pop-sig pop-sig}
-                                                  :pointer/timestamp now-ms})
-                          blob-res (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                          ptr-res (when (:applied? blob-res)
-                                    (infra/submit-event! target-rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
+                          ptr-res (rc/sign-record-pointer
+                                   auth-priv
+                                   {:pointer/subnet sid
+                                    :pointer/path ptr-path
+                                    :pointer/authority auth-pub
+                                    :pointer/seq (inc prev-seq)
+                                    :pointer/leader-term 1
+                                    :pointer/target (:blob/cid blob)
+                                    :pointer/proof {:proof/type :pop
+                                                    :agent-pubkey auth-pub
+                                                    :pop-sig pop-sig}
+                                    :pointer/timestamp now-ms})
+                          ptr (when (:ok? ptr-res)
+                                (assoc (:pointer ptr-res) :pointer/timestamp now-ms))
+                          blob-res (when ptr
+                                     (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
+                          ptr-submit (when (:applied? blob-res)
+                                       (infra/submit-event! target-rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
                           pk (or (get pop-map "pubkey") (:pubkey pop-map))]
-                      (if (and (:applied? blob-res) (:applied? ptr-res))
+                      (if (and ptr (:applied? blob-res) (:applied? ptr-submit))
                         (send-response exchange
                                        {:response/status 200
                                         :response/headers {"Content-Type" "application/json; charset=utf-8"}
@@ -2728,7 +2733,7 @@
                                                                         "pubkey" pk
                                                                         "cid" (:blob/cid blob)
                                                                         "descriptor" desc-wire})})
-                        (let [err-kw (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)]
+                        (let [err-kw (or (:error ptr-submit) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
                           (when-let [da (:diagnostics-atom target-rt)]
                             (swap! da update :http-directory-rejected (fnil inc 0)))
                           (send-response exchange

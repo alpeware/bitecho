@@ -12,6 +12,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -4249,58 +4250,62 @@
                                             "cid" blob-cid "manifest_cid" mcid}}
                                 (let [seq-num (:seq seq-res)
                                       clean-path (:path seq-res)
-                                      ptr (data/sign-pointer
-                                           (:privkey-bytes identity)
-                                           {:pointer/authority owner-pk
-                                            :pointer/subnet sub-str
-                                            :pointer/path clean-path
-                                            :pointer/seq seq-num
-                                            :pointer/target blob-cid
-                                            :pointer/leader-term 1
-                                            :pointer/proof {:proof/type :self}})
-                                      ptr-outcome
-                                      (if can-rpc?
-                                        (let [pres (call-sync-cb!
-                                                    #(ln-shared/storage-rpc-pointer-put!
-                                                      state-atom
-                                                      {:pointer ptr
-                                                       :subnet sub-str
-                                                       :path clean-path
-                                                       :voucher voucher
-                                                       :spend-dac-id spend-dac-id}
-                                                      rpc-opts
-                                                      rpc-io
-                                                      %))]
-                                          (if (:ok? pres)
-                                            {:ok? true :transport (:transport pres)}
-                                            {:ok? false
-                                             :status (:status pres)
-                                             :detail (name (or (:rpc-error pres) (:error pres) :pointer-upload-failed))}))
-                                        (let [preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
-                                                       (.timeout (Duration/ofSeconds 15))
-                                                       (.header "Content-Type" "application/edn")
-                                                       (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
-                                                       (.build))
-                                              pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
-                                          (if (= 200 (.statusCode pres))
-                                            {:ok? true}
-                                            {:ok? false :status (.statusCode pres) :detail (.body pres)})))]
-                                  (if (:ok? ptr-outcome)
-                                    (do
-                                      (swap! state-atom
-                                             (fn [st]
-                                               (-> st
-                                                   (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
-                                                   (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
-                                      {:response (cond-> {"ok" true "subnet_id" sub-str "path" clean-path "seq" seq-num
-                                                          "cid" blob-cid "manifest_cid" mcid
-                                                          "total_bytes" total-bytes "total_sha256" total-sha256
-                                                          "chunk_size" eff-cs "chunks_count" (count slices)
-                                                          "confirmed_replicas" [base-url]}
-                                                   (:transport ptr-outcome) (assoc "transport" (name (:transport ptr-outcome))))})
-                                    {:response {"ok" false "error" "artifact-pointer-upload-failed"
-                                                "status" (:status ptr-outcome) "detail" (:detail ptr-outcome)
-                                                "cid" blob-cid "manifest_cid" mcid}}))))))))))))))))))
+                                      ptr-res (rc/sign-record-pointer
+                                               (:privkey-bytes identity)
+                                               {:pointer/authority owner-pk
+                                                :pointer/subnet sub-str
+                                                :pointer/path clean-path
+                                                :pointer/seq seq-num
+                                                :pointer/target blob-cid
+                                                :pointer/leader-term 1
+                                                :pointer/proof {:proof/type :self}})]
+                                  (if-not (:ok? ptr-res)
+                                    {:response {"ok" false "error" (name (:error ptr-res))
+                                                "cid" blob-cid "manifest_cid" mcid}}
+                                    (let [ptr (:pointer ptr-res)
+                                          ptr-outcome
+                                          (if can-rpc?
+                                            (let [pres (call-sync-cb!
+                                                        #(ln-shared/storage-rpc-pointer-put!
+                                                          state-atom
+                                                          {:pointer ptr
+                                                           :subnet sub-str
+                                                           :path clean-path
+                                                           :voucher voucher
+                                                           :spend-dac-id spend-dac-id}
+                                                          rpc-opts
+                                                          rpc-io
+                                                          %))]
+                                              (if (:ok? pres)
+                                                {:ok? true :transport (:transport pres)}
+                                                {:ok? false
+                                                 :status (:status pres)
+                                                 :detail (name (or (:rpc-error pres) (:error pres) :pointer-upload-failed))}))
+                                            (let [preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
+                                                           (.timeout (Duration/ofSeconds 15))
+                                                           (.header "Content-Type" "application/edn")
+                                                           (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
+                                                           (.build))
+                                                  pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
+                                              (if (= 200 (.statusCode pres))
+                                                {:ok? true}
+                                                {:ok? false :status (.statusCode pres) :detail (.body pres)})))]
+                                      (if (:ok? ptr-outcome)
+                                        (do
+                                          (swap! state-atom
+                                                 (fn [st]
+                                                   (-> st
+                                                       (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
+                                                       (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
+                                          {:response (cond-> {"ok" true "subnet_id" sub-str "path" clean-path "seq" seq-num
+                                                              "cid" blob-cid "manifest_cid" mcid
+                                                              "total_bytes" total-bytes "total_sha256" total-sha256
+                                                              "chunk_size" eff-cs "chunks_count" (count slices)
+                                                              "confirmed_replicas" [base-url]}
+                                                       (:transport ptr-outcome) (assoc "transport" (name (:transport ptr-outcome))))})
+                                        {:response {"ok" false "error" "artifact-pointer-upload-failed"
+                                                    "status" (:status ptr-outcome) "detail" (:detail ptr-outcome)
+                                                    "cid" blob-cid "manifest_cid" mcid}}))))))))))))))))))))
 
 (defn handle-jvm-artifact-get-chunked!
   "BIP-044 / BIP-017a JVM light-node handler for `artifact-get-chunked`."

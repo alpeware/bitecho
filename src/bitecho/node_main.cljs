@@ -15,6 +15,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as core-storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
@@ -5784,68 +5785,72 @@
                                                   "cid" blob-cid "manifest_cid" mcid})
                                           (let [seq-num (:seq seq-res)
                                                 clean-path (:path seq-res)
-                                                ptr (data/sign-pointer
-                                                     (:privkey-bytes identity)
-                                                     {:pointer/authority owner-pk
-                                                      :pointer/subnet sub-str
-                                                      :pointer/path clean-path
-                                                      :pointer/seq seq-num
-                                                      :pointer/target blob-cid
-                                                      :pointer/leader-term 1
-                                                      :pointer/proof {:proof/type :self}})
-                                                on-ptr-ok!
-                                                (fn [transport]
-                                                  (swap! state-atom
-                                                         (fn [st]
-                                                           (-> st
-                                                               (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
-                                                               (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
-                                                  (on-done {:response (cond-> {"ok" true
-                                                                               "subnet_id" sub-str
-                                                                               "path" clean-path
-                                                                               "seq" seq-num
-                                                                               "cid" blob-cid
-                                                                               "manifest_cid" mcid
-                                                                               "total_bytes" total-bytes
-                                                                               "total_sha256" total-sha256
-                                                                               "chunk_size" eff-cs
-                                                                               "chunks_count" total-chunks
-                                                                               "confirmed_replicas" [base-url]
-                                                                               "diagnostics" all-diags}
-                                                                        transport (assoc "transport" (name transport)))}))]
-                                            (if can-rpc?
-                                              (ln-shared/storage-rpc-pointer-put!
-                                               state-atom
-                                               {:pointer ptr
-                                                :subnet sub-str
-                                                :path clean-path
-                                                :voucher voucher
-                                                :spend-dac-id spend-dac-id}
-                                               rpc-opts
-                                               rpc-io
-                                               (fn [pres]
-                                                 (if (:ok? pres)
-                                                   (on-ptr-ok! (:transport pres))
-                                                   (let [st (:status pres)
-                                                         err-name (name (or (:rpc-error pres) (:error pres) :pointer-upload-failed))]
-                                                     (fail! (if (contains? #{401 403} st)
-                                                              "artifact-pointer-upload-rejected"
-                                                              "artifact-pointer-upload-failed")
-                                                            err-name
-                                                            {"status" st "cid" blob-cid "manifest_cid" mcid})))))
-                                              (http-post-bytes-detailed!
-                                               (str base-url "/artifact/v1/pointer")
-                                               (pr-str ptr)
-                                               {"Content-Type" "application/edn"}
-                                               15000
-                                               (fn [{:keys [status body error]}]
-                                                 (if (= 200 status)
-                                                   (on-ptr-ok! nil)
-                                                   (fail! (if (contains? #{401 403} status)
-                                                            "artifact-pointer-upload-rejected"
-                                                            "artifact-pointer-upload-failed")
-                                                          (or error (str "http-" status ":" body))
-                                                          {"status" status "cid" blob-cid "manifest_cid" mcid})))))))))))]
+                                                ptr-res (rc/sign-record-pointer
+                                                         (:privkey-bytes identity)
+                                                         {:pointer/authority owner-pk
+                                                          :pointer/subnet sub-str
+                                                          :pointer/path clean-path
+                                                          :pointer/seq seq-num
+                                                          :pointer/target blob-cid
+                                                          :pointer/leader-term 1
+                                                          :pointer/proof {:proof/type :self}})]
+                                            (if-not (:ok? ptr-res)
+                                              (fail! (name (:error ptr-res)) (str (:error ptr-res))
+                                                     {"cid" blob-cid "manifest_cid" mcid})
+                                              (let [ptr (:pointer ptr-res)
+                                                    on-ptr-ok!
+                                                    (fn [transport]
+                                                      (swap! state-atom
+                                                             (fn [st]
+                                                               (-> st
+                                                                   (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
+                                                                   (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
+                                                      (on-done {:response (cond-> {"ok" true
+                                                                                   "subnet_id" sub-str
+                                                                                   "path" clean-path
+                                                                                   "seq" seq-num
+                                                                                   "cid" blob-cid
+                                                                                   "manifest_cid" mcid
+                                                                                   "total_bytes" total-bytes
+                                                                                   "total_sha256" total-sha256
+                                                                                   "chunk_size" eff-cs
+                                                                                   "chunks_count" total-chunks
+                                                                                   "confirmed_replicas" [base-url]
+                                                                                   "diagnostics" all-diags}
+                                                                            transport (assoc "transport" (name transport)))}))]
+                                                (if can-rpc?
+                                                  (ln-shared/storage-rpc-pointer-put!
+                                                   state-atom
+                                                   {:pointer ptr
+                                                    :subnet sub-str
+                                                    :path clean-path
+                                                    :voucher voucher
+                                                    :spend-dac-id spend-dac-id}
+                                                   rpc-opts
+                                                   rpc-io
+                                                   (fn [pres]
+                                                     (if (:ok? pres)
+                                                       (on-ptr-ok! (:transport pres))
+                                                       (let [st (:status pres)
+                                                             err-name (name (or (:rpc-error pres) (:error pres) :pointer-upload-failed))]
+                                                         (fail! (if (contains? #{401 403} st)
+                                                                  "artifact-pointer-upload-rejected"
+                                                                  "artifact-pointer-upload-failed")
+                                                                err-name
+                                                                {"status" st "cid" blob-cid "manifest_cid" mcid})))))
+                                                  (http-post-bytes-detailed!
+                                                   (str base-url "/artifact/v1/pointer")
+                                                   (pr-str ptr)
+                                                   {"Content-Type" "application/edn"}
+                                                   15000
+                                                   (fn [{:keys [status body error]}]
+                                                     (if (= 200 status)
+                                                       (on-ptr-ok! nil)
+                                                       (fail! (if (contains? #{401 403} status)
+                                                                "artifact-pointer-upload-rejected"
+                                                                "artifact-pointer-upload-failed")
+                                                              (or error (str "http-" status ":" body))
+                                                              {"status" status "cid" blob-cid "manifest_cid" mcid})))))))))))))]
                             (if can-rpc?
                               (upload-chunk-rpc-with-retry!
                                jcs-buf "application/json" blob-cid chunk-const/default-max-retries-per-chunk

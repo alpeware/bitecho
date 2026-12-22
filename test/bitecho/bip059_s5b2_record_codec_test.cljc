@@ -224,5 +224,13 @@
          (is (not (re-find #"sci\.core|edamame\.core|bitecho\.economy\.puzzle" codec-src)))
          (is (not (re-find #"bitecho\.crypto" leaf-src)))
          (is (= 1 (count (re-seq #"\(long\s+[a-zA-Z(]" codec-src))))
-         (let [subnet-src (slurp (io/file "src/bitecho/core/subnet.cljc"))]
-           (is (not (re-find #"Invalid record pointer" subnet-src))))))))
+         (let [subnet-src (slurp (io/file "src/bitecho/core/subnet.cljc"))
+               stray-sign-sites (->> (file-seq (io/file "src"))
+                                     (filter #(and (.isFile %)
+                                                   (not= (.getName %) "record_codec.cljc")
+                                                   (re-find #"\.cljc?s?$" (.getName %))))
+                                     (filter #(re-find #"data/sign-pointer\b" (slurp %)))
+                                     (map #(.getPath %))
+                                     vec)]
+           (is (not (re-find #"Invalid record pointer" subnet-src)))
+           (is (empty? stray-sign-sites) (pr-str stray-sign-sites)))))))

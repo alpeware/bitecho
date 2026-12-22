@@ -58,6 +58,7 @@
             #?(:clj [clojure.data.json :as json])))
 
 (def ^:private bytes? fressian/bytes?)
+(declare bump-light-diag)
 
 (def ^:private empty-bytes
   #?(:clj (byte-array 0)
@@ -9409,7 +9410,7 @@
                     ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                 (if-not (:ok? ptr-res)
                   {:ok? false
-                   :state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+                   :state (bump-light-diag state :artifact-pointer-upload-rejected)
                    :response {"ok" false "error" (name (:error ptr-res)) "path" path}
                    :net-envelopes []
                    :stdout-events []}
@@ -9672,7 +9673,7 @@
                                        (seq replicas) (assoc :pointer/replicas replicas))
                         ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                     (if-not (:ok? ptr-res)
-                      {:state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+                      {:state (bump-light-diag state :artifact-pointer-upload-rejected)
                        :response {"ok" false "error" (name (:error ptr-res)) "path" path}
                        :net-envelopes []
                        :stdout-events []}
@@ -9789,7 +9790,7 @@
                                   :pointer/timestamp ts}
                     ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                 (if-not (:ok? ptr-res)
-                  {:state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+                  {:state (bump-light-diag state :artifact-pointer-upload-rejected)
                    :response {"ok" false "error" (name (:error ptr-res)) "path" path}
                    :net-envelopes []
                    :stdout-events []}

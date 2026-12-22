@@ -32,6 +32,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -3500,22 +3501,26 @@
                                         ""]
                              pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
                              pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                             ptr (data/sign-pointer auth-priv
-                                                    {:pointer/subnet sid
-                                                     :pointer/path ptr-path
-                                                     :pointer/authority auth-pub
-                                                     :pointer/seq (inc prev-seq)
-                                                     :pointer/leader-term 1
-                                                     :pointer/target (:blob/cid blob)
-                                                     :pointer/proof {:proof/type :pop
-                                                                     :agent-pubkey auth-pub
-                                                                     :pop-sig pop-sig}
-                                                     :pointer/timestamp now-ms})
-                             blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                             ptr-res (when (:applied? blob-res)
-                                       (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
+                             ptr-res (rc/sign-record-pointer
+                                      auth-priv
+                                      {:pointer/subnet sid
+                                       :pointer/path ptr-path
+                                       :pointer/authority auth-pub
+                                       :pointer/seq (inc prev-seq)
+                                       :pointer/leader-term 1
+                                       :pointer/target (:blob/cid blob)
+                                       :pointer/proof {:proof/type :pop
+                                                       :agent-pubkey auth-pub
+                                                       :pop-sig pop-sig}
+                                       :pointer/timestamp now-ms})
+                             ptr (when (:ok? ptr-res)
+                                   (assoc (:pointer ptr-res) :pointer/timestamp now-ms))
+                             blob-res (when ptr
+                                        (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
+                             ptr-submit (when (:applied? blob-res)
+                                          (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
                              pk (or (get pop-map "pubkey") (:pubkey pop-map))]
-                         (if (and (:applied? blob-res) (:applied? ptr-res))
+                         (if (and ptr (:applied? blob-res) (:applied? ptr-submit))
                            (send-json! res 200 {:ok true
                                                 :network_uri net-uri
                                                 :path norm-dir-path
@@ -3523,7 +3528,7 @@
                                                 :pubkey pk
                                                 :cid (:blob/cid blob)
                                                 :descriptor desc-wire})
-                           (let [err-kw (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)]
+                           (let [err-kw (or (:error ptr-submit) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
                              (send-json! res 403 {:ok false
                                                   :error (name err-kw)
                                                   :path norm-dir-path})))))))))))))
@@ -3773,21 +3778,25 @@
                                                         ""]
                                              pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
                                              pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                                             ptr (data/sign-pointer auth-priv
-                                                                    {:pointer/subnet sid-default
-                                                                     :pointer/path ptr-path
-                                                                     :pointer/authority auth-pub
-                                                                     :pointer/seq (inc prev-seq)
-                                                                     :pointer/leader-term 1
-                                                                     :pointer/target (:blob/cid blob)
-                                                                     :pointer/proof {:proof/type :pop
-                                                                                     :agent-pubkey auth-pub
-                                                                                     :pop-sig pop-sig}
-                                                                     :pointer/timestamp now-ms})
-                                             blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                                             ptr-res (when (:applied? blob-res)
-                                                       (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
-                                         (if (and (:applied? blob-res) (:applied? ptr-res))
+                                             ptr-res (rc/sign-record-pointer
+                                                      auth-priv
+                                                      {:pointer/subnet sid-default
+                                                       :pointer/path ptr-path
+                                                       :pointer/authority auth-pub
+                                                       :pointer/seq (inc prev-seq)
+                                                       :pointer/leader-term 1
+                                                       :pointer/target (:blob/cid blob)
+                                                       :pointer/proof {:proof/type :pop
+                                                                       :agent-pubkey auth-pub
+                                                                       :pop-sig pop-sig}
+                                                       :pointer/timestamp now-ms})
+                                             ptr (when (:ok? ptr-res)
+                                                   (assoc (:pointer ptr-res) :pointer/timestamp now-ms))
+                                             blob-res (when ptr
+                                                        (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
+                                             ptr-submit (when (:applied? blob-res)
+                                                          (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
+                                         (if (and ptr (:applied? blob-res) (:applied? ptr-submit))
                                            {:ok? true
                                             :data {:persisted true
                                                    :uri (str net-uri "/" norm-dir-path)
@@ -3795,7 +3804,7 @@
                                                    :cid (:blob/cid blob)
                                                    :nickname norm-dir-path}}
                                            {:ok? false
-                                            :error (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)})))))))
+                                            :error (or (:error ptr-submit) (:error blob-res) (:error ptr-res) :directory-publish-rejected)})))))))
       :relay-step-fn (fn [op p now-ms]
                        (if-not relay-atom
                          {:ok? false :error :relay-unavailable}
@@ -4833,14 +4842,15 @@
       (doseq [rcpt (:to deliver-eff)]
         (let [path (str "mail/" rcpt "/" now-ms "-" cid8)
               s (swap! seq-counter inc)
-              ptr (data/sign-pointer auth-priv {:pointer/authority auth-pub
-                                                :pointer/subnet (:subnet-id @(:subnet-atom rt))
-                                                :pointer/path path
-                                                :pointer/seq s
-                                                :pointer/target (:blob/cid blob)
-                                                :pointer/leader-term 1
-                                                :pointer/proof {:proof/type :self}})]
-          (submit-subnet-event! rt {:type :publish-pointer :sender auth-pub :pointer ptr :now-ms now-ms}))))))
+              ptr-res (rc/sign-record-pointer auth-priv {:pointer/authority auth-pub
+                                                         :pointer/subnet (:subnet-id @(:subnet-atom rt))
+                                                         :pointer/path path
+                                                         :pointer/seq s
+                                                         :pointer/target (:blob/cid blob)
+                                                         :pointer/leader-term 1
+                                                         :pointer/proof {:proof/type :self}})]
+          (when (:ok? ptr-res)
+            (submit-subnet-event! rt {:type :publish-pointer :sender auth-pub :pointer (:pointer ptr-res) :now-ms now-ms})))))))
 
 (defn- start-smtp-server!
   [config rt on-ready]
@@ -6265,34 +6275,42 @@
                                              :corrupt-block-depth-repaired (long (or (get-in st [:diagnostics :corrupt-block-depth-repaired]) 0))}})
                     blob (data/make-blob (:edn-bytes pub) "application/edn")
                     next-seq (swap! seq-atom (fn [prev] (max (inc (long prev)) (quot now-ms 1000))))
-                    ptr (data/sign-pointer auth-priv
-                                           {:pointer/authority auth-pub
-                                            :pointer/subnet "bitecho.org/infra"
-                                            :pointer/path (:path pub)
-                                            :pointer/seq next-seq
-                                            :pointer/target (:blob/cid blob)
-                                            :pointer/proof {:proof/type :self}})
-                    blob-buf (u8->buf (:blob/bytes blob))
-                    ptr-buf (.from js/Buffer (pr-str ptr) "utf8")
-                    try-host! (fn try-host! [idx]
-                                (if (>= idx (count targets))
-                                  (log-diagnostic! {:effect :diagnose
-                                                    :reason :telemetry-digest-publish-failed
-                                                    :node-id nid
-                                                    :path (:path pub)})
-                                  (let [h (nth targets idx)
-                                        blob-auth (core-infra/sign-http-blob-auth auth-priv auth-pub (:blob/cid blob) now-ms)]
-                                    (post-https-artifact!
-                                     h "/artifact/v1/blob" "application/edn" blob-buf blob-auth
-                                     (fn [ok1 _]
-                                       (if-not ok1
-                                         (try-host! (inc idx))
-                                         (post-https-artifact!
-                                          h "/artifact/v1/pointer" "application/edn" ptr-buf
-                                          (fn [ok2 _]
-                                            (when-not ok2
-                                              (try-host! (inc idx)))))))))))]
-                (try-host! 0))
+                    ptr-res (rc/sign-record-pointer
+                             auth-priv
+                             {:pointer/authority auth-pub
+                              :pointer/subnet "bitecho.org/infra"
+                              :pointer/path (:path pub)
+                              :pointer/seq next-seq
+                              :pointer/target (:blob/cid blob)
+                              :pointer/proof {:proof/type :self}})]
+                (if-not (:ok? ptr-res)
+                  (log-diagnostic! {:effect :diagnose
+                                    :reason :telemetry-digest-publish-failed
+                                    :error (:error ptr-res)
+                                    :node-id nid
+                                    :path (:path pub)})
+                  (let [ptr (:pointer ptr-res)
+                        blob-buf (u8->buf (:blob/bytes blob))
+                        ptr-buf (.from js/Buffer (pr-str ptr) "utf8")
+                        try-host! (fn try-host! [idx]
+                                    (if (>= idx (count targets))
+                                      (log-diagnostic! {:effect :diagnose
+                                                        :reason :telemetry-digest-publish-failed
+                                                        :node-id nid
+                                                        :path (:path pub)})
+                                      (let [h (nth targets idx)
+                                            blob-auth (core-infra/sign-http-blob-auth auth-priv auth-pub (:blob/cid blob) now-ms)]
+                                        (post-https-artifact!
+                                         h "/artifact/v1/blob" "application/edn" blob-buf blob-auth
+                                         (fn [ok1 _]
+                                           (if-not ok1
+                                             (try-host! (inc idx))
+                                             (post-https-artifact!
+                                              h "/artifact/v1/pointer" "application/edn" ptr-buf
+                                              (fn [ok2 _]
+                                                (when-not ok2
+                                                  (try-host! (inc idx)))))))))))]
+                    (try-host! 0))))
               (catch :default e
                 (log-diagnostic! {:effect :diagnose
                                   :reason :telemetry-digest-build-failed
@@ -7300,21 +7318,29 @@
                       prev-on-chain (long (or (:pointer/seq existing) 0))
                       next-seq (swap! seq-atom (fn [prev] (max (inc (long prev)) (inc prev-on-chain) (quot now-ms 1000))))
                       blob (data/make-blob (:edn-bytes pub) "application/edn")
-                      ptr (data/sign-pointer auth-priv
-                                             {:pointer/authority auth-pub
-                                              :pointer/subnet (str sid)
-                                              :pointer/path (:path pub)
-                                              :pointer/seq next-seq
-                                              :pointer/target (:blob/cid blob)
-                                              :pointer/proof {:proof/type :self}})]
-                  (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                  (let [res (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms})]
-                    (when-not (:applied? res)
-                      (apply-shell-event! (:shell-atom rt)
-                                          {:type :diagnose
-                                           :reason :telemetry-digest-publish-rejected
-                                           :error (:error res)
-                                           :path (:path pub)})))
+                      ptr-res (rc/sign-record-pointer
+                               auth-priv
+                               {:pointer/authority auth-pub
+                                :pointer/subnet (str sid)
+                                :pointer/path (:path pub)
+                                :pointer/seq next-seq
+                                :pointer/target (:blob/cid blob)
+                                :pointer/proof {:proof/type :self}})]
+                  (if-not (:ok? ptr-res)
+                    (apply-shell-event! (:shell-atom rt)
+                                        {:type :diagnose
+                                         :reason :telemetry-digest-publish-rejected
+                                         :error (:error ptr-res)
+                                         :path (:path pub)})
+                    (let [ptr (:pointer ptr-res)]
+                      (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
+                      (let [res (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms})]
+                        (when-not (:applied? res)
+                          (apply-shell-event! (:shell-atom rt)
+                                              {:type :diagnose
+                                               :reason :telemetry-digest-publish-rejected
+                                               :error (:error res)
+                                               :path (:path pub)})))))
                   ;; Publish rolling 24h six-nines SLA rollup (`sla/latest.edn`)
                   (let [fresh-inst @(:subnet-atom rt)
                         digests (collect-published-telemetry-digests fresh-inst)]
@@ -7324,21 +7350,29 @@
                             prev-sla-seq (long (or (:pointer/seq sla-existing) 0))
                             next-sla-seq (swap! sla-seq-atom (fn [prev] (max (inc (long prev)) (inc prev-sla-seq) (quot now-ms 1000))))
                             sla-blob (data/make-blob (:edn-bytes sla-pub) "application/edn")
-                            sla-ptr (data/sign-pointer auth-priv
-                                                       {:pointer/authority auth-pub
-                                                        :pointer/subnet (str sid)
-                                                        :pointer/path (:path sla-pub)
-                                                        :pointer/seq next-sla-seq
-                                                        :pointer/target (:blob/cid sla-blob)
-                                                        :pointer/proof {:proof/type :self}})]
-                        (submit-subnet-event! rt {:type :put-blob :blob sla-blob :sender auth-pub :now-ms now-ms})
-                        (let [sla-res (submit-subnet-event! rt {:type :publish-pointer :pointer sla-ptr :sender auth-pub :now-ms now-ms})]
-                          (when-not (:applied? sla-res)
-                            (apply-shell-event! (:shell-atom rt)
-                                                {:type :diagnose
-                                                 :reason :sla-report-publish-rejected
-                                                 :error (:error sla-res)
-                                                 :path (:path sla-pub)})))))))
+                            sla-ptr-res (rc/sign-record-pointer
+                                         auth-priv
+                                         {:pointer/authority auth-pub
+                                          :pointer/subnet (str sid)
+                                          :pointer/path (:path sla-pub)
+                                          :pointer/seq next-sla-seq
+                                          :pointer/target (:blob/cid sla-blob)
+                                          :pointer/proof {:proof/type :self}})]
+                        (if-not (:ok? sla-ptr-res)
+                          (apply-shell-event! (:shell-atom rt)
+                                              {:type :diagnose
+                                               :reason :sla-report-publish-rejected
+                                               :error (:error sla-ptr-res)
+                                               :path (:path sla-pub)})
+                          (let [sla-ptr (:pointer sla-ptr-res)]
+                            (submit-subnet-event! rt {:type :put-blob :blob sla-blob :sender auth-pub :now-ms now-ms})
+                            (let [sla-res (submit-subnet-event! rt {:type :publish-pointer :pointer sla-ptr :sender auth-pub :now-ms now-ms})]
+                              (when-not (:applied? sla-res)
+                                (apply-shell-event! (:shell-atom rt)
+                                                    {:type :diagnose
+                                                     :reason :sla-report-publish-rejected
+                                                     :error (:error sla-res)
+                                                     :path (:path sla-pub)})))))))))
                 (catch :default e
                   (apply-shell-event! (:shell-atom rt)
                                       {:type :diagnose
@@ -8173,12 +8207,13 @@
                    :max-hot-bytes data/default-infra-max-hot-bytes
                    :max-pinned-app-bytes data/default-pinned-app-max-bytes})
         blob (data/make-blob (pr-str ptr) "application/edn")
-        c-ptr (data/sign-pointer auth-sk {:pointer/authority auth-pk
-                                          :pointer/subnet "bitecho.org/infra"
-                                          :pointer/path "config/devnet/active.edn"
-                                          :pointer/seq 1
-                                          :pointer/target (:blob/cid blob)
-                                          :pointer/proof {:proof/type :self}})
+        c-ptr-res (rc/sign-record-pointer auth-sk {:pointer/authority auth-pk
+                                                   :pointer/subnet "bitecho.org/infra"
+                                                   :pointer/path "config/devnet/active.edn"
+                                                   :pointer/seq 1
+                                                   :pointer/target (:blob/cid blob)
+                                                   :pointer/proof {:proof/type :self}})
+        c-ptr (when (:ok? c-ptr-res) (:pointer c-ptr-res))
         sub1 (:state (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000}))
         sub2 (:state (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000}))
         snap-bytes (fressian/encode-canonical {:subnet-id (:subnet-id sub2)
