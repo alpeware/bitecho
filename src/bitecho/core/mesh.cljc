@@ -1744,6 +1744,21 @@
                    (assoc newest-k updated-newest-c)))
              (apply dissoc conns-map to-evict-keys))))))))
 
+(def default-max-agent-conn-tombstones
+  "Tighter closed-tombstone retention cap (8) for ephemeral `agent-conns` maps (Wave 9B),
+   preventing 64-entry dead-tombstone sweeps while preserving 100% Rule 5 cumulative
+   `:dropped` and `:ignored-stale` counts."
+  8)
+
+(defn prune-agent-conn-tombstones
+  "Pure helper bounding closed/failed `:down`/`:failed` tombstones in an `agent-conns` map
+   to `max-tombstones` (default `default-max-agent-conn-tombstones` = 8), rolling evicted
+   `:dropped` and `:ignored-stale` diagnostics into the newest retained closed entry."
+  ([conns-map]
+   (prune-closed-conn-tombstones conns-map default-max-agent-conn-tombstones))
+  ([conns-map max-tombstones]
+   (prune-closed-conn-tombstones conns-map (max 1 (long (or max-tombstones default-max-agent-conn-tombstones))))))
+
 (def ephemeral-agent-rpc-types
   "Event types that may be sent on ephemeral one-shot anonymous agent DataChannels without
    displacing a persistent authenticated session for the same pubkey."

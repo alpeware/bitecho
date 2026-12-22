@@ -772,6 +772,41 @@
   "Default hysteresis hold duration before stepping down adaptive pressure (10s)."
   10000)
 
+(def default-elevated-lag-threshold-ms
+  "Default event-loop lag threshold (ms) for `:elevated` adaptive pressure."
+  150.0)
+
+(def default-shedding-lag-threshold-ms
+  "Default event-loop lag threshold (ms) for `:shedding` adaptive pressure."
+  500.0)
+
+(defn effective-sustained-lag-ms
+  "Pure Sans-IO lag hysteresis filter (Wave 9B):
+   - Always passes through severe spikes (`>= shedding-threshold-ms`, default 500 ms) immediately.
+   - When already above `:nominal` (`already-elevated?` true), passes `lag-ms` through unchanged
+     so alternating high-lag ticks refresh `:pressure-updated-ms` rather than cooling down early.
+   - When currently `:nominal` and `lag-ms` is an isolated single-tick moderate spike
+     (`elevated <= lag-ms < shedding`), requires the immediately preceding sample in `prev-samples`
+     to also be `>= elevated-threshold-ms` before escalating, eliminating spurious `:nominal <-> :elevated`
+     flapping on isolated periodic snapshot-encode blips."
+  ([prev-samples lag-ms]
+   (effective-sustained-lag-ms prev-samples lag-ms false))
+  ([prev-samples lag-ms already-elevated?]
+   (effective-sustained-lag-ms prev-samples lag-ms already-elevated?
+                               default-elevated-lag-threshold-ms
+                               default-shedding-lag-threshold-ms))
+  ([prev-samples lag-ms already-elevated? elevated-threshold-ms shedding-threshold-ms]
+   (let [cur (max 0.0 (double (or lag-ms 0.0)))
+         elev (double (or elevated-threshold-ms default-elevated-lag-threshold-ms))
+         shed (double (or shedding-threshold-ms default-shedding-lag-threshold-ms))]
+     (cond
+       (>= cur shed) cur
+       already-elevated? cur
+       (< cur elev) cur
+       :else
+       (let [prev (double (or (last prev-samples) 0.0))]
+         (if (>= prev elev) cur 0.0))))))
+
 (def ^:private pressure-tier-rank
   {:nominal 0
    :elevated 1

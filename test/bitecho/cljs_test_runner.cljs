@@ -178,6 +178,7 @@
             [bitecho.storage.app-release-test]
             [bitecho.storage.chunk-fetch-test]
             [bitecho.streamlet.core-test]
+            [bitecho.track1b-agent-conns-tombstone-reap-test]
             [bitecho.tracker-dashboard-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
@@ -420,6 +421,7 @@
                'bitecho.wave9a-ancestor-ingest-shortcircuit-test
                'bitecho.hub-wire-ingress-test
                'bitecho.kernel-direct-hub-routes-test
+               'bitecho.track1b-agent-conns-tombstone-reap-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

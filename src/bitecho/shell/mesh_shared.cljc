@@ -18,14 +18,15 @@
   ([conns-atom k event execute-effects!]
    (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
   ([conns-atom k event execute-effects! opts]
-   (let [effects-ref (atom [])]
+   (let [effects-ref (atom [])
+         max-tomb (long (or (:max-tombstones opts) 64))]
      (swap! conns-atom
             (fn [conns]
               (let [conn (get conns k)
                     [new-conn effects] (core-mesh/transition-mesh-conn conn event)
                     updated (assoc conns k new-conn)]
                 (reset! effects-ref effects)
-                (core-mesh/prune-closed-conn-tombstones updated))))
+                (core-mesh/prune-closed-conn-tombstones updated max-tomb))))
      (when execute-effects!
        (execute-effects! @effects-ref opts))
      (get @conns-atom k))))
@@ -36,12 +37,13 @@
   ([agent-conns anon-key sender-hex cid now-ms execute-effects!]
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
   ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
-   (let [effects-ref (atom [])]
+   (let [effects-ref (atom [])
+         max-tomb (long (or (:max-tombstones opts) 64))]
      (swap! agent-conns
             (fn [conns]
               (let [[new-conns effects] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
                 (reset! effects-ref effects)
-                (core-mesh/prune-closed-conn-tombstones new-conns))))
+                (core-mesh/prune-closed-conn-tombstones new-conns max-tomb))))
      (when execute-effects!
        (execute-effects! @effects-ref opts))
      (get @agent-conns sender-hex))))
@@ -53,19 +55,27 @@
 
 (defn reap-idle-anon-agent-conns!
   "Reaps idle unauthenticated anonymous and stale authenticated agent connections via
-   `core-infra/plan-idle-agent-reap`."
-  [agent-conns anon-max-age-ms auth-max-age-ms now-ms {:keys [apply-event! on-diagnostics!]}]
+   `core-infra/plan-idle-agent-reap`, forwarding counted `:agent-conn-idle-reaped` effects
+   to `:on-diagnostics!` (Rule 5) and bounding closed tombstones when `:max-tombstones` is set."
+  [agent-conns anon-max-age-ms auth-max-age-ms now-ms {:keys [apply-event! on-diagnostics! max-tombstones]}]
   (when agent-conns
     (let [conns-map (if (derefable-ref? agent-conns) @agent-conns agent-conns)
-          {:keys [reap-keys diagnostics]}
+          {:keys [reap-keys effects diagnostics]}
           (core-infra/plan-idle-agent-reap
            conns-map now-ms
            {:anon-idle-ms (long (or anon-max-age-ms core-infra/default-anon-agent-idle-ms))
-            :auth-idle-ms (long (or auth-max-age-ms core-infra/default-auth-agent-idle-ms))})]
+            :auth-idle-ms (long (or auth-max-age-ms core-infra/default-auth-agent-idle-ms))})
+          reap-diags (or (seq effects) (seq diagnostics))]
       (doseq [k reap-keys]
         (apply-event! agent-conns k {:type :reap :now-ms now-ms}))
-      (when (and on-diagnostics! (seq diagnostics))
-        (on-diagnostics! diagnostics))
+      (when (and (derefable-ref? agent-conns) (integer? max-tombstones))
+        (let [cap (max 1 (long max-tombstones))
+              cur @agent-conns
+              closed-cnt (count (filter (fn [[_ c]] (#{:down :failed} (:phase c))) cur))]
+          (when (> closed-cnt cap)
+            (swap! agent-conns core-mesh/prune-closed-conn-tombstones cap))))
+      (when (and on-diagnostics! reap-diags)
+        (on-diagnostics! (vec reap-diags)))
       (count reap-keys))))
 
 (defn- ex-msg-or
@@ -102,7 +112,8 @@
                           :revoked-dac-ids revoked-dac-ids}]
             (doseq [[pk conn] @agent-conns
                     :when (and (not= pk exclude-sender)
-                               (not (core-mesh/anon-conn-key? pk)))]
+                               (not (core-mesh/anon-conn-key? pk))
+                               (not (#{:down :failed} (:phase conn))))]
               (let [adm (core-mesh/agent-conn-admitted-for-broadcast? pk conn subnet-id acl-opts)]
                 (if-not (:admitted? adm)
                   (when (= :subnet-read-denied (:reason adm))

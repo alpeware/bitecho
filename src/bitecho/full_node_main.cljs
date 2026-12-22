@@ -188,14 +188,18 @@
                                            :diag-reason :event-loop-lag-high})]
                     (swap! runtime-metrics-atom
                            (fn [m]
-                             (-> m
-                                 (assoc :loop-lag-samples next-ring)
-                                 (cond-> (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0)))
-                                 (update :defense-state
-                                         (fn [dst]
-                                           (first (defense/update-adaptive-pressure
-                                                   dst {:event-loop-lag-ms lag
-                                                        :now-ms now}))))))))))
+                             (let [prev-samples (:loop-lag-samples m)
+                                   prev-tier (or (get-in m [:defense-state :pressure-state]) :nominal)
+                                   eff-lag (defense/effective-sustained-lag-ms
+                                            prev-samples lag (not= :nominal prev-tier))]
+                               (-> m
+                                   (assoc :loop-lag-samples next-ring)
+                                   (cond-> (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0)))
+                                   (update :defense-state
+                                           (fn [dst]
+                                             (first (defense/update-adaptive-pressure
+                                                     dst {:event-loop-lag-ms eff-lag
+                                                          :now-ms now})))))))))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -1649,8 +1653,10 @@
                                       (if obj
                                         (long (or (:total-bytes (try (api/memory-attribution obj) (catch :default _ nil))) 0))
                                         0))
-                           peer-sum (reduce + 0 (map (fn [[_ c]] (sum-attr (:node c))) (or (when (:peer-conns vnode) @(:peer-conns vnode)) {})))
-                           agent-sum (reduce + 0 (map (fn [[_ c]] (sum-attr (:node c))) (or (when (:agent-conns vnode) @(:agent-conns vnode)) {})))
+                           peer-sum (reduce + 0 (map (fn [c] (sum-attr (:node c)))
+                                                     (status-core/active-conn-entries (when (:peer-conns vnode) @(:peer-conns vnode)))))
+                           agent-sum (reduce + 0 (map (fn [c] (sum-attr (:node c)))
+                                                      (status-core/active-conn-entries (when (:agent-conns vnode) @(:agent-conns vnode)))))
                            lst-sum (+ (sum-attr (:agent-listener vnode))
                                       (sum-attr (:agent-tcp-listener vnode)))]
                        (+ peer-sum agent-sum lst-sum))
@@ -5491,23 +5497,30 @@
       nil)))
 
 (defn- apply-mesh-conn-event!
-  [conns-atom k event]
-  (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
+  ([conns-atom k event]
+   (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
+  ([conns-atom k event opts]
+   (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects! opts)))
 
 (defn- apply-agent-sender-rebind!
   [agent-conns anon-key sender-hex cid now-ms]
-  (mesh-shared/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects!))
+  (mesh-shared/apply-agent-sender-rebind!
+   agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects!
+   {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
 
 (defn- reap-idle-anon-agent-conns!
-  "BIP-027 S6.4: Reaps BOTH idle anonymous (`>= 10s`) AND stale authenticated (`>= 300s`)
+  "BIP-027 S6.4 / Wave 9B: Reaps BOTH idle anonymous (`>= 10s`) AND stale authenticated (`>= 300s`)
    `agent-conns` via pure `core-infra/plan-idle-agent-reap`, closing/destroying each stale
-   connection outside the state transition and emitting counted `:agent-conn-idle-reaped`."
+   connection outside the state transition, bounding closed tombstones to `<= 8`, and emitting
+   counted `:agent-conn-idle-reaped`."
   ([agent-conns]
    (reap-idle-anon-agent-conns! agent-conns core-infra/default-anon-agent-idle-ms))
   ([agent-conns max-age-ms]
    (mesh-shared/reap-idle-anon-agent-conns!
     agent-conns max-age-ms core-infra/default-auth-agent-idle-ms (.now js/Date)
-    {:apply-event! apply-mesh-conn-event!
+    {:apply-event! (fn [a k ev]
+                     (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
+     :max-tombstones core-mesh/default-max-agent-conn-tombstones
      :on-diagnostics! (fn [effs]
                         (swap! runtime-metrics-atom update-in [:diagnostics :agent-conn-idle-reaped]
                                (fnil + 0) (count effs))
