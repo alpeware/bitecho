@@ -22,6 +22,7 @@
    [bitecho.crypto.principal :as principal]
    [bitecho.fressian :as fressian]
    [bitecho.physics.receipt :as receipt]
+   [bitecho.rpc.registry :as registry]
    [bitecho.transport.rpc :as rpc]
    [clojure.edn :as edn]
    [clojure.string :as str]))
@@ -110,9 +111,10 @@
   (boolean (and (integer? x) (>= x 1) (<= x max-safe-integer))))
 
 (defn canonical-payload-sha256
-  "Canonical SHA-256 hex digest of `payload` via `fressian/encode-canonical` (never `pr-str`)."
+  "Canonical SHA-256 hex digest of `payload` unified onto `registry/canonical-payload-sha256`
+   (BIP-059 S5-1a cross-version replay conservation; never `pr-str`)."
   [payload]
-  (crypto/sha256-hex (fressian/encode-canonical payload)))
+  (registry/canonical-payload-sha256 payload))
 
 (defn compute-local-service-spec-hash
   "BIP-057 §4.2 (`Axiom L1`): Canonical Phase 1 `local-service-spec-hash`."

@@ -59,7 +59,7 @@
 
 (def ^{:doc "Permitted proof signing/verification contexts for cross-context replay prevention."}
   valid-proof-contexts
-  #{:tx :pointer :dac :vote :rotate :grant})
+  #{:tx :pointer :dac :vote :rotate :grant :rpc :record :gossip :session :consensus :cas})
 
 (def ^{:doc "Domain-separation prefix for context-bound proofs."}
   context-domain-prefix "bitecho-ctx-v1|")

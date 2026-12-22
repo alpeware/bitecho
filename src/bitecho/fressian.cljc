@@ -325,9 +325,9 @@
       sentinel
       (let [raw #?(:clj
                    (try (fcore/read ba)
-                        (catch Exception _
+                        (catch Throwable _
                           (try (fcore/decode ba)
-                               (catch Exception _
+                               (catch Throwable _
                                  sentinel))))
                    :cljs
                    (try (fcore/decode ba)
@@ -493,8 +493,507 @@
   [ba]
   (try
     (decode-wire-strict ba)
-    (catch #?(:clj Exception :cljs :default) _
+    (catch #?(:clj Throwable :cljs :default) _
       nil)))
+
+;; =============================================================================
+;; Bounded Iterative Fressian Wire Pre-Scanner & Decoder (BIP-059 S5-1a, Axiom M1)
+;; =============================================================================
+
+(def wire-class-max-bytes
+  "Synchronized raw + BTEC decompressed byte caps per untrusted wire traffic class."
+  {:unanchored-dtls 16384
+   :standard 65536
+   :cas-chunk 262144})
+
+(def default-bounded-decode-opts
+  "Default strict decode-time bounds for canonical Envelope v2 wire ingress."
+  {:class :standard
+   :max-depth 32
+   :max-nodes 4096
+   :max-collection-len 1024
+   :allow-backrefs? false
+   :forbidden-tags #{fcore/tag-regex
+                     fcore/tag-uri
+                     fcore/tag-bigint
+                     fcore/tag-bigdec
+                     fcore/tag-sym
+                     fcore/tag-structtype
+                     fcore/tag-long-array
+                     fcore/tag-double-array
+                     fcore/tag-boolean-array
+                     fcore/tag-int-array
+                     fcore/tag-float-array
+                     fcore/tag-object-array}})
+
+(defn- bounded-diag-fail
+  [code detail]
+  {:ok? false
+   :error code
+   :effects [(merge detail
+                    {:fx/type :fx/diagnose
+                     :code code
+                     :severity :error})]})
+
+(defn- prescan-read-packed-int
+  "Reads a Fressian packed or explicit 64-bit integer at `pos` in `ba` (`len` bytes),
+   returning exact `[val next-pos]` (or `nil` if truncated/not an integer code).
+   Decodes 6B (`120..123`), 7B (`124..127`), and 8B `tag-int` (`248`) accurately so
+   oversized/non-minimal length encodings can never bypass `prescan-fressian-bounds` (Vector H1)."
+  [ba ^long len ^long pos]
+  (when (< pos len)
+    (let [code (fcore/u8 ba pos)
+          p1 (inc pos)]
+      (cond
+        (= code 255) [-1 p1]
+        (<= 0 code 63) [code p1]
+
+        (<= 64 code 95)
+        (when (< p1 len)
+          [(+ (bit-shift-left (- code 80) 8) (fcore/u8 ba p1)) (+ pos 2)])
+
+        (<= 96 code 111)
+        (when (<= (+ pos 3) len)
+          [(+ (bit-shift-left (- code 104) 16)
+              (bit-shift-left (fcore/u8 ba p1) 8)
+              (fcore/u8 ba (+ pos 2)))
+           (+ pos 3)])
+
+        (<= 112 code 115)
+        (when (<= (+ pos 4) len)
+          [(+ (bit-shift-left (- code 114) 24)
+              (bit-shift-left (fcore/u8 ba p1) 16)
+              (bit-shift-left (fcore/u8 ba (+ pos 2)) 8)
+              (fcore/u8 ba (+ pos 3)))
+           (+ pos 4)])
+
+        (<= 116 code 119)
+        (when (<= (+ pos 5) len)
+          (let [b0 (- code 118)
+                v (+ (* b0 4294967296)
+                     (* (fcore/u8 ba p1) 16777216)
+                     (* (fcore/u8 ba (+ pos 2)) 65536)
+                     (* (fcore/u8 ba (+ pos 3)) 256)
+                     (fcore/u8 ba (+ pos 4)))]
+            [v (+ pos 5)]))
+
+        (<= 120 code 123)
+        (when (<= (+ pos 6) len)
+          (let [b0 (- code 122)
+                b1 (fcore/u8 ba p1)
+                b2 (fcore/u8 ba (+ pos 2))
+                b3 (fcore/u8 ba (+ pos 3))
+                b4 (fcore/u8 ba (+ pos 4))
+                b5 (fcore/u8 ba (+ pos 5))
+                v #?(:clj (+ (bit-shift-left (long b0) 40)
+                             (bit-shift-left (long b1) 32)
+                             (bit-shift-left (long b2) 24)
+                             (bit-shift-left (long b3) 16)
+                             (bit-shift-left (long b4) 8)
+                             (long b5))
+                     :cljs (let [hi (+ (bit-shift-left b0 16) (bit-shift-left b1 8) b2)
+                                 lo (+ (bit-shift-left b3 16) (bit-shift-left b4 8) b5)]
+                             (+ (* hi 16777216) lo)))]
+            [v (+ pos 6)]))
+
+        (<= 124 code 127)
+        (when (<= (+ pos 7) len)
+          (let [b0 (- code 126)
+                b1 (fcore/u8 ba p1)
+                b2 (fcore/u8 ba (+ pos 2))
+                b3 (fcore/u8 ba (+ pos 3))
+                b4 (fcore/u8 ba (+ pos 4))
+                b5 (fcore/u8 ba (+ pos 5))
+                b6 (fcore/u8 ba (+ pos 6))
+                v #?(:clj (+ (bit-shift-left (long b0) 48)
+                             (bit-shift-left (long b1) 40)
+                             (bit-shift-left (long b2) 32)
+                             (bit-shift-left (long b3) 24)
+                             (bit-shift-left (long b4) 16)
+                             (bit-shift-left (long b5) 8)
+                             (long b6))
+                     :cljs (js/Number
+                            (js/BigInt.asIntN
+                             64
+                             (bit-or
+                              (bit-shift-left (js/BigInt b0) (js/BigInt 48))
+                              (bit-shift-left (js/BigInt b1) (js/BigInt 40))
+                              (bit-shift-left (js/BigInt b2) (js/BigInt 32))
+                              (bit-shift-left (js/BigInt b3) (js/BigInt 24))
+                              (bit-shift-left (js/BigInt b4) (js/BigInt 16))
+                              (bit-shift-left (js/BigInt b5) (js/BigInt 8))
+                              (js/BigInt b6)))))]
+            [v (+ pos 7)]))
+
+        (= code fcore/tag-int)
+        (when (<= (+ pos 9) len)
+          (let [b0 (fcore/u8 ba p1)
+                b1 (fcore/u8 ba (+ pos 2))
+                b2 (fcore/u8 ba (+ pos 3))
+                b3 (fcore/u8 ba (+ pos 4))
+                b4 (fcore/u8 ba (+ pos 5))
+                b5 (fcore/u8 ba (+ pos 6))
+                b6 (fcore/u8 ba (+ pos 7))
+                b7 (fcore/u8 ba (+ pos 8))
+                v #?(:clj (+ (bit-shift-left (long b0) 56)
+                             (bit-shift-left (long b1) 48)
+                             (bit-shift-left (long b2) 40)
+                             (bit-shift-left (long b3) 32)
+                             (bit-shift-left (long b4) 24)
+                             (bit-shift-left (long b5) 16)
+                             (bit-shift-left (long b6) 8)
+                             (long b7))
+                     :cljs (js/Number
+                            (js/BigInt.asIntN
+                             64
+                             (bit-or
+                              (bit-shift-left (js/BigInt b0) (js/BigInt 56))
+                              (bit-shift-left (js/BigInt b1) (js/BigInt 48))
+                              (bit-shift-left (js/BigInt b2) (js/BigInt 40))
+                              (bit-shift-left (js/BigInt b3) (js/BigInt 32))
+                              (bit-shift-left (js/BigInt b4) (js/BigInt 24))
+                              (bit-shift-left (js/BigInt b5) (js/BigInt 16))
+                              (bit-shift-left (js/BigInt b6) (js/BigInt 8))
+                              (js/BigInt b7)))))]
+            [v (+ pos 9)]))
+
+        :else nil))))
+
+(defn- prescan-skip-chunked
+  "Iteratively skips a chunked bytes/string sequence (`chunk-tag`, `final-tag`,
+   `packed-start`, `packed-end`) starting right after the initial `chunk-tag`."
+  [ba len start-pos chunk-tag final-tag packed-start packed-end max-nodes nodes]
+  (let [len (long len)
+        chunk-tag (long chunk-tag)
+        final-tag (long final-tag)
+        packed-start (long packed-start)
+        packed-end (long packed-end)
+        max-nodes (long max-nodes)]
+    (loop [p (long start-pos)
+           n (long nodes)
+           first? true]
+      (cond
+        (> n max-nodes) {:error :wire-nodes-exceeded :detail {:nodes n :max-nodes max-nodes}}
+        (>= p len) {:error :wire-truncated :detail {:pos p :len len}}
+        first?
+        (if-let [[clen p1] (prescan-read-packed-int ba len p)]
+          (if (or (neg? clen) (> (+ p1 clen) len))
+            {:error :wire-truncated :detail {:pos p1 :chunk-len clen :len len}}
+            (recur (+ p1 clen) (inc n) false))
+          {:error :wire-malformed :detail {:pos p}})
+        :else
+        (let [c (fcore/u8 ba p)
+              p1 (inc p)]
+          (cond
+            (= c chunk-tag)
+            (if-let [[clen p2] (prescan-read-packed-int ba len p1)]
+              (if (or (neg? clen) (> (+ p2 clen) len))
+                {:error :wire-truncated :detail {:pos p2 :chunk-len clen :len len}}
+                (recur (+ p2 clen) (inc n) false))
+              {:error :wire-malformed :detail {:pos p1}})
+
+            (<= packed-start c (dec packed-end))
+            (let [clen (- c packed-start)]
+              (if (> (+ p1 clen) len)
+                {:error :wire-truncated :detail {:pos p1 :chunk-len clen :len len}}
+                {:ok? true :pos (+ p1 clen) :nodes (inc n)}))
+
+            (= c final-tag)
+            (if-let [[clen p2] (prescan-read-packed-int ba len p1)]
+              (if (or (neg? clen) (> (+ p2 clen) len))
+                {:error :wire-truncated :detail {:pos p2 :chunk-len clen :len len}}
+                {:ok? true :pos (+ p2 clen) :nodes (inc n)})
+              {:error :wire-malformed :detail {:pos p1}})
+
+            :else
+            {:error :wire-malformed :detail {:pos p :code c}}))))))
+
+(defn- backref-code?
+  [code]
+  (or (= code fcore/tag-put-priority-cache)
+      (<= fcore/tag-priority-cache-packed-start code (dec fcore/tag-priority-cache-packed-end))
+      (= code fcore/tag-get-priority-cache)
+      (<= fcore/tag-struct-cache-packed-start code (dec fcore/tag-struct-cache-packed-end))
+      (= code fcore/tag-struct)
+      (= code fcore/tag-reset-caches)
+      (= code fcore/tag-precache)))
+
+(defn prescan-fressian-bounds
+  "Zero-recursion iterative Fressian byte-stream pre-scanner (`BIP-059 S5-1a`, Axiom M1).
+   Validates `max-depth`, `max-nodes`, `max-collection-len`, `:allow-backrefs?`, and
+   `:forbidden-tags` strictly BEFORE `fressian/read` / `fressian/decode` runs, preventing
+   JVM `StackOverflowError`, priority-cache Billion Laughs DAG bombs, and unsafe tag execution."
+  ([ba] (prescan-fressian-bounds ba {}))
+  ([ba opts]
+   (let [{:keys [max-depth max-nodes max-collection-len allow-backrefs? forbidden-tags]}
+         (merge default-bounded-decode-opts opts)
+         len (if (bytes? ba) (count-bytes ba) 0)]
+     (cond
+       (or (not (bytes? ba)) (zero? len))
+       (bounded-diag-fail :wire-empty {})
+
+       (nippy-payload? ba)
+       (bounded-diag-fail :env2-forbidden-wire-tag {:tag :nippy})
+
+       :else
+       ;; Stack entries: [frame-kind frame-val frame-depth]
+       ;; Tracking explicit `frame-depth` ensures nested 1-element lists (`[:fixed 1 d]`)
+       ;; increment AST nesting depth accurately even when the parent's remaining count hits 0!
+       (loop [pos 0
+              stack [[:fixed 1 0]]
+              nodes 0
+              peak-depth 0
+              backrefs-seen 0]
+         (cond
+           (> nodes (long max-nodes))
+           (bounded-diag-fail :wire-nodes-exceeded {:nodes nodes :max-nodes max-nodes})
+
+           (empty? stack)
+           (if (or (= pos len)
+                   (and (= (+ pos 12) len)
+                        (= 207 (fcore/u8 ba pos))
+                        (= 207 (fcore/u8 ba (+ pos 1)))
+                        (= 207 (fcore/u8 ba (+ pos 2)))
+                        (= 207 (fcore/u8 ba (+ pos 3)))))
+             {:ok? true
+              :stats {:depth peak-depth
+                      :nodes nodes
+                      :backrefs-seen backrefs-seen
+                      :bytes-scanned pos
+                      :total-bytes len}}
+             (bounded-diag-fail :wire-trailing-bytes {:pos pos :len len}))
+
+           :else
+           (let [[frame-kind frame-val frame-depth] (peek stack)
+                 rest-stack (pop stack)
+                 fdepth (long frame-depth)
+                 peak' (max peak-depth fdepth)]
+             (cond
+               (> fdepth (long max-depth))
+               (bounded-diag-fail :wire-depth-exceeded {:depth fdepth :max-depth max-depth})
+
+               (and (= frame-kind :fixed) (zero? (long frame-val)))
+               (recur pos rest-stack nodes peak' backrefs-seen)
+
+               (and (= frame-kind :open-list) (>= pos len))
+               (recur pos rest-stack nodes peak' backrefs-seen)
+
+               (>= pos len)
+               (bounded-diag-fail :wire-truncated {:pos pos :len len})
+
+               :else
+               (let [code (fcore/u8 ba pos)
+                     p1 (inc pos)]
+                 (cond
+                   (and (or (= frame-kind :closed-list) (= frame-kind :open-list))
+                        (= code fcore/tag-end-collection))
+                   (recur p1 rest-stack nodes peak' backrefs-seen)
+
+                   (and (or (= frame-kind :closed-list) (= frame-kind :open-list))
+                        (>= (long frame-val) (long max-collection-len)))
+                   (bounded-diag-fail :wire-collection-len-exceeded
+                                      {:count (inc (long frame-val)) :max-collection-len max-collection-len})
+
+                   (and (not allow-backrefs?) (backref-code? code))
+                   (bounded-diag-fail :env2-forbidden-wire-backref {:opcode code :pos pos})
+
+                   (and (set? forbidden-tags) (contains? forbidden-tags code))
+                   (bounded-diag-fail :env2-forbidden-wire-tag {:opcode code :pos pos})
+
+                   :else
+                   (let [stack-after-consume
+                         (case frame-kind
+                           :fixed (let [rem (dec (long frame-val))]
+                                    (if (pos? rem) (conj rest-stack [:fixed rem fdepth]) rest-stack))
+                           :closed-list (conj rest-stack [:closed-list (inc (long frame-val)) fdepth])
+                           :open-list (conj rest-stack [:open-list (inc (long frame-val)) fdepth]))
+                         child-depth (inc fdepth)
+                         nodes' (inc nodes)
+                         br' (if (backref-code? code) (inc backrefs-seen) backrefs-seen)]
+                     (cond
+                       ;; Null, booleans, double-0, double-1
+                       (or (= code fcore/tag-null)
+                           (= code fcore/tag-true)
+                           (= code fcore/tag-false)
+                           (= code fcore/tag-double-0)
+                           (= code fcore/tag-double-1))
+                       (recur p1 stack-after-consume nodes' peak' br')
+
+                       ;; Packed / explicit integers
+                       (or (= code 255) (<= 0 code 127) (= code fcore/tag-int))
+                       (if-let [[_ next-p] (prescan-read-packed-int ba len pos)]
+                         (recur next-p stack-after-consume nodes' peak' br')
+                         (bounded-diag-fail :wire-truncated {:pos pos :opcode code}))
+
+                       ;; Float (4 bytes) / Double (8 bytes)
+                       (= code fcore/tag-float)
+                       (if (<= (+ p1 4) len)
+                         (recur (+ p1 4) stack-after-consume nodes' peak' br')
+                         (bounded-diag-fail :wire-truncated {:pos pos :opcode code}))
+
+                       (= code fcore/tag-double)
+                       (if (<= (+ p1 8) len)
+                         (recur (+ p1 8) stack-after-consume nodes' peak' br')
+                         (bounded-diag-fail :wire-truncated {:pos pos :opcode code}))
+
+                       ;; Packed bytes / explicit bytes / chunked bytes
+                       (<= fcore/tag-bytes-packed-length-start code (dec fcore/tag-bytes-packed-length-end))
+                       (let [blen (- code fcore/tag-bytes-packed-length-start)]
+                         (if (<= (+ p1 blen) len)
+                           (recur (+ p1 blen) stack-after-consume nodes' peak' br')
+                           (bounded-diag-fail :wire-truncated {:pos pos :opcode code :blen blen})))
+
+                       (= code fcore/tag-bytes)
+                       (if-let [[blen p2] (prescan-read-packed-int ba len p1)]
+                         (if (and (>= blen 0) (<= (+ p2 blen) len))
+                           (recur (+ p2 blen) stack-after-consume nodes' peak' br')
+                           (bounded-diag-fail :wire-truncated {:pos p2 :blen blen :len len}))
+                         (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
+
+                       (= code fcore/tag-bytes-chunk)
+                       (let [cr (prescan-skip-chunked ba len p1
+                                                      fcore/tag-bytes-chunk fcore/tag-bytes
+                                                      fcore/tag-bytes-packed-length-start fcore/tag-bytes-packed-length-end
+                                                      max-nodes nodes')]
+                         (if (:ok? cr)
+                           (recur (:pos cr) stack-after-consume (:nodes cr) peak' br')
+                           (bounded-diag-fail (:error cr) (:detail cr))))
+
+                       ;; Packed string / explicit string / chunked string
+                       (<= fcore/tag-string-packed-length-start code (dec fcore/tag-string-packed-length-end))
+                       (let [slen (- code fcore/tag-string-packed-length-start)]
+                         (if (<= (+ p1 slen) len)
+                           (recur (+ p1 slen) stack-after-consume nodes' peak' br')
+                           (bounded-diag-fail :wire-truncated {:pos pos :opcode code :slen slen})))
+
+                       (= code fcore/tag-string)
+                       (if-let [[slen p2] (prescan-read-packed-int ba len p1)]
+                         (if (and (>= slen 0) (<= (+ p2 slen) len))
+                           (recur (+ p2 slen) stack-after-consume nodes' peak' br')
+                           (bounded-diag-fail :wire-truncated {:pos p2 :slen slen :len len}))
+                         (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
+
+                       (= code fcore/tag-string-chunk)
+                       (let [cr (prescan-skip-chunked ba len p1
+                                                      fcore/tag-string-chunk fcore/tag-string
+                                                      fcore/tag-string-packed-length-start fcore/tag-string-packed-length-end
+                                                      max-nodes nodes')]
+                         (if (:ok? cr)
+                           (recur (:pos cr) stack-after-consume (:nodes cr) peak' br')
+                           (bounded-diag-fail (:error cr) (:detail cr))))
+
+                       ;; 2-child tags: KEY (ns, name), SYM (ns, name), BIGDEC (bytes, scale)
+                       (or (= code fcore/tag-key)
+                           (= code fcore/tag-sym)
+                           (= code fcore/tag-bigdec))
+                       (recur p1 (conj stack-after-consume [:fixed 2 child-depth]) nodes' peak' br')
+
+                       ;; 1-child tags: MAP (list), SET (list), UUID (bytes), INST (long), URI, REGEX, BIGINT, PUT_PRIORITY_CACHE, RESET_CACHES
+                       (or (= code fcore/tag-map)
+                           (= code fcore/tag-set)
+                           (= code fcore/tag-uuid)
+                           (= code fcore/tag-inst)
+                           (= code fcore/tag-uri)
+                           (= code fcore/tag-regex)
+                           (= code fcore/tag-bigint)
+                           (= code fcore/tag-put-priority-cache)
+                           (= code fcore/tag-reset-caches))
+                       (recur p1 (conj stack-after-consume [:fixed 1 child-depth]) nodes' peak' br')
+
+                       ;; Priority cache lookup (only reachable if allow-backrefs? true)
+                       (<= fcore/tag-priority-cache-packed-start code (dec fcore/tag-priority-cache-packed-end))
+                       (recur p1 stack-after-consume nodes' peak' br')
+
+                       (= code fcore/tag-get-priority-cache)
+                       (if-let [[_ p2] (prescan-read-packed-int ba len p1)]
+                         (recur p2 stack-after-consume nodes' peak' br')
+                         (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
+
+                       ;; Packed list (0..7 items)
+                       (<= fcore/tag-list-packed-length-start code (dec fcore/tag-list-packed-length-end))
+                       (let [cnt (- code fcore/tag-list-packed-length-start)]
+                         (if (> cnt (long max-collection-len))
+                           (bounded-diag-fail :wire-collection-len-exceeded {:count cnt :max-collection-len max-collection-len})
+                           (if (pos? cnt)
+                             (recur p1 (conj stack-after-consume [:fixed cnt child-depth]) nodes' peak' br')
+                             (recur p1 stack-after-consume nodes' peak' br'))))
+
+                       ;; Explicit list
+                       (= code fcore/tag-list)
+                       (if-let [[cnt p2] (prescan-read-packed-int ba len p1)]
+                         (cond
+                           (neg? cnt)
+                           (bounded-diag-fail :wire-malformed {:pos p1 :count cnt})
+
+                           (> cnt (long max-collection-len))
+                           (bounded-diag-fail :wire-collection-len-exceeded {:count cnt :max-collection-len max-collection-len})
+
+                           (pos? cnt)
+                           (recur p2 (conj stack-after-consume [:fixed cnt child-depth]) nodes' peak' br')
+
+                           :else
+                           (recur p2 stack-after-consume nodes' peak' br'))
+                         (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
+
+                       ;; Open / closed lists
+                       (= code fcore/tag-begin-closed-list)
+                       (recur p1 (conj stack-after-consume [:closed-list 0 child-depth]) nodes' peak' br')
+
+                       (= code fcore/tag-begin-open-list)
+                       (recur p1 (conj stack-after-consume [:open-list 0 child-depth]) nodes' peak' br')
+
+                       :else
+                       (bounded-diag-fail :env2-forbidden-wire-tag {:opcode code :pos pos})))))))))))))
+
+(defn decode-wire-bounded
+  "Strict bounded untrusted-wire decoder (`BIP-059 S5-1a`, Axiom M1):
+   1. Enforces synchronized `max-raw-bytes` AND `max-decompressed-bytes` bound to the same
+      traffic class (`:unanchored-dtls` 16 KiB, `:standard` 64 KiB, `:cas-chunk` 256 KiB).
+   2. For BTEC+LZ4 frames, checks `orig-len <= max-decompressed-bytes` BEFORE allocating
+      and bounds every byte DURING inflate (`unwrap-local-btec-frame`).
+   3. Runs iterative zero-recursion `prescan-fressian-bounds` BEFORE `fressian/read` / `fressian/decode`.
+   4. Catches `Throwable` as defense-in-depth and returns `{:ok? true :value v :stats {...}}`
+      or `{:ok? false :error kw :effects [...]}`."
+  ([ba] (decode-wire-bounded ba {}))
+  ([ba opts]
+   (let [merged (merge default-bounded-decode-opts opts)
+         cls (:class merged)
+         class-cap (long (or (get wire-class-max-bytes cls) (:standard wire-class-max-bytes)))
+         max-raw (long (or (:max-raw-bytes merged) class-cap))
+         max-decomp (long (or (:max-decompressed-bytes merged) class-cap))]
+     (cond
+       (not (bytes? ba))
+       (bounded-diag-fail :wire-malformed {:detail :not-bytes})
+
+       (zero? (count-bytes ba))
+       (bounded-diag-fail :wire-empty {})
+
+       (> (count-bytes ba) max-raw)
+       (bounded-diag-fail :wire-size-exceeded {:raw-bytes (count-bytes ba) :max-raw-bytes max-raw})
+
+       :else
+       (let [unwrap-res
+             (if (btec-compressed-frame? ba)
+               (try
+                 {:ok? true :bytes (unwrap-local-btec-frame ba max-decomp)}
+                 (catch #?(:clj Throwable :cljs :default) e
+                   (let [r (or (:reason (ex-data e)) :corrupt-compressed-frame)]
+                     (bounded-diag-fail r {:raw-bytes (count-bytes ba) :max-decompressed-bytes max-decomp}))))
+               {:ok? true :bytes ba})]
+         (if-not (:ok? unwrap-res)
+           unwrap-res
+           (let [payload-bytes (:bytes unwrap-res)
+                 scan (prescan-fressian-bounds payload-bytes merged)]
+             (if-not (:ok? scan)
+               scan
+               (let [decoded (decode-fressian-or-nippy-bytes payload-bytes)]
+                 (if (identical? decoded decode-error-sentinel)
+                   (bounded-diag-fail :wire-decode-failed {:raw-bytes (count-bytes ba)})
+                   {:ok? true
+                    :value (compact-decoded-bytes decoded)
+                    :stats (assoc (:stats scan)
+                                  :raw-bytes (count-bytes ba)
+                                  :decompressed-bytes (count-bytes payload-bytes))}))))))))))
 
 ;; =============================================================================
 ;; Cooperative Chunked Standard Fressian Encoder (BIP-027 S2, Pure Sans-IO)
