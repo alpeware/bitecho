@@ -153,6 +153,7 @@
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
             [bitecho.http-compression-test]
+            [bitecho.hub-wire-ingress-test]
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
@@ -412,6 +413,7 @@
                'bitecho.bip059-s5b2-record-codec-test
                'bitecho.bip059-s5b3-tracker-marker-test
                'bitecho.wave7a-streamlet-cache-and-l1-polish-test
+               'bitecho.hub-wire-ingress-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

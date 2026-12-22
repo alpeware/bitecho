@@ -191,6 +191,7 @@
             [bitecho.fressian-test]
             [bitecho.governance.core-test]
             [bitecho.http-compression-test]
+            [bitecho.hub-wire-ingress-test]
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]

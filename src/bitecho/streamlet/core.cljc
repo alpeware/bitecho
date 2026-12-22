@@ -1487,18 +1487,31 @@
     (set? v) [:set (count v) (vec (sort (map str v)))]
     :else [:other (str v)]))
 
+(def ^:private max-cached-ancestor-wire-bytes
+  "Sane upper bound (16 MiB) for a cached ancestor wire byte length (`Axiom 2909 L2`),
+   rejecting corrupted or poisoned cache entries."
+  (* 16 1024 1024))
+
 (defn- ancestor-entry-fingerprint
   "Pure deterministic value fingerprint for an ancestor entry `{:block b :votes vs}`
-   used to validate `:ancestor-wire-size-cache` entries across JVM and ClojureScript."
+   used to validate `:ancestor-wire-size-cache` entries across JVM and ClojureScript.
+   Hardened (`Axiom 2909 L1`): includes payload wire-length tokens, extra block fields,
+   and all top-level ancestor keys/tokens so arbitrary callers cannot collide on forged
+   `:hash` fields or extra keys."
   [block-hash anc]
   (let [b (:block anc)
-        vs (:votes anc)]
+        vs (:votes anc)
+        extra-anc-keys (sort-by str (remove #{:block :votes} (keys anc)))]
     [block-hash
+     (when (map? anc)
+       (mapv (fn [k] [(str k) (value-wire-len-token (get anc k))]) extra-anc-keys))
      (when (map? b)
        [(:epoch b)
         (:parent-hash b)
         (count (:payloads b))
-        (:proposer b)])
+        (value-wire-len-token (:payloads b))
+        (:proposer b)
+        (value-wire-len-token (dissoc b :epoch :parent-hash :payloads :proposer))])
      (cond
        (map? vs)
        [:vmap (mapv (fn [[voter v]]
@@ -1513,9 +1526,9 @@
 (defn truncate-ancestors-to-wire-budget-with-cache
   "BIP-059 / BUG-NS1-LEADER-CPU-STALL: Pure Sans-IO cached version of
    `truncate-ancestors-to-wire-budget`. Reuses per-ancestor Fressian wire byte lengths
-   from `wire-size-cache` (keyed by block hash with deterministic value fingerprint
-   validation) so leader ticks avoid re-encoding immutable ML-DSA-65 notarized ancestors
-   on every epoch.
+   from `wire-size-cache` (keyed by verified block hash with deterministic value fingerprint
+   validation and positive bounded byte-count check) so leader ticks avoid re-encoding
+   immutable ML-DSA-65 notarized ancestors on every epoch.
    Returns `{:ancestors kept :cache updated-cache :hits n :misses m}`."
   ([base-propose-cmd ancestors max-wire-bytes wire-size-cache]
    (truncate-ancestors-to-wire-budget-with-cache base-propose-cmd ancestors max-wire-bytes wire-size-cache nil))
@@ -1534,17 +1547,23 @@
          {:ancestors kept :cache cache :hits hits :misses misses}
          (let [anc (nth ancestors idx)
                b (:block anc)
+               ;; Axiom 2909 L1: never blindly trust caller-supplied `(:hash b)` fallback;
+               ;; use pre-aligned `ancestor-hashes` from internal extraction or compute `(hash-block b)`.
                b-hash (or (when (and (vector? ancestor-hashes) (< idx (count ancestor-hashes)))
                             (nth ancestor-hashes idx))
-                          (when (map? b) (or (:hash b) (hash-block b))))
+                          (when (map? b) (hash-block b)))
                fp (when (some? b-hash) (ancestor-entry-fingerprint b-hash anc))
                cached (when (some? b-hash) (get cache b-hash))
+               cached-bytes (when (map? cached) (:wire-bytes cached))
+               ;; Axiom 2909 L2: require strictly positive and bounded cached byte count on hit.
                hit? (and (map? cached)
                          (some? fp)
                          (= (:fp cached) fp)
-                         (integer? (:wire-bytes cached)))
+                         (integer? cached-bytes)
+                         (pos? (long cached-bytes))
+                         (<= (long cached-bytes) max-cached-ancestor-wire-bytes))
                anc-bytes (if hit?
-                           (long (:wire-bytes cached))
+                           (long cached-bytes)
                            (+ 8 (fressian/count-bytes (fressian/encode-wire anc))))
                next-cache (if (or hit? (nil? b-hash))
                             cache

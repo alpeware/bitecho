@@ -141,3 +141,53 @@
          (is (nil? (re-find #"\(defn- strip-secret-keys" sess-src)))
          (is (some? (re-find #"common/strip-secret-keys" sess-src)))
          (is (nil? (re-find #"\(atom\s" strm-src)))))))
+
+(deftest axiom-2909-l1-l2-streamlet-cache-hardening-test
+  (testing "Axiom 2909 L1: forged :hash with different payload bytes or extra anc keys MUST NOT hit stale cache entry"
+    (let [base-cmd {:type :send-propose
+                    :targets ["peer-1"]
+                    :block (streamlet/->Block 2000 "parent-1999" [] "pub")
+                    :ancestors []}
+          forged-hash "deadbeef-forged-hash"
+          b-small (assoc (streamlet/->Block 1001 "p0" [{:id "tx-1" :data "a"}] "pub")
+                         :hash forged-hash)
+          b-big (assoc (streamlet/->Block 1001 "p0" [{:id "tx-1" :data (apply str (repeat 2048 "Z"))}] "pub")
+                       :hash forged-hash)
+          anc-small {:block b-small :votes {"v1" {:epoch 1001 :voter "v1"}}}
+          anc-big {:block b-big :votes {"v1" {:epoch 1001 :voter "v1"}}}
+          anc-extra (assoc anc-small :extra-meta (apply str (repeat 2048 "E")))
+          cold (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-small] 65536 {})
+          ;; Same forged :hash + same payload count (1), much larger payload -> must miss & match uncached
+          res-big (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-big] 65536 (:cache cold))
+          unc-big (streamlet/truncate-ancestors-to-wire-budget base-cmd [anc-big] 1000)
+          res-big-tight (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-big] 1000 (:cache cold))
+          ;; Extra top-level key on ancestor map -> must miss & match uncached
+          res-extra (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-extra] 65536 (:cache cold))
+          unc-extra-tight (streamlet/truncate-ancestors-to-wire-budget base-cmd [anc-extra] 1000)
+          res-extra-tight (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-extra] 1000 (:cache cold))]
+      (is (zero? (:hits res-big)) "payload mutation under forged :hash must invalidate cache")
+      (is (= 1 (:misses res-big)))
+      (is (= unc-big (:ancestors res-big-tight)))
+      (is (zero? (:hits res-extra)) "extra ancestor map keys must invalidate cache")
+      (is (= 1 (:misses res-extra)))
+      (is (= unc-extra-tight (:ancestors res-extra-tight)))))
+
+  (testing "Axiom 2909 L2: poisoned/corrupt cache entries (<= 0 or over-cap) are rejected and recomputed"
+    (let [base-cmd {:type :send-propose
+                    :targets ["peer-1"]
+                    :block (streamlet/->Block 2000 "parent-1999" [] "pub")
+                    :ancestors []}
+          anc (make-fake-ancestor 1005 1 32 false)
+          b-hash (streamlet/hash-block (:block anc))
+          warm (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc] 65536 {})
+          real-entry (get (:cache warm) b-hash)
+          real-bytes (:wire-bytes real-entry)]
+      (is (pos? real-bytes))
+      (doseq [bad-bytes [0 -1 -99999 1000000000]]
+        (let [poisoned-cache {b-hash (assoc real-entry :wire-bytes bad-bytes)}
+              res (streamlet/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc] 65536 poisoned-cache)
+              unc (streamlet/truncate-ancestors-to-wire-budget base-cmd [anc] 65536)]
+          (is (zero? (:hits res)) (str "poisoned wire-bytes=" bad-bytes " must not hit"))
+          (is (= 1 (:misses res)))
+          (is (= real-bytes (get-in res [:cache b-hash :wire-bytes])))
+          (is (= unc (:ancestors res))))))))
