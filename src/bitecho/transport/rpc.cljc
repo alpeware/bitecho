@@ -1831,34 +1831,46 @@
                             supported-rpc-ops)]
       (assoc ctx :handlers shorthand))))
 
-(defn- decode-relay-rpc-envelope
-  "Decodes a raw Fressian byte array, hex string, or pre-decoded map into an outer
-   signed agent envelope map, returning `nil` on decode failure."
+(defn- normalize-relay-rpc-input
+  "Normalizes `raw-env` into raw wire bytes (decoding hex strings without permissive v1
+   Fressian decode so `:v 2` frames ALWAYS undergo strict v2 Fressian bounds per Vector M1)
+   or passes through an already-decoded map."
   [raw-env]
   (try
     (cond
       (map? raw-env) raw-env
-      (string? raw-env) (fressian/decode-wire (basalt/hex->bytes (str/trim raw-env)))
-      :else (fressian/decode-wire raw-env))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+      (string? raw-env) (basalt/hex->bytes (str/trim raw-env))
+      (fressian/bytes? raw-env) raw-env
+      :else nil)
+    (catch #?(:clj Throwable :cljs :default) _ nil)))
 
 (defn try-dispatch-relay-rpc-envelope
-  "BIP-039 Wave E (Gate 3): Pure Sans-IO interceptor for signed Fressian `:rpc-req`
-   envelopes submitted to `POST /relay/v1/send`.
-   - Returns `{:handled? false}` if `raw-env` is not a valid authenticated `:rpc-req`
+  "BIP-039 Wave E (Gate 3) + BIP-059-S5-1b r2 Dual-Read: Pure Sans-IO interceptor for signed
+   Fressian `:rpc-req` (v1) and `:rpc/call` (Envelope v2) envelopes submitted to `POST /relay/v1/send`.
+   - Passes raw bytes straight into `unwrap-authenticated-agent-event` with `:channel :http` and
+     mandatory `:net-uri` so `:v 2` frames ALWAYS undergo strict v2 Fressian bounds, network URI
+     binding, and E2EE-only op channel enforcement (`Vector M1`).
+   - Returns `{:handled? false}` if `raw-env` is not a valid authenticated `:rpc-req`/`:rpc/call`
      (allowing normal relay messages or 403 invalid-signature rejection to proceed).
    - When handled, dispatches through `dispatch-rpc-request :http` with verified outer
      `:sender` binding, `:replicate? false` (never fan-out point-to-point RPCs across relays),
      and strict `inline` XOR `async /poll` delivery."
   ([raw-env rpc-ctx]
    (try-dispatch-relay-rpc-envelope raw-env rpc-ctx {}))
-  ([raw-env rpc-ctx {:keys [async?]}]
-   (let [outer (decode-relay-rpc-envelope raw-env)
-         inner (when (map? outer)
-                 (core-mesh/unwrap-authenticated-agent-event outer))]
+  ([raw-env rpc-ctx {:keys [async?] :as opts}]
+   (let [raw-input (normalize-relay-rpc-input raw-env)
+         unwrap-opts (cond-> (assoc (or opts {}) :channel :http)
+                       (and (nil? (:net-uri opts))
+                            (or (:network-uri rpc-ctx) (:net-uri rpc-ctx)))
+                       (assoc :net-uri (or (:network-uri rpc-ctx) (:net-uri rpc-ctx)))
+                       (and (not (contains? opts :envelope-v2-read?))
+                            (contains? rpc-ctx :envelope-v2-read?))
+                       (assoc :envelope-v2-read? (boolean (:envelope-v2-read? rpc-ctx))))
+         inner (when (some? raw-input)
+                 (core-mesh/unwrap-authenticated-agent-event raw-input unwrap-opts))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        {:handled? false}
-       (let [sender (or (:sender inner) (:sender outer))
+       (let [sender (or (:sender inner) (when (map? raw-input) (:sender raw-input)))
              norm-ctx (-> (normalize-rpc-ctx-handlers (or rpc-ctx {}))
                           (assoc :verified-sender sender
                                  :require-verified-sender? true))

@@ -2961,7 +2961,12 @@
              ;; BIP-026 S1.1 (B8): Forward all valid wrap-agent-event receipts (:lock-intent, :release-intent,
              ;; :refund-intent, :settle-intent, :bounty-*, :transfer, :burn, BIP-024 receipts) into consensus!
              (and (map? env) (map? (:event env)) (keyword? (get-in env [:event :type])))
-             (let [unwrapped (try (core-mesh/unwrap-authenticated-agent-event env) (catch :default _ nil))
+             (let [rt-cfg (:config rt)
+                   env2-opts (cond-> {:envelope-v2-read? (if (contains? rt-cfg :envelope-v2-read?)
+                                                           (boolean (:envelope-v2-read? rt-cfg))
+                                                           true)}
+                               (:network-uri rt-cfg) (assoc :net-uri (:network-uri rt-cfg)))
+                   unwrapped (try (core-mesh/unwrap-authenticated-agent-event env env2-opts) (catch :default _ nil))
                    inner-ev (if (:signature env) unwrapped (:event env))
                    sender-pk (when (map? inner-ev)
                                (or (:sender inner-ev)
@@ -3084,7 +3089,13 @@
                    async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                    rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
                                   :trusted-socket-addr remote-ip)
-                   rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?})]
+                   rt-cfg (:config rt)
+                   rpc-opts (cond-> {:async? async-rpc?
+                                     :envelope-v2-read? (if (contains? rt-cfg :envelope-v2-read?)
+                                                          (boolean (:envelope-v2-read? rt-cfg))
+                                                          true)}
+                              (:network-uri rt-cfg) (assoc :net-uri (:network-uri rt-cfg)))
+                   rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx rpc-opts)]
                (if (:handled? rpc-out)
                  ;; BIP-039 Wave E: strict inline XOR async /poll; NEVER replicate-relay-to-peers!
                  (let [rpc-res (:rpc-res rpc-out)]
@@ -5776,7 +5787,12 @@
                       (if (contains? #{:drop :ban} (:action frame-dec))
                         (when (= :ban (:action frame-dec))
                           (try (api/close! agent-node) (catch :default _ nil)))
-                        (let [unwrapped (core-mesh/unwrap-authenticated-agent-event payload)]
+                        (let [cfg (:config ctx)
+                              unwrap-opts (cond-> {:envelope-v2-read? (if (contains? cfg :envelope-v2-read?)
+                                                                        (boolean (:envelope-v2-read? cfg))
+                                                                        true)}
+                                            (:network-uri cfg) (assoc :net-uri (:network-uri cfg)))
+                              unwrapped (core-mesh/unwrap-authenticated-agent-event payload unwrap-opts)]
                           (if-not unwrapped
                             (do
                               (let [inv-box (volatile! nil)]
@@ -8417,8 +8433,17 @@
         require-pqc-identity? (boolean (some #{"--require-pqc-identity"} v))
         require-pqc? (boolean (some #{"--require-pqc"} v))
         require-pqc-validator-qc? (boolean (some #{"--require-pqc-validator-qc"} v))
-        enable-peer-devops-admin? (boolean (some #{"--enable-peer-devops-admin"} v))]
-    (cond-> {}
+        enable-peer-devops-admin? (boolean (some #{"--enable-peer-devops-admin"} v))
+        env2-flags (flags/parse-envelope-v2-flags v)]
+    (when-not (:ok? env2-flags)
+      (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags)))
+                      env2-flags)))
+    (cond-> {:envelope-v2-read? (boolean (:envelope-v2-read? env2-flags))
+             :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-flags))
+             :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-flags))
+             :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags))}
+      (some? (:envelope-v2-unpin-epoch env2-flags))
+      (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
       principal-id (assoc :principal-id principal-id)
       sig-alg (assoc :sig-alg sig-alg)
       require-pqc-identity? (assoc :require-pqc-identity? true)

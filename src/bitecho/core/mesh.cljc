@@ -22,6 +22,7 @@
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             #?(:clj [clojure.edn :as edn]
@@ -652,13 +653,43 @@
                            (fressian/decode-wire raw-msg)
                            raw-msg)
            msg (when raw-unwrapped (fressian/strip-untrusted-crypto-tags raw-unwrapped))]
-       (when (and (map? msg)
-                  (valid-agent-envelope-version? msg)
-                  (valid-agent-envelope-format? msg)
-                  (string? (:agent-pubkey msg))
-                  (map? (:event msg))
-                  (contains? allowed-agent-events (:type (:event msg)))
-                  (or (string? (:signature msg)) (bytes? (:signature msg))))
+       (cond
+         ;; BIP-059-S5-1b Dual-Read: any frame carrying `:v` or `"v"` routes exclusively
+         ;; through fail-closed `env2/decode-inbound-wire-v1-or-v2` (blocking polyglots,
+         ;; enforcing strict v2 Fressian bounds on raw bytes, mandatory `:net-uri`,
+         ;; optional `:channel`, and `allowed-agent-events` allowlist per Vector M1 + Lumen H2!).
+         (env2/envelope-v2-candidate-map? msg)
+         (let [read-v2? (if (and (map? opts) (contains? opts :envelope-v2-read?))
+                          (boolean (:envelope-v2-read? opts))
+                          true)
+               eff-net (or (when (map? opts) (or (:net-uri opts) (:network-uri opts)))
+                           env2/default-net-uri)
+               v2-res (env2/decode-inbound-wire-v1-or-v2
+                       (if (bytes? raw-msg) raw-msg msg)
+                       {:envelope-v2-read? read-v2?
+                        :net-uri eff-net
+                        :channel (when (map? opts) (:channel opts))
+                        :allow-v0? (if (and (map? opts) (contains? opts :allow-v0?))
+                                     (boolean (:allow-v0? opts))
+                                     false)
+                        :dsa-provider (when (map? opts) (:dsa-provider opts))})]
+           (when (and (:ok? v2-res)
+                      (= 2 (:wire-version v2-res))
+                      (map? (:v1-message v2-res))
+                      (contains? allowed-agent-events (:type (:v1-message v2-res))))
+             (-> (:v1-message v2-res)
+                 (dissoc :sender-pubkey-bytes :rng)
+                 (assoc :sender (:verified-sender v2-res)
+                        :envelope-version 2
+                        :rng (make-event-rng)))))
+
+         (and (map? msg)
+              (valid-agent-envelope-version? msg)
+              (valid-agent-envelope-format? msg)
+              (string? (:agent-pubkey msg))
+              (map? (:event msg))
+              (contains? allowed-agent-events (:type (:event msg)))
+              (or (string? (:signature msg)) (bytes? (:signature msg))))
          (let [pre-verified (crypto/pre-verify-envelope mesh-crypto-boundary msg)]
            (when (:crypto/verified? pre-verified)
              (let [agent-pub-hex (:agent-pubkey msg)

@@ -48,6 +48,8 @@
     "--no-connect" "--connect" "--no-auto-register-home-set" "--auto-register-home-set"
     "--auto-update-force-http" "--enforce-deploy-quorum" "--reset-network-state"
     "--require-pqc-identity" "--require-pqc" "--turn-force-relay"
+    "--envelope-v2-read" "--envelope-v2-emit"
+    "--envelope-v2-pin-enforce" "--envelope-v2-pin-persist"
     "--revoke" "--enable-peer-devops-admin"
     "--enable-mealy-rpc" "--mealy-allow-unsandboxed"})
 
@@ -421,6 +423,7 @@
         sig-alg (extract-non-empty-flag clean-args "--sig-alg" nil)
         require-pqc-identity? (has-bool-flag? clean-args "--require-pqc-identity")
         require-pqc? (has-bool-flag? clean-args "--require-pqc")
+        env2-flags (flags/parse-envelope-v2-flags clean-args)
         trusted-dac-anchors-spec (flags/parse-trusted-dac-anchors-arg clean-args)
         trusted-dac-anchors (when (= :set (:action trusted-dac-anchors-spec))
                               (set (map #(or (light-core/normalize-pubkey-hex %) %)
@@ -469,7 +472,9 @@
         bool-flag-check (when (and (not help?) (not unknown-flags?))
                           (validate-bool-flag-values (or verb (name base-mode)) clean-args))
         invalid-bools? (and (map? bool-flag-check) (false? (:ok? bool-flag-check)))
-        invalid-flags? (or unknown-flags? invalid-bools?)
+        invalid-env2? (and (not help?) (not unknown-flags?) (not invalid-bools?)
+                           (false? (:ok? env2-flags)))
+        invalid-flags? (or unknown-flags? invalid-bools? invalid-env2?)
         eff-mode (if invalid-flags? :invalid-cli-flags base-mode)]
     (cond-> {:mode eff-mode
              :verb verb
@@ -502,6 +507,13 @@
                                              "verb" (:verb bool-flag-check)
                                              "invalid_flags" (:invalid-flags bool-flag-check)
                                              "hint" (:hint bool-flag-check)})
+      invalid-env2? (assoc :cli-flag-error {"ok" false
+                                            "error" "invalid-envelope-v2-flag"
+                                            "verb" (or verb (name base-mode))
+                                            "flag" (:flag env2-flags)
+                                            "value" (:value env2-flags)
+                                            "hint" (str "Invalid Envelope v2 flag value for "
+                                                        (:flag env2-flags) ": " (pr-str (:value env2-flags)))})
       no-poll? (assoc :no-poll? true)
       relay-only? (assoc :relay-only? true)
       control-port (assoc :control-port control-port)
@@ -552,6 +564,12 @@
       sig-alg (assoc :sig-alg sig-alg)
       require-pqc-identity? (assoc :require-pqc-identity? true)
       require-pqc? (assoc :require-pqc? true)
+      true (assoc :envelope-v2-read? (boolean (:envelope-v2-read? env2-flags))
+                  :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-flags))
+                  :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-flags))
+                  :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags)))
+      (some? (:envelope-v2-unpin-epoch env2-flags)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
+      (false? (:ok? env2-flags)) (assoc :envelope-v2-flag-error env2-flags)
       timeout-ms (assoc :timeout-ms timeout-ms)
       ingress-tcp-port (assoc :ingress-tcp-port (int ingress-tcp-port))
       p2p-udp-port (assoc :p2p-udp-port (int p2p-udp-port))

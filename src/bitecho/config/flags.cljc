@@ -249,6 +249,36 @@
     :type :long
     :default 256
     :shells #{:node-light :jvm-light}
+    :security-relevant? true}
+   {:flag "--envelope-v2-read"
+    :config-key :envelope-v2-read?
+    :type :boolean
+    :default true
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--envelope-v2-emit"
+    :config-key :envelope-v2-emit?
+    :type :boolean
+    :default false
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--envelope-v2-pin-enforce"
+    :config-key :envelope-v2-pin-enforce?
+    :type :boolean
+    :default false
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--envelope-v2-pin-persist"
+    :config-key :envelope-v2-pin-persist?
+    :type :boolean
+    :default false
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--envelope-v2-unpin-epoch"
+    :config-key :envelope-v2-unpin-epoch
+    :type :long
+    :default nil
+    :shells all-shells
     :security-relevant? true}])
 
 (def security-relevant-flags
@@ -479,3 +509,98 @@
       (and (string? path) (not (str/blank? path))) (assoc "path" path)
       (and (string? sub) (not (str/blank? sub))) (assoc "subnet_id" sub)
       (some? seq-num) (assoc "seq" seq-num))))
+
+(defn- parse-strict-bool-token
+  [raw]
+  (let [s (str/lower-case (str/trim (str raw)))]
+    (cond
+      (= s "true") true
+      (= s "false") false
+      :else :invalid)))
+
+(defn- parse-strict-nat-int-token
+  [raw]
+  (let [s (str/trim (str raw))]
+    (if (re-matches #"[0-9]+" s)
+      (let [v #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
+                 :cljs (let [n (js/Number s)]
+                         (when (and (js/Number.isSafeInteger n) (>= n 0)) n)))]
+        (if (and (some? v) (>= (long v) 0))
+          (long v)
+          :invalid))
+      :invalid)))
+
+(def ^:private known-cli-verbs-for-bool-guard
+  "Top-level CLI verbs allowed immediately after a bare boolean flag without being
+   misinterpreted as a malformed space-separated boolean value (`Lumen M2b`)."
+  #{"serve" "ctl" "run" "infra-node" "help" "mcp" "wait-event"
+    "status" "send" "broadcast" "put" "get" "list" "inbox" "wait"
+    "connect" "lock" "query" "spend" "transfer" "faucet-claim"})
+
+(defn parse-envelope-v2-flags
+  "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-emit`,
+   `--envelope-v2-pin-enforce`, `--envelope-v2-pin-persist`, `--envelope-v2-unpin-epoch`).
+   - Defaults enforce the S5-1 hold: `:envelope-v2-read? true`, `:envelope-v2-emit? false`,
+     `:envelope-v2-pin-enforce? false`, `:envelope-v2-pin-persist? false`, `:envelope-v2-unpin-epoch nil`.
+   - Fails closed with `{:ok? false :error :invalid-envelope-v2-flag :flag ... :value ...}`
+     on any malformed boolean (including space-separated typos like `--envelope-v2-emit fasle` / `0` / `no`,
+     per `Lumen M2b`) or negative/non-integer unpin epoch."
+  [args]
+  (let [argv (vec (or args []))
+        n (count argv)
+        bool-specs {"--envelope-v2-read" :envelope-v2-read?
+                    "--envelope-v2-emit" :envelope-v2-emit?
+                    "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?
+                    "--envelope-v2-pin-persist" :envelope-v2-pin-persist?}]
+    (loop [i 0
+           acc {:ok? true
+                :envelope-v2-read? true
+                :envelope-v2-emit? false
+                :envelope-v2-pin-enforce? false
+                :envelope-v2-pin-persist? false
+                :envelope-v2-unpin-epoch nil}]
+      (if (>= i n)
+        acc
+        (let [tok (str (nth argv i))]
+          (cond
+            (contains? bool-specs tok)
+            (let [k (get bool-specs tok)
+                  nxt (when (< (inc i) n) (str (nth argv (inc i))))]
+              (cond
+                (or (nil? nxt)
+                    (str/starts-with? nxt "-")
+                    (contains? known-cli-verbs-for-bool-guard (str/lower-case (str/trim nxt))))
+                (recur (inc i) (assoc acc k true))
+
+                :else
+                (let [nxt-bool (parse-strict-bool-token nxt)]
+                  (if (boolean? nxt-bool)
+                    (recur (+ i 2) (assoc acc k nxt-bool))
+                    {:ok? false :error :invalid-envelope-v2-flag :flag tok :value nxt}))))
+
+            (some #(str/starts-with? tok (str % "=")) (keys bool-specs))
+            (let [[flag raw-val] (str/split tok #"=" 2)
+                  k (get bool-specs flag)
+                  parsed (parse-strict-bool-token raw-val)]
+              (if (= :invalid parsed)
+                {:ok? false :error :invalid-envelope-v2-flag :flag flag :value raw-val}
+                (recur (inc i) (assoc acc k parsed))))
+
+            (= tok "--envelope-v2-unpin-epoch")
+            (if (>= (inc i) n)
+              {:ok? false :error :invalid-envelope-v2-flag :flag tok :value nil}
+              (let [raw-val (str (nth argv (inc i)))
+                    parsed (parse-strict-nat-int-token raw-val)]
+                (if (= :invalid parsed)
+                  {:ok? false :error :invalid-envelope-v2-flag :flag tok :value raw-val}
+                  (recur (+ i 2) (assoc acc :envelope-v2-unpin-epoch parsed)))))
+
+            (str/starts-with? tok "--envelope-v2-unpin-epoch=")
+            (let [[flag raw-val] (str/split tok #"=" 2)
+                  parsed (parse-strict-nat-int-token raw-val)]
+              (if (= :invalid parsed)
+                {:ok? false :error :invalid-envelope-v2-flag :flag flag :value raw-val}
+                (recur (inc i) (assoc acc :envelope-v2-unpin-epoch parsed))))
+
+            :else
+            (recur (inc i) acc)))))))

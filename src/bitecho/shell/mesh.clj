@@ -1040,7 +1040,12 @@
                    (when agent-conns
                      (apply-mesh-conn-event! agent-conns @conn-key
                                              {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
-                   (let [unwrapped (unwrap-authenticated-agent-event (:payload evt))]
+                   (let [sn-cfg (:config shell-node)
+                         unwrap-opts (cond-> {:envelope-v2-read? (if (contains? sn-cfg :envelope-v2-read?)
+                                                                   (boolean (:envelope-v2-read? sn-cfg))
+                                                                   true)}
+                                       (:network-uri sn-cfg) (assoc :net-uri (:network-uri sn-cfg)))
+                         unwrapped (unwrap-authenticated-agent-event (:payload evt) unwrap-opts)]
                      (if-not unwrapped
                        (when agent-conns
                          (apply-mesh-conn-event! agent-conns @conn-key

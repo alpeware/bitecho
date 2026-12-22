@@ -336,18 +336,27 @@
           sentinel
           (strip-untrusted-crypto-tags (normalize-decoded-wire raw)))))))
 
+(declare prescan-fressian-bounds default-v1-compat-decode-opts)
+
 (defn decode-wire-strict
-  "Strictly decodes wire bytes, throwing ExceptionInfo with :reason on BTEC compression
-   framing violations (:unknown-compression-tag, :decompressed-size-exceeded, :corrupt-compressed-frame)
-   or returning nil if Fressian decode fails."
+  "Strictly decodes wire bytes, running iterative bounded pre-scanning (`default-v1-compat-decode-opts`)
+   to block StackOverflowError depth bombs (`> 64`), container priority-cache Billion Laughs DAG bombs,
+   and unsafe tags (`tag-regex`, `tag-bigdec`, `tag-structtype`; note `tag-bigint` remains permitted
+   on v1-compat and is banned on strict Envelope v2 `default-bounded-decode-opts`) BEFORE `fcore/read`,
+   throwing ExceptionInfo with :reason on BTEC compression or wire bounds violations, or returning
+   nil if Fressian decode fails."
   [ba]
   (when (and (bytes? ba) (pos? (count-bytes ba)))
     (let [payload-bytes (if (btec-compressed-frame? ba)
                           (flz4/unwrap-btec-frame ba)
                           ba)
-          decoded (decode-fressian-or-nippy-bytes payload-bytes)]
-      (when-not (identical? decoded decode-error-sentinel)
-        (compact-decoded-bytes decoded)))))
+          scan (prescan-fressian-bounds payload-bytes default-v1-compat-decode-opts)]
+      (when-not (:ok? scan)
+        (throw (ex-info (str "Wire bounds/tag violation: " (:error scan))
+                        {:reason (:error scan) :effects (:effects scan)})))
+      (let [decoded (decode-fressian-or-nippy-bytes payload-bytes)]
+        (when-not (identical? decoded decode-error-sentinel)
+          (compact-decoded-bytes decoded))))))
 
 (def max-local-persistence-decompressed-bytes
   "Maximum allowed uncompressed payload size (32 MiB) when decoding a local-persistence BTEC frame
@@ -513,6 +522,7 @@
    :max-nodes 4096
    :max-collection-len 1024
    :allow-backrefs? false
+   :allow-scalar-backrefs-only? false
    :forbidden-tags #{fcore/tag-regex
                      fcore/tag-uri
                      fcore/tag-bigint
@@ -525,6 +535,22 @@
                      fcore/tag-int-array
                      fcore/tag-float-array
                      fcore/tag-object-array}})
+
+(def default-v1-compat-decode-opts
+  "Compat-gated decode-time bounds for untrusted v1 `decode-wire-strict` ingress (`BIP-059 S5-1b`,
+   Axiom L2/M2): permits scalar-only priority-cache backrefs emitted by JVM `fcore/write` for
+   repeated keywords/strings and v1 `tag-bigint` (`fressian_test` BigInt wire roundtrips) while
+   strictly blocking StackOverflowError depth bombs (`> 64`), Billion Laughs container
+   priority-cache DAG bombs, and unsafe Fressian tags (`tag-regex`, `tag-bigdec`, `tag-structtype`)."
+  {:class :standard
+   :max-depth 64
+   :max-nodes 131072
+   :max-collection-len 65536
+   :allow-backrefs? true
+   :allow-scalar-backrefs-only? true
+   :forbidden-tags #{fcore/tag-regex
+                     fcore/tag-bigdec
+                     fcore/tag-structtype}})
 
 (defn- bounded-diag-fail
   [code detail]
@@ -677,7 +703,7 @@
         (>= p len) {:error :wire-truncated :detail {:pos p :len len}}
         first?
         (if-let [[clen p1] (prescan-read-packed-int ba len p)]
-          (if (or (neg? clen) (> (+ p1 clen) len))
+          (if (or (neg? clen) (> clen (- len p1)))
             {:error :wire-truncated :detail {:pos p1 :chunk-len clen :len len}}
             (recur (+ p1 clen) (inc n) false))
           {:error :wire-malformed :detail {:pos p}})
@@ -687,20 +713,20 @@
           (cond
             (= c chunk-tag)
             (if-let [[clen p2] (prescan-read-packed-int ba len p1)]
-              (if (or (neg? clen) (> (+ p2 clen) len))
+              (if (or (neg? clen) (> clen (- len p2)))
                 {:error :wire-truncated :detail {:pos p2 :chunk-len clen :len len}}
                 (recur (+ p2 clen) (inc n) false))
               {:error :wire-malformed :detail {:pos p1}})
 
             (<= packed-start c (dec packed-end))
             (let [clen (- c packed-start)]
-              (if (> (+ p1 clen) len)
+              (if (> clen (- len p1))
                 {:error :wire-truncated :detail {:pos p1 :chunk-len clen :len len}}
                 {:ok? true :pos (+ p1 clen) :nodes (inc n)}))
 
             (= c final-tag)
             (if-let [[clen p2] (prescan-read-packed-int ba len p1)]
-              (if (or (neg? clen) (> (+ p2 clen) len))
+              (if (or (neg? clen) (> clen (- len p2)))
                 {:error :wire-truncated :detail {:pos p2 :chunk-len clen :len len}}
                 {:ok? true :pos (+ p2 clen) :nodes (inc n)})
               {:error :wire-malformed :detail {:pos p1}})
@@ -718,14 +744,42 @@
       (= code fcore/tag-reset-caches)
       (= code fcore/tag-precache)))
 
+(defn- scalar-cacheable-opcode?
+  "True iff `opcode` begins a non-container scalar value safe to place in Fressian's
+   priority cache without enabling Billion Laughs DAG expansion (`BIP-059 S5-1b`)."
+  [opcode]
+  (or (= opcode fcore/tag-null)
+      (= opcode fcore/tag-true)
+      (= opcode fcore/tag-false)
+      (= opcode fcore/tag-double-0)
+      (= opcode fcore/tag-double-1)
+      (= opcode 255)
+      (<= 0 opcode 127)
+      (= opcode fcore/tag-int)
+      (= opcode fcore/tag-float)
+      (= opcode fcore/tag-double)
+      (<= fcore/tag-bytes-packed-length-start opcode (dec fcore/tag-bytes-packed-length-end))
+      (= opcode fcore/tag-bytes)
+      (= opcode fcore/tag-bytes-chunk)
+      (<= fcore/tag-string-packed-length-start opcode (dec fcore/tag-string-packed-length-end))
+      (= opcode fcore/tag-string)
+      (= opcode fcore/tag-string-chunk)
+      (= opcode fcore/tag-key)
+      (= opcode fcore/tag-sym)
+      (= opcode fcore/tag-uuid)
+      (= opcode fcore/tag-inst)
+      (= opcode fcore/tag-uri)))
+
 (defn prescan-fressian-bounds
-  "Zero-recursion iterative Fressian byte-stream pre-scanner (`BIP-059 S5-1a`, Axiom M1).
-   Validates `max-depth`, `max-nodes`, `max-collection-len`, `:allow-backrefs?`, and
-   `:forbidden-tags` strictly BEFORE `fressian/read` / `fressian/decode` runs, preventing
-   JVM `StackOverflowError`, priority-cache Billion Laughs DAG bombs, and unsafe tag execution."
+  "Zero-recursion iterative Fressian byte-stream pre-scanner (`BIP-059 S5-1a/S5-1b`, Axiom M1).
+   Validates `max-depth`, `max-nodes`, `max-collection-len`, `:allow-backrefs?`,
+   `:allow-scalar-backrefs-only?`, and `:forbidden-tags` strictly BEFORE `fressian/read` /
+   `fressian/decode` runs, preventing JVM `StackOverflowError`, priority-cache Billion Laughs
+   DAG bombs, and unsafe tag execution."
   ([ba] (prescan-fressian-bounds ba {}))
   ([ba opts]
-   (let [{:keys [max-depth max-nodes max-collection-len allow-backrefs? forbidden-tags]}
+   (let [{:keys [max-depth max-nodes max-collection-len allow-backrefs?
+                 allow-scalar-backrefs-only? forbidden-tags]}
          (merge default-bounded-decode-opts opts)
          len (if (bytes? ba) (count-bytes ba) 0)]
      (cond
@@ -743,7 +797,8 @@
               stack [[:fixed 1 0]]
               nodes 0
               peak-depth 0
-              backrefs-seen 0]
+              backrefs-seen 0
+              peak-coll 0]
          (cond
            (> nodes (long max-nodes))
            (bounded-diag-fail :wire-nodes-exceeded {:nodes nodes :max-nodes max-nodes})
@@ -759,6 +814,7 @@
               :stats {:depth peak-depth
                       :nodes nodes
                       :backrefs-seen backrefs-seen
+                      :peak-collection-len peak-coll
                       :bytes-scanned pos
                       :total-bytes len}}
              (bounded-diag-fail :wire-trailing-bytes {:pos pos :len len}))
@@ -773,10 +829,10 @@
                (bounded-diag-fail :wire-depth-exceeded {:depth fdepth :max-depth max-depth})
 
                (and (= frame-kind :fixed) (zero? (long frame-val)))
-               (recur pos rest-stack nodes peak' backrefs-seen)
+               (recur pos rest-stack nodes peak' backrefs-seen peak-coll)
 
                (and (= frame-kind :open-list) (>= pos len))
-               (recur pos rest-stack nodes peak' backrefs-seen)
+               (recur pos rest-stack nodes peak' backrefs-seen (max peak-coll (long frame-val)))
 
                (>= pos len)
                (bounded-diag-fail :wire-truncated {:pos pos :len len})
@@ -787,7 +843,7 @@
                  (cond
                    (and (or (= frame-kind :closed-list) (= frame-kind :open-list))
                         (= code fcore/tag-end-collection))
-                   (recur p1 rest-stack nodes peak' backrefs-seen)
+                   (recur p1 rest-stack nodes peak' backrefs-seen (max peak-coll (long frame-val)))
 
                    (and (or (= frame-kind :closed-list) (= frame-kind :open-list))
                         (>= (long frame-val) (long max-collection-len)))
@@ -807,6 +863,9 @@
                                     (if (pos? rem) (conj rest-stack [:fixed rem fdepth]) rest-stack))
                            :closed-list (conj rest-stack [:closed-list (inc (long frame-val)) fdepth])
                            :open-list (conj rest-stack [:open-list (inc (long frame-val)) fdepth]))
+                         peak-coll' (if (or (= frame-kind :closed-list) (= frame-kind :open-list))
+                                      (max peak-coll (inc (long frame-val)))
+                                      peak-coll)
                          child-depth (inc fdepth)
                          nodes' (inc nodes)
                          br' (if (backref-code? code) (inc backrefs-seen) backrefs-seen)]
@@ -817,36 +876,36 @@
                            (= code fcore/tag-false)
                            (= code fcore/tag-double-0)
                            (= code fcore/tag-double-1))
-                       (recur p1 stack-after-consume nodes' peak' br')
+                       (recur p1 stack-after-consume nodes' peak' br' peak-coll')
 
                        ;; Packed / explicit integers
                        (or (= code 255) (<= 0 code 127) (= code fcore/tag-int))
                        (if-let [[_ next-p] (prescan-read-packed-int ba len pos)]
-                         (recur next-p stack-after-consume nodes' peak' br')
+                         (recur next-p stack-after-consume nodes' peak' br' peak-coll')
                          (bounded-diag-fail :wire-truncated {:pos pos :opcode code}))
 
                        ;; Float (4 bytes) / Double (8 bytes)
                        (= code fcore/tag-float)
                        (if (<= (+ p1 4) len)
-                         (recur (+ p1 4) stack-after-consume nodes' peak' br')
+                         (recur (+ p1 4) stack-after-consume nodes' peak' br' peak-coll')
                          (bounded-diag-fail :wire-truncated {:pos pos :opcode code}))
 
                        (= code fcore/tag-double)
                        (if (<= (+ p1 8) len)
-                         (recur (+ p1 8) stack-after-consume nodes' peak' br')
+                         (recur (+ p1 8) stack-after-consume nodes' peak' br' peak-coll')
                          (bounded-diag-fail :wire-truncated {:pos pos :opcode code}))
 
                        ;; Packed bytes / explicit bytes / chunked bytes
                        (<= fcore/tag-bytes-packed-length-start code (dec fcore/tag-bytes-packed-length-end))
                        (let [blen (- code fcore/tag-bytes-packed-length-start)]
-                         (if (<= (+ p1 blen) len)
-                           (recur (+ p1 blen) stack-after-consume nodes' peak' br')
+                         (if (<= blen (- len p1))
+                           (recur (+ p1 blen) stack-after-consume nodes' peak' br' peak-coll')
                            (bounded-diag-fail :wire-truncated {:pos pos :opcode code :blen blen})))
 
                        (= code fcore/tag-bytes)
                        (if-let [[blen p2] (prescan-read-packed-int ba len p1)]
-                         (if (and (>= blen 0) (<= (+ p2 blen) len))
-                           (recur (+ p2 blen) stack-after-consume nodes' peak' br')
+                         (if (and (>= blen 0) (<= blen (- len p2)))
+                           (recur (+ p2 blen) stack-after-consume nodes' peak' br' peak-coll')
                            (bounded-diag-fail :wire-truncated {:pos p2 :blen blen :len len}))
                          (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
 
@@ -856,20 +915,20 @@
                                                       fcore/tag-bytes-packed-length-start fcore/tag-bytes-packed-length-end
                                                       max-nodes nodes')]
                          (if (:ok? cr)
-                           (recur (:pos cr) stack-after-consume (:nodes cr) peak' br')
+                           (recur (:pos cr) stack-after-consume (:nodes cr) peak' br' peak-coll')
                            (bounded-diag-fail (:error cr) (:detail cr))))
 
                        ;; Packed string / explicit string / chunked string
                        (<= fcore/tag-string-packed-length-start code (dec fcore/tag-string-packed-length-end))
                        (let [slen (- code fcore/tag-string-packed-length-start)]
-                         (if (<= (+ p1 slen) len)
-                           (recur (+ p1 slen) stack-after-consume nodes' peak' br')
+                         (if (<= slen (- len p1))
+                           (recur (+ p1 slen) stack-after-consume nodes' peak' br' peak-coll')
                            (bounded-diag-fail :wire-truncated {:pos pos :opcode code :slen slen})))
 
                        (= code fcore/tag-string)
                        (if-let [[slen p2] (prescan-read-packed-int ba len p1)]
-                         (if (and (>= slen 0) (<= (+ p2 slen) len))
-                           (recur (+ p2 slen) stack-after-consume nodes' peak' br')
+                         (if (and (>= slen 0) (<= slen (- len p2)))
+                           (recur (+ p2 slen) stack-after-consume nodes' peak' br' peak-coll')
                            (bounded-diag-fail :wire-truncated {:pos p2 :slen slen :len len}))
                          (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
 
@@ -879,16 +938,31 @@
                                                       fcore/tag-string-packed-length-start fcore/tag-string-packed-length-end
                                                       max-nodes nodes')]
                          (if (:ok? cr)
-                           (recur (:pos cr) stack-after-consume (:nodes cr) peak' br')
+                           (recur (:pos cr) stack-after-consume (:nodes cr) peak' br' peak-coll')
                            (bounded-diag-fail (:error cr) (:detail cr))))
 
                        ;; 2-child tags: KEY (ns, name), SYM (ns, name), BIGDEC (bytes, scale)
                        (or (= code fcore/tag-key)
                            (= code fcore/tag-sym)
                            (= code fcore/tag-bigdec))
-                       (recur p1 (conj stack-after-consume [:fixed 2 child-depth]) nodes' peak' br')
+                       (recur p1 (conj stack-after-consume [:fixed 2 child-depth]) nodes' peak' br' peak-coll')
 
-                       ;; 1-child tags: MAP (list), SET (list), UUID (bytes), INST (long), URI, REGEX, BIGINT, PUT_PRIORITY_CACHE, RESET_CACHES
+                       ;; PUT_PRIORITY_CACHE: when `:allow-scalar-backrefs-only?` is true, reject
+                       ;; caching any container opcode to block Billion Laughs DAG bombs on v1 compat.
+                       (= code fcore/tag-put-priority-cache)
+                       (cond
+                         (>= p1 len)
+                         (bounded-diag-fail :wire-truncated {:pos p1 :opcode code})
+
+                         (and allow-scalar-backrefs-only?
+                              (not (scalar-cacheable-opcode? (fcore/u8 ba p1))))
+                         (bounded-diag-fail :wire-container-backref-forbidden
+                                            {:pos pos :cached-opcode (fcore/u8 ba p1)})
+
+                         :else
+                         (recur p1 (conj stack-after-consume [:fixed 1 child-depth]) nodes' peak' br' peak-coll'))
+
+                       ;; 1-child tags: MAP (list), SET (list), UUID (bytes), INST (long), URI, REGEX, BIGINT, RESET_CACHES
                        (or (= code fcore/tag-map)
                            (= code fcore/tag-set)
                            (= code fcore/tag-uuid)
@@ -896,27 +970,27 @@
                            (= code fcore/tag-uri)
                            (= code fcore/tag-regex)
                            (= code fcore/tag-bigint)
-                           (= code fcore/tag-put-priority-cache)
                            (= code fcore/tag-reset-caches))
-                       (recur p1 (conj stack-after-consume [:fixed 1 child-depth]) nodes' peak' br')
+                       (recur p1 (conj stack-after-consume [:fixed 1 child-depth]) nodes' peak' br' peak-coll')
 
                        ;; Priority cache lookup (only reachable if allow-backrefs? true)
                        (<= fcore/tag-priority-cache-packed-start code (dec fcore/tag-priority-cache-packed-end))
-                       (recur p1 stack-after-consume nodes' peak' br')
+                       (recur p1 stack-after-consume nodes' peak' br' peak-coll')
 
                        (= code fcore/tag-get-priority-cache)
                        (if-let [[_ p2] (prescan-read-packed-int ba len p1)]
-                         (recur p2 stack-after-consume nodes' peak' br')
+                         (recur p2 stack-after-consume nodes' peak' br' peak-coll')
                          (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
 
                        ;; Packed list (0..7 items)
                        (<= fcore/tag-list-packed-length-start code (dec fcore/tag-list-packed-length-end))
-                       (let [cnt (- code fcore/tag-list-packed-length-start)]
+                       (let [cnt (- code fcore/tag-list-packed-length-start)
+                             pc2 (max peak-coll' (long cnt))]
                          (if (> cnt (long max-collection-len))
                            (bounded-diag-fail :wire-collection-len-exceeded {:count cnt :max-collection-len max-collection-len})
                            (if (pos? cnt)
-                             (recur p1 (conj stack-after-consume [:fixed cnt child-depth]) nodes' peak' br')
-                             (recur p1 stack-after-consume nodes' peak' br'))))
+                             (recur p1 (conj stack-after-consume [:fixed cnt child-depth]) nodes' peak' br' pc2)
+                             (recur p1 stack-after-consume nodes' peak' br' pc2))))
 
                        ;; Explicit list
                        (= code fcore/tag-list)
@@ -929,18 +1003,18 @@
                            (bounded-diag-fail :wire-collection-len-exceeded {:count cnt :max-collection-len max-collection-len})
 
                            (pos? cnt)
-                           (recur p2 (conj stack-after-consume [:fixed cnt child-depth]) nodes' peak' br')
+                           (recur p2 (conj stack-after-consume [:fixed cnt child-depth]) nodes' peak' br' (max peak-coll' (long cnt)))
 
                            :else
-                           (recur p2 stack-after-consume nodes' peak' br'))
+                           (recur p2 stack-after-consume nodes' peak' br' peak-coll'))
                          (bounded-diag-fail :wire-malformed {:pos p1 :opcode code}))
 
                        ;; Open / closed lists
                        (= code fcore/tag-begin-closed-list)
-                       (recur p1 (conj stack-after-consume [:closed-list 0 child-depth]) nodes' peak' br')
+                       (recur p1 (conj stack-after-consume [:closed-list 0 child-depth]) nodes' peak' br' peak-coll')
 
                        (= code fcore/tag-begin-open-list)
-                       (recur p1 (conj stack-after-consume [:open-list 0 child-depth]) nodes' peak' br')
+                       (recur p1 (conj stack-after-consume [:open-list 0 child-depth]) nodes' peak' br' peak-coll')
 
                        :else
                        (bounded-diag-fail :env2-forbidden-wire-tag {:opcode code :pos pos})))))))))))))

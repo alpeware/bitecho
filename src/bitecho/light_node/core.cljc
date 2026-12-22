@@ -18523,197 +18523,26 @@
 ;; -----------------------------------------------------------------------------
 
 (defn normalize-nodes-for-bootstrap
-  "Deterministically sorts and canonicalizes a collection or map of validator node descriptors."
+  "Delegates to canonical `bitecho.core.infra/normalize-nodes-for-bootstrap` (BIP-059-S5 §5.7)."
   [nodes]
-  (let [node-seq (cond
-                   (map? nodes) (map (fn [[k v]] (assoc v :node-id (name k))) nodes)
-                   (sequential? nodes) nodes
-                   :else [])
-        canon (mapv (fn [n]
-                      (cond-> {:node-id (str (or (:node-id n) (:id n) "node"))
-                               :ip (str (:ip n "127.0.0.1"))
-                               :port (long (or (:port n) 9000))
-                               :agent-port (long (or (:agent-port n) 9001))
-                               :pubkey (str (or (:pubkey n) ""))
-                               :fingerprint (str (or (:fingerprint n) ""))
-                               :ice-ufrag (str (or (:ice-ufrag n) ""))
-                               :ice-pwd (str (or (:ice-pwd n) ""))}
-                        (:agent-tcp-port n) (assoc :agent-tcp-port (long (:agent-tcp-port n)))
-                        (:ingress-host n) (assoc :ingress-host (str (:ingress-host n)))
-                        (:ingress-port n) (assoc :ingress-port (long (:ingress-port n)))))
-                    node-seq)]
-    (vec (sort-by (fn [n] (str (:node-id n) "|" (:pubkey n))) canon))))
+  (core-infra/normalize-nodes-for-bootstrap nodes))
 
 (defn canonical-bootstrap-payload
-  "Constructs the canonical tuple for Ed25519 signing and verification of a bootstrap descriptor."
+  "Delegates to canonical `bitecho.core.infra/canonical-bootstrap-payload` (BIP-059-S5 §5.7)."
   [descriptor]
-  ["bitecho-bootstrap-descriptor-v1"
-   (str (:domain descriptor))
-   (normalize-nodes-for-bootstrap (:nodes descriptor))
-   (str (:authority-pubkey descriptor))
-   (long (or (:issued-epoch descriptor) 0))
-   (long (or (:expires-epoch descriptor) 0))])
-
-(defn- bootstrap-valid-long?
-  [x]
-  (and (integer? x)
-       #?(:clj (<= Long/MIN_VALUE x Long/MAX_VALUE)
-          :cljs (and (>= x -9007199254740991) (<= x 9007199254740991)))))
-
-(defn- normalize-bootstrap-authority
-  "Normalizes classical hex authority pubkeys to lowercase, and strictly validates
-   v1 `echp1...` Principal IDs (failing closed on uppercase or bad checksum)."
-  [s]
-  (when (string? s)
-    (let [tr (str/trim s)]
-      (when-not (str/blank? tr)
-        (if (str/starts-with? (str/lower-case tr) "echp1")
-          (let [r (principal/normalize-id tr {:allow-v0? false})]
-            (when (:ok? r) (:principal-id r)))
-          (str/lower-case tr))))))
+  (core-infra/canonical-bootstrap-payload descriptor))
 
 (defn sign-bootstrap-descriptor
-  "Signs a bootstrap descriptor map using either:
-   - a classical Ed25519 private key (bytes/hex), returning `:signature`, OR
-   - a PQC signer-ctx map (`{:signer-alg :mldsa65|:multisig-mldsa65 ...}`),
-     returning `:principal-proof` (`:context :pointer`)."
+  "Delegates to canonical `bitecho.core.infra/sign-bootstrap-descriptor` (BIP-059-S5 §5.7)."
   [authority-signer descriptor]
-  (if (map? authority-signer)
-    (let [canon-bytes (crypto/canonical-signing-bytes (canonical-bootstrap-payload descriptor))
-          proof (if (= :multisig-mldsa65 (:signer-alg authority-signer))
-                  (let [ms-desc (or (:multisig-descriptor authority-signer) (:descriptor authority-signer))
-                        ms-id-res (principal/derive-principal-id :multisig-mldsa65 ms-desc)
-                        member-proofs (mapv (fn [s]
-                                              (let [r (principal/sign-principal-proof
-                                                       {:signer-alg :mldsa65
-                                                        :signer-pk (:signer-pk s)
-                                                        :signer-sk (:signer-sk s)
-                                                        :context :pointer}
-                                                       canon-bytes
-                                                       (pqc/default-mldsa65-provider))]
-                                                (when-not (:ok? r)
-                                                  (throw (ex-info (str "Failed to sign multisig bootstrap member proof: " (:error r))
-                                                                  {:error (:error r)})))
-                                                (:proof r)))
-                                            (:signers authority-signer))]
-                    (when-not (:ok? ms-id-res)
-                      (throw (ex-info (str "Failed to derive multisig bootstrap principal ID: " (:error ms-id-res))
-                                      {:error (:error ms-id-res)})))
-                    {:principal-id (:principal-id ms-id-res)
-                     :signer-alg :multisig-mldsa65
-                     :multisig-descriptor ms-desc
-                     :member-proofs member-proofs
-                     :context :pointer})
-                  (let [proof-res (principal/sign-principal-proof
-                                   (assoc authority-signer :context :pointer)
-                                   canon-bytes
-                                   (pqc/default-mldsa65-provider))]
-                    (when-not (:ok? proof-res)
-                      (throw (ex-info (str "Failed to sign bootstrap descriptor principal-proof: " (:error proof-res))
-                                      {:error (:error proof-res)})))
-                    (:proof proof-res)))]
-      (assoc descriptor :principal-proof proof))
-    (let [payload (canonical-bootstrap-payload descriptor)
-          sig (crypto/sign-canonical authority-signer payload)
-          sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
-      (assoc descriptor :signature sig-hex))))
+  (core-infra/sign-bootstrap-descriptor authority-signer descriptor))
 
 (defn verify-bootstrap-descriptor
-  "Cryptographically verifies an authority-signed bootstrap descriptor against
-   `expected-authority-pubkey` (single authority string or non-empty collection of
-   trusted authorities — Ed25519 SPKI/raw hex or `echp1...` Principal ID) and `current-epoch`.
-   Supports optional 4th `opts` `{:require-pqc-identity? <bool>}`.
-   Fails closed on classical Ed25519 when `:require-pqc-identity?` is true or authority is `echp1...`."
+  "Delegates to canonical `bitecho.core.infra/verify-bootstrap-descriptor` (BIP-059-S5 §5.7)."
   ([expected-authority-pubkey descriptor current-epoch]
-   (verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch nil))
+   (core-infra/verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch nil))
   ([expected-authority-pubkey descriptor current-epoch opts]
-   (let [[expected-auths desc epoch]
-         (if (and (map? expected-authority-pubkey)
-                  (or (string? descriptor) (set? descriptor) (sequential? descriptor)))
-           [descriptor expected-authority-pubkey current-epoch]
-           [expected-authority-pubkey descriptor current-epoch])]
-     (try
-       (let [raw-auth-seq (cond
-                            (string? expected-auths) [expected-auths]
-                            (or (set? expected-auths) (sequential? expected-auths)) (seq expected-auths)
-                            :else nil)
-             valid-expected? (when raw-auth-seq
-                               (every? #(some? (normalize-bootstrap-authority %)) raw-auth-seq))
-             trusted-auths (when (and raw-auth-seq valid-expected?)
-                             (into #{} (keep normalize-bootstrap-authority) raw-auth-seq))]
-         (cond
-           (or (nil? raw-auth-seq) (not valid-expected?) (empty? trusted-auths))
-           {:ok? false :valid? false :error :missing-expected-authority-pubkey}
-
-           (not (map? desc))
-           {:ok? false :valid? false :error "invalid-descriptor-map"}
-
-           :else
-           (let [raw-auth-pub (:authority-pubkey desc)
-                 auth-pub (when (some? raw-auth-pub)
-                            (normalize-bootstrap-authority (str raw-auth-pub)))
-                 sig (:signature desc)
-                 pproof (or (:principal-proof desc) (get desc "principal_proof"))
-                 single-trusted (when (= 1 (count trusted-auths)) (first trusted-auths))
-                 eff-auth (or auth-pub single-trusted)]
-             (cond
-               (and (not (map? pproof)) (str/blank? (str sig)))
-               {:ok? false :valid? false :error "missing-signature"}
-
-               (and (some? raw-auth-pub) (nil? auth-pub))
-               {:ok? false :valid? false :error :authority-pubkey-mismatch}
-
-               (and (some? auth-pub) (not (contains? trusted-auths auth-pub)))
-               {:ok? false :valid? false :error :authority-pubkey-mismatch}
-
-               (some? (:principal-proof-error desc))
-               {:ok? false :valid? false :error "invalid-principal-proof"}
-
-               (and (nil? auth-pub) (nil? single-trusted))
-               {:ok? false :valid? false :error :authority-pubkey-mismatch}
-
-               (and (some? epoch) (not (bootstrap-valid-long? epoch)))
-               {:ok? false :valid? false :error "verification-failed: invalid-current-epoch"}
-
-               (and (some? (:expires-epoch desc)) (not (bootstrap-valid-long? (:expires-epoch desc))))
-               {:ok? false :valid? false :error "verification-failed: invalid-expires-epoch"}
-
-               (and (some? (:issued-epoch desc)) (not (bootstrap-valid-long? (:issued-epoch desc))))
-               {:ok? false :valid? false :error "verification-failed: invalid-issued-epoch"}
-
-               (and (some? epoch) (integer? (:expires-epoch desc))
-                    (> (long epoch) (long (:expires-epoch desc))))
-               {:ok? false :valid? false :error "descriptor-expired"}
-
-               (and (some? epoch) (integer? (:issued-epoch desc))
-                    (< (long epoch) (long (:issued-epoch desc))))
-               {:ok? false :valid? false :error "descriptor-not-yet-valid"}
-
-               :else
-               (let [req-pqc? (boolean (:require-pqc-identity? opts))
-                     pqc-auth? (boolean (and (string? eff-auth) (str/starts-with? eff-auth "echp1")))
-                     allow-v0? (and (not req-pqc?) (not pqc-auth?))
-                     payload (canonical-bootstrap-payload desc)
-                     valid? (cond
-                              (map? pproof)
-                              (let [canon-bytes (crypto/canonical-signing-bytes payload)
-                                    ver (principal/verify-principal-proof
-                                         eff-auth canon-bytes pproof
-                                         (pqc/default-mldsa65-provider)
-                                         {:context :pointer :allow-v0? allow-v0?})]
-                                (and (true? (:ok? ver))
-                                     (or allow-v0?
-                                         (principal/pqc-signer-alg? (:signer-alg ver)))))
-
-                              (and allow-v0? (string? sig) (not (str/blank? sig)))
-                              (crypto/verify-canonical eff-auth payload sig)
-
-                              :else false)]
-                 (if valid?
-                   {:ok? true :valid? true :descriptor desc}
-                   {:ok? false :valid? false :error "invalid-authority-signature"}))))))
-       (catch #?(:clj Exception :cljs :default) e
-         {:ok? false :valid? false :error (str "verification-failed: " #?(:clj (.getMessage e) :cljs (.-message e)))})))))
+   (core-infra/verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch opts)))
 
 (defn- parse-single-node-txt-block-pure
   "Extracts a validator node map from a text block starting with 'Node: <id>' in pure .cljc."

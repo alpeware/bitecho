@@ -8,6 +8,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.envelope-v2 :as env2]
             [datachannel.api :as api]))
 
 (defn apply-mesh-conn-event!
@@ -295,10 +296,26 @@
                                 (cond-> {:type :on-message :generation next-gen :node node :peer pid}
                                   (:channel-id evt) (assoc :channel-id (:channel-id evt))))]
                    (when (= node (:node updated))
-                     (let [msg (fressian/decode-wire (:payload evt))]
+                     (let [read-v2? (if (contains? (:config ctx) :envelope-v2-read?)
+                                      (boolean (get-in ctx [:config :envelope-v2-read?]))
+                                      true)
+                           dtls-att (env2/make-dtls-attestation {:peer-fp peer-fp
+                                                                 :peer-pubkey peer-hex
+                                                                 :generation next-gen})
+                           dec-res (env2/decode-inbound-wire-v1-or-v2
+                                    (:payload evt)
+                                    {:envelope-v2-read? read-v2?
+                                     :net-uri (or (get-in ctx [:config :network-uri])
+                                                  env2/default-net-uri)
+                                     :dtls-attestation dtls-att})
+                           msg (when (:ok? dec-res) (:v1-message dec-res))]
                        (if-not (map? msg)
                          (apply-event! peer-conns peer-hex
-                                       {:type :invalid-frame :generation next-gen :node node :peer pid :error "malformed-peer-frame"})
+                                       {:type :invalid-frame
+                                        :generation next-gen
+                                        :node node
+                                        :peer pid
+                                        :error (if (:error dec-res) (name (:error dec-res)) "malformed-peer-frame")})
                          (case (:type msg)
                            :keepalive nil
 

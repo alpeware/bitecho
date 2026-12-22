@@ -51,6 +51,7 @@
             [bitecho.bip059-s4-call-pipeline-model-test]
             [bitecho.bip059-s4a2-live-wiring-test]
             [bitecho.bip059-s4b-server-ctx-and-envelope-v2-test]
+            [bitecho.bip059-s5-1b-dual-read-test]
             [bitecho.bip059-s5-envelope-v2-test]
             [bitecho.bip059-s5b1-grant-issuance-test]
             [bitecho.bip059-s5b2-record-codec-test]

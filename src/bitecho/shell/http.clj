@@ -1837,7 +1837,12 @@
                              (assoc :trusted-socket-addr (or (:request/socket-remote-ip req)
                                                              (:request/remote-ip req)
                                                              "127.0.0.1")))
-                 rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?})]
+                 rpc-opts (cond-> {:async? async-rpc?
+                                   :envelope-v2-read? (if (contains? config :envelope-v2-read?)
+                                                        (boolean (:envelope-v2-read? config))
+                                                        true)}
+                            (:network-uri config) (assoc :net-uri (:network-uri config)))
+                 rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx rpc-opts)]
              (if (:handled? rpc-out)
                (let [rpc-res (:rpc-res rpc-out)
                      now-ms (System/currentTimeMillis)]
@@ -3820,7 +3825,11 @@
 
                                                        ;; BIP-026 S1.1 (B8): Forward valid wrap-agent-event receipts into consensus!
                                                        (and (map? env) (map? (:event env)) (keyword? (get-in env [:event :type])))
-                                                       (let [unwrapped (try (mesh/unwrap-authenticated-agent-event env) (catch Exception _ nil))
+                                                       (let [env2-opts (cond-> {:envelope-v2-read? (if (contains? config :envelope-v2-read?)
+                                                                                                     (boolean (:envelope-v2-read? config))
+                                                                                                     true)}
+                                                                         (:network-uri config) (assoc :net-uri (:network-uri config)))
+                                                             unwrapped (try (mesh/unwrap-authenticated-agent-event env env2-opts) (catch Exception _ nil))
                                                              inner-ev (if (:signature env) unwrapped (:event env))
                                                              sender-pk (when (map? inner-ev)
                                                                          (or (:sender inner-ev)
