@@ -9,6 +9,9 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.core :as light-core]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]
@@ -22,7 +25,7 @@
   "Pure startup state hydration shared by `run-serve!` and `run-one-shot!` across
    JVM and Node.js shells.
    Reconciles persisted `loaded-state` (or initializes fresh state via
-   `light-core/init-light-state`), applies bootstrap economy/policy fields,
+   `hub-pers/init-light-state`), applies bootstrap economy/policy fields,
    reconciles trusted DAC anchors, and constructs the canonical
    `startup-security-flags` stderr event.
    Returns:
@@ -73,7 +76,7 @@
                                 true (assoc :crypto-suites (if (seq (:crypto-suites opts))
                                                              (vec (:crypto-suites opts))
                                                              sealed/default-crypto-suites))))
-                            (light-core/init-light-state
+                            (hub-pers/init-light-state
                              identity
                              (cond-> {:bootstrap bootstrap
                                       :autonomous? (boolean (:autonomous? opts false))}
@@ -323,7 +326,7 @@
   [candidates mdns-state]
   (vec
    (keep (fn [cand]
-           (let [cand-map (if (map? cand) cand (light-core/parse-p2p-candidate cand nil))
+           (let [cand-map (if (map? cand) cand (hub-msg/parse-p2p-candidate cand nil))
                  raw-host (when (map? cand) (or (:host cand) (:ip cand)))
                  host (or raw-host (when (and cand-map (mdns/mdns-hostname? (:host cand-map))) (:host cand-map)))]
              (when (and host
@@ -336,7 +339,7 @@
   "Parses and filters P2P candidates, dropping proxy-connect candidates when no
    `proxy-url` is configured."
   [candidates mdns-state proxy-url]
-  (->> (keep #(light-core/parse-p2p-candidate % mdns-state) (or candidates []))
+  (->> (keep #(hub-msg/parse-p2p-candidate % mdns-state) (or candidates []))
        (remove (fn [c]
                  (and (nil? proxy-url)
                       (or (= :connect (:transport c))
@@ -368,7 +371,7 @@
    Precedence: direct P2P peer > ingress peer > open mesh validators > HTTP relay fallback."
   [env p2p-peers ingress-peers mesh-peers relay-url]
   (let [raw-to (or (:to env) (:target-pubkey env) (:peer env))
-        to-pk (when (string? raw-to) (light-core/normalize-pubkey-hex raw-to))
+        to-pk (when (string? raw-to) (hub-common/normalize-pubkey-hex raw-to))
         p2p-entry (when (and to-pk (map? p2p-peers)) (get p2p-peers to-pk))
         ing-entry (when (and to-pk (map? ingress-peers)) (get ingress-peers to-pk))
         open-mesh (when (map? mesh-peers)

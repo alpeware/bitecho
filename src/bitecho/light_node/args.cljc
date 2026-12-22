@@ -5,8 +5,8 @@
    so both shells maintain 100% identical flag semantics with zero duplicated code."
   (:require [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.hub.common :as hub-common]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -427,7 +427,7 @@
         env2-flags (flags/parse-envelope-v2-flags clean-args)
         trusted-dac-anchors-spec (flags/parse-trusted-dac-anchors-arg clean-args)
         trusted-dac-anchors (when (= :set (:action trusted-dac-anchors-spec))
-                              (set (map #(or (light-core/normalize-pubkey-hex %) %)
+                              (set (map #(or (hub-common/normalize-pubkey-hex %) %)
                                         (:anchors trusted-dac-anchors-spec))))
         turn-server (extract-non-empty-flag clean-args "--turn-server" nil)
         turn-username (extract-non-empty-flag clean-args "--turn-username" nil)

@@ -5,6 +5,8 @@
    so every Node/JVM light-node CLI verb is available on `window.BitechoLightNode` by construction."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.browser :as browser]
@@ -348,7 +350,7 @@
         top (or (:petname-meta state) {})]
     (reduce-kv (fn [acc k v]
                  (let [k-str (if (keyword? k) (name k) (str k))
-                       norm-k (or (light-core/normalize-pubkey-hex k-str) k-str)]
+                       norm-k (or (hub-common/normalize-pubkey-hex k-str) k-str)]
                    (if (and (string? norm-k) (map? v))
                      (assoc acc norm-k
                             {:petname (or (:petname v) (get v "petname"))
@@ -370,7 +372,7 @@
                              (merged-petname-meta-map state))]
     (reduce-kv (fn [acc k v]
                  (let [k-str (if (keyword? k) (name k) (str k))
-                       norm-v (or (light-core/normalize-pubkey-hex v) v)]
+                       norm-v (or (hub-common/normalize-pubkey-hex v) v)]
                    (if (and (string? k-str) (not (str/blank? k-str)) (string? norm-v))
                      (assoc acc k-str norm-v)
                      acc)))
@@ -388,7 +390,7 @@
   [state pubkey]
   (let [raw-str (when (some? pubkey) (str/trim (str pubkey)))
         norm-pub (when (and raw-str (not (str/blank? raw-str)))
-                   (or (light-core/normalize-pubkey-hex raw-str) raw-str))
+                   (or (hub-common/normalize-pubkey-hex raw-str) raw-str))
         pnames (merged-petnames-map state)
         pmeta (merged-petname-meta-map state)
         pname (when norm-pub
@@ -415,7 +417,7 @@
   [state pubkey opts]
   (let [raw-pub (when (some? pubkey) (str/trim (str pubkey)))
         norm-pub (when (and raw-pub (not (str/blank? raw-pub)))
-                   (light-core/normalize-pubkey-hex raw-pub))]
+                   (hub-common/normalize-pubkey-hex raw-pub))]
     (if-not norm-pub
       {:ok? false
        :error :invalid-pubkey
@@ -430,7 +432,7 @@
             has-pname? (opt-present? opts-map [:petname "petname" :name "name"])
             raw-pname (when has-pname? (opt-first-val opts-map [:petname "petname" :name "name"]))
             norm-pname (when (and (string? raw-pname) (not (str/blank? raw-pname)))
-                         (light-core/normalize-petname raw-pname))
+                         (hub-common/normalize-petname raw-pname))
             invalid-pname? (and has-pname?
                                 (some? raw-pname)
                                 (not (str/blank? (str raw-pname)))
@@ -645,7 +647,7 @@
         raw-from (or (:from ev) (:sender ev) (:peer-id ev) (:peer ev)
                      (get ev "from") (get ev "sender"))
         norm-from (when (and (some? raw-from) (not (str/blank? (str raw-from))))
-                    (cap-str (or (light-core/normalize-pubkey-hex (str raw-from))
+                    (cap-str (or (hub-common/normalize-pubkey-hex (str raw-from))
                                  (str/trim (str raw-from)))
                              max-browser-event-id-len))
         rolodex (when norm-from (resolve-petname-entry state norm-from))
@@ -950,7 +952,7 @@
                              (:artifact_name m))
                          str str/trim not-empty)
         inferred (when art-name
-                   (light-core/infer-artifact-media-type art-name (or raw-mt fallback-ct)))]
+                   (hub-storage/infer-artifact-media-type art-name (or raw-mt fallback-ct)))]
     (or (when (and raw-mt (not= (str/lower-case raw-mt) "application/octet-stream"))
           raw-mt)
         inferred

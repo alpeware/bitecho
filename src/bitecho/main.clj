@@ -3,7 +3,7 @@
   (:gen-class)
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.circle :as circle]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.acme :as acme-shell]
             [bitecho.shell.agent-sim :as agent-sim]
@@ -497,7 +497,7 @@
                                                      (binding [*out* *err*]
                                                        (println (str "Error: Failed to parse PoP JSON: " (.getMessage e))))
                                                      (System/exit 1)))]
-          (when-not (and (map? pop-map) (light-core/verify-directory-pop pop-map))
+          (when-not (and (map? pop-map) (hub-identity/verify-directory-pop pop-map))
             (binding [*out* *err*]
               (println "Error: Invalid Proof-of-Possession (PoP) structure or signature"))
             (System/exit 1))
@@ -509,8 +509,8 @@
                        issued-ep (assoc :issued-epoch issued-ep)
                        expires-ep (assoc :expires-epoch expires-ep)
                        mailbox (assoc :mailbox mailbox))
-                desc (light-core/sign-directory-descriptor priv-bytes pub-hex pop-map opts)
-                v-res (light-core/verify-directory-descriptor desc pub-hex (or issued-ep 0))]
+                desc (hub-identity/sign-directory-descriptor priv-bytes pub-hex pop-map opts)
+                v-res (hub-identity/verify-directory-descriptor desc pub-hex (or issued-ep 0))]
             (if-not (:ok? v-res)
               (do
                 (binding [*out* *err*]

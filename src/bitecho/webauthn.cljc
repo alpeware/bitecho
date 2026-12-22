@@ -9,7 +9,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.economy :as hub-econ]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -763,7 +763,7 @@
                 :expires-epoch (or (:expires-epoch opts) 1000)
                 :max-spend-per-epoch (or (:max-spend-per-epoch opts) 10000)
                 :scopes (or (:scopes opts) ["gossip" "offer" "settle-intent" "transfer"])}]
-    (light-core/create-dac pkcs8-priv params)))
+    (hub-econ/create-dac pkcs8-priv params)))
 
 (defn register-backup-key
   "Registers a second hardware backup key configuration.

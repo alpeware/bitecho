@@ -21,6 +21,11 @@
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
@@ -338,7 +343,7 @@
          (when-not (or mesh-ok? (pos? p2p-sent)) "broadcast-route-failed")))
 
       (:p2p-direct? env)
-      (let [norm-target (light-core/normalize-pubkey-hex (:p2p-peer env))
+      (let [norm-target (hub-common/normalize-pubkey-hex (:p2p-peer env))
             p2p-entry (when p2p-peers-atom (get @p2p-peers-atom norm-target))
             ingress-entry (when ingress-peers-atom (get @ingress-peers-atom norm-target))
             ingress-send (if (map? ingress-entry) (:send-fn ingress-entry) ingress-entry)
@@ -456,7 +461,7 @@
                   (if (:auto-register-home-set? conn-opts)
                     (let [price (long (or (:home-set-price conn-opts) 10))
                           hs-res (light-core/handle-command @state-atom {"cmd" "register-home-set" "price" price} privkey)
-                          replay-envs (light-core/build-unacked-replay-envelopes @state-atom privkey)
+                          replay-envs (hub-session/build-unacked-replay-envelopes @state-atom privkey)
                           envs (into (vec replay-envs) (:net-envelopes hs-res))]
                       (if (seq envs)
                         (if (and conn-atom
@@ -504,7 +509,7 @@
 (defn- execute-artifact-put-net!
   "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1: Executes the network `artifact-put`
    lifecycle with optional asynchronous pre-flight remote pointer seq lookup via
-   `(:fetch-remote-pointer-seq! io)` + pure `light-core/merge-artifact-put-remote-seq`
+   `(:fetch-remote-pointer-seq! io)` + pure `hub-storage/merge-artifact-put-remote-seq`
    before `prepare-artifact-put` and `:post-artifact!`."
   [state-atom cmd-map identity art-relay io on-done]
   (let [sub-str (str (or (get cmd-map "subnet_id")
@@ -528,7 +533,7 @@
             (if-not (:ok? prep)
               (on-done (dissoc prep :ok?))
               (let [finish-art! (fn [net-receipt]
-                                  (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
+                                  (let [committed (hub-storage/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
                                     (on-done (assoc (dissoc committed :ok?)
                                                     :net-envelopes (if (and (:ok? committed)
                                                                             (emit-legacy-artifact-rep-envelopes? net-receipt))
@@ -549,7 +554,7 @@
          (let [merged-box (volatile! nil)]
            (swap! state-atom
                   (fn [st]
-                    (let [m (light-core/merge-artifact-put-remote-seq st sub-str norm-path cmd-map lookup-res)]
+                    (let [m (hub-storage/merge-artifact-put-remote-seq st sub-str norm-path cmd-map lookup-res)]
                       (vreset! merged-box m)
                       (:state m))))
            (let [merged @merged-box]
@@ -662,7 +667,7 @@
                                                   ((:save-state-async! io) state-file @state-atom))
                                                 (finish-resp! final-resp))
                                               (let [replay-envs (when (= verb "register-home-set")
-                                                                  (light-core/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity)))
+                                                                  (hub-session/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity)))
                                                     live-envs (if (seq replay-envs)
                                                                 (into (vec replay-envs) (:net-envelopes res))
                                                                 (:net-envelopes res))]
@@ -771,7 +776,7 @@
                                                                           (do
                                                                             (when conn-atom
                                                                               ((:apply-conn-event! io) conn-atom (assoc reconn :type :dial-ok :generation target-gen) conn-opts))
-                                                                            (let [replay-envs2 (light-core/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity))
+                                                                            (let [replay-envs2 (hub-session/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity))
                                                                                   all-envs (into (vec replay-envs2) (:net-envelopes res))]
                                                                               (send-async!
                                                                                reconn
@@ -898,7 +903,7 @@
                                         ((:post-artifact! io)
                                          art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now)
                                          (fn [net-receipt]
-                                           (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
+                                           (let [committed (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                  committed (cond-> committed
                                                              (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
                                              (after-cmd! (assoc (dissoc committed :ok?)
@@ -950,7 +955,7 @@
                                                     (:bitecho/sync-completed? (meta st-hyd))
                                                     (assoc :already-synced? true))]
                                      (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
-                                              (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
+                                              (:needed? (hub-storage/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
                                        ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
                                        (run-handle! st-hyd)))))
 
@@ -1018,7 +1023,7 @@
    `:p2p-transport-close-failed`, or `:p2p-close-peer-stale-ignored` + `:ignored-stale`."
   [state-atom p2p-peers-atom _ingress-peers-atom close-info]
   (let [peer-pk (when (and (map? close-info) (:peer close-info))
-                  (light-core/normalize-pubkey-hex (:peer close-info)))
+                  (hub-common/normalize-pubkey-hex (:peer close-info)))
         [old-map _] (if (and p2p-peers-atom peer-pk)
                       (swap-vals! p2p-peers-atom
                                   (fn [m]
@@ -1141,7 +1146,7 @@
    - `:dial-datachannel-leg!` (fn [cand ctx on-result]) ; calls `(on-result ok?)`
    - `:save-state-async!` (optional fn [state-file state])"
   [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info state-file io]
-  (let [peer-pk (light-core/normalize-pubkey-hex (:peer dial-info))
+  (let [peer-pk (hub-common/normalize-pubkey-hex (:peer dial-info))
         sid (:session-id dial-info)
         force? (true? (:force-redial? dial-info))
         existing-p2p (when p2p-peers-atom (get @p2p-peers-atom peer-pk))
@@ -1380,7 +1385,7 @@
                                               (post-fn
                                                art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map)
                                                (fn [net-receipt]
-                                                 (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
+                                                 (let [committed (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                        committed (cond-> committed
                                                                    (and hyd-read? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
                                                    (done-one! (assoc (dissoc committed :ok?)
@@ -1427,7 +1432,7 @@
                                                         (assoc :already-synced? true))]
                                          (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
                                                   (:hydrate-pointer-readthrough! io)
-                                                  (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
+                                                  (:needed? (hub-storage/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
                                            ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
                                            (run-handle! st-hyd)))))
 
@@ -1639,7 +1644,7 @@
             (first (state-root/register-resource-registry r spec)))
           (state-root/register-persistence-sanitizer
            (state-root/init-state-root {:node-id node-id :runtime runtime-kw})
-           light-core/sanitize-core-state-for-persistence)
+           hub-pers/sanitize-core-state-for-persistence)
           [{:registry/name :shell/p2p-peers
             :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :fifo}
             :registry/reaper {:on-close true :on-shutdown true}
@@ -2162,7 +2167,7 @@
                   "no-verified-relay-snapshots")}
       (let [cur-st @state-atom
             snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
-            trusted (light-core/trusted-validators-for-epoch
+            trusted (hub-sync/trusted-validators-for-epoch
                      (assoc cur-st :bootstrap (or (:bootstrap cur-st) bootstrap))
                      snap-ep)
             verify-opts (assoc opts
@@ -2170,7 +2175,7 @@
                                :expected-nonce nonce
                                :trusted-validators trusted
                                :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
-            q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
+            q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
         (if-not (:ok? q-res)
           {:ok? false :error (:error q-res)}
           (let [verified-ep (long (or (get-in q-res [:snapshot :finalized-epoch]) snap-ep 0))
@@ -2191,7 +2196,7 @@
               (do
                 (swap! state-atom
                        (fn [st]
-                         (-> (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))
+                         (-> (hub-sync/apply-verified-chain-state-snapshot st (:snapshot q-res))
                              (assoc-in [:runtime-ctx :relay-chain-state-unchanged-ticks] (:next-unchanged fresh)))))
                 {:ok? true :state @state-atom :quorum-result q-res}))))))))
 
@@ -2249,7 +2254,7 @@
                  (do
                    (swap! state-atom
                           (fn [st]
-                            (-> (light-core/apply-verified-chain-state-snapshot st (:snapshot inband-res))
+                            (-> (hub-sync/apply-verified-chain-state-snapshot st (:snapshot inband-res))
                                 (assoc-in [:runtime-ctx :relay-chain-state-unchanged-ticks] 0))))
                    (on-done {:ok? true :transport :wire :state @state-atom :quorum-result inband-res}))
 
@@ -3455,7 +3460,7 @@
           (let [{:keys [lines next-offset]} ((:read-new-lines! io) events-path offset)
                 matched (some (fn [line]
                                 (let [parsed ((:parse-json io) line)]
-                                  (when (light-core/event-matches-wait-filter? parsed opts)
+                                  (when (hub-ops/event-matches-wait-filter? parsed opts)
                                     parsed)))
                               lines)]
             (cond
@@ -3541,7 +3546,7 @@
    (fn [evt]
      (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
            signer-pk (or (:pubkey-hex identity) (:pubkey identity) pubkey)
-           query-env (light-core/build-chain-state-query-envelope signer-pk privkey-bytes {:nonce nonce :target-pubkey pubkey})
+           query-env (hub-sync/build-chain-state-query-envelope signer-pk privkey-bytes {:nonce nonce :target-pubkey pubkey})
            frozen (fressian/encode-wire query-env)]
        (try
          ((:api-send! io) client-node frozen cid)
@@ -3682,10 +3687,10 @@
                       inner-ev (if (and (map? decoded) (map? (:event decoded))) (:event decoded) decoded)]
                   (cond
                     (and (map? inner-ev) (= :p2p-link-bind (or (:type inner-ev) (:bitecho/type inner-ev))))
-                    (let [norm-sender (light-core/normalize-pubkey-hex (:sender inner-ev))
+                    (let [norm-sender (hub-common/normalize-pubkey-hex (:sender inner-ev))
                           sid (:session-id inner-ev)
                           sess (when (and state-atom sid) (get-in @state-atom [:sessions sid]))
-                          expected-peer (when sess (light-core/normalize-pubkey-hex (:peer sess)))
+                          expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
                           p2p-phase (when sess (get-in sess [:p2p :phase]))
                           valid? (and ((:verify-p2p-link-bind io) inner-ev)
                                       (some? sess)
@@ -3721,7 +3726,7 @@
                                      :deps (vec (or (get-in st [:account :deps]) []))
                                      :escrows []
                                      :nonce (str (or (:nonce inner-ev) ""))}]
-                      (peer-send! (light-core/sign-chain-state-snapshot base-snap (:privkey-bytes identity))))
+                      (peer-send! (hub-sync/sign-chain-state-snapshot base-snap (:privkey-bytes identity))))
 
                     :else
                     (when state-atom
@@ -3740,7 +3745,7 @@
                                    (map? inner-ev)
                                    (contains? #{:p2p-offer :p2p-answer :p2p-broadcast :p2p-hub-relay :sealed-message :session-ack}
                                               (or (:type inner-ev) (:bitecho/type inner-ev))))
-                          (when-let [norm-sender (light-core/normalize-pubkey-hex (:sender inner-ev))]
+                          (when-let [norm-sender (hub-common/normalize-pubkey-hex (:sender inner-ev))]
                             (when (and p2p-peers-atom (get @p2p-peers-atom norm-sender))
                               (swap! ingress-peer-state assoc :bound-sender norm-sender)
                               (swap! p2p-peers-atom update norm-sender #(merge {:send-fn peer-send! :close-fn peer-close!} %)))))
@@ -3832,12 +3837,12 @@
   "Shared cross-platform crash-safe extract-before-compact migration of legacy
    bloated `state.fressian` into `<state-dir>/cache/blobs/<2>/<cid>` + `index.fressian`."
   [state-file decoded-state opts io]
-  (let [ex (light-core/extract-legacy-inline-blobs decoded-state)]
+  (let [ex (hub-pers/extract-legacy-inline-blobs decoded-state)]
     (if-not (:had-inline-blobs? ex)
       {:ok? true :migrated? false :state (:compacted-state ex) :effects []}
       (let [state-dir ((:parent-dir io) state-file)
             compacted (:compacted-state ex)
-            compacted-bytes (light-core/encode-light-state compacted)
+            compacted-bytes (hub-pers/encode-light-state compacted)
             pinned (set (or (:pinned-cids compacted) #{}))
             active (core-record/collect-state-pinned-cids compacted (:external-pinned-cids opts))
             host-free (if (contains? opts :host-free-bytes)
@@ -4032,7 +4037,7 @@
                                 env-nil (light-core/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
                             [env-curr env-nil])
                           [])
-          replay-envs (light-core/build-unacked-replay-envelopes state privkey-bytes)]
+          replay-envs (hub-session/build-unacked-replay-envelopes state privkey-bytes)]
       (into (vec home-set-envs) replay-envs))))
 
 (defn node-dtls-info
@@ -4194,10 +4199,10 @@
    optional monotonic signed `--path` pointer publishing, thin `state.fressian` disk cache
    persistence, and fail-closed counted Rule 5 diagnostics."
   [cmd-map state-atom identity state-file relay-url vcs-io on-done]
-  (let [tokens (light-core/vcs-cmd-tokens cmd-map)
+  (let [tokens (hub-ops/vcs-cmd-tokens cmd-map)
         parsed (vcs-checkout/parse-vcs-ctl-command tokens)
         finish-fail! (fn [err-k detail & [op-name extra-resp]]
-                       (let [res (light-core/vcs-fail-response @state-atom err-k detail op-name)]
+                       (let [res (hub-ops/vcs-fail-response @state-atom err-k detail op-name)]
                          (reset! state-atom (:state res))
                          (on-done (cond-> (dissoc res :ok?)
                                     (seq extra-resp) (update :response merge extra-resp)))))
@@ -4226,7 +4231,7 @@
             read-local-blob!
             (fn [blobs-map norm-cid]
               (let [hot (or (get blobs-map norm-cid)
-                            (light-core/vcs-blob-bytes @state-atom norm-cid))]
+                            (hub-ops/vcs-blob-bytes @state-atom norm-cid))]
                 (cond
                   (and hot (= norm-cid (vcs-patch/blob-cid hot)))
                   {:ok? true :bytes hot :source :cached}
@@ -4368,7 +4373,7 @@
                                 ordered (:upload-blobs wi)
                                 finish-commit!
                                 (fn [outcome]
-                                  (let [committed (light-core/commit-vcs-write-outcome @state-atom wi outcome)]
+                                  (let [committed (hub-ops/commit-vcs-write-outcome @state-atom wi outcome)]
                                     (if-not (:ok? committed)
                                       (do
                                         (reset! state-atom (:state committed))
