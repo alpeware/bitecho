@@ -920,8 +920,45 @@
                    :net-envelopes []
                    :stdout-events []})))))))))
 
+(defn hydrate-telemetry-into-read-index
+  "Wave 11C (`BIP-050-DATALOG-TELEMETRY-HYDRATION`): Purely projects reconstructed archival
+   telemetry snapshot maps into `(:read-index state)` using `tarchive/digest->telemetry-facts`
+   and `read-index/hydrate-telemetry-digests`. Skips hydration on ephemeral nodes.
+   Returns `{:state next-state :indexed-count n :skipped-count m}`."
+  [state norm-sub snapshots]
+  (if (or (true? (:ephemeral-node? state)) (empty? snapshots))
+    {:state state :indexed-count 0 :skipped-count 0}
+    (let [{:keys [bundles skipped]}
+          (reduce (fn [acc s]
+                    (let [raw-digest (if (map? (:digest s)) (:digest s) s)
+                          res (tarchive/digest->telemetry-facts
+                               raw-digest
+                               {:snapshot-cid (:snapshot-cid s)
+                                :subnet-id norm-sub
+                                :epoch-finalized (or (:epoch-finalized s) (:finalized-epoch raw-digest))
+                                :witness-epoch (or (:witness-epoch s) (:head-epoch raw-digest))})]
+                      (if (:ok? res)
+                        (update acc :bundles conj res)
+                        (update acc :skipped inc))))
+                  {:bundles [] :skipped 0}
+                  snapshots)
+          indexed-count (reduce + 0 (map #(count (:facts %)) bundles))
+          st-skipped (if (pos? skipped)
+                       (common/bump-diag state :telemetry-hydration-skipped skipped)
+                       state)]
+      (if (empty? bundles)
+        {:state st-skipped :indexed-count 0 :skipped-count skipped}
+        (let [ri0 (read-index/ensure-read-index st-skipped)
+              ri1 (-> ri0
+                      (read-index/hydrate-telemetry-digests bundles)
+                      (read-index/with-source-refs st-skipped))]
+          {:state (assoc st-skipped :read-index ri1)
+           :indexed-count indexed-count
+           :skipped-count skipped})))))
+
 (defn exec-telemetry-reconstruct
-  "BIP-050 Wave 2 (`W2.5`): Pure Sans-IO bounded archival telemetry reconstruction."
+  "BIP-050 Wave 2 (`W2.5`) + Wave 11C: Pure Sans-IO bounded archival telemetry reconstruction
+   with non-ephemeral derived `clj-datalog` `:telemetry/*` hydration."
   [state cmd-map]
   (let [raw-sub (or (get cmd-map "subnet_id")
                     (get cmd-map "subnet")
@@ -1008,20 +1045,22 @@
                        (:cached-witness-batch proof) (assoc :cached-witness-batch (:cached-witness-batch proof))))]
             (if-not (:ok? rec)
               (fail-res (or (:error rec) :telemetry-chain-broken) (:detail rec))
-              (let [snaps (mapv (fn [s]
+              (let [hydrated (hydrate-telemetry-into-read-index state norm-sub (:snapshots rec))
+                    snaps (mapv (fn [s]
                                   {"snapshot_cid" (:snapshot-cid s)
                                    "epoch_finalized" (:epoch-finalized s)
                                    "witness_epoch" (:witness-epoch s)
                                    "unsealed_bytes" (long (or (:unsealed-bytes s) 0))
                                    "digest" (datalog-val->json (:digest s))})
                                 (:snapshots rec))]
-                {:state state
+                {:state (:state hydrated)
                  :response {"ok" true
                             "cmd" "telemetry-reconstruct"
                             "subnet_id" norm-sub
                             "head_cid" head-cid
                             "key_epoch" ep
                             "count" (count snaps)
+                            "indexed_telemetry_count" (:indexed-count hydrated)
                             "total_unsealed_bytes" (long (or (:total-unsealed-bytes rec) 0))
                             "snapshots" snaps}
                  :net-envelopes []

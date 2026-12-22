@@ -614,3 +614,370 @@
      :additional-charges 0
      :state (:state result)
      :effects (:effects result)}))
+
+;; =============================================================================
+;; 5. Wave 11C (`BIP-050-DATALOG-TELEMETRY-HYDRATION`): Pure Fact Normalization
+;; =============================================================================
+
+(def ^:const max-telemetry-stall-events
+  "Maximum per-digest / per-node `:stall` events projected into `clj-datalog`."
+  64)
+
+(def ^:const max-telemetry-daily-rollups
+  "Maximum per-digest / per-node `:daily-rollup` entries projected into `clj-datalog` (>= 35d SLA)."
+  40)
+
+(def ^:const max-utc-day-ms
+  "Exact duration of a UTC day in milliseconds."
+  86400000)
+
+(def ^:private max-safe-telemetry-int
+  "Exact IEEE-754 double-safe positive integer bound for JS/CLJS parity."
+  9007199254740991)
+
+(def ^:private extra-forbidden-ip-keys
+  #{"client-ip" "client_ip" "clientip"
+    "source-ip" "source_ip" "sourceip"
+    "remote-addr" "remote_addr" "remoteaddr"
+    "remote-ip" "remote_ip" "remoteip"
+    "peer-ip" "peer_ip" "peerip"
+    "ip-addr" "ip_addr" "ipaddr"
+    "raw-ip" "raw_ip" "rawip"
+    "ip"})
+
+(def ^:private ipv4-literal-re
+  #"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9.])")
+
+(def ^:private ipv6-literal-re
+  #"(?i)(?<![0-9a-f:])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,7}:|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}|(?:[0-9a-f]{1,4}:){1,4}(?::[0-9a-f]{1,4}){1,3}|(?:[0-9a-f]{1,4}:){1,3}(?::[0-9a-f]{1,4}){1,4}|(?:[0-9a-f]{1,4}:){1,2}(?::[0-9a-f]{1,4}){1,5}|[0-9a-f]{1,4}:(?::[0-9a-f]{1,4}){1,6}|:(?:(?::[0-9a-f]{1,4}){1,7}|:)|::(?:ffff(?::0{1,4})?:)?(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))(?![0-9a-f:])")
+
+(defn- forbidden-ip-key?
+  [k]
+  (let [raw (cond
+              (keyword? k) (name k)
+              (string? k) k
+              :else nil)]
+    (when raw
+      (contains? extra-forbidden-ip-keys (str/lower-case (str/trim raw))))))
+
+(defn- redact-ip-str
+  "Replaces embedded IPv4 and IPv6 literals inside `s` with `[redacted-ip]`.
+   Returns `[clean-str redaction-count]`."
+  [s]
+  (let [s0 (str s)
+        n4 (count (re-seq ipv4-literal-re s0))
+        s1 (if (pos? n4) (str/replace s0 ipv4-literal-re "[redacted-ip]") s0)
+        n6 (count (re-seq ipv6-literal-re s1))
+        s2 (if (pos? n6) (str/replace s1 ipv6-literal-re "[redacted-ip]") s1)]
+    [s2 (+ n4 n6)]))
+
+(defn- scrub-telemetry-deep
+  "Runs `obs/strip-raw-ip-fields` plus case-insensitive IP-key stripping and embedded IPv4/IPv6
+   literal redaction across nested maps, vectors, and strings. Returns `[clean-val redacted-count]`."
+  [x]
+  (let [counter (fn walk [v cnt]
+                  (cond
+                    (map? v)
+                    (reduce-kv
+                     (fn [[acc c] k val]
+                       (if (forbidden-ip-key? k)
+                         [acc (inc c)]
+                         (let [[clean-v c'] (walk val c)]
+                           [(assoc acc k clean-v) c'])))
+                     [{} cnt]
+                     v)
+
+                    (vector? v)
+                    (reduce
+                     (fn [[acc c] item]
+                       (let [[clean-i c'] (walk item c)]
+                         [(conj acc clean-i) c']))
+                     [[] cnt]
+                     v)
+
+                    (sequential? v)
+                    (reduce
+                     (fn [[acc c] item]
+                       (let [[clean-i c'] (walk item c)]
+                         [(conj acc clean-i) c']))
+                     [[] cnt]
+                     v)
+
+                    (set? v)
+                    (reduce
+                     (fn [[acc c] item]
+                       (let [[clean-i c'] (walk item c)]
+                         [(conj acc clean-i) c']))
+                     [#{} cnt]
+                     v)
+
+                    (string? v)
+                    (let [[clean-s n] (redact-ip-str v)]
+                      [clean-s (+ cnt n)])
+
+                    :else [v cnt]))]
+    (counter (obs/strip-raw-ip-fields x) 0)))
+
+(defn- map-get-alias
+  "Reads the first present key in `keys-seq` without CLJS `{:keys [foo-bar foo_bar]}` shadowing."
+  [m keys-seq]
+  (when (map? m)
+    (reduce (fn [_ k]
+              (if (contains? m k)
+                (reduced (get m k))
+                nil))
+            nil
+            keys-seq)))
+
+(defn- safe-nonneg-long
+  [x default]
+  (cond
+    (integer? x) (long (max 0 (min max-safe-telemetry-int (long x))))
+    (number? x)
+    (let [d (double x)]
+      (if #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+        (long (max 0 (min max-safe-telemetry-int (long d))))
+        default))
+    :else default))
+
+(defn- safe-opt-long
+  [x]
+  (when (some? x)
+    (cond
+      (integer? x) (safe-nonneg-long x nil)
+      (number? x)
+      (let [d (double x)]
+        (when #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+          (long (max 0 (min max-safe-telemetry-int (long d))))))
+      :else nil)))
+
+(defn- safe-opt-double
+  [x]
+  (when (number? x)
+    (let [d (double x)]
+      (when (and #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+                 (>= d 0.0))
+        d))))
+
+(defn- safe-clean-str
+  [x max-len]
+  (when (and (some? x) (not (str/blank? (str x))))
+    (let [s (str/trim (str x))
+          [redacted _] (redact-ip-str s)]
+      (if (> (count redacted) max-len)
+        (subs redacted 0 max-len)
+        redacted))))
+
+(defn- safe-day-utc
+  [x]
+  (when (string? x)
+    (let [s (str/trim x)]
+      (when (re-matches #"\d{4}-\d{2}-\d{2}" s)
+        (let [mo (long #?(:clj (Long/parseLong (subs s 5 7))
+                          :cljs (js/parseInt (subs s 5 7) 10)))
+              dy (long #?(:clj (Long/parseLong (subs s 8 10))
+                          :cljs (js/parseInt (subs s 8 10) 10)))]
+          (when (and (<= 1 mo 12) (<= 1 dy 31))
+            s))))))
+
+(defn- safe-cause-kw
+  [x]
+  (cond
+    (keyword? x)
+    (if-let [s (safe-clean-str (name x) 64)]
+      (keyword s)
+      :unknown)
+    (and (string? x) (not (str/blank? x)))
+    (let [clean (-> (str/trim x)
+                    (str/replace #"^:+" "")
+                    (str/lower-case)
+                    (str/replace #"[^a-z0-9_-]" "-"))]
+      (if (str/blank? clean)
+        :unknown
+        (keyword (if (> (count clean) 64) (subs clean 0 64) clean))))
+    :else :unknown))
+
+(defn- normalize-daily-rollup-fact
+  [norm-node-id norm-sub entry]
+  (when (map? entry)
+    (when-let [day-utc (safe-day-utc (map-get-alias entry [:day-utc :day_utc "day_utc" "day-utc"]))]
+      (let [first-ms (safe-nonneg-long (map-get-alias entry [:first-sample-ms :first_sample_ms "first_sample_ms" "first-sample-ms" :started-ms "started_ms"]) 0)
+            last-ms (safe-nonneg-long (map-get-alias entry [:last-sample-ms :last_sample_ms "last_sample_ms" "last-sample-ms" :ended-ms "ended_ms"]) first-ms)
+            end-ms (max first-ms last-ms)
+            raw-obs (safe-nonneg-long (map-get-alias entry [:observed-ms :observed_ms "observed_ms" "observed-ms"]) 0)
+            obs-ms (min max-utc-day-ms raw-obs)
+            stall-ms (min max-utc-day-ms (safe-nonneg-long (map-get-alias entry [:stall-ms :stall_ms "stall_ms" "stall-ms"]) 0))
+            deploy-ms (min max-utc-day-ms (safe-nonneg-long (map-get-alias entry [:deploy-ms :deploy_ms "deploy_ms" "deploy-ms"]) 0))
+            crash-ms (min max-utc-day-ms (safe-nonneg-long (map-get-alias entry [:crash-ms :crash_ms "crash_ms" "crash-ms"]) 0))
+            stall-cnt (safe-nonneg-long (map-get-alias entry [:stall-count :stall_count "stall_count" "stall-count"]) 0)
+            max-stall (min max-utc-day-ms (safe-nonneg-long (map-get-alias entry [:max-stall-ms :max_stall_ms "max_stall_ms" "max-stall-ms"]) 0))]
+        (cond-> {:telemetry/key ["daily-rollup" norm-node-id day-utc]
+                 :telemetry/node-id norm-node-id
+                 :telemetry/kind :daily-rollup
+                 :telemetry/day-utc day-utc
+                 :telemetry/window :day
+                 :telemetry/observed-ms obs-ms
+                 :telemetry/stall-ms stall-ms
+                 :telemetry/deploy-ms deploy-ms
+                 :telemetry/crash-ms crash-ms
+                 :telemetry/stall-count stall-cnt
+                 :telemetry/max-stall-ms max-stall
+                 :telemetry/first-sample-ms first-ms
+                 :telemetry/last-sample-ms end-ms
+                 :telemetry/started-ms first-ms
+                 :telemetry/ended-ms end-ms}
+          norm-sub (assoc :telemetry/subnet norm-sub))))))
+
+(defn- normalize-stall-fact
+  [norm-node-id norm-sub head-ep fin-ep wit-ep entry]
+  (when (map? entry)
+    (let [cause (safe-cause-kw (map-get-alias entry [:cause :reason :type "cause" "reason" "type"]))
+          started-ms (safe-nonneg-long (map-get-alias entry [:started-ms :started_ms "started_ms" "started-ms" :start-ms "start_ms" :ts-ms "ts_ms"]) 0)
+          raw-ended (safe-opt-long (map-get-alias entry [:ended-ms :ended_ms "ended_ms" "ended-ms" :end-ms "end_ms"]))
+          raw-dur (safe-opt-long (map-get-alias entry [:duration-ms :duration_ms "duration_ms" "duration-ms"]))
+          ended-ms (cond
+                     (some? raw-ended) (max started-ms raw-ended)
+                     (some? raw-dur) (+ started-ms raw-dur)
+                     :else started-ms)
+          dur-ms (if (some? raw-dur) raw-dur (max 0 (- ended-ms started-ms)))
+          day-utc (safe-day-utc (map-get-alias entry [:day-utc :day_utc "day_utc" "day-utc"]))]
+      (cond-> {:telemetry/key ["stall" norm-node-id started-ms ended-ms (name cause)]
+               :telemetry/node-id norm-node-id
+               :telemetry/kind :stall
+               :telemetry/cause cause
+               :telemetry/started-ms started-ms
+               :telemetry/ended-ms ended-ms
+               :telemetry/duration-ms dur-ms}
+        norm-sub (assoc :telemetry/subnet norm-sub)
+        (some? wit-ep) (assoc :telemetry/epoch wit-ep)
+        (some? fin-ep) (assoc :telemetry/finalized-epoch fin-ep)
+        (some? head-ep) (assoc :telemetry/head-epoch head-ep)
+        day-utc (assoc :telemetry/day-utc day-utc)))))
+
+(defn digest->telemetry-facts
+  "Purely normalizes a decoded P-OBS-4 telemetry digest into bounded, IP-redacted
+   `:telemetry/*` fact maps ready for `bitecho.index.datalog`.
+   - Applies `obs/strip-raw-ip-fields` + case-insensitive IP key removal + embedded IPv4/IPv6 redaction.
+   - Enforces `<= max-telemetry-pre-seal-bytes` (16 KiB) pre-seal canonical byte cap.
+   - Bounds per-digest `:downtime-events` to `64` and `:daily-rollups` to `40` (most recent).
+   - Implements the locked `Nexus 2325` `:daily-rollups` contract verbatim:
+     `{:day-utc \"YYYY-MM-DD\" :observed-ms N :stall-ms N :deploy-ms N :crash-ms N
+       :stall-count N :max-stall-ms N :first-sample-ms T0 :last-sample-ms T1}`."
+  ([digest] (digest->telemetry-facts digest {}))
+  ([digest {:keys [snapshot-cid subnet-id epoch-finalized witness-epoch]}]
+   (if-not (map? digest)
+     (arch-fail :invalid-telemetry-digest)
+     (let [[clean-digest redacted-cnt] (scrub-telemetry-deep digest)
+           encoded-res (try
+                         {:ok? true :bytes (fressian/encode-canonical clean-digest)}
+                         (catch #?(:clj Throwable :cljs :default) _
+                           {:ok? false}))]
+       (if-not (:ok? encoded-res)
+         (arch-fail :invalid-telemetry-digest)
+         (let [pt-len (fressian/count-bytes (:bytes encoded-res))]
+           (if (> pt-len max-telemetry-pre-seal-bytes)
+             (arch-fail :telemetry-digest-too-large
+                        {:byte-size pt-len :max-bytes max-telemetry-pre-seal-bytes})
+             (let [norm-node (or (safe-clean-str
+                                  (map-get-alias clean-digest [:node-id :node_id "node_id" "node-id"])
+                                  128)
+                                 "unknown")
+                   norm-sub (when-let [s (or subnet-id
+                                             (map-get-alias clean-digest [:subnet :subnet-id :subnet_id "subnet" "subnet_id"]))]
+                              (sb/normalize-subnet-id s))
+                   norm-snap (when (and (string? snapshot-cid) (not (str/blank? snapshot-cid)))
+                               (let [c (str/lower-case (str/trim snapshot-cid))]
+                                 (when (schema/valid-cid64? c) c)))
+                   head-ep (safe-nonneg-long (map-get-alias clean-digest [:head-epoch :head_epoch "head_epoch" "head-epoch"]) 0)
+                   fin-ep (safe-nonneg-long (or epoch-finalized
+                                                (map-get-alias clean-digest [:finalized-epoch :finalized_epoch "finalized_epoch" "finalized-epoch"]))
+                                            0)
+                   wit-ep (safe-nonneg-long (or witness-epoch
+                                                (map-get-alias clean-digest [:witness-epoch :witness_epoch "witness_epoch" "witness-epoch"])
+                                                head-ep)
+                                            0)
+                   runtime-sum (or (map-get-alias clean-digest [:runtime-summary :runtime_summary "runtime_summary" "runtime-summary"]) {})
+                   lag-p99 (safe-opt-double
+                            (or (map-get-alias clean-digest [:lag-p99-ms :lag_p99_ms "lag_p99_ms" "lag-p99-ms"])
+                                (map-get-alias runtime-sum [:lag-p99-ms :lag_p99_ms :event-loop-lag-p99-ms :event_loop_lag_p99_ms
+                                                            "lag_p99_ms" "event_loop_lag_p99_ms"])))
+                   rss-bytes (safe-opt-long
+                              (or (map-get-alias clean-digest [:rss-bytes :rss_bytes "rss_bytes" "rss-bytes"])
+                                  (map-get-alias runtime-sum [:rss-bytes :rss_bytes :memory-rss-bytes :memory_rss_bytes
+                                                              "rss_bytes" "memory_rss_bytes"])))
+                   uptime-ms (safe-opt-long (map-get-alias clean-digest [:uptime-ms :uptime_ms "uptime_ms" "uptime-ms"]))
+                   ver (safe-clean-str (map-get-alias clean-digest [:version "version"]) 64)
+                   bsha (safe-clean-str (map-get-alias clean-digest [:bundle-sha256 :bundle_sha256 "bundle_sha256" "bundle-sha256"]) 64)
+                   raw-stalls (or (map-get-alias clean-digest [:downtime-events :downtime_events "downtime_events" "downtime-events"]) [])
+                   stall-seq (if (sequential? raw-stalls) raw-stalls [])
+                   all-stalls (->> stall-seq
+                                   (keep #(normalize-stall-fact norm-node norm-sub head-ep fin-ep wit-ep %))
+                                   (reduce (fn [m f] (assoc m (:telemetry/key f) f)) {})
+                                   vals
+                                   (sort-by (fn [f] [(:telemetry/started-ms f)
+                                                     (:telemetry/ended-ms f)
+                                                     (name (:telemetry/cause f))]))
+                                   vec)
+                   dropped-stalls (max 0 (- (count all-stalls) max-telemetry-stall-events))
+                   stall-facts (if (> (count all-stalls) max-telemetry-stall-events)
+                                 (vec (take-last max-telemetry-stall-events all-stalls))
+                                 all-stalls)
+                   raw-rollups (or (map-get-alias clean-digest [:daily-rollups :daily_rollups "daily_rollups" "daily-rollups"]) [])
+                   rollup-seq (if (sequential? raw-rollups) raw-rollups [])
+                   all-rollups (->> rollup-seq
+                                    (keep #(normalize-daily-rollup-fact norm-node norm-sub %))
+                                    (reduce (fn [m f]
+                                              (let [k (:telemetry/key f)
+                                                    prev (get m k)]
+                                                (if (or (nil? prev)
+                                                        (>= (long (:telemetry/last-sample-ms f))
+                                                            (long (:telemetry/last-sample-ms prev)))
+                                                        (>= (long (:telemetry/observed-ms f))
+                                                            (long (:telemetry/observed-ms prev))))
+                                                  (assoc m k f)
+                                                  m)))
+                                            {})
+                                    vals
+                                    (sort-by :telemetry/day-utc)
+                                    vec)
+                   dropped-rollups (max 0 (- (count all-rollups) max-telemetry-daily-rollups))
+                   rollup-facts (if (> (count all-rollups) max-telemetry-daily-rollups)
+                                  (vec (take-last max-telemetry-daily-rollups all-rollups))
+                                  all-rollups)
+                   obs-total (if (seq rollup-facts)
+                               (reduce + 0 (map :telemetry/observed-ms rollup-facts))
+                               (safe-opt-long (map-get-alias clean-digest [:observed-ms :observed_ms "observed_ms" "observed-ms"])))
+                   stall-total (if (seq rollup-facts)
+                                 (reduce + 0 (map :telemetry/stall-ms rollup-facts))
+                                 (when (seq stall-facts)
+                                   (reduce + 0 (map :telemetry/duration-ms stall-facts))))
+                   stall-cnt-total (if (seq rollup-facts)
+                                     (reduce + 0 (map :telemetry/stall-count rollup-facts))
+                                     (when (seq stall-facts) (count stall-facts)))
+                   digest-key ["digest" norm-node (or norm-sub "") (or norm-snap "latest")]
+                   digest-fact (cond-> {:telemetry/key digest-key
+                                        :telemetry/node-id norm-node
+                                        :telemetry/kind :digest
+                                        :telemetry/epoch wit-ep
+                                        :telemetry/finalized-epoch fin-ep
+                                        :telemetry/head-epoch head-ep}
+                                 norm-sub (assoc :telemetry/subnet norm-sub)
+                                 norm-snap (assoc :telemetry/snapshot-cid norm-snap)
+                                 (some? uptime-ms) (assoc :telemetry/uptime-ms uptime-ms)
+                                 (some? lag-p99) (assoc :telemetry/lag-p99-ms lag-p99)
+                                 (some? rss-bytes) (assoc :telemetry/rss-bytes rss-bytes)
+                                 (some? obs-total) (assoc :telemetry/observed-ms (safe-nonneg-long obs-total 0))
+                                 (some? stall-total) (assoc :telemetry/stall-ms (safe-nonneg-long stall-total 0))
+                                 (some? stall-cnt-total) (assoc :telemetry/stall-count (safe-nonneg-long stall-cnt-total 0))
+                                 ver (assoc :telemetry/version ver)
+                                 bsha (assoc :telemetry/bundle-sha256 bsha))]
+               {:ok? true
+                :node-id norm-node
+                :redacted-ip-count redacted-cnt
+                :digest-fact digest-fact
+                :stall-facts stall-facts
+                :daily-rollup-facts rollup-facts
+                :facts (into [digest-fact] (concat stall-facts rollup-facts))
+                :truncated-stalls dropped-stalls
+                :truncated-rollups dropped-rollups
+                :byte-size pt-len}))))))))

@@ -87,7 +87,35 @@
    :cap/expires-epoch {:db/cardinality :db.cardinality/one}
    :cap/expires-at-ms {:db/cardinality :db.cardinality/one}
    :agent/pubkey {:db/cardinality :db.cardinality/one}
-   :agent/id {:db/cardinality :db.cardinality/one}})
+   :agent/id {:db/cardinality :db.cardinality/one}
+   ;; Wave 11C (BIP-050-DATALOG-TELEMETRY-HYDRATION): Derived Telemetry & SLA Index
+   :telemetry/key {:db/cardinality :db.cardinality/one}
+   :telemetry/node-id {:db/cardinality :db.cardinality/one}
+   :telemetry/subnet {:db/cardinality :db.cardinality/one}
+   :telemetry/kind {:db/cardinality :db.cardinality/one}
+   :telemetry/snapshot-cid {:db/cardinality :db.cardinality/one}
+   :telemetry/epoch {:db/cardinality :db.cardinality/one}
+   :telemetry/finalized-epoch {:db/cardinality :db.cardinality/one}
+   :telemetry/head-epoch {:db/cardinality :db.cardinality/one}
+   :telemetry/day-utc {:db/cardinality :db.cardinality/one}
+   :telemetry/window {:db/cardinality :db.cardinality/one}
+   :telemetry/cause {:db/cardinality :db.cardinality/one}
+   :telemetry/started-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/ended-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/duration-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/first-sample-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/last-sample-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/observed-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/stall-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/deploy-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/crash-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/stall-count {:db/cardinality :db.cardinality/one}
+   :telemetry/max-stall-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/uptime-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/lag-p99-ms {:db/cardinality :db.cardinality/one}
+   :telemetry/rss-bytes {:db/cardinality :db.cardinality/one}
+   :telemetry/version {:db/cardinality :db.cardinality/one}
+   :telemetry/bundle-sha256 {:db/cardinality :db.cardinality/one}})
 
 (defn- norm-str
   [x]
@@ -617,15 +645,24 @@
                        (or (:sessions state) {}))]
       (with-source-refs ri11 state))))
 
+(declare hydrate-telemetry-digests)
+
 (defn ensure-read-index
   "Returns a guaranteed-fresh derived `:read-index` for `state`.
    Hits O(1) fast path when `:read-index` `:source-refs` match canonical map identities;
-   transparently hydrates on cold or externally-mutated states."
+   transparently hydrates on cold or externally-mutated states while preserving any
+   previously hydrated bounded `:telemetry-facts`."
   [state]
   (let [ri (:read-index state)]
     (if (and (map? ri) (source-refs-fresh? ri state))
       ri
-      (hydrate-read-index state))))
+      (let [rebuilt (hydrate-read-index state)
+            prev-facts (when (map? ri) (vals (:telemetry-facts ri)))]
+        (if (seq prev-facts)
+          (-> rebuilt
+              (hydrate-telemetry-digests prev-facts)
+              (with-source-refs state))
+          rebuilt)))))
 
 (defn db->mode-b-datoms
   "Materializes live EAVT datoms from `db` into Mode B scan records `{:source-cid ... a v}`."
@@ -1753,3 +1790,345 @@
          :matches sorted-matches
          :denied-diagnostics denied
          :denied-counts (tally-diagnostics denied)}))))
+
+;; =============================================================================
+;; Wave 11C (`BIP-050-DATALOG-TELEMETRY-HYDRATION`): Derived Telemetry & SLA Index
+;; =============================================================================
+
+(def ^:const max-telemetry-digests-per-node
+  "Maximum retained `:digest` summary entities per node in the derived read index."
+  16)
+
+(def ^:const max-telemetry-stalls-per-node
+  "Maximum retained `:stall` entities per node in the derived read index."
+  64)
+
+(def ^:const max-telemetry-rollups-per-node
+  "Maximum retained `:daily-rollup` entities per node in the derived read index (>= 35d SLA)."
+  40)
+
+(def ^:private telemetry-allowed-attrs
+  #{:telemetry/key :telemetry/node-id :telemetry/subnet :telemetry/kind
+    :telemetry/snapshot-cid :telemetry/epoch :telemetry/finalized-epoch
+    :telemetry/head-epoch :telemetry/day-utc :telemetry/window :telemetry/cause
+    :telemetry/started-ms :telemetry/ended-ms :telemetry/duration-ms
+    :telemetry/first-sample-ms :telemetry/last-sample-ms :telemetry/observed-ms
+    :telemetry/stall-ms :telemetry/deploy-ms :telemetry/crash-ms
+    :telemetry/stall-count :telemetry/max-stall-ms :telemetry/uptime-ms
+    :telemetry/lag-p99-ms :telemetry/rss-bytes :telemetry/version
+    :telemetry/bundle-sha256})
+
+(def ^:private telemetry-ipv4-re
+  #"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9.])")
+
+(def ^:private telemetry-ipv6-re
+  #"(?i)(?<![0-9a-f:])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,7}:|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}|(?:[0-9a-f]{1,4}:){1,4}(?::[0-9a-f]{1,4}){1,3}|(?:[0-9a-f]{1,4}:){1,3}(?::[0-9a-f]{1,4}){1,4}|(?:[0-9a-f]{1,4}:){1,2}(?::[0-9a-f]{1,4}){1,5}|[0-9a-f]{1,4}:(?::[0-9a-f]{1,4}){1,6}|:(?:(?::[0-9a-f]{1,4}){1,7}|:)|::(?:ffff(?::0{1,4})?:)?(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))(?![0-9a-f:])")
+
+(defn- telemetry-eid
+  [tkey]
+  [:telemetry/key tkey])
+
+(defn- redact-telemetry-str
+  [s]
+  (let [s0 (str s)
+        s1 (str/replace s0 telemetry-ipv4-re "[redacted-ip]")]
+    (str/replace s1 telemetry-ipv6-re "[redacted-ip]")))
+
+(defn- sanitize-telemetry-scalar
+  [v]
+  (cond
+    (string? v) (redact-telemetry-str v)
+    (vector? v) (mapv sanitize-telemetry-scalar v)
+    (keyword? v) v
+    (boolean? v) v
+    (integer? v) (long v)
+    (number? v) (let [d (double v)]
+                  (when #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+                    d))
+    :else nil))
+
+(defn- allowlisted-telemetry-attrs
+  [fact]
+  (when (map? fact)
+    (reduce-kv
+     (fn [acc k v]
+       (if (and (contains? telemetry-allowed-attrs k) (some? v))
+         (let [clean (sanitize-telemetry-scalar v)]
+           (if (some? clean)
+             (assoc acc k clean)
+             acc))
+         acc))
+     {}
+     fact)))
+
+(defn retract-telemetry-entity
+  "Monotonically retracts all datoms for telemetry entity `tkey`."
+  [ri tkey]
+  (let [ri0 (or ri (init-read-index))]
+    (if (nil? tkey)
+      ri0
+      (-> ri0
+          (update :db retract-entity (telemetry-eid tkey))
+          (update :telemetry-facts (fn [m] (if (map? m) (dissoc m tkey) {})))))))
+
+(defn- enforce-telemetry-node-cap
+  [ri node-id kind cap sort-fn]
+  (let [tmap (or (:telemetry-facts ri) {})
+        matching (->> (vals tmap)
+                      (filter (fn [f]
+                                (and (= (:telemetry/node-id f) node-id)
+                                     (= (:telemetry/kind f) kind))))
+                      (sort-by sort-fn cmp/compare-values)
+                      vec)
+        overflow (- (count matching) (long cap))]
+    (if (pos? overflow)
+      (reduce (fn [acc old-f]
+                (retract-telemetry-entity acc (:telemetry/key old-f)))
+              ri
+              (take overflow matching))
+      ri)))
+
+(defn- upsert-telemetry-fact*
+  [ri expected-kind fact cap sort-fn]
+  (let [ri0 (or ri (init-read-index))
+        attrs (allowlisted-telemetry-attrs fact)
+        tkey (:telemetry/key attrs)
+        node-id (:telemetry/node-id attrs)
+        kind (or (:telemetry/kind attrs) expected-kind)]
+    (if (or (nil? tkey)
+            (nil? node-id)
+            (str/blank? (str node-id))
+            (not= kind expected-kind))
+      ri0
+      (let [norm-attrs (assoc attrs :telemetry/kind expected-kind)
+            eid (telemetry-eid tkey)
+            [ri1 tx] (next-tx ri0)
+            db1 (retract-entity (:db ri1) eid)
+            db2 (:db (idx/transact-map db1 eid norm-attrs tx))
+            ri2 (-> ri1
+                    (assoc :db db2)
+                    (update :telemetry-facts (fn [m] (assoc (or m {}) tkey norm-attrs))))]
+        (enforce-telemetry-node-cap ri2 node-id expected-kind cap sort-fn)))))
+
+(defn upsert-telemetry-digest
+  "Monotonically retracts and asserts an allowlisted, IP-redacted `:digest` telemetry fact."
+  [ri fact]
+  (upsert-telemetry-fact* ri :digest fact max-telemetry-digests-per-node
+                          (fn [f] [(long (or (:telemetry/finalized-epoch f) 0))
+                                   (long (or (:telemetry/epoch f) 0))
+                                   (str (:telemetry/key f))])))
+
+(defn upsert-telemetry-stall-event
+  "Monotonically retracts and asserts an allowlisted, IP-redacted `:stall` telemetry fact.
+   Evicts oldest stall events beyond `max-telemetry-stalls-per-node` (64) per node."
+  [ri fact]
+  (upsert-telemetry-fact* ri :stall fact max-telemetry-stalls-per-node
+                          (fn [f] [(long (or (:telemetry/started-ms f) 0))
+                                   (long (or (:telemetry/ended-ms f) 0))
+                                   (str (:telemetry/key f))])))
+
+(defn upsert-telemetry-daily-rollup
+  "Monotonically retracts and asserts an allowlisted, IP-redacted `:daily-rollup` telemetry fact.
+   Evicts oldest UTC days beyond `max-telemetry-rollups-per-node` (40) per node."
+  [ri fact]
+  (upsert-telemetry-fact* ri :daily-rollup fact max-telemetry-rollups-per-node
+                          (fn [f] [(or (:telemetry/day-utc f) "")
+                                   (long (or (:telemetry/last-sample-ms f) 0))
+                                   (str (:telemetry/key f))])))
+
+(defn hydrate-telemetry-digests
+  "Purely hydrates a collection of normalized `:telemetry/*` fact maps (or bundles returned by
+   `bitecho.observability.telemetry-archive/digest->telemetry-facts`) into `ri`."
+  [ri items]
+  (let [ri0 (or ri (init-read-index))
+        flat-facts (mapcat (fn [item]
+                             (cond
+                               (and (map? item) (sequential? (:facts item))) (:facts item)
+                               (map? item) [item]
+                               :else []))
+                           (or items []))]
+    (reduce (fn [acc fact]
+              (case (:telemetry/kind fact)
+                :digest (upsert-telemetry-digest acc fact)
+                :stall (upsert-telemetry-stall-event acc fact)
+                :daily-rollup (upsert-telemetry-daily-rollup acc fact)
+                acc))
+            ri0
+            flat-facts)))
+
+(defn- query-telemetry-rows
+  [db kind node-filter]
+  (let [eids (if (some? node-filter)
+               (map #(nth % 2) (idx/avet-lookup db :telemetry/node-id node-filter))
+               (map #(nth % 2) (idx/avet-lookup db :telemetry/kind kind)))]
+    (->> eids
+         distinct
+         (keep (fn [eid]
+                 (when-let [row (entity->map db eid)]
+                   (when (and (= kind (:telemetry/kind row))
+                              (or (nil? node-filter) (= node-filter (:telemetry/node-id row))))
+                     row))))
+         vec)))
+
+(defn- slice-interval-overlap
+  "Returns `[overlap-ms full-span-ms]` of `[a-start a-end]` against `[win-start win-end]`."
+  [a-start a-end win-start win-end]
+  (let [lo (max (long a-start) (long win-start))
+        hi (min (long a-end) (long win-end))
+        span (max 0 (- (long a-end) (long a-start)))
+        ov (max 0 (- hi lo))]
+    [ov span]))
+
+(defn query-telemetry-sla
+  "Computes an honest, bounded SLA report from `:telemetry/*` entities in `ri`.
+   Supports `:node-id`, `:window-ms`, `:since-ms`, and `:until-ms` time-travel slicing.
+   - Never invents unobserved history (`:coverage-ratio` strictly in `[0.0, 1.0]`).
+   - Returns `:availability nil` when `:observed-ms == 0` (no fake 100% SLA!)."
+  [ri {:keys [node-id window-ms since-ms until-ms]}]
+  (let [db (:db (or ri (init-read-index)))
+        node-f (when (and (some? node-id) (not (str/blank? (str node-id))))
+                 (redact-telemetry-str (str/trim (str node-id))))
+        all-rollups (query-telemetry-rows db :daily-rollup node-f)
+        all-stalls (query-telemetry-rows db :stall node-f)
+        req-win (when (and (number? window-ms) (pos? (double window-ms))) (long window-ms))
+        req-since (when (number? since-ms) (long since-ms))
+        req-until (when (number? until-ms) (long until-ms))
+        inferred-max (reduce (fn [m r]
+                               (max m (long (or (:telemetry/last-sample-ms r)
+                                                (:telemetry/ended-ms r)
+                                                0))))
+                             0
+                             (concat all-rollups all-stalls))
+        inferred-min (let [mins (keep (fn [r]
+                                        (let [v (or (:telemetry/first-sample-ms r)
+                                                    (:telemetry/started-ms r))]
+                                          (when (and (number? v) (pos? (long v))) (long v))))
+                                      (concat all-rollups all-stalls))]
+                       (when (seq mins) (apply min mins)))
+        [win-start win-end] (cond
+                              (and (some? req-since) (some? req-until))
+                              [req-since (max req-since req-until)]
+
+                              (and (some? req-until) (some? req-win))
+                              [(max 0 (- req-until req-win)) req-until]
+
+                              (and (some? req-since) (some? req-win))
+                              [req-since (+ req-since req-win)]
+
+                              (and (some? req-win) (pos? inferred-max))
+                              [(max 0 (- inferred-max req-win)) inferred-max]
+
+                              (some? req-win)
+                              [0 req-win]
+
+                              (and (some? inferred-min) (pos? inferred-max))
+                              [inferred-min inferred-max]
+
+                              :else [0 0])
+        eff-window-ms (max 0 (- (long win-end) (long win-start)))
+        rollup-slices (keep (fn [r]
+                              (let [r-start (long (or (:telemetry/first-sample-ms r) (:telemetry/started-ms r) 0))
+                                    r-end (long (or (:telemetry/last-sample-ms r) (:telemetry/ended-ms r) r-start))
+                                    r-obs (long (or (:telemetry/observed-ms r) 0))
+                                    r-stall (long (or (:telemetry/stall-ms r) 0))
+                                    r-deploy (long (or (:telemetry/deploy-ms r) 0))
+                                    r-crash (long (or (:telemetry/crash-ms r) 0))
+                                    r-cnt (long (or (:telemetry/stall-count r) 0))
+                                    r-max (long (or (:telemetry/max-stall-ms r) 0))]
+                                (if (zero? eff-window-ms)
+                                  {:node-id (:telemetry/node-id r)
+                                   :observed-ms r-obs
+                                   :stall-ms r-stall
+                                   :deploy-ms r-deploy
+                                   :crash-ms r-crash
+                                   :stall-count r-cnt
+                                   :max-stall-ms r-max}
+                                  (let [[ov span] (slice-interval-overlap r-start r-end win-start win-end)]
+                                    (cond
+                                      (and (zero? span) (<= win-start r-start win-end))
+                                      {:node-id (:telemetry/node-id r)
+                                       :observed-ms (min r-obs eff-window-ms)
+                                       :stall-ms r-stall
+                                       :deploy-ms r-deploy
+                                       :crash-ms r-crash
+                                       :stall-count r-cnt
+                                       :max-stall-ms r-max}
+
+                                      (and (pos? span) (= ov span))
+                                      {:node-id (:telemetry/node-id r)
+                                       :observed-ms r-obs
+                                       :stall-ms r-stall
+                                       :deploy-ms r-deploy
+                                       :crash-ms r-crash
+                                       :stall-count r-cnt
+                                       :max-stall-ms r-max}
+
+                                      (pos? ov)
+                                      (let [frac (if (pos? span) (min 1.0 (/ (double ov) (double span))) 1.0)
+                                            scaled-obs (long (Math/round (* (double r-obs) frac)))
+                                            scaled-stall (long (Math/round (* (double r-stall) frac)))
+                                            scaled-deploy (long (Math/round (* (double r-deploy) frac)))
+                                            scaled-crash (long (Math/round (* (double r-crash) frac)))]
+                                        {:node-id (:telemetry/node-id r)
+                                         :observed-ms scaled-obs
+                                         :stall-ms scaled-stall
+                                         :deploy-ms scaled-deploy
+                                         :crash-ms scaled-crash
+                                         :stall-count r-cnt
+                                         :max-stall-ms r-max})
+
+                                      :else nil)))))
+                            all-rollups)
+        stall-slices (keep (fn [s]
+                             (let [s-start (long (or (:telemetry/started-ms s) 0))
+                                   s-end (long (or (:telemetry/ended-ms s) s-start))
+                                   s-dur (long (or (:telemetry/duration-ms s) (max 0 (- s-end s-start))))]
+                               (if (zero? eff-window-ms)
+                                 {:node-id (:telemetry/node-id s) :duration-ms s-dur :cause (:telemetry/cause s)}
+                                 (let [[ov span] (slice-interval-overlap s-start s-end win-start win-end)]
+                                   (when (or (pos? ov) (and (zero? span) (<= win-start s-start win-end)))
+                                     {:node-id (:telemetry/node-id s)
+                                      :duration-ms (if (pos? span) (min ov s-dur) s-dur)
+                                      :cause (:telemetry/cause s)})))))
+                           all-stalls)
+        rollup-obs (reduce + 0 (map :observed-ms rollup-slices))
+        rollup-stall (reduce + 0 (map :stall-ms rollup-slices))
+        rollup-deploy (reduce + 0 (map :deploy-ms rollup-slices))
+        rollup-crash (reduce + 0 (map :crash-ms rollup-slices))
+        rollup-cnt (reduce + 0 (map :stall-count rollup-slices))
+        rollup-max (reduce max 0 (map :max-stall-ms rollup-slices))
+        event-stall (reduce + 0 (map :duration-ms stall-slices))
+        event-max (reduce max 0 (map :duration-ms stall-slices))
+        has-rollups? (boolean (seq rollup-slices))
+        tot-stall (if has-rollups? rollup-stall event-stall)
+        tot-cnt (if has-rollups? rollup-cnt (count stall-slices))
+        tot-max (if has-rollups? (max rollup-max event-max) event-max)
+        unplanned (+ tot-stall rollup-crash)
+        distinct-nodes (into #{} (concat (map :node-id rollup-slices)
+                                         (map :node-id stall-slices)))
+        node-cnt (if node-f (if (seq distinct-nodes) 1 0) (count distinct-nodes))
+        expected-ms (* (long eff-window-ms) (long (max 1 node-cnt)))
+        coverage (if (and (pos? expected-ms) (pos? rollup-obs))
+                   (max 0.0 (min 1.0 (/ (double rollup-obs) (double expected-ms))))
+                   0.0)
+        availability (when (pos? rollup-obs)
+                       (max 0.0 (min 1.0 (/ (double (max 0 (- rollup-obs unplanned)))
+                                            (double rollup-obs)))))]
+    {:ok? true
+     :node-id node-f
+     :since-ms win-start
+     :until-ms win-end
+     :window-ms eff-window-ms
+     :observed-ms rollup-obs
+     :coverage-ratio coverage
+     :availability availability
+     :window-complete? (>= coverage 0.999)
+     :unplanned-downtime-ms unplanned
+     :stall-ms tot-stall
+     :deploy-ms rollup-deploy
+     :crash-ms rollup-crash
+     :stall-count tot-cnt
+     :max-stall-ms tot-max
+     :node-count node-cnt
+     :rollup-count (count rollup-slices)
+     :stall-event-count (count stall-slices)}))
