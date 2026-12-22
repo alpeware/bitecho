@@ -756,18 +756,81 @@
      :op op
      :cause (or cause :wire-unavailable)}))
 
+(def ^:const default-max-relay-unchanged-ticks
+  "Wave 11A (Axiom Binding M1): Maximum consecutive periodic relay chain-state sync ticks
+   allowed with zero `finalized-epoch` advancement before treating the relay as stale/pinned
+   and falling back to in-band validator quorum."
+  2)
+
+(defn evaluate-relay-chain-state-freshness
+  "Wave 11A (Axiom Binding M1): Pure Sans-IO freshness & monotonicity check for signed
+   `/relay/v1/chain-state` `2f+1` validator quorum snapshots.
+   Prevents a relay from regressing or pinning a client to a stale-but-valid quorum snapshot:
+   - `snap-finalized-epoch < local-finalized-epoch` (when `local > 0`): fails closed with
+     `:fresh? false`, `:reason :relay-chain-state-stale-quorum`, `:detail :epoch-regression`.
+   - `snap-finalized-epoch == local-finalized-epoch` (when `local > 0`) for
+     `>= max-unchanged-ticks` consecutive ticks: fails closed with `:fresh? false`,
+     `:reason :relay-chain-state-stale-quorum`, `:detail :epoch-pinned`.
+   - `snap-finalized-epoch > local-finalized-epoch` (or `local == 0`): `:fresh? true` and
+     resets `:next-unchanged` to `0`."
+  [{:keys [snap-finalized-epoch local-finalized-epoch consecutive-unchanged max-unchanged-ticks]}]
+  (let [snap-ep (max 0 (long (or snap-finalized-epoch 0)))
+        local-ep (max 0 (long (or local-finalized-epoch 0)))
+        prev-unchanged (max 0 (long (or consecutive-unchanged 0)))
+        cap (max 1 (long (or max-unchanged-ticks default-max-relay-unchanged-ticks)))]
+    (cond
+      (and (pos? local-ep) (< snap-ep local-ep))
+      {:fresh? false
+       :reason :relay-chain-state-stale-quorum
+       :detail :epoch-regression
+       :next-unchanged prev-unchanged
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :relay-chain-state-stale-quorum
+                  :detail :epoch-regression
+                  :snap-finalized-epoch snap-ep
+                  :local-finalized-epoch local-ep}}
+
+      (and (pos? local-ep) (= snap-ep local-ep))
+      (let [next-u (inc prev-unchanged)]
+        (if (>= next-u cap)
+          {:fresh? false
+           :reason :relay-chain-state-stale-quorum
+           :detail :epoch-pinned
+           :next-unchanged next-u
+           :diagnose {:effect :diagnose
+                      :type :diagnose
+                      :reason :relay-chain-state-stale-quorum
+                      :detail :epoch-pinned
+                      :snap-finalized-epoch snap-ep
+                      :local-finalized-epoch local-ep
+                      :consecutive-unchanged next-u}}
+          {:fresh? true
+           :next-unchanged next-u
+           :diagnose nil}))
+
+      :else
+      {:fresh? true
+       :next-unchanged 0
+       :diagnose nil})))
+
 (defn choose-rpc-transport-order
   "Pure Sans-IO transport-preference planner for `:chain-state` and `:statusz` across
    all 3 light-node shells (Browser, Node.js, JVM; Rules 2, 5).
    - Explicit `--relay-only` (or `:transport` in `#{:http-relay :connect}`): selects `[:http]`
      directly with zero fallback diagnostic (fails closed with `[]` + `:no-transport-available`
      if no HTTP URL is available).
-   - When `:wire-available?` is true: prefers `:wire` first (`[:wire :http]` if HTTP fallback URL
-     is present, else `[:wire]`) with zero fallback diagnostic.
+   - Wave 11A (`CPU-SLIM-2`): For periodic `:chain-state` auto-sync (`:periodic-auto-sync? true`)
+     when no persistent wire channel is open (`(not :persistent-wire-open?)`) and an HTTP relay
+     URL is configured, prefers `[:http :wire]` (or `[:http]`) so periodic ticks reuse HTTPS
+     `/relay/v1/chain-state` (with identical `2f+1` validator quorum verification + Binding M1
+     freshness guard) instead of opening 6 ephemeral PQ-DTLS handshakes every 15s.
+   - Otherwise, when `:wire-available?` is true: prefers `:wire` first (`[:wire :http]` if HTTP
+     fallback URL is present, else `[:wire]`) with zero fallback diagnostic.
    - When `:wire-available?` is false: falls back to `[:http]` with a counted `:diagnose`
      (`:chain-state-http-fallback` or `:statusz-http-fallback`), or fails closed with `[]` +
      `:no-transport-available` if no HTTP URL is present."
-  [{:keys [op relay-only? transport wire-available? http-fallback-url]}]
+  [{:keys [op relay-only? transport wire-available? http-fallback-url periodic-auto-sync? persistent-wire-open?]}]
   (let [explicit-http? (or (true? relay-only?)
                            (= :http-relay transport)
                            (= :connect transport))
@@ -785,6 +848,15 @@
                     :type :diagnose
                     :reason :no-transport-available
                     :op op}})
+
+      (and (= :chain-state op)
+           (true? periodic-auto-sync?)
+           (not (true? persistent-wire-open?))
+           has-http?)
+      {:order (if (true? wire-available?) [:http :wire] [:http])
+       :explicit-http? false
+       :periodic-http-preferred? true
+       :diagnose nil}
 
       (true? wire-available?)
       {:order (if has-http? [:wire :http] [:wire])

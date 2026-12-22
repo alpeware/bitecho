@@ -1796,6 +1796,31 @@
                     (not (#{:down :failed} (:phase live-conn)))
                     (= agent-node (:node live-conn))))))
 
+(def ^:const default-ephemeral-anon-close-delay-ms
+  "Wave 11A (`CPU-SLIM-2`): Grace delay (250ms) after flushing an anonymous ephemeral RPC
+   reply (`:query-chain-state`, `:artifact-blob-chunk-req`, `:rpc-req`) before reaping the
+   `[:anon N]` slot so DTLS/SCTP reply frames drain cleanly without lingering for 20s."
+  250)
+
+(defn evaluate-ephemeral-anon-close
+  "Wave 11A (`CPU-SLIM-2`): Pure Rule 4 generation & rebind guard for post-reply teardown of
+   anonymous `[:anon N]` ephemeral RPC connections.
+   Returns `{:close? true :reason :ephemeral-anon-post-reply-close}` ONLY when `current-conn-key`
+   is still an anonymous key, matches `expected-conn-key`, and `current-gen == expected-gen`."
+  [current-conn-key expected-conn-key current-gen expected-gen]
+  (cond
+    (not (anon-conn-key? current-conn-key))
+    {:close? false :reason :rebound-to-authenticated-peer}
+
+    (not= current-conn-key expected-conn-key)
+    {:close? false :reason :conn-key-changed}
+
+    (not= (long (or current-gen 0)) (long (or expected-gen 0)))
+    {:close? false :reason :stale-generation}
+
+    :else
+    {:close? true :reason :ephemeral-anon-post-reply-close}))
+
 (defn rebind-agent-conn-sender
   "Pure helper. Moves connection entry from anon-key to sender-hex when an agent authenticates.
    If anon-key is already closed/failed or missing a node, treats the rebind as stale without

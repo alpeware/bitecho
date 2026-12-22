@@ -3383,6 +3383,13 @@
                                           (get body-json "up_to_seq") (get qparams "ack_seq")) 0)
                    ack-bseq (parse-int (or (get body-json "ack_broadcast_seq") (get body-json "ack-broadcast-seq")) 0)
                    ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
+                   raw-poll-epoch (let [v (cond
+                                            (contains? body-json "poll_epoch") (get body-json "poll_epoch")
+                                            (contains? body-json "poll-epoch") (get body-json "poll-epoch")
+                                            (contains? qparams "poll_epoch") (get qparams "poll_epoch")
+                                            (contains? qparams "poll-epoch") (get qparams "poll-epoch")
+                                            :else (get-header req "x-bitecho-poll-epoch"))]
+                                    (when (some? v) v))
                    nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
                    sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
                    ack-ev (cond-> {:type :relay-ack
@@ -3391,11 +3398,13 @@
                                    :timestamp-ms ts-ms
                                    :nonce nonce
                                    :signature sig
+                                   :current-epoch (current-finalized-epoch rt)
                                    :now-ms (.now js/Date)}
+                            (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
                             (pos? ack-bseq) (assoc :ack-broadcast-seq ack-bseq))
                    r (reduce-relay-atom! relay-atom ack-ev)]
                (if-not (:ok? r)
-                 (send-json! res 403 (:response r))
+                 (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
                  (do
                    (when-not (:replicated? rep-auth)
                      (replicate-relay-to-peers! rt "/relay/v1/ack" body-buf))
@@ -3912,12 +3921,16 @@
                                                :broadcasts (vec (or (:broadcasts r) []))}})
 
                            :relay-ack
-                           (let [up (long (or (:up-to-seq p) (:up_to_seq p) 0))
+                           (let [up (long (or (:up-to-seq p) (:up_to_seq p) (:ack-seq p) (:ack_seq p) 0))
+                                 raw-ep (or (:poll-epoch p) (:poll_epoch p))
                                  r (reduce-relay-atom! relay-atom
-                                                       {:type :relay-ack
-                                                        :pubkey (:pubkey p)
-                                                        :up-to-seq up
-                                                        :now-ms now-ms})]
+                                                       (cond-> {:type :relay-ack
+                                                                :pubkey (:pubkey p)
+                                                                :ack-seq up
+                                                                :up-to-seq up
+                                                                :current-epoch (current-finalized-epoch rt)
+                                                                :now-ms now-ms}
+                                                         (some? raw-ep) (assoc :poll-epoch raw-ep)))]
                              {:ok? (boolean (:ok? r true)) :data {:acked_seq up}})
 
                            {:ok? false :error :unsupported-relay-op})))
@@ -5964,7 +5977,30 @@
                                                          (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
                                                 (apply-mesh-conn-event! agent-conns @conn-key
                                                                         {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
-                                      live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))]
+                                      live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))
+                                      schedule-ephemeral-anon-close!
+                                      (fn []
+                                        (when (core-mesh/anon-conn-key? @conn-key)
+                                          (let [expected-k @conn-key
+                                                expected-gen @node-gen]
+                                            (js/setTimeout
+                                             (fn []
+                                               (let [dec (core-mesh/evaluate-ephemeral-anon-close
+                                                          @conn-key expected-k @node-gen expected-gen)]
+                                                 (if (:close? dec)
+                                                   (do
+                                                     (when agent-conns
+                                                       (apply-mesh-conn-event!
+                                                        agent-conns expected-k
+                                                        {:type :reap :generation expected-gen :now-ms (.now js/Date)}
+                                                        {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
+                                                     (try (api/close! agent-node) (catch :default _ nil)))
+                                                   (log-diagnostic! {:effect :diagnose
+                                                                     :reason :ignored-stale-ephemeral-close
+                                                                     :detail (:reason dec)
+                                                                     :conn-key expected-k
+                                                                     :generation expected-gen}))))
+                                             core-mesh/default-ephemeral-anon-close-delay-ms))))]
                                   (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
                                     (log-diagnostic! {:effect :diagnose
                                                       :reason :ignored-stale
@@ -5984,7 +6020,8 @@
                                                                     :reason :wire-rpc-send-failed
                                                                     :req-id (:req-id unwrapped)
                                                                     :op (:op unwrapped)
-                                                                    :detail (.-message e)}))))]
+                                                                    :detail (.-message e)})))
+                                              (schedule-ephemeral-anon-close!))]
                                         (cond
                                           (and (= (:op unwrapped) :chain-state)
                                                (or (get-in unwrapped [:payload :pubkey])
@@ -6041,7 +6078,8 @@
                                               (try
                                                 (api/send! agent-node (fressian/encode-wire res-map) cid)
                                                 (catch :default e
-                                                  (log-diagnostic! {:effect :diagnose :reason :mesh-chunk-send-failed :cid req-cid :detail (.-message e)}))))]
+                                                  (log-diagnostic! {:effect :diagnose :reason :mesh-chunk-send-failed :cid req-cid :detail (.-message e)})))
+                                              (schedule-ephemeral-anon-close!))]
                                         (if (fressian/bytes? hot-bytes)
                                           (send-res-map! (deploy/serve-mesh-blob-chunk hot-bytes unwrapped))
                                           (let [sdirs (vec (remove nil?
@@ -6079,11 +6117,7 @@
                                             (api/send! agent-node (fressian/encode-wire snapshot) cid)
                                             (catch :default e
                                               (log-diagnostic! {:effect :diagnose :reason :agent-snapshot-send-failed :detail (.-message e)}))))
-                                        (when (core-mesh/anon-conn-key? @conn-key)
-                                          (when agent-conns
-                                            (apply-mesh-conn-event! agent-conns @conn-key
-                                                                    {:type :on-close :generation @node-gen :node agent-node}))
-                                          (try (api/close! agent-node) (catch :default _ nil))))
+                                        (schedule-ephemeral-anon-close!))
 
                                       :else
                                       (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)

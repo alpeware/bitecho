@@ -10,6 +10,7 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
@@ -360,7 +361,10 @@
       (let [out {:ok? true :skipped? true}]
         (when on-done (on-done out))
         out)
-      (let [sync-opts (assoc (or conn-opts {}) :identity identity)
+      (let [sync-opts (assoc (or conn-opts {})
+                             :identity identity
+                             :periodic-auto-sync? true
+                             :persistent-wire-open? false)
             handle-res!
             (fn [res]
               (if (:ok? res)
@@ -1775,10 +1779,14 @@
         priv-bytes (:privkey-bytes identity)
         since-mseq (long (or (:relay-since-seq @state-atom) 0))
         since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))
+        poll-ep (let [st @state-atom
+                      ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
+                  (when (pos? ep) ep))
         subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))]
     ((:poll-relay! io)
      relay-url pk-hex priv-bytes
-     (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 0}
+     (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 0 :state-atom state-atom}
+       poll-ep (assoc :poll-epoch poll-ep)
        subnets (assoc :subnets subnets))
      (fn [poll-res]
        (let [msgs (or (get poll-res "messages") (get poll-res :messages) [])
@@ -1817,8 +1825,13 @@
              (try ((:save-state-async! io) state-file @state-atom)
                   (catch #?(:clj Throwable :cljs :default) _ nil)))
            (when (and (not (:peek? opts)) (or (seq msgs) (seq bcasts) (> new-bseq since-bseq)))
-             (try ((:ack-relay! io) relay-url pk-hex priv-bytes new-mseq {:ack-broadcast-seq new-bseq})
-                  (catch #?(:clj Throwable :cljs :default) _ nil)))
+             (let [ack-ep (let [st @state-atom
+                                ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
+                            (when (pos? ep) ep))]
+               (try ((:ack-relay! io) relay-url pk-hex priv-bytes new-mseq
+                                      (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
+                                        ack-ep (assoc :poll-epoch ack-ep)))
+                    (catch #?(:clj Throwable :cljs :default) _ nil))))
            (on-done auto-envs)))))))
 
 (defn- parse-optional-timeout-ms
@@ -2001,8 +2014,9 @@
 ;; =============================================================================
 
 (defn- verify-and-apply-relay-snapshots!
-  "Verifies signed relay chain-state snapshots against `trusted-validators-for-epoch`
-   and applies the verified snapshot to `state-atom`. Returns `{:ok? ...}`."
+  "Verifies signed relay chain-state snapshots against `trusted-validators-for-epoch`,
+   enforces Wave 11A (Axiom Binding M1) epoch monotonicity/freshness when `:enforce-freshness?`
+   is true, and applies the verified snapshot to `state-atom`. Returns `{:ok? ...}`."
   [state-atom bootstrap pubkey nonce opts relay-resp]
   (let [raw-snaps (or (get relay-resp "snapshots") (get relay-resp :snapshots) [])
         signed-snaps (filterv #(or (get % "signature") (get % :signature)) raw-snaps)]
@@ -2011,9 +2025,10 @@
        :error (or (when-not (or (true? (get relay-resp "ok")) (true? (get relay-resp :ok)))
                     (or (get relay-resp "error") (get relay-resp :error)))
                   "no-verified-relay-snapshots")}
-      (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
+      (let [cur-st @state-atom
+            snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
             trusted (light-core/trusted-validators-for-epoch
-                     (assoc @state-atom :bootstrap (or (:bootstrap @state-atom) bootstrap))
+                     (assoc cur-st :bootstrap (or (:bootstrap cur-st) bootstrap))
                      snap-ep)
             verify-opts (assoc opts
                                :expected-pubkey pubkey
@@ -2021,18 +2036,40 @@
                                :trusted-validators trusted
                                :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
             q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
-        (if (:ok? q-res)
-          (do
-            (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))))
-            {:ok? true :state @state-atom :quorum-result q-res})
-          {:ok? false :error (:error q-res)})))))
+        (if-not (:ok? q-res)
+          {:ok? false :error (:error q-res)}
+          (let [verified-ep (long (or (get-in q-res [:snapshot :finalized-epoch]) snap-ep 0))
+                local-ep (long (or (get-in cur-st [:account :finalized-epoch]) (:finalized-epoch cur-st) 0))
+                unchanged (long (or (get-in cur-st [:runtime-ctx :relay-chain-state-unchanged-ticks]) 0))
+                fresh (if (:enforce-freshness? opts)
+                        (rpc/evaluate-relay-chain-state-freshness
+                         {:snap-finalized-epoch verified-ep
+                          :local-finalized-epoch local-ep
+                          :consecutive-unchanged unchanged
+                          :max-unchanged-ticks (:max-relay-unchanged-ticks opts)})
+                        {:fresh? true :next-unchanged 0 :diagnose nil})]
+            (if-not (:fresh? fresh)
+              {:ok? false
+               :stale-quorum? true
+               :error :relay-chain-state-stale-quorum
+               :diagnose (:diagnose fresh)}
+              (do
+                (swap! state-atom
+                       (fn [st]
+                         (-> (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))
+                             (assoc-in [:runtime-ctx :relay-chain-state-unchanged-ticks] (:next-unchanged fresh)))))
+                {:ok? true :state @state-atom :quorum-result q-res}))))))))
 
 (defn maybe-sync-account-state!
-  "Shared cross-platform CPS-capable chain-state quorum sync (`P-NET-1`):
-   respects transport preference via `rpc/choose-rpc-transport-order` — tries in-band
-   wire validator quorum FIRST when available (unless `--relay-only` or `:transport`
-   `#{:http-relay :connect}` is explicitly set), falling back to HTTPS `/relay/v1/chain-state`
-   with a counted `:chain-state-http-fallback` diagnostic on wire failure/unavailability."
+  "Shared cross-platform CPS-capable chain-state quorum sync (`P-NET-1` + Wave 11A `CPU-SLIM-2`):
+   respects transport preference via `rpc/choose-rpc-transport-order`:
+   - Periodic auto-sync (`:periodic-auto-sync? true`, no persistent wire open) with HTTP relay
+     URL prefers `[:http :wire]` (`/relay/v1/chain-state` with identical `2f+1` validator quorum
+     verification + Axiom Binding M1 stale-quorum freshness guard), falling back immediately to
+     in-band wire quorum on HTTP failure or stale/pinned relay snapshot.
+   - Explicit/non-periodic sync tries in-band wire validator quorum FIRST when available
+     (unless `--relay-only` or `:transport` `#{:http-relay :connect}` is explicitly set),
+     falling back to HTTPS `/relay/v1/chain-state` with counted `:chain-state-http-fallback`."
   [state-atom bootstrap pubkey privkey-bytes opts io on-done]
   (let [gen-nonce! (:gen-nonce! io)
         fetch-relay! (:fetch-relay-chain-state! io)
@@ -2040,11 +2077,11 @@
         record-diag! (fn [diag]
                        (when diag
                          (when (atom-instance? state-atom)
-                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                           (swap! state-atom core-infra/bump-diagnostic-counter (:reason diag)))
                          (when (fn? emit-diag!) (emit-diag! diag))))
         record-fail! (fn [err]
                        (when (atom-instance? state-atom)
-                         (swap! state-atom update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))
+                         (swap! state-atom core-infra/bump-diagnostic-counter :chain-state-sync-failed))
                        (on-done {:ok? false :error err}))
         explicit-relay-url (when (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
                              (:relay-url opts))
@@ -2061,65 +2098,105 @@
                :relay-only? (boolean (:relay-only? opts))
                :transport (:transport opts)
                :wire-available? wire-available?
+               :periodic-auto-sync? (boolean (:periodic-auto-sync? opts))
+               :persistent-wire-open? (boolean (:persistent-wire-open? opts))
                :http-fallback-url fallback-url})
-        run-http! (fn [url fallback?]
-                    (let [nonce (gen-nonce!)]
-                      (fetch-relay!
-                       url {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)}
-                       (fn [relay-resp]
-                         (let [r (verify-and-apply-relay-snapshots! state-atom bootstrap pubkey nonce opts relay-resp)]
-                           (if (:ok? r)
-                             (on-done (assoc r :transport :http :fallback? (boolean fallback?)))
-                             (record-fail! (:error r))))))))]
+        enforce-freshness? (boolean (or (:periodic-auto-sync? opts)
+                                        (= [:http :wire] (:order plan))))
+        run-wire!
+        (fn [allow-http-fallback?]
+          (let [id (or (:identity opts) {:pubkey-hex pubkey :privkey-bytes privkey-bytes})]
+            ((:fetch-inband-quorum! io)
+             id bootstrap pubkey privkey-bytes opts
+             (fn [inband-res]
+               (cond
+                 (:ok? inband-res)
+                 (do
+                   (swap! state-atom
+                          (fn [st]
+                            (-> (light-core/apply-verified-chain-state-snapshot st (:snapshot inband-res))
+                                (assoc-in [:runtime-ctx :relay-chain-state-unchanged-ticks] 0))))
+                   (on-done {:ok? true :transport :wire :state @state-atom :quorum-result inband-res}))
+
+                 (and allow-http-fallback? fallback-url)
+                 (let [nonce (gen-nonce!)]
+                   (record-diag! (rpc/make-http-fallback-diagnose :chain-state (or (:error inband-res) :wire-failed)))
+                   (fetch-relay!
+                    fallback-url {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)}
+                    (fn [relay-resp]
+                      (let [r (verify-and-apply-relay-snapshots! state-atom bootstrap pubkey nonce opts relay-resp)]
+                        (if (:ok? r)
+                          (on-done (assoc r :transport :http :fallback? true))
+                          (record-fail! (:error r)))))))
+
+                 (and (not= (:error inband-res) "no-inband-snapshots-returned")
+                      (not= (:error inband-res) "empty-bootstrap-nodes"))
+                 (on-done {:ok? false :error (:error inband-res)})
+
+                 (:accountz-fetcher opts)
+                 (if-let [resp ((:accountz-fetcher opts) bootstrap pubkey opts)]
+                   (if (:account resp)
+                     (let [cmd {"cmd" "sync-account"
+                                "balance" (get-in resp [:account :balance] 0)
+                                "spendable" (:spendable resp)
+                                "seq" (get-in resp [:account :seq] 0)
+                                "deps" (vec (get-in resp [:account :deps] []))
+                                "finalized_epoch" (:finalized-epoch resp 0)}
+                           res (light-core/handle-command @state-atom cmd privkey-bytes)]
+                       (reset! state-atom (:state res))
+                       (on-done {:ok? true :state @state-atom :accountz resp}))
+                     (on-done {:ok? false :error "no-account-in-accountz"}))
+                   (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
+
+                 :else
+                 (let [err (or (:error inband-res) "no-inband-snapshots-returned")]
+                   (when (atom-instance? state-atom)
+                     (swap! state-atom
+                            (fn [st]
+                              (-> st
+                                  (core-infra/bump-diagnostic-counter :account-sync-inband-failed)
+                                  (core-infra/bump-diagnostic-counter :chain-state-sync-failed)))))
+                   (on-done {:synced false :ok? false :reason err :error err})))))))
+        run-http!
+        (fn [url fallback? wire-fallback?]
+          (let [nonce (gen-nonce!)
+                eff-opts (cond-> opts
+                           enforce-freshness? (assoc :enforce-freshness? true))]
+            (fetch-relay!
+             url {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)}
+             (fn [relay-resp]
+               (let [r (verify-and-apply-relay-snapshots! state-atom bootstrap pubkey nonce eff-opts relay-resp)]
+                 (cond
+                   (:ok? r)
+                   (on-done (assoc r :transport :http :fallback? (boolean fallback?)))
+
+                   (and wire-fallback? wire-available?)
+                   (do
+                     (if (:stale-quorum? r)
+                       (record-diag! (:diagnose r))
+                       (record-diag! {:effect :diagnose
+                                      :type :diagnose
+                                      :reason :chain-state-http-to-wire-fallback
+                                      :error (:error r)}))
+                     (run-wire! false))
+
+                   :else
+                   (do
+                     (when (:stale-quorum? r)
+                       (record-diag! (:diagnose r)))
+                     (record-fail! (:error r)))))))))]
     (cond
+      (= [:http :wire] (:order plan))
+      (run-http! fallback-url false true)
+
       (= [:http] (:order plan))
       (do
         (when-let [d (:diagnose plan)]
           (record-diag! d))
-        (run-http! fallback-url (not (:explicit-http? plan))))
+        (run-http! fallback-url (not (:explicit-http? plan)) false))
 
       (= :wire (first (:order plan)))
-      (let [id (or (:identity opts) {:pubkey-hex pubkey :privkey-bytes privkey-bytes})]
-        ((:fetch-inband-quorum! io)
-         id bootstrap pubkey privkey-bytes opts
-         (fn [inband-res]
-           (cond
-             (:ok? inband-res)
-             (do
-               (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot inband-res))))
-               (on-done {:ok? true :transport :wire :state @state-atom :quorum-result inband-res}))
-
-             (and (= [:wire :http] (:order plan)) fallback-url)
-             (do
-               (record-diag! (rpc/make-http-fallback-diagnose :chain-state (or (:error inband-res) :wire-failed)))
-               (run-http! fallback-url true))
-
-             (and (not= (:error inband-res) "no-inband-snapshots-returned")
-                  (not= (:error inband-res) "empty-bootstrap-nodes"))
-             (on-done {:ok? false :error (:error inband-res)})
-
-             (:accountz-fetcher opts)
-             (if-let [resp ((:accountz-fetcher opts) bootstrap pubkey opts)]
-               (if (:account resp)
-                 (let [cmd {"cmd" "sync-account"
-                            "balance" (get-in resp [:account :balance] 0)
-                            "spendable" (:spendable resp)
-                            "seq" (get-in resp [:account :seq] 0)
-                            "deps" (vec (get-in resp [:account :deps] []))
-                            "finalized_epoch" (:finalized-epoch resp 0)}
-                       res (light-core/handle-command @state-atom cmd privkey-bytes)]
-                   (reset! state-atom (:state res))
-                   (on-done {:ok? true :state @state-atom :accountz resp}))
-                 (on-done {:ok? false :error "no-account-in-accountz"}))
-               (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
-
-             :else
-             (let [err (or (:error inband-res) "no-inband-snapshots-returned")]
-               (swap! state-atom (fn [st]
-                                   (-> st
-                                       (update-in [:diagnostics :account-sync-inband-failed] (fnil inc 0))
-                                       (update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))))
-               (on-done {:synced false :ok? false :reason err :error err}))))))
+      (run-wire! (= [:wire :http] (:order plan)))
 
       :else
       (do

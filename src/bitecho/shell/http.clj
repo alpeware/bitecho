@@ -1670,7 +1670,11 @@
                              {:ok? false :error (or (:error r) :relay-poll-failed)}))
 
                          :relay-ack
-                         (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-ack :now-ms now-ms)))]
+                         (let [cur-ep (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
+                               srv-ep (or cur-ep (:current-epoch config))
+                               ack-ev (cond-> (assoc p :type :relay-ack :now-ms now-ms)
+                                        (integer? srv-ep) (assoc :current-epoch srv-ep))
+                               r (swap-state-result! relay-atom #(relay/reduce-relay % ack-ev))]
                            (if (:ok? r)
                              {:ok? true :data (:response r)}
                              {:ok? false :error (or (:error r) :relay-ack-failed)}))
@@ -2180,7 +2184,13 @@
                                                        (first (get headers :header/x-bitecho-ack-broadcast-seq))
                                                        0)))
                               (catch Exception _ 0))
-                query-pop? (boolean (some #(contains? query-params %) ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts"]))
+                query-pop? (boolean (some #(contains? query-params %) ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"]))
+                raw-poll-epoch (cond
+                                 (contains? body-json "poll_epoch") (get body-json "poll_epoch")
+                                 (contains? body-json "poll-epoch") (get body-json "poll-epoch")
+                                 (contains? query-params "poll_epoch") (get query-params "poll_epoch")
+                                 (contains? query-params "poll-epoch") (get query-params "poll-epoch")
+                                 :else (first (get headers :header/x-bitecho-poll-epoch)))
                 ts-ms (try (Long/parseLong (str (or (get body-json "timestamp_ms")
                                                     (get body-json "timestamp-ms")
                                                     (get body-json "ts")
@@ -2192,12 +2202,17 @@
                 signature (or (get body-json "signature")
                               (get body-json "sig")
                               (first (get headers :header/x-bitecho-signature)))]
-            (if (and query-pop? (or (str/blank? (str signature)) (str/blank? (str nonce)) (zero? ts-ms)))
+            (if (and query-pop? (or (str/blank? (str signature))
+                                    (str/blank? (str nonce))
+                                    (and (zero? ts-ms) (nil? raw-poll-epoch))))
               (send-response exchange
                              {:response/status 403
                               :response/headers {"Content-Type" "application/json; charset=utf-8"}
                               :response/body (json/write-str {"ok" false "error" "missing-pop-headers" "status" "rejected"})})
               (let [now-ms (System/currentTimeMillis)
+                    cur-ep (when-let [f (:current-epoch-fn config)]
+                             (try (f) (catch Exception _ nil)))
+                    server-ep (or cur-ep (:current-epoch config))
                     ack-event (cond-> {:type :relay-ack
                                        :pubkey pubkey
                                        :ack-seq ack-seq
@@ -2205,11 +2220,13 @@
                                        :nonce nonce
                                        :signature signature
                                        :now-ms now-ms}
+                                (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
+                                (integer? server-ep) (assoc :current-epoch server-ep)
                                 (pos? ack-bseq) (assoc :ack-broadcast-seq ack-bseq))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % ack-event))]
                 (if-not (:ok? r)
                   (send-response exchange
-                                 {:response/status 403
+                                 {:response/status (if (= :poll-epoch-unsynced (:error r)) 503 403)
                                   :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                   :response/body (json/write-str (:response r))})
                   (do

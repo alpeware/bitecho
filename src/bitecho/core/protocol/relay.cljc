@@ -716,6 +716,49 @@
         sig (crypto/sign privkey-bytes (fressian/utf8->bytes s))]
     (if (string? sig) sig (basalt/bytes->hex sig))))
 
+(defn build-poll-auth-fields
+  "Wave 11A pure client helper for `/relay/v1/poll` and `/relay/v1/ack` authentication.
+   - When `:poll-epoch`/`:poll_epoch` is a positive bounded integer AND `:force-v1?` is not true,
+     signs domain-separated `bitecho-relay-poll-v2` and returns `{:auth-version :v2 :sig ... :poll-epoch ep}`.
+   - Otherwise signs legacy v1 wall-clock PoP and strictly OMITS `:poll-epoch` (never emitting 0 or nil)."
+  [privkey-bytes {:keys [pubkey since-seq timestamp-ms nonce force-v1?] :as req}]
+  (let [raw-ep (when-not (true? force-v1?)
+                 (or (:poll-epoch req) (:poll_epoch req)))
+        ep (parse-safe-poll-epoch raw-ep)]
+    (if ep
+      {:auth-version :v2
+       :poll-epoch ep
+       :sig (sign-poll-request-v2 privkey-bytes (assoc req :poll-epoch ep))}
+      {:auth-version :v1
+       :sig (let [s (poll-signing-str pubkey since-seq timestamp-ms nonce)
+                  sig (crypto/sign privkey-bytes (fressian/utf8->bytes s))]
+              (if (string? sig) sig (basalt/bytes->hex sig)))})))
+
+(defn should-fallback-poll-auth-v1?
+  "Wave 11A pure fail-closed N-1 rolling-upgrade fallback predicate for `/relay/v1/poll` & `/relay/v1/ack`.
+   Returns `true` ONLY when an N-1 relay (without `auth_v2: true` and without a v2 `reason`)
+   rejects with HTTP 403 (or statusless parsed JSON `{:ok false}`) `poll-auth-failed` / `poll-skew-exceeded`.
+   Strictly `false` (ZERO downgrade) on HTTP 503 / `poll-epoch-unsynced`, `auth_v2: true`,
+   any `reason`, `poll-replay-rejected`, `poll-rate-limited`, or `invalid-poll-epoch`."
+  [{:keys [status error reason auth-v2? body-str]}]
+  (let [st (when (number? status) (long status))
+        status-ok? (or (nil? st) (= 403 st))
+        err-s (some-> (or (when (keyword? error) (name error))
+                          (when (string? error) error))
+                      str/trim str/lower-case)
+        reason-s (some-> (or (when (keyword? reason) (name reason))
+                             (when (string? reason) reason))
+                         str/trim str/lower-case)
+        body-v2? (boolean (and (string? body-str)
+                               (re-find #"\"auth_v2\"\s*:\s*true" body-str)))
+        v2-server? (boolean (or (true? auth-v2?)
+                                body-v2?
+                                (and (string? reason-s) (not (str/blank? reason-s)))))]
+    (boolean
+     (and status-ok?
+          (not v2-server?)
+          (contains? #{"poll-auth-failed" "poll-skew-exceeded"} err-s)))))
+
 (defn sign-poll-request
   "Signs a poll request using caller's Ed25519 private key. Returns 128-hex lowercase signature.
    When a positive integer `:poll-epoch`/`:poll_epoch` is supplied, automatically signs using
@@ -2006,7 +2049,10 @@
             {:state new-st
              :ok? false
              :error (:error v)
-             :response {"ok" false "error" (name (:error v))}
+             :response (cond-> {"ok" false
+                                "error" (name (:error v))
+                                "auth_v2" true}
+                         (:reason v) (assoc "reason" (name (:reason v))))
              :effects [diag]})
 
           (let [norm-pk (:pubkey v)
@@ -2113,27 +2159,41 @@
         (if-not (:ok? v)
           (let [diag {:effect :diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] (fnil inc 0))
+                           (update :diagnostics update :rejected (fnil inc 0))
                            (cond->
-                            (= :poll-auth-failed (:error v)) (update-in [:diagnostics :auth-failed] (fnil inc 0))
-                            (= :poll-skew-exceeded (:error v)) (update-in [:diagnostics :skew-exceeded] (fnil inc 0))
-                            (= :poll-replay-rejected (:error v)) (update-in [:diagnostics :replay-rejected] (fnil inc 0))
-                            (= :poll-rate-limited (:error v)) (update-in [:diagnostics :rate-limited] (fnil inc 0))))]
+                            (= :poll-auth-failed (:error v)) (update :diagnostics update :auth-failed (fnil inc 0))
+                            (= :poll-skew-exceeded (:error v)) (update :diagnostics update :skew-exceeded (fnil inc 0))
+                            (= :poll-replay-rejected (:error v)) (update :diagnostics update :replay-rejected (fnil inc 0))
+                            (= :poll-rate-limited (:error v)) (update :diagnostics update :rate-limited (fnil inc 0))
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced (fnil inc 0))))]
             {:state new-st
              :ok? false
              :error (:error v)
-             :response {"ok" false "error" (name (:error v))}
+             :response (cond-> {"ok" false
+                                "error" (name (:error v))
+                                "auth_v2" true}
+                         (:reason v) (assoc "reason" (name (:reason v))))
              :effects [diag]})
 
           (let [norm-pk (:pubkey v)
                 nonce (:nonce v)
-                state-with-nonce (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms))
+                v2? (= :v2 (:auth-version v))
+                srv-ep (when v2?
+                         (or (parse-safe-poll-epoch
+                              (or (:current-epoch event) (:current_epoch event)
+                                  (:finalized-epoch event) (get event "current-epoch")
+                                  (:current-epoch state)))
+                             (:nonce-epoch v)))
+                state-with-nonce (if v2?
+                                   (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
+                                   (-> (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms) (:pruned-nonces v))
+                                       (update :diagnostics update :legacy-wallclock-poll-auth (fnil inc 0))))
                 existing-inbox (get-in state [:inboxes norm-pk] [])
                 new-inbox (filterv (fn [e] (> (long (:relay-seq e)) ack-seq)) existing-inbox)
                 pruned-count (- (count existing-inbox) (count new-inbox))
                 new-st (-> state-with-nonce
                            (assoc-in [:inboxes norm-pk] new-inbox)
-                           (update-in [:diagnostics :acked] (fnil inc 0)))]
+                           (update :diagnostics update :acked (fnil inc 0)))]
             {:state new-st
              :ok? true
              :response (cond-> {"ok" true

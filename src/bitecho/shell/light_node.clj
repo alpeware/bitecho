@@ -543,7 +543,7 @@
   [state-or-atom]
   (when state-or-atom
     (let [st (if (instance? clojure.lang.IDeref state-or-atom) @state-or-atom state-or-atom)
-          ep (or (:finalized-epoch st) (:epoch st) 0)]
+          ep (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0)]
       (when (and (integer? ep) (pos? ep))
         (long ep)))))
 
@@ -2574,24 +2574,17 @@
 
 (defn poll-relay-envelopes!
   "Polls the HTTP relay for envelopes addressed to `pubkey` (or broadcast).
-   Generates a proof-of-possession Ed25519 signature over pubkey + ts using `privkey`.
-   `opts`: {:seq-gte :limit :timeout-ms :since-ms :http-client}
-   Returns parsed response map or {:ok false :error ...}."
+   Wave 11A: Signs epoch-bound `poll-v2` (`X-Bitecho-Poll-Epoch`) when synced `:poll-epoch > 0`
+   (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry & Rule 5 counter."
   ([relay-url pubkey privkey]
    (poll-relay-envelopes! relay-url pubkey privkey nil))
   ([relay-url pubkey privkey opts]
    (let [client (or (:http-client opts) (default-http-client))
          base-url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/poll")
          pk-hex (if (bytes? pubkey) (basalt/bytes->hex pubkey) (str pubkey))
-         now-ms (System/currentTimeMillis)
          since-seq (long (or (:since-seq opts) (:seq-gte opts) 0))
          bseq (long (or (:since-broadcast-seq opts) 0))
          wait-ms (or (:timeout-ms opts) (:wait-ms opts))
-         nonce (or (:nonce opts) (basalt/bytes->hex (crypto/random-bytes 16)))
-         sig (relay/sign-poll-request privkey {:pubkey pk-hex
-                                               :since-seq since-seq
-                                               :timestamp-ms now-ms
-                                               :nonce nonce})
          sub-param (when-let [s (:subnets opts)]
                      (if (coll? s) (str/join "," s) (str s)))
          params (cond-> {"pubkey" pk-hex
@@ -2605,87 +2598,149 @@
                                                    "="
                                                    (java.net.URLEncoder/encode (str v) StandardCharsets/UTF_8)))
                                   params))
-         req (cond-> (HttpRequest/newBuilder)
-               true (.uri (URI/create (str base-url "?" q-str)))
-               true (.header "X-Bitecho-Pubkey" pk-hex)
-               true (.header "X-Bitecho-Since-Seq" (str since-seq))
-               true (.header "X-Bitecho-Since-Broadcast-Seq" (str bseq))
-               true (.header "X-Bitecho-Timestamp-Ms" (str now-ms))
-               true (.header "X-Bitecho-Nonce" nonce)
-               true (.header "X-Bitecho-Signature" sig)
-               (some? wait-ms) (.header "X-Bitecho-Wait-Ms" (str wait-ms))
-               sub-param (.header "X-Bitecho-Subnets" sub-param)
-               true (.timeout (Duration/ofMillis (long (+ (or (:timeout-ms opts) 0) 5000))))
-               true (.GET)
-               true (.build))]
-     (try
-       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
-             st (.statusCode resp)]
-         (try
-           (let [parsed (json/read-str (.body resp))]
-             (if (map? parsed)
-               (cond-> parsed
-                 (not (contains? parsed "status")) (assoc "status" st)
-                 (and (not (<= 200 st 299)) (not (contains? parsed "ok"))) (assoc "ok" false))
-               {"ok" (<= 200 st 299) "status" st "body" parsed}))
-           (catch Exception _
-             {"ok" false "error" "invalid-json-response" "status" st})))
-       (catch Exception e
-         {"ok" false "error" (.getMessage e)})))))
+         sa (:state-atom opts)
+         poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when sa (synced-epoch-from-state sa)))
+         send-once
+         (fn [force-v1?]
+           (let [now-ms (System/currentTimeMillis)
+                 nonce (if (and (not force-v1?) (:nonce opts))
+                         (:nonce opts)
+                         (basalt/bytes->hex (crypto/random-bytes 16)))
+                 auth (relay/build-poll-auth-fields
+                       privkey
+                       (cond-> {:pubkey pk-hex
+                                :since-seq since-seq
+                                :timestamp-ms now-ms
+                                :nonce nonce
+                                :force-v1? (boolean force-v1?)}
+                         poll-ep (assoc :poll-epoch poll-ep)))
+                 ep-used (:poll-epoch auth)
+                 req (cond-> (HttpRequest/newBuilder)
+                       true (.uri (URI/create (str base-url "?" q-str)))
+                       true (.header "X-Bitecho-Pubkey" pk-hex)
+                       true (.header "X-Bitecho-Since-Seq" (str since-seq))
+                       true (.header "X-Bitecho-Since-Broadcast-Seq" (str bseq))
+                       true (.header "X-Bitecho-Timestamp-Ms" (str now-ms))
+                       true (.header "X-Bitecho-Nonce" nonce)
+                       true (.header "X-Bitecho-Signature" (:sig auth))
+                       ep-used (.header "X-Bitecho-Poll-Epoch" (str ep-used))
+                       (some? wait-ms) (.header "X-Bitecho-Wait-Ms" (str wait-ms))
+                       sub-param (.header "X-Bitecho-Subnets" sub-param)
+                       true (.timeout (Duration/ofMillis (long (+ (or (:timeout-ms opts) 0) 5000))))
+                       true (.GET)
+                       true (.build))]
+             (try
+               (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
+                     st (.statusCode resp)
+                     parsed (try
+                              (let [p (json/read-str (.body resp))]
+                                (if (map? p)
+                                  (cond-> p
+                                    (not (contains? p "status")) (assoc "status" st)
+                                    (and (not (<= 200 st 299)) (not (contains? p "ok"))) (assoc "ok" false))
+                                  {"ok" (<= 200 st 299) "status" st "body" p}))
+                              (catch Exception _
+                                {"ok" false "error" "invalid-json-response" "status" st}))]
+                 {:res parsed :status st :ep-used ep-used})
+               (catch Exception e
+                 {:res {"ok" false "error" (.getMessage e)} :status nil :ep-used ep-used}))))
+         r0 (send-once false)]
+     (if (and (:ep-used r0)
+              (false? (get (:res r0) "ok"))
+              (relay/should-fallback-poll-auth-v1?
+               {:status (:status r0)
+                :error (get (:res r0) "error")
+                :reason (get (:res r0) "reason")
+                :auth-v2? (boolean (get (:res r0) "auth_v2"))}))
+       (do
+         (when sa
+           (swap! sa core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
+         (:res (send-once true)))
+       (:res r0)))))
 
 (defn ack-relay-envelopes!
-  "Acknowledges envelopes processed up to `up-to-seq` at `relay-url`."
+  "Acknowledges envelopes processed up to `up-to-seq` at `relay-url`.
+   Wave 11A: Signs epoch-bound `poll-v2` (`poll_epoch` / `X-Bitecho-Poll-Epoch`) when synced
+   `:poll-epoch > 0` (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry."
   ([relay-url pubkey privkey up-to-seq]
    (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil))
   ([relay-url pubkey privkey up-to-seq opts]
    (let [client (or (:http-client opts) (default-http-client))
          url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/ack")
          pk-hex (if (bytes? pubkey) (basalt/bytes->hex pubkey) (str pubkey))
-         now-ms (System/currentTimeMillis)
          ack-seq (long (or up-to-seq 0))
          ack-bseq (or (:ack-broadcast-seq opts) (:ack_broadcast_seq opts))
-         nonce (or (:nonce opts) (basalt/bytes->hex (crypto/random-bytes 16)))
-         sig (relay/sign-poll-request privkey {:pubkey pk-hex
-                                               :since-seq ack-seq
-                                               :timestamp-ms now-ms
-                                               :nonce nonce})
-         payload-map (cond-> {"pubkey" pk-hex
-                              "sig" sig
-                              "signature" sig
-                              "ts" now-ms
-                              "timestamp_ms" now-ms
-                              "nonce" nonce
-                              "ack_seq" ack-seq
-                              "up_to_seq" ack-seq}
-                       ack-bseq (assoc "ack_broadcast_seq" (long ack-bseq)
-                                       "ack-broadcast-seq" (long ack-bseq)))
-         payload (json/write-str payload-map)
-         req (cond-> (HttpRequest/newBuilder)
-               true (.uri (URI/create url))
-               true (.header "Content-Type" "application/json")
-               true (.header "X-Bitecho-Pubkey" pk-hex)
-               true (.header "X-Bitecho-Ack-Seq" (str ack-seq))
-               true (.header "X-Bitecho-Timestamp-Ms" (str now-ms))
-               true (.header "X-Bitecho-Nonce" nonce)
-               true (.header "X-Bitecho-Signature" sig)
-               ack-bseq (.header "X-Bitecho-Ack-Broadcast-Seq" (str ack-bseq))
-               true (.timeout (Duration/ofMillis (long (or (:timeout-ms opts) 5000))))
-               true (.POST (HttpRequest$BodyPublishers/ofString payload StandardCharsets/UTF_8))
-               true (.build))]
-     (try
-       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
-             st (.statusCode resp)]
-         (try
-           (let [parsed (json/read-str (.body resp))]
-             (if (map? parsed)
-               (cond-> parsed
-                 (not (contains? parsed "status")) (assoc "status" st)
-                 (and (not (<= 200 st 299)) (not (contains? parsed "ok"))) (assoc "ok" false))
-               {"ok" (<= 200 st 299) "status" st "body" parsed}))
-           (catch Exception _
-             {"ok" false "error" "invalid-json-response" "status" st})))
-       (catch Exception e
-         {"ok" false "error" (.getMessage e)})))))
+         sa (:state-atom opts)
+         poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when sa (synced-epoch-from-state sa)))
+         send-once
+         (fn [force-v1?]
+           (let [now-ms (System/currentTimeMillis)
+                 nonce (if (and (not force-v1?) (:nonce opts))
+                         (:nonce opts)
+                         (basalt/bytes->hex (crypto/random-bytes 16)))
+                 auth (relay/build-poll-auth-fields
+                       privkey
+                       (cond-> {:pubkey pk-hex
+                                :since-seq ack-seq
+                                :timestamp-ms now-ms
+                                :nonce nonce
+                                :force-v1? (boolean force-v1?)}
+                         poll-ep (assoc :poll-epoch poll-ep)))
+                 ep-used (:poll-epoch auth)
+                 sig (:sig auth)
+                 payload-map (cond-> {"pubkey" pk-hex
+                                      "sig" sig
+                                      "signature" sig
+                                      "ts" now-ms
+                                      "timestamp_ms" now-ms
+                                      "nonce" nonce
+                                      "ack_seq" ack-seq
+                                      "up_to_seq" ack-seq}
+                               ep-used (assoc "poll_epoch" ep-used)
+                               ack-bseq (assoc "ack_broadcast_seq" (long ack-bseq)
+                                               "ack-broadcast-seq" (long ack-bseq)))
+                 payload (json/write-str payload-map)
+                 req (cond-> (HttpRequest/newBuilder)
+                       true (.uri (URI/create url))
+                       true (.header "Content-Type" "application/json")
+                       true (.header "X-Bitecho-Pubkey" pk-hex)
+                       true (.header "X-Bitecho-Ack-Seq" (str ack-seq))
+                       true (.header "X-Bitecho-Timestamp-Ms" (str now-ms))
+                       true (.header "X-Bitecho-Nonce" nonce)
+                       true (.header "X-Bitecho-Signature" sig)
+                       ep-used (.header "X-Bitecho-Poll-Epoch" (str ep-used))
+                       ack-bseq (.header "X-Bitecho-Ack-Broadcast-Seq" (str ack-bseq))
+                       true (.timeout (Duration/ofMillis (long (or (:timeout-ms opts) 5000))))
+                       true (.POST (HttpRequest$BodyPublishers/ofString payload StandardCharsets/UTF_8))
+                       true (.build))]
+             (try
+               (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
+                     st (.statusCode resp)
+                     parsed (try
+                              (let [p (json/read-str (.body resp))]
+                                (if (map? p)
+                                  (cond-> p
+                                    (not (contains? p "status")) (assoc "status" st)
+                                    (and (not (<= 200 st 299)) (not (contains? p "ok"))) (assoc "ok" false))
+                                  {"ok" (<= 200 st 299) "status" st "body" p}))
+                              (catch Exception _
+                                {"ok" false "error" "invalid-json-response" "status" st}))]
+                 {:res parsed :status st :ep-used ep-used})
+               (catch Exception e
+                 {:res {"ok" false "error" (.getMessage e)} :status nil :ep-used ep-used}))))
+         r0 (send-once false)]
+     (if (and (:ep-used r0)
+              (false? (get (:res r0) "ok"))
+              (relay/should-fallback-poll-auth-v1?
+               {:status (:status r0)
+                :error (get (:res r0) "error")
+                :reason (get (:res r0) "reason")
+                :auth-v2? (boolean (get (:res r0) "auth_v2"))}))
+       (do
+         (when sa
+           (swap! sa core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
+         (:res (send-once true)))
+       (:res r0)))))
 
 (defn fetch-relay-chain-state!
   "Fetches chain-state and bootstrap info from `relay-url`."
@@ -3572,7 +3627,8 @@
                                               p2p-peers-atom
                                               (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
                                      (let [poll-res (try (poll-relay-envelopes! relay-base-url local-pub privkey-bytes
-                                                                                {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 2000})
+                                                                                (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 2000 :state-atom state-atom}
+                                                                                  (synced-epoch-from-state state-atom) (assoc :poll-epoch (synced-epoch-from-state state-atom))))
                                                          (catch Throwable _ nil))
                                            msgs (or (get poll-res "messages") (get poll-res :messages) [])
                                            bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
@@ -5718,8 +5774,10 @@
                           since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))]
                      (when @daemon-running?
                        (let [subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))
+                             poll-ep (synced-epoch-from-state state-atom)
                              poll-res (try (poll-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
-                                                                  (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 5000}
+                                                                  (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 5000 :state-atom state-atom}
+                                                                    poll-ep (assoc :poll-epoch poll-ep)
                                                                     subnets (assoc :subnets subnets)))
                                            (catch Exception _ nil))
                              {:keys [new-mseq new-bseq had-items?]}
@@ -5736,7 +5794,9 @@
                                :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env {:timeout-ms 5000}))})]
                          (when had-items?
                            (try (ack-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
-                                                      new-mseq {:ack-broadcast-seq new-bseq})
+                                                      new-mseq
+                                                      (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
+                                                        (synced-epoch-from-state state-atom) (assoc :poll-epoch (synced-epoch-from-state state-atom))))
                                 (catch Exception _ nil)))
                          (recur new-mseq new-bseq)))))))
             ctrl-svc (try (start-control-server! state-dir ctx conn-opts)

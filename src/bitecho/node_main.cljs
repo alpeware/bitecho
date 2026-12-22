@@ -311,7 +311,7 @@
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
 
-(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node! handle-ctl-service-node!)
+(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node! handle-ctl-service-node! emit-stderr-diagnose!)
 
 (defn normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
@@ -1087,8 +1087,17 @@
        (do (promise-fn nil nil) nil)
        (js/Promise. promise-fn)))))
 
+(defn- record-node-poll-auth-v1-fallback!
+  [state-atom path]
+  (when state-atom
+    (swap! state-atom core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
+  (emit-stderr-diagnose! {:reason :poll-auth-v1-n1-fallback
+                          :path (str (or path ""))}))
+
 (defn poll-relay-envelopes!
-  "Polls HTTP relay at `relay-url` for envelopes addressed to `pubkey`."
+  "Polls HTTP relay at `relay-url` for envelopes addressed to `pubkey`.
+   Wave 11A: Signs epoch-bound `poll-v2` (`X-Bitecho-Poll-Epoch`) when synced `:poll-epoch > 0`
+   (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry & Rule 5 counter."
   ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil nil))
   ([relay-url pubkey privkey arg]
    (if (fn? arg)
@@ -1097,15 +1106,9 @@
   ([relay-url pubkey privkey opts cb]
    (let [promise-fn
          (fn [resolve _]
-           (let [now-ms (.now js/Date)
-                 pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
+           (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
                  since-seq (long (or (:since-seq opts) (:seq-gte opts) 0))
                  bseq (long (or (:since-broadcast-seq opts) 0))
-                 nonce (or (:nonce opts) (fressian/bytes->hex (crypto/random-bytes 16)))
-                 sig (relay/sign-poll-request privkey {:pubkey pk-hex
-                                                       :since-seq since-seq
-                                                       :timestamp-ms now-ms
-                                                       :nonce nonce})
                  sub-param (when-let [s (:subnets opts)]
                              (if (coll? s) (str/join "," s) (str s)))
                  params (cond-> {"pubkey" pk-hex
@@ -1117,23 +1120,62 @@
                  q-str (str/join "&" (map (fn [[k v]] (str (js/encodeURIComponent (name k)) "=" (js/encodeURIComponent (str v)))) params))
                  base-url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/poll")
                  url (str base-url "?" q-str)
-                 headers (cond-> {"X-Bitecho-Pubkey" pk-hex
-                                  "X-Bitecho-Since-Seq" (str since-seq)
-                                  "X-Bitecho-Since-Broadcast-Seq" (str bseq)
-                                  "X-Bitecho-Timestamp-Ms" (str now-ms)
-                                  "X-Bitecho-Nonce" nonce
-                                  "X-Bitecho-Signature" sig}
-                           (:timeout-ms opts) (assoc "X-Bitecho-Wait-Ms" (str (:timeout-ms opts)))
-                           sub-param (assoc "X-Bitecho-Subnets" sub-param))
+                 sa (:state-atom opts)
+                 poll-ep (or (:poll-epoch opts) (:poll_epoch opts)
+                             (when sa (let [st @sa
+                                            ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
+                                        (when (pos? ep) ep))))
                  done (fn [res]
-                        (if cb (cb res) (resolve res)))]
-             (http-get-json! url headers (+ (or (:timeout-ms opts) 0) 5000) done)))]
+                        (if cb (cb res) (resolve res)))
+                 run-once!
+                 (fn [force-v1? on-res]
+                   (let [now-ms (.now js/Date)
+                         nonce (if (and (not force-v1?) (:nonce opts))
+                                 (:nonce opts)
+                                 (fressian/bytes->hex (crypto/random-bytes 16)))
+                         auth (relay/build-poll-auth-fields
+                               privkey
+                               (cond-> {:pubkey pk-hex
+                                        :since-seq since-seq
+                                        :timestamp-ms now-ms
+                                        :nonce nonce
+                                        :force-v1? (boolean force-v1?)}
+                                 poll-ep (assoc :poll-epoch poll-ep)))
+                         ep-used (:poll-epoch auth)
+                         headers (cond-> {"X-Bitecho-Pubkey" pk-hex
+                                          "X-Bitecho-Since-Seq" (str since-seq)
+                                          "X-Bitecho-Since-Broadcast-Seq" (str bseq)
+                                          "X-Bitecho-Timestamp-Ms" (str now-ms)
+                                          "X-Bitecho-Nonce" nonce
+                                          "X-Bitecho-Signature" (:sig auth)}
+                                   ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
+                                   (:timeout-ms opts) (assoc "X-Bitecho-Wait-Ms" (str (:timeout-ms opts)))
+                                   sub-param (assoc "X-Bitecho-Subnets" sub-param))]
+                     (http-get-json! url headers (+ (or (:timeout-ms opts) 0) 5000)
+                                     (fn [res] (on-res res ep-used)))))]
+             (run-once!
+              false
+              (fn [res ep-used]
+                (if (and ep-used
+                         (map? res)
+                         (false? (or (:ok res) (get res "ok")))
+                         (relay/should-fallback-poll-auth-v1?
+                          {:status (or (:status res) (get res "status"))
+                           :error (or (:error res) (get res "error"))
+                           :reason (or (:reason res) (get res "reason"))
+                           :auth-v2? (boolean (or (:auth_v2 res) (get res "auth_v2")))}))
+                  (do
+                    (record-node-poll-auth-v1-fallback! sa "/relay/v1/poll")
+                    (run-once! true (fn [res2 _] (done res2))))
+                  (done res))))))]
      (if (fn? cb)
        (do (promise-fn nil nil) nil)
        (js/Promise. promise-fn)))))
 
 (defn ack-relay-envelopes!
-  "Acknowledges envelopes processed up to `up-to-seq` at `relay-url`."
+  "Acknowledges envelopes processed up to `up-to-seq` at `relay-url`.
+   Wave 11A: Signs epoch-bound `poll-v2` (`poll_epoch` / `X-Bitecho-Poll-Epoch`) when synced
+   `:poll-epoch > 0` (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry."
   ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil nil))
   ([relay-url pubkey privkey up-to-seq arg]
    (if (fn? arg)
@@ -1142,38 +1184,73 @@
   ([relay-url pubkey privkey up-to-seq opts cb]
    (let [promise-fn
          (fn [resolve _]
-           (let [now-ms (.now js/Date)
-                 pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
+           (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
                  ack-seq (long (or up-to-seq 0))
                  ack-bseq (or (:ack-broadcast-seq opts) (:ack_broadcast_seq opts))
-                 nonce (or (:nonce opts) (fressian/bytes->hex (crypto/random-bytes 16)))
-                 sig (relay/sign-poll-request privkey {:pubkey pk-hex
-                                                       :since-seq ack-seq
-                                                       :timestamp-ms now-ms
-                                                       :nonce nonce})
                  url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/ack")
-                 payload-map (cond-> {"pubkey" pk-hex
-                                      "sig" sig
-                                      "signature" sig
-                                      "ts" now-ms
-                                      "timestamp_ms" now-ms
-                                      "nonce" nonce
-                                      "ack_seq" ack-seq
-                                      "up_to_seq" ack-seq}
-                               ack-bseq (assoc "ack_broadcast_seq" (long ack-bseq)
-                                               "ack-broadcast-seq" (long ack-bseq)))
-                 payload (js/JSON.stringify (clj->js payload-map))
-                 headers (cond-> {"X-Bitecho-Pubkey" pk-hex
-                                  "X-Bitecho-Ack-Seq" (str ack-seq)
-                                  "X-Bitecho-Timestamp-Ms" (str now-ms)
-                                  "X-Bitecho-Nonce" nonce
-                                  "X-Bitecho-Signature" sig}
-                           ack-bseq (assoc "X-Bitecho-Ack-Broadcast-Seq" (str ack-bseq)))
-                 done (fn [res-str]
+                 sa (:state-atom opts)
+                 poll-ep (or (:poll-epoch opts) (:poll_epoch opts)
+                             (when sa (let [st @sa
+                                            ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
+                                        (when (pos? ep) ep))))
+                 done (fn [res]
+                        (if cb (cb res) (resolve res)))
+                 run-once!
+                 (fn [force-v1? on-res]
+                   (let [now-ms (.now js/Date)
+                         nonce (if (and (not force-v1?) (:nonce opts))
+                                 (:nonce opts)
+                                 (fressian/bytes->hex (crypto/random-bytes 16)))
+                         auth (relay/build-poll-auth-fields
+                               privkey
+                               (cond-> {:pubkey pk-hex
+                                        :since-seq ack-seq
+                                        :timestamp-ms now-ms
+                                        :nonce nonce
+                                        :force-v1? (boolean force-v1?)}
+                                 poll-ep (assoc :poll-epoch poll-ep)))
+                         ep-used (:poll-epoch auth)
+                         sig (:sig auth)
+                         payload-map (cond-> {"pubkey" pk-hex
+                                              "sig" sig
+                                              "signature" sig
+                                              "ts" now-ms
+                                              "timestamp_ms" now-ms
+                                              "nonce" nonce
+                                              "ack_seq" ack-seq
+                                              "up_to_seq" ack-seq}
+                                       ep-used (assoc "poll_epoch" ep-used)
+                                       ack-bseq (assoc "ack_broadcast_seq" (long ack-bseq)
+                                                       "ack-broadcast-seq" (long ack-bseq)))
+                         payload (js/JSON.stringify (clj->js payload-map))
+                         headers (cond-> {"X-Bitecho-Pubkey" pk-hex
+                                          "X-Bitecho-Ack-Seq" (str ack-seq)
+                                          "X-Bitecho-Timestamp-Ms" (str now-ms)
+                                          "X-Bitecho-Nonce" nonce
+                                          "X-Bitecho-Signature" sig}
+                                   ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
+                                   ack-bseq (assoc "X-Bitecho-Ack-Broadcast-Seq" (str ack-bseq)))]
+                     (http-post-json!
+                      url payload headers (or (:timeout-ms opts) 5000)
+                      (fn [res-str]
                         (let [parsed (when res-str (read-json-str res-str))
                               res (or parsed {:ok false :error "network-or-timeout"})]
-                          (if cb (cb res) (resolve res))))]
-             (http-post-json! url payload headers (or (:timeout-ms opts) 5000) done)))]
+                          (on-res res ep-used))))))]
+             (run-once!
+              false
+              (fn [res ep-used]
+                (if (and ep-used
+                         (map? res)
+                         (false? (or (:ok res) (get res "ok")))
+                         (relay/should-fallback-poll-auth-v1?
+                          {:status (or (:status res) (get res "status"))
+                           :error (or (:error res) (get res "error"))
+                           :reason (or (:reason res) (get res "reason"))
+                           :auth-v2? (boolean (or (:auth_v2 res) (get res "auth_v2")))}))
+                  (do
+                    (record-node-poll-auth-v1-fallback! sa "/relay/v1/ack")
+                    (run-once! true (fn [res2 _] (done res2))))
+                  (done res))))))]
      (if (fn? cb)
        (do (promise-fn nil nil) nil)
        (js/Promise. promise-fn)))))
@@ -2094,7 +2171,7 @@
   [state-or-atom]
   (when state-or-atom
     (let [st (if (satisfies? IDeref state-or-atom) @state-or-atom state-or-atom)
-          ep (or (:finalized-epoch st) (:epoch st) 0)]
+          ep (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0)]
       (when (and (integer? ep) (pos? ep))
         (long ep)))))
 
@@ -4936,7 +5013,8 @@
                                  (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
                         (poll-relay-envelopes!
                          active-url local-pub privkey-bytes
-                         {:since-seq @since-mseq :since-broadcast-seq @since-bseq :timeout-ms 1500}
+                         (cond-> {:since-seq @since-mseq :since-broadcast-seq @since-bseq :timeout-ms 1500 :state-atom state-atom}
+                           (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom)))
                          (fn [poll-res]
                            (when (and (not @on-close-fired?)
                                       p2p-peers-atom
@@ -4957,7 +5035,9 @@
                 (reset! poll-timer (js/setTimeout poll-loop! 100))
                 (on-result true)))]
         (poll-relay-envelopes!
-         initial-url local-pub privkey-bytes {:since-seq 0 :timeout-ms 0}
+         initial-url local-pub privkey-bytes
+         (cond-> {:since-seq 0 :timeout-ms 0 :state-atom state-atom}
+           (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom)))
          (fn [probe-res]
            (if (probe-ok? probe-res)
              (start-https! initial-url)
@@ -4965,7 +5045,9 @@
                (if (and (not= initial-url loopback-fb)
                         (not (contains? #{"127.0.0.1" "localhost" "::1"} (str/lower-case (str host)))))
                  (poll-relay-envelopes!
-                  loopback-fb local-pub privkey-bytes {:since-seq 0 :timeout-ms 0}
+                  loopback-fb local-pub privkey-bytes
+                  (cond-> {:since-seq 0 :timeout-ms 0 :state-atom state-atom}
+                    (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom)))
                   (fn [fb-res] (if (probe-ok? fb-res) (start-https! loopback-fb) (on-result false))))
                  (on-result false))))))))
     :dial-datachannel-leg!
@@ -9029,10 +9111,12 @@
                               poll-tick!
                               (fn poll-tick! []
                                 (when (cas! polling? false true)
-                                  (let [subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))]
+                                  (let [subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))
+                                        poll-ep (node-synced-epoch state-atom)]
                                     (poll-relay-envelopes!
                                      effective-relay-url (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
-                                     (cond-> {:since-seq @since-mseq :since-broadcast-seq @since-bseq :timeout-ms 2000}
+                                     (cond-> {:since-seq @since-mseq :since-broadcast-seq @since-bseq :timeout-ms 2000 :state-atom state-atom}
+                                       poll-ep (assoc :poll-epoch poll-ep)
                                        subnets (assoc :subnets subnets))
                                      (fn [poll-res]
                                        (try
@@ -9080,8 +9164,11 @@
                                            (reset! since-mseq new-mseq)
                                            (reset! since-bseq new-bseq)
                                            (when had-items?
-                                             (ack-relay-envelopes! effective-relay-url (or (:pubkey-hex identity) (:pubkey identity))
-                                                                   (:privkey-bytes identity) new-mseq {:ack-broadcast-seq new-bseq})))
+                                             (let [ack-ep (node-synced-epoch state-atom)]
+                                               (ack-relay-envelopes! effective-relay-url (or (:pubkey-hex identity) (:pubkey identity))
+                                                                     (:privkey-bytes identity) new-mseq
+                                                                     (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
+                                                                       ack-ep (assoc :poll-epoch ack-ep))))))
                                          (finally (reset! polling? false))))))))]
                           (poll-tick!)
                           (js/setInterval poll-tick! 1000)))
