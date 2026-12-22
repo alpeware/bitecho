@@ -42,6 +42,7 @@
             [bitecho.bip057-phase3-dormant-enablement-test]
             [bitecho.bip057-phase3-native-datalog-pilot-test]
             [bitecho.bip057-pre-gate-test]
+            [bitecho.bip059-phase-a-hygiene-test]
             [bitecho.bip059-s0-safety-and-metrics-test]
             [bitecho.bip059-s1-step-effect-algebra-test]
             [bitecho.bip059-s2-trust-grant-test]

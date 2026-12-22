@@ -2356,6 +2356,7 @@
    state (`Rule 4`) shared across Node.js, JVM, and Browser light & full nodes."
   [{:keys [node-id artifact-role current-version current-cid trusted-deploy-authorities
            trusted-deploy-authority-algs pinned-version proxy-url pointer-url crl-url relay-origins force-http?
+           prefer-manifest-first?
            max-retries-per-relay backoff-base-ms backoff-max-ms range-chunk-bytes
            poll-interval-ms last-applied-seq active-config-seq quarantined-cids
            require-pqc-identity? enforce-deploy-quorum? deploy-channel
@@ -2396,6 +2397,7 @@
                               (vec relay-origins)
                               default-update-relay-origins)
              :force-http? (boolean force-http?)
+             :prefer-manifest-first? (boolean prefer-manifest-first?)
              :http-fallback (init-http-fallback-state {:max-retries-per-relay max-retries-per-relay
                                                        :backoff-base-ms backoff-base-ms
                                                        :backoff-max-ms backoff-max-ms
@@ -2652,10 +2654,48 @@
                        :generation cur-gen}]
         [st1 (conj (vec extra-diags) diag-fo fetch-eff)])
       (let [man-cid (:manifest-cid pending)]
-        (if (and (contains? #{:fetching-https :fetching-https-range} (:phase state))
-                 (not (:fetching-manifest-blob? pending))
-                 (not (:manifest-fallback-attempted? pending))
-                 (valid-cid-64? man-cid))
+        (cond
+          ;; If manifest-first was attempted and 404'd across all relays, fall back cleanly to raw target-cid once!
+          (and (contains? #{:fetching-https :fetching-https-range} (:phase state))
+               (true? (:fetching-manifest-blob? pending))
+               (true? (:manifest-preferred? pending))
+               (not (:raw-fallback-attempted? pending))
+               (valid-cid-64? target-cid))
+          (let [next-gen (inc cur-gen)
+                raw-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)
+                fb-raw (assoc (reset-http-fallback state raw-urls) :attempt 1)
+                diag-raw {:effect :diagnose
+                          :type :diagnose
+                          :reason :light-update-manifest-raw-fallback
+                          :manifest-cid man-cid
+                          :target-cid target-cid
+                          :cause cause
+                          :generation next-gen}
+                st1 (-> state
+                        (assoc :phase :fetching-https
+                               :generation next-gen
+                               :http-fallback fb-raw
+                               :pending-update (assoc pending
+                                                      :fetching-manifest-blob? false
+                                                      :manifest-fallback-attempted? true
+                                                      :raw-fallback-attempted? true)
+                               :manifest-assembly nil
+                               :last-error cause)
+                        (record-light-diag :light-update-manifest-raw-fallback))
+                fetch-eff {:effect :fetch-bundle-blob
+                           :cid target-cid
+                           :url (first raw-urls)
+                           :attempt 1
+                           :range nil
+                           :target-version target-ver
+                           :proxy-url (:proxy-url state)
+                           :generation next-gen}]
+            [st1 (conj (vec extra-diags) diag-raw fetch-eff)])
+
+          (and (contains? #{:fetching-https :fetching-https-range} (:phase state))
+               (not (:fetching-manifest-blob? pending))
+               (not (:manifest-fallback-attempted? pending))
+               (valid-cid-64? man-cid))
           (let [next-gen (inc cur-gen)
                 man-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) man-cid)
                 fb-man (assoc (reset-http-fallback state man-urls) :attempt 1)
@@ -2685,6 +2725,8 @@
                            :proxy-url (:proxy-url state)
                            :generation next-gen}]
             [st1 (conj (vec extra-diags) diag-man fetch-eff)])
+
+          :else
           (let [diag-fail {:effect :diagnose
                            :type :diagnose
                            :reason :light-update-blob-fetch-failed
@@ -2850,20 +2892,28 @@
                                         (let [next-gen (inc cur-gen)
                                               ptr-url (or (:pointer-url event) (:pointer-url state))
                                               manifest-cid (resolve-bundle-manifest-cid ptr (:artifact-role state))
-                                              urls (build-blob-fetch-urls ptr-url (:relay-origins state) target-cid)
+                                              prefer-man? (and (not mesh-connected?)
+                                                               (true? (:prefer-manifest-first? state))
+                                                               (valid-cid-64? manifest-cid)
+                                                               (not= manifest-cid target-cid))
+                                              init-cid (if prefer-man? manifest-cid target-cid)
+                                              urls (build-blob-fetch-urls ptr-url (:relay-origins state) init-cid)
                                               fb0 (cond-> (reset-http-fallback state urls)
                                                     (not mesh-connected?) (assoc :attempt 1))
-                                              st1 (assoc state
-                                                         :phase next-phase
-                                                         :generation next-gen
-                                                         :http-fallback fb0
-                                                         :manifest-assembly nil
-                                                         :pending-update (cond-> {:pointer ptr
-                                                                                  :target-version target-ver
-                                                                                  :target-cid target-cid
-                                                                                  :size-bytes size-bytes}
-                                                                           (some? effective-seq) (assoc :pointer-seq effective-seq)
-                                                                           (some? manifest-cid) (assoc :manifest-cid manifest-cid)))
+                                              st1 (cond-> (assoc state
+                                                                 :phase next-phase
+                                                                 :generation next-gen
+                                                                 :http-fallback fb0
+                                                                 :manifest-assembly nil
+                                                                 :pending-update (cond-> {:pointer ptr
+                                                                                          :target-version target-ver
+                                                                                          :target-cid target-cid
+                                                                                          :size-bytes size-bytes}
+                                                                                   (some? effective-seq) (assoc :pointer-seq effective-seq)
+                                                                                   (some? manifest-cid) (assoc :manifest-cid manifest-cid)
+                                                                                   prefer-man? (assoc :fetching-manifest-blob? true
+                                                                                                      :manifest-preferred? true)))
+                                                    prefer-man? (record-light-diag :light-update-manifest-preferred))
                                               [st2 obs-eff] (light-update-obs-record
                                                              st1 ep :seen
                                                              (cond-> {:target-version target-ver
@@ -2871,6 +2921,13 @@
                                                                       :fetch-mode (if mesh-connected? :mesh :https)
                                                                       :proxy-url (:proxy-url state)}
                                                                (some? effective-seq) (assoc :pointer-seq effective-seq)))
+                                              pref-diag (when prefer-man?
+                                                          {:effect :diagnose
+                                                           :type :diagnose
+                                                           :reason :light-update-manifest-preferred
+                                                           :manifest-cid manifest-cid
+                                                           :target-cid target-cid
+                                                           :generation next-gen})
                                               fetch-eff (if mesh-connected?
                                                           (cond-> {:effect :fetch-bundle-mesh-chunks
                                                                    :cid target-cid
@@ -2882,7 +2939,7 @@
                                                                    :generation next-gen}
                                                             (some? effective-seq) (assoc :pointer-seq effective-seq))
                                                           (cond-> {:effect :fetch-bundle-blob
-                                                                   :cid target-cid
+                                                                   :cid init-cid
                                                                    :url (first urls)
                                                                    :attempt 1
                                                                    :range nil
@@ -2890,7 +2947,8 @@
                                                                    :proxy-url (:proxy-url state)
                                                                    :generation next-gen}
                                                             (some? effective-seq) (assoc :pointer-seq effective-seq)))]
-                                          [st2 [fetch-eff obs-eff]]))]
+                                          [st2 (cond-> [fetch-eff obs-eff]
+                                                 pref-diag (conj pref-diag))]))]
                     (if has-seq?
                       ;; Ratified RELEASE.md §5 monotonic :pointer/seq gate
                       (let [ptr-seq (long ptr-seq-raw)]
@@ -2986,34 +3044,51 @@
           (wrong-phase-result state :mesh-fetch-failed cur-gen)
           (let [pending (:pending-update state)
                 target-cid (:target-cid pending)
+                man-cid (:manifest-cid pending)
+                prefer-man? (and (true? (:prefer-manifest-first? state))
+                                 (valid-cid-64? man-cid)
+                                 (not= man-cid target-cid))
+                init-cid (if prefer-man? man-cid target-cid)
                 target-ver (:target-version pending)
                 cause (or (:reason event) :mesh-fetch-failed)
                 next-gen (inc cur-gen)
-                urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)
+                urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) init-cid)
                 fb0 (assoc (reset-http-fallback state urls) :attempt 1)
                 diag {:effect :diagnose
                       :type :diagnose
                       :reason :auto-update-mesh-fallback
                       :cause cause
-                      :cid target-cid
+                      :cid init-cid
                       :generation next-gen}
-                st1 (-> state
-                        (assoc :phase :fetching-https
-                               :generation next-gen
-                               :http-fallback fb0
-                               :last-error cause)
-                        (record-light-diag :auto-update-mesh-fallback))
-                [st2 obs-eff] (light-update-obs-record st1 ep :mesh-fallback {:cause cause :cid target-cid})]
-            [st2 [diag
-                  {:effect :fetch-bundle-blob
-                   :cid target-cid
-                   :url (first urls)
-                   :attempt 1
-                   :range nil
-                   :target-version target-ver
-                   :proxy-url (:proxy-url state)
-                   :generation next-gen}
-                  obs-eff]]))
+                pref-diag (when prefer-man?
+                            {:effect :diagnose
+                             :type :diagnose
+                             :reason :light-update-manifest-preferred
+                             :manifest-cid man-cid
+                             :target-cid target-cid
+                             :generation next-gen})
+                st1 (cond-> (-> state
+                                (assoc :phase :fetching-https
+                                       :generation next-gen
+                                       :http-fallback fb0
+                                       :last-error cause)
+                                (record-light-diag :auto-update-mesh-fallback))
+                      prefer-man? (-> (assoc :pending-update (assoc pending
+                                                                    :fetching-manifest-blob? true
+                                                                    :manifest-preferred? true))
+                                      (record-light-diag :light-update-manifest-preferred)))
+                [st2 obs-eff] (light-update-obs-record st1 ep :mesh-fallback {:cause cause :cid init-cid})]
+            [st2 (cond-> [diag
+                          {:effect :fetch-bundle-blob
+                           :cid init-cid
+                           :url (first urls)
+                           :attempt 1
+                           :range nil
+                           :target-version target-ver
+                           :proxy-url (:proxy-url state)
+                           :generation next-gen}
+                          obs-eff]
+                   pref-diag (conj pref-diag))]))
 
         :blob-fetch-failed
         (if-not (contains? #{:fetching-https :fetching-https-range :fetching-manifest-chunks} (:phase state))

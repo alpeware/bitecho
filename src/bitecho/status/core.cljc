@@ -572,55 +572,70 @@
                                    (safe-map-get st "kem_keys")
                                    (safe-map-get rctx :kem-keys)
                                    (safe-map-get rctx "kem_keys"))]
-                   (sb/kem-keys->wire-map rk))]
+                   (sb/kem-keys->wire-map rk))
+        raw-bin-sha (or (safe-map-get rctx :binary-sha256)
+                        (safe-map-get rctx "binary_sha256")
+                        (safe-map-get st :binary-sha256)
+                        (safe-map-get st "binary_sha256"))
+        norm-bin-sha (when (and (string? raw-bin-sha)
+                                (re-matches #"(?i)[0-9a-f]{64}" (str/trim raw-bin-sha)))
+                       (str/lower-case (str/trim raw-bin-sha)))
+        raw-commit (or (safe-map-get rctx :build-commit)
+                       (safe-map-get rctx "build_commit")
+                       (safe-map-get st :build-commit)
+                       (safe-map-get st "build_commit"))
+        norm-commit (when (and (string? raw-commit) (not (str/blank? raw-commit)))
+                      (str/trim raw-commit))]
     (cond-> (merge
-             {"ok" true
-              "schema_version" status-schema-version
-              "version" ver
-              "runtime" runtime-str
-              "pubkey" (safe-map-get st :pubkey)
-              "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
-              "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
-              "connected" connected?
-              "transport_healthy" transport-healthy?
-              "phase" phase-str
-              "generation" eff-gen
-              "finalized_epoch" fin-ep
-              "peers" {"open_count" (max 0 open-count)
-                       "p2p_open_count" (max 0 open-count)
-                       "session_open_count" (max 0 session-open-count)
-                       "open" open-peers
-                       "dialing" dialing-peers
-                       "closed" closed-peers
-                       "relay_fallback_active" relay-fallback?
-                       "degraded" degraded?}
-              "auto_update" (normalize-auto-update-wire st rctx)
-              "sessions" sessions-summary
-              "sessions_detail" sessions-detail
-              "petnames_count" (count petnames-sorted)
-              "security_flags" (normalize-security-flags st rctx)
-              "kem_keys" wire-kem
-              "sync" sync-wire
-              "instance_lock" lock-wire
-              "delivery_telemetry" delivery-telemetry-resp
-              "diagnostics" diagnostics
+             (cond-> {"ok" true
+                      "schema_version" status-schema-version
+                      "version" ver
+                      "runtime" runtime-str
+                      "pubkey" (safe-map-get st :pubkey)
+                      "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
+                      "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
+                      "connected" connected?
+                      "transport_healthy" transport-healthy?
+                      "phase" phase-str
+                      "generation" eff-gen
+                      "finalized_epoch" fin-ep
+                      "peers" {"open_count" (max 0 open-count)
+                               "p2p_open_count" (max 0 open-count)
+                               "session_open_count" (max 0 session-open-count)
+                               "open" open-peers
+                               "dialing" dialing-peers
+                               "closed" closed-peers
+                               "relay_fallback_active" relay-fallback?
+                               "degraded" degraded?}
+                      "auto_update" (normalize-auto-update-wire st rctx)
+                      "sessions" sessions-summary
+                      "sessions_detail" sessions-detail
+                      "petnames_count" (count petnames-sorted)
+                      "security_flags" (normalize-security-flags st rctx)
+                      "kem_keys" wire-kem
+                      "sync" sync-wire
+                      "instance_lock" lock-wire
+                      "delivery_telemetry" delivery-telemetry-resp
+                      "diagnostics" diagnostics
               ;; Backwards-compatible top-level mirrors retained for existing scripts/tools:
-              "connection_error" conn-err
-              "stalled" (get sync-wire "stalled")
-              "stall_duration_ms" (get sync-wire "stall_duration_ms")
-              "finalized_epoch_stalled_count" (get sync-wire "stalled_count")
-              "auto_sync_last_error" (get sync-wire "last_error")
-              "mesh_open_peers" (max 0 open-count)
-              "relay_fallback_active" relay-fallback?
-              "epoch" epoch
-              "balance" balance
-              "spendable" spendable
-              "unread_events" (count (or (safe-map-get st :event-queue) []))
-              "inbox_count" (count inbox-items)
-              "petnames" petnames-sorted
-              "wire_protocol" wire-proto
-              "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
-              "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}
+                      "connection_error" conn-err
+                      "stalled" (get sync-wire "stalled")
+                      "stall_duration_ms" (get sync-wire "stall_duration_ms")
+                      "finalized_epoch_stalled_count" (get sync-wire "stalled_count")
+                      "auto_sync_last_error" (get sync-wire "last_error")
+                      "mesh_open_peers" (max 0 open-count)
+                      "relay_fallback_active" relay-fallback?
+                      "epoch" epoch
+                      "balance" balance
+                      "spendable" spendable
+                      "unread_events" (count (or (safe-map-get st :event-queue) []))
+                      "inbox_count" (count inbox-items)
+                      "petnames" petnames-sorted
+                      "wire_protocol" wire-proto
+                      "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
+                      "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}
+               norm-bin-sha (assoc "binary_sha256" norm-bin-sha)
+               norm-commit (assoc "build_commit" norm-commit))
              (when-let [raw-mem (or (safe-map-get rctx :memory) (safe-map-get st :memory))]
                {"memory" (if (map? raw-mem)
                            (let [nn-m (fn [& ks]

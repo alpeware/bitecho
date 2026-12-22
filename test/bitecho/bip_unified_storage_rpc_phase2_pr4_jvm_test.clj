@@ -16,6 +16,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as jvm-http]
             [bitecho.shell.infra :as shell-infra]
@@ -96,13 +97,23 @@
           cid (crypto/sha256-hex chunk)
           unpaid-req (rpc/make-rpc-req "pr4-enf-unpaid" :blob-put-chunk {:cid cid :bytes chunk})
           unpaid-env (fressian/encode-wire (core-mesh/wrap-agent-event unpaid-req (:pubkey-hex agent) (:privkey-bytes agent)))
+          paid-dac (spend-dac/issue-spend-dac
+                    (:pubkey-hex agent)
+                    (:privkey-bytes agent)
+                    {:dac-id "dac-pr4-enf-1"
+                     :holder (:pubkey-hex agent)
+                     :cap 100
+                     :issued-epoch 10
+                     :expiry-epoch 500
+                     :allowed-ops spend-dac/default-faucet-allowed-ops})
           paid-req (assoc (rpc/make-rpc-req "pr4-enf-paid" :blob-put-chunk {:cid cid :bytes chunk})
-                          :voucher {:cap 100 :spent 0})
+                          :voucher (assoc paid-dac :seq 1 :nonce "pr4-enf-paid"))
           paid-env (fressian/encode-wire (core-mesh/wrap-agent-event paid-req (:pubkey-hex agent) (:privkey-bytes agent)))
           st-req (rpc/make-rpc-req "pr4-st-enf" :statusz {})
           st-env (fressian/encode-wire (core-mesh/wrap-agent-event st-req (:pubkey-hex agent) (:privkey-bytes agent)))
           cfg {:storage-metering-atom meter-atom
                :voucher-ledger-atom voucher-atom
+               :trusted-dac-anchors #{(:pubkey-hex agent)}
                :storage-rpc-enforce? true
                :storage-metering-policy {:write-ech-per-kib 5}}]
       (with-redefs [shell-infra/submit-event! (fn [_ _] {:ok? true})]

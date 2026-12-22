@@ -1859,7 +1859,7 @@
         (* 365 24 3600 1000)
         (+ 5000 (max 0 (long (or raw-timeout 30000)))))
 
-      (contains? #{"put" "artifact-put"} subverb)
+      (contains? #{"put" "artifact-put" "get" "artifact-get"} subverb)
       (if (some? explicit-ms)
         (max 60000 (+ 1000 explicit-ms))
         60000)

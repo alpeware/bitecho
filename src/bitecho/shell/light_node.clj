@@ -461,6 +461,25 @@
             (event-out ev))))
       os-fd)))
 
+(def ^:private process-binary-sha256
+  "BIP-059 Phase A Hygiene (Prism 145): Cached SHA-256 of the running JVM uberjar file
+   computed once on first `ctl status` call (0 atoms, 0 per-request disk I/O)."
+  (delay
+    (try
+      (when-let [loc (some-> (class (fn [])) .getProtectionDomain .getCodeSource .getLocation)]
+        (let [f (io/file (.toURI loc))]
+          (when (and (.exists f) (.isFile f))
+            (let [md (java.security.MessageDigest/getInstance "SHA-256")
+                  buf (byte-array 65536)]
+              (with-open [in (io/input-stream f)]
+                (loop []
+                  (let [n (.read in buf)]
+                    (when (pos? n)
+                      (.update md buf 0 n)
+                      (recur)))))
+              (basalt/bytes->hex (.digest md))))))
+      (catch Exception _ nil))))
+
 (defn build-light-runtime-ctx
   "BIP-025 F3 / BIP-026 S6.1: Projects live `jvm-light-runtime-atom` `:telemetry` into
    `runtime-ctx` for `status-core/render-status` (`bitecho.status/v1`), including live host usable disk bytes
@@ -494,7 +513,8 @@
                             :pending_rpc_count (long (or (:pending-rpc-count tm) 0))}}
       os-fd (assoc :os (cond-> os-fd
                          (map? (get-in tm [:os-threshold-state :active]))
-                         (assoc :thresholds (get-in tm [:os-threshold-state :active])))))))
+                         (assoc :thresholds (get-in tm [:os-threshold-state :active]))))
+      @process-binary-sha256 (assoc :binary-sha256 @process-binary-sha256))))
 
 (declare write-cache-blob!)
 
@@ -5545,6 +5565,7 @@
                                       :poll-interval-ms (:auto-update-interval-ms opts)
                                       :pinned-version (:pin-version opts)
                                       :force-http? (boolean (:auto-update-force-http? opts))
+                                      :prefer-manifest-first? true
                                       :mesh-connected-fn (fn [] (fn? (:send-fn @conn-atom)))
                                       :mesh-chunk-fetch-fn (fn [cid eff] (fetch-mesh-chunks-jvm! conn-atom identity cid eff))
                                       :state-dir state-dir

@@ -886,7 +886,7 @@
                     :policy pol})
             prop-ovf (tc/quick-check
                       25
-                      (prop/for-all [amt (gen/choose (- max-i 50) max-i)
+                      (prop/for-all [amt (gen/fmap #(- max-i %) (gen/choose 0 50))
                                      sp (gen/choose 1 50)]
                                     (let [g (assoc g-max :grant/budget {:kind :cap-ech :cap max-i :spent sp})
                                           g-signed (grant/sign-grant (:private issuer) g)

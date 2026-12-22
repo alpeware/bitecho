@@ -1699,6 +1699,16 @@
             (event-out ev))))
       os-fd)))
 
+(def ^:private process-binary-sha256
+  "BIP-059 Phase A Hygiene (Prism 145): Cached SHA-256 of the running Node.js bundle (`process.argv[1]`)
+   computed once at first `ctl status` call (0 atoms, 0 per-request disk I/O)."
+  (delay
+    (try
+      (let [entry (aget (.-argv js/process) 1)]
+        (when (and (string? entry) (not (str/blank? entry)) (.existsSync node-fs entry))
+          (.digest (.update (.createHash node-crypto "sha256") (.readFileSync node-fs entry)) "hex")))
+      (catch :default _ nil))))
+
 (defn build-light-runtime-ctx
   "BIP-025 §5.3 (F3) / BIP-026 S6.1 (B11) / BIP-028 Phase 4: Builds the live `:storage`,
    `:latency`, `:memory`, and `:off-heap-attribution` runtime-ctx map for
@@ -1828,7 +1838,9 @@
                     (map? (get-in t [:os-threshold-state :active]))
                     (assoc :thresholds (get-in t [:os-threshold-state :active]))))
        (map? (:auto-update t))
-       (assoc :auto-update (:auto-update t))))))
+       (assoc :auto-update (:auto-update t))
+       @process-binary-sha256
+       (assoc :binary-sha256 @process-binary-sha256)))))
 
 (declare dispatch-light-writer-effects!)
 
@@ -6902,6 +6914,7 @@
                                       :current-cid current-cid
                                       :pointer-url pointer-url
                                       :force-http? (boolean (:auto-update-force-http? opts))
+                                      :prefer-manifest-first? true
                                       :trusted-deploy-authorities trusted-auths
                                       :pinned-version (:pin-version opts)
                                       :proxy-url proxy-url

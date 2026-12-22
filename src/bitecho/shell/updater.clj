@@ -260,7 +260,7 @@
    Persists applied CRL/floor policy atomically to `<state-dir>/updater-policy.edn` across restarts.
    Returns a zero-arg stop function, or nil when `pointer-url` is blank."
   [{:keys [node-id pointer-url crl-url state-dir poll-interval-ms current-version pinned-version
-           trusted-deploy-authorities last-applied-seq force-http? relay-origins
+           trusted-deploy-authorities last-applied-seq force-http? prefer-manifest-first? relay-origins
            require-pqc-identity? enforce-deploy-quorum? deploy-channel
            deploy-grace-until-epoch max-config-seq-floor-jump
            revoked-deploy-authorities min-config-seq-floor current-epoch-fn
@@ -288,6 +288,7 @@
                                        :current-cid cur-cid
                                        :pointer-url pointer-url
                                        :force-http? (boolean force-http?)
+                                       :prefer-manifest-first? (boolean prefer-manifest-first?)
                                        :trusted-deploy-authorities eff-trusted
                                        :pinned-version pinned-version
                                        :poll-interval-ms poll-ms}

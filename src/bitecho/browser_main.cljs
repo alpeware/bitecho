@@ -6254,6 +6254,49 @@
                               base))))
                  (.catch (fn [_] base))))))))))
 
+(defn- ensure-browser-storage-voucher-snapshot!
+  "BIP-059 Phase A Hygiene (T0-1): Ensures an unlocked browser node has an eligible
+   self-signed `:spend-dac` voucher for storage RPC `op` (`:blob-get-chunk`, `:blob-put-chunk`,
+   `:pointer-put`) even immediately after hard refresh when persisted `:spend-dacs` are stripped.
+   Returns `{:state-snap <map> :eff-ep <long>}`."
+  [na op rpc-pk rpc-sk explicit-v explicit-did]
+  (let [node-snap (when na @na)
+        ls-base (let [ls (or (:light-state node-snap) node-snap)]
+                  (when (map? ls) ls))
+        eff-ep (long (max (long (or (:epoch ls-base) 0))
+                          (long (or (:finalized-epoch ls-base) 0))))
+        prov-res (when (and (nil? explicit-v) (nil? explicit-did)
+                            (string? rpc-pk) (not (str/blank? rpc-pk))
+                            (some? rpc-sk))
+                   (transport-rpc/ensure-self-signed-storage-voucher
+                    (or ls-base {})
+                    {:op op
+                     :pubkey-hex rpc-pk
+                     :privkey-bytes rpc-sk
+                     :current-epoch eff-ep
+                     :dac-id-prefix "vdac-browser-storage"}))
+        updated-node (when (and (:provisioned? prov-res) na @na)
+                       (let [prov-dac-id (:dac-id prov-res)
+                             prov-dac (get-in prov-res [:state :spend-dacs prov-dac-id])
+                             prov-entry (if (and (some? prov-dac-id) (map? prov-dac))
+                                          {prov-dac-id prov-dac}
+                                          (or (get-in prov-res [:state :spend-dacs]) {}))
+                             next-node (swap! na update-in [:light-state :spend-dacs]
+                                              (fn [cur]
+                                                (merge (if (map? cur) cur {}) prov-entry)))]
+                         (browser/persist-state! (browser/sanitize-state-for-persistence next-node))
+                         next-node))
+        _ (when-let [diag (:diagnose prov-res)]
+            (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
+        eff-ls (cond
+                 updated-node (:light-state updated-node)
+                 (:provisioned? prov-res) (:state prov-res)
+                 :else ls-base)
+        state-snap (when (map? eff-ls)
+                     (-> (select-keys eff-ls [:epoch :spend-dacs :faucet-spend-dacs])
+                         (assoc :epoch eff-ep)))]
+    {:state-snap state-snap :eff-ep eff-ep}))
+
 (defn- fetch-artifact-raw-blob!
   "Fetches a single raw artifact blob (without BIP-017a chunk-manifest reassembly)
    preferring signed `:blob-get-chunk` Storage RPC when unlocked credentials are present,
@@ -6346,38 +6389,8 @@
     (if prefer-rpc?
       (let [explicit-v (or (:voucher opts-clj) (get opts-clj "voucher"))
             explicit-did (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))
-            ls-base (let [ls (or (:light-state node-snap) node-snap)]
-                      (when (map? ls) ls))
-            eff-ep (long (max (long (or (:epoch ls-base) 0))
-                              (long (or (:finalized-epoch ls-base) 0))))
-            prov-res (when (and (nil? explicit-v) (nil? explicit-did))
-                       (transport-rpc/ensure-self-signed-storage-voucher
-                        (or ls-base {})
-                        {:op :blob-get-chunk
-                         :pubkey-hex rpc-pk
-                         :privkey-bytes rpc-sk
-                         :current-epoch eff-ep
-                         :dac-id-prefix "vdac-browser-storage"}))
-            updated-node (when (and (:provisioned? prov-res) na @na)
-                           (let [prov-dac-id (:dac-id prov-res)
-                                 prov-dac (get-in prov-res [:state :spend-dacs prov-dac-id])
-                                 prov-entry (if (and (some? prov-dac-id) (map? prov-dac))
-                                              {prov-dac-id prov-dac}
-                                              (or (get-in prov-res [:state :spend-dacs]) {}))
-                                 next-node (swap! na update-in [:light-state :spend-dacs]
-                                                  (fn [cur]
-                                                    (merge (if (map? cur) cur {}) prov-entry)))]
-                             (browser/persist-state! (browser/sanitize-state-for-persistence next-node))
-                             next-node))
-            _ (when-let [diag (:diagnose prov-res)]
-                (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
-            eff-ls (cond
-                     updated-node (:light-state updated-node)
-                     (:provisioned? prov-res) (:state prov-res)
-                     :else ls-base)
-            state-snap (when (map? eff-ls)
-                         (-> (select-keys eff-ls [:epoch :spend-dacs :faucet-spend-dacs])
-                             (assoc :epoch eff-ep)))]
+            {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
+                                         na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did)]
         (ln-shared/storage-rpc-get-blob!
          nil
          {:cid expected-cid
@@ -7651,41 +7664,46 @@
                                  (if can-rpc?
                                    (js/Promise.
                                     (fn [resolve reject]
-                                      (ln-shared/storage-rpc-put-artifact!
-                                       nil
-                                       {:blob blob
-                                        :pointer ptr
-                                        :subnet (or (:pointer/subnet ptr) sub-id)
-                                        :voucher (or (:voucher opts) (:voucher_id opts))
-                                        :spend-dac-id (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))}
-                                       {:pubkey-hex own-pk
-                                        :privkey-bytes rpc-sk
-                                        :relay-url relay-base
-                                        :relay-only? true
-                                        :wire-available? false
-                                        :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
-                                       {:send-http-rpc! browser-http-rpc-sender!}
-                                       (fn [rpc-res]
-                                         (cond
-                                           (:ok? rpc-res)
-                                           (resolve (finish-ok! (:transport rpc-res)))
+                                      (let [explicit-v (or (:voucher opts) (:voucher_id opts))
+                                            explicit-did (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))
+                                            {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
+                                                                         na :blob-put-chunk own-pk rpc-sk explicit-v explicit-did)]
+                                        (ln-shared/storage-rpc-put-artifact!
+                                         nil
+                                         {:blob blob
+                                          :pointer ptr
+                                          :subnet (or (:pointer/subnet ptr) sub-id)
+                                          :voucher explicit-v
+                                          :spend-dac-id explicit-did}
+                                         {:pubkey-hex own-pk
+                                          :privkey-bytes rpc-sk
+                                          :relay-url relay-base
+                                          :relay-only? true
+                                          :wire-available? false
+                                          :current-epoch eff-ep
+                                          :state-snapshot (or state-snap (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))}
+                                         {:send-http-rpc! browser-http-rpc-sender!}
+                                         (fn [rpc-res]
+                                           (cond
+                                             (:ok? rpc-res)
+                                             (resolve (finish-ok! (:transport rpc-res)))
 
-                                           (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                                           (let [stage (or (:stage rpc-res) :storage-rpc)
-                                                 status (or (:status rpc-res) 402)
-                                                 eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
-                                                 err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
-                                             (record-browser-backup-diag! na :backup-publish-failed
-                                                                          {:stage stage
-                                                                           :status status
-                                                                           :error (when eff-rpc-err (name eff-rpc-err))})
-                                             (resolve (clj->js (cond-> (errors/canonical-error->wire err)
-                                                                 eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
+                                             (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                                             (let [stage (or (:stage rpc-res) :storage-rpc)
+                                                   status (or (:status rpc-res) 402)
+                                                   eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
+                                                   err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
+                                               (record-browser-backup-diag! na :backup-publish-failed
+                                                                            {:stage stage
+                                                                             :status status
+                                                                             :error (when eff-rpc-err (name eff-rpc-err))})
+                                               (resolve (clj->js (cond-> (errors/canonical-error->wire err)
+                                                                   eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
 
-                                           :else
-                                           (-> (legacy-backup! (name (or (:error rpc-res) :storage-rpc-transport-error)))
-                                               (.then resolve)
-                                               (.catch reject)))))))
+                                             :else
+                                             (-> (legacy-backup! (name (or (:error rpc-res) :storage-rpc-transport-error)))
+                                                 (.then resolve)
+                                                 (.catch reject))))))))
                                    (legacy-backup! "missing-signing-credentials")))))))
                   (.catch (fn [e]
                             (let [msg (or (when e (gobj/get e "message")) (str e))]
@@ -7808,45 +7826,50 @@
                                                   (if can-rpc?
                                                     (js/Promise.
                                                      (fn [resolve reject]
-                                                       (ln-shared/storage-rpc-get-blob!
-                                                        nil
-                                                        {:cid cid
-                                                         :subnet (or (:pointer/subnet ptr-map) sub-id)
-                                                         :voucher (or (:voucher opts) (:voucher_id opts))
-                                                         :spend-dac-id (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))}
-                                                        {:pubkey-hex rpc-pk
-                                                         :privkey-bytes rpc-sk
-                                                         :relay-url relay-base
-                                                         :relay-only? true
-                                                         :wire-available? false
-                                                         :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
-                                                        {:send-http-rpc! browser-http-rpc-sender!}
-                                                        (fn [rpc-res]
-                                                          (cond
-                                                            (and (:ok? rpc-res) (some? (:bytes rpc-res)))
-                                                            (resolve (apply-browser-backup-restore!
-                                                                      na provider st
-                                                                      {:blob/cid cid
-                                                                       :blob/media-type (or (:media-type rpc-res) "application/x-bitecho-e2ee-fressian")
-                                                                       :blob/bytes (:bytes rpc-res)}
-                                                                      ptr-map opts))
+                                                       (let [explicit-v (or (:voucher opts) (:voucher_id opts))
+                                                             explicit-did (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))
+                                                             {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
+                                                                                          na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did)]
+                                                         (ln-shared/storage-rpc-get-blob!
+                                                          nil
+                                                          {:cid cid
+                                                           :subnet (or (:pointer/subnet ptr-map) sub-id)
+                                                           :voucher explicit-v
+                                                           :spend-dac-id explicit-did}
+                                                          {:pubkey-hex rpc-pk
+                                                           :privkey-bytes rpc-sk
+                                                           :relay-url relay-base
+                                                           :relay-only? true
+                                                           :wire-available? false
+                                                           :current-epoch eff-ep
+                                                           :state-snapshot (or state-snap (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))}
+                                                          {:send-http-rpc! browser-http-rpc-sender!}
+                                                          (fn [rpc-res]
+                                                            (cond
+                                                              (and (:ok? rpc-res) (some? (:bytes rpc-res)))
+                                                              (resolve (apply-browser-backup-restore!
+                                                                        na provider st
+                                                                        {:blob/cid cid
+                                                                         :blob/media-type (or (:media-type rpc-res) "application/x-bitecho-e2ee-fressian")
+                                                                         :blob/bytes (:bytes rpc-res)}
+                                                                        ptr-map opts))
 
-                                                            (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                                                            (let [st-code (or (:status rpc-res) 402)
-                                                                  eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
-                                                              (record-browser-backup-diag! na :backup-restore-failed
-                                                                                           {:stage :blob
-                                                                                            :status st-code
-                                                                                            :error (when eff-rpc-err (name eff-rpc-err))})
-                                                              (resolve (clj->js (cond-> {"ok" false
-                                                                                         "error" "backup-blob-fetch-failed"
-                                                                                         "status" st-code}
-                                                                                  eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
+                                                              (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                                                              (let [st-code (or (:status rpc-res) 402)
+                                                                    eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+                                                                (record-browser-backup-diag! na :backup-restore-failed
+                                                                                             {:stage :blob
+                                                                                              :status st-code
+                                                                                              :error (when eff-rpc-err (name eff-rpc-err))})
+                                                                (resolve (clj->js (cond-> {"ok" false
+                                                                                           "error" "backup-blob-fetch-failed"
+                                                                                           "status" st-code}
+                                                                                    eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
 
-                                                            :else
-                                                            (-> (legacy-blob-fetch! (name (or (:error rpc-res) :storage-rpc-transport-error)))
-                                                                (.then resolve)
-                                                                (.catch reject)))))))
+                                                              :else
+                                                              (-> (legacy-blob-fetch! (name (or (:error rpc-res) :storage-rpc-transport-error)))
+                                                                  (.then resolve)
+                                                                  (.catch reject))))))))
                                                     (legacy-blob-fetch! "missing-signing-credentials")))))))))))
                       (.catch (fn [e]
                                 (let [msg (or (when e (gobj/get e "message")) (str e))]
