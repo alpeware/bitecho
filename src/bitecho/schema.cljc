@@ -439,6 +439,22 @@
           :subnet-id :subnet-uri
           :now-ms :nat-int}}
 
+   :hub.session/exec
+   {:doc "BIP-059-S6-5e mounted pure Sealed Sessions, Rendezvous, P2P Offer/Answer, Outbox & Wire Session Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.session/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :msg :map
+          :intent :map
+          :outcome :map
+          :opts :map
+          :privkey-bytes :bytes
+          :session-id :string
+          :now-ms :nat-int
+          :rto-ms :nat-int}}
+
    :light/command
    {:doc "BIP-059-S6-5a unified light-node command dispatch through kernel/step (strictly acyclic; rejects untrusted :wire/:rpc/:mcp ingress)."
     :strict-cli? true
