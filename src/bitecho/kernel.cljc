@@ -741,7 +741,7 @@
 
       :ops
       (case action
-        :hub.ops/exec-status (hub-ops/exec-status light-st)
+        :hub.ops/exec-status (hub-ops/exec-status light-st now-ms (:runtime-ctx eff-opts))
         :hub.ops/exec-wait (hub-ops/exec-wait light-st cmd-with-ts)
         :hub.ops/exec-protocols (hub-ops/exec-protocols light-st cmd-with-ts)
         :hub.ops/exec-puzzle-hash (hub-ops/exec-puzzle-hash light-st cmd-with-ts)

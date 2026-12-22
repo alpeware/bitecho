@@ -97,6 +97,7 @@
    gossip delivery caches that never need to be serialized into validator snapshots."
   [:known-receipt-ids
    :executed-receipt-ids
+   :ancestor-wire-size-cache
    :received-readies
    :received-echoes
    :echo-vote-counts

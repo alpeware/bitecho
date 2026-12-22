@@ -2837,43 +2837,6 @@
 ;; Mounted Kernel Adapter (`[:durable :hub/session]`)
 ;; =============================================================================
 
-(def ^:private secret-key-names
-  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-    :mldsa65-privkey-bytes :mldsa65_privkey_bytes
-    "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-    :private-key :private_key "private-key" "private_key"
-    :privkey "privkey"
-    :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"})
-
-(defn- strip-secret-keys
-  "Recursively removes secret key fields from maps/collections.
-   Safe on CLJS string-keyed `sorted-map`s (uses `(empty x)` instead of `dissoc` keyword probes)."
-  [x privkey-bytes]
-  (cond
-    (and (some? privkey-bytes) (identical? x privkey-bytes))
-    nil
-
-    (map? x)
-    (reduce-kv
-     (fn [acc k v]
-       (if (or (contains? secret-key-names k)
-               (and (some? privkey-bytes) (identical? v privkey-bytes)))
-         acc
-         (assoc acc k (strip-secret-keys v privkey-bytes))))
-     (if (sorted? x) (empty x) {})
-     x)
-
-    (vector? x)
-    (mapv #(strip-secret-keys % privkey-bytes) x)
-
-    (set? x)
-    (into (empty x) (map #(strip-secret-keys % privkey-bytes) x))
-
-    (sequential? x)
-    (doall (map #(strip-secret-keys % privkey-bytes) x))
-
-    :else x))
-
 (defn- diag-delta-effects
   "Diffs numeric `:diagnostics` counters between `prev-slice` and `next-slice` into
    canonical `:fx/diagnose` effects, subtracting frequencies already emitted in `lifted-fx`
@@ -2899,13 +2862,13 @@
   [prev-slice res privkey-bytes]
   (let [next-slice (or (:state res) prev-slice)
         safe-res (cond-> (dissoc res :privkey-bytes :mldsa65-privkey-bytes)
-                   (contains? res :response) (update :response strip-secret-keys privkey-bytes)
-                   (contains? res :effects) (update :effects strip-secret-keys privkey-bytes)
-                   (contains? res :net-envelopes) (update :net-envelopes strip-secret-keys privkey-bytes)
-                   (contains? res :stdout-events) (update :stdout-events strip-secret-keys privkey-bytes))
+                   (contains? res :response) (update :response common/strip-secret-keys privkey-bytes)
+                   (contains? res :effects) (update :effects common/strip-secret-keys privkey-bytes)
+                   (contains? res :net-envelopes) (update :net-envelopes common/strip-secret-keys privkey-bytes)
+                   (contains? res :stdout-events) (update :stdout-events common/strip-secret-keys privkey-bytes))
         [_ lifted-fx] (fx/lift-light-result safe-res)
         extra-diag (diag-delta-effects prev-slice next-slice lifted-fx)
-        final-fx (strip-secret-keys (into (vec lifted-fx) extra-diag) privkey-bytes)]
+        final-fx (common/strip-secret-keys (into (vec lifted-fx) extra-diag) privkey-bytes)]
     [next-slice final-fx]))
 
 (defn- dispatch-session-hub

@@ -176,6 +176,7 @@
             [bitecho.tracker-dashboard-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
+            [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
             [bitecho.window1-step2b-fleet-mldsa65-test]
@@ -406,6 +407,7 @@
                'bitecho.bip059-s5b1-grant-issuance-test
                'bitecho.bip059-s5b2-record-codec-test
                'bitecho.bip059-s5b3-tracker-marker-test
+               'bitecho.wave7a-streamlet-cache-and-l1-polish-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

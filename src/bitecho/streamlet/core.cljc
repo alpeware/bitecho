@@ -890,6 +890,8 @@
             voted-epochs (into #{} (filter #(>= (long %) cutoff)) (get state-with-depths :voted-epochs #{}))
             epoch-voters (into {} (filter (fn [[ep _]] (>= (long ep) cutoff))) (get state-with-depths :epoch-voters {}))
             retained-blocks (reduce dissoc blocks expired-hashes)
+            bounded-wire-cache (when-let [wc (:ancestor-wire-size-cache state-with-depths)]
+                                 (select-keys wc (keys retained-blocks)))
             parent-boundary-hashes (set (keep :parent-hash (vals retained-blocks)))
             allowed-depth-hashes (set/union (set (keys retained-blocks))
                                             parent-boundary-hashes
@@ -897,10 +899,11 @@
                                             (disj (hash-set head-hash latest-finalized "genesis") nil))
             bounded-depths (select-keys (:block-depths state-with-depths {}) allowed-depth-hashes)]
         (if (empty? expired-hashes)
-          (-> (assoc state-with-depths
-                     :block-depths bounded-depths
-                     :voted-epochs voted-epochs
-                     :epoch-voters epoch-voters)
+          (-> (cond-> (assoc state-with-depths
+                             :block-depths bounded-depths
+                             :voted-epochs voted-epochs
+                             :epoch-voters epoch-voters)
+                (some? bounded-wire-cache) (assoc :ancestor-wire-size-cache bounded-wire-cache))
               prune-future-votes)
           (let [notarized (get state-with-depths :notarized-blocks #{})
                 finalized (get state-with-depths :finalized-blocks #{})
@@ -914,6 +917,7 @@
                 (update :finalized-blocks #(set/difference (or % #{}) expired-hashes))
                 (update :block-votes #(reduce dissoc (or % {}) expired-hashes))
                 (update :block-vote-proofs #(reduce dissoc (or % {}) expired-hashes))
+                (cond-> (some? bounded-wire-cache) (assoc :ancestor-wire-size-cache bounded-wire-cache))
                 (assoc :block-depths bounded-depths
                        :voted-epochs voted-epochs
                        :epoch-voters epoch-voters
@@ -1240,22 +1244,21 @@
           (assoc-in state [:future-votes b-hash]
                     (conj future-votes {:vote vote :sender-pubkey-bytes sender-pubkey-bytes})))))))
 
-(defn extract-notarized-ancestors
-  "Extracts a vector of up to max-depth notarized ancestor blocks walking back from parent-hash in state.
-   Bundles each notarized ancestor as {:block block :votes vote-proofs} with verified quorum vote proofs
-   using epoch-indexed active committee resolution (BIP-026 §1.2 P2.1, B4).
-   Guards against cycles using a visited set."
+(defn- extract-notarized-ancestors-with-hashes
+  "Internal helper returning `{:ancestors [...] :hashes [...]}` so leader tick truncation
+   can index `:ancestor-wire-size-cache` directly by block hash with zero re-hashing."
   [state parent-hash max-depth]
   (let [blocks (get state :blocks {})
         notarized (get state :notarized-blocks #{})]
     (loop [curr-hash parent-hash
            depth 0
            visited #{parent-hash}
-           acc []]
+           acc []
+           hashes []]
       (if (or (>= depth max-depth)
               (= "genesis" curr-hash)
               (not (contains? notarized curr-hash)))
-        acc
+        {:ancestors acc :hashes hashes}
         (if-let [block (get blocks curr-hash)]
           (let [p-hash (:parent-hash block)
                 active-res (resolve-active-validators state (or (:epoch block) (:epoch state) 0))
@@ -1272,11 +1275,20 @@
                                      (into {})))
                 bundled-entry (when bundled-votes
                                 {:block block :votes bundled-votes})
-                next-acc (if bundled-entry (conj acc bundled-entry) acc)]
+                next-acc (if bundled-entry (conj acc bundled-entry) acc)
+                next-hashes (if bundled-entry (conj hashes curr-hash) hashes)]
             (if (contains? visited p-hash)
-              next-acc
-              (recur p-hash (inc depth) (conj visited p-hash) next-acc)))
-          acc)))))
+              {:ancestors next-acc :hashes next-hashes}
+              (recur p-hash (inc depth) (conj visited p-hash) next-acc next-hashes)))
+          {:ancestors acc :hashes hashes})))))
+
+(defn extract-notarized-ancestors
+  "Extracts a vector of up to max-depth notarized ancestor blocks walking back from parent-hash in state.
+   Bundles each notarized ancestor as {:block block :votes vote-proofs} with verified quorum vote proofs
+   using epoch-indexed active committee resolution (BIP-026 §1.2 P2.1, B4).
+   Guards against cycles using a visited set."
+  [state parent-hash max-depth]
+  (:ancestors (extract-notarized-ancestors-with-hashes state parent-hash max-depth)))
 
 (defn verify-ancestor-quorum
   "Verifies that an ancestor entry contains a valid block proposal within max-epoch-catchup-delta
@@ -1456,23 +1468,99 @@
              state
              sorted-ancestors))))
 
+(defn- value-wire-len-token
+  "Returns a pure deterministic structural length/value token for vote map values
+   without ever relying on byte-array identity hashes."
+  [v]
+  (cond
+    (nil? v) [:nil]
+    (string? v) [:str (count v) v]
+    (fressian/bytes? v) [:bytes (fressian/count-bytes v)]
+    (integer? v) [:int (long v)]
+    (boolean? v) [:bool v]
+    (keyword? v) [:kw v]
+    (map? v) [:map (count v)
+              (mapv (fn [[k val]]
+                      [(str k) (value-wire-len-token val)])
+                    (sort-by (comp str key) v))]
+    (sequential? v) [:seq (count v) (mapv value-wire-len-token v)]
+    (set? v) [:set (count v) (vec (sort (map str v)))]
+    :else [:other (str v)]))
+
+(defn- ancestor-entry-fingerprint
+  "Pure deterministic value fingerprint for an ancestor entry `{:block b :votes vs}`
+   used to validate `:ancestor-wire-size-cache` entries across JVM and ClojureScript."
+  [block-hash anc]
+  (let [b (:block anc)
+        vs (:votes anc)]
+    [block-hash
+     (when (map? b)
+       [(:epoch b)
+        (:parent-hash b)
+        (count (:payloads b))
+        (:proposer b)])
+     (cond
+       (map? vs)
+       [:vmap (mapv (fn [[voter v]]
+                      [(str voter) (value-wire-len-token v)])
+                    (sort-by (comp str key) vs))]
+
+       (sequential? vs)
+       [:vseq (count vs) (mapv value-wire-len-token vs)]
+
+       :else [:vother (str vs)])]))
+
+(defn truncate-ancestors-to-wire-budget-with-cache
+  "BIP-059 / BUG-NS1-LEADER-CPU-STALL: Pure Sans-IO cached version of
+   `truncate-ancestors-to-wire-budget`. Reuses per-ancestor Fressian wire byte lengths
+   from `wire-size-cache` (keyed by block hash with deterministic value fingerprint
+   validation) so leader ticks avoid re-encoding immutable ML-DSA-65 notarized ancestors
+   on every epoch.
+   Returns `{:ancestors kept :cache updated-cache :hits n :misses m}`."
+  ([base-propose-cmd ancestors max-wire-bytes wire-size-cache]
+   (truncate-ancestors-to-wire-budget-with-cache base-propose-cmd ancestors max-wire-bytes wire-size-cache nil))
+  ([base-propose-cmd ancestors max-wire-bytes wire-size-cache ancestor-hashes]
+   (let [budget (long (or max-wire-bytes default-max-propose-wire-bytes))
+         base-bytes (fressian/count-bytes (fressian/encode-wire base-propose-cmd))
+         init-cache (if (map? wire-size-cache) wire-size-cache {})
+         n (count ancestors)]
+     (loop [idx 0
+            kept []
+            acc-bytes base-bytes
+            cache init-cache
+            hits 0
+            misses 0]
+       (if (>= idx n)
+         {:ancestors kept :cache cache :hits hits :misses misses}
+         (let [anc (nth ancestors idx)
+               b (:block anc)
+               b-hash (or (when (and (vector? ancestor-hashes) (< idx (count ancestor-hashes)))
+                            (nth ancestor-hashes idx))
+                          (when (map? b) (or (:hash b) (hash-block b))))
+               fp (when (some? b-hash) (ancestor-entry-fingerprint b-hash anc))
+               cached (when (some? b-hash) (get cache b-hash))
+               hit? (and (map? cached)
+                         (some? fp)
+                         (= (:fp cached) fp)
+                         (integer? (:wire-bytes cached)))
+               anc-bytes (if hit?
+                           (long (:wire-bytes cached))
+                           (+ 8 (fressian/count-bytes (fressian/encode-wire anc))))
+               next-cache (if (or hit? (nil? b-hash))
+                            cache
+                            (assoc cache b-hash {:fp fp :wire-bytes anc-bytes}))
+               next-hits (if hit? (inc hits) hits)
+               next-misses (if hit? misses (inc misses))
+               next-bytes (+ acc-bytes anc-bytes)]
+           (if (<= next-bytes budget)
+             (recur (inc idx) (conj kept anc) next-bytes next-cache next-hits next-misses)
+             {:ancestors kept :cache next-cache :hits next-hits :misses next-misses})))))))
+
 (defn truncate-ancestors-to-wire-budget
   "Truncates a newest-first vector of notarized ancestor entries to the longest contiguous prefix
    whose encoded :send-propose wire representation does not exceed max-wire-bytes."
   [base-propose-cmd ancestors max-wire-bytes]
-  (let [budget (long (or max-wire-bytes default-max-propose-wire-bytes))
-        base-bytes (fressian/count-bytes (fressian/encode-wire base-propose-cmd))]
-    (loop [remaining ancestors
-           kept []
-           acc-bytes base-bytes]
-      (if (empty? remaining)
-        kept
-        (let [anc (first remaining)
-              anc-bytes (+ 8 (fressian/count-bytes (fressian/encode-wire anc)))
-              next-bytes (+ acc-bytes anc-bytes)]
-          (if (<= next-bytes budget)
-            (recur (rest remaining) (conj kept anc) next-bytes)
-            kept))))))
+  (:ancestors (truncate-ancestors-to-wire-budget-with-cache base-propose-cmd ancestors max-wire-bytes {})))
 
 (defn- handle-tick-event
   "Handles a :tick event: enforces epoch-dwell guard against double-ticking (`BIP-019-SOAK-F1`),
@@ -1529,9 +1617,15 @@
                   wire-budget (long (or (get-in state [:config :max-propose-wire-bytes])
                                         (:max-propose-wire-bytes state)
                                         default-max-propose-wire-bytes))
-                  raw-ancestors (extract-notarized-ancestors state (:parent-hash block) ancestor-depth)
+                  extracted (extract-notarized-ancestors-with-hashes state (:parent-hash block) ancestor-depth)
+                  raw-ancestors (:ancestors extracted)
+                  raw-hashes (:hashes extracted)
                   base-propose {:type :send-propose :targets targets :block block :ancestors []}
-                  ancestors (truncate-ancestors-to-wire-budget base-propose raw-ancestors wire-budget)
+                  trunc-res (truncate-ancestors-to-wire-budget-with-cache
+                             base-propose raw-ancestors wire-budget
+                             (:ancestor-wire-size-cache state) raw-hashes)
+                  ancestors (:ancestors trunc-res)
+                  state (assoc state :ancestor-wire-size-cache (:cache trunc-res))
                   propose-cmd (assoc base-propose :ancestors ancestors)
                   commands (if vote
                              [propose-cmd
