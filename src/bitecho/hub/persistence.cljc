@@ -56,6 +56,7 @@
                                  (some #(contains? invalidated %) inline-blob-state-keys)
                                  (contains? (:governance invalidated) :blobs)))
         stripped (-> (apply dissoc invalidated :connected? :connection-error :conn-diagnostics :runtime-ctx :storage-read-cache
+                            :p2p-legs :p2p-ring-state
                             :kem-member-keys :x25519-priv :mlkem768-dk :x25519-seed-hex :mlkem768-seed-hex
                             :keybox-keyring :epoch-master-key
                             inline-blob-state-keys)

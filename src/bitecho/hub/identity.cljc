@@ -16,6 +16,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
+            [bitecho.hub.messaging :as hub-msg]
             [bitecho.index.datalog :as read-index]
             [bitecho.rendezvous.core :as rendezvous]
             [clojure.edn :as edn]
@@ -1061,7 +1062,9 @@
 ;; =============================================================================
 
 (defn exec-subscribe-subnets
-  "Adds subnets to `:subscribed-subnets`."
+  "Adds subnets to `:subscribed-subnets` and proactively plans rate-limited
+   `:http/fetch-keybox-bundle` rehydration for any encrypted subnets missing an active
+   key epoch (`Wave 12C`, `Axiom 2954 M2`, `Lumen 507` — zero cleartext downgrade)."
   [state cmd-map]
   (let [raw-subs (or (get cmd-map "subnets") (:subnets cmd-map)
                      (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))
@@ -1071,13 +1074,24 @@
                 :else [])
         subs (into #{} (remove str/blank? (map (comp str/trim str) items)))
         cur-subs (set (or (:subscribed-subnets state) #{}))
-        new-subs (into cur-subs subs)]
-    {:state (-> state
+        new-subs (into cur-subs subs)
+        now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)
+                                                     (get cmd-map "timestamp_ms") (:timestamp-ms cmd-map))
+                                                 nil)
+                         (:now-ms state)
+                         0))
+        st1 (-> state
                 (assoc :subscribed-subnets new-subs)
                 (sync-read-index-subnets state))
+        hyd (hub-msg/plan-keybox-boot-hydration st1 {:now-ms now-ms :bypass-rate-limit? false})
+        st2 (:state hyd)
+        hyd-effects (vec (or (:effects hyd) []))]
+    {:state st2
      :response {"ok" true
-                "subnet_id" (or (:subnet-id state) "global")
-                "subscribed_subnets" (vec (sort new-subs))}
+                "subnet_id" (or (:subnet-id st2) "global")
+                "subscribed_subnets" (vec (sort new-subs))
+                "keybox_hydration_queued" (count hyd-effects)}
+     :effects hyd-effects
      :net-envelopes []
      :stdout-events []}))
 

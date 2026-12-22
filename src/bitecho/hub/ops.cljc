@@ -8,6 +8,7 @@
   (:require [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
             [bitecho.core.executor :as executor]
+            [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.puzzle-ops :as puzzle]
@@ -310,6 +311,8 @@
                                             "note" "Locally computed devnet totals; never consensus finalized"
                                             "burned_ech" (get-in state [:local-accounting :burned-ech] 0)
                                             "vouchers_count" (count (:vouchers state []))}
+                              "p2p_legs" (p2p-ring/project-p2p-legs state eff-rctx)
+                              "subnet_keybox_status" (p2p-ring/project-subnet-keybox-status state eff-rctx)
                               "wire_protocol" wire-proto})
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))

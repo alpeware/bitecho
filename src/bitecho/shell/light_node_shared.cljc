@@ -543,7 +543,7 @@
                         (let [effective-map ((:enrich-artifact-cmd-map io) verb dir-cmd-map relay-url)
                               prev-state @state-atom
                               eff-domain-verb (light-rt/effective-artifact-domain-verb verb effective-map)
-                              effective-map-with-now (if (and (contains? #{"send" "broadcast" "rpc" "repl" "rpc-policy" "rpc-respond"} verb)
+                              effective-map-with-now (if (and (contains? #{"send" "broadcast" "subscribe-subnets" "rpc" "repl" "rpc-policy" "rpc-respond"} verb)
                                                               (not (contains? effective-map "now_ms")))
                                                        (assoc effective-map "now_ms" (now-ms))
                                                        effective-map)
@@ -566,6 +566,8 @@
                                         (fn [res]
                                           (when (:state res)
                                             (reset! state-atom (:state res)))
+                                          (when (seq (:effects res))
+                                            (dispatch-wire-effects! (:effects res) io identity state-atom state-file (:event-out conn-opts) relay-url))
                                           (if (seq (:p2p-dials res))
                                             (doseq [dial-info (:p2p-dials res)]
                                               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info))

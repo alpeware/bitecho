@@ -9,6 +9,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
@@ -5748,6 +5749,51 @@
                    (while @daemon-running?
                      (run-auto-sync-tick! state-atom bootstrap identity state-file conn-opts)
                      (try (Thread/sleep sync-interval-ms) (catch InterruptedException _ (reset! daemon-running? false)))))))
+            ring-peers (p2p-ring/normalize-ring-peers (:p2p-ring-peers opts) (:pubkey-hex identity))
+            _ (swap! state-atom update :runtime-ctx merge
+                     {:p2p-ring-peers ring-peers
+                      :kem-keys-present? (boolean (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys seq)
+                                                      (seq (:kem-member-keys identity))))})
+            _ (when (seq ring-peers)
+                (start-daemon-thread!
+                 "bitecho-light-node-p2p-ring"
+                 (fn []
+                   (while @daemon-running?
+                     (try (Thread/sleep p2p-ring/default-ring-backoff-base-ms)
+                          (catch InterruptedException _ (reset! daemon-running? false)))
+                     (when @daemon-running?
+                       (try
+                         (let [st @state-atom
+                               now-ms (System/currentTimeMillis)
+                               prev-rt (get-in st [:runtime-ctx :p2p-ring-state] {})
+                               plan (p2p-ring/plan-p2p-ring-maintenance
+                                     st prev-rt
+                                     {:ring-peers ring-peers
+                                      :now-ms now-ms
+                                      :min-burn-floor (light-core/effective-signaling-burn-floor st)
+                                      :jitter-seed (mod now-ms 1000003)})]
+                           (swap! state-atom
+                                  (fn [s]
+                                    (reduce (fn [acc d]
+                                              (core-infra/bump-diagnostic-counter acc (:reason d)))
+                                            (assoc-in s [:runtime-ctx :p2p-ring-state] (:ring-runtime plan))
+                                            (:diagnostics plan))))
+                           (doseq [act (:actions plan)]
+                             (when (and (= :p2p-reoffer (:action act))
+                                        (some? (:session-id act)))
+                               (let [eff-rurl (light-rt/resolve-effective-relay-url opts bootstrap nil)
+                                     cands (or (seq (:default-p2p-candidates @state-atom))
+                                               (when eff-rurl [eff-rurl]))]
+                                 (when (seq cands)
+                                   (locking serve-cmd-lock
+                                     (binding [*out* *err*]
+                                       (handle-serve-line!
+                                        (json/write-str {"cmd" "p2p-offer"
+                                                         "session_id" (:session-id act)
+                                                         "candidates" (vec cands)})
+                                        ctx))))))))
+                         (catch Exception _
+                           (swap! state-atom core-infra/bump-diagnostic-counter :p2p-ring-tick-error))))))))
             _ (when (and cmd-file (not (str/blank? (str cmd-file))))
                 (let [cf (io/file cmd-file)
                       _ (when-let [p (.getParentFile cf)] (.mkdirs p))
