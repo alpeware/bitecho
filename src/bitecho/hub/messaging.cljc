@@ -583,9 +583,25 @@
                  raw-gen (or (get cmd-map "generation") (:generation cmd-map))
                  ev-gen (when (some? raw-gen) (common/parse-long-safe raw-gen nil))
                  cur-gen (long (or (get-in session [:p2p :generation]) 0))
-                 stale? (and (some? ev-gen) (pos? cur-gen) (< (long ev-gen) cur-gen))
+                 gen-out-of-bounds? (and (some? ev-gen)
+                                         (or (neg? (long ev-gen))
+                                             (> (long ev-gen) (+ cur-gen 1024))))
+                 stale? (and (some? ev-gen) (not gen-out-of-bounds?) (pos? cur-gen) (< (long ev-gen) cur-gen))
                  pname (pubkey->petname state (:peer session))]
              (cond
+               gen-out-of-bounds?
+               (let [cur-p2p (get session :p2p {})]
+                 {:state (common/bump-diag state :p2p-generation-out-of-bounds)
+                  :response {"ok" false
+                             "error" "p2p-generation-out-of-bounds"
+                             "session_id" session-id
+                             "generation" ev-gen
+                             "current_generation" cur-gen
+                             "connected" (boolean (:connected? cur-p2p))
+                             "phase" (name (or (:phase cur-p2p) :closed))}
+                  :net-envelopes []
+                  :stdout-events []})
+
                stale?
                (let [cur-p2p (get session :p2p {})]
                  {:state (common/bump-diag state :ignored-stale)

@@ -454,6 +454,7 @@ const pendingP2pUpgrades = new Map();
 let subnetMismatchDroppedCount = 0;
 let activeNodeSubnet = "";
 let selectedOfferSubnet = "bitecho.org/welcome-01";
+let userSelectedSubnet = false;
 let lastKnownSubnets = [];
 let lastNodeSubscribedSubnets = new Set();
 
@@ -465,6 +466,15 @@ function escapeHtml(raw) {
     .replace(/"/g, "&quot;");
 }
 
+function formatPublicIdPrefix(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return "";
+  if (/^[0-9a-fA-F]{40,}$/.test(clean)) {
+    return `${clean.slice(0, 12)}…`;
+  }
+  return sanitizeDiagnosticText(clean);
+}
+
 function sanitizeDiagnosticText(raw) {
   let s = String(raw ?? "");
   // Redact IPv4 addresses
@@ -472,10 +482,13 @@ function sanitizeDiagnosticText(raw) {
   // Redact bracketed or plain IPv6 addresses
   s = s.replace(/\[[0-9a-fA-F:]{2,}\](?::\d{1,5})?/g, "[redacted-ip]");
   s = s.replace(/\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b/g, "[redacted-ip]");
-  // Redact long hex secrets / private-key-like tokens (>= 40 hex chars)
-  s = s.replace(/\b[0-9a-fA-F]{40,}\b/g, "[redacted-hex]");
-  // Redact obvious secret query/KV assignments
+  // Redact obvious secret query/KV assignments first
   s = s.replace(/\b(privkey|private_key|secret|passphrase|token|mnemonic)\s*[:=]\s*\S+/gi, "$1=[redacted]");
+  // Preserve short 12-char prefix for allowlisted non-secret IDs (session/cid/msg_id/offer_hash/pubkey)
+  s = s.replace(/\b(session_id|session|cid|msg_id|offer_hash|pubkey)\s*([:=])\s*([0-9a-fA-F]{40,})\b/gi,
+    (_m, key, sep, hex) => `${key}${sep}${hex.slice(0, 12)}…`);
+  // Redact any remaining unlabeled long hex secrets / private-key-like tokens (>= 40 hex chars)
+  s = s.replace(/\b[0-9a-fA-F]{40,}\b/g, "[redacted-hex]");
   return s;
 }
 
@@ -547,7 +560,7 @@ function validateP2pUpgradePayload(ev) {
     }
     candidateCount = ev.candidates.length;
   }
-  const from = typeof ev.from === "string" ? sanitizeDiagnosticText(ev.from) : "";
+  const from = typeof ev.from === "string" ? formatPublicIdPrefix(ev.from) : "";
   const fromPetname = typeof (ev.from_petname ?? ev.fromPetname) === "string"
     ? sanitizeDiagnosticText(ev.from_petname ?? ev.fromPetname)
     : "";
@@ -1086,6 +1099,7 @@ window.__HIVE_DELIVERY_DIAGNOSTICS__ = {
 
 window.__HIVE_SUBNET_UX__ = {
   sanitizeDiagnosticText,
+  formatPublicIdPrefix,
   subnetNetworkPrefix,
   isCrossNetworkSubnet,
   normalizeSubnetMismatchEvent,
@@ -2091,6 +2105,7 @@ function renderLists(subnets, sessions, petnames) {
     el.addEventListener("click", () => {
       if (el.dataset.kind === "subnet") {
         selectedOfferSubnet = el.dataset.id;
+        userSelectedSubnet = true;
       }
       activeTarget = { kind: el.dataset.kind, id: el.dataset.id };
       updateChannelHeader();
@@ -2208,6 +2223,13 @@ async function refreshNodeBadge(stArg) {
   const statusSub = String(st.subnetId || st.subnet_id || st["subnet-id"] || "").trim();
   if (statusSub) {
     activeNodeSubnet = statusSub;
+    if (!userSelectedSubnet) {
+      selectedOfferSubnet = statusSub;
+      if (activeTarget.kind === "subnet" && activeTarget.id === DEFAULT_SUBNETS[0]) {
+        activeTarget = { kind: "subnet", id: statusSub };
+        updateChannelHeader();
+      }
+    }
     renderSubnetSwitcher(lastKnownSubnets);
   }
   if (pk) {
@@ -2426,7 +2448,7 @@ async function connectNode() {
           }
           pendingRendezvousHeaders.set(offerHash, {
             offer_hash: offerHash,
-            from: sanitizeDiagnosticText(ev.from || ""),
+            from: formatPublicIdPrefix(ev.from || ""),
             from_petname: sanitizeDiagnosticText(ev.from_petname ?? ev.fromPetname ?? ""),
             burn: ev.burn ?? null,
             topic: sanitizeDiagnosticText(ev.topic || ""),
@@ -3243,6 +3265,7 @@ async function subscribeSubnet(subRaw, opts = {}) {
     }
   }
   selectedOfferSubnet = sub;
+  userSelectedSubnet = true;
   activeTarget = { kind: "subnet", id: sub };
   updateChannelHeader();
   renderSubnetSwitcher(allSubs);
@@ -3273,6 +3296,7 @@ if ($("active-subnet-select")) {
       return;
     }
     selectedOfferSubnet = nextSub;
+    userSelectedSubnet = true;
     if (activeTarget.kind === "subnet") {
       activeTarget = { kind: "subnet", id: nextSub };
     }

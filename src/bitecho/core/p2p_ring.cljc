@@ -346,16 +346,29 @@
 ;; Keybox Status Projection (Axiom 2954 M2 — Honest, Secret-Free, Zero Downgrade)
 ;; ---------------------------------------------------------------------------
 
+(def ^:private max-safe-pos-int 9007199254740991)
+
 (defn- parse-pos-int
+  "Parses a positive integer epoch strictly within JS safe-integer range `[1, 2^53-1]`.
+   Rejects partial strings (`\"2abc\"`), non-digits, negatives, zero, and huge integers
+   without throwing (`Wave 13C` / Axiom 2958 L1)."
   [v]
-  (cond
-    (integer? v) (when (pos? (long v)) (long v))
-    (string? v) (try
-                  (let [n #?(:clj (Long/parseLong (str/trim v))
-                             :cljs (js/parseInt (str/trim v) 10))]
-                    (when (and (integer? n) (pos? (long n))) (long n)))
-                  (catch #?(:clj Throwable :cljs :default) _ nil))
-    :else nil))
+  (try
+    (cond
+      (integer? v)
+      (when (and (pos? v) (<= v max-safe-pos-int))
+        (long v))
+
+      (string? v)
+      (let [t (str/trim v)]
+        (when (re-matches #"^[0-9]{1,15}$" t)
+          (let [n #?(:clj (Long/parseLong t)
+                     :cljs (js/Number t))]
+            (when (and (integer? n) (pos? n) (<= n max-safe-pos-int))
+              (long n)))))
+
+      :else nil)
+    (catch #?(:clj Throwable :cljs :default) _ nil)))
 
 (defn project-subnet-keybox-status
   "Wave 12C (`Axiom 2954 M2`): Pure, secret-free per-subnet keybox presence map for

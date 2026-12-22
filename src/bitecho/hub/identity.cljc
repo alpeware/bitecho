@@ -8,6 +8,7 @@
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.principal :as principal]
@@ -1061,10 +1062,21 @@
 ;; 4. Subnet Subscriptions, Rolodex, Backup & State Export/Import Reducers
 ;; =============================================================================
 
+(defn- subnet-root-prefix
+  [sub]
+  (let [s (str/lower-case (str/trim (str sub)))
+        idx (str/index-of s "/")]
+    (if (and idx (pos? idx)) (subs s 0 idx) s)))
+
 (defn exec-subscribe-subnets
   "Adds subnets to `:subscribed-subnets` and proactively plans rate-limited
    `:http/fetch-keybox-bundle` rehydration for any encrypted subnets missing an active
-   key epoch (`Wave 12C`, `Axiom 2954 M2`, `Lumen 507` — zero cleartext downgrade)."
+   key epoch (`Wave 12C` / `Wave 13C`, `Axiom 2954 M2`, `Axiom 2961`, `Lumen 507`).
+   - Rejects retired legacy `\"global\"` visibly with counted `:legacy-global-subnet-rejected`.
+   - Counts `:subscribe-subnets-invalid` when no valid non-blank subnets are supplied.
+   - Preserves additive cross-subnet subscribe (e.g. `devnet.bitecho.org` + `bitecho.org/welcome-01`
+     + `chat/*`) while surfacing `\"added_subnets\"`, `\"rejected_subnets\"`,
+     `\"cross_subnet_warning\"`, and truthful secret-free `\"subnet_keybox_status\"`."
   [state cmd-map]
   (let [raw-subs (or (get cmd-map "subnets") (:subnets cmd-map)
                      (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))
@@ -1072,28 +1084,59 @@
                 (coll? raw-subs) raw-subs
                 (string? raw-subs) (str/split raw-subs #",")
                 :else [])
-        subs (into #{} (remove str/blank? (map (comp str/trim str) items)))
-        cur-subs (set (or (:subscribed-subnets state) #{}))
-        new-subs (into cur-subs subs)
-        now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)
-                                                     (get cmd-map "timestamp_ms") (:timestamp-ms cmd-map))
-                                                 nil)
-                         (:now-ms state)
-                         0))
-        st1 (-> state
-                (assoc :subscribed-subnets new-subs)
-                (sync-read-index-subnets state))
-        hyd (hub-msg/plan-keybox-boot-hydration st1 {:now-ms now-ms :bypass-rate-limit? false})
-        st2 (:state hyd)
-        hyd-effects (vec (or (:effects hyd) []))]
-    {:state st2
-     :response {"ok" true
-                "subnet_id" (or (:subnet-id st2) "global")
-                "subscribed_subnets" (vec (sort new-subs))
-                "keybox_hydration_queued" (count hyd-effects)}
-     :effects hyd-effects
-     :net-envelopes []
-     :stdout-events []}))
+        trimmed (vec (remove str/blank? (map (comp str/trim str) items)))
+        rejected (vec (filter #(= "global" (str/lower-case %)) trimmed))
+        subs (into #{} (remove #(= "global" (str/lower-case %)) trimmed))
+        node-sub (or (:subnet-id state) "global")
+        node-root (when-not (= "global" node-sub) (subnet-root-prefix node-sub))]
+    (cond
+      (empty? subs)
+      (let [err-kw (if (seq rejected) :legacy-global-subnet-rejected :subscribe-subnets-invalid)
+            err-str (if (seq rejected) "legacy-global-subnet-retired" "subscribe-subnets-invalid")
+            st-err (common/bump-diag state err-kw)]
+        {:state st-err
+         :response (cond-> {"ok" false
+                            "error" err-str
+                            "subnet_id" node-sub
+                            "subscribed_subnets" (vec (sort (or (:subscribed-subnets state) #{})))}
+                     (seq rejected) (assoc "rejected_subnets" rejected))
+         :effects []
+         :net-envelopes []
+         :stdout-events []})
+
+      :else
+      (let [cur-subs (set (or (:subscribed-subnets state) #{}))
+            added (vec (sort (remove cur-subs subs)))
+            new-subs (into cur-subs subs)
+            cross-subs (when node-root
+                         (vec (sort (filter #(not= node-root (subnet-root-prefix %)) added))))
+            now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)
+                                                         (get cmd-map "timestamp_ms") (:timestamp-ms cmd-map))
+                                                     nil)
+                             (:now-ms state)
+                             0))
+            st0 (cond-> state
+                  (seq rejected) (common/bump-diag :legacy-global-subnet-rejected))
+            st1 (-> st0
+                    (assoc :subscribed-subnets new-subs)
+                    (sync-read-index-subnets state))
+            hyd (hub-msg/plan-keybox-boot-hydration st1 {:now-ms now-ms :bypass-rate-limit? false})
+            st2 (:state hyd)
+            hyd-effects (vec (or (:effects hyd) []))
+            kb-status (p2p-ring/project-subnet-keybox-status st2 (:runtime-ctx st2))]
+        {:state st2
+         :response (cond-> {"ok" true
+                            "subnet_id" (or (:subnet-id st2) "global")
+                            "subscribed_subnets" (vec (sort new-subs))
+                            "added_subnets" added
+                            "keybox_hydration_queued" (count hyd-effects)
+                            "subnet_keybox_status" kb-status}
+                     (seq rejected) (assoc "rejected_subnets" rejected)
+                     (seq cross-subs) (assoc "cross_subnet_warning" true
+                                             "cross_subnet_added" cross-subs))
+         :effects hyd-effects
+         :net-envelopes []
+         :stdout-events []}))))
 
 (defn exec-unsubscribe-subnets
   "BIP-039 Wave B (Lumen seq 91): Removes specified subnets from `:subscribed-subnets`."

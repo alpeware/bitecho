@@ -237,21 +237,48 @@
 (defn dispatch-wire-effects!
   "Drains bounded wire-ingress effects (e.g. `:http/fetch-keybox-bundle`) when `io`
    supplies `:fetch-keybox-bundle!`. Rule 5: never silently drops effects when the
-   handler is missing or throws — emits counted `:keybox-fetch-handler-missing` or
-   `:keybox-fetch-dispatch-failed` diagnostics."
+   handler is missing, throws, the effect kind is unknown, or `state-atom` is nil —
+   emits counted diagnostics when `state-atom` is present and always returns a
+   summary map `{:dispatched :missing-handler :failed :unknown-effects :missing-state-atom}`."
   [effects io identity state-atom state-file event-out relay-url]
-  (when (seq effects)
-    (let [fetch-fn (:fetch-keybox-bundle! io)]
-      (doseq [eff effects]
-        (when (= :http/fetch-keybox-bundle (:effect eff))
-          (if fetch-fn
-            (try
-              (fetch-fn eff identity state-atom state-file event-out relay-url)
-              (catch #?(:clj Throwable :cljs :default) _
-                (when state-atom
-                  (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-dispatch-failed))))
-            (when state-atom
-              (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-handler-missing))))))))
+  (let [empty-summary {:dispatched 0
+                       :missing-handler 0
+                       :failed 0
+                       :unknown-effects 0
+                       :missing-state-atom 0}]
+    (if-not (seq effects)
+      empty-summary
+      (let [fetch-fn (:fetch-keybox-bundle! io)
+            known-external #{:diagnose :fx/diagnose :http/post-directory :http/replicate-pointer}
+            bump! (fn [k]
+                    (when state-atom
+                      (swap! state-atom core-infra/bump-diagnostic-counter k)))]
+        (reduce
+         (fn [acc eff]
+           (let [kind (or (:effect eff) (:type eff) (:fx/type eff))
+                 acc1 (if state-atom acc (update acc :missing-state-atom inc))]
+             (cond
+               (= :http/fetch-keybox-bundle kind)
+               (if fetch-fn
+                 (try
+                   (fetch-fn eff identity state-atom state-file event-out relay-url)
+                   (update acc1 :dispatched inc)
+                   (catch #?(:clj Throwable :cljs :default) _
+                     (bump! :keybox-fetch-dispatch-failed)
+                     (update acc1 :failed inc)))
+                 (do
+                   (bump! :keybox-fetch-handler-missing)
+                   (update acc1 :missing-handler inc)))
+
+               (contains? known-external kind)
+               acc1
+
+               :else
+               (do
+                 (bump! :wire-effect-unknown)
+                 (update acc1 :unknown-effects inc)))))
+         empty-summary
+         effects)))))
 
 ;; =============================================================================
 ;; 1. Shared Envelope Routing (`route-net-envelope!`, `send-routed-envelopes!`)
@@ -966,34 +993,40 @@
         {:action :close}))))
 
 (defn close-p2p-peer-entry!
-  "Boundary-shell executor (`Wave 12A` / Rule 4 & Rule 5):
-   Applies `decide-p2p-peer-close` to `p2p-peers-atom` (and invokes `:close-fn`, which closes
-   the underlying peer connection and cleans up `ingress-peers-atom`) ONLY when session-id and
-   generation match. Counts `:p2p-peer-closed` or `:p2p-close-peer-stale-ignored` + `:ignored-stale`."
+  "Boundary-shell executor (`Wave 12A` / `Wave 13C`, Rule 4 & Rule 5):
+   Atomically checks `decide-p2p-peer-close` against `p2p-peers-atom` via `swap-vals!`
+   before removing the entry (so a concurrent peer replacement is never clobbered),
+   and invokes `:close-fn` ONLY on the matched removed handle. Counts `:p2p-peer-closed`,
+   `:p2p-transport-close-failed`, or `:p2p-close-peer-stale-ignored` + `:ignored-stale`."
   [state-atom p2p-peers-atom _ingress-peers-atom close-info]
   (let [peer-pk (when (and (map? close-info) (:peer close-info))
                   (light-core/normalize-pubkey-hex (:peer close-info)))
-        entry (when (and p2p-peers-atom peer-pk)
-                (get @p2p-peers-atom peer-pk))
+        [old-map _] (if (and p2p-peers-atom peer-pk)
+                      (swap-vals! p2p-peers-atom
+                                  (fn [m]
+                                    (let [entry (get m peer-pk)
+                                          d (decide-p2p-peer-close entry close-info)]
+                                      (if (= :close (:action d))
+                                        (dissoc m peer-pk)
+                                        m))))
+                      [nil nil])
+        entry (when peer-pk (get old-map peer-pk))
         decision (decide-p2p-peer-close entry close-info)]
     (case (:action decision)
       :close
-      (do
-        (when (and p2p-peers-atom peer-pk)
-          (swap! p2p-peers-atom dissoc peer-pk))
-        (let [close-err (when-let [cf (:close-fn entry)]
-                          (try
-                            (cf)
-                            nil
-                            (catch #?(:clj Throwable :cljs :default) ex
-                              (or (ex-message ex) (str ex)))))]
-          (when state-atom
-            (swap! state-atom
-                   (fn [st]
-                     (cond-> (hub-common/bump-diag st :p2p-peer-closed)
-                       close-err (hub-common/bump-diag :p2p-transport-close-failed)))))
-          (cond-> decision
-            close-err (assoc :error close-err))))
+      (let [close-err (when-let [cf (:close-fn entry)]
+                        (try
+                          (cf)
+                          nil
+                          (catch #?(:clj Throwable :cljs :default) ex
+                            (or (ex-message ex) (str ex)))))]
+        (when state-atom
+          (swap! state-atom
+                 (fn [st]
+                   (cond-> (hub-common/bump-diag st :p2p-peer-closed)
+                     close-err (hub-common/bump-diag :p2p-transport-close-failed)))))
+        (cond-> decision
+          close-err (assoc :error close-err)))
 
       :ignore-stale
       (do
