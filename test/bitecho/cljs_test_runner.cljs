@@ -71,6 +71,7 @@
             [bitecho.bip059-s6-5a-unified-kernel-and-runtime-adapter-test]
             [bitecho.bip059-s6-5b-economy-hub-test]
             [bitecho.bip059-s6-5c-identity-hub-test]
+            [bitecho.bip059-s6-5d-ops-hub-test]
             [bitecho.bip059-s6-5e-session-hub-test]
             [bitecho.bip059-s6-5f-airgap-hub-test]
             [bitecho.browser-bundle-sci-split-test]
@@ -398,6 +399,7 @@
                'bitecho.bip059-s6-5a-unified-kernel-and-runtime-adapter-test
                'bitecho.bip059-s6-5b-economy-hub-test
                'bitecho.bip059-s6-5c-identity-hub-test
+               'bitecho.bip059-s6-5d-ops-hub-test
                'bitecho.bip059-s6-5e-session-hub-test
                'bitecho.bip059-s6-5f-airgap-hub-test
                'bitecho.bip059-s5-envelope-v2-test

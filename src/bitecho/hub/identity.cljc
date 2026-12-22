@@ -1229,8 +1229,6 @@
      :net-envelopes []
      :stdout-events []}))
 
-(declare strip-secret-keys)
-
 (defn exec-export-state
   "Batch 2 (#21): Pure Sans-IO full light-node state export via `encode-light-state`
    (or injected `:encode-fn`) with SHA-256 integrity checksum."
@@ -1238,7 +1236,7 @@
    (exec-export-state state nil))
   ([state opts]
    (let [enc-fn (or (:encode-fn opts)
-                    (fn [s] (fressian/encode-wire (strip-secret-keys (dissoc s :ephemeral-priv)))))
+                    (fn [s] (fressian/encode-wire (common/strip-secret-keys (dissoc s :ephemeral-priv)))))
          bs (enc-fn state)
          hex (str/lower-case (basalt/bytes->hex bs))
          sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))]
@@ -1340,38 +1338,25 @@
      []
      d1)))
 
-(def ^:private secret-key-names
-  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"})
-
-(defn- strip-secret-keys
-  "Strips private-key byte fields recursively from emitted response/effect/diagnostic structures (`Axiom 2895 L1`)."
-  [x]
-  (cond
-    (map? x)
-    (reduce-kv (fn [acc k v]
-                 (if (contains? secret-key-names k)
-                   acc
-                   (assoc acc k (strip-secret-keys v))))
-               (empty x)
-               x)
-
-    (vector? x)
-    (mapv strip-secret-keys x)
-
-    (set? x)
-    (into (empty x) (map strip-secret-keys) x)
-
-    (sequential? x)
-    (mapv strip-secret-keys x)
-
-    :else x))
+(defn exec-identity
+  "Pure identity query returning local pubkey, fingerprint, ICE credentials, and optional DAC summary."
+  [state]
+  {:state state
+   :response (cond-> {"ok" true
+                      "pubkey" (:pubkey state)
+                      "fingerprint" (:fingerprint state)
+                      "ice_ufrag" (get-in state [:ice-creds :ufrag])
+                      "ice_pwd" (get-in state [:ice-creds :pwd])}
+               (:dac state) (assoc "dac" (common/dac-summary (:dac state))))
+   :net-envelopes []
+   :stdout-events []})
 
 (defn step-identity-hub
   "Pure canonical hub step reducer `(step-identity-hub slice event) -> [slice' canonical-fx]`.
    Routes `:hub.identity/*` ops (or `:action` keywords via `:hub.identity/exec`) onto the
    extracted identity/petname/directory/rolodex/backup/export/import hub functions and lifts
    outcomes into the 10-family `:fx/*` algebra (`bitecho.fx/lift-result`), strictly stripping
-   `:privkey-bytes` from all emitted responses, effects, and diagnostics (`Axiom 2895 L1`)."
+   secret keys via single-source `common/strip-secret-keys` (`Axiom 2895 L1` / `Lumen 464 L1`)."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -1382,6 +1367,9 @@
         priv (:privkey-bytes event)
         raw-res
         (case op
+          :hub.identity/exec-identity
+          (exec-identity st0)
+
           :hub.identity/exec-petname-set
           (exec-petname-set st0 cmd)
 
@@ -1436,19 +1424,24 @@
                       :op op}]})
         safe-res (if (map? raw-res)
                    (-> raw-res
-                       (dissoc :privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes")
+                       (dissoc :privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
+                               :mldsa65-privkey-bytes :mldsa65_privkey_bytes
+                               "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
+                               :private-key :private_key "private-key" "private_key"
+                               :privkey "privkey" :ephemeral-priv :ephemeral_priv
+                               "ephemeral-priv" "ephemeral_priv")
                        (cond-> (contains? raw-res :response)
-                         (update :response strip-secret-keys))
+                         (update :response #(common/strip-secret-keys % priv)))
                        (cond-> (contains? raw-res :effects)
-                         (update :effects strip-secret-keys))
+                         (update :effects #(common/strip-secret-keys % priv)))
                        (cond-> (contains? raw-res :net-envelopes)
-                         (update :net-envelopes strip-secret-keys))
+                         (update :net-envelopes #(common/strip-secret-keys % priv)))
                        (cond-> (contains? raw-res :stdout-events)
-                         (update :stdout-events strip-secret-keys)))
+                         (update :stdout-events #(common/strip-secret-keys % priv))))
                    raw-res)
         [st1 lifted-fx] (fx/lift-result st0 safe-res)
         diag-fx (diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (mapv strip-secret-keys (into lifted-fx diag-fx))]))
+    [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
 
 (def mount-identity-hub
   "Mounted identity/petnames/directory/rolodex/backup hub reducer at `[:durable :hub/identity]` via `bitecho.fx/mount`."

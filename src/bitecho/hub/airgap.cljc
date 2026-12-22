@@ -711,37 +711,6 @@
 ;; BIP-059-S6-5f: Canonical Hub Step Reducer & `fx/mount`
 ;; =============================================================================
 
-(def ^:private secret-key-names
-  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-    :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-    :private-key :private_key "private-key" "private_key"
-    :privkey "privkey"
-    :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"})
-
-(defn- strip-secret-keys
-  "Recursively scrubs secret key fields from responses, effects, envelopes, and diagnostics.
-   CLJS string-keyed `sorted-map`-safe."
-  [x]
-  (cond
-    (map? x)
-    (reduce-kv (fn [acc k v]
-                 (if (contains? secret-key-names k)
-                   acc
-                   (assoc acc k (strip-secret-keys v))))
-               (if (sorted? x) (empty x) {})
-               x)
-
-    (vector? x)
-    (mapv strip-secret-keys x)
-
-    (set? x)
-    (into (empty x) (map strip-secret-keys) x)
-
-    (sequential? x)
-    (doall (map strip-secret-keys x))
-
-    :else x))
-
 (defn- diag-delta-effects
   "Emits canonical `:fx/diagnose` effects for diagnostic counters incremented between
    `prev-state` and `next-state`, subtracting already-lifted `:fx/diagnose` frequencies
@@ -834,17 +803,17 @@
                                :privkey "privkey" :ephemeral-priv :ephemeral_priv
                                "ephemeral-priv" "ephemeral_priv")
                        (cond-> (contains? raw-res :response)
-                         (update :response strip-secret-keys))
+                         (update :response #(common/strip-secret-keys % priv)))
                        (cond-> (contains? raw-res :effects)
-                         (update :effects strip-secret-keys))
+                         (update :effects #(common/strip-secret-keys % priv)))
                        (cond-> (contains? raw-res :net-envelopes)
-                         (update :net-envelopes strip-secret-keys))
+                         (update :net-envelopes #(common/strip-secret-keys % priv)))
                        (cond-> (contains? raw-res :stdout-events)
-                         (update :stdout-events strip-secret-keys)))
+                         (update :stdout-events #(common/strip-secret-keys % priv))))
                    raw-res)
         [st1 lifted-fx] (fx/lift-result st0 safe-res)
         diag-fx (diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (mapv strip-secret-keys (into lifted-fx diag-fx))]))
+    [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
 
 (def mount-airgap-hub
   "Mounted air-gap transport & subnet-anchor hub reducer at `[:durable :hub/airgap]` via `bitecho.fx/mount`."

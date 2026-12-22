@@ -23,9 +23,80 @@
   "Current Bitecho wire protocol envelope version."
   1)
 
+(def min-supported-wire-version
+  "Minimum supported Bitecho wire protocol version."
+  1)
+
+(def max-supported-wire-version
+  "Maximum supported Bitecho wire protocol version."
+  2)
+
 (def current-wire-format
   "Current default wire encoding format."
   "fressian-v1")
+
+(defn safe-map-get
+  "Safe lookup that never throws CLJS CompareError when probing keyword keys
+   on a string-keyed sorted-map (e.g. :petnames)."
+  ([m k] (safe-map-get m k nil))
+  ([m k not-found]
+   (if (map? m)
+     (try
+       (get m k not-found)
+       (catch #?(:clj Exception :cljs :default) _
+         not-found))
+     not-found)))
+
+(def secret-key-names
+  "BIP-059-S6-5d (Lumen 464 L1 + Axiom 2896/2897/2899/2901 L1): Single-source canonical
+   set of secret/private key names scrubbed across kernel, economy, identity, airgap, and ops."
+  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
+    :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
+    :private-key :private_key "private-key" "private_key"
+    :privkey "privkey"
+    :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"})
+
+(defn strip-secret-keys
+  "Single-source recursive secret scrubber shared by `kernel`, `hub/economy`, `hub/identity`,
+   `hub/airgap`, and `hub/ops`. Strips all keys in `secret-key-names` and (in 2-arg form)
+   any value `identical?` to `privkey-bytes`. CLJS string-keyed `sorted-map`-safe."
+  ([x]
+   (strip-secret-keys x nil))
+  ([x privkey-bytes]
+   (cond
+     (and (some? privkey-bytes) (identical? x privkey-bytes))
+     nil
+
+     (map? x)
+     (reduce-kv
+      (fn [acc k v]
+        (if (or (contains? secret-key-names k)
+                (and (some? privkey-bytes) (identical? v privkey-bytes)))
+          acc
+          (assoc acc k (strip-secret-keys v privkey-bytes))))
+      (if (sorted? x) (empty x) {})
+      x)
+
+     (vector? x)
+     (mapv #(strip-secret-keys % privkey-bytes) x)
+
+     (set? x)
+     (into (empty x) (map #(strip-secret-keys % privkey-bytes)) x)
+
+     (sequential? x)
+     (doall (map #(strip-secret-keys % privkey-bytes) x))
+
+     :else x)))
+
+(defn dac-summary
+  "Returns a concise JSON-friendly summary map for an attached DAC."
+  [dac]
+  (when (map? dac)
+    (let [d (into {} (for [[k v] dac]
+                       [(if (keyword? k) k (keyword (str/replace (name k) #"_" "-"))) v]))]
+      {"dac_id" (:dac-id d)
+       "anchor_pubkey" (:anchor-pubkey d)
+       "expires_epoch" (:expires-epoch d)})))
 
 (defn bump-diag
   "Single canonical diagnostic counter helper for pure S6 hubs (`DIAG_UPDATE_IN` ratchet).

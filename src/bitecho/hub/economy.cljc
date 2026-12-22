@@ -1854,11 +1854,30 @@
      next-d)))
 
 (defn- lift-hub-result
-  [prev-slice res]
-  (let [next-slice (or (:state res) prev-slice)
-        [_ lifted-fx] (fx/lift-light-result (dissoc res :privkey-bytes))
-        extra-diag (diag-delta-effects prev-slice next-slice lifted-fx)]
-    [next-slice (into (vec lifted-fx) extra-diag)]))
+  ([prev-slice res]
+   (lift-hub-result prev-slice res nil))
+  ([prev-slice res privkey-bytes]
+   (let [next-slice (or (:state res) prev-slice)
+         safe-res (if (map? res)
+                    (-> res
+                        (dissoc :privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
+                                :mldsa65-privkey-bytes :mldsa65_privkey_bytes
+                                "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
+                                :private-key :private_key "private-key" "private_key"
+                                :privkey "privkey" :ephemeral-priv :ephemeral_priv
+                                "ephemeral-priv" "ephemeral_priv")
+                        (cond-> (contains? res :response)
+                          (update :response #(common/strip-secret-keys % privkey-bytes)))
+                        (cond-> (contains? res :effects)
+                          (update :effects #(common/strip-secret-keys % privkey-bytes)))
+                        (cond-> (contains? res :net-envelopes)
+                          (update :net-envelopes #(common/strip-secret-keys % privkey-bytes)))
+                        (cond-> (contains? res :stdout-events)
+                          (update :stdout-events #(common/strip-secret-keys % privkey-bytes))))
+                    res)
+         [_ lifted-fx] (fx/lift-light-result safe-res)
+         extra-diag (diag-delta-effects prev-slice next-slice lifted-fx)]
+     [next-slice (mapv #(common/strip-secret-keys % privkey-bytes) (into (vec lifted-fx) extra-diag))])))
 
 (defn- dispatch-economy-hub
   [slice event]
@@ -1869,52 +1888,52 @@
         sk (:privkey-bytes event)]
     (case action
       :exec-transfer
-      (lift-hub-result st (exec-transfer st cmd sk opts))
+      (lift-hub-result st (exec-transfer st cmd sk opts) sk)
 
       :exec-settle-intent
-      (lift-hub-result st (exec-settle-intent st cmd sk opts))
+      (lift-hub-result st (exec-settle-intent st cmd sk opts) sk)
 
       :exec-lock-intent
-      (lift-hub-result st (exec-lock-intent st cmd sk opts))
+      (lift-hub-result st (exec-lock-intent st cmd sk opts) sk)
 
       :exec-release-intent
-      (lift-hub-result st (exec-release-intent st cmd sk opts))
+      (lift-hub-result st (exec-release-intent st cmd sk opts) sk)
 
       :exec-refund-intent
-      (lift-hub-result st (exec-refund-intent st cmd sk opts))
+      (lift-hub-result st (exec-refund-intent st cmd sk opts) sk)
 
       :exec-escrows
-      (lift-hub-result st (exec-escrows st cmd opts))
+      (lift-hub-result st (exec-escrows st cmd opts) sk)
 
       :exec-submit-vouchers
-      (lift-hub-result st (exec-submit-vouchers st cmd sk))
+      (lift-hub-result st (exec-submit-vouchers st cmd sk) sk)
 
       :exec-vault-status
-      (lift-hub-result st (exec-vault-status st cmd))
+      (lift-hub-result st (exec-vault-status st cmd) sk)
 
       :exec-vault-create
-      (lift-hub-result st (exec-vault-create st cmd sk))
+      (lift-hub-result st (exec-vault-create st cmd sk) sk)
 
       :exec-spend-dac-issue
-      (lift-hub-result st (exec-spend-dac-issue st cmd sk))
+      (lift-hub-result st (exec-spend-dac-issue st cmd sk) sk)
 
       :exec-spend-dac-list
-      (lift-hub-result st (exec-spend-dac-list st cmd))
+      (lift-hub-result st (exec-spend-dac-list st cmd) sk)
 
       :exec-spend-dac-spend
-      (lift-hub-result st (exec-spend-dac-spend st cmd sk opts))
+      (lift-hub-result st (exec-spend-dac-spend st cmd sk opts) sk)
 
       :exec-spend-dac-revoke
-      (lift-hub-result st (exec-spend-dac-revoke st cmd sk))
+      (lift-hub-result st (exec-spend-dac-revoke st cmd sk) sk)
 
       :exec-dac-attach
-      (lift-hub-result st (exec-dac-attach st cmd))
+      (lift-hub-result st (exec-dac-attach st cmd) sk)
 
       :exec-dac-revoke
-      (lift-hub-result st (exec-dac-revoke st cmd))
+      (lift-hub-result st (exec-dac-revoke st cmd) sk)
 
       :handle-wire-transfer
-      (lift-hub-result st (handle-wire-transfer st (or (:msg event) {})))
+      (lift-hub-result st (handle-wire-transfer st (or (:msg event) {})) sk)
 
       [st [{:fx/type :fx/diagnose
             :code :unknown-economy-hub-op

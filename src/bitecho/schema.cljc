@@ -421,6 +421,23 @@
     :opt {:cmd :map
           :res :map
           :outcome :map
+          :opts :map
+          :privkey-bytes :bytes
+          :subnet-uri :subnet-uri
+          :subnet-id :subnet-uri
+          :now-ms :nat-int}}
+
+   :hub.ops/exec
+   {:doc "BIP-059-S6-5d mounted pure Ops/Status/Wait/Protocols/Puzzle/Datalog/Telemetry/VCS/Peer-RPC Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.ops/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :opts :map
+          :frame :map
+          :outcome :map
+          :write-intent :map
           :privkey-bytes :bytes
           :subnet-uri :subnet-uri
           :subnet-id :subnet-uri

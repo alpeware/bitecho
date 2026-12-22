@@ -1656,7 +1656,7 @@
     (reset! ingress-peers-atom {}))
   (when peer-ice-pwds (reset! peer-ice-pwds {:order []}))
   (when (and conn-atom apply-conn-event!)
-    (apply-conn-event! conn-atom {:type :shutdown} conn-opts))
+    (apply-conn-event! conn-atom {:type :shutdown :generation (long (or (:generation @conn-atom) 0))} conn-opts))
   (when (and ctrl-svc (:stop! ctrl-svc))
     (try ((:stop! ctrl-svc)) (catch #?(:clj Throwable :cljs :default) _ nil)))
   (when stop-mdns!
@@ -1719,7 +1719,8 @@
                                            (when conn-atom
                                              ((:apply-conn-event! io)
                                               conn-atom
-                                              {:type :persist-failed :error (or (ex-message e) "persist-failed")}
+                                              (cond-> {:type :persist-failed :error (or (ex-message e) "persist-failed")}
+                                                (some? generation) (assoc :generation generation))
                                               cb-opts)
                                              ((:sync-conn-diagnostics! io) state-atom conn-atom)))))
                                   (assoc r :state next-st)))))]
@@ -4475,20 +4476,24 @@
 
 (defn conn-event->shell-lifecycle-event
   "Maps a shell connection transition event onto a canonical `runtime-adapter`
-   lifecycle event (or `nil` if the event is non-lifecycle telemetry)."
-  [conn-state event]
+   lifecycle event (or `nil` if the event is non-lifecycle telemetry).
+   `Lumen 462 L1 / Axiom 2901 L2`: NEVER backfills `cur-gen` — omits `:generation`
+   whenever absent on `event` so `runtime-adapter/transition-shell-lifecycle` fails
+   closed with `:missing-or-stale-generation`."
+  [_conn-state event]
   (let [ev-type (or (:type event) (:op event))
-        cur-gen (long (or (get-in conn-state [:shell-lifecycle :generation]) 0))
-        ev-gen (if (contains? event :generation) (:generation event) cur-gen)]
+        has-gen? (contains? event :generation)
+        ev-gen (:generation event)
+        with-gen (fn [m] (if has-gen? (assoc m :generation ev-gen) m))]
     (case ev-type
-      (:dial-start :connect-start :connect) {:op :dial-start}
+      (:dial-start :dial-started :connect-start :connect) {:op :dial-start}
       (:reconnect :reconnect-start) {:op :reconnect}
-      (:dial-open :connected :open :dc-open) {:op :dial-open :generation ev-gen}
-      (:dial-fail :connect-failed :dial-failed) {:op :dial-fail :generation ev-gen :error (or (:error event) :dial-failed)}
-      (:close :closed :disconnect :dc-close) {:op :close :generation ev-gen :reason (or (:reason event) (:error event))}
+      (:dial-open :dial-ok :connected :open :dc-open) (with-gen {:op :dial-open})
+      (:dial-fail :connect-failed :dial-failed) (with-gen {:op :dial-fail :error (or (:error event) :dial-failed)})
+      (:close :closed :on-close :shutdown :disconnect :dc-close) (with-gen {:op :close :reason (or (:reason event) (:error event))})
       :persist-start {:op :persist-start :req-id (:req-id event)}
-      :persist-ack {:op :persist-ack :generation ev-gen :req-id (:req-id event)}
-      :persist-fail {:op :persist-fail :generation ev-gen :req-id (:req-id event) :error (or (:error event) :persist-failed)}
+      :persist-ack (with-gen {:op :persist-ack :req-id (:req-id event)})
+      (:persist-fail :persist-failed) (with-gen {:op :persist-fail :req-id (:req-id event) :error (or (:error event) :persist-failed)})
       nil)))
 
 (defn apply-shell-lifecycle-event!
