@@ -2487,12 +2487,15 @@
                                    :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
                                    :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
                                    :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
+                    cur-epoch (when (and target-rt (:subnet-atom target-rt))
+                                (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
                     ;; BIP-024 §2.9 (Blocker 5 / MUT-11 / F10): Fail closed; NEVER trust client-supplied authenticator_verified
                     claim-req (cond-> {:nonce nonce
                                        :credential-id-hash cred-hash
                                        :claimant-pubkey claimant-pk
                                        :network-uri claim-net
                                        :authenticator-verified? false}
+                                (integer? cur-epoch) (assoc :epoch (long cur-epoch))
                                 voucher-comm (assoc :voucher-commitment voucher-comm)
                                 attestation (assoc :attestation attestation))
                     claim-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-claim % claim-req now-ms))]

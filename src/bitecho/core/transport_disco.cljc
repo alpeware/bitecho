@@ -230,19 +230,21 @@
              :generation gen}]]))
 
       :descriptor-received
-      (let [{:keys [peer-pk blob pointer now-ms seed-id skew-tolerance-ms]} event
+      (let [{:keys [peer-pk blob pointer current-epoch skew-epochs now-ms seed-id skew-tolerance-ms]} event
             expected-path (or (:expected-path event)
                               (str "capability/" peer-pk "/transport"))
             existing (get-in disco [:hwm peer-pk])
             min-seq (if existing (long (:seq existing 0)) 0)
             unpacked (storage/unpack-capability-descriptor
-                      {:blob blob
-                       :pointer pointer
-                       :min-expected-seq min-seq
-                       :expected-path expected-path
-                       :hwm-entry existing
-                       :now-ms now-ms
-                       :skew-tolerance-ms (or skew-tolerance-ms default-skew-tolerance-ms)})]
+                      (cond-> {:blob blob
+                               :pointer pointer
+                               :min-expected-seq min-seq
+                               :expected-path expected-path
+                               :hwm-entry existing
+                               :now-ms now-ms
+                               :skew-tolerance-ms (or skew-tolerance-ms default-skew-tolerance-ms)}
+                        (some? current-epoch) (assoc :current-epoch current-epoch)
+                        (some? skew-epochs) (assoc :skew-epochs skew-epochs)))]
         (if-not (:ok? unpacked)
           [disco [(or (:diagnose unpacked)
                       {:effect :diagnose

@@ -4138,6 +4138,7 @@
                                       :credential-id-hash cred-hash
                                       :claimant-pubkey claimant-pk
                                       :network-uri claim-net
+                                      :epoch (current-finalized-epoch rt)
                                       :authenticator-verified? false}
                                voucher-comm (assoc :voucher-commitment voucher-comm)
                                attestation (assoc :attestation attestation))

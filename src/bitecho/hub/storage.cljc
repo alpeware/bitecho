@@ -1353,6 +1353,14 @@
                         :else nil)
             norm-scope (when (some? raw-scope)
                          (read-index/normalize-capability-scope raw-scope))
+            has-exp-ep? (or (contains? effective-map "expires_epoch")
+                            (contains? effective-map "expires-epoch")
+                            (contains? effective-map :expires-epoch))
+            raw-exp-ep (when has-exp-ep?
+                         (or (get effective-map "expires_epoch")
+                             (get effective-map "expires-epoch")
+                             (:expires-epoch effective-map)))
+            exp-ep (when (some? raw-exp-ep) (common/parse-long-safe raw-exp-ep nil))
             has-exp? (or (contains? effective-map "expires_at_ms")
                          (contains? effective-map "expires-at-ms")
                          (contains? effective-map :expires-at-ms))
@@ -1377,6 +1385,12 @@
            :response {"ok" false "error" "invalid-capability-scope"}
            :net-envelopes []
            :stdout-events [{:event "diagnose" :reason "invalid-capability-scope" :scope (str raw-scope)}]}
+
+          (and has-exp-ep? (some? raw-exp-ep) (nil? exp-ep))
+          {:state (common/bump-diag state :invalid-expires-epoch)
+           :response {"ok" false "error" "invalid-expires-epoch"}
+           :net-envelopes []
+           :stdout-events [{:event "diagnose" :reason "invalid-expires-epoch" :expires_epoch (str raw-exp-ep)}]}
 
           (and has-exp? (some? raw-exp) (nil? exp-ms))
           {:state (common/bump-diag state :invalid-expires-at-ms)
@@ -1408,6 +1422,7 @@
                     eff-scope (or norm-scope :subnet-only)
                     meta (cond-> base-meta
                            (some? norm-scope) (assoc :cap/scope norm-scope)
+                           (some? exp-ep) (assoc :cap/expires-epoch exp-ep)
                            (some? exp-ms) (assoc :cap/expires-at-ms exp-ms)
                            revoked? (assoc :cap/revoked? true)
                            (and (some? agent-id) (not (str/blank? (str agent-id)))) (assoc :agent/id (str agent-id)))
@@ -1470,6 +1485,7 @@
                                         "seq" seq-num
                                         "blob" blob
                                         "pointer" ptr}
+                                 (some? exp-ep) (assoc "expires_epoch" exp-ep)
                                  (some? exp-ms) (assoc "expires_at_ms" exp-ms)
                                  revoked? (assoc "revoked" true))
                      :effects (cond-> [{:effect :http/replicate-pointer
@@ -1629,6 +1645,11 @@
             raw-max-price (or (get effective-map "max_price_echo") (get effective-map "max-price-echo")
                               (:max-price-echo effective-map) (get effective-map "max_price_ech") (:max-price-ech effective-map))
             max-price (when (some? raw-max-price) (common/parse-long-safe raw-max-price nil))
+            raw-cur-ep (or (get effective-map "current_epoch") (get effective-map "current-epoch") (:current-epoch effective-map))
+            cur-ep (if (some? raw-cur-ep)
+                     (common/parse-long-safe raw-cur-ep nil)
+                     (when (and (integer? (:epoch state)) (pos? (long (:epoch state))))
+                       (long (:epoch state))))
             raw-now (or (get effective-map "now_ms") (get effective-map "now-ms") (:now-ms effective-map))
             now-ms (when (some? raw-now) (common/parse-long-safe raw-now nil))
             req-consent? (cond
@@ -1642,6 +1663,7 @@
                             :require-trace-consent? req-consent?}
                      (some? raw-type) (assoc :cap-kind raw-type)
                      (some? max-price) (assoc :max-price-ech max-price)
+                     (some? cur-ep) (assoc :current-epoch cur-ep)
                      (some? now-ms) (assoc :now-ms now-ms)
                      (some? trace-scope) (assoc :trace-scope trace-scope))
             res (read-index/query-cross-subnet-capabilities ri q-opts)
@@ -1660,6 +1682,7 @@
                                      "price_echo" (:cap/price-ech row)
                                      "seq" (:cap/seq row)}
                               (some? (:cap/blob-cid row)) (assoc "cid" (:cap/blob-cid row))
+                              (some? (:cap/expires-epoch row)) (assoc "expires_epoch" (:cap/expires-epoch row))
                               (some? (:cap/expires-at-ms row)) (assoc "expires_at_ms" (:cap/expires-at-ms row))))
                           (:matches res))]
         {:state st1

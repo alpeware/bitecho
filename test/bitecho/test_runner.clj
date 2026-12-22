@@ -257,6 +257,7 @@
             [bitecho.v02322-hotfix-test]
             [bitecho.wave10a-epoch-poll-auth-test]
             [bitecho.wave10b-epoch-http-auth-test]
+            [bitecho.wave10c-epoch-expiry-and-faucet-bucket-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

@@ -84,6 +84,7 @@
    :cap/scope {:db/cardinality :db.cardinality/one}
    :cap/price-ech {:db/cardinality :db.cardinality/one}
    :cap/revoked? {:db/cardinality :db.cardinality/one}
+   :cap/expires-epoch {:db/cardinality :db.cardinality/one}
    :cap/expires-at-ms {:db/cardinality :db.cardinality/one}
    :agent/pubkey {:db/cardinality :db.cardinality/one}
    :agent/id {:db/cardinality :db.cardinality/one}})
@@ -406,6 +407,11 @@
                                  (and meta-map (contains? meta-map "scope")) (get meta-map "scope")
                                  :else :subnet-only)]
                          (if (or (= s :global) (= s "global")) :public s))
+             raw-exp-ep (when meta-map
+                          (or (:cap/expires-epoch meta-map)
+                              (get meta-map "cap/expires-epoch")
+                              (:expires-epoch meta-map)
+                              (get meta-map "expires-epoch")))
              raw-exp (when meta-map
                        (or (:cap/expires-at-ms meta-map)
                            (get meta-map "cap/expires-at-ms")
@@ -434,6 +440,7 @@
                                 :cap/seq seq-n
                                 :cap/revoked? raw-rev}
                          (some? blob-cid) (assoc :cap/blob-cid blob-cid)
+                         (some? raw-exp-ep) (assoc :cap/expires-epoch raw-exp-ep)
                          (some? raw-exp) (assoc :cap/expires-at-ms raw-exp)))
              ri3 (if (:ok? proj-res)
                    (assoc-in (:ri proj-res) [:capability-meta [sub-s path-s] :cross-eid] (:eid proj-res))
@@ -1394,6 +1401,9 @@
                             (or (:price-ech cap) (:capability/price-echo cap) 0))
                 revoked? (boolean (or (:cap/revoked? cap) (:revoked? cap)))
                 raw-seq (if (contains? cap :cap/seq) (:cap/seq cap) (:seq cap))
+                raw-exp-ep (if (contains? cap :cap/expires-epoch)
+                             (:cap/expires-epoch cap)
+                             (:expires-epoch cap))
                 raw-exp (if (contains? cap :cap/expires-at-ms)
                           (:cap/expires-at-ms cap)
                           (:expires-at-ms cap))]
@@ -1415,6 +1425,7 @@
                   (nil? pub-s) (str/blank? pub-s)
                   (not (integer? raw-price)) (neg? raw-price)
                   (and (some? raw-seq) (or (not (integer? raw-seq)) (neg? raw-seq)))
+                  (and (some? raw-exp-ep) (not (integer? raw-exp-ep)))
                   (and (some? raw-exp) (not (integer? raw-exp))))
               {:ok? false
                :error :invalid-capability-record
@@ -1469,6 +1480,8 @@
                                        :agent/id agent-id}
                                 (integer? raw-seq)
                                 (assoc :cap/seq (long raw-seq))
+                                (integer? raw-exp-ep)
+                                (assoc :cap/expires-epoch (long raw-exp-ep))
                                 (integer? raw-exp)
                                 (assoc :cap/expires-at-ms (long raw-exp))
                                 (some? blob-cid)
@@ -1534,6 +1547,28 @@
     :scenario-only (and (some? caller-subnet) (= caller-subnet cap-subnet))
     false))
 
+(defn- capability-expiry-status
+  "Pure Wave 10C capability expiry evaluation:
+   - `:cap/expires-epoch` is strictly primary (ZERO wall-clock check when present).
+   - `:cap/expires-at-ms` is retained for N-1 legacy capabilities lacking `:cap/expires-epoch`."
+  [row current-epoch now-ms]
+  (let [exp-ep (:cap/expires-epoch row)
+        exp-ms (:cap/expires-at-ms row)]
+    (cond
+      (integer? exp-ep)
+      (cond
+        (nil? current-epoch) :missing-current-epoch
+        (<= (long exp-ep) (long current-epoch)) :expired
+        :else :ok)
+
+      (integer? exp-ms)
+      (cond
+        (nil? now-ms) :missing-now-ms
+        (<= (long exp-ms) (long now-ms)) :expired
+        :else :ok)
+
+      :else :ok)))
+
 (defn query-cross-subnet-capabilities
   "HIVE-BIP-004 cross-subnet Datalog capability demand query.
    Accepts either a `read-index` map or raw `datalog.index` DB.
@@ -1544,10 +1579,11 @@
    - `:require-trace-consent?` (boolean, default true)
    - `:trace-scope` (`:public` | `:subnet-only` | `:subnet` | `:scenario-only`, default `:subnet-only`)
    - `:max-price-ech` (optional non-negative integer)
-   - `:now-ms` (optional integer epoch-ms; required for any capability with `:cap/expires-at-ms`)
+   - `:current-epoch` (optional integer consensus epoch; primary for any capability with `:cap/expires-epoch`)
+   - `:now-ms` (optional integer epoch-ms; N-1 fallback for legacy capabilities with `:cap/expires-at-ms`)
    Returns `{:ok? true :matches [...] :denied-diagnostics [...] :denied-counts {...}}`
    or fail-closed `{:ok? false :error ... :matches [] :denied-diagnostics [...]}`."
-  [db {:keys [subnets caller-subnet cap-kind require-trace-consent? trace-scope max-price-ech now-ms] :as query}]
+  [db {:keys [subnets caller-subnet cap-kind require-trace-consent? trace-scope max-price-ech current-epoch now-ms] :as query}]
   (let [pair (extract-ri-and-db db)
         q (or query {})
         caller-sub (some-> caller-subnet norm-str str/trim not-empty)
@@ -1588,6 +1624,13 @@
                     :detail {:max-price-ech max-price-ech}}]]
         {:ok? false :error :invalid-max-price :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
 
+      (and (some? current-epoch) (not (integer? current-epoch)))
+      (let [diags [{:effect :diagnose
+                    :code :invalid-current-epoch
+                    :count 1
+                    :detail {:current-epoch current-epoch}}]]
+        {:ok? false :error :invalid-current-epoch :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
+
       (and (some? now-ms) (not (integer? now-ms)))
       (let [diags [{:effect :diagnose
                     :code :invalid-now-ms
@@ -1613,9 +1656,7 @@
                    (filter (fn [t]
                              (and (false? (:cap/revoked? t))
                                   (some? (normalize-capability-scope (:cap/scope t)))
-                                  (or (nil? (:cap/expires-at-ms t))
-                                      (and (some? now-ms)
-                                           (> (long (:cap/expires-at-ms t)) (long now-ms)))))))
+                                  (= :ok (capability-expiry-status t current-epoch now-ms)))))
                    (group-by :agent/pubkey)))
             {:keys [matches denied]}
             (reduce
@@ -1650,8 +1691,17 @@
                                 :cap/kind (:cap/kind row)
                                 :cap/scope (:cap/scope row)})
 
-                       (and (nil? now-ms)
-                            (integer? (:cap/expires-at-ms row)))
+                       (= :missing-current-epoch (capability-expiry-status row current-epoch now-ms))
+                       (update acc :denied conj
+                               {:effect :diagnose
+                                :code :missing-current-epoch-for-expiring-capability
+                                :count 1
+                                :agent/pubkey (:agent/pubkey row)
+                                :agent/id (:agent/id row)
+                                :cap/subnet-id (:cap/subnet-id row)
+                                :cap/kind (:cap/kind row)})
+
+                       (= :missing-now-ms (capability-expiry-status row current-epoch now-ms))
                        (update acc :denied conj
                                {:effect :diagnose
                                 :code :missing-now-ms-for-expiring-capability
@@ -1661,9 +1711,7 @@
                                 :cap/subnet-id (:cap/subnet-id row)
                                 :cap/kind (:cap/kind row)})
 
-                       (and (some? now-ms)
-                            (integer? (:cap/expires-at-ms row))
-                            (<= (long (:cap/expires-at-ms row)) (long now-ms)))
+                       (= :expired (capability-expiry-status row current-epoch now-ms))
                        (update acc :denied conj
                                {:effect :diagnose
                                 :code :capability-expired

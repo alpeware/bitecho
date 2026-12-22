@@ -670,12 +670,37 @@
              :subnet-id sub-id
              :seq seq-num}))))))
 
+(def default-transport-skew-epochs
+  "Wave 10C (BIP-EPOCH-AUTH Site #4): Default epoch skew tolerance (60 epochs ~= 120s at
+   devnet ~2s/epoch cadence, per Axiom 2922 L1 / Lumen 487) for `:network/transport`
+   capability descriptor `:expires-epoch` expiry checks."
+  60)
+
+(defn transport-entry-expired?
+  "Pure Sans-IO transport entry expiry check (Wave 10C):
+   - When `:expires-epoch` is a safe integer AND `current-epoch` is a positive integer,
+     validates strictly by consensus epoch (`current-epoch > expires-epoch + skew-epochs`)
+     with ZERO wall-clock dependency.
+   - Otherwise falls back (N-1 dual-accept) to legacy `:expires` ms timestamp."
+  [t current-epoch skew-epochs now-ms skew-tolerance-ms]
+  (let [exp-ep (:expires-epoch t)]
+    (if (and (integer? exp-ep)
+             (integer? current-epoch)
+             (pos? (long current-epoch)))
+      (> (long current-epoch) (+ (long exp-ep) (max 0 (long (or skew-epochs default-transport-skew-epochs)))))
+      (let [exp (:expires t)]
+        (and (integer? now-ms)
+             (integer? exp)
+             (> (long now-ms) (+ (long exp) (long skew-tolerance-ms))))))))
+
 (defn unpack-capability-descriptor
   "Verifies Blob and Pointer, checks size cap (`<= 192 KiB`), anti-rollback, active `supported-capability-types`,
    3-way authority/path/provider binding (`expected-path`), same-seq equivocation (`hwm-entry`),
-   and transport expiry + clock-skew tolerance (`120000 ms` default)."
-  [{:keys [blob pointer min-expected-seq expected-path hwm-entry now-ms skew-tolerance-ms]
-    :or {skew-tolerance-ms 120000}}]
+   and transport expiry (`:expires-epoch` primary with `default-transport-skew-epochs` = 60,
+   N-1 fallback to `:expires` + `120000 ms` clock-skew tolerance)."
+  [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs now-ms skew-tolerance-ms]
+    :or {skew-epochs default-transport-skew-epochs
+         skew-tolerance-ms 120000}}]
   (cond
     (and (map? blob)
          (some? (:blob/bytes blob))
@@ -723,12 +748,10 @@
           norm-prov (normalize-cap-spki-hex (:capability/provider decoded))
           transports (get-in decoded [:capability/metadata :transports])
           expired-transport? (and (= :network/transport cap-type)
-                                  (integer? now-ms)
                                   (seq transports)
                                   (every? (fn [t]
-                                            (let [exp (:expires t)]
-                                              (and (integer? exp)
-                                                   (> (long now-ms) (+ (long exp) (long skew-tolerance-ms))))))
+                                            (transport-entry-expired?
+                                             t current-epoch skew-epochs now-ms skew-tolerance-ms))
                                           transports))]
       (cond
         (not (contains? supported-capability-types cap-type))
@@ -769,7 +792,8 @@
         expired-transport?
         {:ok? false :error :expired-transport-descriptor
          :diagnose {:effect :diagnose :type :diagnose :reason :expired-transport-descriptor
-                    :path ptr-path :now-ms now-ms :skew-tolerance-ms skew-tolerance-ms}}
+                    :path ptr-path :current-epoch current-epoch :skew-epochs skew-epochs
+                    :now-ms now-ms :skew-tolerance-ms skew-tolerance-ms}}
 
         :else
         {:ok? true

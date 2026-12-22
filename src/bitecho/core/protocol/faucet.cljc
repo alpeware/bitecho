@@ -612,16 +612,31 @@
   "Maximum retained daily issuance buckets in faucet state so bucket history maps never grow unbounded."
   32)
 
+(defn resolve-faucet-day-bucket
+  "Wave 10C (BIP-EPOCH-AUTH Site #6): Pure Sans-IO deterministic daily issuance bucket
+   resolver. Uses `(quot (max 0 (long eff-epoch)) epd)` with ZERO wall-clock dependency
+   whenever `eff-epoch` is an integer; when `eff-epoch` is absent (`nil`), falls back to
+   `(quot now-ms 86400000)` and emits a counted Rule 5 `:faucet-day-bucket-wallclock-fallback`
+   `:diagnose` effect."
+  [eff-epoch now-ms epochs-per-day]
+  (let [epd (max 1 (long (or epochs-per-day bip058-faucet-default-epochs-per-day)))]
+    (if (integer? eff-epoch)
+      {:bucket (quot (max 0 (long eff-epoch)) epd)
+       :wallclock-fallback? false
+       :effects []}
+      {:bucket (quot (max 0 (long (or now-ms 0))) bip058-faucet-daily-window-ms)
+       :wallclock-fallback? true
+       :effects [{:effect :diagnose
+                  :type :diagnose
+                  :reason :faucet-day-bucket-wallclock-fallback}]})))
+
 (defn compute-faucet-day-bucket
   "Pure Sans-IO deterministic daily issuance bucket index (BIP-058 §5).
    Uses `(quot (long eff-epoch) epochs-per-day)` when `eff-epoch` is an integer,
    or `(quot (long now-ms) 86400000)` when `eff-epoch` is absent (`nil`).
    ZERO wall-clock calls inside pure core."
   [eff-epoch now-ms epochs-per-day]
-  (let [epd (max 1 (long (or epochs-per-day bip058-faucet-default-epochs-per-day)))]
-    (if (integer? eff-epoch)
-      (quot (max 0 (long eff-epoch)) epd)
-      (quot (max 0 (long (or now-ms 0))) bip058-faucet-daily-window-ms))))
+  (:bucket (resolve-faucet-day-bucket eff-epoch now-ms epochs-per-day)))
 
 (defn- record-bounded-bucket
   "Increments `bucket-key` by `amount` in `bucket-map` and deterministically prunes
@@ -1124,7 +1139,10 @@
          drip-amount (long (or (:drip-amount-ech state) bip058-faucet-default-claim-ech))
          epoch-cap (long (or (:epoch-drip-cap-ech state) 100000000))
          epoch-used (long (get-in state [:epoch-dripped epoch] 0))
-         day-bucket (compute-faucet-day-bucket raw-epoch now-ms (:epochs-per-day state))
+         bucket-res (resolve-faucet-day-bucket raw-epoch now-ms (:epochs-per-day state))
+         day-bucket (:bucket bucket-res)
+         bucket-fallback? (:wallclock-fallback? bucket-res)
+         bucket-effects (:effects bucket-res)
          daily-cap (long (or (:daily-drip-cap-ech state) bip058-faucet-default-daily-cap-ech))
          daily-used (long (get-in state [:daily-dripped day-bucket] 0))
          max-hist (max 1 (long (or (:max-daily-bucket-history state) default-max-daily-bucket-history)))
@@ -1233,7 +1251,9 @@
                                      (update :total-issued-ech (fnil + 0) drip-amount)
                                      (assoc-in [:blobs nullifier-cid] nullifier-blob)
                                      (cond-> nullifier-ptr
-                                       (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))]
+                                       (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))
+                                     (cond-> bucket-fallback?
+                                       (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0))))]
                          (cond-> {:ok?                true
                                   :mode               :blinded-voucher
                                   :blinded-voucher    (:voucher v-res)
@@ -1242,7 +1262,7 @@
                                   :nullifier-record   nullifier-record
                                   :nullifier-blob     nullifier-blob
                                   :hardware-nullifier hw-nullifier
-                                  :effects            []
+                                  :effects            bucket-effects
                                   :state              st'}
                            nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))
                    ;; Direct claim flow: receipt omits :hardware-nullifier; nullifier-blob omits :claimant & :credential-id-hash
@@ -1297,7 +1317,7 @@
                                   :receipt-cid        receipt-cid
                                   :receipt            receipt
                                   :receipt-blob       receipt-blob
-                                  :effects            []
+                                  :effects            bucket-effects
                                   :state              (-> state
                                                           (assoc :claim-seq next-seq)
                                                           (update :challenges dissoc nonce)
@@ -1312,7 +1332,9 @@
                                                           (cond-> receipt-ptr
                                                             (assoc-in [:pointers [net-uri receipt-path]] receipt-ptr))
                                                           (cond-> nullifier-ptr
-                                                            (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))}
+                                                            (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))
+                                                          (cond-> bucket-fallback?
+                                                            (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0))))}
                            receipt-ptr (assoc :receipt-pointer receipt-ptr)
                            nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)
                            signed-transfer (assoc :signed-transfer signed-transfer)))))))))))))))
@@ -1789,7 +1811,10 @@
                  ttl (when ttl-valid-type? (if (some? req-ttl) (long req-ttl) max-ttl))
                  epoch-cap (long (or (:epoch-spend-dac-cap-ech st-consumed) 100000000))
                  epoch-used (long (get-in st-consumed [:epoch-spend-dac-issued cur-ep] 0))
-                 day-bucket (compute-faucet-day-bucket raw-ep now-ms (:epochs-per-day st-consumed))
+                 bucket-res (resolve-faucet-day-bucket raw-ep now-ms (:epochs-per-day st-consumed))
+                 day-bucket (:bucket bucket-res)
+                 bucket-fallback? (:wallclock-fallback? bucket-res)
+                 bucket-effects (:effects bucket-res)
                  daily-cap (long (or (:daily-spend-dac-cap-ech st-consumed) bip058-faucet-default-daily-cap-ech))
                  daily-used (long (get-in st-consumed [:daily-spend-dac-issued day-bucket] 0))
                  max-hist (max 1 (long (or (:max-daily-bucket-history st-consumed) default-max-daily-bucket-history)))]
@@ -1912,7 +1937,10 @@
                                (assoc-in [:blobs nullifier-cid] nullifier-blob)
 
                                nullifier-ptr
-                               (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))]
+                               (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)
+
+                               bucket-fallback?
+                               (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0)))]
                      (cond-> {:ok? true
                               :dac-id dac-id
                               :vault-id vault-id
@@ -1925,8 +1953,9 @@
                               :auth-mode (:auth-mode auth-res)
                               :vault-spend-dac-issue-payload vault-payload
                               :signed-spend-dac signed-dac
-                              :effects [{:effect :submit-vault-spend-dac-issue
-                                         :payload vault-payload}]
+                              :effects (into [{:effect :submit-vault-spend-dac-issue
+                                               :payload vault-payload}]
+                                             bucket-effects)
                               :state st'}
                        hw-nullifier (assoc :hardware-nullifier hw-nullifier
                                            :nullifier-path nullifier-path
