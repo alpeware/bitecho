@@ -2089,25 +2089,38 @@
                                                        :body-map body-map
                                                        :error error})))))))
 
+(defn- node-synced-epoch
+  "Returns positive synced consensus epoch from a light-node state map or atom, else nil."
+  [state-or-atom]
+  (when state-or-atom
+    (let [st (if (satisfies? IDeref state-or-atom) @state-or-atom state-or-atom)
+          ep (or (:finalized-epoch st) (:epoch st) 0)]
+      (when (and (integer? ep) (pos? ep))
+        (long ep)))))
+
 (defn- node-read-auth-headers
-  "Signs BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers when signing credentials are available."
-  [pubkey-hex privkey-or-provider method path subnet]
-  (when (and (string? pubkey-hex) (not (str/blank? pubkey-hex)) (some? privkey-or-provider))
-    (let [signer (cond
-                   (fn? privkey-or-provider) privkey-or-provider
-                   (instance? js/Uint8Array privkey-or-provider) privkey-or-provider
-                   :else #(kp/sign privkey-or-provider %))
-          ts (.now js/Date)
-          nonce (str ts "-" (.toString (.randomBytes node-crypto 8) "hex"))]
-      (try
-        (core-infra/sign-http-read-auth
-         signer pubkey-hex
-         {:method method
-          :path path
-          :subnet subnet
-          :timestamp-ms ts
-          :nonce nonce})
-        (catch :default _ nil)))))
+  "Signs BIP A Wave 2 (U5) / Wave 10B `X-Bitecho-Read-Sig` headers when signing credentials
+   are available. Emits v2 `X-Bitecho-Read-Epoch` when synced `epoch > 0`, else legacy v1."
+  ([pubkey-hex privkey-or-provider method path subnet]
+   (node-read-auth-headers pubkey-hex privkey-or-provider method path subnet nil))
+  ([pubkey-hex privkey-or-provider method path subnet epoch]
+   (when (and (string? pubkey-hex) (not (str/blank? pubkey-hex)) (some? privkey-or-provider))
+     (let [signer (cond
+                    (fn? privkey-or-provider) privkey-or-provider
+                    (instance? js/Uint8Array privkey-or-provider) privkey-or-provider
+                    :else #(kp/sign privkey-or-provider %))
+           ts (.now js/Date)
+           nonce (str ts "-" (.toString (.randomBytes node-crypto 8) "hex"))]
+       (try
+         (core-infra/sign-http-read-auth
+          signer pubkey-hex
+          {:method method
+           :path path
+           :subnet subnet
+           :timestamp-ms ts
+           :epoch epoch
+           :nonce nonce})
+         (catch :default _ nil))))))
 
 (defn hydrate-artifact-get-async!
   "P0 Pointer-Layer Read-Through + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b (Node.js):
@@ -2163,7 +2176,7 @@
                           (fn []
                             (let [blob-path (str "/artifact/v1/blob/" req-cid)
                                   hdrs (when has-rpc-creds?
-                                         (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth))]
+                                         (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth (node-synced-epoch state-atom)))]
                               (http-get-bytes!
                                (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
                                                      (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
@@ -2314,7 +2327,7 @@
               (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))
                              "&path=" (js/encodeURIComponent norm-path))
                     hdrs (when has-rpc-creds?
-                           (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" (str req-sub)))]
+                           (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" (str req-sub) (node-synced-epoch state-atom)))]
                 (http-get-string!
                  url 10000 hdrs
                  (fn [body]
@@ -2359,7 +2372,7 @@
          rpc-pk (or (:pubkey-hex opts) (:pubkey opts) (:pubkey-hex id) (:pubkey id))
          rpc-sk (or (:privkey-bytes opts) (:privkey-bytes id) (:key-provider id))
          auth-hdrs (fn [path sub]
-                     (node-read-auth-headers rpc-pk rpc-sk "GET" path sub))]
+                     (node-read-auth-headers rpc-pk rpc-sk "GET" path sub (node-synced-epoch state-atom)))]
      (if-not (and (:needed? plan) base)
        (cb @state-atom)
        (let [kind (:kind plan)
@@ -2570,7 +2583,8 @@
                     ptr-url (str base "/artifact/v1/pointer")
                     ptr-edn (pr-str (:pointer pub-art))
                     auth-hdrs (when (and blob-signer blob-pk blob-cid)
-                                (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (.now js/Date)))]
+                                (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (.now js/Date)
+                                                                {:epoch (node-synced-epoch state-atom)}))]
                 (http-post-bytes-detailed!
                  blob-url (:blob-bytes pub-art)
                  (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
@@ -3193,7 +3207,8 @@
               legacy-backup!
               (fn []
                 (let [blob-buf (.from js/Buffer raw-bytes)
-                      auth-hdrs (core-infra/sign-http-blob-auth #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date))]
+                      auth-hdrs (core-infra/sign-http-blob-auth #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date)
+                                                                {:epoch (node-synced-epoch state-atom)})]
                   (node-http-request!
                    (str base-url "/artifact/v1/blob")
                    "POST"
@@ -3291,7 +3306,7 @@
                                                (:relay-url cmd-map) relay-url (:relay-url opts)))
           list-url (str base-url "/artifact/v1/list?subnet=" (js/encodeURIComponent sub-id)
                         "&prefix=" (js/encodeURIComponent path))
-          list-hdrs (or (node-read-auth-headers own-pk provider "GET" "/artifact/v1/list" sub-id) {})]
+          list-hdrs (or (node-read-auth-headers own-pk provider "GET" "/artifact/v1/list" sub-id (node-synced-epoch state-atom)) {})]
       (node-http-request!
        list-url "GET" list-hdrs nil 10000
        (fn [l-res]
@@ -3312,7 +3327,7 @@
                               :pointer/proof {:proof/type :self}
                               :pointer/sig (get matched "sig")}
                      blob-path (str "/artifact/v1/blob/" cid)
-                     blob-hdrs (or (node-read-auth-headers own-pk provider "GET" blob-path sub-id) {})]
+                     blob-hdrs (or (node-read-auth-headers own-pk provider "GET" blob-path sub-id (node-synced-epoch state-atom)) {})]
                  (node-http-request!
                   (str base-url blob-path "?subnet=" (js/encodeURIComponent sub-id)) "GET" blob-hdrs nil 10000
                   (fn [b-res]
@@ -5655,7 +5670,7 @@
         id-pk (or (:pubkey-hex identity) (:pubkey identity))
         id-sk (or (:privkey-bytes identity) (:key-provider identity))
         auth-opts (fn [path sub]
-                    (when-let [h (node-read-auth-headers id-pk id-sk "GET" path sub)]
+                    (when-let [h (node-read-auth-headers id-pk id-sk "GET" path sub (node-synced-epoch state-atom))]
                       {:headers h}))
         fail! (fn [err detail & [extra]]
                 (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))]
@@ -5901,7 +5916,7 @@
               (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent eff-sub)
                              "&path=" (js/encodeURIComponent clean-path))
                     hdrs (when has-rpc-creds?
-                           (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub))]
+                           (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub (node-synced-epoch state-atom)))]
                 (http-get-bytes!
                  url nil 5000 (when hdrs {:headers hdrs})
                  (fn [res]
@@ -5992,7 +6007,7 @@
                               (fn []
                                 (let [bpath (str "/artifact/v1/blob/" norm-cid)
                                       hdrs (when has-rpc-creds?
-                                             (node-read-auth-headers rpc-pk rpc-sk "GET" bpath sub-id))
+                                             (node-read-auth-headers rpc-pk rpc-sk "GET" bpath sub-id (node-synced-epoch state-atom)))
                                       q (when (and (string? sub-id) (not (str/blank? sub-id)))
                                           (str "?subnet=" (js/encodeURIComponent sub-id)))
                                       get-opts (cond-> {}
@@ -9123,7 +9138,7 @@
                           (when state-file
                             (try (save-light-state-async! state-file @state-atom)
                                  (catch :default _ nil))))))
-            ptr-hdrs (node-read-auth-headers id-pk id-sk "GET" "/artifact/v1/pointer" sub)]
+            ptr-hdrs (node-read-auth-headers id-pk id-sk "GET" "/artifact/v1/pointer" sub (node-synced-epoch state-atom))]
         (http-get-string!
          (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
               "&path=" (js/encodeURIComponent (str path)))
@@ -9139,7 +9154,7 @@
                (commit! {:ok? false :error :keybox-bundle-pointer-failed})
                (let [cid (:pointer/target (:pointer v))
                      blob-path (str "/artifact/v1/blob/" cid)
-                     blob-hdrs (node-read-auth-headers id-pk id-sk "GET" blob-path sub)]
+                     blob-hdrs (node-read-auth-headers id-pk id-sk "GET" blob-path sub (node-synced-epoch state-atom))]
                  (http-get-bytes!
                   (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
                   nil 15000 (when (seq blob-hdrs) {:headers blob-hdrs})

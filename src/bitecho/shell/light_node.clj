@@ -538,23 +538,36 @@
     (catch Exception e
       (on-done (ln-shared/decode-http-rpc-response {:error (.getMessage e)})))))
 
+(defn- synced-epoch-from-state
+  "Returns positive synced consensus epoch from a light-node state map or atom, else nil."
+  [state-or-atom]
+  (when state-or-atom
+    (let [st (if (instance? clojure.lang.IDeref state-or-atom) @state-or-atom state-or-atom)
+          ep (or (:finalized-epoch st) (:epoch st) 0)]
+      (when (and (integer? ep) (pos? ep))
+        (long ep)))))
+
 (defn- apply-jvm-read-auth-headers
-  "Signs BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers onto a `HttpRequest$Builder`
-   when `rpc-pk` and `rpc-sk` are available."
-  [^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet]
-  (when (and (string? rpc-pk) (not (str/blank? rpc-pk)) (bytes? rpc-sk))
-    (let [ts (System/currentTimeMillis)
-          nonce (str ts "-" (java.util.UUID/randomUUID))
-          hdrs (core-infra/sign-http-read-auth
-                rpc-sk rpc-pk
-                {:method method
-                 :path path
-                 :subnet subnet
-                 :timestamp-ms ts
-                 :nonce nonce})]
-      (doseq [[k v] hdrs]
-        (.header bldr (str k) (str v)))))
-  bldr)
+  "Signs BIP A Wave 2 (U5) / Wave 10B `X-Bitecho-Read-Sig` headers onto a `HttpRequest$Builder`
+   when `rpc-pk` and `rpc-sk` are available. Emits v2 `X-Bitecho-Read-Epoch` when synced
+   `epoch > 0`, falling back to legacy v1 `X-Bitecho-Read-Ts` on cold boot."
+  ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet]
+   (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk method path subnet nil))
+  ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet epoch]
+   (when (and (string? rpc-pk) (not (str/blank? rpc-pk)) (bytes? rpc-sk))
+     (let [ts (System/currentTimeMillis)
+           nonce (str ts "-" (java.util.UUID/randomUUID))
+           hdrs (core-infra/sign-http-read-auth
+                 rpc-sk rpc-pk
+                 {:method method
+                  :path path
+                  :subnet subnet
+                  :timestamp-ms ts
+                  :epoch epoch
+                  :nonce nonce})]
+       (doseq [[k v] hdrs]
+         (.header bldr (str k) (str v)))))
+   bldr))
 
 (defn fetch-and-hydrate-artifact-blob!
   "BIP-026 S3.1 + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Fail-closed read-through fetch
@@ -628,7 +641,7 @@
                    bldr (-> (HttpRequest/newBuilder (URI/create url))
                             (.timeout (Duration/ofMillis 15000))
                             (.GET))
-                   _ (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" blob-path sub-for-auth)
+                   _ (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" blob-path sub-for-auth (synced-epoch-from-state state-atom))
                    req (.build bldr)
                    resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofInputStream))
                    status (.statusCode resp)]
@@ -745,7 +758,7 @@
                              (let [bldr (-> (HttpRequest/newBuilder (URI/create url))
                                             (.timeout (Duration/ofMillis 15000))
                                             (.GET))
-                                   _ (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub)
+                                   _ (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub (synced-epoch-from-state state-atom))
                                    req (.build bldr)
                                    resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
                                    status (.statusCode resp)]
@@ -1173,7 +1186,7 @@
                         (let [bldr (-> (HttpRequest/newBuilder (URI/create url))
                                        (.timeout (Duration/ofMillis timeout-ms))
                                        (.GET))]
-                          (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" path sub)
+                          (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" path sub (synced-epoch-from-state state-atom))
                           (.build bldr)))]
      (if-not (and (:needed? plan) (seq urls))
        @state-atom
@@ -1384,7 +1397,8 @@
               (swap! state-atom update-in [:diagnostics :capability-publish-legacy-http-fallback] (fnil inc 0))
               (try
                 (let [auth-hdrs (when (and blob-signer blob-pk blob-cid)
-                                  (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (System/currentTimeMillis)))
+                                  (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (System/currentTimeMillis)
+                                                                  {:epoch (synced-epoch-from-state state-atom)}))
                       b-bldr (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
                                  (.timeout (Duration/ofMillis 15000))
                                  (.header "Content-Type" (or (:media-type pub-art) "application/octet-stream")))
@@ -1716,21 +1730,23 @@
 
 (defn- default-http-post-blob!
   ([relay-base-url pubkey blob]
-   (default-http-post-blob! relay-base-url pubkey blob nil))
+   (default-http-post-blob! relay-base-url pubkey blob nil nil))
   ([relay-base-url pubkey blob signer]
+   (default-http-post-blob! relay-base-url pubkey blob signer nil))
+  ([relay-base-url pubkey blob signer opts]
    (try
      (let [client (default-http-client)
            url (str (jvm-artifact-base-url relay-base-url) "/artifact/v1/blob")
            auth-hdrs (when (and signer pubkey (:blob/cid blob))
-                       (core-infra/sign-http-blob-auth signer pubkey (:blob/cid blob) (System/currentTimeMillis)))
+                       (core-infra/sign-http-blob-auth signer pubkey (:blob/cid blob) (System/currentTimeMillis) opts))
            bldr (-> (HttpRequest/newBuilder (URI/create url))
                     (.timeout (Duration/ofSeconds 10))
                     (.header "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian"))
                     (.header "X-Bitecho-Blob-Cid" (:blob/cid blob))
                     (.header "X-Bitecho-Pubkey" (str (or (get auth-hdrs "X-Bitecho-Pubkey") pubkey))))
-           _ (when auth-hdrs
-               (.header bldr "X-Bitecho-Blob-Ts" (get auth-hdrs "X-Bitecho-Blob-Ts"))
-               (.header bldr "X-Bitecho-Blob-Sig" (get auth-hdrs "X-Bitecho-Blob-Sig")))
+           _ (doseq [[k v] auth-hdrs
+                     :when (and (not= k "X-Bitecho-Pubkey") (some? v))]
+               (.header bldr (str k) (str v)))
            req (-> bldr
                    (.POST (HttpRequest$BodyPublishers/ofByteArray ^bytes (:blob/bytes blob)))
                    (.build))
@@ -3809,7 +3825,7 @@
                               (.timeout (Duration/ofSeconds 5))
                               (.GET))
                      _ (when has-creds?
-                         (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub))
+                         (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub (synced-epoch-from-state st-atom)))
                      req (.build bldr)
                      r (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
                      status (.statusCode r)]
@@ -3997,7 +4013,8 @@
                                     (when (and (string? s) (not (str/blank? s)))
                                       (try (json/read-str s) (catch Exception _ nil))))
                   blob-auth (when (and needs-blob? blob blob-signer blob-pk (:blob/cid blob))
-                              (core-infra/sign-http-blob-auth blob-signer blob-pk (:blob/cid blob) (System/currentTimeMillis)))
+                              (core-infra/sign-http-blob-auth blob-signer blob-pk (:blob/cid blob) (System/currentTimeMillis)
+                                                              {:epoch (synced-epoch-from-state (:storage-rpc-state-snapshot resp))}))
                   blob-eval (if (and needs-blob? blob)
                               (let [br (post-bytes-req! "/artifact/v1/blob"
                                                         ^bytes (:blob/bytes blob)
@@ -4328,7 +4345,7 @@
                        (let [bldr (-> (HttpRequest/newBuilder (URI/create url))
                                       (.timeout (Duration/ofSeconds timeout-s))
                                       (.GET))]
-                         (apply-jvm-read-auth-headers bldr id-pk id-sk "GET" path sub)
+                         (apply-jvm-read-auth-headers bldr id-pk id-sk "GET" path sub (synced-epoch-from-state state-atom))
                          (.build bldr)))]
     (cond
       (nil? base-url)

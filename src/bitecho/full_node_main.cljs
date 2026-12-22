@@ -2328,19 +2328,59 @@
       (into (set (or base #{})) cids)
       base)))
 
+(defn- gate-http-read-auth-with-nonce!
+  "Wave 10B: Applies epoch-aware `verify-http-read-auth` (v2 epoch or N-1 legacy v1),
+   emits counted Rule 5 `:legacy-wallclock-read-auth` diagnostic on legacy v1, and enforces
+   epoch-bounded replay protection via `core-infra/check-and-record-http-read-nonce` inside
+   existing `(:shell-atom rt)` (`SRC_ATOMS +0`)."
+  [rt req method clean-path subnet-id now-ms]
+  (let [srv-ep (current-finalized-epoch rt)
+        raw-auth (core-infra/verify-http-read-auth
+                  {:pubkey (get-header req "x-bitecho-pubkey")
+                   :sig-hex (get-header req "x-bitecho-read-sig")
+                   :ts-str (get-header req "x-bitecho-read-ts")
+                   :epoch-str (get-header req "x-bitecho-read-epoch")
+                   :nonce (get-header req "x-bitecho-read-nonce")
+                   :method method
+                   :path clean-path
+                   :subnet subnet-id
+                   :now-ms now-ms
+                   :server-epoch srv-ep})]
+    (if-not (:ok? raw-auth)
+      raw-auth
+      (do
+        (when (and (:shell-atom rt) (:legacy-wallclock? raw-auth) (:diagnose raw-auth))
+          (apply-shell-event! (:shell-atom rt) (:diagnose raw-auth)))
+        (if-let [sa (:shell-atom rt)]
+          (let [nonce-res-ref (volatile! nil)
+                _ (swap! sa
+                         (fn [st]
+                           (let [nr (core-infra/check-and-record-http-read-nonce
+                                     (:http-read-nonces st)
+                                     {:reader (:reader raw-auth)
+                                      :nonce (:nonce raw-auth)
+                                      :auth-version (:auth-version raw-auth)
+                                      :epoch (:epoch raw-auth)
+                                      :ts-ms (:ts-ms raw-auth)
+                                      :server-epoch srv-ep
+                                      :now-ms now-ms})]
+                             (vreset! nonce-res-ref nr)
+                             (assoc st :http-read-nonces (:nonces nr)))))
+                nr @nonce-res-ref]
+            (if (:ok? nr)
+              raw-auth
+              (do
+                (when (:diagnose nr)
+                  (apply-shell-event! sa (:diagnose nr)))
+                {:ok? false :error (:error nr) :diagnose (:diagnose nr)})))
+          raw-auth)))))
+
 (defn- check-artifact-read-acl!
-  "BIP A Wave 2 (U5): Verifies `X-Bitecho-Read-Sig` headers and evaluates pure
-   `core-infra/evaluate-artifact-read-acl` for `/artifact/v1/{list,pointer,blob}`."
+  "BIP A Wave 2 (U5) / Wave 10B: Verifies `X-Bitecho-Read-Sig` headers (v2 epoch or N-1 v1)
+   with replay-nonce gating and evaluates pure `core-infra/evaluate-artifact-read-acl` for
+   `/artifact/v1/{list,pointer,blob}`."
   [rt req method clean-path subnet-id artifact-path cid public-blob-cids now-ms]
-  (let [read-auth (core-infra/verify-http-read-auth
-                   {:pubkey (get-header req "x-bitecho-pubkey")
-                    :sig-hex (get-header req "x-bitecho-read-sig")
-                    :ts-str (get-header req "x-bitecho-read-ts")
-                    :nonce (get-header req "x-bitecho-read-nonce")
-                    :method method
-                    :path clean-path
-                    :subnet subnet-id
-                    :now-ms now-ms})
+  (let [read-auth (gate-http-read-auth-with-nonce! rt req method clean-path subnet-id now-ms)
         read-acl (core-infra/evaluate-artifact-read-acl
                   {:subnet-id subnet-id
                    :artifact-path artifact-path
@@ -2450,8 +2490,10 @@
                                              {:pubkey (get-header req "x-bitecho-pubkey")
                                               :sig-hex (get-header req "x-bitecho-blob-sig")
                                               :ts-str (get-header req "x-bitecho-blob-ts")
+                                              :epoch-str (get-header req "x-bitecho-blob-epoch")
                                               :cid (:blob/cid blob)
-                                              :now-ms now-ms}))
+                                              :now-ms now-ms
+                                              :server-epoch (current-finalized-epoch rt)}))
                                  post-enf-gate (core-infra/evaluate-http-artifact-enforcement
                                                 {:method "POST"
                                                  :path clean-path
@@ -2485,10 +2527,15 @@
                                (do
                                  (when (:shell-atom rt)
                                    (apply-shell-event! (:shell-atom rt) (:diagnose auth-res)))
-                                 (send-json! res 403 {:ok false :error (name (or (:error auth-res) :http-blob-auth-failed))}))
+                                 (when (:retryable? auth-res)
+                                   (.setHeader res "Retry-After" "5"))
+                                 (send-json! res (if (:retryable? auth-res) 503 403)
+                                             {:ok false :error (name (or (:error auth-res) :http-blob-auth-failed))}))
 
                                :else
-                               (let [sender (:sender auth-res)
+                               (let [_ (when (and (:shell-atom rt) (:legacy-wallclock? auth-res) (:diagnose auth-res))
+                                         (apply-shell-event! (:shell-atom rt) (:diagnose auth-res)))
+                                     sender (:sender auth-res)
                                      adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob
                                                                                            :blob blob
                                                                                            :sender sender})]
@@ -2542,15 +2589,7 @@
               inst @(:subnet-atom rt)
               matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst ncid)
               q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
-              read-auth (core-infra/verify-http-read-auth
-                         {:pubkey (get-header req "x-bitecho-pubkey")
-                          :sig-hex (get-header req "x-bitecho-read-sig")
-                          :ts-str (get-header req "x-bitecho-read-ts")
-                          :nonce (get-header req "x-bitecho-read-nonce")
-                          :method method
-                          :path clean-path
-                          :subnet (or q-subnet "")
-                          :now-ms now-ms})
+              read-auth (gate-http-read-auth-with-nonce! rt req method clean-path (or q-subnet "") now-ms)
               pub-blob-cids (effective-public-blob-cids rt inst meter-policy)
               read-acl (core-infra/evaluate-blob-read-acl
                         {:cid ncid
@@ -4229,7 +4268,7 @@
       (do
         (.writeHead res 204 #js {"Access-Control-Allow-Origin" "*"
                                  "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
-                                 "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Ts, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Ts, X-Bitecho-Read-Nonce"})
+                                 "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Epoch, X-Bitecho-Poll-Epoch, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Ts, X-Bitecho-Blob-Epoch, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Ts, X-Bitecho-Read-Epoch, X-Bitecho-Read-Nonce"})
         (.end res))
 
       (str/starts-with? raw-path "/relay/v1/")
@@ -6340,7 +6379,7 @@
                                                         :node-id nid
                                                         :path (:path pub)})
                                       (let [h (nth targets idx)
-                                            blob-auth (core-infra/sign-http-blob-auth auth-priv auth-pub (:blob/cid blob) now-ms)]
+                                            blob-auth (core-infra/sign-http-blob-auth auth-priv auth-pub (:blob/cid blob) now-ms {:epoch fin-ep})]
                                         (post-https-artifact!
                                          h "/artifact/v1/blob" "application/edn" blob-buf blob-auth
                                          (fn [ok1 _]

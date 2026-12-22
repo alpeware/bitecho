@@ -1013,7 +1013,7 @@
       {:response/status 204
        :response/headers {"Access-Control-Allow-Origin" "*"
                           "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
-                          "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Ts, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Ts, X-Bitecho-Read-Nonce"}
+                          "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Epoch, X-Bitecho-Poll-Epoch, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Ts, X-Bitecho-Blob-Epoch, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Ts, X-Bitecho-Read-Epoch, X-Bitecho-Read-Nonce"}
        :response/body nil}
 
       (not (or (= method :GET) (= method :HEAD)))
@@ -2907,8 +2907,14 @@
                                               {:pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
                                                :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
                                                :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
+                                               :epoch-str (first (get (:request/headers req) :header/x-bitecho-blob-epoch))
                                                :cid (:blob/cid blob)
-                                               :now-ms now-ms}))
+                                               :now-ms now-ms
+                                               :server-epoch (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
+                                                                         (:last-executed-finalized-epoch @sa))
+                                                                       (when-let [sa (:subnet-atom target-rt)]
+                                                                         (:epoch @sa))
+                                                                       0))}))
                                   post-enf-gate (core-infra/evaluate-http-artifact-enforcement
                                                  {:method :POST
                                                   :path clean-path
@@ -2941,13 +2947,16 @@
                                   (when-let [da (:diagnostics-atom target-rt)]
                                     (swap! da update :http-blob-auth-failed (fnil inc 0)))
                                   (send-response exchange
-                                                 {:response/status 403
-                                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                                 {:response/status (if (:retryable? auth-res) 503 403)
+                                                  :response/headers (cond-> {"Content-Type" "application/json; charset=utf-8"}
+                                                                      (:retryable? auth-res) (assoc "Retry-After" "5"))
                                                   :response/body (json/write-str {"ok" false
                                                                                   "error" (name (or (:error auth-res) :http-blob-auth-failed))})}))
 
                                 :else
-                                (let [sender (:sender auth-res)
+                                (let [_ (when (and (:legacy-wallclock? auth-res) (:diagnostics-atom target-rt))
+                                          (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-blob-auth (fnil inc 0)))
+                                      sender (:sender auth-res)
                                       sub-res (infra/submit-event! target-rt
                                                                    {:type :put-blob
                                                                     :blob blob
@@ -2990,15 +2999,47 @@
                   q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
                   matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst req-cid)
                   hdr-fn (fn [k] (first (get (:request/headers req) k)))
-                  read-auth (core-infra/verify-http-read-auth
-                             {:pubkey (hdr-fn :header/x-bitecho-pubkey)
-                              :sig-hex (hdr-fn :header/x-bitecho-read-sig)
-                              :ts-str (hdr-fn :header/x-bitecho-read-ts)
-                              :nonce (hdr-fn :header/x-bitecho-read-nonce)
-                              :method (name method)
-                              :path clean-path
-                              :subnet (or q-subnet "")
-                              :now-ms (System/currentTimeMillis)})
+                  srv-ep (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
+                                     (:last-executed-finalized-epoch @sa))
+                                   (:epoch inst)
+                                   0))
+                  now-read-ms (System/currentTimeMillis)
+                  raw-read-auth (core-infra/verify-http-read-auth
+                                 {:pubkey (hdr-fn :header/x-bitecho-pubkey)
+                                  :sig-hex (hdr-fn :header/x-bitecho-read-sig)
+                                  :ts-str (hdr-fn :header/x-bitecho-read-ts)
+                                  :epoch-str (hdr-fn :header/x-bitecho-read-epoch)
+                                  :nonce (hdr-fn :header/x-bitecho-read-nonce)
+                                  :method (name method)
+                                  :path clean-path
+                                  :subnet (or q-subnet "")
+                                  :now-ms now-read-ms
+                                  :server-epoch srv-ep})
+                  _ (when (and (:ok? raw-read-auth) (:legacy-wallclock? raw-read-auth) (:diagnostics-atom target-rt))
+                      (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-read-auth (fnil inc 0)))
+                  read-auth (if-not (:ok? raw-read-auth)
+                              raw-read-auth
+                              (if-let [da (:diagnostics-atom target-rt)]
+                                (let [nr-ref (volatile! nil)
+                                      _ (swap! da
+                                               (fn [m]
+                                                 (let [nr (core-infra/check-and-record-http-read-nonce
+                                                           (:http-read-nonces m)
+                                                           {:reader (:reader raw-read-auth)
+                                                            :nonce (:nonce raw-read-auth)
+                                                            :auth-version (:auth-version raw-read-auth)
+                                                            :epoch (:epoch raw-read-auth)
+                                                            :ts-ms (:ts-ms raw-read-auth)
+                                                            :server-epoch srv-ep
+                                                            :now-ms now-read-ms})]
+                                                   (vreset! nr-ref nr)
+                                                   (cond-> (assoc m :http-read-nonces (:nonces nr))
+                                                     (not (:ok? nr)) (update (get-in nr [:diagnose :reason] :http-read-nonce-replayed) (fnil inc 0))))))
+                                      nr @nr-ref]
+                                  (if (:ok? nr)
+                                    raw-read-auth
+                                    {:ok? false :error (:error nr) :diagnose (:diagnose nr)}))
+                                raw-read-auth))
                   kb-read-acl (when (:ok? read-auth)
                                 (core-infra/evaluate-blob-read-acl
                                  {:cid req-cid

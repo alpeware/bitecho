@@ -35,18 +35,23 @@
 (defonce ^:private read-auth-nonce-seq (atom 0))
 
 (defn build-read-auth-headers
-  "Purely builds signed BIP A Wave 2 (`U5`) `X-Bitecho-Read-Sig` headers for
-   `GET url-str` on `subnet` when `read-auth-identity` (`{:pubkey-hex :signer}`)
-   is provided; returns `nil` when `read-auth-identity` is nil."
+  "Purely builds signed BIP A Wave 2 (`U5`) / Wave 10B `X-Bitecho-Read-Sig` headers for
+   `GET url-str` on `subnet` when `read-auth-identity` (`{:pubkey-hex :signer}` + optional
+   `:epoch`) is provided; returns `nil` when `read-auth-identity` is nil. Emits v2
+   `X-Bitecho-Read-Epoch` when synced `:epoch > 0`, falling back to legacy v1 `X-Bitecho-Read-Ts`
+   on cold boot."
   ([read-auth-identity subnet url-str]
-   (build-read-auth-headers read-auth-identity subnet url-str (System/currentTimeMillis)))
+   (build-read-auth-headers read-auth-identity subnet url-str (System/currentTimeMillis) nil))
   ([read-auth-identity subnet url-str now-ms]
+   (build-read-auth-headers read-auth-identity subnet url-str now-ms nil))
+  ([read-auth-identity subnet url-str now-ms opts]
    (when (and (map? read-auth-identity)
               (string? (:pubkey-hex read-auth-identity))
               (not (str/blank? (:pubkey-hex read-auth-identity)))
               (fn? (:signer read-auth-identity)))
      (let [path (.getPath (URL. (str url-str)))
-           nonce (str "tf-" now-ms "-" (swap! read-auth-nonce-seq inc))]
+           nonce (str "tf-" now-ms "-" (swap! read-auth-nonce-seq inc))
+           ep (or (:epoch opts) (:epoch read-auth-identity))]
        (core-infra/sign-http-read-auth
         (:signer read-auth-identity)
         (:pubkey-hex read-auth-identity)
@@ -54,6 +59,7 @@
          :path path
          :subnet (str subnet)
          :timestamp-ms (long now-ms)
+         :epoch ep
          :nonce nonce})))))
 
 (defn- load-read-auth-identity-readonly!

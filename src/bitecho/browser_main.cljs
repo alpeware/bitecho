@@ -6197,15 +6197,27 @@
                (:private-key kp-map))]
     {:pk pk :sk sk :provider provider :locked? locked?}))
 
+(defn- browser-synced-epoch
+  "Returns positive synced consensus epoch from browser node atom `na` if available, else nil."
+  [na]
+  (when na
+    (let [cur (if (satisfies? IDeref na) @na na)
+          ls (:light-state cur)
+          ep (or (:finalized-epoch ls) (:epoch ls) (:finalized-epoch cur) (:epoch cur) 0)]
+      (when (and (integer? ep) (pos? ep))
+        (long ep)))))
+
 (defn browser-read-auth-fetch-opts
-  "Builds `fetch` init options with signed BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers
+  "Builds `fetch` init options with signed BIP A Wave 2 (U5) / Wave 10B `X-Bitecho-Read-Sig`
+   headers (v2 `X-Bitecho-Read-Epoch` when synced, else legacy v1 `X-Bitecho-Read-Ts`)
    when `na` has an unlocked synchronous browser identity/keypair (supporting live `create-browser-node`
    shape `:light-state` + `:keypair {:public-key :private-key}` and sync `IKeyProvider`);
    falls back to unsigned `{\"method\" method}` when locked, uninitialized, or async-only."
   [na method path subnet]
   (let [m-str (str (or method "GET"))
         base #js {"method" m-str}
-        {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na nil)]
+        {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na nil)
+        ep (browser-synced-epoch na)]
     (if (and (string? pk) (not (str/blank? pk)) (or sk (and provider (not locked?))))
       (try
         (let [signer (if sk
@@ -6223,6 +6235,7 @@
                      :path (str (or path ""))
                      :subnet (str (or subnet ""))
                      :timestamp-ms ts
+                     :epoch ep
                      :nonce nonce})]
           (gobj/set base "headers" (clj->js hdrs))
           base)
@@ -6232,14 +6245,15 @@
 (defn browser-read-auth-fetch-opts-async
   "Async Promise variant of `browser-read-auth-fetch-opts` supporting non-extractable WebCrypto /
    WebAuthn PRF `IAsyncKeyProvider` via `kp/sign-async` as well as synchronous memory keys.
-   Resolves to `fetch` init object with `X-Bitecho-Read-Sig` headers (or unsigned `{\"method\" method}`
-   when locked or uninitialized)."
+   Resolves to `fetch` init object with `X-Bitecho-Read-Sig` headers (v2 `X-Bitecho-Read-Epoch`
+   when synced, else legacy v1 `X-Bitecho-Read-Ts`; unsigned `{\"method\" method}` when locked)."
   ([na method path subnet]
    (browser-read-auth-fetch-opts-async na method path subnet nil))
   ([na method path subnet provider-override]
    (let [m-str (str (or method "GET"))
          base #js {"method" m-str}
-         {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na provider-override)]
+         {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na provider-override)
+         ep (browser-synced-epoch na)]
      (if-not (and (string? pk) (not (str/blank? pk)) (or sk (and provider (not locked?))))
        (js/Promise.resolve base)
        (let [ts (.now js/Date)
@@ -6252,19 +6266,25 @@
                           :path (str (or path ""))
                           :subnet (str (or subnet ""))
                           :timestamp-ms ts
+                          :epoch ep
                           :nonce nonce})]
                (gobj/set base "headers" (clj->js hdrs))
                (js/Promise.resolve base))
              (catch :default _ (js/Promise.resolve base)))
-           (let [msg-bytes (core-infra/http-read-auth-signing-bytes
-                            m-str (str (or path "")) (str (or subnet "")) ts nonce)]
+           (let [msg-bytes (if ep
+                             (core-infra/http-read-auth-v2-signing-bytes
+                              m-str (str (or path "")) (str (or subnet "")) ep nonce)
+                             (core-infra/http-read-auth-signing-bytes
+                              m-str (str (or path "")) (str (or subnet "")) ts nonce))]
              (-> (js/Promise.resolve (kp/sign-async provider msg-bytes))
                  (.then (fn [sig-bytes]
                           (if (or (nil? sig-bytes)
                                   (and (map? sig-bytes) (false? (:ok? sig-bytes)))
                                   (not (fressian/bytes? sig-bytes)))
                             base
-                            (let [hdrs (core-infra/format-http-read-auth-headers pk ts nonce sig-bytes)]
+                            (let [hdrs (if ep
+                                         (core-infra/format-http-read-auth-v2-headers pk ep nonce sig-bytes)
+                                         (core-infra/format-http-read-auth-headers pk ts nonce sig-bytes))]
                               (gobj/set base "headers" (clj->js hdrs))
                               base))))
                  (.catch (fn [_] base))))))))))
@@ -7628,7 +7648,10 @@
                                          (let [blob-url (str relay-base "/artifact/v1/blob")
                                                ptr-url (str relay-base "/artifact/v1/pointer")
                                                blob-ts (.now js/Date)
-                                               blob-auth-bytes (core-infra/http-blob-auth-signing-bytes (:blob/cid blob) blob-ts)]
+                                               blob-ep (browser-synced-epoch na)
+                                               blob-auth-bytes (if blob-ep
+                                                                 (core-infra/http-blob-auth-v2-signing-bytes (:blob/cid blob) blob-ep)
+                                                                 (core-infra/http-blob-auth-signing-bytes (:blob/cid blob) blob-ts))]
                                            (-> (js/Promise.resolve (kp/sign-async provider blob-auth-bytes))
                                                (.then (fn [blob-sig]
                                                         (if (or (nil? blob-sig)
@@ -7640,12 +7663,13 @@
                                                                 err (errors/canonical-error err-kw {:stage "blob-auth"})]
                                                             (record-browser-backup-diag! na :backup-publish-failed {:stage :blob-auth :error (name err-kw)})
                                                             (clj->js (errors/canonical-error->wire err)))
-                                                          (let [auth-hdrs (core-infra/format-http-blob-auth-headers own-pk blob-ts blob-sig)
-                                                                blob-headers (js-obj "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
-                                                                                     "X-Bitecho-Blob-Cid" (:blob/cid blob)
-                                                                                     "X-Bitecho-Pubkey" (get auth-hdrs "X-Bitecho-Pubkey")
-                                                                                     "X-Bitecho-Blob-Ts" (get auth-hdrs "X-Bitecho-Blob-Ts")
-                                                                                     "X-Bitecho-Blob-Sig" (get auth-hdrs "X-Bitecho-Blob-Sig"))
+                                                          (let [auth-hdrs (if blob-ep
+                                                                            (core-infra/format-http-blob-auth-v2-headers own-pk blob-ep blob-sig)
+                                                                            (core-infra/format-http-blob-auth-headers own-pk blob-ts blob-sig))
+                                                                blob-headers (clj->js
+                                                                              (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
+                                                                                      "X-Bitecho-Blob-Cid" (:blob/cid blob)}
+                                                                                     auth-hdrs))
                                                                 blob-init (js-obj "method" "POST" "headers" blob-headers "body" (:blob/bytes blob))]
                                                             (-> (fetch-fn blob-url blob-init)
                                                                 (.then (fn [resp]
