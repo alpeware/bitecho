@@ -503,6 +503,96 @@
 ;; 5. Normalized Event Formatting (D40.4, Pure Sans-IO)
 ;; =============================================================================
 
+(def ^:private max-safe-js-int
+  "Maximum IEEE-754 safe integer (`2^53 - 1`, matching Wave 13C `parse-pos-int`)."
+  9007199254740991)
+
+(def ^:private nonneg-int-re
+  #"^[0-9]{1,16}$")
+
+(def max-browser-event-candidates
+  "Maximum ICE candidate entries forwarded on a normalized browser event (Wave 14C)."
+  32)
+
+(def max-browser-event-candidate-str-len
+  "Maximum length of a string ICE candidate entry."
+  512)
+
+(def max-browser-event-candidate-map-keys
+  "Maximum keys allowed in a map ICE candidate entry."
+  16)
+
+(def max-browser-event-id-len
+  "Maximum length for bounded ID/peer/from/topic/hash string fields on browser events."
+  256)
+
+(def max-browser-event-petname-len
+  "Maximum length for petname strings on browser events."
+  128)
+
+(def max-browser-event-transport-len
+  "Maximum length for transport identifier strings on browser events."
+  64)
+
+(defn- parse-bounded-nonneg-int
+  "Pure safe non-negative integer parser (Wave 14C, matches Wave 13C `parse-pos-int` bounds).
+   Accepts only exact integers or canonical decimal strings in `[0, 9007199254740991]`.
+   Returns `nil` (never throws) for negative, fractional, huge/BigInt, blank, or malformed inputs."
+  [v]
+  (try
+    (cond
+      (nil? v) nil
+      (integer? v)
+      (when (and (>= v 0) (<= v max-safe-js-int))
+        (long v))
+      (string? v)
+      (let [s (str/trim v)]
+        (when (re-matches nonneg-int-re s)
+          (let [n #?(:clj (Long/parseLong s)
+                     :cljs (js/Number s))]
+            (when (and #?(:clj true :cljs (and (js/Number.isSafeInteger n) (not (js/Number.isNaN n))))
+                       (>= n 0)
+                       (<= n max-safe-js-int))
+              (long n)))))
+      :else nil)
+    (catch #?(:clj Throwable :cljs :default) _
+      nil)))
+
+(defn- cap-str
+  "Trims and bounds a string to `max-len` chars; returns `nil` for blank or nil."
+  [v max-len]
+  (when (some? v)
+    (let [s (str/trim (str v))]
+      (when-not (str/blank? s)
+        (if (> (count s) max-len)
+          (subs s 0 max-len)
+          s)))))
+
+(defn- cap-optional-str
+  [v max-len]
+  (when (and (string? v) (not (str/blank? v)))
+    (cap-str v max-len)))
+
+(defn- valid-candidate-entry?
+  [entry]
+  (cond
+    (string? entry)
+    (let [s (str/trim entry)]
+      (and (not (str/blank? s))
+           (<= (count s) max-browser-event-candidate-str-len)))
+    (map? entry)
+    (<= (count entry) max-browser-event-candidate-map-keys)
+    :else false))
+
+(defn- bound-browser-event-candidates
+  "Validates and caps browser event ICE candidates to `max-browser-event-candidates` entries."
+  [c]
+  (when (sequential? c)
+    (->> c
+         (filter valid-candidate-entry?)
+         (take max-browser-event-candidates)
+         vec)))
+
 (def valid-browser-event-types
   "Canonical set of `BitechoLightNode.onEvent` event type strings."
   #{"message-received" "broadcast-received" "status" "diagnose"
@@ -513,29 +603,34 @@
 (defn normalize-browser-event
   "Pure Sans-IO event normalizer for `BitechoLightNode.onEvent`.
    Resolves `fromPetname`, `voiceId`, and `color` from local petname/Rolodex state if set,
-   otherwise `nil` so callers (e.g. Hive UI) can apply deterministic fallbacks."
+   otherwise `nil` so callers (e.g. Hive UI) can apply deterministic fallbacks.
+   Bounds integer fields (`[0, 2^53-1]`, never throwing), candidate lists (`<= 32` valid entries),
+   and identifier/topic strings (Wave 14C)."
   [state raw-event]
   (let [ev (if (map? raw-event) raw-event {})
         raw-type (or (:type ev) (get ev "type") "status")
         type-str (let [s (if (keyword? raw-type) (name raw-type) (str raw-type))]
                    (if (contains? valid-browser-event-types s) s "diagnose"))
-        session-id (or (:session-id ev) (:session_id ev) (:sessionId ev)
-                       (get ev "sessionId") (get ev "session_id"))
-        subnet-id (or (:subnet-id ev) (:subnet_id ev) (:subnetId ev)
-                      (get ev "subnetId") (get ev "subnet_id"))
+        session-id (cap-str (or (:session-id ev) (:session_id ev) (:sessionId ev)
+                                (get ev "sessionId") (get ev "session_id"))
+                            max-browser-event-id-len)
+        subnet-id (cap-str (or (:subnet-id ev) (:subnet_id ev) (:subnetId ev)
+                               (get ev "subnetId") (get ev "subnet_id"))
+                           max-browser-event-id-len)
         raw-from (or (:from ev) (:sender ev) (:peer-id ev) (:peer ev)
                      (get ev "from") (get ev "sender"))
         norm-from (when (and (some? raw-from) (not (str/blank? (str raw-from))))
-                    (or (light-core/normalize-pubkey-hex (str raw-from))
-                        (str/trim (str raw-from))))
+                    (cap-str (or (light-core/normalize-pubkey-hex (str raw-from))
+                                 (str/trim (str raw-from)))
+                             max-browser-event-id-len))
         rolodex (when norm-from (resolve-petname-entry state norm-from))
-        from-petname (or (:petname rolodex)
-                         (normalize-optional-str (or (:from-petname ev) (:from_petname ev)
-                                                     (:fromPetname ev) (get ev "fromPetname"))))
+        from-petname (or (cap-optional-str (:petname rolodex) max-browser-event-petname-len)
+                         (cap-optional-str (or (:from-petname ev) (:from_petname ev)
+                                               (:fromPetname ev) (get ev "fromPetname"))
+                                           max-browser-event-petname-len))
         voice-id (:voice-id rolodex)
         color (:color rolodex)
-        raw-seq (or (:seq ev) (get ev "seq"))
-        seq-num (when (some? raw-seq) (long raw-seq))
+        seq-num (parse-bounded-nonneg-int (or (:seq ev) (get ev "seq")))
         raw-text (cond
                    (contains? ev :text) (:text ev)
                    (contains? ev "text") (get ev "text")
@@ -543,13 +638,14 @@
                    (contains? ev "message") (get ev "message")
                    :else nil)
         text-str (when (some? raw-text) (str raw-text))
-        ts-ms (long (or (:timestamp-ms ev) (:timestampMs ev) (get ev "timestampMs") 0))
-        event-id (or (normalize-optional-str (or (:event-id ev) (:eventId ev) (get ev "eventId") (:msg-id ev)))
+        ts-ms (or (parse-bounded-nonneg-int (or (:timestamp-ms ev) (:timestampMs ev) (get ev "timestampMs"))) 0)
+        event-id (or (cap-optional-str (or (:event-id ev) (:eventId ev) (get ev "eventId") (:msg-id ev))
+                                       max-browser-event-id-len)
                      (str type-str ":" (or session-id subnet-id "node") ":" (or seq-num 0) ":" ts-ms))
         kind-val (or (:kind ev) (get ev "kind"))
-        reason-val (or (:reason ev) (get ev "reason"))
+        reason-val (cap-str (or (:reason ev) (get ev "reason")) max-browser-event-id-len)
         phase-val (or (:phase ev) (get ev "phase"))
-        gen-val (or (:generation ev) (get ev "generation"))
+        gen-val (parse-bounded-nonneg-int (or (:generation ev) (get ev "generation")))
         has-enc? (or (contains? ev :encrypted)
                      (contains? ev :encrypted?)
                      (contains? ev "encrypted")
@@ -559,16 +655,20 @@
                                (true? (:encrypted? ev))
                                (true? (get ev "encrypted"))
                                (true? (get ev "encrypted?")))))
-        msg-id-val (normalize-optional-str (or (:msg-id ev) (:msg_id ev) (:msgId ev) (get ev "msgId") (get ev "msg_id")))
-        bseq-val (or (:broadcast-seq ev) (:broadcast_seq ev) (:broadcastSeq ev) (get ev "broadcastSeq") (get ev "broadcast_seq"))
-        kepoch-val (or (:key-epoch ev) (:key_epoch ev) (:keyEpoch ev) (get ev "keyEpoch") (get ev "key_epoch"))
+        msg-id-val (cap-optional-str (or (:msg-id ev) (:msg_id ev) (:msgId ev) (get ev "msgId") (get ev "msg_id"))
+                                     max-browser-event-id-len)
+        bseq-val (parse-bounded-nonneg-int (or (:broadcast-seq ev) (:broadcast_seq ev) (:broadcastSeq ev)
+                                               (get ev "broadcastSeq") (get ev "broadcast_seq")))
+        kepoch-val (parse-bounded-nonneg-int (or (:key-epoch ev) (:key_epoch ev) (:keyEpoch ev)
+                                                 (get ev "keyEpoch") (get ev "key_epoch")))
         suite-val (or (:suite-id ev) (:suite_id ev) (:suiteId ev) (get ev "suiteId") (get ev "suite_id"))
-        peer-val (or (:peer ev) (get ev "peer"))
-        peer-pet-val (normalize-optional-str (or (:peer-petname ev) (:peer_petname ev) (:peerPetname ev)
-                                                 (get ev "peerPetname") (get ev "peer_petname")))
-        transport-val (normalize-optional-str (or (:transport ev) (get ev "transport")))
-        candidates-val (let [c (or (:candidates ev) (get ev "candidates"))]
-                         (when (sequential? c) (vec c)))
+        peer-val (cap-str (or (:peer ev) (get ev "peer")) max-browser-event-id-len)
+        peer-pet-val (cap-optional-str (or (:peer-petname ev) (:peer_petname ev) (:peerPetname ev)
+                                           (get ev "peerPetname") (get ev "peer_petname"))
+                                       max-browser-event-petname-len)
+        transport-val (cap-optional-str (or (:transport ev) (get ev "transport"))
+                                        max-browser-event-transport-len)
+        candidates-val (bound-browser-event-candidates (or (:candidates ev) (get ev "candidates")))
         has-zero-burn? (or (contains? ev :zero-burn) (contains? ev :zero_burn)
                            (contains? ev "zeroBurn") (contains? ev "zero_burn"))
         zero-burn-val (when has-zero-burn?
@@ -579,14 +679,15 @@
         relay-fb-val (when has-relay-fb?
                        (boolean (or (true? (:relay-fallback ev)) (true? (:relay_fallback ev))
                                     (true? (get ev "relayFallback")) (true? (get ev "relay_fallback")))))
-        offer-hash-val (normalize-optional-str (or (:offer-hash ev) (:offer_hash ev) (:offerHash ev)
-                                                   (get ev "offerHash") (get ev "offer_hash")))
-        burn-val (or (:burn ev) (get ev "burn"))
-        topic-val (normalize-optional-str (or (:topic ev) (get ev "topic")))]
+        offer-hash-val (cap-optional-str (or (:offer-hash ev) (:offer_hash ev) (:offerHash ev)
+                                             (get ev "offerHash") (get ev "offer_hash"))
+                                         max-browser-event-id-len)
+        burn-val (parse-bounded-nonneg-int (or (:burn ev) (get ev "burn")))
+        topic-val (cap-optional-str (or (:topic ev) (get ev "topic")) max-browser-event-id-len)]
     (cond-> {:event-id event-id
              :type type-str
-             :session-id (when (some? session-id) (str session-id))
-             :subnet-id (when (some? subnet-id) (str subnet-id))
+             :session-id session-id
+             :subnet-id subnet-id
              :from norm-from
              :from-petname from-petname
              :voice-id voice-id
@@ -594,23 +695,23 @@
              :seq seq-num
              :text text-str
              :timestamp-ms ts-ms}
-      (some? kind-val) (assoc :kind (if (keyword? kind-val) (name kind-val) (str kind-val)))
-      (some? reason-val) (assoc :reason (str reason-val))
-      (some? phase-val) (assoc :phase (if (keyword? phase-val) (name phase-val) (str phase-val)))
-      (some? gen-val) (assoc :generation (long gen-val))
+      (some? kind-val) (assoc :kind (if (keyword? kind-val) (name kind-val) (cap-str kind-val max-browser-event-id-len)))
+      (some? reason-val) (assoc :reason reason-val)
+      (some? phase-val) (assoc :phase (if (keyword? phase-val) (name phase-val) (cap-str phase-val max-browser-event-transport-len)))
+      (some? gen-val) (assoc :generation gen-val)
       (some? enc-val) (assoc :encrypted (boolean enc-val))
       (some? msg-id-val) (assoc :msg-id msg-id-val)
-      (some? bseq-val) (assoc :broadcast-seq (long bseq-val))
-      (some? kepoch-val) (assoc :key-epoch (long kepoch-val))
-      (some? suite-val) (assoc :suite-id (if (keyword? suite-val) (name suite-val) (str suite-val)))
-      (some? peer-val) (assoc :peer (str peer-val))
+      (some? bseq-val) (assoc :broadcast-seq bseq-val)
+      (some? kepoch-val) (assoc :key-epoch kepoch-val)
+      (some? suite-val) (assoc :suite-id (if (keyword? suite-val) (name suite-val) (cap-str suite-val max-browser-event-transport-len)))
+      (some? peer-val) (assoc :peer peer-val)
       (some? peer-pet-val) (assoc :peer-petname peer-pet-val)
       (some? transport-val) (assoc :transport transport-val)
       (some? candidates-val) (assoc :candidates candidates-val)
       (some? zero-burn-val) (assoc :zero-burn zero-burn-val)
       (some? relay-fb-val) (assoc :relay-fallback relay-fb-val)
       (some? offer-hash-val) (assoc :offer-hash offer-hash-val)
-      (some? burn-val) (assoc :burn (long burn-val))
+      (some? burn-val) (assoc :burn burn-val)
       (some? topic-val) (assoc :topic topic-val))))
 
 (defn event->js-map

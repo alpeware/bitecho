@@ -234,6 +234,25 @@
            (when (map? live)
              (select-keys live [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])))))
 
+(def known-external-wire-effects
+  "Allowlisted wire-ingress effect kinds intentionally NOT executed by `dispatch-wire-effects!`,
+   mapped to their exact owning executor(s) per shell (Wave 14C, closes Axiom 2962 L3).
+   Every kind added here MUST name its real executor(s) and is checked by the Wave 14C inventory test."
+  {:diagnose {:executors ["passive diagnostic payload folded by shell/kernel telemetry collectors"]
+              :source-markers []}
+   :fx/diagnose {:executors ["bitecho.kernel/fold-diagnostics"]
+                 :source-markers [{:path "src/bitecho/kernel.cljc" :contains "fold-diagnostics"}]}
+   :http/post-directory {:executors ["node_main.cljs execute-planned-effects-async!"
+                                     "shell/light_node.clj execute-planned-effects!"
+                                     "browser_main.cljs :http/post-directory handler"]
+                         :source-markers [{:path "src/bitecho/node_main.cljs" :contains ":http/post-directory"}
+                                          {:path "src/bitecho/shell/light_node.clj" :contains ":http/post-directory"}
+                                          {:path "src/bitecho/browser_main.cljs" :contains ":http/post-directory"}]}
+   :http/replicate-pointer {:executors ["node_main.cljs execute-planned-effects-async!"
+                                        "shell/light_node.clj execute-planned-effects!"]
+                            :source-markers [{:path "src/bitecho/node_main.cljs" :contains ":http/replicate-pointer"}
+                                             {:path "src/bitecho/shell/light_node.clj" :contains ":http/replicate-pointer"}]}})
+
 (defn dispatch-wire-effects!
   "Drains bounded wire-ingress effects (e.g. `:http/fetch-keybox-bundle`) when `io`
    supplies `:fetch-keybox-bundle!`. Rule 5: never silently drops effects when the
@@ -249,7 +268,6 @@
     (if-not (seq effects)
       empty-summary
       (let [fetch-fn (:fetch-keybox-bundle! io)
-            known-external #{:diagnose :fx/diagnose :http/post-directory :http/replicate-pointer}
             bump! (fn [k]
                     (when state-atom
                       (swap! state-atom core-infra/bump-diagnostic-counter k)))]
@@ -270,7 +288,7 @@
                    (bump! :keybox-fetch-handler-missing)
                    (update acc1 :missing-handler inc)))
 
-               (contains? known-external kind)
+               (contains? known-external-wire-effects kind)
                acc1
 
                :else

@@ -2503,6 +2503,26 @@ async function connectNode() {
           renderPendingOffers();
           return;
         }
+        if (evType === "p2p-disconnected") {
+          const sid = String(ev.session_id ?? ev.sessionId ?? ev["session-id"] ?? "").trim();
+          const reason = sanitizeDiagnosticText(ev.reason || "disconnected");
+          const relayFallback = Boolean(ev.relay_fallback ?? ev.relayFallback ?? false);
+          if (sid) pendingP2pUpgrades.delete(sid);
+          recordDiagnoseEvent({
+            reason: "p2p-disconnected",
+            session_id: sid ? formatPublicIdPrefix(sid) : undefined,
+            peer: ev.peer ? formatPublicIdPrefix(ev.peer) : undefined,
+            error: reason,
+            relay_fallback: relayFallback
+          });
+          if ($("dm-action-status")) {
+            $("dm-action-status").textContent = `P2P disconnected (${reason})${relayFallback ? " — falling back to relay/mesh" : ""}`;
+          }
+          refreshSidebar();
+          renderPendingOffers();
+          renderDeliveryDiagnosticsDrawer();
+          return;
+        }
         if (evType === "offer-received" || evType === "session-updated") {
           refreshSidebar();
           renderPendingOffers();
@@ -3214,30 +3234,55 @@ $("btn-rolodex-put").addEventListener("click", async () => {
 });
 async function subscribeSubnet(subRaw, opts = {}) {
   const sub = String(subRaw || "").trim();
-  if (!sub) return;
   const curSub = activeNodeSubnet || getEffectiveActiveSubnet();
+  if (!sub) {
+    recordDiagnoseEvent({ reason: "subscribe-subnets-invalid", error: "blank-subnet" });
+    if ($("subnet-action-status")) $("subnet-action-status").textContent = "Subscribe rejected: enter a valid subnet name";
+    renderDeliveryDiagnosticsDrawer();
+    return false;
+  }
   const crossNet = isCrossNetworkSubnet(sub, curSub);
   if (crossNet && opts.explicitSwitch && !opts.confirmed && typeof window.confirm === "function") {
     const ok = window.confirm(
       `Switching from #${curSub} to #${sub} crosses networks and may change identity/keybox context. Continue?`
     );
-    if (!ok) return;
+    if (!ok) {
+      renderSubnetSwitcher(lastKnownSubnets);
+      return false;
+    }
   }
-  saveCustomSubnet(sub);
   const allSubs = mergedSubnetsList([...lastKnownSubnets, sub]);
+  let partialRejected = [];
   if (node && typeof node.exec === "function") {
     try {
       const res = await node.exec("subscribe-subnets", { subnets: allSubs.join(",") });
-      if (res && res.ok === false) {
-        const err = sanitizeDiagnosticText(res.error || "subscribe-rejected");
+      const rejected = (res && Array.isArray(res.rejected_subnets))
+        ? res.rejected_subnets.map((r) => String(r || "").trim()).filter(Boolean)
+        : [];
+      const subRejected = rejected.some((r) => r.toLowerCase() === sub.toLowerCase());
+      if ((res && res.ok === false) || subRejected) {
+        const err = sanitizeDiagnosticText((res && res.error) || (subRejected ? "subnet-rejected" : "subscribe-rejected"));
         recordSubnetMismatch({
           kind: "subscribe",
           event_subnet: sub,
           node_subnet: curSub,
           error: err
         }, curSub);
-        if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribe failed (#${sub}): ${err}`;
-        return;
+        if ($("subnet-action-status")) {
+          $("subnet-action-status").textContent = `Subscribe rejected (#${sub}): ${err}`;
+        }
+        renderSubnetMismatchBanner();
+        renderSubnetSwitcher(lastKnownSubnets);
+        renderDeliveryDiagnosticsDrawer();
+        return false;
+      }
+      if (rejected.length > 0) {
+        partialRejected = rejected;
+        recordDiagnoseEvent({
+          reason: "subscribe-subnets-partial-rejection",
+          error: sanitizeDiagnosticText(rejected.join(", "))
+        });
+        renderDeliveryDiagnosticsDrawer();
       }
     } catch (e) {
       const err = sanitizeDiagnosticText((e && e.message) || String(e));
@@ -3248,9 +3293,13 @@ async function subscribeSubnet(subRaw, opts = {}) {
         error: err
       }, curSub);
       if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribe error (#${sub}): ${err}`;
-      return;
+      renderSubnetMismatchBanner();
+      renderSubnetSwitcher(lastKnownSubnets);
+      renderDeliveryDiagnosticsDrawer();
+      return false;
     }
   }
+  saveCustomSubnet(sub);
   if (opts.explicitSwitch && node && typeof node.reconnect === "function") {
     try {
       await node.reconnect({
@@ -3270,9 +3319,14 @@ async function subscribeSubnet(subRaw, opts = {}) {
   updateChannelHeader();
   renderSubnetSwitcher(allSubs);
   if ($("subnet-subscribe-input")) $("subnet-subscribe-input").value = "";
-  if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribed & active: #${sub}`;
+  if ($("subnet-action-status")) {
+    $("subnet-action-status").textContent = partialRejected.length > 0
+      ? `Subscribed & active: #${sub} (rejected: ${partialRejected.map((r) => sanitizeDiagnosticText(r)).join(", ")})`
+      : `Subscribed & active: #${sub}`;
+  }
   await refreshSidebar();
   renderMessages();
+  return true;
 }
 
 if ($("active-subnet-select")) {
