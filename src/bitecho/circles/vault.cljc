@@ -867,6 +867,66 @@
                     (update :sunset-custody-burned (fnil + 0) burned))
          :effects []}))))
 
+(defn verify-8-bucket-conservation
+  "BIP-059-CELL-SHADOW D5: Enforces the unified 8-bucket conservation law adding
+   `[:rollup-ledger :escrows]` (unspent non-refunded `:ECHO` rollup escrows) alongside
+   the 7 legacy buckets, and supporting `:emission-mode :burn-and-recycle` (`live_supply <= cap`)
+   vs `:legacy-cap` (`genesis + total_minted <= cap`, default for backward compatibility)."
+  ([state]
+   (verify-8-bucket-conservation state nil))
+  ([state opts]
+   (let [sum-bal (fn [m] (reduce + 0 (map (fn [[_ v]] (long (or (:balance v) (:amount v) 0))) (or m {}))))
+         liquid (sum-bal (:ledger state))
+         escrows (reduce + 0 (keep (fn [[_ e]] (when (= :locked (:status e)) (long (or (:amount e) 0)))) (or (:escrows state) {})))
+         bounties (reduce + 0 (keep (fn [[_ b]]
+                                      (when (#{:open :locked} (:status b))
+                                        (long (or (:gross-amount b) (:reward-amount b) (:amount b) 0))))
+                                    (or (:bounty-escrows state) {})))
+         vaults (sum-bal (:vaults state))
+         rollup-escrows (reduce + 0
+                                (keep (fn [[_ r]]
+                                        (when (and (map? r)
+                                                   (not (:refunded? r))
+                                                   (= :ECHO (or (:asset-id r) :ECHO)))
+                                          (max 0 (- (long (or (:cap r) 0))
+                                                    (long (or (:spent r) 0))))))
+                                      (or (get-in state [:rollup-ledger :escrows]) {})))
+         unalloc (long (or (:root-unallocated state) 0))
+         burned (long (or (:total-burned state) 0))
+         sunset (long (or (:sunset-custody-burned state) 0))
+         live-supply (+ liquid escrows bounties vaults rollup-escrows unalloc)
+         lhs (+ live-supply burned sunset)
+         rhs (+ (long (or (:genesis-custody-supply state) 0))
+                (long (or (:total-minted state) 0)))
+         emission-mode (or (:emission-mode opts)
+                           (get-in state [:config :emission-mode])
+                           :legacy-cap)
+         hard-cap (long (or (:hard-cap opts)
+                            (get-in state [:config :hard-cap])
+                            max-supply-cap-ech))
+         buckets {:liquid liquid
+                  :escrows escrows
+                  :bounties bounties
+                  :vaults vaults
+                  :rollup-escrows rollup-escrows
+                  :root-unallocated unalloc
+                  :total-burned burned
+                  :sunset-custody-burned sunset}
+         cap-exceeded? (if (= :burn-and-recycle emission-mode)
+                         (> live-supply hard-cap)
+                         (> rhs hard-cap))]
+     (cond
+       cap-exceeded?
+       {:ok? false :error :supply-cap-exceeded :lhs lhs :rhs rhs
+        :live-supply live-supply :hard-cap hard-cap :emission-mode emission-mode :buckets buckets}
+
+       (not= lhs rhs)
+       {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs
+        :live-supply live-supply :buckets buckets}
+
+       :else
+       {:ok? true :total-supply rhs :live-supply live-supply :buckets buckets}))))
+
 (defn verify-7-bucket-conservation
   "Enforces the full 7-bucket 42B `INV-C1` conservation law:
    sum(liquid_ledger) + sum(escrows) + sum(bounty_escrows) + sum(vaults)

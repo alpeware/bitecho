@@ -50,6 +50,7 @@
             [bitecho.bip057-phase3-dormant-enablement-test]
             [bitecho.bip057-phase3-native-datalog-pilot-test]
             [bitecho.bip057-pre-gate-test]
+            [bitecho.bip059-cell-shadow-test]
             [bitecho.bip059-phase-a-hygiene-test]
             [bitecho.bip059-s0-safety-and-metrics-test]
             [bitecho.bip059-s1-step-effect-algebra-test]
@@ -368,6 +369,7 @@
                'bitecho.bip057-phase2-capability-and-browser-test
                'bitecho.bip057-phase3-dormant-enablement-test
                'bitecho.bip057-phase3-native-datalog-pilot-test
+               'bitecho.bip059-cell-shadow-test
                'bitecho.bip059-phase-a-hygiene-test
                'bitecho.bip059-s0-safety-and-metrics-test
                'bitecho.bip059-s1-step-effect-algebra-test

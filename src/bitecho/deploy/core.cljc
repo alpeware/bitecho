@@ -1837,6 +1837,30 @@
          :state st-reset
          :effects [{:effect :audit-record :record (:record audit-res)}]}))))
 
+(defn reserve-genesis-v2-cell-state
+  "BIP-059-CELL-SHADOW §5 (State 2 `:genesis-reserved`): Stamps Snapshot Schema v2,
+   reserves empty `[:cells]`, `[:cell-nullifiers]`, and `[:rev-by-origin]` maps,
+   freezes legacy-ledger feature additions, and initializes missing authoritative maps."
+  ([state]
+   (reserve-genesis-v2-cell-state state nil))
+  ([state {:keys [network-genesis-cid]}]
+   (-> state
+       (assoc-in [:config :snapshot-schema-version] 2)
+       (assoc-in [:config :min-snapshot-schema-version] 2)
+       (assoc-in [:config :legacy-ledgers-frozen?] true)
+       (assoc-in [:config :cell-shadow-mode] :genesis-reserved)
+       (cond-> (and (string? network-genesis-cid) (not (str/blank? network-genesis-cid)))
+         (assoc-in [:config :network-genesis-cid] (str/lower-case (str/trim network-genesis-cid))))
+       (assoc :cells {}
+              :cell-nullifiers {}
+              :rev-by-origin {})
+       (update :escrows #(or % {}))
+       (update :bounty-escrows #(or % {}))
+       (update :vaults #(or % {}))
+       (update :vault-spend-dacs #(or % {}))
+       (update :rollup-ledger #(or % {:escrows {} :channels {}}))
+       (update :settled-escrow-ids #(set (or % #{}))))))
+
 (defn validate-envelope-network-generation
   "Rejects any stale pre-reset envelope carrying an explicit `:network-generation` strictly older
    than `(:network-generation state)` with a counted `:diagnose` (`:reason :stale-network-generation`, Rule 5)."

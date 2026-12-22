@@ -188,6 +188,37 @@
   (when-let [f (:canonicalize-puzzle-ast @sci-runtime-atom)]
     (f puzzle-source)))
 
+(defn try-puzzle-cid
+  "Non-throwing SCI-safe CID resolver (BIP-059-CELL-SHADOW FM-3):
+   - Fast-paths known precomputed canonical puzzle sources without touching `sci-runtime-atom`.
+   - Delegates custom string sources to registered `:puzzle-cid-strict` (when `:strict? true`)
+     or `:puzzle-cid`, returning `{:ok? false :error :sci-runtime-not-loaded}` when unloaded
+     (never throwing in SCI-free browser base bundles)."
+  ([puzzle-source]
+   (try-puzzle-cid puzzle-source nil))
+  ([puzzle-source {:keys [strict?]}]
+   (cond
+     (not (string? puzzle-source))
+     {:ok? true :cid (data/compute-cid puzzle-source)}
+
+     (= puzzle-source standard-htlc-puzzle-source)
+     {:ok? true :cid standard-htlc-cid-hex :precomputed? true}
+
+     (= puzzle-source canonical-bounty-puzzle-source)
+     {:ok? true :cid canonical-bounty-cid-hex :precomputed? true}
+
+     :else
+     (do
+       (ensure-clj-sci!)
+       (let [rt @sci-runtime-atom]
+         (if strict?
+           (if-let [f (:puzzle-cid-strict rt)]
+             (f puzzle-source)
+             {:ok? false :error :sci-runtime-not-loaded})
+           (if-let [f (:puzzle-cid rt)]
+             {:ok? true :cid (f puzzle-source)}
+             {:ok? false :error :sci-runtime-not-loaded})))))))
+
 (defn puzzle-cid
   "Computes canonical lowercase 64-character SHA-256 hex CID for a puzzle source.
    Non-string payloads compute directly via `data/compute-cid`; string sources require

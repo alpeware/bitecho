@@ -175,7 +175,9 @@
          (assoc res :ledger (assoc ledger sender (:account-state res))))))))
 
 (defn calculate-settlement-take
-  "Calculates the integer settlement take in basis points (bps).
+  "Calculates the integer settlement take in basis points (bps) using overflow-safe
+   BigInt intermediates (bit-identical to legacy `(quot (* amount bps) 10000)` on safe
+   ranges and exact up to BIP-058 `4.2e15` sub-unit scale).
    Defaults to default-settlement-take-bps (50 bps).
    bps is clamped to [min-settlement-take-bps, max-settlement-take-bps] ([0, 200])."
   ([amount]
@@ -184,7 +186,7 @@
    (let [effective-bps (max min-settlement-take-bps
                             (min max-settlement-take-bps (or bps default-settlement-take-bps)))
          safe-amount (max 0 (or amount 0))]
-     (quot (* safe-amount effective-bps) 10000))))
+     (scale-mul-div-floor safe-amount effective-bps))))
 
 (defn deduct-routing-fee
   "Deducts the routing fee from the sender's account state in the ledger,

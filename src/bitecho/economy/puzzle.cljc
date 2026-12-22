@@ -55,6 +55,210 @@
     :else
     x))
 
+(def max-safe-puzzle-int
+  "Maximum exact cross-runtime integer (`2^53 - 1`, BIP-058 §2 / BIP-059-CELL-SHADOW D1)."
+  9007199254740991)
+
+(def min-safe-puzzle-int
+  "Minimum exact cross-runtime integer (`-(2^53 - 1)`, BIP-059-CELL-SHADOW D1)."
+  -9007199254740991)
+
+(defn- strip-strings-and-comments-for-scan
+  "Portable `.cljc` scanner that replaces string literals and `;...` line comments
+   with spaces so lexical non-portable token checks inspect code tokens only (never
+   flagging `; fn*` comments or strings containing `1.0`). Returns `nil` on unterminated strings."
+  [s]
+  (let [n (count s)]
+    (loop [i 0
+           in-str? false
+           esc? false
+           in-comment? false
+           out (transient [])]
+      (if (>= i n)
+        (when-not in-str? (apply str (persistent! out)))
+        (let [ch (subs s i (inc i))]
+          (cond
+            in-comment?
+            (if (or (= ch "\n") (= ch "\r"))
+              (recur (inc i) false false false (conj! out ch))
+              (recur (inc i) false false true (conj! out " ")))
+
+            in-str?
+            (cond
+              esc? (recur (inc i) true false false (conj! out " "))
+              (= ch "\\") (recur (inc i) true true false (conj! out " "))
+              (= ch "\"") (recur (inc i) false false false (conj! out " "))
+              :else (recur (inc i) true false false (conj! out " ")))
+
+            (= ch ";")
+            (recur (inc i) false false true (conj! out " "))
+
+            (= ch "\"")
+            (recur (inc i) true false false (conj! out " "))
+
+            :else
+            (recur (inc i) false false false (conj! out ch))))))))
+
+(defn- portable-numeric-token?
+  "Returns true iff a code token starting with a digit or sign+digit is a strictly
+   portable decimal safe integer in `[min-safe-puzzle-int, max-safe-puzzle-int]`
+   (rejecting floats `1.0`/`1e5`, ratios `1/2`, hex/octal/radix, BigInt `N`, BigDec `M`)."
+  [tok]
+  (if-not (re-matches #"^[+-]?[0-9]+$" tok)
+    false
+    (let [digits (cond-> tok
+                   (or (str/starts-with? tok "-") (str/starts-with? tok "+")) (subs 1)
+                   true (str/replace #"^0+(?=[0-9])" ""))
+          max-str "9007199254740991"
+          len (count digits)
+          max-len (count max-str)]
+      (and (pos? len)
+           (or (< len max-len)
+               (and (= len max-len)
+                    (<= (compare digits max-str) 0)))))))
+
+(defn- scan-non-portable-source-tokens
+  "Lexically rejects non-portable tokens outside strings/comments identically on JVM and CLJS:
+   char literals (`\\a`), anonymous fn (`#(`), regex (`#\"`), reader macros (`#=`/`#'`/`#inst`),
+   syntax-quote/deref (`` ` `` / `@`), floats (`1.0`/`1e5`), ratios (`1/2`), BigInt (`N`),
+   and integers exceeding `±(2^53 - 1)`."
+  [puzzle-source]
+  (let [code (strip-strings-and-comments-for-scan puzzle-source)]
+    (cond
+      (nil? code)
+      {:ok? false :error :non-portable-puzzle-ast :detail :unterminated-string}
+
+      (str/includes? code "\\")
+      {:ok? false :error :non-portable-puzzle-ast :detail :char-literal-forbidden}
+
+      (re-find #"#[\(\"'=a-zA-Z_]|[`@~]" code)
+      {:ok? false :error :non-portable-puzzle-ast :detail :reader-macro-forbidden}
+
+      :else
+      (let [tokens (remove str/blank? (str/split code #"[\s()\[\]{},]+"))]
+        (if-let [bad-num (first (filter (fn [t]
+                                          (and (re-find #"^[+-]?[0-9]" t)
+                                               (not (portable-numeric-token? t))))
+                                        tokens))]
+          {:ok? false :error :non-portable-puzzle-ast :detail :non-portable-number :token bad-num}
+          {:ok? true})))))
+
+(defn- canonicalize-node-strict
+  "Strict cross-runtime allowlist AST canonicalizer (BIP-059-CELL-SHADOW D1).
+   Returns `{:ok? true :node ...}` or `{:ok? false :error :non-portable-puzzle-ast}`."
+  [x]
+  (cond
+    (nil? x) {:ok? true :node nil}
+    (boolean? x) {:ok? true :node x}
+    (string? x) {:ok? true :node (str x)}
+    (keyword? x) {:ok? true :node [:kw (some-> (namespace x) str) (name x)]}
+    (symbol? x)
+    (if (= "fn*" (name x))
+      {:ok? false :error :non-portable-puzzle-ast :detail :fn-star-forbidden}
+      {:ok? true :node [:sym (some-> (namespace x) str) (name x)]})
+
+    (integer? x)
+    (let [n (long x)]
+      (if (and (>= n min-safe-puzzle-int) (<= n max-safe-puzzle-int))
+        {:ok? true :node n}
+        {:ok? false :error :non-portable-puzzle-ast :detail :int-out-of-safe-range}))
+
+    (seq? x)
+    (let [r (reduce (fn [acc item]
+                      (if-not (:ok? acc)
+                        (reduced acc)
+                        (let [ri (canonicalize-node-strict item)]
+                          (if (:ok? ri)
+                            (update acc :items conj (:node ri))
+                            (reduced ri)))))
+                    {:ok? true :items []}
+                    x)]
+      (if (:ok? r) {:ok? true :node [:list (:items r)]} r))
+
+    (vector? x)
+    (let [r (reduce (fn [acc item]
+                      (if-not (:ok? acc)
+                        (reduced acc)
+                        (let [ri (canonicalize-node-strict item)]
+                          (if (:ok? ri)
+                            (update acc :items conj (:node ri))
+                            (reduced ri)))))
+                    {:ok? true :items []}
+                    x)]
+      (if (:ok? r) {:ok? true :node [:vec (:items r)]} r))
+
+    (set? x)
+    (let [r (reduce (fn [acc item]
+                      (if-not (:ok? acc)
+                        (reduced acc)
+                        (let [ri (canonicalize-node-strict item)]
+                          (if (:ok? ri)
+                            (update acc :items conj (:node ri))
+                            (reduced ri)))))
+                    {:ok? true :items []}
+                    x)]
+      (if (:ok? r)
+        {:ok? true
+         :node [:set (vec (sort-by (fn [node] (basalt/bytes->hex (fressian/encode-canonical node)))
+                                   (:items r)))]}
+        r))
+
+    (map? x)
+    (let [r (reduce (fn [acc [k v]]
+                      (if-not (:ok? acc)
+                        (reduced acc)
+                        (let [rk (canonicalize-node-strict k)
+                              rv (when (:ok? rk) (canonicalize-node-strict v))]
+                          (if (and (:ok? rk) (:ok? rv))
+                            (update acc :items conj [(:node rk) (:node rv)])
+                            (reduced (if-not (:ok? rk) rk rv))))))
+                    {:ok? true :items []}
+                    x)]
+      (if (:ok? r)
+        {:ok? true
+         :node [:map (vec (sort-by (fn [[k-node _]] (basalt/bytes->hex (fressian/encode-canonical k-node)))
+                                   (:items r)))]}
+        r))
+
+    :else
+    {:ok? false :error :non-portable-puzzle-ast :detail :unsupported-node}))
+
+(defn canonicalize-puzzle-ast-strict
+  "Strict fail-closed cross-runtime AST canonicalizer preserving the `:puzzle-ast-v1` tag
+   for safe-subset puzzles (BIP-059-CELL-SHADOW D1). Never falls back to raw UTF-8."
+  [puzzle-source]
+  (if-not (string? puzzle-source)
+    {:ok? false :error :non-portable-puzzle-ast :detail :not-string}
+    (let [lex (scan-non-portable-source-tokens puzzle-source)]
+      (if-not (:ok? lex)
+        lex
+        (try
+          (let [forms (edamame/parse-string-all puzzle-source {:all false :readers {} :dispatch {}})
+                res (reduce (fn [acc form]
+                              (if-not (:ok? acc)
+                                (reduced acc)
+                                (let [rf (canonicalize-node-strict form)]
+                                  (if (:ok? rf)
+                                    (update acc :nodes conj (:node rf))
+                                    (reduced rf)))))
+                            {:ok? true :nodes []}
+                            forms)]
+            (if (:ok? res)
+              {:ok? true :ast [:puzzle-ast-v1 (:nodes res)]}
+              res))
+          (catch #?(:clj Throwable :cljs :default) _
+            {:ok? false :error :non-portable-puzzle-ast :detail :parse-error}))))))
+
+(defn puzzle-cid-strict
+  "Computes canonical lowercase 64-char SHA-256 hex CID using strict cross-runtime
+   AST validation (BIP-059-CELL-SHADOW D1). Fails closed with `{:ok? false :error :non-portable-puzzle-ast}`
+   on any parse error or non-portable literal (zero raw-UTF8 fallback)."
+  [puzzle-source]
+  (let [ast-res (canonicalize-puzzle-ast-strict puzzle-source)]
+    (if (:ok? ast-res)
+      {:ok? true :cid (data/compute-cid (fressian/encode-canonical (:ast ast-res)))}
+      ast-res)))
+
 (defn canonicalize-puzzle-ast
   "Parses puzzle-source string using edamame, strips comments, whitespace, and line/col metadata,
    and constructs a canonical tagged tree for deterministic content-addressing."
@@ -461,7 +665,7 @@
                       (recur (rest rem) out-conds)))
 
                   (:assert-epoch-lte :assert-before-epoch)
-                  (let [max-ep (long (or (:epoch c) (:max-epoch c) #?(:clj Long/MAX_VALUE :cljs js/Number.MAX_SAFE_INTEGER)))]
+                  (let [max-ep (long (or (:epoch c) (:max-epoch c) max-safe-puzzle-int))]
                     (if (> env-epoch max-ep)
                       {:valid? false :error :epoch-after-max}
                       (recur (rest rem) out-conds)))
@@ -595,11 +799,19 @@
            (> (fressian/count-bytes sol-bytes) max-bytes))
        {:valid? false :error :puzzle-size-exceeded}
 
-       (re-find #"(?:^|[(\s])fn\*(?:[)\s]|$)" puzzle-source)
+       (and (not (:strict-ast? opts))
+            (re-find #"(?:^|[(\s])fn\*(?:[)\s]|$)" puzzle-source))
        {:valid? false :error :puzzle-eval-error :message "fn* is not allowed"}
 
+       (and (:strict-ast? opts)
+            (not (:ok? (puzzle-cid-strict puzzle-source))))
+       {:valid? false :error :non-portable-puzzle-ast :message "Puzzle failed strict portable AST validation"}
+
        (and (:puzzle-hash env-ctx)
-            (not= (puzzle-cid puzzle-source) (str/lower-case (:puzzle-hash env-ctx))))
+            (let [computed (if (:strict-ast? opts)
+                             (:cid (puzzle-cid-strict puzzle-source))
+                             (puzzle-cid puzzle-source))]
+              (not= computed (str/lower-case (:puzzle-hash env-ctx)))))
        {:valid? false :error :puzzle-hash-mismatch}
 
        :else
@@ -642,4 +854,5 @@
   (puzzle-ops/register-sci-runtime!
    {:canonicalize-puzzle-ast canonicalize-puzzle-ast
     :puzzle-cid puzzle-cid
+    :puzzle-cid-strict puzzle-cid-strict
     :eval-puzzle eval-puzzle}))

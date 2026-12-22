@@ -1459,6 +1459,37 @@
              :promoted? true
              :effects [diag]}))))))
 
+(defn receipt-block-priority
+  "Returns deterministic intra-block execution priority for receipt `r` under `cfg`.
+   - Schema v1 (`< 2`, default): preserves exact pre-genesis legacy priority order (N/N-1 safe).
+   - Schema v2 (`>= 2` or `:vault-dac-revoke-priority-v2? true`): orders `:vault-spend-dac-revoke`
+     (`2`) strictly before `:vault-spend-dac-spend` (`5`) to eliminate same-block revocation races
+     (`BIP-059-CELL-SHADOW FM-6 / M1`)."
+  ([r]
+   (receipt-block-priority r nil))
+  ([r cfg]
+   (let [v2-prio? (or (>= (long (or (:snapshot-schema-version cfg) 1)) 2)
+                      (true? (:vault-dac-revoke-priority-v2? cfg)))]
+     (case (:type r)
+       :cold-root-recovery -2
+       :rotate-validator-set -1
+       :reconfigure-membership -1
+       :principal-rotate -1
+       :register-home-set 0
+       :burn 1
+       :transfer 2
+       :vault-spend-dac-revoke (if v2-prio? 2 9)
+       :settle-intent 3
+       :lock-intent 4
+       :bounty-create 4
+       :release-intent 5
+       :bounty-settle 5
+       :vault-spend-dac-spend (if v2-prio? 5 9)
+       :refund-intent 6
+       :voucher 7
+       :transcript 8
+       9))))
+
 (defn- apply-streamlet-tick
   "Steps Streamlet BFT tick if peers-map is configured, advancing consensus state and commands."
   ([state commands closing-epoch]
@@ -1480,23 +1511,7 @@
                                               (or (contains? exec-rids rid)
                                                   (contains? ancestor-rids rid)))))
                                   (sort-by (fn [r]
-                                             [(case (:type r)
-                                                :cold-root-recovery -2
-                                                :rotate-validator-set -1
-                                                :reconfigure-membership -1
-                                                :principal-rotate -1
-                                                :register-home-set 0
-                                                :burn 1
-                                                :transfer 2
-                                                :settle-intent 3
-                                                :lock-intent 4
-                                                :bounty-create 4
-                                                :release-intent 5
-                                                :bounty-settle 5
-                                                :refund-intent 6
-                                                :voucher 7
-                                                :transcript 8
-                                                9)
+                                             [(receipt-block-priority r (:config state))
                                               (long (or (:seq r) 0))
                                               (str (:receipt-id r))]))
                                   (take max-rcpts)
@@ -5024,11 +5039,22 @@
                          (:state staged))]
         {:state next-state :commands []}))))
 
+(defn- canonicalize-sorted-map-values
+  [m]
+  (into (sorted-map)
+        (map (fn [[k v]] [(str k) (if (map? v) (into (sorted-map) v) v)]))
+        (or m {})))
+
 (defn compute-checkpoint-state-digest
-  "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields
-   (:ledger, :escrows, :total-minted, :mint-dust, :unclaimed-mint, :sunset-custody-burned, :validators, :mesh-nodes)."
+  "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields.
+   - Schema v1 (`nil` or `1`, pre-genesis default): bit-for-bit identical to `924152e` (`N`/`N-1` safe);
+     ephemeral `[:cell-shadow]` is NEVER included.
+   - Schema v2 (`:snapshot-schema-version 2`, genesis+): domain-separated `\"bitecho-state-checkpoint-v2\"`
+     covering `:bounty-escrows`, `:vault-spend-dacs`, `:chartered-vaults`, `:root-unallocated`,
+     `:rollup-ledger`, `:settled-escrow-ids`, reserved `:cells`, `:cell-nullifiers`, and `:rev-by-origin`."
   [snapshot]
-  (let [canon-ledger (into (sorted-map)
+  (let [schema-ver (long (or (:snapshot-schema-version snapshot) 1))
+        canon-ledger (into (sorted-map)
                            (map (fn [[k v]]
                                   [(str k)
                                    {:balance (long (or (:balance v) 0))
@@ -5047,30 +5073,50 @@
                     (or (:mesh-nodes snapshot)
                         (get-in snapshot [:config :mesh-nodes])
                         canon-vals))
-        payload (cond-> {:ledger canon-ledger
-                         :escrows canon-escrows
-                         :total-minted (long (or (:total-minted snapshot) 0))
-                         :mint-dust (long (or (:mint-dust snapshot) 0))
-                         :unclaimed-mint (long (or (:unclaimed-mint snapshot) 0))
-                         :sunset-custody-burned (long (or (:sunset-custody-burned snapshot) 0))
-                         :validators canon-vals
-                         :mesh-nodes canon-mesh}
-                  (pos? (long (or (:total-burned snapshot) 0)))
-                  (assoc :total-burned (long (:total-burned snapshot)))
-                  (seq (:vaults snapshot))
-                  (assoc :vaults (into (sorted-map)
-                                       (map (fn [[k v]] [(str k) (into (sorted-map) v)]))
-                                       (:vaults snapshot)))
-                  (seq (:validator-set-history snapshot))
-                  (assoc :validator-set-history
-                         (into (sorted-map)
-                               (map (fn [[ep entry]]
-                                      [(long ep)
-                                       {:committee (vec (sort (map str (:committee entry))))
-                                        :quorum-threshold (long (or (:quorum-threshold entry) 0))
-                                        :descriptor-cid (str (or (:descriptor-cid entry) ""))}]))
-                               (:validator-set-history snapshot))))]
-    (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical payload)))))
+        payload-v1 (cond-> {:ledger canon-ledger
+                            :escrows canon-escrows
+                            :total-minted (long (or (:total-minted snapshot) 0))
+                            :mint-dust (long (or (:mint-dust snapshot) 0))
+                            :unclaimed-mint (long (or (:unclaimed-mint snapshot) 0))
+                            :sunset-custody-burned (long (or (:sunset-custody-burned snapshot) 0))
+                            :validators canon-vals
+                            :mesh-nodes canon-mesh}
+                     (pos? (long (or (:total-burned snapshot) 0)))
+                     (assoc :total-burned (long (:total-burned snapshot)))
+                     (seq (:vaults snapshot))
+                     (assoc :vaults (into (sorted-map)
+                                          (map (fn [[k v]] [(str k) (into (sorted-map) v)]))
+                                          (:vaults snapshot)))
+                     (seq (:validator-set-history snapshot))
+                     (assoc :validator-set-history
+                            (into (sorted-map)
+                                  (map (fn [[ep entry]]
+                                         [(long ep)
+                                          {:committee (vec (sort (map str (:committee entry))))
+                                           :quorum-threshold (long (or (:quorum-threshold entry) 0))
+                                           :descriptor-cid (str (or (:descriptor-cid entry) ""))}]))
+                                  (:validator-set-history snapshot))))]
+    (if (= 2 schema-ver)
+      (let [canon-rollup {:escrows (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :escrows]))
+                          :channels (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :channels]))}
+            canon-rev (into (sorted-map)
+                            (map (fn [[[k id] r]] [[(name k) (str id)] (long r)]))
+                            (or (:rev-by-origin snapshot) {}))
+            payload-v2 (assoc payload-v1
+                              :snapshot-schema-version 2
+                              :bounty-escrows (canonicalize-sorted-map-values (:bounty-escrows snapshot))
+                              :vault-spend-dacs (canonicalize-sorted-map-values (:vault-spend-dacs snapshot))
+                              :chartered-vaults (vec (sort (map str (or (:chartered-vaults snapshot) #{}))))
+                              :root-unallocated (long (or (:root-unallocated snapshot) 0))
+                              :rollup-ledger canon-rollup
+                              :settled-escrow-ids (vec (sort (map str (or (:settled-escrow-ids snapshot) #{}))))
+                              :cells (canonicalize-sorted-map-values (:cells snapshot))
+                              :cell-nullifiers (into (sorted-map)
+                                                     (map (fn [[k v]] [(str k) (long v)]))
+                                                     (or (:cell-nullifiers snapshot) {}))
+                              :rev-by-origin canon-rev)]
+        (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical ["bitecho-state-checkpoint-v2" payload-v2]))))
+      (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical payload-v1))))))
 
 (defn checkpoint-signing-bytes
   "Returns canonical Fressian bytes for a validator checkpoint attestation."
@@ -5153,31 +5199,44 @@
         active-res (streamlet/resolve-active-validators state fin-epoch)
         vals-vec (if (:ok? active-res) (:validators active-res) (streamlet/extract-validator-hexes state))
         mesh-map (canonical-membership-mesh (or (:mesh-nodes state) (get-in state [:config :mesh-nodes]) vals-vec))
-        snap {:finalized-epoch fin-epoch
-              :latest-finalized-block-hash b-hash
-              :latest-finalized-block (when block (into {} block))
-              :depth (long (or (get-in state [:block-depths b-hash]) fin-epoch 1))
-              :ledger (into {} (map (fn [[k v]] [k (into {} v)]) (or (:ledger state) {})))
-              :escrows (or (:escrows state) {})
-              :bounty-escrows (or (:bounty-escrows state) {})
-              :vaults (or (:vaults state) {})
-              :validator-set-history (or (:validator-set-history state) {})
-              :home-sets (or (:home-sets state) {})
-              :voucher-seqs (or (:voucher-seqs state) {})
-              :settled-voucher-tuples (or (:settled-voucher-tuples state) #{})
-              :total-minted (long (or (:total-minted state) 0))
-              :mint-dust (long (or (:mint-dust state) 0))
-              :unclaimed-mint (long (or (:unclaimed-mint state) 0))
-              :total-burned (long (or (:total-burned state) 0))
-              :sunset-custody-burned (long (or (:sunset-custody-burned state) 0))
-              :epoch-burns (or (:epoch-burns state) {})
-              :epoch-settlement-takes (or (:epoch-settlement-takes state) {})
-              :epoch-mint-dust (or (:epoch-mint-dust state) {})
-              :epoch-unclaimed-mint (or (:epoch-unclaimed-mint state) {})
-              :minted-epochs (or (:minted-epochs state) #{})
-              :last-pruned-mint-epoch (long (or (:last-pruned-mint-epoch state) -1))
-              :validators vals-vec
-              :mesh-nodes mesh-map}
+        schema-ver (long (or (get-in state [:config :snapshot-schema-version])
+                             (:snapshot-schema-version state)
+                             1))
+        snap (cond-> {:finalized-epoch fin-epoch
+                      :latest-finalized-block-hash b-hash
+                      :latest-finalized-block (when block (into {} block))
+                      :depth (long (or (get-in state [:block-depths b-hash]) fin-epoch 1))
+                      :ledger (into {} (map (fn [[k v]] [k (into {} v)]) (or (:ledger state) {})))
+                      :escrows (or (:escrows state) {})
+                      :bounty-escrows (or (:bounty-escrows state) {})
+                      :vaults (or (:vaults state) {})
+                      :validator-set-history (or (:validator-set-history state) {})
+                      :home-sets (or (:home-sets state) {})
+                      :voucher-seqs (or (:voucher-seqs state) {})
+                      :settled-voucher-tuples (or (:settled-voucher-tuples state) #{})
+                      :total-minted (long (or (:total-minted state) 0))
+                      :mint-dust (long (or (:mint-dust state) 0))
+                      :unclaimed-mint (long (or (:unclaimed-mint state) 0))
+                      :total-burned (long (or (:total-burned state) 0))
+                      :sunset-custody-burned (long (or (:sunset-custody-burned state) 0))
+                      :epoch-burns (or (:epoch-burns state) {})
+                      :epoch-settlement-takes (or (:epoch-settlement-takes state) {})
+                      :epoch-mint-dust (or (:epoch-mint-dust state) {})
+                      :epoch-unclaimed-mint (or (:epoch-unclaimed-mint state) {})
+                      :minted-epochs (or (:minted-epochs state) #{})
+                      :last-pruned-mint-epoch (long (or (:last-pruned-mint-epoch state) -1))
+                      :validators vals-vec
+                      :mesh-nodes mesh-map}
+               (= 2 schema-ver)
+               (assoc :snapshot-schema-version 2
+                      :vault-spend-dacs (or (:vault-spend-dacs state) {})
+                      :chartered-vaults (set (or (:chartered-vaults state) #{}))
+                      :root-unallocated (long (or (:root-unallocated state) 0))
+                      :rollup-ledger (or (:rollup-ledger state) {:escrows {} :channels {}})
+                      :settled-escrow-ids (set (or (:settled-escrow-ids state) #{}))
+                      :cells (or (:cells state) {})
+                      :cell-nullifiers (or (:cell-nullifiers state) {})
+                      :rev-by-origin (or (:rev-by-origin state) {})))
         digest (compute-checkpoint-state-digest snap)
         my-pub (:node-pubkey state)
         my-priv (or (:node-private-key state) (get-in state [:keypair :private]))
@@ -5236,6 +5295,14 @@
          hybrid-qc-count (count (filter #(= :hybrid-ed25519-mldsa65 (:sig-alg %)) qc))
          hybrid-proof-count (count (filter #(= :hybrid-ed25519-mldsa65 (:sig-alg %)) proofs))
          total-hybrid-count (+ hybrid-qc-count hybrid-proof-count)
+         snap-ver (long (or (:snapshot-schema-version snapshot)
+                            (:snapshot-schema-version checkpoint)
+                            1))
+         min-ver (long (or (get-in state [:config :min-snapshot-schema-version])
+                           (:min-snapshot-schema-version state)
+                           1))
+         schema-ver-ok? (and (>= snap-ver min-ver)
+                             (contains? #{1 2} snap-ver))
          budget-ok? (if (pos? total-hybrid-count)
                       (boolean
                        (:ok? (defense/check-hybrid-bft-frame-budget
@@ -5247,7 +5314,8 @@
                                                      pqc/default-sctp-max-message-size)})))
                       true)]
      (boolean
-      (and budget-ok?
+      (and schema-ver-ok?
+           budget-ok?
            (pos? fin-epoch)
            (some? block)
            (string? b-hash)
@@ -5420,46 +5488,56 @@
                                active-peer-set)
             next-peers-map (select-keys auto-peers active-peer-set)
             next-last-pruned (max (long (or (:last-pruned-mint-epoch state) -1))
-                                  (long (or (:last-pruned-mint-epoch snapshot) -1)))]
-        {:state (-> state
-                    (assoc :ledger restored-ledger
-                           :escrows (or (:escrows snapshot) {})
-                           :bounty-escrows (or (:bounty-escrows snapshot) {})
-                           :vaults (or (:vaults snapshot) {})
-                           :validator-set-history (or (:validator-set-history snapshot) {})
-                           :home-sets (or (:home-sets snapshot) {})
-                           :voucher-seqs (or (:voucher-seqs snapshot) {})
-                           :settled-voucher-tuples (set (or (:settled-voucher-tuples snapshot) #{}))
-                           :total-minted (long (or (:total-minted snapshot) 0))
-                           :mint-dust (long (or (:mint-dust snapshot) 0))
-                           :unclaimed-mint (long (or (:unclaimed-mint snapshot) 0))
-                           :total-burned (long (or (:total-burned snapshot) 0))
-                           :sunset-custody-burned (long (or (:sunset-custody-burned snapshot) 0))
-                           :epoch-burns (or (:epoch-burns snapshot) {})
-                           :epoch-settlement-takes (or (:epoch-settlement-takes snapshot) {})
-                           :epoch-mint-dust (or (:epoch-mint-dust snapshot) {})
-                           :epoch-unclaimed-mint (or (:epoch-unclaimed-mint snapshot) {})
-                           :minted-epochs (set (or (:minted-epochs snapshot) #{}))
-                           :last-pruned-mint-epoch next-last-pruned
-                           :validators new-vals
-                           :mesh-nodes new-mesh
-                           :peers-map next-peers-map
-                           :blocks {b-hash block-rec}
-                           :block-depths {b-hash depth}
-                           :notarized-blocks #{b-hash}
-                           :finalized-blocks #{b-hash}
-                           :executed-finalized-blocks #{b-hash}
-                           :executed-finalized-blocks-order [b-hash]
-                           :head-hash b-hash
-                           :latest-finalized-block-hash b-hash
-                           :last-executed-finalized-epoch fin-epoch
-                           :epoch (max (long (or (:epoch state) 0)) fin-epoch)
-                           :pending-receipts []
-                           :mempool [])
-                    (assoc-in [:config :validators] new-vals)
-                    (assoc-in [:config :mesh-nodes] new-mesh)
-                    (assoc-in [:config :peers-map] next-peers-map)
-                    (update-in [:diagnostics :checkpoints-applied] (fnil inc 0)))
+                                  (long (or (:last-pruned-mint-epoch snapshot) -1)))
+            snap-ver (long (or (:snapshot-schema-version snapshot) 1))]
+        {:state (cond-> (-> state
+                            (assoc :ledger restored-ledger
+                                   :escrows (or (:escrows snapshot) {})
+                                   :bounty-escrows (or (:bounty-escrows snapshot) {})
+                                   :vaults (or (:vaults snapshot) {})
+                                   :validator-set-history (or (:validator-set-history snapshot) {})
+                                   :home-sets (or (:home-sets snapshot) {})
+                                   :voucher-seqs (or (:voucher-seqs snapshot) {})
+                                   :settled-voucher-tuples (set (or (:settled-voucher-tuples snapshot) #{}))
+                                   :total-minted (long (or (:total-minted snapshot) 0))
+                                   :mint-dust (long (or (:mint-dust snapshot) 0))
+                                   :unclaimed-mint (long (or (:unclaimed-mint snapshot) 0))
+                                   :total-burned (long (or (:total-burned snapshot) 0))
+                                   :sunset-custody-burned (long (or (:sunset-custody-burned snapshot) 0))
+                                   :epoch-burns (or (:epoch-burns snapshot) {})
+                                   :epoch-settlement-takes (or (:epoch-settlement-takes snapshot) {})
+                                   :epoch-mint-dust (or (:epoch-mint-dust snapshot) {})
+                                   :epoch-unclaimed-mint (or (:epoch-unclaimed-mint snapshot) {})
+                                   :minted-epochs (set (or (:minted-epochs snapshot) #{}))
+                                   :last-pruned-mint-epoch next-last-pruned
+                                   :validators new-vals
+                                   :mesh-nodes new-mesh
+                                   :peers-map next-peers-map
+                                   :blocks {b-hash block-rec}
+                                   :block-depths {b-hash depth}
+                                   :notarized-blocks #{b-hash}
+                                   :finalized-blocks #{b-hash}
+                                   :executed-finalized-blocks #{b-hash}
+                                   :executed-finalized-blocks-order [b-hash]
+                                   :head-hash b-hash
+                                   :latest-finalized-block-hash b-hash
+                                   :last-executed-finalized-epoch fin-epoch
+                                   :epoch (max (long (or (:epoch state) 0)) fin-epoch)
+                                   :pending-receipts []
+                                   :mempool [])
+                            (assoc-in [:config :validators] new-vals)
+                            (assoc-in [:config :mesh-nodes] new-mesh)
+                            (assoc-in [:config :peers-map] next-peers-map)
+                            (update-in [:diagnostics :checkpoints-applied] (fnil inc 0)))
+                  (= 2 snap-ver)
+                  (assoc :vault-spend-dacs (or (:vault-spend-dacs snapshot) {})
+                         :chartered-vaults (set (or (:chartered-vaults snapshot) #{}))
+                         :root-unallocated (long (or (:root-unallocated snapshot) 0))
+                         :rollup-ledger (or (:rollup-ledger snapshot) {:escrows {} :channels {}})
+                         :settled-escrow-ids (set (or (:settled-escrow-ids snapshot) #{}))
+                         :cells (or (:cells snapshot) {})
+                         :cell-nullifiers (or (:cell-nullifiers snapshot) {})
+                         :rev-by-origin (or (:rev-by-origin snapshot) {})))
          :commands []}))))
 
 (defn canonical-ledger-map

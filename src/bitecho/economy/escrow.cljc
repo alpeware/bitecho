@@ -212,10 +212,33 @@
        (max 1 calc-take)
        0))))
 
+(defn- mul-div-quot-rem
+  "Exact overflow-safe `[quot-long rem-bigint]` for non-negative `a * b / d` across JVM and CLJS
+   (BIP-059-CELL-SHADOW D2: prevents overflow at BIP-058 `4.2e15` sub-unit scale)."
+  [a b d]
+  #?(:clj (let [prod (* (bigint a) (bigint b))
+                bd (bigint d)]
+            [(long (quot prod bd)) (rem prod bd)])
+     :cljs (let [ba (js/BigInt (js/Math.trunc a))
+                 bb (js/BigInt (js/Math.trunc b))
+                 bd (js/BigInt (js/Math.trunc d))
+                 prod (js* "(~{} * ~{})" ba bb)
+                 q (js* "~{} / ~{}" prod bd)
+                 r (js* "~{} % ~{}" prod bd)]
+             [(js/Number q) r])))
+
+(defn- compare-bigint-desc
+  [r1 r2]
+  #?(:clj (compare r2 r1)
+     :cljs (cond
+             (js* "~{} > ~{}" r2 r1) 1
+             (js* "~{} < ~{}" r2 r1) -1
+             :else 0)))
+
 (defn apportion-settlement-take
   "Applies Hamilton largest-remainder apportionment across a sequence of `:release`
    conditions using a single aggregate `calculate-escrow-settlement-take` on the total
-   gross release amount (BIP-026 §1.3 P3.1, B5).
+   gross release amount (BIP-026 §1.3 P3.1, B5; overflow-safe up to BIP-058 `4.2e15`).
    Guarantees for every output i:
    - 0 <= take_i <= amount_i
    - net_i = amount_i - take_i >= 0
@@ -232,9 +255,7 @@
        (let [total-take (calculate-escrow-settlement-take total-gross configured-bps)
              indexed (mapv (fn [idx c]
                              (let [amt (long (or (:amount c) 0))
-                                   prod (* amt total-take)
-                                   base (quot prod total-gross)
-                                   rem-num (rem prod total-gross)]
+                                   [base rem-num] (mul-div-quot-rem amt total-take total-gross)]
                                {:idx idx :cond c :amount amt :base base :rem rem-num}))
                            (range (count conds))
                            conds)
@@ -246,7 +267,11 @@
                              items
                              (let [eligible (->> items
                                                  (filter #(< (:take %) (:amount %)))
-                                                 (sort-by (fn [item] [(- (:rem item)) (:idx item)])))
+                                                 (sort (fn [a b]
+                                                         (let [c (compare-bigint-desc (:rem a) (:rem b))]
+                                                           (if (zero? c)
+                                                             (compare (:idx a) (:idx b))
+                                                             c)))))
                                    bump-idxs (set (map :idx (take remaining eligible)))]
                                (if (empty? bump-idxs)
                                  items

@@ -100,6 +100,7 @@
        (doseq [path ["src/bitecho/browser_main.cljs"
                      "src/bitecho/economy/puzzle_ops.cljc"
                      "src/bitecho/core/executor.cljc"
+                     "src/bitecho/economy/cell_shadow.cljc"
                      "src/bitecho/economy/escrow.cljc"
                      "src/bitecho/circles/vault.cljc"
                      "src/bitecho/state_machine.cljc"
