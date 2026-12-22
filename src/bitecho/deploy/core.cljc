@@ -821,50 +821,153 @@
                                                #{})}
           (seq corrupt) (assoc :corrupt-fields corrupt))))))
 
+(def bip058-devnet-cutover-economy-keys
+  "Exact ratified BIP-058 §3-§5 equilibrium parameter keys promoted on zero-reset devnet cutover
+   (Wave 16A). Never includes genesis supply caps, custody allocations, or S5/defense hard holds."
+  [:tokenomics-version
+   :k-base-bps
+   :k-max-bps
+   :supply-floor-ech
+   :supply-ramp-upper-ech
+   :treasury-trailing-epochs
+   :exclude-custody-from-s-circ?
+   :fee-controller-target-annual-bps
+   :fee-controller-max-step-bps
+   :fee-controller-deadband-bps
+   :active-duty-only?
+   :active-duty-weight-fn
+   :validator-stake-saturation-bps
+   :paid-rpc-split
+   :faucet-min-claim-ech
+   :faucet-default-claim-ech
+   :faucet-max-claim-ech
+   :faucet-daily-cap-ech
+   :faucet-epochs-per-day])
+
+(defn build-bip058-devnet-cutover-domains
+  "Pure Wave 16A builder returning the exact ratified BIP-058 §3-§5 `:domains {:economy {...}}`
+   map for zero-reset live devnet cutover via in-band BFT `:config-pointer-stage`.
+   Never widens S5/defense hard holds and never mutates genesis supply/custody or balances.
+   Optional `opts` supports `:min-signaling-burn` (positive integer)."
+  ([]
+   (build-bip058-devnet-cutover-domains nil))
+  ([opts]
+   (let [base (select-keys config/bip058-testnet-genesis-defaults bip058-devnet-cutover-economy-keys)
+         min-burn (when (and (map? opts) (valid-long? (:min-signaling-burn opts))
+                             (pos? (long (:min-signaling-burn opts))))
+                    (long (:min-signaling-burn opts)))]
+     {:economy (cond-> base
+                 min-burn (assoc :min-signaling-burn min-burn))})))
+
+(defn- inc-deploy-diag
+  [state k]
+  (update state :diagnostics (fn [d] (assoc (or d {}) k (inc (long (get d k 0)))))))
+
 (defn stage-config-pointer
-  "Pure function (`P-DEPLOY-1`): validates authority/signature and stages pending config for
-   `:activate-at-epoch` without mutating active config mid-epoch.
-   Emits a counted `:diagnose` effect if validation fails (Rule 5)."
-  [state pointer-map]
-  (let [v (verify-config-pointer state pointer-map)]
-    (if-not (:ok? v)
-      (let [diag {:effect :diagnose
-                  :type :diagnose
-                  :reason :config-pointer-rejected
-                  :error (:error v)}
-            st' (update-in state [:diagnostics :config-pointer-rejected] (fnil inc 0))]
-        {:ok? false
-         :error (:error v)
-         :state st'
-         :effects [diag]})
-      (let [ptr (:pointer v)
-            act-ep (long (:activate-at-epoch ptr))
-            cur-ep (long (or (:epoch state) 0))]
-        (if (<= act-ep cur-ep)
-          (let [diag {:effect :diagnose
-                      :type :diagnose
-                      :reason :config-pointer-past-epoch
-                      :activate-at-epoch act-ep
-                      :current-epoch cur-ep}
-                st' (update-in state [:diagnostics :config-pointer-rejected] (fnil inc 0))]
-            {:ok? false
-             :error :config-pointer-past-epoch
-             :state st'
-             :effects [diag]})
-          (let [audit-res (append-audit-record
-                           state
-                           {:epoch cur-ep
-                            :event-type :config-pointer-updated
-                            :payload {:seq (:seq ptr)
-                                      :activate-at-epoch act-ep
-                                      :config-hash (:config-hash ptr)
-                                      :code-target-cid (:code-target-cid ptr)}
-                            :signer (:author-pubkey ptr)})
-                st' (assoc-in (:state audit-res) [:staged-config-pointers act-ep] ptr)]
-            {:ok? true
-             :pointer ptr
-             :state st'
-             :effects [{:effect :audit-record :record (:record audit-res)}]}))))))
+  "Pure function (`P-DEPLOY-1` + Wave 16A): validates authority/2-of-3 quorum/CRL/floor and stages
+   pending config for `:activate-at-epoch` without mutating active config mid-epoch.
+   - Exact duplicate (`same :config-hash` AND `same :seq`, whether active or already staged) is
+     strictly idempotent (`{:ok? true :duplicate? true :idempotent? true}`) after proof verification.
+   - Enforces strict monotonic `:seq` against BOTH `:active-config-seq` and all already-staged
+     pointers in `:staged-config-pointers`.
+   - Enforces strict future `:activate-at-epoch > max(epoch, finalized-epoch)`.
+   - Optional `opts` supports `:bft? true` to tag BFT-finalized staged pointers so local wall-clock
+     ticks cannot prematurely activate ahead of finalized consensus.
+   - Emits a counted `:diagnose` effect if validation fails (Rule 5)."
+  ([state pointer-map]
+   (stage-config-pointer state pointer-map nil))
+  ([state pointer-map opts]
+   (let [has-block-ep? (and (map? opts) (some? (:block-epoch opts)))
+         effective-ep (if has-block-ep?
+                        ;; Deterministic BFT finalized-block execution: ignore local wall-clock
+                        ;; :epoch and chain-tip [:streamlet :finalized-epoch] so lagged/replaying
+                        ;; nodes and clock-skewed validators compute identical state & :audit-head.
+                        (safe-long (:block-epoch opts) 0)
+                        (let [cur-ep (safe-long (or (:current-epoch opts) (:current-epoch state) (:epoch state)) 0)
+                              fin-ep (safe-long (or (:last-executed-finalized-epoch state)
+                                                    (get-in state [:streamlet :finalized-epoch]))
+                                                0)]
+                          (max cur-ep fin-ep)))
+         ;; Verify signature, quorum, CRL, and monotonic floor FIRST (fail-closed before duplicate check)
+         v (verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
+     (if-not (:ok? v)
+       (let [diag {:effect :diagnose
+                   :type :diagnose
+                   :reason :config-pointer-rejected
+                   :error (:error v)}
+             st' (inc-deploy-diag state :config-pointer-rejected)]
+         {:ok? false
+          :error (:error v)
+          :state st'
+          :effects [diag]})
+       (let [ptr (:pointer v)
+             ptr-hash (:config-hash ptr)
+             ptr-seq (safe-long (:seq ptr) 0)
+             act-ep (safe-long (:activate-at-epoch ptr) 0)
+             staged-map (or (:staged-config-pointers state) {})
+             active-seq (safe-long (:active-config-seq state) 0)
+             active-dup? (and (some? (:active-config-hash state))
+                              (= ptr-hash (:active-config-hash state))
+                              (= ptr-seq active-seq))
+             staged-dup? (boolean
+                          (some (fn [p]
+                                  (and (= ptr-hash (:config-hash p))
+                                       (= ptr-seq (safe-long (:seq p) 0))))
+                                (vals staged-map)))
+             max-known-seq (reduce max
+                                   active-seq
+                                   (map #(safe-long (:seq %) 0) (vals staged-map)))]
+         (cond
+           (or active-dup? staged-dup?)
+           {:ok? true
+            :duplicate? true
+            :idempotent? true
+            :pointer ptr
+            :state state
+            :effects []}
+
+           (<= ptr-seq max-known-seq)
+           (let [diag {:effect :diagnose
+                       :type :diagnose
+                       :reason :config-pointer-rejected
+                       :error :stale-config-pointer-seq
+                       :seq ptr-seq
+                       :max-known-seq max-known-seq}
+                 st' (inc-deploy-diag state :config-pointer-rejected)]
+             {:ok? false
+              :error :stale-config-pointer-seq
+              :state st'
+              :effects [diag]})
+
+           (<= act-ep effective-ep)
+           (let [diag {:effect :diagnose
+                       :type :diagnose
+                       :reason :config-pointer-past-epoch
+                       :activate-at-epoch act-ep
+                       :current-epoch effective-ep}
+                 st' (inc-deploy-diag state :config-pointer-rejected)]
+             {:ok? false
+              :error :config-pointer-past-epoch
+              :state st'
+              :effects [diag]})
+
+           :else
+           (let [stored-ptr (cond-> ptr
+                              (true? (:bft? opts)) (assoc :staged-by-bft? true))
+                 audit-res (append-audit-record
+                            state
+                            {:epoch effective-ep
+                             :event-type :config-pointer-updated
+                             :payload {:seq ptr-seq
+                                       :activate-at-epoch act-ep
+                                       :config-hash ptr-hash
+                                       :code-target-cid (:code-target-cid ptr)}
+                             :signer (:author-pubkey ptr)})
+                 st' (assoc-in (:state audit-res) [:staged-config-pointers act-ep] stored-ptr)]
+             {:ok? true
+              :pointer stored-ptr
+              :state st'
+              :effects [{:effect :audit-record :record (:record audit-res)}]})))))))
 
 (defn- merge-config-pointer-into-config
   "Merges a staged config pointer's `:domains` and `:policy-theta` parameters into `cfg`."
@@ -896,7 +999,9 @@
   "Pure function (`P-DEPLOY-1`): at the exact epoch boundary (`new-epoch == :activate-at-epoch`),
    atomically activates staged config parameters, records `:active-config-hash`, and emits a
    hash-chained `:config-activated` audit record.
-   If any staged config has `activate-at-epoch + delta < new-epoch` without having been applied,
+   BFT-staged pointers (`:staged-by-bft? true`, Wave 16A) are skipped on local wall-clock ticks so
+   activation happens strictly at consensus-finalized block boundaries (`apply-finalized-epoch-configs`).
+   If any non-BFT staged config has `activate-at-epoch + delta < new-epoch` without having been applied,
    emits a counted `:diagnose` (`:reason :config-activation-missed`, Rule 5)."
   ([state new-epoch]
    (apply-epoch-boundary-configs state new-epoch 1))
@@ -904,8 +1009,12 @@
    (let [ep (long new-epoch)
          delta (max 0 (long (or delta-epochs 1)))
          staged-map (or (:staged-config-pointers state) {})
-         due-ptr (get staged-map ep)
-         missed-eps (filterv (fn [target-ep] (< (+ (long target-ep) delta) ep))
+         raw-due (get staged-map ep)
+         due-ptr (when (and raw-due (not (true? (:staged-by-bft? raw-due)))) raw-due)
+         missed-eps (filterv (fn [target-ep]
+                               (let [p (get staged-map target-ep)]
+                                 (and (not (true? (:staged-by-bft? p)))
+                                      (< (+ (long target-ep) delta) ep))))
                              (keys staged-map))
          [st-after-missed missed-effects]
          (reduce (fn [[st effs] missed-ep]
@@ -955,6 +1064,80 @@
           :activated? true
           :active-config-hash cfg-hash
           :effects (conj missed-effects {:effect :audit-record :record (:record audit-res)})})))))
+
+(defn apply-finalized-epoch-configs
+  "Pure Wave 16A finalized-boundary activation: deterministically activates any staged config
+   pointers due at or before `finalized-epoch` (in ascending `:activate-at-epoch` order) WITHOUT
+   rolling back local `:epoch`, guaranteeing identical state digests across live and lagged/replaying
+   nodes (including across skipped Streamlet rounds)."
+  [state finalized-epoch]
+  (let [fin-ep (long finalized-epoch)
+        staged-map (or (:staged-config-pointers state) {})
+        due-eps (vec (sort (filter #(<= (long %) fin-ep) (keys staged-map))))]
+    (if (empty? due-eps)
+      {:state state :activated? false :effects []}
+      (reduce
+       (fn [{:keys [state effects]} target-ep]
+         (let [due-ptr (get-in state [:staged-config-pointers target-ep])]
+           (if-not due-ptr
+             {:state state :activated? true :effects effects}
+             (let [new-cfg (merge-config-pointer-into-config (:config state) due-ptr)
+                   cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
+                   audit-res (append-audit-record
+                              state
+                              {:epoch fin-ep
+                               :event-type :config-activated
+                               :payload {:seq (:seq due-ptr)
+                                         :activate-at-epoch (long target-ep)
+                                         :finalized-epoch fin-ep
+                                         :active-config-hash cfg-hash
+                                         :code-target-cid (:code-target-cid due-ptr)
+                                         :policy-theta (:policy-theta due-ptr)}
+                               :signer (:author-pubkey due-ptr)})
+                   st-activated (-> (:state audit-res)
+                                    (assoc :config new-cfg
+                                           :active-config-hash cfg-hash
+                                           :active-config-seq (:seq due-ptr)
+                                           :burn-floor (long (or (:min-signaling-burn new-cfg) (:burn-floor new-cfg) 100)))
+                                    (update :staged-config-pointers dissoc target-ep))]
+               {:state st-activated
+                :activated? true
+                :active-config-hash cfg-hash
+                :effects (conj effects {:effect :audit-record :record (:record audit-res)})}))))
+       {:state state :activated? false :effects []}
+       due-eps))))
+
+(defn statusz-config-pointer-summary
+  "Pure Wave 16A summary-only projection for `/statusz`: exposes active config hash/seq, staged
+   count/epochs, order-independent trusted-deploy-authorities count & SHA-256 digest (for pre-Stage-B
+   6/6 fleet parity verification), and active BIP-058 tokenomics telemetry. Never exposes raw
+   authority pubkeys, principal IDs, signatures, or full pointer blobs."
+  [state]
+  (let [cfg (or (:config state) {})
+        trusted (vec (sort (set (keep normalize-hex (or (:trusted-deploy-authorities state)
+                                                        (:trusted-deploy-authorities cfg)
+                                                        [])))))
+        auth-digest (when (seq trusted)
+                      (sha256-hex (str/join "," trusted)))
+        staged-map (or (:staged-config-pointers state) {})
+        staged-eps (vec (sort (map #(safe-long % 0) (keys staged-map))))
+        k-bps (or (get-in state [:treasury :last-k-bps])
+                  (:k-bps state)
+                  (:k-base-bps cfg)
+                  5000)
+        fee-scale-bps (or (get-in state [:treasury :fee-scale-bps])
+                          (:fee-scale-bps state)
+                          (:fee-scale-bps cfg)
+                          10000)]
+    {:active-config-hash (:active-config-hash state)
+     :active-config-seq (safe-long (:active-config-seq state) 0)
+     :staged-count (count staged-eps)
+     :staged-epochs staged-eps
+     :trusted-deploy-authorities-count (count trusted)
+     :trusted-deploy-authorities-digest auth-digest
+     :tokenomics-version (or (:tokenomics-version cfg) :v2.1)
+     :k-bps (safe-long k-bps 5000)
+     :fee-scale-bps (safe-long fee-scale-bps 10000)}))
 
 ;; =============================================================================
 ;; 3. P-DEPLOY-2: Code-as-Pointers: Two-Stage Self-Update & Verification

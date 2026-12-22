@@ -1475,6 +1475,7 @@
        :rotate-validator-set -1
        :reconfigure-membership -1
        :principal-rotate -1
+       :config-pointer-stage -1
        :register-home-set 0
        :burn 1
        :transfer 2
@@ -2604,9 +2605,10 @@
 
 (defn execute-finalized-blocks
   "Executes finalized Streamlet blocks along the canonical chain in ascending order.
-   Applies receipts, advances epoch vouchers, and executes treasury boundaries."
-  [state]
-  (let [unexecuted-blocks (canonical-unexecuted-finalized-chain state)
+   Applies receipts, advances epoch vouchers, activates finalized-boundary config pointers
+   (Wave 16A), and executes treasury boundaries."
+  [state & [explicit-blocks]]
+  (let [unexecuted-blocks (or explicit-blocks (canonical-unexecuted-finalized-chain state))
         max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))]
     (reduce
      (fn [st b]
@@ -2621,8 +2623,9 @@
              closing-ep (max 0 (dec b-epoch))
              st-skipped (if (> b-epoch last-exec)
                           (reduce (fn [s ep]
-                                    (let [s-v (apply-epoch-voucher-settlement s (dec ep))]
-                                      (apply-epoch-treasury-boundary s-v ep)))
+                                    (let [s-v (apply-epoch-voucher-settlement s (dec ep))
+                                          s-cfg (:state (deploy/apply-finalized-epoch-configs s-v ep))]
+                                      (apply-epoch-treasury-boundary s-cfg ep)))
                                   st
                                   (range (inc last-exec) b-epoch))
                           st)
@@ -3357,6 +3360,12 @@
                                            (:state rot-res)
                                            (update (:state rot-res) :failed-receipts-count (fnil inc 0))))
 
+                                       :config-pointer-stage
+                                       (let [stg-res (deploy/stage-config-pointer s (:pointer r) {:bft? true :block-epoch b-epoch})]
+                                         (if (:ok? stg-res)
+                                           (:state stg-res)
+                                           (update (:state stg-res) :failed-receipts-count (fnil inc 0))))
+
                                        (-> s
                                            (update :failed-receipts-count (fnil inc 0))
                                            (update-in [:diagnostics :unknown-receipt-type] (fnil inc 0))))
@@ -3402,7 +3411,8 @@
                                                (or (:mempool st-pruned-epochs) [])))
              st-advanced (if (> b-epoch last-exec)
                            (let [st-settled (apply-epoch-voucher-settlement st-clean closing-ep)
-                                 st-treasury (apply-epoch-treasury-boundary st-settled b-epoch)
+                                 st-cfg (:state (deploy/apply-finalized-epoch-configs st-settled b-epoch))
+                                 st-treasury (apply-epoch-treasury-boundary st-cfg b-epoch)
                                  st-pruned (prune-treasury-epoch-state st-treasury b-epoch (:config st-treasury))
                                  st-promoted (:state (promote-active-validators st-pruned b-epoch))]
                              (assoc st-promoted :last-executed-finalized-epoch b-epoch))
@@ -4974,6 +4984,9 @@
            :principal-rotate
            (boolean (:ok? (apply-principal-rotation state (:record receipt))))
 
+           :config-pointer-stage
+           (boolean (:ok? (deploy/stage-config-pointer state (:pointer receipt) {:bft? true})))
+
            false))))
 
 (defn handle-receive-receipt
@@ -6026,8 +6039,24 @@
                                     {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                                     {:state state :commands []}))
                                 {:state (:state r) :commands []})))
-        :stage-config-pointer (let [r (deploy/stage-config-pointer state (:pointer event))]
-                                {:state (:state r) :commands (:effects r)})
+        :stage-config-pointer (let [ptr (:pointer event)
+                                    r (deploy/stage-config-pointer state ptr {:bft? (consensus-mode? state)})]
+                                (if-not (:ok? r)
+                                  {:state (:state r) :commands (:effects r)}
+                                  (if (consensus-mode? state)
+                                    (if (:idempotent? r)
+                                      {:state state :commands []}
+                                      (let [p (:pointer r)
+                                            rid (or (:receipt-id event)
+                                                    (str "config-pointer-stage:" (:config-hash p) ":" (:seq p)))
+                                            rcpt {:type :config-pointer-stage
+                                                  :receipt-id rid
+                                                  :pointer (dissoc p :staged-by-bft?)}
+                                            staged (stage-receipt state rcpt)]
+                                        (if (:ok? staged)
+                                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                          {:state state :commands []})))
+                                    {:state (:state r) :commands (:effects r)})))
         :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset
                                 state
                                 (:reset-pointer event)

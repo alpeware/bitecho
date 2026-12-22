@@ -1868,6 +1868,8 @@
                                    :envelope-v2-pin-persist? (boolean (if (contains? cfg :envelope-v2-pin-persist?)
                                                                         (:envelope-v2-pin-persist? cfg)
                                                                         (:envelope-v2-pin-persist? rt)))})))
+              :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                (deploy/statusz-config-pointer-summary @sa))
               :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
@@ -4421,6 +4423,57 @@
 
       (and faucet-atom (str/starts-with? raw-path "/faucet/v1/"))
       (handle-faucet-endpoint! req res rt faucet-atom clean-path query-str method)
+
+      (= clean-path "/config/v1/stage")
+      (if (not= method "POST")
+        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+              def-action (eval-http-defense! remote-ip "/config/v1/stage" now-ms)]
+          (if (contains? #{:ban :drop} def-action)
+            (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+            (read-req-body-bounded!
+             req 65536
+             (fn [body-buf exceeded?]
+               (if exceeded?
+                 (send-json! res 413 {:ok false :error "payload-too-large" :max_bytes 65536})
+                 (let [raw-str (if (and body-buf (pos? (.-length body-buf)))
+                                 (.toString body-buf "utf8")
+                                 "")
+                       ptr-map (try
+                                 (let [trimmed (str/trim raw-str)]
+                                   (when-not (str/blank? trimmed)
+                                     (if (str/starts-with? trimmed "{:")
+                                       (edn/read-string {:readers {}} trimmed)
+                                       (let [parsed (js->clj (js/JSON.parse trimmed) :keywordize-keys true)]
+                                         (if (map? (:pointer parsed)) (:pointer parsed) parsed)))))
+                                 (catch :default _ nil))
+                       vnode (:validator-node rt)
+                       sa (or (when vnode (:state-atom vnode)) (:state-atom rt))
+                       dispatch! (when vnode (:dispatch-event! vnode))]
+                   (cond
+                     (not (map? ptr-map))
+                     (send-json! res 400 {:ok false :error "invalid-config-pointer-body"})
+
+                     (or (nil? sa) (nil? dispatch!))
+                     (send-json! res 503 {:ok false :error "validator-consensus-unavailable"})
+
+                     :else
+                     (let [chk (deploy/stage-config-pointer @sa ptr-map {:bft? true})]
+                       (if-not (:ok? chk)
+                         (do
+                           (doseq [eff (:effects chk)]
+                             (log-diagnostic! eff))
+                           (send-json! res 403 {:ok false :error (name (or (:error chk) :config-pointer-rejected))}))
+                         (do
+                           (when-not (:idempotent? chk)
+                             (dispatch! {:type :stage-config-pointer :pointer ptr-map}))
+                           (let [p (:pointer chk)]
+                             (send-json! res 200 {:ok true
+                                                  :staged true
+                                                  :idempotent (boolean (:idempotent? chk))
+                                                  :config_hash (:config-hash p)
+                                                  :seq (:seq p)
+                                                  :activate_at_epoch (:activate-at-epoch p)})))))))))))))
 
       (and (contains? #{"GET" "HEAD"} method) (= clean-path "/healthz"))
       (send-json! res 200 {:ok true
@@ -7388,6 +7441,7 @@
       :ingress-tcp-listener ingress-tcp-listener
       :http-server-atom http-srv-atom
       :config config
+      :dispatch-event! (fn [ev] (step-validator-event! ctx ev false))
       :stop! stop!})))
 
 (defn- query-peer-validators-chain-state!

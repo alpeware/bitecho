@@ -198,6 +198,7 @@
             [bitecho.wave15a-browser-webrtc-redial-backoff-test]
             [bitecho.wave15b-relay-shedding-hysteresis-and-read-tier-test]
             [bitecho.wave15c-webapp-p2p-badge-test]
+            [bitecho.wave16a-bip058-bft-config-cutover-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]
@@ -456,6 +457,7 @@
                'bitecho.wave15a-browser-webrtc-redial-backoff-test
                'bitecho.wave15b-relay-shedding-hysteresis-and-read-tier-test
                'bitecho.wave15c-webapp-p2p-badge-test
+               'bitecho.wave16a-bip058-bft-config-cutover-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
