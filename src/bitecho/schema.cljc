@@ -426,6 +426,19 @@
           :subnet-id :subnet-uri
           :now-ms :nat-int}}
 
+   :hub.airgap/exec
+   {:doc "BIP-059-S6-5f mounted pure Air-Gap Transport & Subnet-Anchor Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.airgap/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :opts :map
+          :privkey-bytes :bytes
+          :subnet-uri :subnet-uri
+          :subnet-id :subnet-uri
+          :now-ms :nat-int}}
+
    :light/command
    {:doc "BIP-059-S6-5a unified light-node command dispatch through kernel/step (strictly acyclic; rejects untrusted :wire/:rpc/:mcp ingress)."
     :strict-cli? true

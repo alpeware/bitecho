@@ -10,6 +10,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
+            [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
@@ -541,6 +542,16 @@
              :action (:action event)
              :ingress (:ingress event)}]]
     (hub-identity/mount-identity-hub state event)))
+
+(defmethod apply-verb :hub.airgap/exec
+  [state event]
+  (if (contains? #{:wire :rpc :mcp} (:ingress event))
+    [state [{:fx/type :fx/diagnose
+             :code :hub-airgap-untrusted-ingress
+             :op :hub.airgap/exec
+             :action (:action event)
+             :ingress (:ingress event)}]]
+    (hub-airgap/mount-airgap-hub state event)))
 
 (defmethod apply-verb :hub.storage/seed-policies
   [state event]
