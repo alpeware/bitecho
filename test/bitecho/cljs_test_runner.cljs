@@ -65,6 +65,7 @@
             [bitecho.bip059-s5b2-record-codec-test]
             [bitecho.bip059-s5b3-tracker-marker-test]
             [bitecho.bip059-s6-1-storage-hub-test]
+            [bitecho.bip059-s6-2-messaging-hub-test]
             [bitecho.bip059-s6-3-sync-hub-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
@@ -385,6 +386,7 @@
                'bitecho.bip059-s4b-server-ctx-and-envelope-v2-test
                'bitecho.bip059-s5-1b-dual-read-test
                'bitecho.bip059-s6-1-storage-hub-test
+               'bitecho.bip059-s6-2-messaging-hub-test
                'bitecho.bip059-s6-3-sync-hub-test
                'bitecho.bip059-s5-envelope-v2-test
                'bitecho.bip059-s5b1-grant-issuance-test

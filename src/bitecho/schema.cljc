@@ -368,6 +368,23 @@
     :opt {:policies :map
           :source-state :map}}
 
+   :hub.msg/exec
+   {:doc "BIP-059-S6-2 mounted pure Messaging, E2EE Broadcast & P2P Signaling Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.msg/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :msg :map
+          :opts :map
+          :effect :map
+          :outcome :map
+          :privkey-bytes :bytes
+          :session-id :string
+          :subnet-id :subnet-uri
+          :relay-info :map
+          :error :string}}
+
    :hub.sync/exec
    {:doc "BIP-059-S6-3 mounted pure Sync/Chain-State/Faucet/Governance/Bounty Hub transition."
     :strict-cli? true
