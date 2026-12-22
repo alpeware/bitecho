@@ -1301,15 +1301,21 @@
     {:valid? false}
     (let [block (:block ancestor-entry)
           votes-map (:votes ancestor-entry)
-          curr-ep (or (:epoch state) 0)
-          max-d (or (:max-epoch-catchup-delta state) max-epoch-catchup-delta)
-          epoch-ok? (and (integer? (:epoch block))
-                         (<= (long (:epoch block)) (+ curr-ep max-d)))
-          active-res (resolve-active-validators state (:epoch block))
+          raw-ep (:epoch block)
+          curr-ep (let [e (:epoch state)] (if (integer? e) e 0))
+          max-d (let [d (:max-epoch-catchup-delta state)] (if (integer? d) d max-epoch-catchup-delta))
+          ep-in-range? (and (integer? raw-ep)
+                            (not (neg? raw-ep))
+                            (<= raw-ep 9007199254740991))
+          epoch-ok? (and ep-in-range?
+                         (<= raw-ep (+ curr-ep max-d)))
+          active-res (when epoch-ok?
+                       (resolve-active-validators state raw-ep))
           proposal-ok? (and epoch-ok? (:ok? active-res) (valid-block-proposal? state {:block block}))]
       (if-not proposal-ok?
         (cond-> {:valid? false}
-          (not (:ok? active-res)) (assoc :error (:error active-res) :effects (:effects active-res)))
+          (and active-res (not (:ok? active-res)))
+          (assoc :error (:error active-res) :effects (:effects active-res)))
         (let [b-hash (hash-block block)
               validator-hexes (:validators active-res)
               validator-set (set validator-hexes)
@@ -1427,44 +1433,92 @@
             0
             (:notarized-blocks state))))
 
+(defn- already-notarized-ancestor-hit?
+  "Returns true when an ancestor entry can safely skip `verify-ancestor-quorum` because:
+   - entry, :block, and :votes are maps;
+   - block :epoch is a positive integer within safe JS/JVM long bounds and catchup horizon;
+   - locally computed `(hash-block block)` (never caller-supplied `:hash`) is in
+     `:notarized-blocks` and matches the exact stored `:blocks` entry;
+   - `:block-depths` has a positive integer entry for `b-hash`;
+   - `:block-vote-proofs` already retains `>= quorum-threshold` verified proofs for the
+     active committee at `(:epoch block)` (ensuring downstream re-proposal stays quorum-complete)."
+  [state entry]
+  (when (and (map? entry)
+             (map? (:block entry))
+             (map? (:votes entry)))
+    (let [block (:block entry)
+          raw-ep (:epoch block)
+          curr-ep (let [e (:epoch state)] (if (integer? e) e 0))
+          max-d (let [d (:max-epoch-catchup-delta state)] (if (integer? d) d max-epoch-catchup-delta))]
+      (when (and (integer? raw-ep)
+                 (pos? raw-ep)
+                 (<= raw-ep 9007199254740991)
+                 (<= raw-ep (+ curr-ep max-d)))
+        (let [b-hash (hash-block block)
+              depth (when b-hash (get (:block-depths state) b-hash))
+              existing-proofs (when b-hash (get (:block-vote-proofs state) b-hash))]
+          (boolean
+           (and (some? b-hash)
+                (contains? (:notarized-blocks state) b-hash)
+                (contains? (:blocks state) b-hash)
+                (= (get (:blocks state) b-hash) block)
+                (integer? depth)
+                (pos? depth)
+                (map? existing-proofs)
+                (let [active-res (resolve-active-validators state raw-ep)]
+                  (and (:ok? active-res)
+                       (>= (count existing-proofs) (:quorum-threshold active-res)))))))))))
+
 (defn ingest-verified-ancestors
   "Ingests verified notarized ancestor blocks into state if they have valid quorum vote proofs
-   and do not exceed max-epoch-catchup-delta. Ancestors are processed in ascending epoch order."
+   and do not exceed max-epoch-catchup-delta. Ancestors are processed in ascending epoch order.
+
+   Optimization (Wave 9A / Track 1A): when an ancestor entry matches an already-notarized,
+   exact stored block with positive depth and `>= quorum-threshold` retained proofs in
+   `:block-vote-proofs` (within safe integer and horizon bounds), re-verification of bundled
+   vote signatures and redundant merging of extra `:block-votes`/`:block-vote-proofs` are
+   intentionally skipped (incrementing `:diagnostics :ancestor-ingest-skipped-notarized`) while
+   `advance-epoch` still runs. Unknown, unnotarized, mismatched, under-proven, out-of-horizon,
+   missing-depth, or malformed entries take the full fail-closed `verify-ancestor-quorum` path."
   ([state ancestors]
    (ingest-verified-ancestors state ancestors nil))
   ([state ancestors now-ms]
    (let [sorted-ancestors (sort-by (fn [entry] (or (get-in entry [:block :epoch]) 0)) ancestors)]
      (reduce (fn [s entry]
-               (let [res (verify-ancestor-quorum s entry)]
-                 (if (:valid? res)
-                   (let [b-hash (:b-hash res)
-                         block (:block res)
-                         s-with-depth (-> s
-                                          (assoc-in [:blocks b-hash] block)
-                                          (record-block-depth b-hash))
-                         ;; Never seed depth from :epoch or :last-executed-finalized-epoch when
-                         ;; parent is unknown; anchor above any strictly older notarized depth
-                         ;; (clamped to <= epoch) so stale-snapshot restarts never invert head
-                         ;; selection (`BIP-019-SOAK-F2`) while keeping depth <= epoch.
-                         s-anchored (if (not (contains? (:block-depths s-with-depth) b-hash))
-                                      (let [ep (long (or (:epoch block) 1))]
-                                        (if (> ep 1)
-                                          (let [prior-max (max-prior-notarized-depth s-with-depth ep)
-                                                parent-depth (min (dec ep) (max 1 prior-max))
-                                                block-depth (inc parent-depth)]
-                                            (cond-> (-> s-with-depth
-                                                        (assoc-in [:block-depths (:parent-hash block)] parent-depth)
-                                                        (assoc-in [:block-depths b-hash] block-depth))
-                                              (pos? prior-max)
-                                              (update-in [:diagnostics :ancestor-sync-reanchored] (fnil inc 0))))
-                                          (assoc-in s-with-depth [:block-depths b-hash] 1)))
-                                      s-with-depth)]
-                     (-> s-anchored
-                         (update-in [:block-votes b-hash] (fnil into #{}) (:voter-set res))
-                         (update-in [:block-vote-proofs b-hash] merge (:vote-proofs res))
-                         (update :notarized-blocks (fnil conj #{}) b-hash)
-                         (advance-epoch (:epoch block) now-ms)))
-                   s)))
+               (if (already-notarized-ancestor-hit? s entry)
+                 (-> s
+                     (update :diagnostics update :ancestor-ingest-skipped-notarized (fnil inc 0))
+                     (advance-epoch (get-in entry [:block :epoch]) now-ms))
+                 (let [res (verify-ancestor-quorum s entry)]
+                   (if (:valid? res)
+                     (let [b-hash (:b-hash res)
+                           block (:block res)
+                           s-with-depth (-> s
+                                            (assoc-in [:blocks b-hash] block)
+                                            (record-block-depth b-hash))
+                           ;; Never seed depth from :epoch or :last-executed-finalized-epoch when
+                           ;; parent is unknown; anchor above any strictly older notarized depth
+                           ;; (clamped to <= epoch) so stale-snapshot restarts never invert head
+                           ;; selection (`BIP-019-SOAK-F2`) while keeping depth <= epoch.
+                           s-anchored (if (not (contains? (:block-depths s-with-depth) b-hash))
+                                        (let [ep (long (or (:epoch block) 1))]
+                                          (if (> ep 1)
+                                            (let [prior-max (max-prior-notarized-depth s-with-depth ep)
+                                                  parent-depth (min (dec ep) (max 1 prior-max))
+                                                  block-depth (inc parent-depth)]
+                                              (cond-> (-> s-with-depth
+                                                          (assoc-in [:block-depths (:parent-hash block)] parent-depth)
+                                                          (assoc-in [:block-depths b-hash] block-depth))
+                                                (pos? prior-max)
+                                                (update-in [:diagnostics :ancestor-sync-reanchored] (fnil inc 0))))
+                                            (assoc-in s-with-depth [:block-depths b-hash] 1)))
+                                        s-with-depth)]
+                       (-> s-anchored
+                           (update-in [:block-votes b-hash] (fnil into #{}) (:voter-set res))
+                           (update-in [:block-vote-proofs b-hash] merge (:vote-proofs res))
+                           (update :notarized-blocks (fnil conj #{}) b-hash)
+                           (advance-epoch (:epoch block) now-ms)))
+                     s))))
              state
              sorted-ancestors))))
 

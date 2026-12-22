@@ -255,6 +255,7 @@
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
+            [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.web-skill-alias-parity-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
