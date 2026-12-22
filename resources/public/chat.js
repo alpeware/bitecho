@@ -572,23 +572,33 @@ function classifySessionP2pLeg(s) {
     return { mode: "mesh", connected: false, zeroBurn: false, label: "mesh (relay)", burnLabel: "relay", cssClass: "" };
   }
   const p2p = (s.p2p && typeof s.p2p === "object") ? s.p2p : {};
-  const phase = String(p2p.phase || s.p2p_phase || s.p2pPhase || "").toLowerCase();
-  const connected = Boolean(
+  const phase = String(p2p.phase || s.p2p_phase || s.p2pPhase || "").trim().toLowerCase();
+  const explicitlyDisconnected = Boolean(
+    p2p.connected === false || p2p["connected?"] === false ||
+    s.p2p_connected === false || s.p2pConnected === false || s["p2p-connected?"] === false
+  );
+  const stale = Boolean(
+    p2p.stale === true || p2p["stale?"] === true ||
+    s.p2p_stale === true || s.p2pStale === true ||
+    phase === "stale"
+  );
+  const connecting = (
+    phase === "offered" || phase === "answering" || phase === "connecting" || phase === "dialing"
+  );
+  const terminalPhase = (
+    phase === "closed" || phase === "failed" || phase === "disconnected" || phase === "error"
+  );
+  const hasConnectedSignal = Boolean(
     p2p.connected === true || p2p["connected?"] === true ||
+    s.p2p_connected === true || s.p2pConnected === true || s["p2p-connected?"] === true ||
     s.p2p_direct === true || s.p2pDirect === true || s["p2p-direct?"] === true ||
     phase === "open" || phase === "connected"
   );
-  const connecting = !connected && (
-    phase === "offered" || phase === "answering" || phase === "connecting" || phase === "dialing"
-  );
-  const zeroBurn = Boolean(
-    p2p.zero_burn === true || p2p["zero-burn?"] === true ||
-    s.zero_burn === true || s.zeroBurn === true || connected
-  );
+  const connected = !explicitlyDisconnected && !stale && !connecting && !terminalPhase && hasConnectedSignal;
   if (connected) {
     return { mode: "direct", connected: true, zeroBurn: true, label: "direct P2P", burnLabel: "0 burn", cssClass: "ok" };
   }
-  if (connecting) {
+  if (connecting && !stale && !explicitlyDisconnected) {
     return { mode: "connecting", connected: false, zeroBurn: false, label: `P2P ${phase}`, burnLabel: "relay until open", cssClass: "warn" };
   }
   return { mode: "mesh", connected: false, zeroBurn: false, label: "mesh (relay)", burnLabel: "metered", cssClass: "" };

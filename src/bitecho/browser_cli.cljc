@@ -522,6 +522,10 @@
   "Maximum keys allowed in a map ICE candidate entry."
   16)
 
+(def max-browser-event-candidate-key-len
+  "Maximum length of a key name in a map ICE candidate entry (Wave 15C)."
+  64)
+
 (def max-browser-event-id-len
   "Maximum length for bounded ID/peer/from/topic/hash string fields on browser events."
   256)
@@ -573,6 +577,23 @@
   (when (and (string? v) (not (str/blank? v)))
     (cap-str v max-len)))
 
+(defn- valid-candidate-map-key?
+  [k]
+  (cond
+    (string? k) (and (pos? (count k)) (<= (count k) max-browser-event-candidate-key-len))
+    (keyword? k) (<= (count (name k)) max-browser-event-candidate-key-len)
+    :else false))
+
+(defn- valid-candidate-map-val?
+  [v]
+  (cond
+    (nil? v) true
+    (boolean? v) true
+    (number? v) true
+    (string? v) (<= (count v) max-browser-event-candidate-str-len)
+    (keyword? v) (<= (count (name v)) max-browser-event-candidate-key-len)
+    :else false))
+
 (defn- valid-candidate-entry?
   [entry]
   (cond
@@ -581,7 +602,11 @@
       (and (not (str/blank? s))
            (<= (count s) max-browser-event-candidate-str-len)))
     (map? entry)
-    (<= (count entry) max-browser-event-candidate-map-keys)
+    (and (<= (count entry) max-browser-event-candidate-map-keys)
+         (every? (fn [[k v]]
+                   (and (valid-candidate-map-key? k)
+                        (valid-candidate-map-val? v)))
+                 entry))
     :else false))
 
 (defn- bound-browser-event-candidates

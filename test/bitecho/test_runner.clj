@@ -271,6 +271,7 @@
             [bitecho.wave14c-event-and-inventory-hardening-test]
             [bitecho.wave15a-browser-webrtc-redial-backoff-test]
             [bitecho.wave15b-relay-shedding-hysteresis-and-read-tier-test]
+            [bitecho.wave15c-webapp-p2p-badge-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

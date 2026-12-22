@@ -211,95 +211,137 @@
            :else j)))))
 
 #?(:clj
-   (defn- scan-form-end
-     "Returns index immediately after the Clojure form starting at `start` (must already skip ws/comments)."
+   (defn- scan-token-end
+     "Returns index immediately after a symbol/keyword/number token starting at `start`."
      [src start]
-     (let [n (count src)
-           c (.charAt src start)]
-       (cond
-         (= \" c) (skip-string src start)
-         (= \\ c) (min n (+ start 2))
-         (and (= \# c) (< (inc start) n) (= \" (.charAt src (inc start))))
-         (skip-string src (inc start))
-         (and (= \# c) (< (inc start) n) (#{\( \{ \_} (.charAt src (inc start))))
-         (let [nxt (.charAt src (inc start))]
-           (if (= \_ nxt)
-             (scan-form-end src (skip-ws-and-comments src (+ start 2)))
-             (scan-form-end src (inc start))))
-         (contains? #{\( \[ \{} c)
-         (let [close-ch (case c \( \) \[ \] \{ \})]
-           (loop [j (inc start)]
-             (let [k (skip-ws-and-comments src j)]
-               (cond
-                 (>= k n) n
-                 (= close-ch (.charAt src k)) (inc k)
-                 :else (recur (scan-form-end src k))))))
-         :else
-         (loop [j start]
-           (if (or (>= j n)
-                   (let [ch (.charAt src j)]
-                     (or (Character/isWhitespace ch)
-                         (#{\( \) \[ \] \{ \} \; \" \,} ch))))
-             j
-             (recur (inc j))))))))
-
-#?(:clj
-   (defn- extract-collection-children
-     "Given a delimited form `src[start..end]` (`(...)` or `{...}`), returns child `[s e]` spans."
-     [src start end]
-     (let [limit (dec end)]
-       (loop [j (inc start)
-              acc []]
-         (let [k (skip-ws-and-comments src j)]
-           (if (>= k limit)
-             acc
-             (let [e (min limit (scan-form-end src k))]
-               (recur e (conj acc [k e])))))))))
+     (let [n (count src)]
+       (loop [j start]
+         (if (or (>= j n)
+                 (let [ch (.charAt src j)]
+                   (or (Character/isWhitespace ch)
+                       (#{\( \) \[ \] \{ \} \; \" \,} ch))))
+           j
+           (recur (inc j)))))))
 
 #?(:clj
    (defn- find-handle-serve-line-calls
-     "Finds ALL real `(ln-shared/handle-serve-line! ...)` call forms (skipping comments/strings/regexes)
-      and extracts each call's top-level `io` map keys (4th element of the list form)."
+     "Single-pass O(N) stack scanner (Wave 15C, closes Vector 1642 L1):
+      Finds ALL real `(ln-shared/handle-serve-line! ...)` call forms (skipping comments,
+      strings, regexes, char literals, and `#_` discards) and extracts each call's
+      top-level `io` map keys (4th element of the list form)."
      [src]
      (let [n (count src)
-           calls (atom [])]
-       (letfn [(walk [start end]
-                 (loop [j start]
-                   (let [k (skip-ws-and-comments src j)]
-                     (when (< k end)
-                       (let [c (.charAt src k)]
-                         (cond
-                           (= \" c) (recur (skip-string src k))
-                           (= \\ c) (recur (min end (+ k 2)))
-                           (and (= \# c) (< (inc k) end) (= \" (.charAt src (inc k))))
-                           (recur (skip-string src (inc k)))
-                           (and (= \# c) (< (inc k) end) (= \_ (.charAt src (inc k))))
-                           (recur (scan-form-end src (skip-ws-and-comments src (+ k 2))))
-                           (= \( c)
-                           (let [form-end (scan-form-end src k)
-                                 children (extract-collection-children src k form-end)]
-                             (when (seq children)
-                               (let [[h0 h1] (first children)
-                                     head (subs src h0 h1)]
-                                 (when (= head "ln-shared/handle-serve-line!")
-                                   (let [io-keys (when (>= (count children) 4)
-                                                   (let [[i0 i1] (nth children 3)]
-                                                     (when (= \{ (.charAt src i0))
-                                                       (->> (extract-collection-children src i0 i1)
-                                                            (partition 2)
-                                                            (map (fn [[[k0 k1] _]] (subs src k0 k1)))
-                                                            set))))]
-                                     (swap! calls conj {:offset k :io-keys io-keys})))))
-                             (walk (inc k) (dec form-end))
-                             (recur form-end))
-                           (contains? #{\[ \{} c)
-                           (let [form-end (scan-form-end src k)]
-                             (walk (inc k) (dec form-end))
-                             (recur form-end))
-                           :else
-                           (recur (scan-form-end src k))))))))]
-         (walk 0 n)
-         @calls))))
+           record-atom-start (fn [stack tok discarded?]
+                               (if (or discarded? (empty? stack))
+                                 stack
+                                 (let [top (peek stack)
+                                       next-idx (inc (:child-idx top))
+                                       top1 (cond-> (assoc top :child-idx next-idx)
+                                              (and (= :list (:kind top)) (= 1 next-idx) (some? tok))
+                                              (assoc :head tok :is-call? (= tok "ln-shared/handle-serve-line!"))
+                                              (and (:is-target-io? top) (odd? next-idx) (some? tok))
+                                              (update :io-keys conj tok))]
+                                   (conj (pop stack) top1))))]
+       (loop [i 0
+              stack []
+              dstack []
+              calls []]
+         (let [k (skip-ws-and-comments src i)]
+           (if (>= k n)
+             calls
+             (let [c (.charAt src k)
+                   discarding? (and (seq dstack) (<= (peek dstack) (count stack)))]
+               (cond
+                 ;; Reader discard `#_`
+                 (and (= \# c) (< (inc k) n) (= \_ (.charAt src (inc k))))
+                 (recur (+ k 2) stack (conj dstack (count stack)) calls)
+
+                 ;; Regex literal `#"..."`
+                 (and (= \# c) (< (inc k) n) (= \" (.charAt src (inc k))))
+                 (let [e (skip-string src (inc k))
+                       s1 (record-atom-start stack nil discarding?)
+                       ds1 (if (and discarding? (= (peek dstack) (count stack)))
+                             (pop dstack)
+                             dstack)]
+                   (recur e s1 ds1 calls))
+
+                 ;; Anon fn `#(` or set literal `#{` — delegate to delimiter open below
+                 (and (= \# c) (< (inc k) n) (#{\( \{} (.charAt src (inc k))))
+                 (recur (inc k) stack dstack calls)
+
+                 ;; String literal `"..."`
+                 (= \" c)
+                 (let [e (skip-string src k)
+                       s1 (record-atom-start stack nil discarding?)
+                       ds1 (if (and discarding? (= (peek dstack) (count stack)))
+                             (pop dstack)
+                             dstack)]
+                   (recur e s1 ds1 calls))
+
+                 ;; Char literal `\x`, `\newline`, `\space`, `\uXXXX`
+                 (= \\ c)
+                 (let [e (if (and (< (inc k) n) (Character/isLetter (.charAt src (inc k))))
+                           (scan-token-end src (inc k))
+                           (min n (+ k 2)))
+                       s1 (record-atom-start stack nil discarding?)
+                       ds1 (if (and discarding? (= (peek dstack) (count stack)))
+                             (pop dstack)
+                             dstack)]
+                   (recur e s1 ds1 calls))
+
+                 ;; Opening delimiters `(`, `[`, `{`
+                 (contains? #{\( \[ \{} c)
+                 (let [s-bumped (record-atom-start stack nil discarding?)
+                       parent (peek s-bumped)
+                       kind (case c \( :list \[ :vec \{ :map)
+                       target-io? (and (not discarding?)
+                                       (= :map kind)
+                                       (some? parent)
+                                       (:is-call? parent)
+                                       (= 4 (:child-idx parent)))
+                       frame {:kind kind
+                              :open-idx k
+                              :child-idx 0
+                              :head nil
+                              :is-call? false
+                              :is-target-io? target-io?
+                              :io-keys (when target-io? #{})
+                              :captured-io nil
+                              :discarded? discarding?}]
+                   (recur (inc k) (conj s-bumped frame) dstack calls))
+
+                 ;; Closing delimiters `)`, `]`, `}`
+                 (contains? #{\) \] \}} c)
+                 (if (empty? stack)
+                   (recur (inc k) stack dstack calls)
+                   (let [frame (peek stack)
+                         rest-stack (pop stack)
+                         calls1 (if (and (:is-call? frame) (not (:discarded? frame)))
+                                  (conj calls {:offset (:open-idx frame) :io-keys (:captured-io frame)})
+                                  calls)
+                         rest-stack1 (if (and (:is-target-io? frame) (seq rest-stack))
+                                       (conj (pop rest-stack)
+                                             (assoc (peek rest-stack) :captured-io (:io-keys frame)))
+                                       rest-stack)
+                         ds1 (if (and (seq dstack) (= (peek dstack) (count rest-stack)))
+                               (pop dstack)
+                               dstack)]
+                     (recur (inc k) rest-stack1 ds1 calls1)))
+
+                 ;; Reader macro prefixes (`'`, `` ` ``, `~`, `@`, `^`, `#`) — advance 1 char
+                 (#{\' \` \~ \@ \^ \#} c)
+                 (recur (inc k) stack dstack calls)
+
+                 ;; Atom token (symbol/keyword/number)
+                 :else
+                 (let [e (scan-token-end src k)
+                       e' (if (= e k) (inc k) e)
+                       tok (subs src k e')
+                       s1 (record-atom-start stack tok discarding?)
+                       ds1 (if (and discarding? (= (peek dstack) (count stack)))
+                             (pop dstack)
+                             dstack)]
+                   (recur e' s1 ds1 calls))))))))))
 
 #?(:clj
    (deftest test-known-external-source-markers-present
@@ -312,8 +354,8 @@
 
 #?(:clj
    (deftest test-all-handle-serve-line-io-maps-wire-keybox-fetch
-     (testing "Form parser ignores comments/strings and rejects missing :fetch-keybox-bundle!"
-       (let [fake-src ";; (ln-shared/handle-serve-line! a b {:fetch-keybox-bundle! x})\n(def s \"(ln-shared/handle-serve-line! a b {:fetch-keybox-bundle! x})\")\n(ln-shared/handle-serve-line! a b {:emit! e :nested {:fetch-keybox-bundle! nope}})"
+     (testing "Form parser ignores comments/strings/discards and rejects missing :fetch-keybox-bundle!"
+       (let [fake-src ";; (ln-shared/handle-serve-line! a b {:fetch-keybox-bundle! x})\n#_(ln-shared/handle-serve-line! a b {:fetch-keybox-bundle! x})\n#_ #_ :skip (ln-shared/handle-serve-line! a b {:fetch-keybox-bundle! x})\n(def s \"(ln-shared/handle-serve-line! a b {:fetch-keybox-bundle! x})\")\n(ln-shared/handle-serve-line! a \\newline {:emit! e :nested {:fetch-keybox-bundle! nope}})"
              parsed (find-handle-serve-line-calls fake-src)]
          (is (= 1 (count parsed)))
          (is (= #{":emit!" ":nested"} (:io-keys (first parsed))))))
