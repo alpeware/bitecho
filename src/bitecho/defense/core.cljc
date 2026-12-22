@@ -1309,31 +1309,118 @@
   500.0)
 
 (defn effective-sustained-lag-ms
-  "Pure Sans-IO lag hysteresis filter (Wave 9B):
-   - Always passes through severe spikes (`>= shedding-threshold-ms`, default 500 ms) immediately.
-   - When already above `:nominal` (`already-elevated?` true), passes `lag-ms` through unchanged
-     so alternating high-lag ticks refresh `:pressure-updated-ms` rather than cooling down early.
-   - When currently `:nominal` and `lag-ms` is an isolated single-tick moderate spike
-     (`elevated <= lag-ms < shedding`), requires the immediately preceding sample in `prev-samples`
-     to also be `>= elevated-threshold-ms` before escalating, eliminating spurious `:nominal <-> :elevated`
-     flapping on isolated periodic snapshot-encode blips."
+  "Pure Sans-IO 2-tick lag hysteresis filter (Wave 9B + Wave 15B):
+   - Accepts `prev-state` as either a pressure tier keyword (`:nominal`, `:elevated`, `:shedding`)
+     or legacy boolean `already-elevated?` (`true` -> `:elevated`, `false` -> `:nominal`).
+   - Severe spikes (`>= shedding-threshold-ms`, default 500 ms):
+     - If already `:shedding` OR the immediately preceding sample in `prev-samples` is also
+       `>= shedding-threshold-ms` (2 consecutive ticks), passes `lag-ms` through unchanged so
+       sustained lag enters/holds `:shedding` immediately with zero delay.
+     - Otherwise (isolated single-tick `>= 500 ms` spike from `:nominal` or `:elevated`), caps
+       to `elevated-threshold-ms` (150 ms) so isolated CPU/GC ticks never flap `:nominal <-> :shedding`.
+   - Moderate spikes (`elevated <= lag-ms < shedding`):
+     - When already `:elevated` or `:shedding`, passes `lag-ms` through unchanged to prevent
+       premature cooldown.
+     - When `:nominal`, requires `prev >= elevated-threshold-ms` before escalating, else `0.0`."
   ([prev-samples lag-ms]
-   (effective-sustained-lag-ms prev-samples lag-ms false))
-  ([prev-samples lag-ms already-elevated?]
-   (effective-sustained-lag-ms prev-samples lag-ms already-elevated?
+   (effective-sustained-lag-ms prev-samples lag-ms :nominal))
+  ([prev-samples lag-ms prev-state]
+   (effective-sustained-lag-ms prev-samples lag-ms prev-state
                                default-elevated-lag-threshold-ms
                                default-shedding-lag-threshold-ms))
-  ([prev-samples lag-ms already-elevated? elevated-threshold-ms shedding-threshold-ms]
+  ([prev-samples lag-ms prev-state elevated-threshold-ms shedding-threshold-ms]
    (let [cur (max 0.0 (double (or lag-ms 0.0)))
          elev (double (or elevated-threshold-ms default-elevated-lag-threshold-ms))
-         shed (double (or shedding-threshold-ms default-shedding-lag-threshold-ms))]
+         shed (double (or shedding-threshold-ms default-shedding-lag-threshold-ms))
+         tier (cond
+                (keyword? prev-state) prev-state
+                (true? prev-state) :elevated
+                :else :nominal)
+         prev (double (or (last prev-samples) 0.0))]
      (cond
-       (>= cur shed) cur
-       already-elevated? cur
-       (< cur elev) cur
+       (>= cur shed)
+       (if (or (= tier :shedding) (>= prev shed))
+         cur
+         elev)
+
+       (not= tier :nominal)
+       cur
+
+       (< cur elev)
+       cur
+
        :else
-       (let [prev (double (or (last prev-samples) 0.0))]
-         (if (>= prev elev) cur 0.0))))))
+       (if (>= prev elev) cur 0.0)))))
+
+(def default-banned-log-sample-window-ms
+  "Default per-source-hash stderr log sampling window for repeat ban diagnostics (10s, Wave 15B)."
+  10000)
+
+(def default-banned-log-sampler-max-entries
+  "Hard cap on tracked source-hash entries in the banned-source log sampler (Wave 15B)."
+  1024)
+
+(def ^:private sampled-banned-log-reasons
+  #{:defense-ban-enforced :defense-ban})
+
+(defn- banned-log-sample-key
+  "Returns a bounded sample key `[reason source-hash]` iff `diag` is a repeat banned-source
+   rejection diagnostic eligible for stderr log sampling, or `nil` for all other diagnostics."
+  [diag]
+  (when (map? diag)
+    (let [reason (:reason diag)
+          sh (:source-hash diag)]
+      (when (and (string? sh)
+                 (not (str/blank? sh))
+                 (or (contains? sampled-banned-log-reasons reason)
+                     (and (= :dtls-ingress-connect-rejected reason)
+                          (= :ban (:action diag)))))
+        [reason sh]))))
+
+(defn sample-banned-source-log
+  "Pure Sans-IO stderr log sampler for repeat banned-source rejections (Wave 15B, Rules 2 & 5).
+   - Never suppresses non-ban diagnostics (`:emit? true`).
+   - Emits the 1st ban log per `[reason source-hash]` immediately, suppresses repeats within
+     `:sample-window-ms` (default 10s), and attaches exact `:suppressed_logs` on the next emitted
+     sample. Rule 5 defense counters remain 100% exact because sampling occurs strictly on stderr emit.
+   - Bounded to `<= :max-entries` (default 1024) with oldest-emit eviction; stores ONLY hashed
+     `:source-hash` (zero raw IPs).
+   Returns `[new-sampler-state {:emit? bool :diag-out map :suppressed-count long}]`."
+  ([sampler-state diag]
+   (sample-banned-source-log sampler-state diag nil))
+  ([sampler-state diag {:keys [sample-window-ms max-entries]}]
+   (let [st (if (map? sampler-state) sampler-state {})
+         skey (banned-log-sample-key diag)]
+     (if-not skey
+       [st {:emit? true :diag-out diag :suppressed-count 0}]
+       (let [win-ms (max 1 (long (or sample-window-ms default-banned-log-sample-window-ms)))
+             cap (max 1 (long (or max-entries default-banned-log-sampler-max-entries)))
+             now (long (or (:now-ms diag) (:ts diag) 0))
+             entries (or (:entries st) {})
+             prev (get entries skey)
+             last-emit (when prev (long (or (:last-emit-ms prev) 0)))
+             prior-suppressed (if prev (long (or (:suppressed prev) 0)) 0)]
+         (if (and prev (< (- now last-emit) win-ms))
+           (let [st' (-> st
+                         (assoc-in [:entries skey] {:last-emit-ms last-emit
+                                                    :suppressed (inc prior-suppressed)})
+                         (update :total-suppressed (fnil inc 0)))]
+             [st' {:emit? false
+                   :diag-out nil
+                   :suppressed-count (inc prior-suppressed)}])
+           (let [pruned-entries
+                 (if (or (contains? entries skey) (< (count entries) cap))
+                   entries
+                   (let [oldest-k (first (min-entry-by
+                                          (fn [[k v]] [(long (or (:last-emit-ms v) 0)) (pr-str k)])
+                                          entries))]
+                     (dissoc entries oldest-k)))
+                 diag-out (cond-> (dissoc diag :now-ms)
+                            (pos? prior-suppressed) (assoc :suppressed_logs prior-suppressed))
+                 st' (assoc st :entries (assoc pruned-entries skey {:last-emit-ms now :suppressed 0}))]
+             [st' {:emit? true
+                   :diag-out diag-out
+                   :suppressed-count prior-suppressed}])))))))
 
 (def ^:private pressure-tier-rank
   {:nominal 0

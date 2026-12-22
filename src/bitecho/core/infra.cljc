@@ -1802,29 +1802,65 @@
           (keys (:peers q))))
 
 (defn evaluate-artifact-http-pressure
-  "Pure adaptive pressure gate for `POST`/`GET /artifact/v1/blob` (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE).
+  "Pure adaptive pressure gate for `POST`/`GET /artifact/v1/blob` (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE + Wave 15B):
    - `:nominal` -> admitted.
-   - `:elevated` -> non-replicated client `POST` returns 429 + `Retry-After` so uploaders pace down;
-                    replicated peer writes and reads still proceed.
-   - `:shedding` -> all `POST` and `GET` blob requests return 503 + `Retry-After`."
-  [{:keys [pressure-state backoff-ms method replicated?]}]
+   - `:elevated` -> unverified/client `POST` returns `429` + `Retry-After`; authenticated peer
+     replication (`replicated?` AND `peer-auth-verified?`) and reads proceed.
+   - `:shedding` ->
+     - Under severe FD exhaustion (`fd-utilization-pct >= 95.0`): all requests fail closed (`503`).
+     - Otherwise:
+       - Authenticated peer replication (`POST` with `replicated?` AND `peer-auth-verified?`)
+         is admitted with counted `:artifact-http-shed-peer-replication-admitted` diagnostic
+         (fail-closed: spoofed `replicated? true` without `peer-auth-verified? true` returns `503`).
+       - Already-ACL-admitted public read-only `GET` (`public-read-tier? true`) is admitted
+         with counted `:artifact-http-shed-read-tier-admitted` diagnostic (rate-bounded by
+         per-source ingress defense; never widens ACL or read isolation).
+       - All other writes/reads return `503` + `Retry-After` (`:artifact-http-shed-pressure`)."
+  [{:keys [pressure-state backoff-ms method replicated? peer-auth-verified? public-read-tier? fd-utilization-pct]}]
   (let [tier (or pressure-state :nominal)
         b-ms (max 1000 (long (or backoff-ms 1000)))
-        retry-sec (long (max 1 (quot (+ b-ms 999) 1000)))]
+        retry-sec (long (max 1 (quot (+ b-ms 999) 1000)))
+        fd-pct (double (or fd-utilization-pct 0.0))
+        severe-fd? (>= fd-pct 95.0)
+        verified-peer-post? (and (= method :POST)
+                                 (true? replicated?)
+                                 (true? peer-auth-verified?))
+        public-read-get? (and (= method :GET)
+                              (true? public-read-tier?))]
     (cond
       (= tier :shedding)
-      {:admitted? false
-       :status 503
-       :error "server-busy-shedding"
-       :retry-after-ms b-ms
-       :retry-after-sec retry-sec
-       :diagnose {:effect :diagnose
-                  :type :diagnose
-                  :reason :artifact-http-shed-pressure
-                  :pressure-state tier
-                  :method method}}
+      (cond
+        (and (not severe-fd?) verified-peer-post?)
+        {:admitted? true
+         :tier-exempt :authenticated-peer-replication
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :artifact-http-shed-peer-replication-admitted
+                    :pressure-state tier
+                    :method method}}
 
-      (and (= tier :elevated) (= method :POST) (not replicated?))
+        (and (not severe-fd?) public-read-get?)
+        {:admitted? true
+         :tier-exempt :public-read-get
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :artifact-http-shed-read-tier-admitted
+                    :pressure-state tier
+                    :method method}}
+
+        :else
+        {:admitted? false
+         :status 503
+         :error "server-busy-shedding"
+         :retry-after-ms b-ms
+         :retry-after-sec retry-sec
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :artifact-http-shed-pressure
+                    :pressure-state tier
+                    :method method}})
+
+      (and (= tier :elevated) (= method :POST) (not verified-peer-post?))
       {:admitted? false
        :status 429
        :error "server-busy-backpressure"

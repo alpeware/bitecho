@@ -129,28 +129,44 @@
 ;; 2. Pure Adaptive Pressure Shedding for POST/GET /artifact/v1/blob
 ;; =============================================================================
 
-(defspec ^{:doc "Property: evaluate-artifact-http-pressure sheds under :shedding (503 + Retry-After), throttles client POST under :elevated (429 + Retry-After), and admits under :nominal."}
+(defspec ^{:doc "Property: evaluate-artifact-http-pressure sheds unverified/client traffic under :shedding (503 + Retry-After), admits verified peer replication & public read-only GET under :shedding, throttles unverified POST under :elevated (429 + Retry-After), and admits under :nominal."}
   prop-artifact-http-pressure-admission 100
   (prop/for-all [tier (gen/elements [:nominal :elevated :shedding])
                  method (gen/elements [:POST :GET])
                  replicated? gen/boolean
+                 peer-auth-verified? gen/boolean
+                 public-read-tier? gen/boolean
                  backoff-ms (gen/elements [0 500 1000 2500 5000])]
                 (let [res (core-infra/evaluate-artifact-http-pressure
                            {:pressure-state tier
                             :backoff-ms backoff-ms
                             :method method
-                            :replicated? replicated?})]
+                            :replicated? replicated?
+                            :peer-auth-verified? peer-auth-verified?
+                            :public-read-tier? public-read-tier?})
+                      verified-peer-post? (and (= method :POST) replicated? peer-auth-verified?)
+                      public-get? (and (= method :GET) public-read-tier?)]
                   (cond
                     (= tier :nominal)
                     (true? (:admitted? res))
 
                     (= tier :shedding)
-                    (and (false? (:admitted? res))
-                         (= 503 (:status res))
-                         (>= (long (:retry-after-sec res)) 1)
-                         (= :artifact-http-shed-pressure (get-in res [:diagnose :reason])))
+                    (cond
+                      verified-peer-post?
+                      (and (true? (:admitted? res))
+                           (= :artifact-http-shed-peer-replication-admitted (get-in res [:diagnose :reason])))
 
-                    (and (= tier :elevated) (= method :POST) (not replicated?))
+                      public-get?
+                      (and (true? (:admitted? res))
+                           (= :artifact-http-shed-read-tier-admitted (get-in res [:diagnose :reason])))
+
+                      :else
+                      (and (false? (:admitted? res))
+                           (= 503 (:status res))
+                           (>= (long (:retry-after-sec res)) 1)
+                           (= :artifact-http-shed-pressure (get-in res [:diagnose :reason]))))
+
+                    (and (= tier :elevated) (= method :POST) (not verified-peer-post?))
                     (and (false? (:admitted? res))
                          (= 429 (:status res))
                          (>= (long (:retry-after-sec res)) 1)

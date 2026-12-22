@@ -2854,11 +2854,15 @@
                                   :response/body (json/write-str {"ok" false
                                                                   "error" (name (:error pre-enf-gate))
                                                                   "mode" (name (:mode pre-enf-gate))})}))
-                (let [p-gate (core-infra/evaluate-artifact-http-pressure
-                              {:pressure-state (:pressure-state def-st)
-                               :backoff-ms (:backoff-ms def-st)
-                               :method :POST
-                               :replicated? replicated?})]
+                (let [defer-peer-pressure? (and replicated? (not (str/blank? (str peer-auth-hdr))))
+                      p-gate (if defer-peer-pressure?
+                               {:admitted? true}
+                               (core-infra/evaluate-artifact-http-pressure
+                                {:pressure-state (:pressure-state def-st)
+                                 :backoff-ms (:backoff-ms def-st)
+                                 :method :POST
+                                 :replicated? replicated?
+                                 :peer-auth-verified? false}))]
                   (if-not (:admitted? p-gate)
                     (do
                       (when-let [da (:diagnostics-atom target-rt)]
@@ -2935,12 +2939,24 @@
                                                                        (when-let [sa (:subnet-atom target-rt)]
                                                                          (:epoch @sa))
                                                                        0))}))
+                                  peer-auth-ok? (and replicated? (true? (:ok? auth-res)))
                                   post-enf-gate (core-infra/evaluate-http-artifact-enforcement
                                                  {:method :POST
                                                   :path clean-path
                                                   :metering-mode (:metering-mode meter-policy)
                                                   :replicated? replicated?
-                                                  :peer-auth-verified? (and replicated? (true? (:ok? auth-res)))})]
+                                                  :peer-auth-verified? peer-auth-ok?})
+                                  post-p-gate (if defer-peer-pressure?
+                                                (core-infra/evaluate-artifact-http-pressure
+                                                 {:pressure-state (:pressure-state def-st)
+                                                  :backoff-ms (:backoff-ms def-st)
+                                                  :method :POST
+                                                  :replicated? replicated?
+                                                  :peer-auth-verified? peer-auth-ok?})
+                                                {:admitted? true})]
+                              (when (and (:admitted? post-p-gate) (:diagnose post-p-gate))
+                                (when-let [da (:diagnostics-atom target-rt)]
+                                  (swap! da update (get-in post-p-gate [:diagnose :reason]) (fnil inc 0))))
                               (cond
                                 (not (:admitted? post-enf-gate))
                                 (do
@@ -2952,6 +2968,18 @@
                                                   :response/body (json/write-str {"ok" false
                                                                                   "error" (name (:error post-enf-gate))
                                                                                   "mode" (name (:mode post-enf-gate))})}))
+
+                                (not (:admitted? post-p-gate))
+                                (do
+                                  (when-let [da (:diagnostics-atom target-rt)]
+                                    (swap! da update (get-in post-p-gate [:diagnose :reason]) (fnil inc 0)))
+                                  (send-response exchange
+                                                 {:response/status (:status post-p-gate)
+                                                  :response/headers {"Content-Type" "application/json; charset=utf-8"
+                                                                     "Retry-After" (str (:retry-after-sec post-p-gate))}
+                                                  :response/body (json/write-str {"ok" false
+                                                                                  "error" (:error post-p-gate)
+                                                                                  "retry_after_ms" (:retry-after-ms post-p-gate)})}))
 
                                 (not (:ok? quota-res))
                                 (send-response exchange
@@ -3073,14 +3101,16 @@
                                   :enforce-read-acl? true}))
                   admitted-kb-sub (when (and (:admitted? kb-read-acl) (= :allowlist (:policy kb-read-acl)))
                                     (:subnet kb-read-acl))
+                  pub-blob-cids (effective-public-blob-cids target-rt inst config meter-policy)
+                  pub-web-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
                   enf-gate (core-infra/evaluate-http-artifact-enforcement
                             {:method method
                              :path clean-path
                              :metering-mode (:metering-mode meter-policy)
                              :replicated? false
                              :peer-auth-verified? false
-                             :public-blob-cids (effective-public-blob-cids target-rt inst config meter-policy)
-                             :public-web-pointer-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
+                             :public-blob-cids pub-blob-cids
+                             :public-web-pointer-target? pub-web-target?
                              :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
                                                             matching-ptrs
                                                             admitted-kb-sub
@@ -3097,11 +3127,17 @@
                                   :response/body (json/write-str {"ok" false
                                                                   "error" (name (:error enf-gate))
                                                                   "mode" (name (:mode enf-gate))})}))
-                (let [p-gate (core-infra/evaluate-artifact-http-pressure
+                (let [public-read-tier? (boolean (or pub-web-target?
+                                                     (contains? (set pub-blob-cids) (core-infra/normalize-cid req-cid))))
+                      p-gate (core-infra/evaluate-artifact-http-pressure
                               {:pressure-state (:pressure-state def-st)
                                :backoff-ms (:backoff-ms def-st)
                                :method :GET
-                               :replicated? replicated?})]
+                               :replicated? replicated?
+                               :public-read-tier? public-read-tier?})]
+                  (when (and (:admitted? p-gate) (:diagnose p-gate))
+                    (when-let [da (:diagnostics-atom target-rt)]
+                      (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0))))
                   (if-not (:admitted? p-gate)
                     (do
                       (when-let [da (:diagnostics-atom target-rt)]

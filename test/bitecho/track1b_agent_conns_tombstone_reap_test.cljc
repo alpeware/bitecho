@@ -64,18 +64,20 @@
           (= total-dropped-before total-dropped-after)
           (= total-stale-before total-stale-after)))))
 
-(defspec ^{:doc "Generative lag hysteresis: effective-sustained-lag-ms suppresses isolated 1-tick moderate spikes when nominal, escalates on 2 consecutive moderate spikes or any >= shedding spike, and preserves spikes when already elevated."}
+(defspec ^{:doc "Generative lag hysteresis (Wave 9B + Wave 15B): effective-sustained-lag-ms suppresses isolated 1-tick moderate spikes when nominal, caps isolated 1-tick >=shedding spikes at elevated unless preceded by >=shedding or already :shedding, and preserves moderate spikes when elevated."}
   prop-defense-effective-sustained-lag-hysteresis 50
   (prop/for-all
    [prev-lag (gen/choose 0 600)
     cur-lag (gen/choose 0 700)
-    already-elevated? gen/boolean]
+    prev-tier (gen/elements [:nominal :elevated :shedding])]
    (let [elev 150.0
          shed 500.0
-         eff (defense/effective-sustained-lag-ms [10 prev-lag] cur-lag already-elevated? elev shed)]
+         eff (defense/effective-sustained-lag-ms [10 prev-lag] cur-lag prev-tier elev shed)]
      (cond
-       (>= cur-lag shed) (= (double cur-lag) eff)
-       already-elevated? (= (double cur-lag) eff)
+       (>= cur-lag shed) (if (or (= prev-tier :shedding) (>= prev-lag shed))
+                           (= (double cur-lag) eff)
+                           (= elev eff))
+       (not= prev-tier :nominal) (= (double cur-lag) eff)
        (< cur-lag elev) (= (double cur-lag) eff)
        (>= prev-lag elev) (= (double cur-lag) eff)
        :else (= 0.0 eff)))))
