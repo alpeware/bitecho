@@ -343,7 +343,30 @@
           :genesis-cid :genesis-cid
           :htlc-id :string
           :current-epoch :nat-int}
-    :opt {:authenticated-principal :principal}}})
+    :opt {:authenticated-principal :principal}}
+
+   :hub.storage/exec
+   {:doc "BIP-059-S6-1 mounted pure Storage/Artifact/Capability/Readthrough Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.storage/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :prep :map
+          :outcome :map
+          :fetched :map
+          :privkey-bytes :bytes
+          :subnet-uri :subnet-uri
+          :subnet-id :subnet-uri
+          :now-ms :nat-int}}
+
+   :hub.storage/seed-policies
+   {:doc "BIP-059-S6-1 / Axiom 2885 L2: seed verified durable subnet policies into `[:durable :subnet-policies]`."
+    :strict-cli? true
+    :req {:op [:= :hub.storage/seed-policies]
+          :genesis-cid :genesis-cid}
+    :opt {:policies :map
+          :source-state :map}}})
 
 (def legacy-cli-aliases
   "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops."

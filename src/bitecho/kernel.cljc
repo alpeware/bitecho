@@ -10,6 +10,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
@@ -486,6 +487,36 @@
       [state [{:fx/type :fx/diagnose
                :code (:error res)
                :detail (dissoc res :ok? :error)}]])))
+
+(defmethod apply-verb :hub.storage/exec
+  [state event]
+  (if (contains? #{:wire :rpc :mcp} (:ingress event))
+    [state [{:fx/type :fx/diagnose
+             :code :hub-storage-untrusted-ingress
+             :op :hub.storage/exec
+             :action (:action event)
+             :ingress (:ingress event)}]]
+    (hub-storage/mount-storage-hub state event)))
+
+(defmethod apply-verb :hub.storage/seed-policies
+  [state event]
+  (if (not= :boot (:ingress event))
+    [state [{:fx/type :fx/diagnose
+             :code :unauthorized-policy-seed
+             :op :hub.storage/seed-policies
+             :ingress (:ingress event)}]]
+    (let [from-src (when (map? (:source-state event))
+                     (hub-storage/seed-kernel-policies-from-state (:source-state event)))
+          merged (merge (or from-src {}) (when (map? (:policies event)) (:policies event)))]
+      (if (seq merged)
+        [(seed-subnet-policies state merged)
+         [{:fx/type :fx/emit
+           :channel :reply
+           :op :response
+           :payload {:ok? true :seeded-subnets (vec (sort (keys merged)))}}]]
+        [state [{:fx/type :fx/diagnose
+                 :code :empty-subnet-policies-seed
+                 :op :hub.storage/seed-policies}]]))))
 
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.

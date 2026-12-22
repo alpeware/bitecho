@@ -1,0 +1,330 @@
+(ns bitecho.hub.common
+  "BIP-059-S6 Shared Pure Hub Primitives (Sans-IO `.cljc`).
+   - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
+   - Reused across S6-1 (`hub/storage`), S6-2 (`hub/messaging`), and S6-3 (`hub/sync`)."
+  (:refer-clojure :exclude [bytes?])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.economy.burn :as burn]
+            [bitecho.fressian :as fressian]
+            [bitecho.index.datalog :as read-index]
+            [bitecho.sieve.core :as sieve]
+            #?(:clj [clojure.data.json :as json])
+            [clojure.edn :as edn]
+            [clojure.string :as str]))
+
+(def bytes?
+  "Portable byte-array predicate (`byte-array` on JVM, `Uint8Array` on CLJS)."
+  fressian/bytes?)
+
+(def current-wire-version
+  "Current Bitecho wire protocol envelope version."
+  1)
+
+(def current-wire-format
+  "Current default wire encoding format."
+  "fressian-v1")
+
+(defn bump-diag
+  "Single canonical diagnostic counter helper for pure S6 hubs (`DIAG_UPDATE_IN` ratchet).
+   Increments `[:diagnostics k]` by `delta` (default 1)."
+  ([state k]
+   (bump-diag state k 1))
+  ([state k delta]
+   (update-in state [:diagnostics k] (fnil + 0) (long delta))))
+
+(defn parse-long-safe
+  "Parses a number or string into a long safely. Returns `default-val` (default nil) on failure or nil."
+  ([v] (parse-long-safe v nil))
+  ([v default-val]
+   (cond
+     (integer? v) (long v)
+     (number? v) #?(:clj (if (Double/isFinite (double v)) (long v) default-val)
+                    :cljs (if (js/Number.isFinite v) (js/Math.trunc v) default-val))
+     (string? v) (try
+                   #?(:clj (Long/parseLong (str/trim v))
+                      :cljs (let [s (str/trim v)]
+                              (if (re-matches #"^[+-]?\d+$" s)
+                                (let [n (js/parseInt s 10)]
+                                  (if (js/Number.isSafeInteger n) n default-val))
+                                default-val)))
+                   (catch #?(:clj Exception :cljs :default) _ default-val))
+     :else default-val)))
+
+(defn parse-json-str
+  "Pure JSON parser across JVM and CLJS returning nil on malformed input."
+  ([s] (parse-json-str s false))
+  ([s keywordize?]
+   (try
+     #?(:clj (json/read-str s :key-fn (if keywordize? keyword identity))
+        :cljs (let [obj (js/JSON.parse s)]
+                (js->clj obj :keywordize-keys keywordize?)))
+     (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn keywordize-structured-arg
+  "Recursively converts string map keys to keywords into fresh hash-maps
+   (CLJS `sorted-map`-safe) while preserving vectors and scalars."
+  [x]
+  (cond
+    (map? x)
+    (reduce-kv (fn [acc k v]
+                 (assoc acc
+                        (if (string? k) (keyword k) k)
+                        (keywordize-structured-arg v)))
+               {}
+               x)
+    (vector? x)
+    (mapv keywordize-structured-arg x)
+    :else x))
+
+(defn parse-structured-arg
+  "Parses a JSON/EDN string or keywordizes an already-structured map/vector argument."
+  [val]
+  (if (string? val)
+    (let [trimmed (str/trim val)]
+      (if (or (str/starts-with? trimmed "{") (str/starts-with? trimmed "["))
+        (try
+          (let [parsed (parse-json-str trimmed true)]
+            (if (or (map? parsed) (vector? parsed))
+              parsed
+              (edn/read-string trimmed)))
+          (catch #?(:clj Exception :cljs :default) _
+            (try
+              (edn/read-string trimmed)
+              (catch #?(:clj Exception :cljs :default) _ val))))
+        val))
+    (keywordize-structured-arg val)))
+
+(defn freeze-payload
+  "Encodes a wire payload using Fressian wire codec (`encode-wire`)."
+  [payload]
+  (fressian/encode-wire payload))
+
+(defn thaw-payload
+  "Decodes a wire payload using Fressian wire codec (`decode-wire`)."
+  [payload-bytes]
+  (fressian/decode-wire payload-bytes))
+
+(defn sync-read-index-pointer
+  "Incrementally updates `:read-index` with a verified pointer or rehydrates if stale."
+  [state prev-state subnet path kind ptr]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/upsert-pointer prev-ri subnet path kind ptr)
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
+
+(defn sync-read-index-tombstone
+  "Incrementally tombstones a pointer in `:read-index` or rehydrates if stale."
+  [state prev-state subnet path kind ptr]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/tombstone-pointer prev-ri subnet path kind ptr)
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
+
+(defn sync-read-index-capability
+  "Incrementally updates `:read-index` with a verified capability pointer+blob or rehydrates if stale."
+  [state prev-state subnet path ptr blob]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/upsert-capability prev-ri subnet path ptr blob)
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
+
+(defn effective-signaling-burn-floor
+  "Computes the effective signaling burn floor for P2P signaling envelopes."
+  [state]
+  (burn/effective-signaling-burn-floor state))
+
+(defn check-and-deduct-burn
+  "Validates spendable balance against `burn-amt` and updates local accounting."
+  [state burn-amt]
+  (let [burn (max 0 (long (or burn-amt 0)))
+        acct (:account state)
+        has-bal? (and (map? acct) (or (some? (:spendable acct)) (some? (:balance acct))))
+        spendable (when has-bal? (long (parse-long-safe (or (:spendable acct) (:balance acct)) 0)))]
+    (if (and (pos? burn) has-bal? (< spendable burn))
+      {:ok? false :error "insufficient-funds" :state state}
+      {:ok? true
+       :burn burn
+       :state (cond-> (update-in state [:local-accounting :burned-ech] (fnil + 0) burn)
+                (and (pos? burn) (some? (:spendable acct)))
+                (update-in [:account :spendable] - burn)
+                (and (pos? burn) (some? (:balance acct)))
+                (update-in [:account :balance] - burn))})))
+
+(def ^:private pubkey-88-pattern #"(?i)^302a300506032b6570032100[0-9a-f]{64}$")
+(def ^:private pubkey-64-pattern #"(?i)^[0-9a-f]{64}$")
+(def ^:private petname-pattern #"^[a-zA-Z0-9._-]{1,64}$")
+
+(defn valid-pubkey-hex?
+  "Returns true iff `s` is a checksum-verified v1 `echp1...` Principal ID,
+   an 88-char DER SPKI hex string, or a 64-char raw Ed25519 hex string."
+  [s]
+  (boolean
+   (when (and (string? s) (not (str/blank? s)))
+     (let [t (str/trim s)
+           tl (str/lower-case t)]
+       (cond
+         (str/starts-with? tl "echp1")
+         (true? (:ok? (bech32m/bech32m->principal tl)))
+
+         (re-matches pubkey-88-pattern t)
+         (try
+           (let [b (basalt/hex->bytes t)]
+             (and (some? b) (= 44 (fressian/count-bytes b))))
+           (catch #?(:clj Exception :cljs :default) _ false))
+
+         (re-matches pubkey-64-pattern t)
+         (try
+           (let [b (basalt/hex->bytes t)]
+             (and (some? b) (= 32 (fressian/count-bytes b))))
+           (catch #?(:clj Exception :cljs :default) _ false))
+
+         :else false)))))
+
+(defn normalize-pubkey-hex
+  "Returns canonical lowercase v1 `echp1...` Principal ID or 88-char DER SPKI pubkey hex string
+   when `valid-pubkey-hex?`, else nil."
+  [s]
+  (when (valid-pubkey-hex? s)
+    (let [t (str/lower-case (str/trim s))]
+      (cond
+        (str/starts-with? t "echp1") t
+        (= (count t) 64) (str principal/ed25519-spki-prefix-hex t)
+        :else t))))
+
+(defn valid-petname?
+  "Returns true iff `s` is a valid petname (non-pubkey, non-Bech32m, matching `^[a-zA-Z0-9._-]{1,64}$`)."
+  [s]
+  (boolean
+   (when (and (string? s) (not (str/blank? s)))
+     (let [t (str/trim s)
+           stripped (if (str/starts-with? t "@") (subs t 1) t)]
+       (and (not (str/blank? stripped))
+            (not (valid-pubkey-hex? t))
+            (not (valid-pubkey-hex? stripped))
+            (not (and (str/starts-with? (str/lower-case t) "ech1")
+                      (some? (bech32m/bech32m->pubkey t))))
+            (boolean (re-matches petname-pattern stripped)))))))
+
+(defn normalize-petname
+  "Trims `s`, strips a single leading `@`, and lowercases when `valid-petname?`, else nil."
+  [s]
+  (when (valid-petname? s)
+    (let [t (str/trim s)
+          stripped (if (str/starts-with? t "@") (subs t 1) t)]
+      (str/lower-case stripped))))
+
+(defn pubkey->petname
+  "Reverse lookup returning canonical petname bound to `(normalize-pubkey-hex pubkey)`, or nil."
+  [state pubkey]
+  (when-let [norm-pub (normalize-pubkey-hex pubkey)]
+    (let [ri (:read-index state)]
+      (if (and (map? ri) (read-index/source-refs-fresh? ri state))
+        (read-index/query-petname-by-pubkey ri norm-pub)
+        (some (fn [[p k]] (when (= (normalize-pubkey-hex k) norm-pub) p)) (:petnames state))))))
+
+(defn petname->pubkey
+  "Forward lookup in `(:petnames state)` returning pubkey bound to `(normalize-petname petname)`, or nil."
+  [state petname]
+  (when-let [norm-pname (normalize-petname petname)]
+    (get-in state [:petnames norm-pname])))
+
+(defn resolve-counterparty
+  "Resolves a counterparty identifier (petname, Bech32m address, or 64/88-hex pubkey)."
+  [state target]
+  (if (or (nil? target) (and (string? target) (str/blank? target)))
+    {:ok? false :error "missing-counterparty"}
+    (let [norm-pname (normalize-petname target)]
+      (cond
+        (and norm-pname (contains? (:petnames state) norm-pname))
+        (let [pk (get-in state [:petnames norm-pname])]
+          {:ok? true :pubkey (normalize-pubkey-hex pk) :petname norm-pname})
+
+        (and (string? target)
+             (str/starts-with? (str/lower-case (str/trim target)) "ech1")
+             (bech32m/bech32m->pubkey (str/trim target)))
+        (let [pk (bech32m/bech32m->pubkey (str/trim target))
+              norm-pub (normalize-pubkey-hex (or (:spki-hex pk) (:hex pk)))]
+          {:ok? true :pubkey norm-pub :petname (pubkey->petname state norm-pub)})
+
+        (valid-pubkey-hex? target)
+        (let [norm-pub (normalize-pubkey-hex target)]
+          {:ok? true :pubkey norm-pub :petname (pubkey->petname state norm-pub)})
+
+        :else
+        {:ok? false :error "unknown-petname"}))))
+
+(defn derive-parent-subnet-id
+  "BIP-026 S4.1: Derives parent subnet ID from explicit parent, hierarchical prefix, state subnet, or \"global\"."
+  [state sub-id explicit-parent]
+  (cond
+    (and (string? explicit-parent) (not (str/blank? explicit-parent)))
+    explicit-parent
+
+    (and (string? sub-id) (str/includes? sub-id "/"))
+    (let [idx (.lastIndexOf ^String sub-id "/")]
+      (if (pos? idx) (subs sub-id 0 idx) (or (:subnet-id state) "global")))
+
+    (and (string? (:subnet-id state))
+         (not (str/blank? (:subnet-id state)))
+         (not= (:subnet-id state) sub-id))
+    (:subnet-id state)
+
+    :else
+    "global"))
+
+(defn wrap-agent-event
+  "Pure portable `.cljc` agent envelope wrapper (identical wire layout across JVM and CLJS,
+   zero dependency on `bitecho.core.mesh` or `bitecho.rpc.*`)."
+  ([event pubkey privkey]
+   (wrap-agent-event event pubkey privkey nil))
+  ([event pubkey privkey dac]
+   (let [sub-id (str (or (:subnet-id event) "global"))]
+     (if (or (nil? privkey) (= :defer-crypto privkey))
+       (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)
+             effective-dac (or dac (:dac event))
+             base (cond-> {:protocol-version current-wire-version
+                           :wire-format current-wire-format
+                           :subnet-id sub-id
+                           :agent-pubkey pubkey
+                           :event clean}
+                    effective-dac (assoc :dac effective-dac))]
+         (assoc base :crypto-effect {:effect :sign-and-emit
+                                     :sender pubkey
+                                     :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]
+                                     :signature-field :signature
+                                     :envelope base}))
+       (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)
+             sb (crypto/canonical-signing-bytes [(or pubkey "") (crypto/canonicalize-agent-event clean)])
+             sig (crypto/sign privkey sb)
+             sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
+             effective-dac (or dac (:dac event))]
+         (cond-> {:protocol-version current-wire-version
+                  :wire-format current-wire-format
+                  :subnet-id sub-id
+                  :agent-pubkey pubkey
+                  :event clean
+                  :signature sig-hex}
+           effective-dac (assoc :dac effective-dac)))))))
+
+(defn build-gossip-envelope
+  "Builds and signs a `:receive-gossip` agent envelope purely across JVM and CLJS."
+  ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount]
+   (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount "global"))
+  ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id]
+   (let [pub-bytes (if (fressian/bytes? sender-pub-hex) sender-pub-hex (basalt/hex->bytes sender-pub-hex))
+         pub-hex (if (string? sender-pub-hex) sender-pub-hex (basalt/bytes->hex sender-pub-hex))
+         sieve-msg (sieve/wrap-message payload-bytes sender-priv-bytes pub-bytes burn-amount)
+         message-id (basalt/bytes->hex (crypto/sha256 payload-bytes))
+         agent-event {:type :receive-gossip
+                      :subnet-id (str (or subnet-id "global"))
+                      :message (assoc sieve-msg :message-id message-id)}]
+     (wrap-agent-event agent-event pub-hex sender-priv-bytes))))
