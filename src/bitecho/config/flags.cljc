@@ -614,3 +614,61 @@
 
             :else
             (recur (inc i) acc)))))))
+
+(defn resolve-effective-envelope-v2-policy
+  "Pure Wave 16B resolver uniting parsed CLI flags (`parse-envelope-v2-flags`) with an optional
+   config-pointer override map (e.g. `:domains :envelope-v2`).
+   - Defaults enforce the S5 hold: `:envelope-v2-read? true`, `:envelope-v2-emit? false`,
+     `:envelope-v2-pin-enforce? false`, `:envelope-v2-pin-persist? false`, `:envelope-v2-unpin-epoch nil`.
+   - Explicit CLI flags take precedence over config-pointer overrides; config-pointer overrides
+     take precedence over defaults.
+   - Fails closed (`{:ok? false :error :invalid-envelope-v2-config-override ...}`) on any
+     non-boolean flag override or negative/non-integer `:envelope-v2-unpin-epoch`.
+   - Fails closed (`{:ok? false :error :envelope-v2-pin-requires-emit}`) if `:envelope-v2-pin-enforce?`
+     or `:envelope-v2-pin-persist?` is true while effective `:envelope-v2-emit?` is false."
+  [cli-flags {:keys [explicit-cli-keys config-pointer-override]}]
+  (let [base (merge {:ok? true
+                     :envelope-v2-read? true
+                     :envelope-v2-emit? false
+                     :envelope-v2-pin-enforce? false
+                     :envelope-v2-pin-persist? false
+                     :envelope-v2-unpin-epoch nil}
+                    (when (map? cli-flags) cli-flags))]
+    (if-not (true? (:ok? base))
+      base
+      (let [ovr (or config-pointer-override {})
+            explicit (set (or explicit-cli-keys #{}))
+            bool-keys [:envelope-v2-read? :envelope-v2-emit?
+                       :envelope-v2-pin-enforce? :envelope-v2-pin-persist?]]
+        (cond
+          (not (map? ovr))
+          {:ok? false :error :invalid-envelope-v2-config-override :value ovr}
+
+          (some (fn [k] (and (contains? ovr k) (not (boolean? (get ovr k))))) bool-keys)
+          (let [bad-k (first (filter #(and (contains? ovr %) (not (boolean? (get ovr %)))) bool-keys))]
+            {:ok? false :error :invalid-envelope-v2-config-override :key bad-k :value (get ovr bad-k)})
+
+          (and (contains? ovr :envelope-v2-unpin-epoch)
+               (let [v (:envelope-v2-unpin-epoch ovr)]
+                 (and (some? v) (not (and (integer? v) (>= (long v) 0))))))
+          {:ok? false
+           :error :invalid-envelope-v2-config-override
+           :key :envelope-v2-unpin-epoch
+           :value (:envelope-v2-unpin-epoch ovr)}
+
+          :else
+          (let [resolved (reduce (fn [acc k]
+                                   (if (and (contains? ovr k) (not (contains? explicit k)))
+                                     (assoc acc k (get ovr k))
+                                     acc))
+                                 base
+                                 (conj bool-keys :envelope-v2-unpin-epoch))]
+            (if (and (not (true? (:envelope-v2-emit? resolved)))
+                     (or (true? (:envelope-v2-pin-enforce? resolved))
+                         (true? (:envelope-v2-pin-persist? resolved))))
+              {:ok? false
+               :error :envelope-v2-pin-requires-emit
+               :envelope-v2-emit? false
+               :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? resolved))
+               :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? resolved))}
+              resolved)))))))

@@ -1363,19 +1363,48 @@
 (def ^:private sampled-banned-log-reasons
   #{:defense-ban-enforced :defense-ban})
 
+(def ^:private sampled-shadow-log-reasons
+  #{:dtls-pre-auth-cookie-shadow-challenged})
+
+(defn sanitize-fd-utilization-pct
+  "Pure fail-closed sanitizer for FD utilization percentage (Wave 16B, Axiom 2972 / Prism 194 L1).
+   - `nil` (omitted optional metric) -> `0.0`.
+   - Any non-numeric value, `NaN`, `+/-Infinity`, or negative number -> `100.0` (fail closed!).
+   - Finite values in `[0.0, 100.0]` -> `(double v)`; finite values `> 100.0` -> `100.0`."
+  [v]
+  (cond
+    (nil? v) 0.0
+    (not (number? v)) 100.0
+    :else
+    (let [d (double v)
+          finite? #?(:clj (Double/isFinite d)
+                     :cljs (js/Number.isFinite d))]
+      (cond
+        (not finite?) 100.0
+        (< d 0.0) 100.0
+        (> d 100.0) 100.0
+        :else d))))
+
 (defn- banned-log-sample-key
   "Returns a bounded sample key `[reason source-hash]` iff `diag` is a repeat banned-source
-   rejection diagnostic eligible for stderr log sampling, or `nil` for all other diagnostics."
+   or high-frequency shadow pre-auth cookie diagnostic eligible for stderr log sampling,
+   or `nil` for all other diagnostics."
   [diag]
   (when (map? diag)
     (let [reason (:reason diag)
-          sh (:source-hash diag)]
-      (when (and (string? sh)
-                 (not (str/blank? sh))
-                 (or (contains? sampled-banned-log-reasons reason)
-                     (and (= :dtls-ingress-connect-rejected reason)
-                          (= :ban (:action diag)))))
-        [reason sh]))))
+          sh (:source-hash diag)
+          has-sh? (and (string? sh) (not (str/blank? sh)))]
+      (cond
+        (and has-sh?
+             (or (contains? sampled-banned-log-reasons reason)
+                 (and (= :dtls-ingress-connect-rejected reason)
+                      (= :ban (:action diag)))))
+        [reason sh]
+
+        (contains? sampled-shadow-log-reasons reason)
+        [reason (if has-sh? sh (name (or (:pressure-state diag) :global)))]
+
+        :else nil))))
 
 (defn sample-banned-source-log
   "Pure Sans-IO stderr log sampler for repeat banned-source rejections (Wave 15B, Rules 2 & 5).
@@ -1490,7 +1519,7 @@
         leg-pct (* 100.0 (/ (double legs) (double max-legs)))
         shed-pct (double (:unanchored-shed-utilization-pct policy 80))
         lag-ms (double (or event-loop-lag-ms 0.0))
-        fd-pct (double (or fd-utilization-pct 0.0))
+        fd-pct (sanitize-fd-utilization-pct fd-utilization-pct)
         src-pct (double (or source-table-utilization-pct 0.0))
         tier (cond
                (or (>= leg-pct (max shed-pct 95.0))
@@ -1645,6 +1674,7 @@
                [{:effect :diagnose
                  :type :diagnose
                  :reason reason
+                 :source-hash (resolve-dtls-source-hash policy {:transport-ip ip})
                  :pressure-state tier}]])))))))
 
 ;; =============================================================================

@@ -1801,13 +1801,30 @@
           {:queue q :effects []}
           (keys (:peers q))))
 
+(defn- sanitize-fd-utilization-pct
+  "Pure fail-closed finite `[0.0, 100.0]` clamp for FD utilization percentage (Wave 16B, Axiom 2972 L1).
+   `nil` (omitted) -> `0.0`; non-numeric, `NaN`, `+/-Infinity`, or `< 0.0` -> `100.0` (fail closed)."
+  [v]
+  (cond
+    (nil? v) 0.0
+    (not (number? v)) 100.0
+    :else
+    (let [d (double v)
+          finite? #?(:clj (Double/isFinite d)
+                     :cljs (js/Number.isFinite d))]
+      (cond
+        (not finite?) 100.0
+        (< d 0.0) 100.0
+        (> d 100.0) 100.0
+        :else d))))
+
 (defn evaluate-artifact-http-pressure
   "Pure adaptive pressure gate for `POST`/`GET /artifact/v1/blob` (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE + Wave 15B):
    - `:nominal` -> admitted.
    - `:elevated` -> unverified/client `POST` returns `429` + `Retry-After`; authenticated peer
      replication (`replicated?` AND `peer-auth-verified?`) and reads proceed.
    - `:shedding` ->
-     - Under severe FD exhaustion (`fd-utilization-pct >= 95.0`): all requests fail closed (`503`).
+     - Under severe FD exhaustion (`fd-utilization-pct >= 95.0` or non-finite/malformed): all requests fail closed (`503`).
      - Otherwise:
        - Authenticated peer replication (`POST` with `replicated?` AND `peer-auth-verified?`)
          is admitted with counted `:artifact-http-shed-peer-replication-admitted` diagnostic
@@ -1820,7 +1837,7 @@
   (let [tier (or pressure-state :nominal)
         b-ms (max 1000 (long (or backoff-ms 1000)))
         retry-sec (long (max 1 (quot (+ b-ms 999) 1000)))
-        fd-pct (double (or fd-utilization-pct 0.0))
+        fd-pct (sanitize-fd-utilization-pct fd-utilization-pct)
         severe-fd? (>= fd-pct 95.0)
         verified-peer-post? (and (= method :POST)
                                  (true? replicated?)

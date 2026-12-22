@@ -3127,7 +3127,19 @@
                                   :response/body (json/write-str {"ok" false
                                                                   "error" (name (:error enf-gate))
                                                                   "mode" (name (:mode enf-gate))})}))
-                (let [public-read-tier? (boolean (or pub-web-target?
+                (let [pub-read-acl (core-infra/evaluate-blob-read-acl
+                                    {:cid (core-infra/normalize-cid req-cid)
+                                     :matching-ptrs matching-ptrs
+                                     :requested-subnet q-subnet
+                                     :default-subnet (:subnet-id inst)
+                                     :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
+                                     :reader-pubkey (:reader read-auth)
+                                     :read-auth-ok? (boolean (:ok? read-auth))
+                                     :public-blob-cids pub-blob-cids
+                                     :current-epoch srv-ep
+                                     :enforce-read-acl? true})
+                      public-read-tier? (boolean (or pub-web-target?
+                                                     (= :public (:policy pub-read-acl))
                                                      (contains? (set pub-blob-cids) (core-infra/normalize-cid req-cid))))
                       p-gate (core-infra/evaluate-artifact-http-pressure
                               {:pressure-state (:pressure-state def-st)
