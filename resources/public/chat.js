@@ -444,12 +444,141 @@ const deliveryDiagnosticsState = {
 };
 const rekeyRequiredSessions = new Map();
 
+// Wave 12B: Zero-silent-drop subnet mismatch UX, unified 1-phase/2-phase offers, truthful P2P leg UX
+const MAX_SUBNET_MISMATCH_ALERTS = 16;
+const MAX_PENDING_RENDEZVOUS = 32;
+const MAX_PENDING_P2P_UPGRADES = 32;
+const subnetMismatchAlerts = new Map();
+const pendingRendezvousHeaders = new Map();
+const pendingP2pUpgrades = new Map();
+let subnetMismatchDroppedCount = 0;
+let activeNodeSubnet = "";
+let selectedOfferSubnet = "bitecho.org/welcome-01";
+let lastKnownSubnets = [];
+let lastNodeSubscribedSubnets = new Set();
+
 function escapeHtml(raw) {
   return String(raw ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function sanitizeDiagnosticText(raw) {
+  let s = String(raw ?? "");
+  // Redact IPv4 addresses
+  s = s.replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, "[redacted-ip]");
+  // Redact bracketed or plain IPv6 addresses
+  s = s.replace(/\[[0-9a-fA-F:]{2,}\](?::\d{1,5})?/g, "[redacted-ip]");
+  s = s.replace(/\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b/g, "[redacted-ip]");
+  // Redact long hex secrets / private-key-like tokens (>= 40 hex chars)
+  s = s.replace(/\b[0-9a-fA-F]{40,}\b/g, "[redacted-hex]");
+  // Redact obvious secret query/KV assignments
+  s = s.replace(/\b(privkey|private_key|secret|passphrase|token|mnemonic)\s*[:=]\s*\S+/gi, "$1=[redacted]");
+  return s;
+}
+
+function subnetNetworkPrefix(sub) {
+  const clean = String(sub || "").trim().toLowerCase();
+  if (!clean) return "";
+  const slashIdx = clean.indexOf("/");
+  return slashIdx > 0 ? clean.slice(0, slashIdx) : clean;
+}
+
+function isCrossNetworkSubnet(targetSub, currentSub) {
+  const tNet = subnetNetworkPrefix(targetSub);
+  const cNet = subnetNetworkPrefix(currentSub);
+  return Boolean(tNet && cNet && tNet !== cNet);
+}
+
+function getEffectiveActiveSubnet() {
+  if (activeTarget.kind === "subnet" && activeTarget.id) return activeTarget.id;
+  return selectedOfferSubnet || activeNodeSubnet || DEFAULT_SUBNETS[0];
+}
+
+function normalizeSubnetMismatchEvent(ev, fallbackNodeSubnet) {
+  if (!ev || typeof ev !== "object") return null;
+  const eventSubnet = String(
+    ev.event_subnet || ev.eventSubnet || ev.outer_subnet || ev.outerSubnet ||
+    ev.inner_subnet || ev.innerSubnet || ev.subnet || ev.subnet_id || ev.subnetId ||
+    ev.intended_subnet || ev.intendedSubnet || "unknown"
+  ).trim() || "unknown";
+  const nodeSubnet = String(
+    ev.node_subnet || ev.nodeSubnet || ev.expected_subnet || ev.expectedSubnet ||
+    fallbackNodeSubnet || activeNodeSubnet || "unknown"
+  ).trim() || "unknown";
+  const error = sanitizeDiagnosticText(ev.error || ev.reason || "subnet-mismatch");
+  const kind = String(ev.kind || ev.type || ev.event || "wire").trim() || "wire";
+  return {
+    eventSubnet: sanitizeDiagnosticText(eventSubnet),
+    nodeSubnet: sanitizeDiagnosticText(nodeSubnet),
+    error,
+    kind
+  };
+}
+
+function validateP2pUpgradePayload(ev) {
+  if (!ev || typeof ev !== "object") {
+    return { ok: false, error: "malformed-p2p-payload" };
+  }
+  const sidRaw = ev.session_id ?? ev.sessionId ?? ev["session-id"];
+  const sessionId = typeof sidRaw === "string" ? sidRaw.trim() : "";
+  if (!sessionId || sessionId.length > 160 || /\s/.test(sessionId)) {
+    return { ok: false, error: "invalid-session-id" };
+  }
+  const trRaw = ev.transport;
+  let transport = "webrtc";
+  if (trRaw !== undefined && trRaw !== null && trRaw !== "") {
+    if (typeof trRaw !== "string" || trRaw.length > 48 || !/^[a-zA-Z0-9._-]+$/.test(trRaw)) {
+      return { ok: false, error: "invalid-transport" };
+    }
+    transport = trRaw;
+  }
+  let candidateCount = 0;
+  if (ev.candidates !== undefined && ev.candidates !== null) {
+    if (!Array.isArray(ev.candidates)) {
+      return { ok: false, error: "invalid-candidates" };
+    }
+    for (const c of ev.candidates) {
+      if (c === null || (typeof c !== "object" && typeof c !== "string")) {
+        return { ok: false, error: "invalid-candidate-entry" };
+      }
+    }
+    candidateCount = ev.candidates.length;
+  }
+  const from = typeof ev.from === "string" ? sanitizeDiagnosticText(ev.from) : "";
+  const fromPetname = typeof (ev.from_petname ?? ev.fromPetname) === "string"
+    ? sanitizeDiagnosticText(ev.from_petname ?? ev.fromPetname)
+    : "";
+  return { ok: true, sessionId, transport, candidateCount, from, fromPetname };
+}
+
+function classifySessionP2pLeg(s) {
+  if (!s || typeof s !== "object") {
+    return { mode: "mesh", connected: false, zeroBurn: false, label: "mesh (relay)", burnLabel: "relay", cssClass: "" };
+  }
+  const p2p = (s.p2p && typeof s.p2p === "object") ? s.p2p : {};
+  const phase = String(p2p.phase || s.p2p_phase || s.p2pPhase || "").toLowerCase();
+  const connected = Boolean(
+    p2p.connected === true || p2p["connected?"] === true ||
+    s.p2p_direct === true || s.p2pDirect === true || s["p2p-direct?"] === true ||
+    phase === "open" || phase === "connected"
+  );
+  const connecting = !connected && (
+    phase === "offered" || phase === "answering" || phase === "connecting" || phase === "dialing"
+  );
+  const zeroBurn = Boolean(
+    p2p.zero_burn === true || p2p["zero-burn?"] === true ||
+    s.zero_burn === true || s.zeroBurn === true || connected
+  );
+  if (connected) {
+    return { mode: "direct", connected: true, zeroBurn: true, label: "direct P2P", burnLabel: "0 burn", cssClass: "ok" };
+  }
+  if (connecting) {
+    return { mode: "connecting", connected: false, zeroBurn: false, label: `P2P ${phase}`, burnLabel: "relay until open", cssClass: "warn" };
+  }
+  return { mode: "mesh", connected: false, zeroBurn: false, label: "mesh (relay)", burnLabel: "metered", cssClass: "" };
 }
 
 function classifyMeshBadge({ meshConnected, degraded, relayFallbackActive, meshOpenPeers, transportHealthy }) {
@@ -546,6 +675,13 @@ function summarizeDeliveryTelemetry(rawStatus, ringEvents) {
     diag.cross_network_subnet_switch_blocked, diag["cross-network-subnet-switch-blocked"],
     st.cross_network_subnet_switch_blocked
   ));
+  const subnet_mismatch_dropped = Math.max(
+    toNonNegInt(pick(
+      diag.subnet_mismatch_dropped, diag["subnet-mismatch-dropped"], diag.subnetMismatchDropped,
+      st.subnet_mismatch_dropped, st["subnet-mismatch-dropped"], st.subnetMismatchDropped
+    )),
+    subnetMismatchDroppedCount
+  );
   const broadcast_dac_missing = toNonNegInt(pick(
     diag.broadcast_dac_missing, diag["broadcast-dac-missing"], diag.broadcastDacMissing,
     st.broadcast_dac_missing, st["broadcast-dac-missing"]
@@ -610,6 +746,7 @@ function summarizeDeliveryTelemetry(rawStatus, ringEvents) {
     degraded,
     subnet_id_reconciled,
     cross_network_subnet_switch_blocked,
+    subnet_mismatch_dropped,
     broadcast_dac_missing,
     broadcast_dac_invalid,
     broadcast_sig_invalid,
@@ -626,10 +763,125 @@ function summarizeDeliveryTelemetry(rawStatus, ringEvents) {
 
 function recordDiagnoseEvent(ev) {
   if (!ev) return;
-  const entry = Object.assign({ ts: Date.now() }, typeof ev === "object" ? ev : { message: String(ev) });
+  const rawObj = typeof ev === "object" ? ev : { message: String(ev) };
+  const sanitized = {};
+  for (const [k, v] of Object.entries(rawObj)) {
+    sanitized[k] = typeof v === "string" ? sanitizeDiagnosticText(v) : v;
+  }
+  const entry = Object.assign({ ts: Date.now() }, sanitized);
   deliveryDiagnosticsState.diagnose.push(entry);
   if (deliveryDiagnosticsState.diagnose.length > MAX_DIAGNOSE_RING_ENTRIES) {
     deliveryDiagnosticsState.diagnose = deliveryDiagnosticsState.diagnose.slice(-MAX_DIAGNOSE_RING_ENTRIES);
+  }
+}
+
+function recordSubnetMismatch(ev, fallbackNodeSubnet) {
+  const norm = normalizeSubnetMismatchEvent(ev, fallbackNodeSubnet);
+  if (!norm) return null;
+  subnetMismatchDroppedCount += 1;
+  const existing = subnetMismatchAlerts.get(norm.eventSubnet);
+  const count = existing ? existing.count + 1 : 1;
+  const entry = {
+    eventSubnet: norm.eventSubnet,
+    nodeSubnet: norm.nodeSubnet,
+    error: norm.error,
+    kind: norm.kind,
+    count,
+    lastTs: Date.now()
+  };
+  subnetMismatchAlerts.set(norm.eventSubnet, entry);
+  if (subnetMismatchAlerts.size > MAX_SUBNET_MISMATCH_ALERTS) {
+    const oldestKey = subnetMismatchAlerts.keys().next().value;
+    subnetMismatchAlerts.delete(oldestKey);
+  }
+  recordDiagnoseEvent({
+    reason: "subnet-mismatch-dropped",
+    kind: norm.kind,
+    event_subnet: norm.eventSubnet,
+    node_subnet: norm.nodeSubnet,
+    error: `${norm.error} (event=${norm.eventSubnet} node=${norm.nodeSubnet})`
+  });
+  renderSubnetMismatchBanner();
+  renderDeliveryDiagnosticsDrawer();
+  return entry;
+}
+
+function renderSubnetMismatchBanner() {
+  const banner = $("subnet-mismatch-banner");
+  if (!banner) return;
+  const items = Array.from(subnetMismatchAlerts.values());
+  if (!items.length) {
+    banner.classList.remove("open");
+    banner.innerHTML = "";
+    return;
+  }
+  banner.classList.add("open");
+  banner.innerHTML = items.map((item) => {
+    const evSub = escapeHtml(item.eventSubnet);
+    const ndSub = escapeHtml(item.nodeSubnet);
+    const errTxt = escapeHtml(item.error);
+    const canSub = item.eventSubnet && item.eventSubnet !== "unknown" && !item.eventSubnet.includes("[redacted");
+    const subBtn = canSub
+      ? `<button class="btn-mismatch-sub primary" data-subnet="${evSub}" data-node-subnet="${ndSub}" style="padding:3px 9px;font-size:0.74rem;">Subscribe &amp; Switch</button>`
+      : "";
+    return `<div class="subnet-mismatch-row">
+      <span><strong>⚠ Subnet mismatch (${escapeHtml(item.kind)})</strong> — received/target <code>#${evSub}</code> vs node <code>#${ndSub}</code> (${item.count}×) · ${errTxt}</span>
+      <span style="display:flex;align-items:center;gap:6px;">
+        ${subBtn}
+        <button class="btn-mismatch-dismiss" data-subnet="${evSub}" style="padding:3px 8px;font-size:0.72rem;">Dismiss</button>
+      </span>
+    </div>`;
+  }).join("");
+  banner.querySelectorAll(".btn-mismatch-sub").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const targetSub = btn.dataset.subnet;
+      const curSub = btn.dataset.nodeSubnet || activeNodeSubnet || getEffectiveActiveSubnet();
+      if (!targetSub) return;
+      const crossNet = isCrossNetworkSubnet(targetSub, curSub);
+      if (crossNet && typeof window.confirm === "function") {
+        const ok = window.confirm(
+          `Switching from #${curSub} to #${targetSub} crosses networks and may change identity/keybox context. Continue?`
+        );
+        if (!ok) return;
+      }
+      subnetMismatchAlerts.delete(targetSub);
+      await subscribeSubnet(targetSub, { explicitSwitch: crossNet, resetNetworkState: crossNet, confirmed: true });
+      renderSubnetMismatchBanner();
+    });
+  });
+  banner.querySelectorAll(".btn-mismatch-dismiss").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      subnetMismatchAlerts.delete(btn.dataset.subnet);
+      renderSubnetMismatchBanner();
+    });
+  });
+}
+
+function renderSubnetSwitcher(subnets) {
+  const sel = $("active-subnet-select");
+  if (!sel) return;
+  const effective = mergedSubnetsList(subnets || lastKnownSubnets);
+  const currentActive = getEffectiveActiveSubnet();
+  if (currentActive && !effective.includes(currentActive)) {
+    effective.unshift(currentActive);
+  }
+  sel.innerHTML = effective.map((s) => {
+    const isSub = lastNodeSubscribedSubnets.size === 0 || lastNodeSubscribedSubnets.has(s);
+    const suffix = isSub ? "" : " (not subbed)";
+    const selected = s === currentActive ? " selected" : "";
+    return `<option value="${escapeHtml(s)}"${selected}>#${escapeHtml(s)}${suffix}</option>`;
+  }).join("");
+  sel.value = currentActive;
+}
+
+function updateChannelHeader() {
+  const hdr = $("channel-header");
+  if (!hdr) return;
+  const activeSub = getEffectiveActiveSubnet();
+  if (activeTarget.kind === "subnet") {
+    hdr.textContent = `Subnet Broadcast: #${activeTarget.id}`;
+  } else {
+    hdr.textContent = `DM Session: ${String(activeTarget.id || "").slice(0, 16)}… (subnet: #${activeSub})`;
   }
 }
 
@@ -812,6 +1064,7 @@ function renderDeliveryDiagnosticsDrawer(stArg) {
       <div class="diag-card"><div class="diag-card-label">p2p_direct</div><div class="diag-card-val">${summary.p2p_direct}</div></div>
       <div class="diag-card"><div class="diag-card-label">received_but_not_emitted</div><div class="diag-card-val" style="font-size:0.78rem;">${escapeHtml(rneStr)}</div></div>
       <div class="diag-card"><div class="diag-card-label">subnet_id_reconciled</div><div class="diag-card-val">${summary.subnet_id_reconciled}</div></div>
+      <div class="diag-card"><div class="diag-card-label">subnet_mismatch_dropped</div><div class="diag-card-val">${summary.subnet_mismatch_dropped}</div></div>
       <div class="diag-card"><div class="diag-card-label">broadcast_dac_missing</div><div class="diag-card-val">${summary.broadcast_dac_missing}</div></div>
       <div class="diag-card"><div class="diag-card-label">broadcast_dac_invalid</div><div class="diag-card-val">${summary.broadcast_dac_invalid}</div></div>
       <div class="diag-card"><div class="diag-card-label">broadcast_sig_invalid</div><div class="diag-card-val">${summary.broadcast_sig_invalid}</div></div>
@@ -829,6 +1082,19 @@ window.__HIVE_DELIVERY_DIAGNOSTICS__ = {
   initiateX25519Reoffer,
   getRekeyRequiredSessions: () => Array.from(rekeyRequiredSessions.values()),
   getSummary: () => summarizeDeliveryTelemetry(deliveryDiagnosticsState.lastStatus, deliveryDiagnosticsState.diagnose)
+};
+
+window.__HIVE_SUBNET_UX__ = {
+  sanitizeDiagnosticText,
+  subnetNetworkPrefix,
+  isCrossNetworkSubnet,
+  normalizeSubnetMismatchEvent,
+  validateP2pUpgradePayload,
+  classifySessionP2pLeg,
+  getSubnetMismatchAlerts: () => Array.from(subnetMismatchAlerts.values()),
+  getPendingRendezvousHeaders: () => Array.from(pendingRendezvousHeaders.values()),
+  getPendingP2pUpgrades: () => Array.from(pendingP2pUpgrades.values()),
+  getSubnetMismatchDroppedCount: () => subnetMismatchDroppedCount
 };
 
 function messageDedupeKey(ev) {
@@ -1749,30 +2015,65 @@ function mergedSubnetsList(nodeSubnets) {
 }
 
 function renderLists(subnets, sessions, petnames) {
+  lastKnownSubnets = Array.isArray(subnets) ? subnets.slice() : [];
+  lastNodeSubscribedSubnets = new Set(lastKnownSubnets.map(s => String(s || "").trim()).filter(Boolean));
   const effectiveSubnets = mergedSubnetsList(subnets);
   $("subnet-list").innerHTML = effectiveSubnets
-    .map(s => `<div class="list-item ${activeTarget.kind === "subnet" && activeTarget.id === s ? "active" : ""}" data-kind="subnet" data-id="${s}"><span># ${s}</span></div>`).join("");
+    .map(s => `<div class="list-item ${activeTarget.kind === "subnet" && activeTarget.id === s ? "active" : ""}" data-kind="subnet" data-id="${escapeHtml(s)}"><span># ${escapeHtml(s)}</span></div>`).join("");
+  renderSubnetSwitcher(subnets);
   syncRekeySessionsFromList(sessions);
   renderRekeyBanner();
+  renderSubnetMismatchBanner();
   $("session-list").innerHTML = sessions.map(s => {
-    const label = s.peerPetname || s.peer_petname || (s.sessionId || s.session_id || "").slice(0, 12);
-    const sid = s.sessionId || s.session_id;
+    const label = escapeHtml(s.peerPetname || s.peer_petname || (s.sessionId || s.session_id || "").slice(0, 12));
+    const sid = s.sessionId || s.session_id || "";
+    const sidEsc = escapeHtml(sid);
     const col = s.color || colorForKey(label);
     const stateStr = String(s.state || s.status || "open").toLowerCase();
     const needsRekey = Boolean(s.rekey_required ?? s.rekeyRequired ?? s.tx_tainted ?? s.txTainted ?? rekeyRequiredSessions.has(sid));
     const pillCls = needsRekey ? "live" : (stateStr === "open" ? "ok" : (stateStr === "offered" ? "warn" : ""));
     const pillTxt = needsRekey ? "rekey required" : stateStr;
-    return `<div class="list-item ${activeTarget.kind === "dm" && activeTarget.id === sid ? "active" : ""}" data-kind="dm" data-id="${sid}"><span><span class="dot" style="background:${col}"></span>${label}</span><span class="pill ${pillCls}" style="font-size:0.65rem;padding:1px 6px;">${pillTxt}</span></div>`;
+    const leg = classifySessionP2pLeg(s);
+    const pendingP2p = pendingP2pUpgrades.get(sid);
+    let p2pBtn = "";
+    if (pendingP2p && stateStr === "open") {
+      p2pBtn = `<button class="btn-p2p-accept primary" data-sid="${sidEsc}" style="padding:1px 6px;font-size:0.66rem;">Accept P2P</button>`;
+    } else if (!leg.connected && stateStr === "open") {
+      p2pBtn = `<button class="btn-p2p-upgrade" data-sid="${sidEsc}" style="padding:1px 6px;font-size:0.66rem;">Upgrade P2P</button>`;
+    }
+    return `<div class="list-item dm-session-item ${activeTarget.kind === "dm" && activeTarget.id === sid ? "active" : ""}" data-kind="dm" data-id="${sidEsc}">
+      <div class="dm-session-row">
+        <span><span class="dot" style="background:${escapeHtml(col)}"></span>${label}</span>
+        <span class="pill ${pillCls}" style="font-size:0.65rem;padding:1px 6px;">${escapeHtml(pillTxt)}</span>
+      </div>
+      <div class="p2p-leg-bar">
+        <span><span class="pill ${leg.cssClass}" style="font-size:0.62rem;padding:0 5px;">${escapeHtml(leg.label)}</span> · ${escapeHtml(leg.burnLabel)}</span>
+        ${p2pBtn}
+      </div>
+    </div>`;
   }).join("") || `<div style="font-size:0.78rem;color:var(--muted);">No active DM sessions yet</div>`;
+
+  document.querySelectorAll(".btn-p2p-accept").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      acceptP2pUpgrade(btn.dataset.sid);
+    });
+  });
+  document.querySelectorAll(".btn-p2p-upgrade").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      initiateP2pUpgrade(btn.dataset.sid);
+    });
+  });
 
   $("petname-list").innerHTML = petnames.map(p => {
     const col = p.color || colorForKey(p.petname || p.pubkey);
     const v = p.voiceId || DEFAULT_VOICES[(p.petname || "").toLowerCase()] || "af_heart";
     return `<div class="list-item" style="cursor:default;gap:4px;">
-      <span><span class="dot" style="background:${col}"></span><strong>${p.petname}</strong></span>
+      <span><span class="dot" style="background:${escapeHtml(col)}"></span><strong>${escapeHtml(p.petname)}</strong></span>
       <span style="display:flex;align-items:center;gap:4px;">
-        <span style="font-size:0.7rem;color:var(--muted);">${v}</span>
-        <button class="btn-pn-dm" data-target="${p.petname || p.pubkey}" style="padding:2px 6px;font-size:0.7rem;">DM</button>
+        <span style="font-size:0.7rem;color:var(--muted);">${escapeHtml(v)}</span>
+        <button class="btn-pn-dm" data-target="${escapeHtml(p.petname || p.pubkey)}" style="padding:2px 6px;font-size:0.7rem;">DM</button>
       </span>
     </div>`;
   }).join("") || `<div style="font-size:0.78rem;color:var(--muted);">No petnames saved yet</div>`;
@@ -1788,10 +2089,12 @@ function renderLists(subnets, sessions, petnames) {
 
   document.querySelectorAll(".list-item[data-kind]").forEach(el => {
     el.addEventListener("click", () => {
+      if (el.dataset.kind === "subnet") {
+        selectedOfferSubnet = el.dataset.id;
+      }
       activeTarget = { kind: el.dataset.kind, id: el.dataset.id };
-      $("channel-header").textContent = activeTarget.kind === "subnet"
-        ? `Subnet Broadcast: #${activeTarget.id}`
-        : `DM Session: ${activeTarget.id.slice(0, 16)}…`;
+      updateChannelHeader();
+      renderSubnetSwitcher(lastKnownSubnets);
       renderMessages();
       refreshSidebar();
     });
@@ -1902,6 +2205,11 @@ async function refreshNodeBadge(stArg) {
   }
   const pk = st.pubkey || st.peerId || "";
   const bal = st.balance ?? 0;
+  const statusSub = String(st.subnetId || st.subnet_id || st["subnet-id"] || "").trim();
+  if (statusSub) {
+    activeNodeSubnet = statusSub;
+    renderSubnetSwitcher(lastKnownSubnets);
+  }
   if (pk) {
     $("node-id-badge").style.display = "inline-block";
     $("node-id-badge").textContent = `pubkey: ${pk.slice(0, 12)}… · bal: ${Number(bal).toLocaleString()} ECH`;
@@ -2074,12 +2382,21 @@ async function connectNode() {
     if (node.onEvent) {
       unsub = node.onEvent((ev) => {
         if (!ev) return;
-        if (ev.type === "diagnose") {
+        const evType = ev.type || ev.event || "";
+        if (evType === "subnet-mismatch-dropped") {
+          recordSubnetMismatch(Object.assign({ kind: "wire" }, ev), activeNodeSubnet);
+          return;
+        }
+        if (evType === "diagnose") {
+          if (ev.reason === "subnet-mismatch-dropped" || ev.error === "subnet-mismatch") {
+            recordSubnetMismatch(Object.assign({ kind: "diagnose" }, ev), activeNodeSubnet);
+            return;
+          }
           recordDiagnoseEvent(ev);
           renderDeliveryDiagnosticsDrawer();
           return;
         }
-        if (ev.type === "session-seq-mismatch" || ev.event === "session-seq-mismatch" || ev.rekey_required === true || ev.rekeyRequired === true) {
+        if (evType === "session-seq-mismatch" || ev.rekey_required === true || ev.rekeyRequired === true) {
           recordSessionRekeyRequired(ev);
           recordDiagnoseEvent(Object.assign({ reason: "session-seq-mismatch" }, ev));
           renderRekeyBanner();
@@ -2087,25 +2404,89 @@ async function connectNode() {
           refreshSidebar();
           return;
         }
-        if (ev.type === "session-replay-detected" || ev.type === "broadcast-rejected" || ev.type === "subnet-id-reconciled") {
-          recordDiagnoseEvent(Object.assign({ reason: ev.reason || ev.type }, ev));
+        if (evType === "session-replay-detected" || evType === "broadcast-rejected" || evType === "subnet-id-reconciled") {
+          recordDiagnoseEvent(Object.assign({ reason: ev.reason || evType }, ev));
           renderDeliveryDiagnosticsDrawer();
           return;
         }
-        if (ev.type === "status" || ev.type === "mesh-state") {
+        if (evType === "status" || evType === "mesh-state") {
           refreshNodeBadge(ev.status || ev);
           return;
         }
-        if (ev.type === "delivery-outcome") {
+        if (evType === "delivery-outcome") {
           applyDeliveryOutcomeEvent(ev);
           return;
         }
-        if (ev.type === "offer-received" || ev.type === "session-updated") {
+        if (evType === "rendezvous-header-received") {
+          const offerHash = String(ev.offer_hash ?? ev.offerHash ?? ev["offer-hash"] ?? "").trim();
+          if (!offerHash) {
+            recordDiagnoseEvent({ reason: "malformed-rendezvous-header", error: "missing-offer-hash" });
+            renderDeliveryDiagnosticsDrawer();
+            return;
+          }
+          pendingRendezvousHeaders.set(offerHash, {
+            offer_hash: offerHash,
+            from: sanitizeDiagnosticText(ev.from || ""),
+            from_petname: sanitizeDiagnosticText(ev.from_petname ?? ev.fromPetname ?? ""),
+            burn: ev.burn ?? null,
+            topic: sanitizeDiagnosticText(ev.topic || ""),
+            status: "pending",
+            lastError: ""
+          });
+          if (pendingRendezvousHeaders.size > MAX_PENDING_RENDEZVOUS) {
+            pendingRendezvousHeaders.delete(pendingRendezvousHeaders.keys().next().value);
+          }
           refreshSidebar();
           renderPendingOffers();
           return;
         }
-        if (ev.type === "message-received" || ev.type === "broadcast-received") {
+        if (evType === "rendezvous-reveal-received") {
+          const offerHash = String(ev.offer_hash ?? ev.offerHash ?? ev["offer-hash"] ?? "").trim();
+          if (offerHash) pendingRendezvousHeaders.delete(offerHash);
+          refreshSidebar();
+          renderPendingOffers();
+          return;
+        }
+        if (evType === "p2p-offer-received") {
+          const check = validateP2pUpgradePayload(ev);
+          if (!check.ok) {
+            recordDiagnoseEvent({
+              reason: "malformed-p2p-offer-ignored",
+              error: check.error
+            });
+            $("dm-action-status").textContent = `Ignored malformed P2P upgrade: ${check.error}`;
+            renderDeliveryDiagnosticsDrawer();
+            return;
+          }
+          pendingP2pUpgrades.set(check.sessionId, {
+            session_id: check.sessionId,
+            from: check.from,
+            from_petname: check.fromPetname,
+            transport: check.transport,
+            candidateCount: check.candidateCount,
+            state: "pending",
+            lastError: ""
+          });
+          if (pendingP2pUpgrades.size > MAX_PENDING_P2P_UPGRADES) {
+            pendingP2pUpgrades.delete(pendingP2pUpgrades.keys().next().value);
+          }
+          refreshSidebar();
+          renderPendingOffers();
+          return;
+        }
+        if (evType === "p2p-connected") {
+          const sid = String(ev.session_id ?? ev.sessionId ?? ev["session-id"] ?? "").trim();
+          if (sid) pendingP2pUpgrades.delete(sid);
+          refreshSidebar();
+          renderPendingOffers();
+          return;
+        }
+        if (evType === "offer-received" || evType === "session-updated") {
+          refreshSidebar();
+          renderPendingOffers();
+          return;
+        }
+        if (evType === "message-received" || evType === "broadcast-received") {
           const dk = messageDedupeKey(ev);
           if (seenMessageKeys.has(dk)) return;
           seenMessageKeys.add(dk);
@@ -2123,7 +2504,8 @@ async function connectNode() {
     await refreshSidebar();
     await refreshRolodexStatus();
     refreshAnchorUI();
-    $("channel-header").textContent = `Subnet Broadcast: #${activeTarget.id}`;
+    updateChannelHeader();
+    renderSubnetSwitcher(lastKnownSubnets);
   } catch (e) {
     recordDiagnoseEvent({ reason: "connect-error", error: e.message || String(e) });
     $("api-badge").textContent = `Connect error: ${e.message}`;
@@ -2182,8 +2564,17 @@ async function sendCurrentMessage() {
     renderRekeyBanner();
   }
   if (!res || res.ok === false || deliveryStatus === "rejected" || deliveryStatus === "evicted") {
-    const err = deliveryError || "send-failed";
-    recordDiagnoseEvent({ reason: `send-${deliveryStatus}`, error: err });
+    const err = sanitizeDiagnosticText(deliveryError || "send-failed");
+    if (err.includes("subnet-mismatch")) {
+      recordSubnetMismatch({
+        kind: activeTarget.kind === "subnet" ? "broadcast" : "dm",
+        event_subnet: activeTarget.kind === "subnet" ? activeTarget.id : getEffectiveActiveSubnet(),
+        node_subnet: (res && (res.node_subnet || res.nodeSubnet)) || activeNodeSubnet || "unknown",
+        error: err
+      }, activeNodeSubnet);
+    } else {
+      recordDiagnoseEvent({ reason: `send-${deliveryStatus}`, error: err });
+    }
     $("tts-status").textContent = `Send ${deliveryStatus}: ${err}`;
   } else if (deliveryStatus === "queued") {
     $("tts-status").textContent = "Message queued (awaiting mesh/peer ack)";
@@ -2429,18 +2820,153 @@ $("key-mode-select").addEventListener("change", async (e) => {
   $("yubikey-status").textContent = `Key mode set: ${mode}`;
 });
 
-async function openDmSession(targetRaw) {
+async function initiateP2pUpgrade(sessionIdRaw) {
+  const sid = String(sessionIdRaw || "").trim();
+  const check = validateP2pUpgradePayload({ session_id: sid });
+  if (!check.ok) {
+    $("dm-action-status").textContent = `P2P upgrade aborted: ${check.error}`;
+    recordDiagnoseEvent({ reason: "malformed-p2p-offer-aborted", error: check.error });
+    renderDeliveryDiagnosticsDrawer();
+    return;
+  }
+  const api = window.BitechoLightNode;
+  const browser = globalThis.BitechoBrowser;
+  try {
+    $("dm-action-status").textContent = `Requesting direct P2P upgrade (${sid.slice(0, 10)}…)`;
+    let res;
+    if (api && typeof api.p2pOffer === "function") {
+      res = await api.p2pOffer({ session_id: sid, transport: "webrtc" });
+    } else if (browser && typeof browser.p2pOffer === "function") {
+      res = browser.p2pOffer(sid);
+    } else {
+      $("dm-action-status").textContent = "p2pOffer API unavailable";
+      return;
+    }
+    if (res && res.ok === false) {
+      const err = sanitizeDiagnosticText(res.error || "p2p-offer-rejected");
+      $("dm-action-status").textContent = `P2P upgrade failed: ${err}`;
+      recordDiagnoseEvent({ reason: "p2p-offer-failed", error: err, session_id: sid });
+      renderDeliveryDiagnosticsDrawer();
+    } else {
+      $("dm-action-status").textContent = `P2P offer sent (${sid.slice(0, 10)}…) — awaiting peer answer`;
+    }
+    await refreshSidebar();
+  } catch (e) {
+    const err = sanitizeDiagnosticText((e && e.message) || String(e));
+    $("dm-action-status").textContent = `P2P upgrade error: ${err}`;
+    recordDiagnoseEvent({ reason: "p2p-offer-error", error: err, session_id: sid });
+    renderDeliveryDiagnosticsDrawer();
+  }
+}
+
+async function acceptP2pUpgrade(sessionIdRaw) {
+  const sid = String(sessionIdRaw || "").trim();
+  const cached = pendingP2pUpgrades.get(sid);
+  const check = validateP2pUpgradePayload(cached || { session_id: sid });
+  if (!check.ok) {
+    $("dm-action-status").textContent = `Cannot accept P2P upgrade: ${check.error}`;
+    recordDiagnoseEvent({ reason: "malformed-p2p-answer-aborted", error: check.error });
+    renderDeliveryDiagnosticsDrawer();
+    return;
+  }
+  const api = window.BitechoLightNode;
+  const browser = globalThis.BitechoBrowser;
+  try {
+    $("dm-action-status").textContent = `Accepting direct P2P upgrade (${sid.slice(0, 10)}…)`;
+    let res;
+    if (api && typeof api.p2pAnswer === "function") {
+      res = await api.p2pAnswer({ session_id: check.sessionId, transport: check.transport || "webrtc" });
+    } else if (browser && typeof browser.p2pAnswer === "function") {
+      res = browser.p2pAnswer(check.sessionId);
+    } else {
+      if (cached) {
+        cached.state = "error";
+        cached.lastError = "p2pAnswer API unavailable";
+      }
+      $("dm-action-status").textContent = "p2pAnswer API unavailable";
+      renderPendingOffers();
+      return;
+    }
+    if (res && res.ok === false) {
+      const err = sanitizeDiagnosticText(res.error || "p2p-answer-rejected");
+      if (cached) {
+        cached.state = "error";
+        cached.lastError = err;
+      }
+      $("dm-action-status").textContent = `P2P accept failed: ${err}`;
+      recordDiagnoseEvent({ reason: "p2p-answer-failed", error: err, session_id: check.sessionId });
+      renderDeliveryDiagnosticsDrawer();
+    } else {
+      pendingP2pUpgrades.delete(check.sessionId);
+      $("dm-action-status").textContent = `P2P upgrade accepted (${check.sessionId.slice(0, 10)}…)`;
+    }
+    await refreshSidebar();
+    renderPendingOffers();
+  } catch (e) {
+    const err = sanitizeDiagnosticText((e && e.message) || String(e));
+    if (cached) {
+      cached.state = "error";
+      cached.lastError = err;
+    }
+    $("dm-action-status").textContent = `P2P accept error: ${err}`;
+    recordDiagnoseEvent({ reason: "p2p-answer-error", error: err, session_id: check.sessionId });
+    renderDeliveryDiagnosticsDrawer();
+    renderPendingOffers();
+  }
+}
+
+async function openDmSession(targetRaw, opts = {}) {
   const target = String(targetRaw || "").trim();
   if (!target) return;
   const api = window.BitechoLightNode;
   const browser = globalThis.BitechoBrowser;
+  const useTwoPhase = Boolean(
+    opts.twoPhase !== undefined
+      ? opts.twoPhase
+      : ($("chk-dm-two-phase") && $("chk-dm-two-phase").checked)
+  );
+  const offerSubnet = getEffectiveActiveSubnet();
   try {
-    $("dm-action-status").textContent = `Sending signed offer to ${target}...`;
+    if (useTwoPhase) {
+      $("dm-action-status").textContent = `Sending 2-phase rendezvous offer to ${target} on #${offerSubnet}...`;
+      if (!node || typeof node.exec !== "function") {
+        $("dm-action-status").textContent = "2-phase rendezvous unavailable (node.exec missing) — uncheck to use 1-phase offer";
+        recordDiagnoseEvent({ reason: "rendezvous-offer-unavailable", error: "exec-missing" });
+        renderDeliveryDiagnosticsDrawer();
+        return;
+      }
+      const res = await node.exec("rendezvous-offer", { callee: target, burn: 500, subnet_id: offerSubnet });
+      if (!res || res.ok === false) {
+        const err = sanitizeDiagnosticText((res && res.error) || "rendezvous-offer-failed");
+        if (err.includes("subnet-mismatch")) {
+          recordSubnetMismatch({
+            kind: "offer",
+            event_subnet: offerSubnet,
+            node_subnet: (res && (res.node_subnet || res.nodeSubnet)) || activeNodeSubnet || "unknown",
+            error: err
+          }, activeNodeSubnet);
+        } else {
+          recordDiagnoseEvent({ reason: "rendezvous-offer-failed", error: err });
+          renderDeliveryDiagnosticsDrawer();
+        }
+        $("dm-action-status").innerHTML = `2-phase offer failed on #${escapeHtml(offerSubnet)}: ${escapeHtml(err)} <button id="btn-retry-offer" style="padding:1px 6px;font-size:0.7rem;">Retry</button>`;
+        if ($("btn-retry-offer")) {
+          $("btn-retry-offer").addEventListener("click", () => openDmSession(target, { twoPhase: true }));
+        }
+      } else {
+        const oh = String(res.offer_hash || res.offerHash || "").slice(0, 10);
+        $("dm-action-status").textContent = `2-phase offer sent on #${offerSubnet}${oh ? ` (${oh}…)` : ""} — awaiting callee accept`;
+      }
+      await refreshSidebar();
+      return;
+    }
+
+    $("dm-action-status").textContent = `Sending signed offer to ${target} on #${offerSubnet}...`;
     let res;
     if (api && typeof api.openChannel === "function") {
-      res = await api.openChannel(target);
+      res = await api.openChannel(target, { subnetId: offerSubnet });
     } else if (api && typeof api.openSession === "function") {
-      res = await api.openSession(target);
+      res = await api.openSession(target, { subnetId: offerSubnet });
     } else if (browser && typeof browser.openChannel === "function") {
       res = browser.openChannel(target);
     } else {
@@ -2449,18 +2975,35 @@ async function openDmSession(targetRaw) {
     }
     const sid = (res && (res.sessionId || res.session_id || res["session-id"])) || "";
     if (res && res.ok === false) {
-      $("dm-action-status").textContent = `Offer failed: ${res.error || "unknown"}`;
+      const err = sanitizeDiagnosticText(res.error || "unknown");
+      if (err.includes("subnet-mismatch")) {
+        recordSubnetMismatch({
+          kind: "offer",
+          event_subnet: offerSubnet,
+          node_subnet: res.node_subnet || res.nodeSubnet || activeNodeSubnet || "unknown",
+          error: err
+        }, activeNodeSubnet);
+      } else {
+        recordDiagnoseEvent({ reason: "offer-failed", error: err });
+        renderDeliveryDiagnosticsDrawer();
+      }
+      $("dm-action-status").textContent = `Offer failed on #${offerSubnet}: ${err}`;
     } else {
-      $("dm-action-status").textContent = sid ? `Offer sent to ${target} (${sid.slice(0, 10)}…)` : `Offer sent to ${target}`;
+      $("dm-action-status").textContent = sid
+        ? `Offer sent on #${offerSubnet} to ${target} (${sid.slice(0, 10)}…)`
+        : `Offer sent on #${offerSubnet} to ${target}`;
       if (sid) {
         activeTarget = { kind: "dm", id: sid };
-        $("channel-header").textContent = `DM Session: ${target} (${sid.slice(0, 12)}…)`;
+        updateChannelHeader();
       }
       await refreshSidebar();
       renderMessages();
     }
   } catch (e) {
-    $("dm-action-status").textContent = `Offer error: ${e.message || e}`;
+    const err = sanitizeDiagnosticText((e && e.message) || String(e));
+    $("dm-action-status").textContent = `Offer error: ${err}`;
+    recordDiagnoseEvent({ reason: "offer-error", error: err });
+    renderDeliveryDiagnosticsDrawer();
   }
 }
 
@@ -2485,7 +3028,9 @@ async function renderPendingOffers() {
     const anchorList = Array.isArray(rawAnchor) ? rawAnchor : Object.values(rawAnchor);
     all = [...chanList, ...anchorList].filter(Boolean);
   }
-  if (!all.length) {
+  const rzvList = Array.from(pendingRendezvousHeaders.values());
+  const p2pList = Array.from(pendingP2pUpgrades.values());
+  if (!all.length && !rzvList.length && !p2pList.length) {
     box.innerHTML = "";
     return;
   }
@@ -2499,19 +3044,55 @@ async function renderPendingOffers() {
       if (typeof fe === "number" && Number.isFinite(fe)) finalizedEpoch = fe;
     }
   } catch (_) {}
-  box.innerHTML = all.map((off, idx) => {
-    const caller = off.callerPetname || off.caller || off["caller-pubkey"] || "peer";
-    const label = String(caller).length > 16 ? `${String(caller).slice(0, 12)}…` : caller;
+  const chanHtml = all.map((off, idx) => {
+    const caller = sanitizeDiagnosticText(off.callerPetname || off.caller || off["caller-pubkey"] || "peer");
+    const label = escapeHtml(String(caller).length > 16 ? `${String(caller).slice(0, 12)}…` : caller);
     const offerEpoch = Number(off.epoch ?? off.offerEpoch ?? off["offer-epoch"]);
     const isStale = finalizedEpoch !== null && Number.isFinite(offerEpoch) && (finalizedEpoch - offerEpoch > 15);
     const staleBadge = isStale
       ? ` <span class="pill warn" style="font-size:0.65rem;padding:1px 5px;">⚠ stale</span>`
       : "";
+    const subTag = off.subnet_id || off.subnetId
+      ? ` <span style="font-size:0.64rem;color:var(--muted);">#${escapeHtml(sanitizeDiagnosticText(off.subnet_id || off.subnetId))}</span>`
+      : "";
     return `<div class="list-item" style="background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.4);cursor:default;">
-      <span style="font-size:0.76rem;">Offer from <strong>${label}</strong>${staleBadge}</span>
+      <span style="font-size:0.76rem;">Offer from <strong>${label}</strong>${subTag}${staleBadge}</span>
       <button class="btn-accept-offer primary" data-idx="${idx}" style="padding:2px 7px;font-size:0.72rem;">✅ Accept</button>
     </div>`;
   }).join("");
+
+  const rzvHtml = rzvList.map((rzv) => {
+    const caller = rzv.from_petname || (rzv.from ? `${rzv.from.slice(0, 12)}…` : "peer");
+    const errHtml = rzv.lastError
+      ? `<div style="font-size:0.68rem;color:#fb7185;">${escapeHtml(rzv.lastError)}</div>`
+      : "";
+    const btnLabel = rzv.lastError ? "Retry" : "Accept";
+    return `<div class="list-item" style="background:rgba(56,189,248,0.12);border-color:rgba(56,189,248,0.4);cursor:default;flex-direction:column;align-items:stretch;gap:3px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <span style="font-size:0.75rem;"><span class="pill" style="font-size:0.62rem;padding:0 5px;">🔒 2-phase</span> <strong>${escapeHtml(caller)}</strong></span>
+        <button class="btn-accept-rzv primary" data-oh="${escapeHtml(rzv.offer_hash)}" style="padding:2px 7px;font-size:0.72rem;">${btnLabel}</button>
+      </div>
+      ${errHtml}
+    </div>`;
+  }).join("");
+
+  const p2pHtml = p2pList.map((upg) => {
+    const caller = upg.from_petname || (upg.from ? `${upg.from.slice(0, 12)}…` : upg.session_id.slice(0, 10));
+    const errHtml = upg.lastError
+      ? `<div style="font-size:0.68rem;color:#fb7185;">${escapeHtml(upg.lastError)}</div>`
+      : "";
+    const btnLabel = upg.lastError ? "Retry P2P" : "⚡ Accept P2P";
+    return `<div class="list-item" style="background:rgba(52,211,153,0.12);border-color:rgba(52,211,153,0.4);cursor:default;flex-direction:column;align-items:stretch;gap:3px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <span style="font-size:0.74rem;">P2P from <strong>${escapeHtml(caller)}</strong> · ${escapeHtml(upg.transport)} (${upg.candidateCount} cands)</span>
+        <button class="btn-accept-p2p-offer primary" data-sid="${escapeHtml(upg.session_id)}" style="padding:2px 7px;font-size:0.72rem;">${btnLabel}</button>
+      </div>
+      ${errHtml}
+    </div>`;
+  }).join("");
+
+  box.innerHTML = chanHtml + rzvHtml + p2pHtml;
+
   box.querySelectorAll(".btn-accept-offer").forEach(btn => {
     btn.addEventListener("click", async () => {
       const off = all[Number(btn.dataset.idx)];
@@ -2527,13 +3108,53 @@ async function renderPendingOffers() {
           else if (browser && typeof browser.approveOffer === "function") res = browser.approveOffer(oid);
         }
         $("dm-action-status").textContent = (res && res.ok === false)
-          ? `Accept failed: ${res.error || "rejected"}`
+          ? `Accept failed: ${sanitizeDiagnosticText(res.error || "rejected")}`
           : "Offer accepted!";
         await refreshSidebar();
       } catch (e) {
-        $("dm-action-status").textContent = `Accept error: ${e.message || e}`;
+        $("dm-action-status").textContent = `Accept error: ${sanitizeDiagnosticText(e.message || e)}`;
       }
     });
+  });
+
+  box.querySelectorAll(".btn-accept-rzv").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const oh = btn.dataset.oh;
+      const entry = pendingRendezvousHeaders.get(oh);
+      if (!entry) return;
+      try {
+        if (!node || typeof node.exec !== "function") {
+          entry.lastError = "rendezvous-accept unavailable (node.exec missing)";
+          renderPendingOffers();
+          return;
+        }
+        const res = await node.exec("rendezvous-accept", { offer_hash: oh });
+        if (!res || res.ok === false) {
+          const err = sanitizeDiagnosticText((res && res.error) || "rendezvous-accept-rejected");
+          entry.lastError = err;
+          $("dm-action-status").textContent = `2-phase accept failed: ${err}`;
+          recordDiagnoseEvent({ reason: "rendezvous-accept-failed", error: err });
+          renderDeliveryDiagnosticsDrawer();
+          renderPendingOffers();
+        } else {
+          pendingRendezvousHeaders.delete(oh);
+          $("dm-action-status").textContent = "2-phase rendezvous accepted — awaiting reveal";
+          await refreshSidebar();
+          renderPendingOffers();
+        }
+      } catch (e) {
+        const err = sanitizeDiagnosticText((e && e.message) || String(e));
+        entry.lastError = err;
+        $("dm-action-status").textContent = `2-phase accept error: ${err}`;
+        recordDiagnoseEvent({ reason: "rendezvous-accept-error", error: err });
+        renderDeliveryDiagnosticsDrawer();
+        renderPendingOffers();
+      }
+    });
+  });
+
+  box.querySelectorAll(".btn-accept-p2p-offer").forEach(btn => {
+    btn.addEventListener("click", () => acceptP2pUpgrade(btn.dataset.sid));
   });
 }
 
@@ -2572,12 +3193,41 @@ $("btn-rolodex-put").addEventListener("click", async () => {
 async function subscribeSubnet(subRaw, opts = {}) {
   const sub = String(subRaw || "").trim();
   if (!sub) return;
+  const curSub = activeNodeSubnet || getEffectiveActiveSubnet();
+  const crossNet = isCrossNetworkSubnet(sub, curSub);
+  if (crossNet && opts.explicitSwitch && !opts.confirmed && typeof window.confirm === "function") {
+    const ok = window.confirm(
+      `Switching from #${curSub} to #${sub} crosses networks and may change identity/keybox context. Continue?`
+    );
+    if (!ok) return;
+  }
   saveCustomSubnet(sub);
-  const allSubs = mergedSubnetsList([]);
+  const allSubs = mergedSubnetsList([...lastKnownSubnets, sub]);
   if (node && typeof node.exec === "function") {
     try {
-      await node.exec("subscribe-subnets", { subnets: allSubs.join(",") });
-    } catch (_) {}
+      const res = await node.exec("subscribe-subnets", { subnets: allSubs.join(",") });
+      if (res && res.ok === false) {
+        const err = sanitizeDiagnosticText(res.error || "subscribe-rejected");
+        recordSubnetMismatch({
+          kind: "subscribe",
+          event_subnet: sub,
+          node_subnet: curSub,
+          error: err
+        }, curSub);
+        if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribe failed (#${sub}): ${err}`;
+        return;
+      }
+    } catch (e) {
+      const err = sanitizeDiagnosticText((e && e.message) || String(e));
+      recordSubnetMismatch({
+        kind: "subscribe",
+        event_subnet: sub,
+        node_subnet: curSub,
+        error: err
+      }, curSub);
+      if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribe error (#${sub}): ${err}`;
+      return;
+    }
   }
   if (opts.explicitSwitch && node && typeof node.reconnect === "function") {
     try {
@@ -2586,14 +3236,50 @@ async function subscribeSubnet(subRaw, opts = {}) {
         relayUrls: DEFAULT_RELAY_URLS,
         ...(opts.resetNetworkState ? { resetNetworkState: true } : {})
       });
-    } catch (_) {}
+    } catch (e) {
+      const err = sanitizeDiagnosticText((e && e.message) || String(e));
+      recordDiagnoseEvent({ reason: "subnet-switch-reconnect-error", error: err });
+      renderDeliveryDiagnosticsDrawer();
+    }
   }
+  selectedOfferSubnet = sub;
   activeTarget = { kind: "subnet", id: sub };
-  $("channel-header").textContent = `Subnet Broadcast: #${sub}`;
+  updateChannelHeader();
+  renderSubnetSwitcher(allSubs);
   if ($("subnet-subscribe-input")) $("subnet-subscribe-input").value = "";
-  if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribed: #${sub}`;
+  if ($("subnet-action-status")) $("subnet-action-status").textContent = `Subscribed & active: #${sub}`;
   await refreshSidebar();
   renderMessages();
+}
+
+if ($("active-subnet-select")) {
+  $("active-subnet-select").addEventListener("change", async (e) => {
+    const nextSub = String(e.target.value || "").trim();
+    if (!nextSub) return;
+    const curSub = activeNodeSubnet || getEffectiveActiveSubnet();
+    const isSub = lastNodeSubscribedSubnets.size === 0 || lastNodeSubscribedSubnets.has(nextSub);
+    const crossNet = isCrossNetworkSubnet(nextSub, curSub);
+    if (!isSub || crossNet) {
+      if (crossNet && typeof window.confirm === "function") {
+        const ok = window.confirm(
+          `Switching from #${curSub} to #${nextSub} crosses networks and may change identity/keybox context. Continue?`
+        );
+        if (!ok) {
+          renderSubnetSwitcher(lastKnownSubnets);
+          return;
+        }
+      }
+      await subscribeSubnet(nextSub, { explicitSwitch: crossNet, resetNetworkState: crossNet, confirmed: true });
+      return;
+    }
+    selectedOfferSubnet = nextSub;
+    if (activeTarget.kind === "subnet") {
+      activeTarget = { kind: "subnet", id: nextSub };
+    }
+    updateChannelHeader();
+    renderMessages();
+    await refreshSidebar();
+  });
 }
 
 if ($("btn-subscribe-subnet")) {

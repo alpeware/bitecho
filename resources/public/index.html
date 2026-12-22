@@ -173,6 +173,65 @@
     gap: 10px;
     flex-wrap: wrap;
   }
+  .subnet-mismatch-banner {
+    display: none;
+    border: 1px solid rgba(245, 158, 11, 0.75);
+    background: rgba(180, 83, 9, 0.18);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 0.79rem;
+    gap: 8px;
+    flex-direction: column;
+  }
+  .subnet-mismatch-banner.open { display: flex; }
+  .subnet-mismatch-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .subnet-switcher-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.76rem;
+    color: var(--muted);
+  }
+  .subnet-switcher-wrap select {
+    font-size: 0.74rem;
+    padding: 3px 7px;
+    max-width: 240px;
+  }
+  .offer-mode-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.72rem;
+    color: var(--muted);
+    margin-bottom: 6px;
+    cursor: pointer;
+  }
+  .dm-session-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .dm-session-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .p2p-leg-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 0.68rem;
+    color: var(--muted);
+  }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   select, button, input {
     background: var(--panel-2);
@@ -406,6 +465,9 @@
         <input id="dm-target-input" placeholder="Petname (axiom, nexus) or pubkey" style="flex:1;font-size:0.75rem;padding:5px 7px;" />
         <button id="btn-open-dm" class="primary" style="font-size:0.74rem;padding:5px 8px;">Open DM</button>
       </div>
+      <label class="offer-mode-row" title="Default is 1-phase signed offer (instant). Enable for 2-phase metadata-hiding rendezvous offer.">
+        <input id="chk-dm-two-phase" type="checkbox" /> 2-phase privacy offer (rendezvous)
+      </label>
       <div id="dm-action-status" style="font-size:0.72rem;color:var(--muted);margin-bottom:6px;"></div>
       <div id="pending-offers-list" style="margin-bottom:6px;"></div>
       <div id="session-list"></div>
@@ -448,10 +510,17 @@
 
   <section class="chat-pane">
     <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.82rem;color:var(--muted);flex-wrap:wrap;gap:6px;">
-      <span id="channel-header">Select a subnet or DM session</span>
+      <span style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span id="channel-header">Select a subnet or DM session</span>
+        <span id="subnet-switcher-wrap" class="subnet-switcher-wrap">
+          <label for="active-subnet-select">Subnet:</label>
+          <select id="active-subnet-select" aria-label="Active outbound subnet"></select>
+        </span>
+      </span>
       <span id="tts-status">TTS ready</span>
     </div>
     <div id="rekey-banner" class="rekey-banner" role="alert" aria-live="assertive"></div>
+    <div id="subnet-mismatch-banner" class="subnet-mismatch-banner" role="alert" aria-live="polite"></div>
     <div id="messages" class="messages"></div>
 
     <div class="voice-bar">
@@ -476,6 +545,6 @@
   </section>
 </div>
 
-<script type="module" src="./chat.js" integrity="sha384-sVrUXrYNvnDMJls+t4IaROVvap+P7fNYFVE9jPw/Y+k6wlGZo0Rr/yJ50hvtx2yQ" crossorigin="anonymous"></script>
+<script type="module" src="./chat.js" integrity="sha384-1fCp0aoQedRHEL232JonDTPxMvwbx56f1x5lxqCRj79/n156FUen4C5/YcoEZ4cf" crossorigin="anonymous"></script>
 </body>
 </html>
