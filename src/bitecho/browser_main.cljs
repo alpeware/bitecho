@@ -216,7 +216,7 @@
     (seq? x) (mapv redact-for-js x)
     :else x))
 
-(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! browser-synced-epoch browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async browser-read-auth-fetch-async!)
+(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! stop-browser-auto-sync! browser-synced-epoch browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async browser-read-auth-fetch-async!)
 
 (defn- prune-ghost-sessions
   "Removes restored sessions whose ephemeral/session keys (:tx-key, :ephemeral-priv)
@@ -1884,6 +1884,7 @@
                                                     :peer-pk peer-pk
                                                     :session-id (or (:p2p-session-id env) (:session-id entry))
                                                     :generation (long (or (:generation entry) 1))
+                                                    :expects-ack? (browser/p2p-tx-expects-ack? env)
                                                     :now-ms (.now js/Date)})
               {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil})
             (let [mesh-res (send-to-all-channels! node-atom env)]
@@ -2450,10 +2451,13 @@
                                  (assoc :key-epoch (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch")))
                                  (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))
                                  (assoc :suite-id (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))))))
-        (doseq [ev (:stdout-events res)]
-          (when (and (= "peer-rpc-exec-request" (get ev "event"))
-                     (= "sci-eval" (get ev "op")))
-            (handle-peer-rpc-sci-request! ev)))
+        (let [now-ms (.now js/Date)]
+          (doseq [ev (:stdout-events res)]
+            (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
+              (emit-browser-event! node-atom ui-ev))
+            (when (and (= "peer-rpc-exec-request" (get ev "event"))
+                       (= "sci-eval" (get ev "op")))
+              (handle-peer-rpc-sci-request! ev))))
         (browser/persist-state!
          (-> (browser/sanitize-state-for-persistence @node-atom)
              (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate)))
@@ -2488,20 +2492,58 @@
   (clear-interval! (:redial-timer @browser-runtime-atom))
   (swap! browser-runtime-atom assoc :keepalive-timers {} :redial-timer nil))
 
+(defn- close-all-mesh-peer-transports!
+  "Wave 13A single-authority mesh teardown: bumps generation and closes BOTH DataChannels
+   and RTCPeerConnections for every peer tracked in `[:mesh-conns :peers]` plus `:active-channels`."
+  [na cause]
+  (when (and na @na)
+    (let [now-ms (.now js/Date)
+          plan (browser/plan-mesh-disconnect-events (:mesh-conns @na) cause now-ms)]
+      (doseq [{:keys [peer-id event]} plan]
+        (dispatch-mesh-peer-event!
+         na
+         peer-id
+         event
+         (fn [eff]
+           (case (:type eff)
+             :close-node (browser/close-webrtc-handles! (:channel eff) nil)
+             :close-transport (browser/close-webrtc-handles! (:channel eff) (:transport eff))
+             nil))))
+      (close-active-channels! na))))
+
+(defn- teardown-all-mesh-and-p2p!
+  "Wave 13A unified teardown for `disconnect-mesh`, `stop-node`, `connect-mesh`, and
+   `reconnect-browser-node!`: clears all timers, tears down all P2P RTCPeerConnections,
+   closes all mesh RTCPeerConnections + RTCDataChannels, and cancels redials."
+  [na cause]
+  (stop-browser-auto-sync! na)
+  (clear-mesh-timers!)
+  (when (and na @na)
+    (let [now-ms (.now js/Date)]
+      (clear-interval! (:relay-poll-timer @na))
+      (when (:redial-state @na)
+        (swap! na update :redial-state
+               #(first (browser/transition-redial % {:type :disconnect-all :now-ms now-ms}))))
+      (apply-p2p-liveness-event! na {:type :reconnect-teardown :now-ms now-ms})
+      (close-all-mesh-peer-transports! na cause))))
+
 (defn- dispatch-redial-event!
   [node-atom ev dial-validator-fn]
   (let [effs-box (volatile! [])]
     (swap! node-atom
            (fn [st]
              (let [r0 (or (:redial-state st)
-                          (browser/initial-redial-state {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}))
+                          (browser/initial-redial-state
+                           {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                            :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms}))
                    [r1 effs] (browser/transition-redial r0 ev)]
                (vreset! effs-box effs)
                (assoc st :redial-state r1))))
     (doseq [eff @effs-box]
       (case (:type eff)
         :start-dial
-        (when-let [ncfg (get default-bootstrap-nodes (keyword (:peer-id eff)))]
+        (when-let [ncfg (or (get-in @node-atom [:light-state :bootstrap :nodes (keyword (:peer-id eff))])
+                            (get default-bootstrap-nodes (keyword (:peer-id eff))))]
           (when dial-validator-fn
             (dial-validator-fn (:peer-id eff) ncfg)))
 
@@ -2629,12 +2671,16 @@
        (let [node-atom (or @active-node-atom (init-node nil))
              _opts-map opts-map
              _ (clear-mesh-timers!)
-             _ (close-active-channels! node-atom)
+             _ (close-all-mesh-peer-transports! node-atom "connect-mesh-reset")
              _ (swap! node-atom (fn [curr]
                                   (-> curr
                                       (assoc :active-channels {}
                                              :user-disconnected? false
-                                             :redial-state (browser/initial-redial-state {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}))
+                                             :redial-state (browser/initial-redial-state
+                                                            {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                                                             :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms
+                                                             :max-concurrent 2
+                                                             :max-attempts 6}))
                                       (assoc-in [:conn :phase] :dialing))))
              _ (start-browser-auto-sync! node-atom)
              _ (when-not (:relay-poll-timer @node-atom)
@@ -2668,7 +2714,7 @@
                                 dial-validator!)
                                (notify-ui-listeners!))
                    :on-diagnose (fn [diag-eff]
-                                  (when (contains? #{:ice-disconnected :ice-failed :ice-closed :dial-failed} (:kind diag-eff))
+                                  (when (contains? #{:ice-disconnected :ice-failed :ice-closed :connection-failed :connection-closed :dial-failed} (:kind diag-eff))
                                     (dispatch-redial-event!
                                      node-atom
                                      {:type (if (= :dial-failed (:kind diag-eff)) :dial-failed :peer-down)
@@ -2680,11 +2726,18 @@
                    :on-deliver-message (fn [env]
                                          (handle-inbound-wire-envelope! node-atom env))})))
              relay-origin (default-relay-origin)]
-       ;; Dial all 6 validators (node1..ns3) through single-authority mesh-conns for 4-of-6 BFT quorum
-         (let [eff-nodes (or (:nodes target-desc) default-bootstrap-nodes)]
+       ;; Dial all 6 validators (node1..ns3) through single-authority redial & mesh-conns
+       ;; so single-in-flight dial cap applies to initial dials as well as redials (Wave 13A)
+         (let [eff-nodes (or (:nodes target-desc) default-bootstrap-nodes)
+               now-ms (.now js/Date)]
            (doseq [nid [:node1 :node2 :node3 :ns1 :ns2 :ns3]]
-             (when-let [ncfg (get eff-nodes nid)]
-               (dial-validator! (name nid) ncfg))))
+             (when (get eff-nodes nid)
+               (dispatch-redial-event!
+                node-atom
+                {:type :dial-started :peer-id (name nid) :now-ms now-ms}
+                (fn [pid _default-cfg]
+                  (when-let [ncfg (or (get eff-nodes (keyword pid)) _default-cfg)]
+                    (dial-validator! pid ncfg)))))))
        ;; Bounded auto-redial tick + HTTPS relay fallback when 0/6 mesh peers are open (BIP-020 Catch 2 & 3)
          (swap! browser-runtime-atom assoc :redial-timer
                 (js/setInterval
@@ -3835,6 +3888,10 @@
                          (assoc :sessions (:sessions new-st)))))
          (when-let [close-info (:p2p-close-peer cmd-res)]
            (close-browser-p2p-peer! na close-info))
+         (let [now-ms (.now js/Date)]
+           (doseq [ev (:stdout-events cmd-res)]
+             (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
+               (emit-browser-event! na ui-ev))))
          (browser/persist-state! (browser/sanitize-state-for-persistence @na))
          (notify-ui-listeners!)
          (clj->js (cond-> {:ok cmd-ok?
@@ -4658,40 +4715,17 @@
       nil)))
 
 (defn disconnect-mesh
-  "Disconnects active WebRTC DataChannels, redial/keepalive timers, auto-sync, and relay
-   polling WITHOUT clearing the unlocked identity or persisted light-state so the user can
-   cleanly toggle Disconnect Node <-> Connect Node.
-   Routes per-peer close through Rule 4 `dispatch-mesh-peer-event!` (bumping generation
-   and executing `:close-node`/`:close-transport` effects) so late/in-flight dialing
-   callbacks are dropped as stale (`gen < current`)."
+  "Disconnects active WebRTC DataChannels, RTCPeerConnections, P2P channels, redial/keepalive
+   timers, auto-sync, and relay polling WITHOUT clearing the unlocked identity or persisted
+   light-state so the user can cleanly toggle Disconnect Node <-> Connect Node (Wave 13A)."
   [& [node-atom]]
   (let [na (or node-atom @active-node-atom)]
-    (stop-browser-auto-sync! na)
-    (clear-mesh-timers!)
+    (teardown-all-mesh-and-p2p! na "user-disconnect")
     (when (and na @na)
-      (clear-interval! (:relay-poll-timer @na))
-      (close-active-channels! na)
-      (let [peers-snap (get-in @na [:mesh-conns :peers])]
-        (doseq [[pid pconn] peers-snap]
-          (let [next-gen (inc (long (or (:generation pconn) 0)))]
-            (dispatch-mesh-peer-event!
-             na
-             pid
-             {:type :close :generation next-gen :reason "user-disconnect"}
-             (fn [eff]
-               (case (:type eff)
-                 :close-node
-                 (when-let [ch (:channel eff)]
-                   (try (.close ch) (catch :default _ nil)))
-                 :close-transport
-                 (when-let [tr (:transport eff)]
-                   (try (.close tr) (catch :default _ nil)))
-                 nil))))))
       (swap! na (fn [curr]
                   (-> curr
                       (assoc :active-channels {}
                              :user-disconnected? true
-                             :redial-state nil
                              :relay-poll-timer nil
                              :relay-fallback-active? false)
                       (assoc-in [:conn :phase] :closed))))
@@ -4699,17 +4733,13 @@
       #js {:ok true :disconnected true})))
 
 (defn stop-node
-  "Stops active browser node, closing all WebRTC data channels, stopping auto-sync timers, and clearing state (Priority 4)."
+  "Stops active browser node, closing ALL WebRTC DataChannels and RTCPeerConnections (mesh + P2P),
+   cancelling all timers, releasing tab lock, and clearing state (Wave 13A)."
   [& [node-atom]]
   (let [na (or node-atom @active-node-atom)]
-    (stop-browser-auto-sync! na)
+    (teardown-all-mesh-and-p2p! na "stop-node")
     (release-browser-tab-lock! na)
     (when (and na @na)
-      (clear-interval! (:relay-poll-timer @na))
-      (let [channels (:active-channels @na)]
-        (doseq [[_id dc] channels]
-          (when dc
-            (try (.close dc) (catch :default _ nil)))))
       (reset! na nil)
       (when (= na @active-node-atom)
         (reset! active-node-atom nil))
@@ -8075,15 +8105,12 @@
                                   (clj->js {"ok" false "error" "backup-restore-failed" "detail" msg}))))))))))))))
 
 (defn- reconnect-browser-node!
-  "BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Tears down stale P2P datachannels and mesh channels
-   cleanly (bumping generations via `:reconnect-teardown`) before re-dialing the mesh."
+  "Wave 13A: Tears down ALL active direct P2P and mesh RTCPeerConnections + RTCDataChannels
+   + timers cleanly (bumping generations) before re-dialing the mesh."
   [opts]
   (when-let [na @active-node-atom]
-    (apply-p2p-liveness-event! na {:type :reconnect-teardown :now-ms (.now js/Date)})
-    (doseq [[_ ^js ch] (:active-channels @na)]
-      (when ch
-        (try (.close ch) (catch :default _ nil))))
-    (swap! na assoc :active-channels {}))
+    (teardown-all-mesh-and-p2p! na "reconnect-teardown")
+    (swap! na assoc :active-channels {} :relay-poll-timer nil))
   (js/Promise.resolve (connect-mesh opts)))
 
 (defn build-light-node-api

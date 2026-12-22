@@ -505,7 +505,10 @@
 
 (def valid-browser-event-types
   "Canonical set of `BitechoLightNode.onEvent` event type strings."
-  #{"message-received" "broadcast-received" "status" "diagnose"})
+  #{"message-received" "broadcast-received" "status" "diagnose"
+    "offer-received" "session-updated"
+    "p2p-offer-received" "p2p-connected" "p2p-disconnected"
+    "rendezvous-header-received" "rendezvous-reveal-received"})
 
 (defn normalize-browser-event
   "Pure Sans-IO event normalizer for `BitechoLightNode.onEvent`.
@@ -559,7 +562,27 @@
         msg-id-val (normalize-optional-str (or (:msg-id ev) (:msg_id ev) (:msgId ev) (get ev "msgId") (get ev "msg_id")))
         bseq-val (or (:broadcast-seq ev) (:broadcast_seq ev) (:broadcastSeq ev) (get ev "broadcastSeq") (get ev "broadcast_seq"))
         kepoch-val (or (:key-epoch ev) (:key_epoch ev) (:keyEpoch ev) (get ev "keyEpoch") (get ev "key_epoch"))
-        suite-val (or (:suite-id ev) (:suite_id ev) (:suiteId ev) (get ev "suiteId") (get ev "suite_id"))]
+        suite-val (or (:suite-id ev) (:suite_id ev) (:suiteId ev) (get ev "suiteId") (get ev "suite_id"))
+        peer-val (or (:peer ev) (get ev "peer"))
+        peer-pet-val (normalize-optional-str (or (:peer-petname ev) (:peer_petname ev) (:peerPetname ev)
+                                                 (get ev "peerPetname") (get ev "peer_petname")))
+        transport-val (normalize-optional-str (or (:transport ev) (get ev "transport")))
+        candidates-val (let [c (or (:candidates ev) (get ev "candidates"))]
+                         (when (sequential? c) (vec c)))
+        has-zero-burn? (or (contains? ev :zero-burn) (contains? ev :zero_burn)
+                           (contains? ev "zeroBurn") (contains? ev "zero_burn"))
+        zero-burn-val (when has-zero-burn?
+                        (boolean (or (true? (:zero-burn ev)) (true? (:zero_burn ev))
+                                     (true? (get ev "zeroBurn")) (true? (get ev "zero_burn")))))
+        has-relay-fb? (or (contains? ev :relay-fallback) (contains? ev :relay_fallback)
+                          (contains? ev "relayFallback") (contains? ev "relay_fallback"))
+        relay-fb-val (when has-relay-fb?
+                       (boolean (or (true? (:relay-fallback ev)) (true? (:relay_fallback ev))
+                                    (true? (get ev "relayFallback")) (true? (get ev "relay_fallback")))))
+        offer-hash-val (normalize-optional-str (or (:offer-hash ev) (:offer_hash ev) (:offerHash ev)
+                                                   (get ev "offerHash") (get ev "offer_hash")))
+        burn-val (or (:burn ev) (get ev "burn"))
+        topic-val (normalize-optional-str (or (:topic ev) (get ev "topic")))]
     (cond-> {:event-id event-id
              :type type-str
              :session-id (when (some? session-id) (str session-id))
@@ -579,7 +602,16 @@
       (some? msg-id-val) (assoc :msg-id msg-id-val)
       (some? bseq-val) (assoc :broadcast-seq (long bseq-val))
       (some? kepoch-val) (assoc :key-epoch (long kepoch-val))
-      (some? suite-val) (assoc :suite-id (if (keyword? suite-val) (name suite-val) (str suite-val))))))
+      (some? suite-val) (assoc :suite-id (if (keyword? suite-val) (name suite-val) (str suite-val)))
+      (some? peer-val) (assoc :peer (str peer-val))
+      (some? peer-pet-val) (assoc :peer-petname peer-pet-val)
+      (some? transport-val) (assoc :transport transport-val)
+      (some? candidates-val) (assoc :candidates candidates-val)
+      (some? zero-burn-val) (assoc :zero-burn zero-burn-val)
+      (some? relay-fb-val) (assoc :relay-fallback relay-fb-val)
+      (some? offer-hash-val) (assoc :offer-hash offer-hash-val)
+      (some? burn-val) (assoc :burn (long burn-val))
+      (some? topic-val) (assoc :topic topic-val))))
 
 (defn event->js-map
   "Converts a normalized browser event map into a Closure `:advanced`-safe string-keyed
@@ -604,7 +636,16 @@
     (some? (:msg-id ev)) (assoc "msgId" (:msg-id ev))
     (some? (:broadcast-seq ev)) (assoc "broadcastSeq" (:broadcast-seq ev))
     (some? (:key-epoch ev)) (assoc "keyEpoch" (:key-epoch ev))
-    (some? (:suite-id ev)) (assoc "suiteId" (:suite-id ev))))
+    (some? (:suite-id ev)) (assoc "suiteId" (:suite-id ev))
+    (some? (:peer ev)) (assoc "peer" (:peer ev))
+    (some? (:peer-petname ev)) (assoc "peerPetname" (:peer-petname ev))
+    (some? (:transport ev)) (assoc "transport" (:transport ev))
+    (some? (:candidates ev)) (assoc "candidates" (:candidates ev))
+    (some? (:zero-burn ev)) (assoc "zeroBurn" (:zero-burn ev))
+    (some? (:relay-fallback ev)) (assoc "relayFallback" (:relay-fallback ev))
+    (some? (:offer-hash ev)) (assoc "offerHash" (:offer-hash ev))
+    (some? (:burn ev)) (assoc "burn" (:burn ev))
+    (some? (:topic ev)) (assoc "topic" (:topic ev))))
 
 ;; =============================================================================
 ;; 6. Multi-Line UTF-8 Safe Messaging & Broadcast Arg Normalization (D40.4)
