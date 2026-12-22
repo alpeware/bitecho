@@ -2250,20 +2250,24 @@
                      (send-text! res 404 "Not Found\n" method))))))))))))
 
 (defn- eval-http-defense!
-  "Evaluates unauthenticated HTTP ingress defense against `:defense-state` in `runtime-metrics-atom`."
+  "Evaluates unauthenticated HTTP ingress defense against `:defense-state` in `runtime-metrics-atom`
+   and logs any returned Rule 5 `:diagnose` effects outside the state transition."
   [remote-ip route now-ms]
-  (let [dec-box (volatile! nil)]
+  (let [res-box (volatile! [nil []])]
     (swap! runtime-metrics-atom update :defense-state
            (fn [dst]
-             (let [[def-st def-dec _] (defense/evaluate-request
-                                       dst {:source-id remote-ip
-                                            :traffic-class :unauthenticated-ingress
-                                            :authenticated? false
-                                            :route route
-                                            :now-ms now-ms})]
-               (vreset! dec-box (:action def-dec))
+             (let [[def-st def-dec def-effs] (defense/evaluate-request
+                                              dst {:source-id remote-ip
+                                                   :traffic-class :unauthenticated-ingress
+                                                   :authenticated? false
+                                                   :route route
+                                                   :now-ms now-ms})]
+               (vreset! res-box [(:action def-dec) (vec (or def-effs []))])
                def-st)))
-    @dec-box))
+    (let [[act effs] @res-box]
+      (doseq [eff effs]
+        (log-diagnostic! eff))
+      act)))
 
 (defn- check-artifact-http-pressure!
   [_rt method replicated? now-ms]
@@ -6000,27 +6004,39 @@
                                     chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
                                     rpc-req? (= (:type unwrapped) :rpc-req)
                                     ephemeral-rpc? (or query-only? chunk-req? rpc-req?)]
-                                (when (and sender (core-mesh/anon-conn-key? @conn-key))
-                                  (let [anon-k @conn-key
-                                        auth-now-ms (.now js/Date)]
-                                    (swap! runtime-metrics-atom
-                                           (fn [m]
-                                             (let [sh (get-in m [:anon-source-hashes anon-k])
-                                                   m1 (update m :anon-source-hashes dissoc anon-k)]
-                                               (if (string? sh)
-                                                 (update m1 :defense-state
-                                                         defense/record-dtls-auth-verified
-                                                         {:source-hash sh :now-ms auth-now-ms})
-                                                 m1))))))
+                                (when (and sender ephemeral-rpc? (core-mesh/anon-conn-key? @conn-key))
+                                  ;; One-shot verified ephemeral queries never earn shared-NAT DTLS auth credit,
+                                  ;; and clearing the ephemeral anon hash prevents false idle-reap strikes before close.
+                                  (swap! runtime-metrics-atom update :anon-source-hashes dissoc @conn-key))
                                 (when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))
-                                  (let [old-key @conn-key]
+                                  (let [old-key @conn-key
+                                        credit-established-auth!
+                                        (fn [anon-k]
+                                          (let [auth-now-ms (.now js/Date)
+                                                auth-effs-box (volatile! [])]
+                                            (swap! runtime-metrics-atom
+                                                   (fn [m]
+                                                     (let [sh (get-in m [:anon-source-hashes anon-k])
+                                                           m1 (update m :anon-source-hashes dissoc anon-k)]
+                                                       (if (string? sh)
+                                                         (let [[dst' _ effs] (defense/record-dtls-auth-verified-with-effects
+                                                                              (:defense-state m1)
+                                                                              {:source-hash sh :now-ms auth-now-ms})]
+                                                           (vreset! auth-effs-box (vec (or effs [])))
+                                                           (assoc m1 :defense-state dst'))
+                                                         m1))))
+                                            (doseq [eff @auth-effs-box]
+                                              (log-diagnostic! eff))))]
                                     (if agent-conns
                                       (let [rebound (apply-agent-sender-rebind! agent-conns old-key sender cid (.now js/Date))]
                                         (when (= agent-node (:node rebound))
+                                          (credit-established-auth! old-key)
                                           (reset! conn-key sender)
                                           (reset! node-gen (long (or (:generation rebound) @node-gen)))
                                           (replay-cached-gossip-to-agent! state-atom agent-conns sender)))
-                                      (reset! conn-key sender))))
+                                      (do
+                                        (credit-established-auth! old-key)
+                                        (reset! conn-key sender)))))
                                 (let [evt-type (:type unwrapped)
                                       updated (when (and agent-conns
                                                          (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))

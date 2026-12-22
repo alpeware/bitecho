@@ -43,6 +43,7 @@
    :refill-per-sec 10
    :dtls-connect-bucket-capacity 8
    :dtls-connect-refill-per-sec 0.25
+   :dtls-auth-credit-cap-per-window 4
    :bytes-bucket-capacity 524288
    :bytes-refill-per-sec 131072
    :max-frame-bytes-unanchored 16384
@@ -115,6 +116,7 @@
                  :pre-auth-rejected 0
                  :pressure-transitions 0
                  :dtls-auth-verified 0
+                 :dtls-auth-credit-capped 0
                  :dtls-unauth-idle-reap-strikes 0
                  :strikes-by-class {}}
       :diagnostics {}})))
@@ -208,12 +210,106 @@
   [st diag-k]
   (update st :diagnostics (fn [m] (assoc (or m {}) diag-k (inc (long (get m diag-k 0)))))))
 
+(defn- dtls-tracked-entry?
+  "Returns true iff a `:sources` entry was created or updated by DTLS ingress."
+  [v]
+  (some? (:dtls-connect-tokens v)))
+
+(defn- entry-fresh-or-banned?
+  "Returns true iff `v` is actively banned (`ban-until-ms > now-ms`) OR fresh within `win-ms`."
+  [v now-ms win-ms]
+  (let [ban-u (long (or (:ban-until-ms v) 0))
+        last-ts (max (long (or (:last-refill-ms v) 0))
+                     (long (or (:dtls-connect-last-refill-ms v) 0)))]
+    (or (> ban-u now-ms)
+        (< (- now-ms last-ts) win-ms))))
+
+(defn- normalize-source-lanes
+  "Normalizes separated unauth-DTLS vs signed/frame-abuse strike/ban lanes with clean
+   ban-expiry and window-expiry decay (Wave 14B: Lumen 519 L1 + Prism 183 L1).
+   Legacy entries without explicit lane keys default conservatively to the signed/frame-abuse
+   lane so shared-NAT auth credit never clears legacy abuse state."
+  [src now-ms win-ms]
+  (let [has-lanes? (or (contains? src :abuse-strikes)
+                       (contains? src :dtls-unauth-strikes)
+                       (contains? src :abuse-ban-until-ms)
+                       (contains? src :dtls-unauth-ban-until-ms))
+        raw-abuse-ban (long (if has-lanes? (or (:abuse-ban-until-ms src) 0) (or (:ban-until-ms src) 0)))
+        raw-dtls-ban (long (if has-lanes? (or (:dtls-unauth-ban-until-ms src) 0) 0))
+        raw-abuse-strikes (long (if has-lanes? (or (:abuse-strikes src) 0) (or (:strikes src) 0)))
+        raw-dtls-strikes (long (if has-lanes? (or (:dtls-unauth-strikes src) 0) 0))
+        abuse-win-start (long (or (:abuse-window-start-ms src) (:window-start-ms src) now-ms))
+        dtls-win-start (long (or (:dtls-unauth-window-start-ms src) (:window-start-ms src) now-ms))
+        abuse-ban-expired? (and (pos? raw-abuse-ban) (<= raw-abuse-ban now-ms))
+        dtls-ban-expired? (and (pos? raw-dtls-ban) (<= raw-dtls-ban now-ms))
+        abuse-ban (if abuse-ban-expired? 0 raw-abuse-ban)
+        dtls-ban (if dtls-ban-expired? 0 raw-dtls-ban)
+        abuse-win-expired? (or abuse-ban-expired?
+                               (and (<= abuse-ban now-ms) (>= (- now-ms abuse-win-start) win-ms)))
+        dtls-win-expired? (or dtls-ban-expired?
+                              (and (<= dtls-ban now-ms) (>= (- now-ms dtls-win-start) win-ms)))
+        abuse-strikes (if abuse-win-expired? 0 raw-abuse-strikes)
+        dtls-strikes (if dtls-win-expired? 0 raw-dtls-strikes)
+        eff-abuse-win (if abuse-win-expired? now-ms abuse-win-start)
+        eff-dtls-win (if dtls-win-expired? now-ms dtls-win-start)]
+    {:abuse-strikes abuse-strikes
+     :abuse-ban-until-ms abuse-ban
+     :abuse-window-start-ms eff-abuse-win
+     :dtls-unauth-strikes dtls-strikes
+     :dtls-unauth-ban-until-ms dtls-ban
+     :dtls-unauth-window-start-ms eff-dtls-win
+     :strikes (+ abuse-strikes dtls-strikes)
+     :ban-until-ms (max abuse-ban dtls-ban)
+     :any-ban-expired? (or abuse-ban-expired? dtls-ban-expired?)}))
+
 (defn- put-source-fail-closed-fresh
-  "Wave 13B (`Axiom 2961`): Bounded source insertion for DTLS ingress that NEVER evicts
-   fresh active entries (within `:window-ms`) or actively banned entries.
+  "Wave 13B (`Axiom 2961`) + Wave 14B (`Axiom 2963 L1/L2`): Bounded source insertion that NEVER
+   evicts fresh active entries (within `:window-ms`) or actively banned entries.
    - If `bucket-key` is already tracked or `(< (count sources) max-src)`: inserts cleanly.
    - If at cap: evicts oldest STALE (`idle >= window-ms`) non-banned entry if one exists;
-     otherwise fails closed (`admitted? false`) with counted `:dtls-source-table-full`."
+     otherwise fails closed (`admitted? false`) with counted `full-reason` diagnostic."
+  ([defense-state bucket-key entry now-ms]
+   (put-source-fail-closed-fresh defense-state bucket-key entry now-ms :dtls-source-table-full))
+  ([defense-state bucket-key entry now-ms full-reason]
+   (let [sources (or (:sources defense-state) {})
+         policy (:policy defense-state default-defense-policy)
+         max-src (max 1 (long (:max-tracked-sources policy 4096)))
+         win-ms (max 1 (long (:window-ms policy 60000)))]
+     (if (or (contains? sources bucket-key)
+             (< (count sources) max-src))
+       [(assoc-in defense-state [:sources bucket-key] entry) nil true]
+       (let [stale-non-banned (filter (fn [[_ v]] (not (entry-fresh-or-banned? v now-ms win-ms)))
+                                      sources)]
+         (if (seq stale-non-banned)
+           (let [evict-k (first (min-entry-by
+                                 (fn [[k v]] [(max (long (or (:last-refill-ms v) 0))
+                                                   (long (or (:dtls-connect-last-refill-ms v) 0)))
+                                              (pr-str k)])
+                                 stale-non-banned))
+                 st' (-> defense-state
+                         (update :sources dissoc evict-k)
+                         (assoc-in [:sources bucket-key] entry)
+                         (update-in [:counters :source-table-evicted] (fnil inc 0))
+                         (bump-defense-diag :defense-source-table-evicted))
+                 diag {:effect :diagnose
+                       :type :diagnose
+                       :reason :defense-source-table-evicted
+                       :max-tracked-sources max-src}]
+             [st' diag true])
+           (let [st' (-> defense-state
+                         (update-in [:counters :dropped] (fnil inc 0))
+                         (bump-defense-diag full-reason))
+                 diag {:effect :diagnose
+                       :type :diagnose
+                       :reason full-reason
+                       :max-tracked-sources max-src}]
+             [st' diag false])))))))
+
+(defn- put-source-bounded
+  "Inserts `bucket-key -> entry` into `:sources`, enforcing `<= :max-tracked-sources`,
+   protecting fresh (`< window-ms`) and live-banned DTLS-tracked entries from cross-path
+   eviction (Wave 14B `Axiom 2963 L1` + `d61` F2 addendum), and emitting a counted
+   `:defense-source-table-evicted` or fail-closed `:defense-source-table-full` diagnostic."
   [defense-state bucket-key entry now-ms]
   (let [sources (or (:sources defense-state) {})
         policy (:policy defense-state default-defense-policy)
@@ -222,19 +318,13 @@
     (if (or (contains? sources bucket-key)
             (< (count sources) max-src))
       [(assoc-in defense-state [:sources bucket-key] entry) nil true]
-      (let [stale-non-banned (filter (fn [[_ v]]
-                                       (let [ban-u (long (or (:ban-until-ms v) 0))
-                                             last-ts (max (long (or (:last-refill-ms v) 0))
-                                                          (long (or (:dtls-connect-last-refill-ms v) 0)))]
-                                         (and (<= ban-u now-ms)
-                                              (>= (- now-ms last-ts) win-ms))))
-                                     sources)]
-        (if (seq stale-non-banned)
-          (let [evict-k (first (min-entry-by
-                                (fn [[k v]] [(max (long (or (:last-refill-ms v) 0))
-                                                  (long (or (:dtls-connect-last-refill-ms v) 0)))
-                                             (pr-str k)])
-                                stale-non-banned))
+      (let [evictable (into {}
+                            (remove (fn [[_ v]]
+                                      (and (dtls-tracked-entry? v)
+                                           (entry-fresh-or-banned? v now-ms win-ms)))
+                                    sources))]
+        (if (seq evictable)
+          (let [evict-k (evict-one-source evictable now-ms)
                 st' (-> defense-state
                         (update :sources dissoc evict-k)
                         (assoc-in [:sources bucket-key] entry)
@@ -247,33 +337,12 @@
             [st' diag true])
           (let [st' (-> defense-state
                         (update-in [:counters :dropped] (fnil inc 0))
-                        (bump-defense-diag :dtls-source-table-full))
+                        (bump-defense-diag :defense-source-table-full))
                 diag {:effect :diagnose
                       :type :diagnose
-                      :reason :dtls-source-table-full
+                      :reason :defense-source-table-full
                       :max-tracked-sources max-src}]
             [st' diag false]))))))
-
-(defn- put-source-bounded
-  "Inserts `bucket-key -> entry` into `:sources`, enforcing `<= :max-tracked-sources`
-   and emitting a counted `:defense-source-table-evicted` diagnostic on eviction."
-  [defense-state bucket-key entry now-ms]
-  (let [sources (or (:sources defense-state) {})
-        max-src (max 1 (long (get-in defense-state [:policy :max-tracked-sources] 4096)))]
-    (if (or (contains? sources bucket-key)
-            (< (count sources) max-src))
-      [(assoc-in defense-state [:sources bucket-key] entry) nil]
-      (let [evict-k (evict-one-source sources now-ms)
-            st' (-> defense-state
-                    (update :sources dissoc evict-k)
-                    (assoc-in [:sources bucket-key] entry)
-                    (update-in [:counters :source-table-evicted] (fnil inc 0))
-                    (update-in [:diagnostics :defense-source-table-evicted] (fnil inc 0)))
-            diag {:effect :diagnose
-                  :type :diagnose
-                  :reason :defense-source-table-evicted
-                  :max-tracked-sources max-src}]
-        [st' diag]))))
 
 (defn- maybe-emit-obs-effect
   [st now-ms policy source-hash action decision route]
@@ -336,50 +405,87 @@
             tok-refill (long (:refill-per-sec policy 10))
             byte-cap (long (:bytes-bucket-capacity policy 524288))
             byte-refill (long (:bytes-refill-per-sec policy 131072))
+            win-ms (max 1 (long (:window-ms policy 60000)))
             src0 (get-in defense-state [:sources bucket-key]
                          {:tokens (double tok-cap)
                           :byte-tokens (double byte-cap)
                           :last-refill-ms now-ms
                           :window-start-ms now-ms
+                          :abuse-window-start-ms now-ms
+                          :dtls-unauth-window-start-ms now-ms
+                          :abuse-strikes 0
+                          :dtls-unauth-strikes 0
+                          :abuse-ban-until-ms 0
+                          :dtls-unauth-ban-until-ms 0
                           :strikes 0
                           :ban-until-ms 0})
-            ban-until (long (or (:ban-until-ms src0) 0))
+            lanes (normalize-source-lanes src0 now-ms win-ms)
+            ban-until (:ban-until-ms lanes)
             ban-active? (> ban-until now-ms)
-            ban-expired? (and (pos? ban-until) (<= ban-until now-ms))
-            src1 (if ban-expired?
+            src1 (if (:any-ban-expired? lanes)
                    (assoc src0
-                          :ban-until-ms 0
-                          :strikes 0
+                          :ban-until-ms ban-until
+                          :strikes (:strikes lanes)
+                          :abuse-strikes (:abuse-strikes lanes)
+                          :abuse-ban-until-ms (:abuse-ban-until-ms lanes)
+                          :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                          :dtls-unauth-strikes (:dtls-unauth-strikes lanes)
+                          :dtls-unauth-ban-until-ms (:dtls-unauth-ban-until-ms lanes)
+                          :dtls-unauth-window-start-ms (:dtls-unauth-window-start-ms lanes)
                           :tokens (double tok-cap)
                           :byte-tokens (double byte-cap)
                           :last-refill-ms now-ms
                           :window-start-ms now-ms)
                    src0)]
         (if ban-active?
-          (let [decision {:action :ban
+          (let [explicit-viol (:violation req-event)
+                ban-thresh (long (:ban-threshold policy 10))
+                ban-dur (long (:ban-duration-ms policy 300000))
+                [st-acc eff-strikes eff-ban-until]
+                (if explicit-viol
+                  (let [w (long (get-in policy [:strike-weights explicit-viol] 1))
+                        new-abuse (+ (:abuse-strikes lanes) w)
+                        new-abuse-ban (if (>= new-abuse ban-thresh)
+                                        (max (:abuse-ban-until-ms lanes) (+ now-ms ban-dur))
+                                        (:abuse-ban-until-ms lanes))
+                        new-total (+ new-abuse (:dtls-unauth-strikes lanes))
+                        new-ban (max new-abuse-ban (:dtls-unauth-ban-until-ms lanes))
+                        src-upd (assoc src1
+                                       :abuse-strikes new-abuse
+                                       :abuse-ban-until-ms new-abuse-ban
+                                       :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                                       :dtls-unauth-strikes (:dtls-unauth-strikes lanes)
+                                       :dtls-unauth-ban-until-ms (:dtls-unauth-ban-until-ms lanes)
+                                       :dtls-unauth-window-start-ms (:dtls-unauth-window-start-ms lanes)
+                                       :strikes new-total
+                                       :ban-until-ms new-ban
+                                       :last-refill-ms now-ms)]
+                    [(-> defense-state
+                         (assoc-in [:sources bucket-key] src-upd)
+                         (update-in [:counters :strikes-by-class explicit-viol] (fnil inc 0)))
+                     new-total
+                     new-ban])
+                  [defense-state (:strikes lanes) ban-until])
+                decision {:action :ban
                           :exempt? false
                           :traffic-class effective-class
                           :source-hash source-hash
-                          :strikes (:strikes src1)
-                          :ban-until-ms ban-until
+                          :strikes eff-strikes
+                          :ban-until-ms eff-ban-until
                           :reason :active-ban}
-                st1 (-> defense-state
+                st1 (-> st-acc
                         (update-in [:counters :banned] (fnil inc 0))
-                        (update-in [:diagnostics :defense-ban-enforced] (fnil inc 0)))
+                        (bump-defense-diag :defense-ban-enforced))
                 [st2 obs-eff] (maybe-emit-obs-effect st1 now-ms policy source-hash :ban decision route)
                 diag {:effect :diagnose
                       :type :diagnose
                       :reason :defense-ban-enforced
                       :traffic-class effective-class
                       :source-hash source-hash
-                      :ban-until-ms ban-until}
+                      :ban-until-ms eff-ban-until}
                 effs (cond-> [diag] obs-eff (conj obs-eff))]
             [st2 decision effs])
-          (let [win-ms (long (:window-ms policy 60000))
-                win-expired? (>= (- now-ms (long (or (:window-start-ms src1) now-ms))) win-ms)
-                base-strikes (if win-expired? 0 (long (or (:strikes src1) 0)))
-                win-start (if win-expired? now-ms (long (or (:window-start-ms src1) now-ms)))
-                refilled (refill-tokens src1 now-ms tok-cap tok-refill byte-cap byte-refill)
+          (let [refilled (refill-tokens src1 now-ms tok-cap tok-refill byte-cap byte-refill)
                 has-token? (>= (:tokens refilled) 1.0)
                 has-bytes? (or (zero? byte-len) (>= (:byte-tokens refilled) (double byte-len)))
                 tokens-after (if has-token? (- (:tokens refilled) 1.0) 0.0)
@@ -389,59 +495,82 @@
                 weight (if violation
                          (long (get-in policy [:strike-weights violation] 1))
                          0)
-                new-strikes (+ base-strikes weight)
+                new-abuse-strikes (+ (:abuse-strikes lanes) weight)
+                cur-dtls-strikes (:dtls-unauth-strikes lanes)
+                new-strikes (+ new-abuse-strikes cur-dtls-strikes)
+                ban-thresh (long (:ban-threshold policy 10))
                 action (cond
-                         (>= new-strikes (long (:ban-threshold policy 10))) :ban
+                         (>= new-strikes ban-thresh) :ban
                          (>= new-strikes (long (:drop-threshold policy 6))) :drop
                          (>= new-strikes (long (:throttle-threshold policy 3))) :throttle
                          :else :allow)
-                new-ban-until (if (= action :ban)
-                                (+ now-ms (long (:ban-duration-ms policy 300000)))
-                                0)
-                src2 (cond-> {:tokens tokens-after
-                              :byte-tokens bytes-after
-                              :last-refill-ms now-ms
-                              :window-start-ms win-start
+                ban-dur (long (:ban-duration-ms policy 300000))
+                new-abuse-ban (if (and (= action :ban) (>= new-abuse-strikes ban-thresh))
+                                (+ now-ms ban-dur)
+                                (:abuse-ban-until-ms lanes))
+                new-dtls-ban (if (and (= action :ban) (< new-abuse-strikes ban-thresh))
+                               (max (:dtls-unauth-ban-until-ms lanes) (+ now-ms ban-dur))
+                               (:dtls-unauth-ban-until-ms lanes))
+                new-ban-until (max new-abuse-ban new-dtls-ban)
+                src2 (assoc src1
+                            :tokens tokens-after
+                            :byte-tokens bytes-after
+                            :last-refill-ms now-ms
+                            :window-start-ms (:abuse-window-start-ms lanes)
+                            :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                            :dtls-unauth-window-start-ms (:dtls-unauth-window-start-ms lanes)
+                            :abuse-strikes new-abuse-strikes
+                            :dtls-unauth-strikes cur-dtls-strikes
+                            :abuse-ban-until-ms new-abuse-ban
+                            :dtls-unauth-ban-until-ms new-dtls-ban
+                            :strikes new-strikes
+                            :ban-until-ms new-ban-until)
+                [st-put evict-diag admitted?]
+                (if (= effective-class :unauthenticated-ingress)
+                  (put-source-fail-closed-fresh defense-state bucket-key src2 now-ms :defense-source-table-full)
+                  (put-source-bounded defense-state bucket-key src2 now-ms))]
+            (if-not admitted?
+              [st-put
+               {:action :drop
+                :exempt? false
+                :traffic-class effective-class
+                :source-hash source-hash
+                :reason :defense-source-table-full}
+               (if evict-diag [evict-diag] [])]
+              (let [counter-kw (case action
+                                 :allow :allowed
+                                 :throttle :throttled
+                                 :drop :dropped
+                                 :ban :banned)
+                    decision {:action action
+                              :exempt? false
+                              :traffic-class effective-class
+                              :source-hash source-hash
                               :strikes new-strikes
-                              :ban-until-ms new-ban-until}
-                       (some? (:dtls-connect-tokens src1))
-                       (assoc :dtls-connect-tokens (:dtls-connect-tokens src1)
-                              :dtls-connect-last-refill-ms (:dtls-connect-last-refill-ms src1)))
-                counter-kw (case action
-                             :allow :allowed
-                             :throttle :throttled
-                             :drop :dropped
-                             :ban :banned)
-                decision {:action action
-                          :exempt? false
-                          :traffic-class effective-class
-                          :source-hash source-hash
-                          :strikes new-strikes
-                          :violation violation
-                          :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
-                [st-put evict-diag] (put-source-bounded defense-state bucket-key src2 now-ms)
-                st1 (-> st-put
-                        (update-in [:counters counter-kw] (fnil inc 0))
-                        (cond-> violation
-                          (update-in [:counters :strikes-by-class violation] (fnil inc 0)))
-                        (cond-> (not= action :allow)
-                          (update-in [:diagnostics (keyword (str "defense-" (name action)))] (fnil inc 0))))
-                [st2 obs-eff] (if (not= action :allow)
-                                (maybe-emit-obs-effect st1 now-ms policy source-hash action decision route)
-                                [st1 nil])
-                diag (when (not= action :allow)
-                       {:effect :diagnose
-                        :type :diagnose
-                        :reason (keyword (str "defense-" (name action)))
-                        :traffic-class effective-class
-                        :source-hash source-hash
-                        :strikes new-strikes
-                        :violation violation})
-                effs (cond-> []
-                       evict-diag (conj evict-diag)
-                       diag (conj diag)
-                       obs-eff (conj obs-eff))]
-            [st2 decision effs]))))))
+                              :violation violation
+                              :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
+                    st1 (-> st-put
+                            (update-in [:counters counter-kw] (fnil inc 0))
+                            (cond-> violation
+                              (update-in [:counters :strikes-by-class violation] (fnil inc 0)))
+                            (cond-> (not= action :allow)
+                              (bump-defense-diag (keyword (str "defense-" (name action))))))
+                    [st2 obs-eff] (if (not= action :allow)
+                                    (maybe-emit-obs-effect st1 now-ms policy source-hash action decision route)
+                                    [st1 nil])
+                    diag (when (not= action :allow)
+                           {:effect :diagnose
+                            :type :diagnose
+                            :reason (keyword (str "defense-" (name action)))
+                            :traffic-class effective-class
+                            :source-hash source-hash
+                            :strikes new-strikes
+                            :violation violation})
+                    effs (cond-> []
+                           evict-diag (conj evict-diag)
+                           diag (conj diag)
+                           obs-eff (conj obs-eff))]
+                [st2 decision effs]))))))))
 
 (defn- max-frame-bytes-for-class
   [policy effective-class]
@@ -649,9 +778,10 @@
                                     sources))
          shed-pct (long (:unanchored-shed-utilization-pct policy 80))
          leg-pct (int (Math/floor (/ (* 100.0 (double legs)) (double max-legs))))
+         src-pct (int (Math/floor (/ (* 100.0 (double (count sources))) (double (max 1 max-src)))))
          pressure (cond
-                    (>= leg-pct shed-pct) :shedding
-                    (or (>= leg-pct 50) (pos? active-bans)) :elevated
+                    (or (>= leg-pct shed-pct) (>= src-pct 95)) :shedding
+                    (or (>= leg-pct 50) (>= src-pct 80) (pos? active-bans)) :elevated
                     :else :nominal)
          rank {:nominal 0 :elevated 1 :shedding 2}
          stored-pressure (or (:pressure-state defense-state) :nominal)
@@ -663,6 +793,7 @@
       :policy-generation (long (or (:policy-generation defense-state) 0))
       :tracked-sources (count sources)
       :max-tracked-sources max-src
+      :source-table-utilization-pct src-pct
       :active-bans active-bans
       :relay-legs-active legs
       :relay-legs-max max-legs
@@ -678,9 +809,12 @@
                :pressure_transitions (long (:pressure-transitions c 0))}
       :dtls-connect-bucket-capacity (long (:dtls-connect-bucket-capacity policy 8))
       :dtls-connect-refill-per-sec (double (:dtls-connect-refill-per-sec policy 0.25))
+      :dtls-auth-credit-cap-per-window (max 1 (long (:dtls-auth-credit-cap-per-window policy 4)))
       :dtls-auth-verified (long (:dtls-auth-verified c 0))
+      :dtls-auth-credit-capped (long (:dtls-auth-credit-capped c 0))
       :dtls-unauth-idle-reap-strikes (long (:dtls-unauth-idle-reap-strikes c 0))
       :dtls-source-table-full (long (get-in defense-state [:diagnostics :dtls-source-table-full] 0))
+      :defense-source-table-full (long (get-in defense-state [:diagnostics :defense-source-table-full] 0))
       :counters (defense-digest-counters defense-state)})))
 
 ;; =============================================================================
@@ -764,6 +898,7 @@
             byte-cap (long (:bytes-bucket-capacity policy 524288))
             dtls-cap (max 1 (long (:dtls-connect-bucket-capacity policy 8)))
             dtls-refill (max 0.0 (double (:dtls-connect-refill-per-sec policy 0.25)))
+            win-ms (max 1 (long (:window-ms policy 60000)))
             src0 (get-in defense-state [:sources bucket-key]
                          {:tokens (double tok-cap)
                           :byte-tokens (double byte-cap)
@@ -771,15 +906,27 @@
                           :dtls-connect-last-refill-ms now
                           :last-refill-ms now
                           :window-start-ms now
+                          :abuse-window-start-ms now
+                          :dtls-unauth-window-start-ms now
+                          :abuse-strikes 0
+                          :dtls-unauth-strikes 0
+                          :abuse-ban-until-ms 0
+                          :dtls-unauth-ban-until-ms 0
                           :strikes 0
                           :ban-until-ms 0})
-            ban-until (long (or (:ban-until-ms src0) 0))
+            lanes (normalize-source-lanes src0 now win-ms)
+            ban-until (:ban-until-ms lanes)
             ban-active? (> ban-until now)
-            ban-expired? (and (pos? ban-until) (<= ban-until now))
-            src1 (if ban-expired?
+            src1 (if (:any-ban-expired? lanes)
                    (assoc src0
-                          :ban-until-ms 0
-                          :strikes 0
+                          :ban-until-ms ban-until
+                          :strikes (:strikes lanes)
+                          :abuse-strikes (:abuse-strikes lanes)
+                          :abuse-ban-until-ms (:abuse-ban-until-ms lanes)
+                          :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                          :dtls-unauth-strikes (:dtls-unauth-strikes lanes)
+                          :dtls-unauth-ban-until-ms (:dtls-unauth-ban-until-ms lanes)
+                          :dtls-unauth-window-start-ms (:dtls-unauth-window-start-ms lanes)
                           :tokens (double tok-cap)
                           :byte-tokens (double byte-cap)
                           :dtls-connect-tokens (double dtls-cap)
@@ -792,7 +939,7 @@
                           :exempt? false
                           :traffic-class effective-class
                           :source-hash sh
-                          :strikes (:strikes src1)
+                          :strikes (:strikes lanes)
                           :ban-until-ms ban-until
                           :reason :active-ban}
                 st1 (-> defense-state
@@ -808,30 +955,36 @@
                       :ban-until-ms ban-until}
                 effs (cond-> [diag] obs-eff (conj obs-eff))]
             [st2 decision effs])
-          (let [win-ms (long (:window-ms policy 60000))
-                win-expired? (>= (- now (long (or (:window-start-ms src1) now))) win-ms)
-                base-strikes (if win-expired? 0 (long (or (:strikes src1) 0)))
-                win-start (if win-expired? now (long (or (:window-start-ms src1) now)))
-                refilled-dtls (refill-dtls-connect-tokens src1 now dtls-cap dtls-refill)
+          (let [refilled-dtls (refill-dtls-connect-tokens src1 now dtls-cap dtls-refill)
                 has-dtls-tok? (>= refilled-dtls 1.0)
                 dtls-after (if has-dtls-tok? (- refilled-dtls 1.0) 0.0)
                 violation (when-not has-dtls-tok? :dtls-connect-rate-exceeded)
                 weight (if violation
                          (long (get-in policy [:strike-weights violation] 2))
                          0)
-                new-strikes (+ base-strikes weight)
+                new-dtls-strikes (+ (:dtls-unauth-strikes lanes) weight)
+                cur-abuse-strikes (:abuse-strikes lanes)
+                new-strikes (+ new-dtls-strikes cur-abuse-strikes)
                 action (cond
                          (not violation) :allow
                          (>= new-strikes (long (:ban-threshold policy 10))) :ban
                          :else :drop)
-                new-ban-until (if (= action :ban)
-                                (+ now (long (:ban-duration-ms policy 300000)))
-                                0)
+                new-dtls-ban (if (= action :ban)
+                               (+ now (long (:ban-duration-ms policy 300000)))
+                               (:dtls-unauth-ban-until-ms lanes))
+                cur-abuse-ban (:abuse-ban-until-ms lanes)
+                new-ban-until (max new-dtls-ban cur-abuse-ban)
                 src2 (assoc src1
                             :dtls-connect-tokens dtls-after
                             :dtls-connect-last-refill-ms now
                             :last-refill-ms now
-                            :window-start-ms win-start
+                            :window-start-ms (:dtls-unauth-window-start-ms lanes)
+                            :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                            :dtls-unauth-window-start-ms (:dtls-unauth-window-start-ms lanes)
+                            :abuse-strikes cur-abuse-strikes
+                            :dtls-unauth-strikes new-dtls-strikes
+                            :abuse-ban-until-ms cur-abuse-ban
+                            :dtls-unauth-ban-until-ms new-dtls-ban
                             :strikes new-strikes
                             :ban-until-ms new-ban-until)
                 [st-put cap-diag admitted?] (put-source-fail-closed-fresh defense-state bucket-key src2 now)]
@@ -901,6 +1054,7 @@
       (let [tok-cap (long (:token-bucket-capacity policy 60))
             byte-cap (long (:bytes-bucket-capacity policy 524288))
             dtls-cap (max 1 (long (:dtls-connect-bucket-capacity policy 8)))
+            win-ms (max 1 (long (:window-ms policy 60000)))
             src0 (get-in defense-state [:sources bucket-key]
                          {:tokens (double tok-cap)
                           :byte-tokens (double byte-cap)
@@ -908,31 +1062,38 @@
                           :dtls-connect-last-refill-ms now
                           :last-refill-ms now
                           :window-start-ms now
+                          :abuse-window-start-ms now
+                          :dtls-unauth-window-start-ms now
+                          :abuse-strikes 0
+                          :dtls-unauth-strikes 0
+                          :abuse-ban-until-ms 0
+                          :dtls-unauth-ban-until-ms 0
                           :strikes 0
                           :ban-until-ms 0})
-            win-ms (long (:window-ms policy 60000))
-            ban-until (long (or (:ban-until-ms src0) 0))
-            ban-expired? (and (pos? ban-until) (<= ban-until now))
-            src1 (if ban-expired?
-                   (assoc src0 :ban-until-ms 0 :strikes 0 :window-start-ms now)
-                   src0)
-            cur-ban-until (long (or (:ban-until-ms src1) 0))
-            win-expired? (>= (- now (long (or (:window-start-ms src1) now))) win-ms)
-            base-strikes (if win-expired? 0 (long (or (:strikes src1) 0)))
-            win-start (if win-expired? now (long (or (:window-start-ms src1) now)))
+            lanes (normalize-source-lanes src0 now win-ms)
             weight (max 1 (long (get-in policy [:strike-weights :dtls-unauth-idle-reap] 2)))
-            new-strikes (+ base-strikes weight)
+            new-dtls-strikes (+ (:dtls-unauth-strikes lanes) weight)
+            cur-abuse-strikes (:abuse-strikes lanes)
+            new-strikes (+ new-dtls-strikes cur-abuse-strikes)
             action (cond
                      (>= new-strikes (long (:ban-threshold policy 10))) :ban
                      (>= new-strikes (long (:drop-threshold policy 6))) :drop
                      (>= new-strikes (long (:throttle-threshold policy 3))) :throttle
                      :else :allow)
-            new-ban-until (if (= action :ban)
-                            (max cur-ban-until (+ now (long (:ban-duration-ms policy 300000))))
-                            cur-ban-until)
-            src2 (assoc src1
+            new-dtls-ban (if (= action :ban)
+                           (max (:dtls-unauth-ban-until-ms lanes) (+ now (long (:ban-duration-ms policy 300000))))
+                           (:dtls-unauth-ban-until-ms lanes))
+            cur-abuse-ban (:abuse-ban-until-ms lanes)
+            new-ban-until (max new-dtls-ban cur-abuse-ban)
+            src2 (assoc src0
                         :last-refill-ms now
-                        :window-start-ms win-start
+                        :window-start-ms (:dtls-unauth-window-start-ms lanes)
+                        :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                        :dtls-unauth-window-start-ms (:dtls-unauth-window-start-ms lanes)
+                        :abuse-strikes cur-abuse-strikes
+                        :dtls-unauth-strikes new-dtls-strikes
+                        :abuse-ban-until-ms cur-abuse-ban
+                        :dtls-unauth-ban-until-ms new-dtls-ban
                         :strikes new-strikes
                         :ban-until-ms new-ban-until)
             [st-put cap-diag admitted?] (put-source-fail-closed-fresh defense-state bucket-key src2 now)]
@@ -970,30 +1131,81 @@
                        obs-eff (conj obs-eff))]
             [st2 decision effs]))))))
 
-(defn record-dtls-auth-verified
-  "Pure Wave 13B shared-NAT protection (`Lumen 517` + `Vector 1628` + `Axiom 2961`):
-   When a DTLS connection from `:source-hash` completes real signed authentication,
-   credits/clears unauth idle-reap strikes & temporary unauth ban on that source hash
-   so legitimate authenticated peers behind a shared NAT never suffer collateral lockout.
-   Never drops or modifies already-open authenticated connections."
+(defn record-dtls-auth-verified-with-effects
+  "Pure Wave 14B scoped shared-NAT auth credit reducer (`Lumen 519 L1` + `Prism 183 L1`).
+   When an established DTLS connection from `:source-hash` completes verified signed sender rebind:
+   - Enforces `:dtls-auth-credit-cap-per-window` (default `4` per `:window-ms`), failing closed with
+     counted Rule 5 `:dtls-auth-credit-capped` diagnostic when exceeded.
+   - Clears ONLY `:dtls-unauth-strikes` / `:dtls-unauth-ban-until-ms` and credits connect tokens
+     (when not actively abuse-banned), while STRICTLY preserving `:abuse-strikes` and `:abuse-ban-until-ms`
+     so a co-tenant attacker behind a shared NAT can never wipe signed/frame-abuse strikes or bans.
+   Returns `[new-defense-state decision effects]`."
   [defense-state {:keys [source-hash transport-ip now-ms]}]
   (let [policy (:policy defense-state default-defense-policy)
         now (long (or now-ms 0))
+        win-ms (max 1 (long (:window-ms policy 60000)))
         sh (resolve-dtls-source-hash policy {:source-hash source-hash :transport-ip transport-ip})
         bucket-key [:zero-burn-relay-unanchored sh]
         dtls-cap (max 1 (long (:dtls-connect-bucket-capacity policy 8)))
         min-credit (min 2.0 (double dtls-cap))
-        st1 (update-in defense-state [:counters :dtls-auth-verified] (fnil inc 0))]
-    (if-let [src (get-in st1 [:sources bucket-key])]
-      (assoc-in st1 [:sources bucket-key]
-                (assoc src
-                       :strikes 0
-                       :ban-until-ms 0
-                       :dtls-connect-tokens (max min-credit (double (or (:dtls-connect-tokens src) min-credit)))
-                       :dtls-connect-last-refill-ms now
-                       :last-refill-ms now
-                       :window-start-ms now))
-      st1)))
+        credit-cap (max 1 (long (:dtls-auth-credit-cap-per-window policy 4)))]
+    (if-let [src (get-in defense-state [:sources bucket-key])]
+      (let [c-win-start (long (or (:auth-credit-window-start-ms src) 0))
+            c-win-expired? (or (zero? c-win-start) (>= (- now c-win-start) win-ms))
+            credits-used (if c-win-expired? 0 (long (or (:auth-credits-in-window src) 0)))
+            eff-c-win-start (if c-win-expired? now c-win-start)]
+        (if (>= credits-used credit-cap)
+          (let [st' (-> defense-state
+                        (update-in [:counters :dtls-auth-credit-capped] (fnil inc 0))
+                        (bump-defense-diag :dtls-auth-credit-capped))
+                diag {:effect :diagnose
+                      :type :diagnose
+                      :reason :dtls-auth-credit-capped
+                      :source-hash sh
+                      :cap credit-cap
+                      :window-ms win-ms}]
+            [st' {:credited? false
+                  :reason :dtls-auth-credit-capped
+                  :source-hash sh}
+             [diag]])
+          (let [lanes (normalize-source-lanes src now win-ms)
+                abuse-strikes (:abuse-strikes lanes)
+                abuse-ban (:abuse-ban-until-ms lanes)
+                abuse-banned? (> abuse-ban now)
+                next-dtls-tokens (if abuse-banned?
+                                   (double (or (:dtls-connect-tokens src) 0.0))
+                                   (max min-credit (double (or (:dtls-connect-tokens src) min-credit))))
+                src' (assoc src
+                            :dtls-unauth-strikes 0
+                            :dtls-unauth-ban-until-ms 0
+                            :dtls-unauth-window-start-ms now
+                            :abuse-strikes abuse-strikes
+                            :abuse-ban-until-ms abuse-ban
+                            :abuse-window-start-ms (:abuse-window-start-ms lanes)
+                            :strikes abuse-strikes
+                            :ban-until-ms abuse-ban
+                            :dtls-connect-tokens next-dtls-tokens
+                            :dtls-connect-last-refill-ms now
+                            :last-refill-ms now
+                            :window-start-ms (:abuse-window-start-ms lanes)
+                            :auth-credit-window-start-ms eff-c-win-start
+                            :auth-credits-in-window (inc credits-used))
+                st' (-> defense-state
+                        (update-in [:counters :dtls-auth-verified] (fnil inc 0))
+                        (assoc-in [:sources bucket-key] src'))]
+            [st' {:credited? true
+                  :source-hash sh
+                  :abuse-strikes-preserved abuse-strikes
+                  :abuse-ban-active? abuse-banned?}
+             []])))
+      [(update-in defense-state [:counters :dtls-auth-verified] (fnil inc 0))
+       {:credited? false :reason :source-not-tracked :source-hash sh}
+       []])))
+
+(defn record-dtls-auth-verified
+  "Backwards-compatible state-only wrapper over `record-dtls-auth-verified-with-effects`."
+  [defense-state opts]
+  (first (record-dtls-auth-verified-with-effects defense-state opts)))
 
 (defn evaluate-dtls-ingress-frame
   "Pure BIP-030 F3 pre-decode/pre-crypto DTLS/UDP/TCP agent frame admission gate (Rules 2, 4, 5).
@@ -1184,23 +1396,26 @@
 
 (defn compute-adaptive-pressure
   "Pure adaptive backpressure tier evaluator from relay utilization, event-loop lag,
-   and FD utilization signals."
-  [policy {:keys [relay-legs-active event-loop-lag-ms fd-utilization-pct]}]
+   FD utilization, and source-table saturation signals (Wave 14B `Prism 183 L2`)."
+  [policy {:keys [relay-legs-active event-loop-lag-ms fd-utilization-pct source-table-utilization-pct]}]
   (let [max-legs (max 1 (long (:max-concurrent-relay-legs policy 128)))
         legs (max 0 (long (or relay-legs-active 0)))
         leg-pct (* 100.0 (/ (double legs) (double max-legs)))
         shed-pct (double (:unanchored-shed-utilization-pct policy 80))
         lag-ms (double (or event-loop-lag-ms 0.0))
         fd-pct (double (or fd-utilization-pct 0.0))
+        src-pct (double (or source-table-utilization-pct 0.0))
         tier (cond
                (or (>= leg-pct (max shed-pct 95.0))
                    (>= lag-ms 500.0)
-                   (>= fd-pct 90.0))
+                   (>= fd-pct 90.0)
+                   (>= src-pct 95.0))
                :shedding
 
                (or (>= leg-pct (min shed-pct 75.0))
                    (>= lag-ms 150.0)
-                   (>= fd-pct 75.0))
+                   (>= fd-pct 75.0)
+                   (>= src-pct 80.0))
                :elevated
 
                :else
@@ -1209,7 +1424,8 @@
      :backoff-ms (get pressure-tier-backoff-ms tier 0)
      :cookie-required? (not= :nominal tier)
      :shed-unanchored? (= :shedding tier)
-     :leg-utilization-pct leg-pct}))
+     :leg-utilization-pct leg-pct
+     :source-table-utilization-pct src-pct}))
 
 (defn update-adaptive-pressure
   "Single-authority adaptive backpressure reducer with hysteresis cooldown (Rules 2, 4, 5).
@@ -1222,7 +1438,12 @@
         hold-ms (max 0 (long (:pressure-hold-ms policy default-pressure-hold-ms)))
         prev-tier (or (:pressure-state defense-state) :nominal)
         prev-ts (long (or (:pressure-updated-ms defense-state) 0))
-        raw (compute-adaptive-pressure policy signals)
+        max-src (max 1 (long (:max-tracked-sources policy 4096)))
+        auto-src-pct (* 100.0 (/ (double (count (or (:sources defense-state) {}))) (double max-src)))
+        eff-signals (if (contains? signals :source-table-utilization-pct)
+                      signals
+                      (assoc (or signals {}) :source-table-utilization-pct auto-src-pct))
+        raw (compute-adaptive-pressure policy eff-signals)
         raw-tier (:pressure-state raw)
         prev-rank (get pressure-tier-rank prev-tier 0)
         raw-rank (get pressure-tier-rank raw-tier 0)
