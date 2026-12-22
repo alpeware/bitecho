@@ -7,6 +7,10 @@
    - Strictly bounded memory: `<= max-keys`.
    - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5).")
 
+(def ^:const max-safe-milli-tokens
+  "Maximum safe integer token burst/cost so `tokens * 1000 <= Number.MAX_SAFE_INTEGER` (Axiom 2846 L1)."
+  9007199254740)
+
 (def ^:const default-capacity
   "Default maximum integer token burst per bucket key."
   60)
@@ -25,20 +29,26 @@
 
 (defn init-buckets
   "Initializes a pure `Bucket` rate-limit and concurrency-cap table.
+   Memory bounds (Axiom 2846 L2): `:tokens` and `:leases` enforce separate `<= :max-keys`
+   ceilings (`<= max-keys` token keys and `<= max-keys` active lease keys).
    Options:
-   - `:capacity` (default 60): maximum integer token burst per key.
-   - `:refill-per-sec` (default 1): integer tokens replenished per 1000ms.
-   - `:max-keys` (default 4096): hard FIFO cap on tracked rate-limit keys.
+   - `:capacity` (default 60, clamped to `[1, max-safe-milli-tokens]`): maximum integer token burst per key.
+   - `:refill-per-sec` (default 1, clamped to `[0, max-safe-milli-tokens]`): integer tokens replenished per 1000ms.
+   - `:max-keys` (default 4096): hard cap on tracked rate-limit keys and distinct active lease keys.
    - `:max-concurrency` (default 4): maximum active leases per key."
   ([] (init-buckets {}))
   ([{:keys [capacity refill-per-sec max-keys max-concurrency]}]
-   {:capacity (long (max 1 (long (or capacity default-capacity))))
-    :refill-per-sec (long (max 0 (long (or refill-per-sec default-refill-per-sec))))
-    :max-keys (long (max 1 (long (or max-keys default-max-keys))))
-    :max-concurrency (long (max 1 (long (or max-concurrency default-max-concurrency))))
-    :tokens {}
-    :token-order []
-    :leases {}}))
+   (let [cap-in (if (and (integer? capacity) (not (boolean? capacity))) capacity default-capacity)
+         rate-in (if (and (integer? refill-per-sec) (not (boolean? refill-per-sec))) refill-per-sec default-refill-per-sec)
+         mk-in (if (and (integer? max-keys) (not (boolean? max-keys))) max-keys default-max-keys)
+         mc-in (if (and (integer? max-concurrency) (not (boolean? max-concurrency))) max-concurrency default-max-concurrency)]
+     {:capacity (long (min max-safe-milli-tokens (max 1 cap-in)))
+      :refill-per-sec (long (min max-safe-milli-tokens (max 0 rate-in)))
+      :max-keys (long (min max-safe-milli-tokens (max 1 mk-in)))
+      :max-concurrency (long (min max-safe-milli-tokens (max 1 mc-in)))
+      :tokens {}
+      :token-order []
+      :leases {}})))
 
 (defn- diag-fx
   [code detail]
@@ -88,12 +98,19 @@
          refilled-milli (min cap-milli (+ base-milli added-milli))
          next-ms (max last-ms t)]
      (cond
-       (or (not (integer? cost)) (<= (long cost) 0))
+       (or (not (integer? cost)) (<= cost 0))
        {:ok? false
         :buckets buckets
         :remaining-tokens (quot refilled-milli 1000)
         :error :bucket-invalid-cost
         :effects [(diag-fx :bucket-invalid-cost {:key bucket-key :cost cost})]}
+
+       (> cost max-safe-milli-tokens)
+       {:ok? false
+        :buckets buckets
+        :remaining-tokens (quot refilled-milli 1000)
+        :error :bucket-cost-overflow
+        :effects [(diag-fx :bucket-cost-overflow {:key bucket-key :cost cost :max max-safe-milli-tokens})]}
 
        :else
        (let [cost-milli (* (long cost) 1000)]

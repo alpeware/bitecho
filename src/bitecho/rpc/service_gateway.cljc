@@ -45,6 +45,12 @@
 (def default-active-reserve-cap
   "Default hard cap on total concurrent `:active-reserves` before fail-closed `:rpc-reserve-table-full`."
   256)
+(def default-max-pinned-escrows
+  "Default hard cap on simultaneously pinned unclaimed `:escrow` receipts (`BIP-059 S4 H5`)."
+  512)
+(def default-replay-window-epochs
+  "Default replay-window buffer past `:claim-deadline-epoch` before auto-unpinning escrows (`Axiom 2847 M1`)."
+  64)
 (def default-max-burn-reserves-per-caller
   "Default max concurrent `:burn` reserves per `(sender, service-id)`."
   2)
@@ -72,9 +78,13 @@
   [reason extra]
   (merge {:effect :diagnose :type :diagnose :reason reason} extra))
 
+(defn- bump-gw-diag
+  [state reason]
+  (assoc state :diagnostics (update (or (:diagnostics state) {}) reason (fnil inc 0))))
+
 (defn- fail-ev
   [state reason extra]
-  [(update-in state [:diagnostics reason] (fnil inc 0))
+  [(bump-gw-diag state reason)
    [(diag reason extra)]])
 
 (defn- norm-cid64
@@ -330,14 +340,17 @@
    `:signing-configured?` flag; receipt signing receives a transient `:provider-sign-fn` or
    `:provider-privkey` on `:complete-paid-rpc`."
   [{:keys [provider-principal provider-privkey provider-sign-fn signing-configured?
-           committed-ring-cap active-reserve-cap]}]
+           committed-ring-cap active-reserve-cap max-pinned-escrows replay-window-epochs]}]
   {:generation 1
    :paid-admission-halted? false
    :provider-principal (when provider-principal (rpc/canonical-principal-str provider-principal))
    :signing-configured? (boolean (or signing-configured? (some? provider-privkey) (fn? provider-sign-fn)))
    :committed-ring-cap (long (or committed-ring-cap default-committed-ring-cap))
    :active-reserve-cap (long (or active-reserve-cap default-active-reserve-cap))
+   :max-pinned-escrows (long (or max-pinned-escrows default-max-pinned-escrows))
+   :replay-window-epochs (long (or replay-window-epochs default-replay-window-epochs))
    :lease-seq 0
+   :replay-hits-count 0
    :services {}
    :channel-hwm {}
    :active-reserves {}
@@ -346,6 +359,20 @@
    :committed-order []
    :wal-record-count 0
    :diagnostics {}})
+
+(defn- pinned-escrow-count
+  [state]
+  (reduce-kv (fn [n _ entry]
+               (if (:pinned-unclaimed-escrow? entry) (inc n) n))
+             0
+             (:committed-receipts state)))
+
+(defn- active-escrow-count
+  [state]
+  (reduce-kv (fn [n _ lease]
+               (if (= :escrow (:settlement-mode lease)) (inc n) n))
+             0
+             (:active-reserves state)))
 
 (defn- active-reserved-for-channel
   [state channel-id]
@@ -527,18 +554,21 @@
         (true? (:paid-admission-halted? state))
         (fail-ev state :rpc-paid-admission-halted {:service-id sid})
 
-        ;; Idempotency hit on committed receipt
+        ;; Idempotency hit on committed receipt (Axiom 2847 L1: cheap non-charging replay-hit counter)
         (contains? (:committed-receipts state) idemp-key)
         (let [entry (get-in state [:committed-receipts idemp-key])]
           (if (= (:payload-sha256 entry) payload-sha)
-            [state [{:effect :return-cached-gateway-response
-                     :idempotent-replay? true
-                     :sender sender
-                     :service-id sid
-                     :op op
-                     :req-id req-id
-                     :result (:response entry)
-                     :settlement-receipt (:receipt entry)}]]
+            [(-> state
+                 (update :replay-hits-count (fnil inc 0))
+                 (bump-gw-diag :rpc-idempotent-replay-hit))
+             [{:effect :return-cached-gateway-response
+               :idempotent-replay? true
+               :sender sender
+               :service-id sid
+               :op op
+               :req-id req-id
+               :result (:response entry)
+               :settlement-receipt (:receipt entry)}]]
             (fail-ev state :rpc-idempotency-payload-mismatch {:service-id sid :req-id req-id})))
 
         ;; Duplicate in-flight reserve
@@ -580,6 +610,9 @@
             (not (and (safe-ech-int? max-p) (safe-ech-int? ch-cap)))
             (fail-ev state :rpc-invalid-price {:service-id sid :max-price-ech max-p})
 
+            (and (some? (:channel-spent event)) (not (safe-ech-int? (:channel-spent event))))
+            (fail-ev state :rpc-invalid-price {:service-id sid :detail :invalid-channel-spent :channel-spent (:channel-spent event)})
+
             (> eff-price (long max-p))
             (fail-ev state :rpc-price-exceeded {:service-id sid :effective-price-ech eff-price :max-price-ech max-p})
 
@@ -612,6 +645,11 @@
             (fail-ev state :rpc-reserve-table-full {:service-id sid})
 
             (and (= :escrow mode)
+                 (>= (+ (pinned-escrow-count state) (active-escrow-count state))
+                     (long (or (:max-pinned-escrows state) default-max-pinned-escrows))))
+            (fail-ev state :rpc-escrow-pin-table-full {:service-id sid})
+
+            (and (= :escrow mode)
                  (>= (active-count-for-channel state channel-id) max-hwm-reserves-per-channel))
             (fail-ev state :rpc-hwm-channel-busy {:service-id sid :channel-id channel-id})
 
@@ -634,7 +672,17 @@
                   prior-hwm (long (get-in state [:channel-hwm channel-id :seq] 0))
                   prior-spent (long (get-in state [:channel-hwm channel-id :spent] 0))
                   in-flight-ech (active-reserved-for-channel state channel-id)
-                  rem-bal (- (long ch-cap) (+ prior-spent in-flight-ech))]
+                  ;; H3 fix: when :channel-raw-cap is supplied (e.g. from resolve-local-channel-meta),
+                  ;; deduct max(core-spent, hwm-spent) against raw-cap (NEVER double-subtract!).
+                  has-raw-cap? (safe-ech-int? (:channel-raw-cap event))
+                  eff-cap (if has-raw-cap? (long (:channel-raw-cap event)) (long ch-cap))
+                  eff-spent (if has-raw-cap?
+                              (max (long (or (when (safe-ech-int? (:channel-spent event)) (:channel-spent event)) 0))
+                                   prior-spent)
+                              prior-spent)
+                  rem-bal (if (> eff-spent eff-cap)
+                            0
+                            (- (- eff-cap eff-spent) in-flight-ech))]
               (cond
                 (not (:ok? ca-res))
                 (fail-ev state :rpc-caller-auth-invalid {:service-id sid :detail (:error ca-res)})
@@ -668,6 +716,7 @@
                              :split-policy (:split-policy svc)
                              :quoted-ceiling-ech (long max-p)
                              :reserved-ech reserve-amt
+                             :reserve-base-spent eff-spent
                              :seq (:seq ca-res)
                              :quote-hash q-hash
                              :caller-auth caller-auth
@@ -710,12 +759,22 @@
           cur-ep (long (or (:current-epoch event) 0))
           lease (get-in state [:active-reserves lease-id])]
       (cond
-        (or (nil? lease)
-            (>= now-ms (long (:expires-at-ms lease)))
-            (not (and (integer? ev-gen) (= (long ev-gen) (long (:generation lease))))))
+        (nil? lease)
+        [(bump-gw-diag state :rpc-late-commit-dropped)
+         [(diag :rpc-late-commit-dropped {:lease-id lease-id :ok? (:ok? event)})]]
+
+        ;; H2a fix: stale ev-gen != lease-gen MUST NOT release an unexpired live lease!
+        (not (and (integer? ev-gen) (= (long ev-gen) (long (:generation lease)))))
+        [(bump-gw-diag state :rpc-stale-generation-callback)
+         [(diag :rpc-stale-generation-callback {:lease-id lease-id
+                                                :expected-generation (:generation lease)
+                                                :actual-generation ev-gen
+                                                :ok? (:ok? event)})]]
+
+        (>= now-ms (long (:expires-at-ms lease)))
         (let [st' (release-lease state lease-id)]
-          [(update-in st' [:diagnostics :rpc-late-commit-dropped] (fnil inc 0))
-           [(diag :rpc-late-commit-dropped {:lease-id lease-id :ok? (:ok? event)})]])
+          [(bump-gw-diag st' :rpc-late-commit-dropped)
+           [(diag :rpc-late-commit-dropped {:lease-id lease-id :detail :expired :ok? (:ok? event)})]])
 
         (not (true? (:ok? event)))
         (let [st' (-> (release-lease state lease-id)
@@ -802,10 +861,12 @@
             (let [signed-rcpt (sign-settlement-receipt transient-signer rcpt-body)
                   ch-id (:channel-id lease)
                   prior-spent (long (get-in state [:channel-hwm ch-id :spent] 0))
+                  base-spent (max prior-spent (long (or (:reserve-base-spent lease) 0)))
                   prior-seq (long (get-in state [:channel-hwm ch-id :seq] 0))
+                  prior-exp (long (get-in state [:channel-hwm ch-id :expiry-epoch] 0))
                   new-hwm {:seq (max prior-seq (long (:seq lease)))
-                           :spent (+ prior-spent actual)
-                           :expiry-epoch (:channel-expiry-epoch lease)}
+                           :spent (+ base-spent actual)
+                           :expiry-epoch (max prior-exp (long (:channel-expiry-epoch lease)))}
                   claim-deadline (long (or (:claim-deadline-epoch event) (+ cur-ep 100)))
                   commit-entry {:receipt signed-rcpt
                                 :response (:result event)
@@ -817,6 +878,10 @@
                            :idemp-key (:idemp-key lease)
                            :channel-id ch-id
                            :hwm new-hwm
+                           :actual-charge-ech actual
+                           :reserve-base-spent (long (or (:reserve-base-spent lease) 0))
+                           :seq (long (:seq lease))
+                           :expiry-epoch (long (:channel-expiry-epoch lease))
                            :entry commit-entry
                            :now-ms now-ms}
                   st' (-> (release-lease state lease-id)
@@ -871,11 +936,37 @@
         [state []]))
 
     :prune-expired-channels
+    ;; H5 + Axiom 2847 M1: auto-unpin escrows strictly past BOTH claim-deadline-epoch AND
+    ;; replay-window-epochs, and NEVER prune a channel referenced by an active reserve or
+    ;; a still-pinned unclaimed escrow!
     (let [cur-ep (long (or (:current-epoch event) 0))
+          rwin (long (or (:replay-window-epochs state) default-replay-window-epochs))
+          [st1 unpin-fx]
+          (reduce-kv (fn [[st fx] k entry]
+                       (let [dl (long (or (:claim-deadline-epoch entry) max-safe-integer))]
+                         (if (and (:pinned-unclaimed-escrow? entry)
+                                  (> cur-ep dl)
+                                  (> cur-ep (+ dl rwin)))
+                           [(-> st
+                                (assoc-in [:committed-receipts k :pinned-unclaimed-escrow?] false)
+                                (update :wal-record-count (fnil inc 0)))
+                            (conj fx {:effect :wal-append-fsync :record {:kind :escrow-settled :idemp-key k}})]
+                           [st fx])))
+                     [state []]
+                     (:committed-receipts state))
+          active-chs (into #{} (keep :channel-id) (vals (:active-reserves st1)))
+          pinned-chs (into #{}
+                           (keep (fn [[_ e]]
+                                   (when (:pinned-unclaimed-escrow? e)
+                                     (get-in e [:receipt :dac-id]))))
+                           (:committed-receipts st1))
           kept (into {}
-                     (filter (fn [[_ v]] (>= (long (or (:expiry-epoch v) max-safe-integer)) cur-ep)))
-                     (:channel-hwm state))]
-      [(assoc state :channel-hwm kept) []])
+                     (filter (fn [[ch-id v]]
+                               (or (contains? active-chs ch-id)
+                                   (contains? pinned-chs ch-id)
+                                   (>= (long (or (:expiry-epoch v) max-safe-integer)) cur-ep))))
+                     (:channel-hwm st1))]
+      [(assoc st1 :channel-hwm kept) unpin-fx])
 
     (fail-ev state :rpc-unknown-gateway-event {:event-type (:type event)})))
 
@@ -959,10 +1050,25 @@
                                       (update :wal-record-count (fnil inc 0))))
 
                                 :commit
-                                (-> (release-lease st (:lease-id rec))
-                                    (assoc-in [:channel-hwm (:channel-id rec)] (:hwm rec))
-                                    (record-committed-receipt (:idemp-key rec) (:entry rec))
-                                    (update :wal-record-count (fnil inc 0)))
+                                (let [ch-id (:channel-id rec)
+                                      cur-hwm (get-in st [:channel-hwm ch-id])
+                                      cur-seq (long (or (:seq cur-hwm) 0))
+                                      cur-spent (long (or (:spent cur-hwm) 0))
+                                      cur-exp (long (or (:expiry-epoch cur-hwm) 0))
+                                      rec-hwm (:hwm rec)
+                                      rec-seq (long (or (:seq rec) (:seq rec-hwm) 0))
+                                      rec-exp (long (or (:expiry-epoch rec) (:expiry-epoch rec-hwm) 0))
+                                      merged-spent (if (safe-ech-int? (:actual-charge-ech rec))
+                                                     (+ (max cur-spent (long (or (:reserve-base-spent rec) 0)))
+                                                        (long (:actual-charge-ech rec)))
+                                                     (max cur-spent (long (or (:spent rec-hwm) 0))))
+                                      merged-hwm {:seq (max cur-seq rec-seq)
+                                                  :spent merged-spent
+                                                  :expiry-epoch (max cur-exp rec-exp)}]
+                                  (-> (release-lease st (:lease-id rec))
+                                      (assoc-in [:channel-hwm ch-id] merged-hwm)
+                                      (record-committed-receipt (:idemp-key rec) (:entry rec))
+                                      (update :wal-record-count (fnil inc 0))))
 
                                 :release
                                 (-> (release-lease st (:lease-id rec))
@@ -1104,10 +1210,13 @@
                          (+ cur-ep 100)))
 
                :else (+ cur-ep 100))]
-     {:channel-id ch-id
-      :channel-cap eff-cap
-      :channel-expiry-epoch exp
-      :faucet-dac? (boolean (and faucet-entry (not use-escrow?)))})))
+     (cond-> {:channel-id ch-id
+              :channel-cap eff-cap
+              :channel-expiry-epoch exp
+              :faucet-dac? (boolean (and faucet-entry (not use-escrow?)))}
+       (pos? pre-spent)
+       (assoc :channel-raw-cap raw-cap
+              :channel-spent pre-spent)))))
 
 ;; =============================================================================
 ;; 7. Phase 2: Compact `:capability/rpc-service` Metadata & Dry-Run Quote

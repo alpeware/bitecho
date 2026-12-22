@@ -110,6 +110,9 @@
                      "src/bitecho/cap/witness.cljc"
                      "src/bitecho/core/record.cljc"
                      "src/bitecho/transport/peer_rpc.cljc"
+                     "src/bitecho/rpc/correlate.cljc"
+                     "src/bitecho/rpc/registry.cljc"
+                     "src/bitecho/rpc/pipeline.cljc"
                      "src/bitecho/rpc/service_gateway.cljc"]]
          (let [src (slurp (io/file path))
                ns-form (subs src 0 (min (count src) 2500))]
