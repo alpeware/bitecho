@@ -808,17 +808,46 @@
 (def revoke-agent-dac
   "Delegates to `hub-econ/revoke-agent-dac`."
   hub-econ/revoke-agent-dac)
+(def ^:private anchor-extra-secret-keys
+  "Anchor-specific persistence-forbidden keys beyond `common/secret-key-names`
+   (`Axiom 2908 L1` / `Axiom 2912 L2`)."
+  #{:cold-privkey :cold_privkey "cold-privkey" "cold_privkey"
+    :seed "seed"
+    :keypair "keypair"
+    :backup-seed :backup_seed "backup-seed" "backup_seed"})
+
+(defn- strip-anchor-extra-keys
+  "Recursively strips `anchor-extra-secret-keys` across nested maps/vectors/sets/seqs
+   (CLJS string-keyed `sorted-map`-safe)."
+  [x]
+  (cond
+    (map? x)
+    (reduce-kv
+     (fn [acc k v]
+       (if (contains? anchor-extra-secret-keys k)
+         acc
+         (assoc acc k (strip-anchor-extra-keys v))))
+     (if (sorted? x) (empty x) {})
+     x)
+
+    (vector? x) (mapv strip-anchor-extra-keys x)
+    (set? x) (into (empty x) (map strip-anchor-extra-keys) x)
+    (sequential? x) (doall (map strip-anchor-extra-keys x))
+    :else x))
+
 (defn sanitize-anchor-state-for-persistence
   "Sanitizes anchor state for persistence to disk or IndexedDB.
-   Strips all private key material (:privkey-bytes, :cold-privkey, :private-key, :seed),
-   raw keypairs, and non-serializable objects."
+   Delegates canonical secret-key scrubbing to single-source recursive
+   `common/strip-secret-keys`, recursively strips anchor-specific private
+   material (`:cold-privkey`, `:seed`, `:keypair`, `:backup-seed`), and
+   preserves intentional `:backup-key` `:public-key` removal semantics."
   [state]
-  (let [clean (dissoc state :privkey-bytes :cold-privkey :private-key :seed :keypair)]
+  (let [clean (-> state
+                  (common/strip-secret-keys)
+                  (strip-anchor-extra-keys))]
     (cond-> clean
-      (:backup-key clean)
-      (update :backup-key dissoc :private-key :backup-seed :public-key)
-      (:identity clean)
-      (update :identity dissoc :private-key :seed :keypair))))
+      (and (map? clean) (map? (:backup-key clean)))
+      (update :backup-key dissoc :public-key))))
 
 (defn create-team-call-subnet
   "Creates a team-call subnet state demonstrating how a team in a call forms a subnet.

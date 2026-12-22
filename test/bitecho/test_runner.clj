@@ -198,6 +198,7 @@
             [bitecho.index.datalog-test]
             [bitecho.index.entity-envelope-test]
             [bitecho.index.tracker-test]
+            [bitecho.kernel-direct-hub-routes-test]
             [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
             [bitecho.ledger5-maint-hygiene-test]
             [bitecho.light-node.cli-flag-inventory-test]

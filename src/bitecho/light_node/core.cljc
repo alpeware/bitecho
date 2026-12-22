@@ -3,16 +3,13 @@
    Handles command processing, sealed channel establishment, anti-replay,
    epoch skew tolerance, and Wire/JSONL conversions without side effects.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.fressian :as fressian]
-            [bitecho.governance.core :as gov]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
@@ -33,12 +30,6 @@
             #?(:cljs [bitecho.sieve.core :as sieve])
             #?(:clj [bitecho.shell.agent-sim :as agent-sim])
             #?(:clj [bitecho.shell.mesh :as mesh])))
-
-(def ^:private bytes? fressian/bytes?)
-
-(defn- math-abs [n]
-  #?(:clj (Math/abs (long n))
-     :cljs (js/Math.abs n)))
 
 (defn- now-utc-ms []
   #?(:clj (System/currentTimeMillis)
@@ -653,8 +644,6 @@
      :net-envelopes []
      :stdout-events []}))
 
-(def ^:private exec-register-home-set hub-session/exec-register-home-set)
-
 (def compute-session-id "Delegated to `bitecho.hub.messaging/compute-session-id`." hub-msg/compute-session-id)
 (def resolve-offer-network-uri "Delegated to `bitecho.hub.session/resolve-offer-network-uri`." hub-session/resolve-offer-network-uri)
 
@@ -668,18 +657,9 @@
 
 (def canonical-rendezvous-reveal-str "Delegated to `bitecho.hub.session/canonical-rendezvous-reveal-str`." hub-session/canonical-rendezvous-reveal-str)
 
-(def ^:private exec-rendezvous-policy hub-session/exec-rendezvous-policy)
-
-(def ^:private exec-rendezvous-offer hub-session/exec-rendezvous-offer)
-
-(def ^:private exec-rendezvous-accept hub-session/exec-rendezvous-accept)
-
 (def gross-up-vault-dac-draw
   "Delegates to `hub-econ/gross-up-vault-dac-draw`."
   hub-econ/gross-up-vault-dac-draw)
-(def ^:private exec-offer hub-session/exec-offer)
-
-(def ^:private exec-accept hub-session/exec-accept)
 
 (def parse-p2p-candidate "Delegated to `bitecho.hub.messaging/parse-p2p-candidate`." hub-msg/parse-p2p-candidate)
 
@@ -689,10 +669,8 @@
 (def build-p2p-hub-relay-envelope "Delegated to `bitecho.hub.messaging/build-p2p-hub-relay-envelope`." hub-msg/build-p2p-hub-relay-envelope)
 (def resolve-effective-p2p-transport "Delegated to `bitecho.hub.messaging/resolve-effective-p2p-transport`." hub-msg/resolve-effective-p2p-transport)
 (def refresh-host-p2p-candidates "Delegated to `bitecho.hub.messaging/refresh-host-p2p-candidates`." hub-msg/refresh-host-p2p-candidates)
-(def ^:private exec-p2p-offer hub-session/exec-p2p-offer)
 
 (def private-or-mdns-candidate? "Delegated to `bitecho.hub.messaging/private-or-mdns-candidate?`." hub-msg/private-or-mdns-candidate?)
-(def ^:private exec-p2p-answer hub-session/exec-p2p-answer)
 
 (defn- math-pow-2 [n]
   #?(:clj (long (Math/pow 2.0 (double n)))
@@ -908,12 +886,6 @@
   ([state sid now-ms rto-ms privkey-bytes]
    (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes {:enqueue-actionable-events-fn enqueue-actionable-events})))
 
-(defn- exec-retransmit-outbox
-  ([state cmd-map]
-   (hub-session/exec-retransmit-outbox state cmd-map nil {:enqueue-actionable-events-fn enqueue-actionable-events}))
-  ([state cmd-map privkey-bytes]
-   (hub-session/exec-retransmit-outbox state cmd-map privkey-bytes {:enqueue-actionable-events-fn enqueue-actionable-events})))
-
 (def handle-p2p-connection-failure "Delegated to `bitecho.hub.messaging/handle-p2p-connection-failure`." hub-msg/handle-p2p-connection-failure)
 
 (def subnet-encrypted-members? "Delegated to `bitecho.hub.messaging/subnet-encrypted-members?`." hub-msg/subnet-encrypted-members?)
@@ -927,22 +899,6 @@
   "Delegated to `bitecho.hub.session/commit-delivery-outcome`."
   [state intent outcome]
   (hub-session/commit-delivery-outcome state intent outcome {:enqueue-actionable-events-fn enqueue-actionable-events}))
-
-(defn- exec-broadcast
-  ([state cmd-map privkey-bytes]
-   (exec-broadcast state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (let [prep (prepare-broadcast state cmd-map privkey-bytes opts)]
-     (if-not (:ok? prep)
-       (dissoc prep :ok?)
-       ;; Synchronous handle-command compatibility: preserves "ok" true for pure unit callers,
-       ;; while keeping "mesh_submitted" false and "peers_targeted" 0 until shell commits outcome.
-       (assoc (dissoc prep :ok?)
-              :response (assoc (:response prep) "ok" true "pending_delivery" true))))))
-
-(def ^:private exec-send hub-session/exec-send)
-
-(def ^:private exec-inbox hub-session/exec-inbox)
 
 (defn- ensure-peer-rpc-correlate
   "Hydrates the single-authority `bitecho.rpc.correlate` client table from `:peer-rpc-correlate`
@@ -1033,10 +989,6 @@
      (if (pos? aborted-n)
        (update-in st1 [:diagnostics :peer-rpc-session-closed] (fnil + 0) aborted-n)
        st1))))
-
-(defn- exec-close
-  [state cmd-map privkey-bytes]
-  (hub-session/exec-close state cmd-map privkey-bytes {:bump-peer-rpc-generation-fn bump-peer-rpc-generation}))
 
 (defn- exec-sync-account [state cmd-map]
   (let [raw-snapshots (or (get cmd-map "snapshots") (:snapshots cmd-map)
@@ -1198,86 +1150,6 @@
 (def build-ack-request-map
   "Delegates to `bitecho.hub.airgap/build-ack-request-map`."
   hub-airgap/build-ack-request-map)
-
-(defn- exec-import-poll
-  "Thin delegation shim to `bitecho.hub.airgap/exec-import-poll`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-import-poll state cmd-map privkey-bytes
-                               {:handle-wire-payload handle-wire-payload}))
-
-(defn- exec-import
-  "Thin delegation shim to `bitecho.hub.airgap/exec-import`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-import state cmd-map privkey-bytes
-                          {:handle-wire-payload handle-wire-payload}))
-
-(defn- exec-export-poll
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-poll`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-poll state cmd-map privkey-bytes
-                               {:effective-subscribed-subnets effective-subscribed-subnets}))
-
-(defn- exec-ack
-  "Thin delegation shim to `bitecho.hub.airgap/exec-ack`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-ack state cmd-map privkey-bytes
-                       {:resolve-session-id resolve-session-id
-                        :build-session-ack-envelope build-session-ack-envelope}))
-
-(defn- exec-export-ack
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-ack`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-ack state cmd-map privkey-bytes
-                              {:resolve-session-id resolve-session-id
-                               :build-session-ack-envelope build-session-ack-envelope}))
-
-(defn- exec-export-offer
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-offer`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-offer state cmd-map privkey-bytes
-                                {:exec-offer exec-offer}))
-
-(defn- exec-export-send
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-send`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-send state cmd-map privkey-bytes
-                               {:exec-send exec-send}))
-
-(defn- exec-export-reveal
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-reveal`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-reveal state cmd-map privkey-bytes
-                                 {:exec-rendezvous-accept exec-rendezvous-accept}))
-
-(defn- exec-export-p2p-offer
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-p2p-offer`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-p2p-offer state cmd-map privkey-bytes
-                                    {:exec-p2p-offer exec-p2p-offer}))
-
-(defn- exec-export-p2p-answer
-  "Thin delegation shim to `bitecho.hub.airgap/exec-export-p2p-answer`."
-  [state cmd-map privkey-bytes]
-  (hub-airgap/exec-export-p2p-answer state cmd-map privkey-bytes
-                                     {:exec-p2p-answer exec-p2p-answer}))
-
-(declare dispatch-multiplexed-command)
-
-(defn- exec-anchor-subnet
-  "Thin delegation shim to `bitecho.hub.airgap/exec-anchor-subnet`."
-  [state effective-map privkey-bytes sub-id]
-  (hub-airgap/exec-anchor-subnet state effective-map privkey-bytes sub-id
-                                 {:dispatch-multiplexed-command dispatch-multiplexed-command}))
-
-(defn- exec-epoch-tick
-  "Thin delegation shim to `bitecho.hub.airgap/exec-epoch-tick`."
-  [state effective-map privkey-bytes sub-id]
-  (hub-airgap/exec-epoch-tick state effective-map privkey-bytes sub-id
-                              {:dispatch-multiplexed-command dispatch-multiplexed-command}))
-
-(def ^:private exec-verify-subnet-anchor
-  "Delegates to `bitecho.hub.airgap/exec-verify-subnet-anchor`."
-  hub-airgap/exec-verify-subnet-anchor)
 
 ;; =============================================================================
 ;; BIP-059-S6-1: Storage, Artifact, Capability & Readthrough Hub Shims
@@ -1533,9 +1405,11 @@
   [state session-id sender msg-seq frame ack-env privkey-bytes transport-opts]
   (hub-ops/handle-peer-rpc-frame-in-session
    state session-id sender msg-seq frame ack-env privkey-bytes transport-opts
-   {:send-fn exec-send
+   {:send-fn hub-session/exec-send
     :correlate-ops peer-rpc-correlate-ops
     :now-ms (now-utc-ms)}))
+
+(declare handle-wire-payload dispatch-multiplexed-command)
 
 (def ^:private signing-command-verbs
   "Set of protocol command verbs that require signing private key bytes.
@@ -1639,31 +1513,6 @@
                  (fn [state effective-map privkey-bytes opts]
                    (case (or (get effective-map "cmd") (:cmd effective-map))
                      "discover" (exec-discover state)
-                     "register-home-set" (exec-register-home-set state effective-map privkey-bytes)
-                     "offer" (cond
-                               (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
-                               (exec-offer state effective-map privkey-bytes opts)
-
-                               (= "accept" offer-action)
-                               (exec-accept state effective-map privkey-bytes)
-
-                               :else
-                               {:state (hub-common/bump-diag state :invalid-offer-action)
-                                :response {"ok" false
-                                           "error" "invalid-offer-action"
-                                           "action" offer-action}
-                                :net-envelopes []
-                                :stdout-events []})
-                     "accept" (exec-accept state effective-map privkey-bytes)
-                     "p2p-offer" (exec-p2p-offer state effective-map privkey-bytes)
-                     "p2p-answer" (exec-p2p-answer state effective-map privkey-bytes)
-                     "broadcast" (exec-broadcast state effective-map privkey-bytes opts)
-                     "rendezvous-policy" (exec-rendezvous-policy state effective-map)
-                     "rendezvous-offer" (exec-rendezvous-offer state effective-map privkey-bytes)
-                     "rendezvous-accept" (exec-rendezvous-accept state effective-map privkey-bytes)
-                     "send" (exec-send state effective-map privkey-bytes)
-                     "inbox" (exec-inbox state effective-map)
-                     "close" (exec-close state effective-map privkey-bytes)
                      "account" (exec-sync-account state effective-map)
                      "sync-account" (exec-sync-account state effective-map)
                      "query-chain-state" (let [env (build-chain-state-query-envelope (:pubkey state) privkey-bytes effective-map)]
@@ -1671,21 +1520,6 @@
                                             :response {"ok" true "query_sent" true}
                                             :net-envelopes [env]
                                             :stdout-events []})
-                     "anchor-subnet" (exec-anchor-subnet state effective-map privkey-bytes (or sub-id-str "global"))
-                     "epoch-tick" (exec-epoch-tick state effective-map privkey-bytes (or sub-id-str "global"))
-                     "verify-subnet-anchor" (exec-verify-subnet-anchor state effective-map (or sub-id-str "global"))
-                     "retransmit-outbox" (exec-retransmit-outbox state effective-map privkey-bytes)
-                     "export-poll" (exec-export-poll state effective-map privkey-bytes)
-                     "import-poll" (exec-import-poll state effective-map privkey-bytes)
-                     "import" (exec-import state effective-map privkey-bytes)
-                     "import-envelope" (exec-import state effective-map privkey-bytes)
-                     "export-offer" (exec-export-offer state effective-map privkey-bytes)
-                     "export-reveal" (exec-export-reveal state effective-map privkey-bytes)
-                     "export-p2p-offer" (exec-export-p2p-offer state effective-map privkey-bytes)
-                     "export-p2p-answer" (exec-export-p2p-answer state effective-map privkey-bytes)
-                     "export-send" (exec-export-send state effective-map privkey-bytes)
-                     "ack" (exec-ack state effective-map privkey-bytes)
-                     "export-ack" (exec-export-ack state effective-map privkey-bytes)
                      "service"
                      (let [sub (str/lower-case (str (or (get effective-map "subcommand") (:subcommand effective-map) "list")))
                            peer (or (get effective-map "peer") (:peer effective-map))
@@ -1811,8 +1645,13 @@
                                                      :sync-account-fn exec-sync-account
                                                      :encode-fn encode-light-state
                                                      :decode-fn decode-light-state
-                                                     :send-fn exec-send
-                                                     :correlate-ops peer-rpc-correlate-ops)
+                                                     :send-fn hub-session/exec-send
+                                                     :correlate-ops peer-rpc-correlate-ops
+                                                     :handle-wire-payload handle-wire-payload
+                                                     :effective-subscribed-subnets effective-subscribed-subnets
+                                                     :enqueue-actionable-events-fn enqueue-actionable-events
+                                                     :bump-peer-rpc-generation-fn bump-peer-rpc-generation
+                                                     :dispatch-multiplexed-command dispatch-multiplexed-command)
                                         :now-ms eff-now
                                         :dispatch-fn fallback-dispatch})
                              reply-payload (some #(when (and (= :fx/emit (:fx/type %))

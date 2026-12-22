@@ -597,8 +597,8 @@
                  :op :hub.storage/seed-policies}]]))))
 
 (def ^:private light-command-hub-routes
-  "BIP-059-S6-5a / S6-5d: Direct hub routes owned natively by `bitecho.kernel` without
-   calling `:dispatch-fn` or introducing any cycle back to light-node core."
+  "BIP-059-S6-5a / S6-5d / S6-7 (Wave 8C): Direct hub routes owned natively by `bitecho.kernel`
+   without calling `:dispatch-fn` or introducing any cycle back to light-node core."
   {"storage-put"           [:storage :hub.storage/exec-storage-put]
    "storage-get"           [:storage :hub.storage/exec-storage-get]
    "storage-list"          [:storage :hub.storage/exec-storage-list]
@@ -611,6 +611,7 @@
    "capability-list"       [:storage :hub.storage/exec-capability-list]
    "p2p-channel-state"     [:messaging :hub.msg/exec-p2p-channel-state]
    "p2p_channel_state"     [:messaging :hub.msg/exec-p2p-channel-state]
+   "broadcast"             [:messaging :hub.msg/exec-broadcast]
    "bip-submit"            [:sync :hub.sync/exec-bip-submit]
    "bip-consent"           [:sync :hub.sync/exec-bip-consent]
    "bip-object"            [:sync :hub.sync/exec-bip-object]
@@ -664,7 +665,35 @@
    "rpc-responses"         [:ops :hub.ops/exec-peer-rpc-responses]
    "rpc-policy"            [:ops :hub.ops/exec-peer-rpc-policy]
    "rpc-respond"           [:ops :hub.ops/exec-peer-rpc-respond]
-   "statusz"               [:ops :hub.ops/exec-statusz]})
+   "statusz"               [:ops :hub.ops/exec-statusz]
+   ;; Session hub (BIP-059-S6-7 / Wave 8C direct routing)
+   "register-home-set"     [:session :hub.session/exec-register-home-set]
+   "offer"                 [:session :hub.session/exec-offer]
+   "accept"                [:session :hub.session/exec-accept]
+   "p2p-offer"             [:session :hub.session/exec-p2p-offer]
+   "p2p-answer"            [:session :hub.session/exec-p2p-answer]
+   "rendezvous-policy"     [:session :hub.session/exec-rendezvous-policy]
+   "rendezvous-offer"      [:session :hub.session/exec-rendezvous-offer]
+   "rendezvous-accept"     [:session :hub.session/exec-rendezvous-accept]
+   "send"                  [:session :hub.session/exec-send]
+   "inbox"                 [:session :hub.session/exec-inbox]
+   "close"                 [:session :hub.session/exec-close]
+   "retransmit-outbox"     [:session :hub.session/exec-retransmit-outbox]
+   ;; Airgap & Anchor hub (BIP-059-S6-7 / Wave 8C direct routing)
+   "export-poll"           [:airgap :hub.airgap/exec-export-poll]
+   "import-poll"           [:airgap :hub.airgap/exec-import-poll]
+   "import"                [:airgap :hub.airgap/exec-import]
+   "import-envelope"       [:airgap :hub.airgap/exec-import]
+   "export-offer"          [:airgap :hub.airgap/exec-export-offer]
+   "export-reveal"         [:airgap :hub.airgap/exec-export-reveal]
+   "export-p2p-offer"      [:airgap :hub.airgap/exec-export-p2p-offer]
+   "export-p2p-answer"     [:airgap :hub.airgap/exec-export-p2p-answer]
+   "export-send"           [:airgap :hub.airgap/exec-export-send]
+   "ack"                   [:airgap :hub.airgap/exec-ack]
+   "export-ack"            [:airgap :hub.airgap/exec-export-ack]
+   "anchor-subnet"         [:airgap :hub.airgap/exec-anchor-subnet]
+   "epoch-tick"            [:airgap :hub.airgap/exec-epoch-tick]
+   "verify-subnet-anchor"  [:airgap :hub.airgap/exec-verify-subnet-anchor]})
 
 (defn- exec-direct-hub-light-command
   [hub-kind action light-st cmd-map privkey-bytes sub-id opts now-ms]
@@ -692,7 +721,16 @@
         :hub.storage/exec-capability-list (hub-storage/exec-capability-list light-st cmd-map))
 
       :messaging
-      (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (:retransmit-fn opts))
+      (case action
+        :hub.msg/exec-p2p-channel-state
+        (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (:retransmit-fn opts))
+
+        :hub.msg/exec-broadcast
+        (let [prep (hub-msg/prepare-broadcast light-st cmd-map privkey-bytes opts)]
+          (if-not (:ok? prep)
+            (dissoc prep :ok?)
+            (assoc (dissoc prep :ok?)
+                   :response (assoc (:response prep) "ok" true "pending_delivery" true)))))
 
       :sync
       (case action
@@ -759,7 +797,139 @@
                                           "prepared" true
                                           "http_url" (:http-url (hub-ops/prepare-statusz-query light-st cmd-with-ts {}))}
                                :net-envelopes []
-                               :stdout-events []}))))
+                               :stdout-events []})
+
+      :session
+      (case action
+        :hub.session/exec-register-home-set
+        (hub-session/exec-register-home-set light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-offer
+        (let [raw-act (or (get cmd-map "action") (:action cmd-map))
+              offer-action (when (some? raw-act)
+                             (str/lower-case (str/trim (str raw-act))))]
+          (cond
+            (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
+            (hub-session/exec-offer light-st cmd-map privkey-bytes opts)
+
+            (= "accept" offer-action)
+            (hub-session/exec-accept light-st cmd-map privkey-bytes)
+
+            :else
+            {:state (hub-common/bump-diag light-st :invalid-offer-action)
+             :response {"ok" false
+                        "error" "invalid-offer-action"
+                        "action" offer-action}
+             :net-envelopes []
+             :stdout-events []}))
+
+        :hub.session/exec-accept
+        (hub-session/exec-accept light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-p2p-offer
+        (hub-session/exec-p2p-offer light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-p2p-answer
+        (hub-session/exec-p2p-answer light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-rendezvous-policy
+        (hub-session/exec-rendezvous-policy light-st cmd-map)
+
+        :hub.session/exec-rendezvous-offer
+        (hub-session/exec-rendezvous-offer light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-rendezvous-accept
+        (hub-session/exec-rendezvous-accept light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-send
+        (hub-session/exec-send light-st cmd-map privkey-bytes)
+
+        :hub.session/exec-inbox
+        (hub-session/exec-inbox light-st cmd-map)
+
+        :hub.session/exec-close
+        (hub-session/exec-close
+         light-st cmd-map privkey-bytes
+         (cond-> {}
+           (:bump-peer-rpc-generation-fn opts)
+           (assoc :bump-peer-rpc-generation-fn (:bump-peer-rpc-generation-fn opts))))
+
+        :hub.session/exec-retransmit-outbox
+        (hub-session/exec-retransmit-outbox
+         light-st cmd-map privkey-bytes
+         (cond-> {}
+           (:enqueue-actionable-events-fn opts)
+           (assoc :enqueue-actionable-events-fn (:enqueue-actionable-events-fn opts)))))
+
+      :airgap
+      (case action
+        :hub.airgap/exec-export-poll
+        (hub-airgap/exec-export-poll
+         light-st cmd-map privkey-bytes
+         (cond-> {}
+           (:effective-subscribed-subnets opts)
+           (assoc :effective-subscribed-subnets (:effective-subscribed-subnets opts))))
+
+        :hub.airgap/exec-import-poll
+        (hub-airgap/exec-import-poll
+         light-st cmd-map privkey-bytes
+         (cond-> {}
+           (:handle-wire-payload opts)
+           (assoc :handle-wire-payload (:handle-wire-payload opts))))
+
+        :hub.airgap/exec-import
+        (hub-airgap/exec-import
+         light-st cmd-map privkey-bytes
+         (cond-> {}
+           (:handle-wire-payload opts)
+           (assoc :handle-wire-payload (:handle-wire-payload opts))))
+
+        :hub.airgap/exec-export-offer
+        (hub-airgap/exec-export-offer light-st cmd-map privkey-bytes
+                                      {:exec-offer hub-session/exec-offer})
+
+        :hub.airgap/exec-export-reveal
+        (hub-airgap/exec-export-reveal light-st cmd-map privkey-bytes
+                                       {:exec-rendezvous-accept hub-session/exec-rendezvous-accept})
+
+        :hub.airgap/exec-export-p2p-offer
+        (hub-airgap/exec-export-p2p-offer light-st cmd-map privkey-bytes
+                                          {:exec-p2p-offer hub-session/exec-p2p-offer})
+
+        :hub.airgap/exec-export-p2p-answer
+        (hub-airgap/exec-export-p2p-answer light-st cmd-map privkey-bytes
+                                           {:exec-p2p-answer hub-session/exec-p2p-answer})
+
+        :hub.airgap/exec-export-send
+        (hub-airgap/exec-export-send light-st cmd-map privkey-bytes
+                                     {:exec-send hub-session/exec-send})
+
+        :hub.airgap/exec-ack
+        (hub-airgap/exec-ack light-st cmd-map privkey-bytes
+                             {:resolve-session-id hub-msg/resolve-session-id
+                              :build-session-ack-envelope hub-msg/build-session-ack-envelope})
+
+        :hub.airgap/exec-export-ack
+        (hub-airgap/exec-export-ack light-st cmd-map privkey-bytes
+                                    {:resolve-session-id hub-msg/resolve-session-id
+                                     :build-session-ack-envelope hub-msg/build-session-ack-envelope})
+
+        :hub.airgap/exec-anchor-subnet
+        (hub-airgap/exec-anchor-subnet
+         light-st cmd-map privkey-bytes (or sub "global")
+         (cond-> {}
+           (:dispatch-multiplexed-command opts)
+           (assoc :dispatch-multiplexed-command (:dispatch-multiplexed-command opts))))
+
+        :hub.airgap/exec-epoch-tick
+        (hub-airgap/exec-epoch-tick
+         light-st cmd-map privkey-bytes (or sub "global")
+         (cond-> {}
+           (:dispatch-multiplexed-command opts)
+           (assoc :dispatch-multiplexed-command (:dispatch-multiplexed-command opts))))
+
+        :hub.airgap/exec-verify-subnet-anchor
+        (hub-airgap/exec-verify-subnet-anchor light-st cmd-map (or sub "global"))))))
 
 (defmethod apply-verb :light/command
   [state event]

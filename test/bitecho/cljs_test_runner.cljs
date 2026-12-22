@@ -159,6 +159,7 @@
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
             [bitecho.index.entity-envelope-test]
+            [bitecho.kernel-direct-hub-routes-test]
             [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
             [bitecho.live-tracker-artifact-fold-test]
             [bitecho.lumen0196-sync-stale-pointer-cache-test]
@@ -416,6 +417,7 @@
                'bitecho.bip059-s5b3-tracker-marker-test
                'bitecho.wave7a-streamlet-cache-and-l1-polish-test
                'bitecho.hub-wire-ingress-test
+               'bitecho.kernel-direct-hub-routes-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
