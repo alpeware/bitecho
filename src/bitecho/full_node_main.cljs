@@ -3210,6 +3210,13 @@
                         since-bseq (parse-int (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
                                                   (get qparams "since_broadcast_seq") (get qparams "since-broadcast-seq")
                                                   (get-header req "x-bitecho-since-broadcast-seq")) 0)
+                        raw-poll-epoch (let [v (cond
+                                                 (contains? body-json "poll_epoch") (get body-json "poll_epoch")
+                                                 (contains? body-json "poll-epoch") (get body-json "poll-epoch")
+                                                 (contains? qparams "poll_epoch") (get qparams "poll_epoch")
+                                                 (contains? qparams "poll-epoch") (get qparams "poll-epoch")
+                                                 :else (get-header req "x-bitecho-poll-epoch"))]
+                                         (when (some? v) v))
                         ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
                                              (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
                         nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
@@ -3234,11 +3241,13 @@
                                          :timestamp-ms ts-ms
                                          :nonce nonce
                                          :signature sig
+                                         :current-epoch (current-finalized-epoch rt)
                                          :now-ms now-ms}
+                                  (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
                                   (seq subs) (assoc :subnets subs))
                         r (reduce-relay-atom! relay-atom poll-ev)]
                     (if-not (:ok? r)
-                      (send-json! res 403 (:response r))
+                      (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
                       (let [msgs (get-in r [:response "messages"] [])
                             bcasts (get-in r [:response "broadcasts"] [])
                             norm-pk (get-in r [:response "pubkey"])]

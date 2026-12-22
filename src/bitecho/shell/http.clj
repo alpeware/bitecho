@@ -1968,7 +1968,13 @@
                                                          (first (get headers :header/x-bitecho-since-broadcast-seq))
                                                          0)))
                                 (catch Exception _ 0))
-                query-pop? (boolean (some #(contains? query-params %) ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts"]))
+                raw-poll-epoch (cond
+                                 (contains? body-json "poll_epoch") (get body-json "poll_epoch")
+                                 (contains? body-json "poll-epoch") (get body-json "poll-epoch")
+                                 (contains? query-params "poll_epoch") (get query-params "poll_epoch")
+                                 (contains? query-params "poll-epoch") (get query-params "poll-epoch")
+                                 :else (first (get headers :header/x-bitecho-poll-epoch)))
+                query-pop? (boolean (some #(contains? query-params %) ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"]))
                 ts-ms (try (Long/parseLong (str (or (get body-json "timestamp_ms")
                                                     (get body-json "timestamp-ms")
                                                     (get body-json "ts")
@@ -2003,7 +2009,9 @@
                                   (and (number? parsed-wait)
                                        (or (neg? parsed-wait) (> parsed-wait 25000))))]
             (cond
-              (and query-pop? (or (str/blank? (str signature)) (str/blank? (str nonce)) (zero? ts-ms)))
+              (and query-pop? (or (str/blank? (str signature))
+                                  (str/blank? (str nonce))
+                                  (and (zero? ts-ms) (nil? raw-poll-epoch))))
               (send-response exchange
                              {:response/status 403
                               :response/headers {"Content-Type" "application/json; charset=utf-8"}
@@ -2018,6 +2026,9 @@
               :else
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
+                    cur-ep (when-let [f (:current-epoch-fn config)]
+                             (try (f) (catch Exception _ nil)))
+                    server-ep (or cur-ep (:current-epoch config))
                     poll-event (cond-> {:type :relay-poll
                                         :pubkey pubkey
                                         :since-seq since-seq
@@ -2026,11 +2037,13 @@
                                         :nonce nonce
                                         :signature signature
                                         :now-ms now-ms}
+                                 (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
+                                 (integer? server-ep) (assoc :current-epoch server-ep)
                                  subnets (assoc :subnets subnets))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % poll-event))]
                 (if-not (:ok? r)
                   (send-response exchange
-                                 {:response/status 403
+                                 {:response/status (if (= :poll-epoch-unsynced (:error r)) 503 403)
                                   :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                   :response/body (json/write-str (:response r))})
                   (let [msgs (get-in r [:response "messages"] [])
