@@ -562,6 +562,161 @@
                  :code :empty-subnet-policies-seed
                  :op :hub.storage/seed-policies}]]))))
 
+(def ^:private privkey-leak-keys
+  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
+    :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
+    :private-key :privkey :ephemeral-priv})
+
+(defn- strip-privkey-material
+  "Axiom L1: Recursively strips `:privkey-bytes` / `\"privkey_bytes\"` keys and any
+   direct `privkey-bytes` reference from emitted effects, diagnostics, and responses.
+   Safe on CLJS string-keyed `sorted-map`s (never probes keyword keys via `dissoc`)."
+  [x privkey-bytes]
+  (cond
+    (and (some? privkey-bytes) (identical? x privkey-bytes))
+    nil
+
+    (map? x)
+    (reduce-kv
+     (fn [acc k v]
+       (if (or (contains? privkey-leak-keys k)
+               (and (some? privkey-bytes) (identical? v privkey-bytes)))
+         acc
+         (assoc acc k (strip-privkey-material v privkey-bytes))))
+     (if (sorted? x) (empty x) {})
+     x)
+
+    (vector? x)
+    (mapv #(strip-privkey-material % privkey-bytes) x)
+
+    (set? x)
+    (into (empty x) (map #(strip-privkey-material % privkey-bytes) x))
+
+    (sequential? x)
+    (doall (map #(strip-privkey-material % privkey-bytes) x))
+
+    :else x))
+
+(def ^:private light-command-hub-routes
+  "BIP-059-S6-5a: Direct hub routes owned natively by `bitecho.kernel` without
+   calling `:dispatch-fn` or introducing any cycle back to light-node core."
+  {"storage-put"        [:storage :hub.storage/exec-storage-put]
+   "storage-get"        [:storage :hub.storage/exec-storage-get]
+   "storage-list"       [:storage :hub.storage/exec-storage-list]
+   "artifact-put"       [:storage :hub.storage/exec-artifact-put]
+   "artifact-get"       [:storage :hub.storage/exec-artifact-get]
+   "artifact-list"      [:storage :hub.storage/exec-artifact-list]
+   "artifact-revoke"    [:storage :hub.storage/exec-artifact-revoke]
+   "capability-publish" [:storage :hub.storage/exec-capability-publish]
+   "capability-resolve" [:storage :hub.storage/exec-capability-resolve]
+   "capability-list"    [:storage :hub.storage/exec-capability-list]
+   "p2p-channel-state"  [:messaging :hub.msg/exec-p2p-channel-state]
+   "p2p_channel_state"  [:messaging :hub.msg/exec-p2p-channel-state]
+   "bip-submit"         [:sync :hub.sync/exec-bip-submit]
+   "bip-consent"        [:sync :hub.sync/exec-bip-consent]
+   "bip-object"         [:sync :hub.sync/exec-bip-object]
+   "bip-status"         [:sync :hub.sync/exec-bip-status]
+   "bounties"           [:sync :hub.sync/exec-bounties]
+   "bounty-list"        [:sync :hub.sync/exec-bounties]})
+
+(defn- exec-direct-hub-light-command
+  [hub-kind action light-st cmd-map privkey-bytes sub-id opts now-ms]
+  (let [cmd-with-ts (if (and (integer? now-ms)
+                             (map? cmd-map)
+                             (nil? (get cmd-map "now_ms"))
+                             (nil? (:now-ms cmd-map)))
+                      (assoc cmd-map :now-ms (long now-ms))
+                      cmd-map)
+        sub (or sub-id (:subnet-id light-st))]
+    (case hub-kind
+      :storage
+      (case action
+        :hub.storage/exec-storage-put (hub-storage/exec-storage-put light-st cmd-with-ts privkey-bytes sub)
+        :hub.storage/exec-storage-get (hub-storage/exec-storage-get light-st cmd-with-ts privkey-bytes sub)
+        :hub.storage/exec-storage-list (hub-storage/exec-storage-list light-st cmd-with-ts)
+        :hub.storage/exec-artifact-put (hub-storage/exec-artifact-put light-st cmd-with-ts privkey-bytes sub)
+        :hub.storage/exec-artifact-get (hub-storage/exec-artifact-get light-st cmd-with-ts sub)
+        :hub.storage/exec-artifact-list (hub-storage/exec-artifact-list light-st cmd-with-ts)
+        :hub.storage/exec-artifact-revoke (hub-storage/exec-artifact-revoke light-st cmd-with-ts privkey-bytes sub)
+        :hub.storage/exec-capability-publish (hub-storage/exec-capability-publish light-st cmd-with-ts privkey-bytes sub)
+        :hub.storage/exec-capability-resolve (hub-storage/exec-capability-resolve light-st cmd-with-ts privkey-bytes sub)
+        :hub.storage/exec-capability-list (hub-storage/exec-capability-list light-st cmd-with-ts))
+
+      :messaging
+      (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (:retransmit-fn opts))
+
+      :sync
+      (case action
+        :hub.sync/exec-bip-submit (hub-sync/exec-bip-submit light-st cmd-with-ts privkey-bytes sub)
+        :hub.sync/exec-bip-consent (hub-sync/exec-bip-consent light-st cmd-with-ts privkey-bytes sub)
+        :hub.sync/exec-bip-object (hub-sync/exec-bip-object light-st cmd-with-ts privkey-bytes sub)
+        :hub.sync/exec-bip-status (hub-sync/exec-bip-status light-st cmd-with-ts sub)
+        :hub.sync/exec-bounties (hub-sync/exec-bounties light-st cmd-with-ts)))))
+
+(defmethod apply-verb :light/command
+  [state event]
+  (let [cmd-map (or (:cmd-map event) {})
+        cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))
+        privkey-bytes (:privkey-bytes event)]
+    (if (contains? #{:wire :rpc :mcp} (:ingress event))
+      [state [{:fx/type :fx/diagnose
+               :code :light-command-untrusted-ingress
+               :op :light/command
+               :cmd cmd-name
+               :ingress (:ingress event)}]]
+      (let [light-st (or (:light-state event) {})
+            sub-id (:subnet-id event)
+            opts (:opts event)
+            now-ms (:now-ms event)
+            dispatch-fn (:dispatch-fn event)
+            route (get light-command-hub-routes cmd-name)
+            raw-res (cond
+                      (some? route)
+                      (exec-direct-hub-light-command
+                       (first route) (second route) light-st cmd-map privkey-bytes sub-id opts now-ms)
+
+                      (fn? dispatch-fn)
+                      (dispatch-fn light-st cmd-map privkey-bytes opts)
+
+                      :else
+                      {:state light-st
+                       :response {"ok" false
+                                  "error" "unknown-command"
+                                  "cmd" cmd-name}
+                       :net-envelopes []
+                       :stdout-events []
+                       :effects [{:fx/type :fx/diagnose
+                                  :code :unknown-light-command
+                                  :cmd cmd-name}]})
+            new-light-st (or (:state raw-res) light-st)
+            safe-resp (strip-privkey-material (:response raw-res) privkey-bytes)
+            safe-envs (strip-privkey-material (vec (or (:net-envelopes raw-res) [])) privkey-bytes)
+            safe-stdout (strip-privkey-material (vec (or (:stdout-events raw-res) [])) privkey-bytes)
+            safe-raw-fx (strip-privkey-material (vec (or (:effects raw-res) [])) privkey-bytes)
+            safe-extras (when (map? raw-res)
+                          (strip-privkey-material
+                           (dissoc raw-res :state :response :net-envelopes :stdout-events :effects)
+                           privkey-bytes))
+            [_ lifted-fx] (fx/lift-result
+                           new-light-st
+                           {:state new-light-st
+                            :net-envelopes safe-envs
+                            :stdout-events safe-stdout
+                            :effects safe-raw-fx})
+            safe-lifted-fx (strip-privkey-material (vec lifted-fx) privkey-bytes)
+            reply-fx {:fx/type :fx/emit
+                      :channel :reply
+                      :op :light/command-result
+                      :payload (cond-> {:response safe-resp
+                                        :net-envelopes safe-envs
+                                        :stdout-events safe-stdout
+                                        :effects safe-raw-fx}
+                                 (seq safe-extras)
+                                 (assoc :extra safe-extras))}
+            out-fx (into [reply-fx] safe-lifted-fx)]
+        [(assoc-in state [:ephemeral :light/last-state] new-light-st)
+         out-fx]))))
+
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.
    Only `:wire` with a positive integer `:schema-version` is open-world."

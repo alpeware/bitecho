@@ -37,16 +37,35 @@
   [state]
   (= :open (:phase state)))
 
-(defn- stale-gen-check
+(defn- classify-generation-error
+  "Unconditional integer generation fence (`BIP-059-S6-5a`):
+   - `nil` or non-integer `:generation` -> `:missing-or-stale-generation` (even at `cur-gen == 0`)
+   - integer `!= cur-gen` -> `:stale-generation-ignored`
+   - matching integer -> `nil`"
   [state event]
   (let [cur-gen (long (or (:generation state) 0))
         ev-gen (:generation event)]
-    (and (some? ev-gen) (not= (long ev-gen) cur-gen))))
+    (cond
+      (not (integer? ev-gen)) :missing-or-stale-generation
+      (not= (long ev-gen) cur-gen) :stale-generation-ignored
+      :else nil)))
+
+(defn- reject-stale-generation
+  [st cur-gen op event err-code]
+  [(-> st
+       (update :ignored-stale (fnil inc 0))
+       (update :dropped (fnil inc 0)))
+   [{:fx/type :fx/diagnose
+     :code err-code
+     :op op
+     :expected-generation cur-gen
+     :actual-generation (:generation event)}]])
 
 (defn transition-shell-lifecycle
   "Pure single-authority reducer `(transition-shell-lifecycle state event) -> [state' fx]`.
-   Enforces monotonic `:generation`, ignores stale callbacks (`gen != current`) with
-   a counted `:stale-generation-ignored` `:fx/diagnose` effect, and never fails silently."
+   Enforces monotonic `:generation`, unconditionally requires integer `:generation` on
+   generation-bound callbacks (`gen == current`), enforces strict `:persist-ack` `:req-id`
+   binding, and never fails silently."
   [state event]
   (let [st (if (map? state) state (init-shell-lifecycle))
         op (:op event)
@@ -75,15 +94,8 @@
            :generation next-gen}]])
 
       :dial-open
-      (if (stale-gen-check st event)
-        [(-> st
-             (update :ignored-stale (fnil inc 0))
-             (update :dropped (fnil inc 0)))
-         [{:fx/type :fx/diagnose
-           :code :stale-generation-ignored
-           :op :dial-open
-           :expected-generation cur-gen
-           :actual-generation (:generation event)}]]
+      (if-let [err-code (classify-generation-error st event)]
+        (reject-stale-generation st cur-gen :dial-open event err-code)
         [(assoc st :phase :open :last-error nil)
          [{:fx/type :fx/telemetry
            :op :lifecycle-phase
@@ -92,15 +104,8 @@
            :generation cur-gen}]])
 
       :dial-fail
-      (if (stale-gen-check st event)
-        [(-> st
-             (update :ignored-stale (fnil inc 0))
-             (update :dropped (fnil inc 0)))
-         [{:fx/type :fx/diagnose
-           :code :stale-generation-ignored
-           :op :dial-fail
-           :expected-generation cur-gen
-           :actual-generation (:generation event)}]]
+      (if-let [err-code (classify-generation-error st event)]
+        (reject-stale-generation st cur-gen :dial-fail event err-code)
         (let [err (or (:error event) :dial-failed)]
           [(-> st
                (assoc :phase :degraded :last-error err)
@@ -113,15 +118,8 @@
              :generation cur-gen}]]))
 
       :close
-      (if (stale-gen-check st event)
-        [(-> st
-             (update :ignored-stale (fnil inc 0))
-             (update :dropped (fnil inc 0)))
-         [{:fx/type :fx/diagnose
-           :code :stale-generation-ignored
-           :op :close
-           :expected-generation cur-gen
-           :actual-generation (:generation event)}]]
+      (if-let [err-code (classify-generation-error st event)]
+        (reject-stale-generation st cur-gen :close event err-code)
         [(-> st
              (assoc :phase :closed :last-error (:reason event))
              (update :close-count (fnil inc 0)))
@@ -144,33 +142,27 @@
            :generation cur-gen}]])
 
       :persist-ack
-      (if (stale-gen-check st event)
-        [(-> st
-             (update :ignored-stale (fnil inc 0))
-             (update :dropped (fnil inc 0)))
-         [{:fx/type :fx/diagnose
-           :code :stale-generation-ignored
-           :op :persist-ack
-           :expected-generation cur-gen
-           :actual-generation (:generation event)}]]
-        [(if (= (:req-id event) (get-in st [:pending-persist :req-id]))
-           (assoc st :pending-persist nil :last-error nil)
-           st)
-         [{:fx/type :fx/telemetry
-           :op :persist-committed
-           :req-id (:req-id event)
-           :generation cur-gen}]])
+      (if-let [err-code (classify-generation-error st event)]
+        (reject-stale-generation st cur-gen :persist-ack event err-code)
+        (let [expected-req-id (get-in st [:pending-persist :req-id])
+              actual-req-id (:req-id event)]
+          (if (and (some? (:pending-persist st))
+                   (= actual-req-id expected-req-id))
+            [(assoc st :pending-persist nil :last-error nil)
+             [{:fx/type :fx/telemetry
+               :op :persist-committed
+               :req-id actual-req-id
+               :generation cur-gen}]]
+            [(update st :dropped (fnil inc 0))
+             [{:fx/type :fx/diagnose
+               :code :persist-ack-req-id-mismatch
+               :expected-req-id expected-req-id
+               :actual-req-id actual-req-id
+               :generation cur-gen}]])))
 
       :persist-fail
-      (if (stale-gen-check st event)
-        [(-> st
-             (update :ignored-stale (fnil inc 0))
-             (update :dropped (fnil inc 0)))
-         [{:fx/type :fx/diagnose
-           :code :stale-generation-ignored
-           :op :persist-fail
-           :expected-generation cur-gen
-           :actual-generation (:generation event)}]]
+      (if-let [err-code (classify-generation-error st event)]
+        (reject-stale-generation st cur-gen :persist-fail event err-code)
         (let [err (or (:error event) :persist-failed)]
           [(-> st
                (assoc :pending-persist nil :last-error err)

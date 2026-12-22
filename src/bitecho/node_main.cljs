@@ -39,6 +39,7 @@
             [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -3685,9 +3686,11 @@
   (ln-shared/ordered-validator-candidates bootstrap-descriptor home-set validator-cursor))
 
 (defn init-conn-state
-  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
+  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)
+   and attaches the live single-authority `runtime-adapter` shell lifecycle slot (`BIP-059-S6-5a`)."
   []
-  (conn-core/init-conn-state))
+  (assoc (conn-core/init-conn-state)
+         :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :node-light-node})))
 
 (defn transition-conn
   "Delegates to shared pure `.cljc` `bitecho.light-node.conn/transition-conn` (`BIP-037` Wave 4 §A4)."
@@ -3716,11 +3719,13 @@
        nil))))
 
 (defn apply-conn-event!
-  "Atomically transitions `conn-atom` via `transition-conn` and executes effects outside the swap."
+  "Atomically transitions `conn-atom` via `transition-conn`, executes effects outside the swap,
+   and drives the live `runtime-adapter` lifecycle slot (`BIP-059-S6-5a`)."
   ([conn-atom event] (apply-conn-event! conn-atom event nil))
   ([conn-atom event opts]
    (let [effects (state-root/swap-transition! conn-atom #(transition-conn % event))]
      (execute-conn-effects! effects opts)
+     (ln-shared/apply-shell-lifecycle-event! conn-atom :node-light-node event)
      @conn-atom)))
 
 (defn load-transport-floor!

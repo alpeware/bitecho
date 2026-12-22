@@ -23,6 +23,8 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.shell :as shell]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
@@ -3408,34 +3410,39 @@
       (when-let [prep! (:prepare-peer-node! io)] (prep! peer-node))
       (try ((:set-max-message-size! io) peer-node) (catch #?(:clj Throwable :cljs :default) _ nil))
       (let [peer-key ((:peer-node-key io) peer-node)
-            peer-cid (atom 0)
-            bound-sender (atom nil)
-            bound-gen (atom nil)
-            on-close-fired? (atom false)
+            ingress-peer-state (atom {:peer-cid 0
+                                      :bound-sender nil
+                                      :bound-gen nil
+                                      :on-close-fired? false})
             peer-send! (fn [env]
                          (let [payload (try
                                          (if ((:bytes-pred io) env) env (fressian/encode-wire env))
                                          (catch #?(:clj Throwable :cljs :default) _ nil))]
                            (if (nil? payload)
                              false
-                             (try ((:api-send! io) peer-node payload (int (or @peer-cid 0))) true
+                             (try ((:api-send! io) peer-node payload (int (or (:peer-cid @ingress-peer-state) 0))) true
                                   (catch #?(:clj Throwable :cljs :default) _ false)))))
             on-close-fn (fn [_]
-                          (when (compare-and-set! on-close-fired? false true)
-                            (swap! ingress-peers-atom dissoc peer-key)
-                            (when-let [peer @bound-sender]
-                              (let [my-gen @bound-gen
-                                    cur-gen (long (or (when p2p-peers-atom (get-in @p2p-peers-atom [peer :generation])) 0))]
-                                (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
-                                  (when state-atom
-                                    (swap! state-atom update-in [:diagnostics :ignored-stale] (fnil inc 0)))
-                                  (when (or (zero? cur-gen) (and my-gen (pos? (long my-gen)) (= (long my-gen) cur-gen)))
-                                    (let [entry (when p2p-peers-atom (get @p2p-peers-atom peer))
-                                          sid (:session-id entry)]
-                                      (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer))
-                                      (when (and state-atom sid (get-in @state-atom [:sessions sid]))
-                                        (emit-p2p-channel-state!
-                                         state-atom (:privkey-bytes identity) event-out sid false {:error "channel-closed"} nil nil)))))))))
+                          (let [prev (volatile! nil)]
+                            (swap! ingress-peer-state
+                                   (fn [st]
+                                     (vreset! prev st)
+                                     (assoc st :on-close-fired? true)))
+                            (when-not (:on-close-fired? @prev)
+                              (swap! ingress-peers-atom dissoc peer-key)
+                              (when-let [peer (:bound-sender @prev)]
+                                (let [my-gen (:bound-gen @prev)
+                                      cur-gen (long (or (when p2p-peers-atom (get-in @p2p-peers-atom [peer :generation])) 0))]
+                                  (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
+                                    (when state-atom
+                                      (swap! state-atom update-in [:diagnostics :ignored-stale] (fnil inc 0)))
+                                    (when (or (zero? cur-gen) (and my-gen (pos? (long my-gen)) (= (long my-gen) cur-gen)))
+                                      (let [entry (when p2p-peers-atom (get @p2p-peers-atom peer))
+                                            sid (:session-id entry)]
+                                        (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer))
+                                        (when (and state-atom sid (get-in @state-atom [:sessions sid]))
+                                          (emit-p2p-channel-state!
+                                           state-atom (:privkey-bytes identity) event-out sid false {:error "channel-closed"} nil nil))))))))))
             peer-close! (fn []
                           (try
                             (when-let [close-extra! (:close-peer-extra! io)] (close-extra! peer-node))
@@ -3447,12 +3454,12 @@
                                    state-root/default-max-ingress-peers :shell/ingress-peers state-atom)
         ((:api-set-callbacks! io)
          peer-node
-         {:on-open (fn [evt] (reset! peer-cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)))
-          :on-data-channel (fn [evt] (reset! peer-cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)))
+         {:on-open (fn [evt] (swap! ingress-peer-state assoc :peer-cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)))
+          :on-data-channel (fn [evt] (swap! ingress-peer-state assoc :peer-cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)))
           :on-message
           (fn [evt]
-            (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) @peer-cid 0)]
-              (reset! peer-cid cid)
+            (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) (:peer-cid @ingress-peer-state) 0)]
+              (swap! ingress-peer-state assoc :peer-cid cid)
               (when-let [payload (:payload evt)]
                 (let [decoded (try (if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload)
                                    (catch #?(:clj Throwable :cljs :default) _ nil))
@@ -3471,8 +3478,7 @@
                                       (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))]
                       (if valid?
                         (let [my-gen (inc (long (or (when p2p-peers-atom (get-in @p2p-peers-atom [norm-sender :generation])) 0)))]
-                          (reset! bound-sender norm-sender)
-                          (reset! bound-gen my-gen)
+                          (swap! ingress-peer-state assoc :bound-sender norm-sender :bound-gen my-gen)
                           (when p2p-peers-atom
                             ((:admit-bounded-peer! io)
                              p2p-peers-atom norm-sender
@@ -3520,7 +3526,7 @@
                                               (or (:type inner-ev) (:bitecho/type inner-ev))))
                           (when-let [norm-sender (light-core/normalize-pubkey-hex (:sender inner-ev))]
                             (when (and p2p-peers-atom (get @p2p-peers-atom norm-sender))
-                              (reset! bound-sender norm-sender)
+                              (swap! ingress-peer-state assoc :bound-sender norm-sender)
                               (swap! p2p-peers-atom update norm-sender #(merge {:send-fn peer-send! :close-fn peer-close!} %)))))
                         (reset! state-atom new-st)
                         (when (and state-file (seq cache-effs))
@@ -4463,4 +4469,60 @@
       :else
       {:applied? false :ok? true :response (if (map? resp) (dissoc resp "_vcs_plan") resp)})))
 
+;; =============================================================================
+;; BIP-059-S6-5a: Live IShell / runtime-adapter Lifecycle Bridge (Rules 4 & 5)
+;; =============================================================================
 
+(defn conn-event->shell-lifecycle-event
+  "Maps a shell connection transition event onto a canonical `runtime-adapter`
+   lifecycle event (or `nil` if the event is non-lifecycle telemetry)."
+  [conn-state event]
+  (let [ev-type (or (:type event) (:op event))
+        cur-gen (long (or (get-in conn-state [:shell-lifecycle :generation]) 0))
+        ev-gen (if (contains? event :generation) (:generation event) cur-gen)]
+    (case ev-type
+      (:dial-start :connect-start :connect) {:op :dial-start}
+      (:reconnect :reconnect-start) {:op :reconnect}
+      (:dial-open :connected :open :dc-open) {:op :dial-open :generation ev-gen}
+      (:dial-fail :connect-failed :dial-failed) {:op :dial-fail :generation ev-gen :error (or (:error event) :dial-failed)}
+      (:close :closed :disconnect :dc-close) {:op :close :generation ev-gen :reason (or (:reason event) (:error event))}
+      :persist-start {:op :persist-start :req-id (:req-id event)}
+      :persist-ack {:op :persist-ack :generation ev-gen :req-id (:req-id event)}
+      :persist-fail {:op :persist-fail :generation ev-gen :req-id (:req-id event) :error (or (:error event) :persist-failed)}
+      nil)))
+
+(defn apply-shell-lifecycle-event!
+  "BIP-059-S6-5a: Drives the single-authority `:shell-lifecycle` submap inside
+   an existing shell state atom (`conn-atom` / `node-atom`) via
+   `rt-adapter/transition-shell-lifecycle`, then executes canonical `:fx/*`
+   effects outside the `swap!` via `rt-adapter/make-platform-shell` ->
+   `shell/exec-effects!`. Introduces zero new atoms."
+  ([target-atom peer-id conn-event]
+   (apply-shell-lifecycle-event! target-atom peer-id conn-event nil))
+  ([target-atom peer-id conn-event {:keys [handlers on-diagnose!]}]
+   (when (and (atom-instance? target-atom) (map? conn-event))
+     (let [lc-ev (conn-event->shell-lifecycle-event @target-atom conn-event)]
+       (when lc-ev
+         (let [fx-ref (volatile! [])]
+           (swap! target-atom
+                  (fn [cur]
+                    (let [base (or (:shell-lifecycle cur)
+                                   (rt-adapter/init-shell-lifecycle {:peer-id (or peer-id :default)}))
+                          [next-lc fx] (rt-adapter/transition-shell-lifecycle base lc-ev)]
+                      (vreset! fx-ref fx)
+                      (assoc cur :shell-lifecycle next-lc))))
+           (let [emitted @fx-ref
+                 diag-fx (filter #(= :fx/diagnose (:fx/type %)) emitted)
+                 shell-fx (remove #(= :fx/diagnose (:fx/type %)) emitted)
+                 enq! (fn [evts]
+                        (when (fn? on-diagnose!)
+                          (doseq [d evts] (on-diagnose! d))))]
+             (when (seq diag-fx) (enq! diag-fx))
+             (when (seq shell-fx)
+               (let [platform-shell (rt-adapter/make-platform-shell
+                                     (merge {:stream (fn [_ _] nil)
+                                             :persist (fn [_ _] nil)
+                                             :telemetry (fn [_ _] nil)}
+                                            handlers))]
+                 (shell/exec-effects! platform-shell shell-fx enq!))))
+           (:shell-lifecycle @target-atom)))))))

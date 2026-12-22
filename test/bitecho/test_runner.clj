@@ -60,6 +60,7 @@
             [bitecho.bip059-s6-2-messaging-hub-test]
             [bitecho.bip059-s6-3-sync-hub-test]
             [bitecho.bip059-s6-4-ishell-convergence-test]
+            [bitecho.bip059-s6-5a-unified-kernel-and-runtime-adapter-test]
             [bitecho.bip059-s6-5b-economy-hub-test]
             [bitecho.bip059-s6-5c-identity-hub-test]
             [bitecho.browser-bundle-sci-split-test]

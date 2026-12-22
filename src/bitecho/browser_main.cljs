@@ -36,6 +36,7 @@
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -804,6 +805,7 @@
                                   :x25519 x25519
                                   :conn conn-state
                                   :mesh-conns mesh-conns
+                                  :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id node-id})
                                   :auto-sync (sync-core/init-sync-state
                                               (cond-> {:generation 1}
                                                 sync-interval-ms (assoc :interval-ms sync-interval-ms)
@@ -3415,6 +3417,7 @@
          [new-conn effects] (browser/transition-conn (:conn @na)
                                                      {:type :dial :target-url target-url})]
      (swap! na assoc :conn new-conn)
+     (ln-shared/apply-shell-lifecycle-event! na (:peer-id @na) {:type :dial-start})
      (doseq [eff effects]
        (case (:type eff)
          :diagnose nil

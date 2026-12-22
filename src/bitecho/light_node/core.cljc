@@ -33,6 +33,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.index.datalog :as read-index]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rendezvous.core :as rendezvous]
@@ -907,7 +908,7 @@
                    :reason :legacy-global-subnet-rejected
                    :legacy-value "global"
                    :source (if explicit-global? :explicit-flag :persisted-state)}
-             st' (update-in state [:diagnostics :legacy-global-subnet-rejected] (fnil inc 0))]
+             st' (hub-common/bump-diag state :legacy-global-subnet-rejected)]
          {:ok? false
           :reconciled? false
           :blocked? true
@@ -959,7 +960,7 @@
                            :to new-net
                            :from-subnet persisted-sub
                            :to-subnet trimmed-explicit}
-                     st' (update-in state [:diagnostics :cross-network-subnet-switch-blocked] (fnil inc 0))]
+                     st' (hub-common/bump-diag state :cross-network-subnet-switch-blocked)]
                  {:ok? false
                   :reconciled? false
                   :blocked? true
@@ -2858,9 +2859,6 @@
           :net-envelopes (:net-envelopes res)
           :stdout-events (:stdout-events res)})))))
 
-(defn- exec-p2p-channel-state
-  ([state cmd-map] (hub-msg/exec-p2p-channel-state state cmd-map nil retransmit-unacked-outbox))
-  ([state cmd-map privkey-bytes] (hub-msg/exec-p2p-channel-state state cmd-map privkey-bytes retransmit-unacked-outbox)))
 (def handle-p2p-connection-failure "Delegated to `bitecho.hub.messaging/handle-p2p-connection-failure`." hub-msg/handle-p2p-connection-failure)
 (defn- check-and-deduct-burn
   [state burn-amt]
@@ -3276,7 +3274,7 @@
                          (str raw-sub))
          since-res (parse-optional-nonneg-seq cmd-map)]
      (if-not (:ok? since-res)
-       (let [st' (update-in state [:diagnostics :inbox-invalid-since-seq] (fnil inc 0))]
+       (let [st' (hub-common/bump-diag state :inbox-invalid-since-seq)]
          {:state st'
           :response {"ok" false
                      "error" "invalid-since-seq"}
@@ -4719,12 +4717,6 @@
   "Delegates to `bitecho.hub.storage/commit-storage-put-outcome`."
   hub-storage/commit-storage-put-outcome)
 
-(defn- exec-storage-put
-  [state effective-map privkey-bytes sub-id]
-  (hub-storage/exec-storage-put state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(def ^:private exec-storage-get hub-storage/exec-storage-get)
-(def ^:private exec-storage-list hub-storage/exec-storage-list)
 (def ^:private artifact-put-pointer-proof hub-storage/artifact-put-pointer-proof)
 
 (def infer-artifact-media-type
@@ -4740,26 +4732,10 @@
   "Delegates to `bitecho.hub.storage/commit-artifact-put-outcome`."
   hub-storage/commit-artifact-put-outcome)
 
-(defn- exec-artifact-put
-  [state effective-map privkey-bytes sub-id]
-  (hub-storage/exec-artifact-put state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(defn- exec-artifact-revoke
+(defn exec-artifact-revoke
+  "Delegates to `bitecho.hub.storage/exec-artifact-revoke` (injecting wall-clock `:now-ms` when omitted)."
   [state effective-map privkey-bytes sub-id]
   (hub-storage/exec-artifact-revoke state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(def ^:private exec-artifact-get hub-storage/exec-artifact-get)
-(def ^:private exec-artifact-list hub-storage/exec-artifact-list)
-
-(defn- exec-capability-publish
-  [state effective-map privkey-bytes sub-id]
-  (hub-storage/exec-capability-publish state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(defn- exec-capability-resolve
-  [state effective-map privkey-bytes sub-id]
-  (hub-storage/exec-capability-resolve state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(def ^:private exec-capability-list hub-storage/exec-capability-list)
 
 (def plan-artifact-get-pointer-sync
   "Delegates to `bitecho.hub.storage/plan-artifact-get-pointer-sync`."
@@ -5055,22 +5031,8 @@
 
 (def ^:private canonical-governance-replicate-payload hub-sync/canonical-governance-replicate-payload)
 
-(defn- exec-bip-submit
-  [state effective-map privkey-bytes sub-id]
-  (hub-sync/exec-bip-submit state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
 (def ^:private normalize-circle-kw hub-sync/normalize-circle-kw)
 (def ^:private ensure-default-circle-member hub-sync/ensure-default-circle-member)
-
-(defn- exec-bip-consent
-  [state effective-map privkey-bytes sub-id]
-  (hub-sync/exec-bip-consent state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(defn- exec-bip-object
-  [state effective-map privkey-bytes sub-id]
-  (hub-sync/exec-bip-object state (with-default-now-ms effective-map) privkey-bytes sub-id))
-
-(def ^:private exec-bip-status hub-sync/exec-bip-status)
 
 (defn- exec-bounty-create
   ([state effective-map privkey-bytes sub-id]
@@ -6511,7 +6473,7 @@
                             :canonical-verb (or (get effective-map "canonical_cmd")
                                                 (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})
              state (if legacy-verb
-                     (update-in state [:diagnostics :legacy-verb-used] (fnil inc 0))
+                     (hub-common/bump-diag state :legacy-verb-used)
                      state)
              cmd-name (or (get effective-map "cmd") (:cmd effective-map))
              raw-min-balance (or (get effective-map "min_balance") (get effective-map "min-balance")
@@ -6546,7 +6508,7 @@
                      "spendable" spendable
                      "required_burn" required-burn
                      "min_balance" (long min-balance)}
-                 st' (update-in state [:diagnostics :below-min-balance-rejected] (fnil inc 0))]
+                 st' (hub-common/bump-diag state :below-min-balance-rejected)]
              {:state (enqueue-actionable-events st' [ev])
               :response {"ok" false
                          "error" "below-min-balance"
@@ -6555,238 +6517,253 @@
                          "min_balance" (long min-balance)}
               :net-envelopes []
               :stdout-events [ev]})
-           (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
-                       (keystore-locked-result state cmd-name)
-                       (case cmd-name
-                         "identity" (exec-identity state)
-                         "discover" (exec-discover state)
-                         "register-home-set" (exec-register-home-set state effective-map privkey-bytes)
-                         "offer" (cond
-                                   (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
-                                   (exec-offer state effective-map privkey-bytes opts)
+           (let [fallback-dispatch
+                 (fn [state effective-map privkey-bytes opts]
+                   (case (or (get effective-map "cmd") (:cmd effective-map))
+                     "identity" (exec-identity state)
+                     "discover" (exec-discover state)
+                     "register-home-set" (exec-register-home-set state effective-map privkey-bytes)
+                     "offer" (cond
+                               (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
+                               (exec-offer state effective-map privkey-bytes opts)
 
-                                   (= "accept" offer-action)
-                                   (exec-accept state effective-map privkey-bytes)
+                               (= "accept" offer-action)
+                               (exec-accept state effective-map privkey-bytes)
 
-                                   :else
-                                   {:state (update-in state [:diagnostics :invalid-offer-action] (fnil inc 0))
-                                    :response {"ok" false
-                                               "error" "invalid-offer-action"
-                                               "action" offer-action}
-                                    :net-envelopes []
-                                    :stdout-events []})
-                         "accept" (exec-accept state effective-map privkey-bytes)
-                         "p2p-offer" (exec-p2p-offer state effective-map privkey-bytes)
-                         "p2p-answer" (exec-p2p-answer state effective-map privkey-bytes)
-                         "p2p-channel-state" (exec-p2p-channel-state state effective-map privkey-bytes)
-                         "p2p_channel_state" (exec-p2p-channel-state state effective-map privkey-bytes)
-                         "broadcast" (exec-broadcast state effective-map privkey-bytes opts)
-                         "rendezvous-policy" (exec-rendezvous-policy state effective-map)
-                         "rendezvous-offer" (exec-rendezvous-offer state effective-map privkey-bytes)
-                         "rendezvous-accept" (exec-rendezvous-accept state effective-map privkey-bytes)
-                         "send" (exec-send state effective-map privkey-bytes)
-                         "rpc" (exec-peer-rpc-send state effective-map privkey-bytes)
-                         "repl" (exec-peer-rpc-send state effective-map privkey-bytes)
-                         "rpc-responses"
-                         (let [req-id (or (get effective-map "req_id") (get effective-map "req-id") (:req-id effective-map))
-                               entry (when (and (string? req-id) (not (str/blank? req-id)))
-                                       (get-in state [:peer-rpc-responses (str/trim req-id)]))]
+                               :else
+                               {:state (hub-common/bump-diag state :invalid-offer-action)
+                                :response {"ok" false
+                                           "error" "invalid-offer-action"
+                                           "action" offer-action}
+                                :net-envelopes []
+                                :stdout-events []})
+                     "accept" (exec-accept state effective-map privkey-bytes)
+                     "p2p-offer" (exec-p2p-offer state effective-map privkey-bytes)
+                     "p2p-answer" (exec-p2p-answer state effective-map privkey-bytes)
+                     "broadcast" (exec-broadcast state effective-map privkey-bytes opts)
+                     "rendezvous-policy" (exec-rendezvous-policy state effective-map)
+                     "rendezvous-offer" (exec-rendezvous-offer state effective-map privkey-bytes)
+                     "rendezvous-accept" (exec-rendezvous-accept state effective-map privkey-bytes)
+                     "send" (exec-send state effective-map privkey-bytes)
+                     "rpc" (exec-peer-rpc-send state effective-map privkey-bytes)
+                     "repl" (exec-peer-rpc-send state effective-map privkey-bytes)
+                     "rpc-responses"
+                     (let [req-id (or (get effective-map "req_id") (get effective-map "req-id") (:req-id effective-map))
+                           entry (when (and (string? req-id) (not (str/blank? req-id)))
+                                   (get-in state [:peer-rpc-responses (str/trim req-id)]))]
+                       {:state state
+                        :response (if (some? entry)
+                                    {"ok" true "found" true "req_id" (str/trim req-id)
+                                     "response" (peer-rpc/sanitize-repl-snapshot entry)}
+                                    {"ok" true "found" false "req_id" req-id})
+                        :net-envelopes []
+                        :stdout-events []})
+                     "rpc-policy" (exec-peer-rpc-policy state effective-map)
+                     "rpc-respond" (exec-peer-rpc-respond state effective-map privkey-bytes)
+                     "inbox" (exec-inbox state effective-map)
+                     "close" (exec-close state effective-map privkey-bytes)
+                     "transfer" (exec-transfer state effective-map privkey-bytes opts)
+                     "account" (exec-sync-account state effective-map)
+                     "sync-account" (exec-sync-account state effective-map)
+                     "settle-intent" (exec-settle-intent state effective-map privkey-bytes opts)
+                     "lock-intent" (exec-lock-intent state effective-map privkey-bytes opts)
+                     "release-intent" (exec-release-intent state effective-map privkey-bytes opts)
+                     "refund-intent" (exec-refund-intent state effective-map privkey-bytes opts)
+                     "escrows" (exec-escrows state effective-map)
+                     "query-chain-state" (let [env (build-chain-state-query-envelope (:pubkey state) privkey-bytes effective-map)]
+                                           {:state state
+                                            :response {"ok" true "query_sent" true}
+                                            :net-envelopes [env]
+                                            :stdout-events []})
+                     "submit-vouchers" (exec-submit-vouchers state effective-map privkey-bytes)
+                     "petname-set" (exec-petname-set state effective-map)
+                     "petname-list" (exec-petname-list state)
+                     "petname-remove" (exec-petname-remove state effective-map)
+                     "petname-resolve" (exec-petname-resolve state effective-map)
+                     "dac-attach" (exec-dac-attach state effective-map)
+                     "dac-revoke" (exec-dac-revoke state effective-map)
+                     "vault-create" (exec-vault-create state effective-map privkey-bytes)
+                     "vault-status" (exec-vault-status state effective-map)
+                     "spend-dac-issue" (exec-spend-dac-issue state effective-map privkey-bytes)
+                     "spend-dac-list" (exec-spend-dac-list state effective-map)
+                     "spend-dac-spend" (exec-spend-dac-spend state effective-map privkey-bytes opts)
+                     "spend-dac-revoke" (exec-spend-dac-revoke state effective-map privkey-bytes)
+                     "directory-verify" (exec-directory-verify state effective-map)
+                     "directory-register" (exec-directory-register state effective-map privkey-bytes)
+                     "directory-lookup" (exec-directory-lookup state effective-map)
+                     "anchor-subnet" (exec-anchor-subnet state effective-map privkey-bytes (or sub-id-str "global"))
+                     "epoch-tick" (exec-epoch-tick state effective-map privkey-bytes (or sub-id-str "global"))
+                     "verify-subnet-anchor" (exec-verify-subnet-anchor state effective-map (or sub-id-str "global"))
+                     "wait" (exec-wait state effective-map)
+                     "retransmit-outbox" (exec-retransmit-outbox state effective-map privkey-bytes)
+                     "export-poll" (exec-export-poll state effective-map privkey-bytes)
+                     "import-poll" (exec-import-poll state effective-map privkey-bytes)
+                     "import" (exec-import state effective-map privkey-bytes)
+                     "import-envelope" (exec-import state effective-map privkey-bytes)
+                     "export-offer" (exec-export-offer state effective-map privkey-bytes)
+                     "export-reveal" (exec-export-reveal state effective-map privkey-bytes)
+                     "export-p2p-offer" (exec-export-p2p-offer state effective-map privkey-bytes)
+                     "export-p2p-answer" (exec-export-p2p-answer state effective-map privkey-bytes)
+                     "export-send" (exec-export-send state effective-map privkey-bytes)
+                     "ack" (exec-ack state effective-map privkey-bytes)
+                     "export-ack" (exec-export-ack state effective-map privkey-bytes)
+                     "service"
+                     (let [sub (str/lower-case (str (or (get effective-map "subcommand") (:subcommand effective-map) "list")))
+                           peer (or (get effective-map "peer") (:peer effective-map))
+                           sid (or (get effective-map "service_id") (get effective-map "service") (:service-id effective-map))
+                           op (or (get effective-map "op") (:op effective-map))
+                           sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
+                           cur-ep (long (or (:finalized-epoch state) (:epoch state) 0))]
+                       (case sub
+                         "list"
+                         (let [svcs (service-gw/resolve-remote-rpc-services
+                                     state {:peer peer :subnet-id sub-filter})]
                            {:state state
-                            :response (if (some? entry)
-                                        {"ok" true "found" true "req_id" (str/trim req-id)
-                                         "response" (peer-rpc/sanitize-repl-snapshot entry)}
-                                        {"ok" true "found" false "req_id" req-id})
+                            :response {"ok" true
+                                       "count" (count svcs)
+                                       "services" (mapv (fn [s]
+                                                          {"service_id" (:service-id s)
+                                                           "provider" (:provider s)
+                                                           "subnet_id" (:subnet-id s)
+                                                           "version" (:version s)
+                                                           "manifest_cid" (:manifest-cid s)
+                                                           "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
+                                                           "pricing_model" (name (or (:pricing-model s) :flat))
+                                                           "price_ech" (:price-ech s)
+                                                           "settlement_mode" (name (or (:settlement-mode s) :burn))
+                                                           "recipient_principal" (:recipient-principal s)
+                                                           "descriptor_hash" (:descriptor-hash s)
+                                                           "advertise" true})
+                                                        svcs)}
                             :net-envelopes []
                             :stdout-events []})
-                         "rpc-policy" (exec-peer-rpc-policy state effective-map)
-                         "rpc-respond" (exec-peer-rpc-respond state effective-map privkey-bytes)
-                         "inbox" (exec-inbox state effective-map)
-                         "close" (exec-close state effective-map privkey-bytes)
-                         "transfer" (exec-transfer state effective-map privkey-bytes opts)
-                         "account" (exec-sync-account state effective-map)
-                         "sync-account" (exec-sync-account state effective-map)
-                         "settle-intent" (exec-settle-intent state effective-map privkey-bytes opts)
-                         "lock-intent" (exec-lock-intent state effective-map privkey-bytes opts)
-                         "release-intent" (exec-release-intent state effective-map privkey-bytes opts)
-                         "refund-intent" (exec-refund-intent state effective-map privkey-bytes opts)
-                         "escrows" (exec-escrows state effective-map)
-                         "query-chain-state" (let [env (build-chain-state-query-envelope (:pubkey state) privkey-bytes effective-map)]
-                                               {:state state
-                                                :response {"ok" true "query_sent" true}
-                                                :net-envelopes [env]
-                                                :stdout-events []})
-                         "submit-vouchers" (exec-submit-vouchers state effective-map privkey-bytes)
-                         "petname-set" (exec-petname-set state effective-map)
-                         "petname-list" (exec-petname-list state)
-                         "petname-remove" (exec-petname-remove state effective-map)
-                         "petname-resolve" (exec-petname-resolve state effective-map)
-                         "dac-attach" (exec-dac-attach state effective-map)
-                         "dac-revoke" (exec-dac-revoke state effective-map)
-                         "vault-create" (exec-vault-create state effective-map privkey-bytes)
-                         "vault-status" (exec-vault-status state effective-map)
-                         "spend-dac-issue" (exec-spend-dac-issue state effective-map privkey-bytes)
-                         "spend-dac-list" (exec-spend-dac-list state effective-map)
-                         "spend-dac-spend" (exec-spend-dac-spend state effective-map privkey-bytes opts)
-                         "spend-dac-revoke" (exec-spend-dac-revoke state effective-map privkey-bytes)
-                         "directory-verify" (exec-directory-verify state effective-map)
-                         "directory-register" (exec-directory-register state effective-map privkey-bytes)
-                         "directory-lookup" (exec-directory-lookup state effective-map)
-                         "anchor-subnet" (exec-anchor-subnet state effective-map privkey-bytes (or sub-id-str "global"))
-                         "epoch-tick" (exec-epoch-tick state effective-map privkey-bytes (or sub-id-str "global"))
-                         "verify-subnet-anchor" (exec-verify-subnet-anchor state effective-map (or sub-id-str "global"))
-                         "wait" (exec-wait state effective-map)
-                         "retransmit-outbox" (exec-retransmit-outbox state effective-map privkey-bytes)
-                         "export-poll" (exec-export-poll state effective-map privkey-bytes)
-                         "import-poll" (exec-import-poll state effective-map privkey-bytes)
-                         "import" (exec-import state effective-map privkey-bytes)
-                         "import-envelope" (exec-import state effective-map privkey-bytes)
-                         "export-offer" (exec-export-offer state effective-map privkey-bytes)
-                         "export-reveal" (exec-export-reveal state effective-map privkey-bytes)
-                         "export-p2p-offer" (exec-export-p2p-offer state effective-map privkey-bytes)
-                         "export-p2p-answer" (exec-export-p2p-answer state effective-map privkey-bytes)
-                         "export-send" (exec-export-send state effective-map privkey-bytes)
-                         "ack" (exec-ack state effective-map privkey-bytes)
-                         "export-ack" (exec-export-ack state effective-map privkey-bytes)
-                         "storage-put" (exec-storage-put state effective-map privkey-bytes sub-id-str)
-                         "storage-get" (exec-storage-get state effective-map privkey-bytes sub-id-str)
-                         "storage-list" (exec-storage-list state effective-map)
-                         "artifact-put" (exec-artifact-put state effective-map privkey-bytes sub-id-str)
-                         "artifact-get" (exec-artifact-get state effective-map sub-id-str)
-                         "artifact-list" (exec-artifact-list state effective-map)
-                         "artifact-revoke" (exec-artifact-revoke state effective-map privkey-bytes sub-id-str)
-                         "capability-publish" (exec-capability-publish state effective-map privkey-bytes sub-id-str)
-                         "capability-resolve" (exec-capability-resolve state effective-map privkey-bytes sub-id-str)
-                         "capability-list" (exec-capability-list state effective-map)
-                         "service"
-                         (let [sub (str/lower-case (str (or (get effective-map "subcommand") (:subcommand effective-map) "list")))
-                               peer (or (get effective-map "peer") (:peer effective-map))
-                               sid (or (get effective-map "service_id") (get effective-map "service") (:service-id effective-map))
-                               op (or (get effective-map "op") (:op effective-map))
-                               sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
-                               cur-ep (long (or (:finalized-epoch state) (:epoch state) 0))]
-                           (case sub
-                             "list"
-                             (let [svcs (service-gw/resolve-remote-rpc-services
-                                         state {:peer peer :subnet-id sub-filter})]
-                               {:state state
-                                :response {"ok" true
-                                           "count" (count svcs)
-                                           "services" (mapv (fn [s]
-                                                              {"service_id" (:service-id s)
-                                                               "provider" (:provider s)
-                                                               "subnet_id" (:subnet-id s)
-                                                               "version" (:version s)
-                                                               "manifest_cid" (:manifest-cid s)
-                                                               "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
-                                                               "pricing_model" (name (or (:pricing-model s) :flat))
-                                                               "price_ech" (:price-ech s)
-                                                               "settlement_mode" (name (or (:settlement-mode s) :burn))
-                                                               "recipient_principal" (:recipient-principal s)
-                                                               "descriptor_hash" (:descriptor-hash s)
-                                                               "advertise" true})
-                                                            svcs)}
-                                :net-envelopes []
-                                :stdout-events []})
 
-                             "quote"
-                             (let [q-res (service-gw/dry-run-quote-remote-service
-                                          state {:peer peer
-                                                 :service-id sid
-                                                 :op op
-                                                 :subnet-id sub-filter
-                                                 :current-epoch cur-ep
-                                                 :ttl-epochs service-gw/max-quote-ttl-epochs})]
-                               {:state state
-                                :response (if (:ok? q-res)
-                                            (let [q (:quote q-res)]
-                                              {"ok" true
-                                               "peer" (:peer q-res)
-                                               "subnet_id" (:subnet-id q-res)
-                                               "quote_hash" (:quote-hash q-res)
-                                               "quote" {"schema" (subs (str (:schema q)) 1)
-                                                        "service_id" (:service-id q)
-                                                        "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
-                                                        "manifest_cid" (:manifest-cid q)
-                                                        "descriptor_hash" (:descriptor-hash q)
-                                                        "pricing_model" (name (:pricing-model q))
-                                                        "max_price_ech" (:max-price-ech q)
-                                                        "settlement_mode" (name (:settlement-mode q))
-                                                        "recipient_principal" (:recipient-principal q)
-                                                        "quoted_epoch" (:quoted-epoch q)
-                                                        "quote_expires_epoch" (:quote-expires-epoch q)}})
-                                            {"ok" false
-                                             "error" (name (or (:error q-res) :rpc-quote-failed))
-                                             "service_id" sid})
-                                :net-envelopes []
-                                :stdout-events []})
+                         "quote"
+                         (let [q-res (service-gw/dry-run-quote-remote-service
+                                      state {:peer peer
+                                             :service-id sid
+                                             :op op
+                                             :subnet-id sub-filter
+                                             :current-epoch cur-ep
+                                             :ttl-epochs service-gw/max-quote-ttl-epochs})]
+                           {:state state
+                            :response (if (:ok? q-res)
+                                        (let [q (:quote q-res)]
+                                          {"ok" true
+                                           "peer" (:peer q-res)
+                                           "subnet_id" (:subnet-id q-res)
+                                           "quote_hash" (:quote-hash q-res)
+                                           "quote" {"schema" (subs (str (:schema q)) 1)
+                                                    "service_id" (:service-id q)
+                                                    "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
+                                                    "manifest_cid" (:manifest-cid q)
+                                                    "descriptor_hash" (:descriptor-hash q)
+                                                    "pricing_model" (name (:pricing-model q))
+                                                    "max_price_ech" (:max-price-ech q)
+                                                    "settlement_mode" (name (:settlement-mode q))
+                                                    "recipient_principal" (:recipient-principal q)
+                                                    "quoted_epoch" (:quoted-epoch q)
+                                                    "quote_expires_epoch" (:quote-expires-epoch q)}})
+                                        {"ok" false
+                                         "error" (name (or (:error q-res) :rpc-quote-failed))
+                                         "service_id" sid})
+                            :net-envelopes []
+                            :stdout-events []})
 
-                             {:state state
-                              :response {"ok" false "error" "unknown-service-subcommand" "subcommand" sub}
-                              :net-envelopes []
-                              :stdout-events []}))
-                         "protocols" (exec-protocols state effective-map)
-                         "puzzle-hash" (exec-puzzle-hash state effective-map)
-                         "puzzle-eval" (exec-puzzle-eval state effective-map)
-                         "bip-submit" (exec-bip-submit state effective-map privkey-bytes sub-id-str)
-                         "bip-consent" (exec-bip-consent state effective-map privkey-bytes sub-id-str)
-                         "bip-object" (exec-bip-object state effective-map privkey-bytes sub-id-str)
-                         "bip-status" (exec-bip-status state effective-map sub-id-str)
-                         ("bounty-create" "bounty-publish")
-                         (if (generalized-bounty-create-cmd? effective-map)
-                           (exec-generalized-bounty-create state effective-map privkey-bytes sub-id-str opts)
-                           (exec-bounty-create state effective-map privkey-bytes sub-id-str opts))
-                         "bounty-settle" (if (generalized-bounty-settle-cmd? state effective-map sub-id-str)
-                                           (exec-generalized-bounty-settle state effective-map privkey-bytes sub-id-str opts)
-                                           (exec-bounty-settle state effective-map privkey-bytes sub-id-str opts))
-                         ("bounties" "bounty-list") (exec-bounties state effective-map)
-                         "status" (exec-status state)
-                         "datalog-query" (exec-datalog-query state effective-map)
-                         "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
-                         "vcs" (exec-vcs state effective-map privkey-bytes sub-id-str)
-                         "unsupported-cli-flag"
-                         {:state (update-in state [:diagnostics :unsupported-cli-flag] (fnil inc 0))
-                          :response {"ok" false
-                                     "error" "unsupported-cli-flag"
-                                     "verb" (or (get effective-map "canonical_cmd") "get")
-                                     "flag" (or (get effective-map "unsupported_flag") "--domain")
-                                     "hint" (or (get effective-map "hint")
-                                                "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
-                          :effects [{:effect :diagnose
-                                     :reason :unsupported-cli-flag
-                                     :verb (or (get effective-map "canonical_cmd") "get")
-                                     :flag (or (get effective-map "unsupported_flag") "--domain")}]
-                          :net-envelopes []
-                          :stdout-events []}
-                         "help" {:state state
-                                 :response (cli/public-help-payload)
-                                 :net-envelopes []
-                                 :stdout-events []}
-                         "subscribe-subnets" (exec-subscribe-subnets state effective-map)
-                         "unsubscribe-subnets" (exec-unsubscribe-subnets state effective-map)
-                         "rolodex-put" (exec-rolodex-put state effective-map)
-                         "rolodex-status" (exec-rolodex-status state)
-                         "rolodex-restore" (exec-rolodex-restore state effective-map)
-                         "backup-status" (exec-backup-status state)
-                         "export-state" (exec-export-state state)
-                         "import-state" (exec-import-state state effective-map)
-                         "faucet-claim" (dissoc (prepare-faucet-claim state effective-map) :ok?)
-                         "statusz" {:state state
-                                    :response {"ok" true
-                                               "cmd" "statusz"
-                                               "prepared" true
-                                               "http_url" (:http-url (prepare-statusz-query state effective-map {}))}
-                                    :net-envelopes []
-                                    :stdout-events []}
-                         {:state (update-in state [:diagnostics :protocol-mismatch] (fnil inc 0))
-                          :response {"ok" false
-                                     "error" "unknown-command"
-                                     "failure_type" "protocol-mismatch"}
-                          :effects [{:effect :diagnose
-                                     :type :diagnose
-                                     :reason :protocol-mismatch
-                                     :cmd (or (get effective-map "cmd") (:cmd effective-map))}]
+                         {:state state
+                          :response {"ok" false "error" "unknown-service-subcommand" "subcommand" sub}
                           :net-envelopes []
                           :stdout-events []}))
+                     "protocols" (exec-protocols state effective-map)
+                     "puzzle-hash" (exec-puzzle-hash state effective-map)
+                     "puzzle-eval" (exec-puzzle-eval state effective-map)
+                     ("bounty-create" "bounty-publish")
+                     (if (generalized-bounty-create-cmd? effective-map)
+                       (exec-generalized-bounty-create state effective-map privkey-bytes sub-id-str opts)
+                       (exec-bounty-create state effective-map privkey-bytes sub-id-str opts))
+                     "bounty-settle" (if (generalized-bounty-settle-cmd? state effective-map sub-id-str)
+                                       (exec-generalized-bounty-settle state effective-map privkey-bytes sub-id-str opts)
+                                       (exec-bounty-settle state effective-map privkey-bytes sub-id-str opts))
+                     "status" (exec-status state)
+                     "datalog-query" (exec-datalog-query state effective-map)
+                     "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
+                     "vcs" (exec-vcs state effective-map privkey-bytes sub-id-str)
+                     "unsupported-cli-flag"
+                     {:state (hub-common/bump-diag state :unsupported-cli-flag)
+                      :response {"ok" false
+                                 "error" "unsupported-cli-flag"
+                                 "verb" (or (get effective-map "canonical_cmd") "get")
+                                 "flag" (or (get effective-map "unsupported_flag") "--domain")
+                                 "hint" (or (get effective-map "hint")
+                                            "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
+                      :effects [{:effect :diagnose
+                                 :reason :unsupported-cli-flag
+                                 :verb (or (get effective-map "canonical_cmd") "get")
+                                 :flag (or (get effective-map "unsupported_flag") "--domain")}]
+                      :net-envelopes []
+                      :stdout-events []}
+                     "help" {:state state
+                             :response (cli/public-help-payload)
+                             :net-envelopes []
+                             :stdout-events []}
+                     "subscribe-subnets" (exec-subscribe-subnets state effective-map)
+                     "unsubscribe-subnets" (exec-unsubscribe-subnets state effective-map)
+                     "rolodex-put" (exec-rolodex-put state effective-map)
+                     "rolodex-status" (exec-rolodex-status state)
+                     "rolodex-restore" (exec-rolodex-restore state effective-map)
+                     "backup-status" (exec-backup-status state)
+                     "export-state" (exec-export-state state)
+                     "import-state" (exec-import-state state effective-map)
+                     "faucet-claim" (dissoc (prepare-faucet-claim state effective-map) :ok?)
+                     "statusz" {:state state
+                                :response {"ok" true
+                                           "cmd" "statusz"
+                                           "prepared" true
+                                           "http_url" (:http-url (prepare-statusz-query state effective-map {}))}
+                                :net-envelopes []
+                                :stdout-events []}
+                     {:state (hub-common/bump-diag state :protocol-mismatch)
+                      :response {"ok" false
+                                 "error" "unknown-command"
+                                 "failure_type" "protocol-mismatch"}
+                      :effects [{:effect :diagnose
+                                 :type :diagnose
+                                 :reason :protocol-mismatch
+                                 :cmd (or (get effective-map "cmd") (:cmd effective-map))}]
+                      :net-envelopes []
+                      :stdout-events []}))
+                 res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
+                       (keystore-locked-result state cmd-name)
+                       (let [gcid (let [g (:genesis-anchor-cid state)]
+                                    (if (and (string? g) (= 64 (count g)))
+                                      g
+                                      "0000000000000000000000000000000000000000000000000000000000000000"))
+                             k0 (kernel/init-kernel-state {:genesis-cid gcid})
+                             eff-now (long (or (parse-long-safe (or (get effective-map "now_ms") (:now-ms effective-map)) nil)
+                                               (now-utc-ms)))
+                             [k1 kfx] (kernel/step-one
+                                       k0
+                                       {:op :light/command
+                                        :genesis-cid gcid
+                                        :light-state state
+                                        :cmd-map effective-map
+                                        :privkey-bytes privkey-bytes
+                                        :subnet-id sub-id-str
+                                        :opts (assoc (or opts {}) :retransmit-fn retransmit-unacked-outbox)
+                                        :now-ms eff-now
+                                        :dispatch-fn fallback-dispatch})
+                             reply-payload (some #(when (and (= :fx/emit (:fx/type %))
+                                                             (= :light/command-result (:op %)))
+                                                    (:payload %))
+                                                 kfx)]
+                         (merge
+                          (when (map? (:extra reply-payload)) (:extra reply-payload))
+                          (cond-> {:state (or (get-in k1 [:ephemeral :light/last-state]) state)
+                                   :response (:response reply-payload)
+                                   :net-envelopes (vec (or (:net-envelopes reply-payload) []))
+                                   :stdout-events (vec (or (:stdout-events reply-payload) []))}
+                            (seq (:effects reply-payload))
+                            (assoc :effects (:effects reply-payload))))))
                  res' (cond-> (if (seq (:net-envelopes res))
                                 (update res :net-envelopes (fn [envs]
                                                              (mapv (fn [e]

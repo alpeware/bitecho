@@ -424,6 +424,19 @@
           :privkey-bytes :bytes
           :subnet-uri :subnet-uri
           :subnet-id :subnet-uri
+          :now-ms :nat-int}}
+
+   :light/command
+   {:doc "BIP-059-S6-5a unified light-node command dispatch through kernel/step (strictly acyclic; rejects untrusted :wire/:rpc/:mcp ingress)."
+    :strict-cli? true
+    :req {:op [:= :light/command]
+          :genesis-cid :genesis-cid
+          :light-state :map
+          :cmd-map :map}
+    :opt {:privkey-bytes :any
+          :subnet-id :any
+          :opts :any
+          :dispatch-fn :any
           :now-ms :nat-int}}})
 
 (def legacy-cli-aliases

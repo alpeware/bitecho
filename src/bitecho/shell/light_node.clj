@@ -33,6 +33,7 @@
             [bitecho.shell.identity :as identity]
             [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
@@ -2883,9 +2884,11 @@
      :stdout-events []}))
 
 (defn init-conn-state
-  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
+  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)
+   and attaches the live single-authority `runtime-adapter` shell lifecycle slot (`BIP-059-S6-5a`)."
   []
-  (conn-core/init-conn-state))
+  (assoc (conn-core/init-conn-state)
+         :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :jvm-light-node})))
 
 (defn transition-conn
   "Delegates to shared pure `.cljc` `bitecho.light-node.conn/transition-conn` (`BIP-037` Wave 4 §A4)."
@@ -2916,7 +2919,8 @@
        nil))))
 
 (defn apply-conn-event!
-  "Atomically transitions conn-atom via transition-conn, executes effects outside the swap, and returns @conn-atom."
+  "Atomically transitions conn-atom via transition-conn, executes effects outside the swap,
+   drives the live `runtime-adapter` lifecycle slot, and returns @conn-atom."
   ([conn-atom event]
    (apply-conn-event! conn-atom event nil))
   ([conn-atom event opts]
@@ -2926,6 +2930,7 @@
                           (vreset! effects-ref effects)
                           new-conn)))
      (execute-conn-effects! @effects-ref opts)
+     (ln-shared/apply-shell-lifecycle-event! conn-atom :jvm-light-node event)
      @conn-atom)))
 
 (defn load-transport-floor!
@@ -3536,7 +3541,7 @@
             client-node (api/create-node {:port 0 :setup "active"})
             ok? (try
                   (let [connected-prom (promise)
-                        channel-id (atom nil)
+                        channel-id (volatile! nil)
                         assigned-gen (atom nil)
                         on-close-fired? (atom false)
                         peer-send! (fn [env]
@@ -3551,7 +3556,7 @@
                         peer-close! #(try (api/close! client-node) (on-close-fn {:type :on-close}) (catch Throwable _ nil))
                         remote-sdp (light-rt/build-p2p-remote-sdp cand dial-info identity/normalize-fingerprint proxy-url)
                         on-ch (fn [evt]
-                                (reset! channel-id (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0))
+                                (vreset! channel-id (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0))
                                 (deliver connected-prom true))
                         callbacks {:on-open on-ch
                                    :on-data-channel on-ch
@@ -4372,9 +4377,9 @@
                       md (java.security.MessageDigest/getInstance "SHA-256")
                       write-out? (and (string? out-file) (not (str/blank? out-file)))
                       tmp-file (when write-out? (io/file (str out-file ".tmp." (System/currentTimeMillis))))
-                      fos-ref (atom nil)]
+                      fos-ref (volatile! nil)]
                   (try
-                    (when tmp-file (reset! fos-ref (java.io.FileOutputStream. tmp-file)))
+                    (when tmp-file (vreset! fos-ref (java.io.FileOutputStream. tmp-file)))
                     (let [err (loop [rem chunks]
                                 (when (seq rem)
                                   (let [ch (first rem)
@@ -4394,7 +4399,7 @@
                                       {:error "chunk-fetch-failed" :chunk-cid cid :status (.statusCode cresp)}))))]
                       (when-let [^java.io.FileOutputStream fos @fos-ref]
                         (.close fos)
-                        (reset! fos-ref nil))
+                        (vreset! fos-ref nil))
                       (if err
                         (do
                           (when tmp-file (.delete tmp-file))
@@ -5519,13 +5524,13 @@
             _ (load-transport-floor! conn-atom state-dir nil)
             devops-reply-fn! (fn [cmd-map]
                                (let [skey (or (:privkey-bytes identity) (:key-provider identity))
-                                     res-atom (atom nil)]
+                                     res-ref (volatile! nil)]
                                  (swap! state-atom
                                         (fn [st]
                                           (let [r (light-core/handle-command st cmd-map skey)]
-                                            (reset! res-atom r)
+                                            (vreset! res-ref r)
                                             (:state r))))
-                                 (when-let [r @res-atom]
+                                 (when-let [r @res-ref]
                                    (let [envs (:net-envelopes r)
                                          conn @conn-atom]
                                      (when (seq envs)
@@ -5541,7 +5546,7 @@
                                    (str/starts-with? (str (get ev "op")) "devops/"))
                           (handle-devops-rpc-exec-request! opts devops-reply-fn! ev)))
             serve-cmd-lock (Object.)
-            conn-opts-atom (atom nil)
+            conn-opts-atom (volatile! nil)
             reconnect-fn (fn []
                            (ln-shared/run-serve-reconnect!
                             state-atom conn-atom conn-opts-atom identity bootstrap
@@ -5608,7 +5613,7 @@
                              :state-file state-file :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
                              :peer-ice-pwds peer-ice-pwds :mdns-atom mdns-atom :mdns-svc mdns-svc
                              :cmd-lock serve-cmd-lock :async-reconnect? true)
-            _ (reset! conn-opts-atom conn-opts)
+            _ (vreset! conn-opts-atom conn-opts)
             ingress-listener (start-ingress-tcp-listener! identity conn-opts)
             conn-res (reconnect-fn)
             daemon-running? (atom true)
@@ -5810,8 +5815,7 @@
                                (recur (rest rem))
                                (cb {:ok? false
                                     :error (or (:error res) (get res "error") "relay-send-failed")}))))))
-        active-id-atom (atom nil)
-        active-state-atom (atom nil)]
+        active-ctx-atom (atom {:id nil :state-atom nil})]
     {:emit! (fn [p] (emit-json-line! writer p (:events-out opts)))
      :emit-stderr! (fn [p] (binding [*out* *err*] (println (json/write-str p))))
      :on-diagnose! (fn [d] (binding [*out* *err*] (println (json/write-str d))))
@@ -5821,7 +5825,7 @@
      :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
      :load-identity! (fn [sd o]
                        (let [id (load-or-create-light-identity! sd o)]
-                         (reset! active-id-atom id)
+                         (swap! active-ctx-atom assoc :id id)
                          id))
      :load-bootstrap! (fn [bpath on-done]
                         (try
@@ -5841,14 +5845,14 @@
                            (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
                                            {:error :cross-network-subnet-switch-blocked})))
      :apply-startup-diagnostics! (fn [st id]
-                                   (when id (reset! active-id-atom id))
+                                   (when id (swap! active-ctx-atom assoc :id id))
                                    (apply-jvm-startup-diagnostics! st id (if load-diags-atom @load-diags-atom [])))
      :save-state! save-light-state!
      :save-state-async! save-light-state-async!
      :send-http-rpc! jvm-http-rpc-sender!
      :make-state-atom (fn [s]
                         (let [a (atom s)]
-                          (reset! active-state-atom a)
+                          (swap! active-ctx-atom assoc :state-atom a)
                           a))
      :resolve-relay-url (fn [o bs]
                           (light-rt/resolve-effective-relay-url
@@ -5863,12 +5867,14 @@
                                                 (assoc jvm-artifact-io
                                                        :fetch-relay-pointer-seq
                                                        (fn [r p & [s]]
-                                                         (fetch-relay-pointer-seq r p s {:state-atom @active-state-atom
-                                                                                         :identity @active-id-atom}))))]
+                                                         (let [{:keys [id state-atom]} @active-ctx-atom]
+                                                           (fetch-relay-pointer-seq r p s {:state-atom state-atom
+                                                                                           :identity id})))))]
                                    (ln-shared/enrich-artifact-cmd-map verb m rurl art-io))))
      :fetch-remote-pointer-seq! (fn [rurl sub-id ptr-path cb]
-                                  (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom @active-state-atom
-                                                                                            :identity @active-id-atom})))
+                                  (let [{:keys [id state-atom]} @active-ctx-atom]
+                                    (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom state-atom
+                                                                                              :identity id}))))
      :fetch-directory-descriptor! (fn [dom nick o on-done] (on-done (fetch-directory-descriptor! dom nick o)))
      :sync-account! (fn [sa bs pk sk sopts on-done] (on-done (maybe-sync-account-state! sa bs pk sk sopts)))
      :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
@@ -5887,9 +5893,9 @@
      :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                 (on-done (maybe-hydrate-state-for-read!
                                           (or (.getParent (io/file sf)) ".") sa verb m urls
-                                          (select-keys @active-id-atom [:pubkey-hex :privkey-bytes]))))
+                                          (select-keys (:id @active-ctx-atom) [:pubkey-hex :privkey-bytes]))))
      :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
-                                     (on-done (hydrate-pointer-readthrough! sa verb m urls {:identity @active-id-atom})))
+                                     (on-done (hydrate-pointer-readthrough! sa verb m urls {:identity (:id @active-ctx-atom)})))
      :post-artifact! (fn [rurl verb intent on-done] (on-done (post-artifact-to-relay! rurl verb intent)))
      :post-artifact-fire-and-forget! post-artifact-to-relay!
      :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
