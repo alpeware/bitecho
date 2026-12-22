@@ -293,6 +293,10 @@
             fstale (grant/apply-grant-revocation (:state f1) older opts)
             newer (:revocation (grant/sign-grant-revocation (:private issuer) (assoc base-rev :grant/revoked-at-epoch 25 :grant/reason :key-compromise)))
             fupd (grant/apply-grant-revocation (:state f1) newer opts)
+            same-ep-conflict (:revocation (grant/sign-grant-revocation (:private issuer) (assoc base-rev :grant/revoked-at-epoch 20 :grant/reason :key-compromise)))
+            fconf (grant/apply-grant-revocation (:state f1) same-ep-conflict opts)
+            raw-mismatch (grant/issue-admission-grant (:private stranger) (assoc g :grant/issuer (:pid issuer) :grant/ops #{:speak}))
+            extra-proof-key (update g :grant/proof assoc :unexpected-field "boom")
             stale-auth (grant/authorized?
                         {:grant g
                          :request {:op :speak :subnet subnet-id :actor (:pid holder)}
@@ -304,6 +308,11 @@
         (is (= 20 (get-in fstale [:state :by-grant-id (:grant/id g) :grant/revoked-at-epoch])))
         (is (= :updated (:status fupd)))
         (is (= 25 (get-in fupd [:state :by-grant-id (:grant/id g) :grant/revoked-at-epoch])))
+        (is (= :ignored-same-epoch-conflict (:status fconf)))
+        (is (= (:state f1) (:state fconf)))
+        (is (= :grant-revocation-same-epoch-conflict (:code (first (:effects fconf)))))
+        (is (= :grant-issuer-signer-mismatch (:error raw-mismatch)))
+        (is (false? (:ok? (grant/verify-grant-signature extra-proof-key))))
         (is (= :revocation-state-stale (:error stale-auth)))))))
 
 (deftest wave-a-builders-and-hard-holds-test

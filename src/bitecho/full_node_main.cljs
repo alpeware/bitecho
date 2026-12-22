@@ -1822,7 +1822,21 @@
                                                                   (seq (or (:validator-keys cfg)
                                                                            (get-in cfg [:validator :validator-keys])
                                                                            (when-let [sa (get-in rt [:validator-node :state-atom])]
-                                                                             (:validator-keys @sa))))))})))
+                                                                             (:validator-keys @sa))))))
+                                   :envelope-v2-read? (let [v (cond
+                                                                (contains? cfg :envelope-v2-read?) (:envelope-v2-read? cfg)
+                                                                (contains? rt :envelope-v2-read?) (:envelope-v2-read? rt)
+                                                                :else nil)]
+                                                        (if (some? v) (boolean v) true))
+                                   :envelope-v2-emit? (boolean (if (contains? cfg :envelope-v2-emit?)
+                                                                 (:envelope-v2-emit? cfg)
+                                                                 (:envelope-v2-emit? rt)))
+                                   :envelope-v2-pin-enforce? (boolean (if (contains? cfg :envelope-v2-pin-enforce?)
+                                                                        (:envelope-v2-pin-enforce? cfg)
+                                                                        (:envelope-v2-pin-enforce? rt)))
+                                   :envelope-v2-pin-persist? (boolean (if (contains? cfg :envelope-v2-pin-persist?)
+                                                                        (:envelope-v2-pin-persist? cfg)
+                                                                        (:envelope-v2-pin-persist? rt)))})))
               :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
@@ -4841,7 +4855,7 @@
       (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
       (doseq [rcpt (:to deliver-eff)]
         (let [path (str "mail/" rcpt "/" now-ms "-" cid8)
-              s (swap! seq-counter inc)
+              s (inc (long @seq-counter))
               ptr-res (rc/sign-record-pointer auth-priv {:pointer/authority auth-pub
                                                          :pointer/subnet (:subnet-id @(:subnet-atom rt))
                                                          :pointer/path path
@@ -4849,8 +4863,15 @@
                                                          :pointer/target (:blob/cid blob)
                                                          :pointer/leader-term 1
                                                          :pointer/proof {:proof/type :self}})]
-          (when (:ok? ptr-res)
-            (submit-subnet-event! rt {:type :publish-pointer :sender auth-pub :pointer (:pointer ptr-res) :now-ms now-ms})))))))
+          (if-not (:ok? ptr-res)
+            (apply-shell-event! (:shell-atom rt)
+                                {:type :diagnose
+                                 :reason :smtp-mail-pointer-sign-failed
+                                 :error (:error ptr-res)
+                                 :path path})
+            (do
+              (reset! seq-counter s)
+              (submit-subnet-event! rt {:type :publish-pointer :sender auth-pub :pointer (:pointer ptr-res) :now-ms now-ms}))))))))
 
 (defn- start-smtp-server!
   [config rt on-ready]

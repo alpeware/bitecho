@@ -226,11 +226,12 @@
          (is (= 1 (count (re-seq #"\(long\s+[a-zA-Z(]" codec-src))))
          (let [subnet-src (slurp (io/file "src/bitecho/core/subnet.cljc"))
                stray-sign-sites (->> (file-seq (io/file "src"))
-                                     (filter #(and (.isFile %)
-                                                   (not= (.getName %) "record_codec.cljc")
-                                                   (re-find #"\.cljc?s?$" (.getName %))))
+                                     (filter #(let [norm-path (.replace (.getPath ^java.io.File %) "\\" "/")]
+                                                (and (.isFile ^java.io.File %)
+                                                     (not= norm-path "src/bitecho/core/record_codec.cljc")
+                                                     (re-find #"\.cljc?s?$" (.getName ^java.io.File %)))))
                                      (filter #(re-find #"data/sign-pointer\b" (slurp %)))
-                                     (map #(.getPath %))
+                                     (map #(.getPath ^java.io.File %))
                                      vec)]
            (is (not (re-find #"Invalid record pointer" subnet-src)))
            (is (empty? stray-sign-sites) (pr-str stray-sign-sites)))))))

@@ -260,7 +260,41 @@
         (is (= "echp1test" (get sf-status "principal_id")))
         (is (= "mldsa65" (get sf-status "sig_alg")))
         (is (true? (get sf-status "require_pqc_identity")))
-        (is (true? (get sf-status "require_pqc")))))))
+        (is (true? (get sf-status "require_pqc")))
+        (is (true? (get sf-status "env2_read")))
+        (is (false? (get sf-status "env2_emit")))
+        (is (false? (get sf-status "env2_pin_enforce")))
+        (is (false? (get sf-status "env2_pin_persist"))))))
+
+  (testing "Vector M1: non-default --envelope-v2-* flags propagate end-to-end (fresh & loaded) into startup-security-flags and ctl status"
+    (let [kp (crypto/generate-keypair)
+          ident {:pubkey-hex (fressian/bytes->hex (:public kp))}
+          parsed (args/parse-light-node-args
+                  ["serve"
+                   "--envelope-v2-read=false"
+                   "--envelope-v2-emit=true"
+                   "--envelope-v2-pin-enforce=true"
+                   "--envelope-v2-pin-persist=true"]
+                  {:default-state-dir "/tmp/st"})
+          hyd-fresh (light-rt/hydrate-startup-state nil ident {} parsed)
+          st-fresh (:state hyd-fresh)
+          sf-fresh (get-in hyd-fresh [:security-flags-event "security_flags"])
+          prior-loaded (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          hyd-loaded (light-rt/hydrate-startup-state prior-loaded ident {} parsed)
+          st-loaded (:state hyd-loaded)
+          sf-loaded (get-in hyd-loaded [:security-flags-event "security_flags"])]
+      (doseq [st [st-fresh st-loaded]]
+        (is (false? (:envelope-v2-read? st)))
+        (is (true? (:envelope-v2-emit? st)))
+        (is (true? (:envelope-v2-pin-enforce? st)))
+        (is (true? (:envelope-v2-pin-persist? st))))
+      (doseq [sf [sf-fresh sf-loaded
+                  (get (status-core/render-status st-fresh {:runtime :nodejs}) "security_flags")
+                  (get (status-core/render-status st-loaded {:runtime :nodejs}) "security_flags")]]
+        (is (false? (get sf "env2_read")))
+        (is (true? (get sf "env2_emit")))
+        (is (true? (get sf "env2_pin_enforce")))
+        (is (true? (get sf "env2_pin_persist")))))))
 
 (defspec ^{:doc "Phase 4 Invariant: hydrate-startup-state refreshes stale persisted classical-only :crypto-suites to sealed/default-crypto-suites."}
   prop-hydrate-refreshes-stale-persisted-crypto-suites 20

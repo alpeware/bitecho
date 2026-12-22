@@ -103,7 +103,12 @@
                       :require-pqc-identity? (boolean (safe-map-get state :require-pqc-identity? false))
                       :require-pqc? (boolean (safe-map-get state :require-pqc? false))
                       :require-pqc-validator-qc? (boolean (safe-map-get state :require-pqc-validator-qc? false))
-                      :validator-pqc-qc-ready? (boolean (safe-map-get state :validator-pqc-qc-ready? false))}))
+                      :validator-pqc-qc-ready? (boolean (safe-map-get state :validator-pqc-qc-ready? false))
+                      :envelope-v2-read? (let [v (safe-map-get state :envelope-v2-read?)]
+                                           (if (some? v) (boolean v) true))
+                      :envelope-v2-emit? (boolean (safe-map-get state :envelope-v2-emit? false))
+                      :envelope-v2-pin-enforce? (boolean (safe-map-get state :envelope-v2-pin-enforce? false))
+                      :envelope-v2-pin-persist? (boolean (safe-map-get state :envelope-v2-pin-persist? false))}))
         wire (flags/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))

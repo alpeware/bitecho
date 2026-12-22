@@ -321,23 +321,29 @@
         (update :member-proofs #(mapv normalize-proof-hex %))))))
 
 (defn- valid-hex-proof?
-  "Verifies normalized P2 proof fields are present lowercase hex strings (no raw bytes/nil/unknowns)."
+  "Verifies normalized P2 proof fields are closed key sets with lowercase hex strings
+   (no raw bytes, nil, unknown keys, or non-EDN values)."
   [proof]
   (and (map? proof)
        (keyword? (:signer-alg proof))
        (case (:signer-alg proof)
          (:ed25519 :mldsa65)
-         (and (hex-str? (:signer-pk proof))
+         (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} (keys proof))
+              (hex-str? (:signer-pk proof))
               (hex-str? (:sig proof)))
          :hybrid-ed25519-mldsa65
-         (and (map? (:signer-pk proof))
+         (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} (keys proof))
+              (map? (:signer-pk proof))
+              (every? #{:ed25519-pk :mldsa65-pk} (keys (:signer-pk proof)))
               (hex-str? (:ed25519-pk (:signer-pk proof)))
               (hex-str? (:mldsa65-pk (:signer-pk proof)))
               (map? (:sig proof))
+              (every? #{:sig-alg :ed25519-sig :mldsa65-sig} (keys (:sig proof)))
               (hex-str? (:ed25519-sig (:sig proof)))
               (hex-str? (:mldsa65-sig (:sig proof))))
          :multisig-mldsa65
-         (and (sequential? (:member-proofs proof))
+         (and (every? #{:principal-id :signer-alg :multisig-descriptor :member-proofs :context} (keys proof))
+              (sequential? (:member-proofs proof))
               (seq (:member-proofs proof))
               (every? valid-hex-proof? (:member-proofs proof)))
          false)))
@@ -393,6 +399,7 @@
          (cond
            (not= expected-id supplied-id) (fail-grant :grant-id-mismatch nil {:expected expected-id :actual supplied-id})
            (not (:ok? sb-res)) (fail-grant (:error sb-res))
+           (not (valid-hex-proof? (normalize-proof-hex (:grant/proof grant)))) (fail-grant :grant-malformed-proof)
            :else
            (let [p-res (principal/verify issuer-canon (:bytes sb-res) (:grant/proof grant)
                                          (merge opts {:context :grant :allow-v0? allow-v0? :pqc-only? (not allow-v0?)}))]
@@ -870,6 +877,16 @@
           (and (str/starts-with? (str issuer-canon) "echp1")
                (nil? derived-spki))
           (fail-grant :grant-invalid-signer)
+          (and issuer-canon
+               derived-spki
+               (let [derived-id (if (str/starts-with? (str issuer-canon) "echp1")
+                                  (principal/canonical-principal-id
+                                   (:principal-id (principal/derive-principal-id :ed25519 derived-spki)))
+                                  (principal/canonical-principal-id derived-spki {:allow-v0? true}))]
+                 (not= derived-id issuer-canon)))
+          (fail-grant :grant-issuer-signer-mismatch
+                      nil
+                      {:expected issuer-canon :actual derived-spki})
           :else
           (let [sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign signer-or-priv (:bytes wrapped))))]
             {:ok? true
@@ -1108,6 +1125,18 @@
             :revocation norm-rev
             :state (assoc-in st [:by-grant-id gid] norm-rev)
             :effects []}
+
+           (not (exact> (:grant/revoked-at-epoch existing) (:grant/revoked-at-epoch norm-rev)))
+           {:ok? true
+            :status :ignored-same-epoch-conflict
+            :revocation existing
+            :state st
+            :effects [{:fx/type :fx/diagnose
+                       :code :grant-revocation-same-epoch-conflict
+                       :reason :grant-revocation-same-epoch-conflict
+                       :severity :warn
+                       :grant-id gid
+                       :epoch (:grant/revoked-at-epoch norm-rev)}]}
 
            :else
            {:ok? true :status :ignored-stale :revocation existing :state st :effects []}))))))

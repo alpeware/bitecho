@@ -390,15 +390,20 @@
     (when-not (map? parsed)
       (throw (ex-info "Expected EDN map for --prev-marker-epochs"
                       {:flag "--prev-marker-epochs" :value v :reason :invalid-flag-value})))
-    (into (sorted-map)
-          (map (fn [[actor ep]]
-                 (when-not (and (or (keyword? actor) (and (string? actor) (not (str/blank? actor))))
-                                (integer? ep)
-                                (>= (long ep) 1))
-                   (throw (ex-info "Invalid entry in --prev-marker-epochs (expected {actor pos-int})"
-                                   {:flag "--prev-marker-epochs" :actor actor :epoch ep :reason :invalid-flag-value})))
-                 [(tracker/normalize-owner actor) (long ep)]))
-          parsed)))
+    (reduce (fn [acc [actor ep]]
+              (when-not (and (or (keyword? actor) (and (string? actor) (not (str/blank? actor))))
+                             (integer? ep)
+                             (>= (bigint ep) 1N)
+                             (<= (bigint ep) (bigint Long/MAX_VALUE)))
+                (throw (ex-info "Invalid entry in --prev-marker-epochs (expected {actor pos-int<=Long/MAX_VALUE})"
+                                {:flag "--prev-marker-epochs" :actor actor :epoch ep :reason :invalid-flag-value})))
+              (let [norm-actor (tracker/normalize-owner actor)]
+                (when (contains? acc norm-actor)
+                  (throw (ex-info "Duplicate normalized actor in --prev-marker-epochs"
+                                  {:flag "--prev-marker-epochs" :actor actor :normalized norm-actor :reason :invalid-flag-value})))
+                (assoc acc norm-actor (long ep))))
+            (sorted-map)
+            parsed)))
 
 (defn- require-flag-value
   [flag v]

@@ -252,6 +252,8 @@
        (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--max-chain-epoch" "abc"])))
        (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--prev-marker-epochs" "[:not-a-map]"])))
        (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--prev-marker-epochs" "{:lumen 0}"])))
+       (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--prev-marker-epochs" "{:axiom 1 \"axiom\" 2}"])))
+       (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--prev-marker-epochs" "{:lumen 9223372036854775808}"])))
        (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--prev-marker-epochs" "{broken"])))
        (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--finalized-epoch"])))
        (is (thrown? clojure.lang.ExceptionInfo (tracker-fold/parse-args ["--prev-marker-epochs"]))))))
