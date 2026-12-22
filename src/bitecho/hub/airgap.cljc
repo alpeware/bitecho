@@ -405,9 +405,10 @@
      (if-not (get-in res [:response "ok"])
        res
        (let [env (first (:net-envelopes res))
-             env-hex (basalt/bytes->hex (fressian/encode-canonical env))]
+             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))]
          {:state (:state res)
-          :response (assoc (:response res) "envelope_hex" env-hex)
+          :response (cond-> (:response res)
+                      env-hex (assoc "envelope_hex" env-hex))
           :net-envelopes (:net-envelopes res)
           :stdout-events (:stdout-events res)})))))
 
