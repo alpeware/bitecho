@@ -69,6 +69,7 @@
             [bitecho.bip059-s6-3-sync-hub-test]
             [bitecho.bip059-s6-4-ishell-convergence-test]
             [bitecho.bip059-s6-5b-economy-hub-test]
+            [bitecho.bip059-s6-5c-identity-hub-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -392,6 +393,7 @@
                'bitecho.bip059-s6-3-sync-hub-test
                'bitecho.bip059-s6-4-ishell-convergence-test
                'bitecho.bip059-s6-5b-economy-hub-test
+               'bitecho.bip059-s6-5c-identity-hub-test
                'bitecho.bip059-s5-envelope-v2-test
                'bitecho.bip059-s5b1-grant-issuance-test
                'bitecho.bip059-s5b2-record-codec-test

@@ -11,6 +11,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
@@ -530,6 +531,16 @@
              :action (:action event)
              :ingress (:ingress event)}]]
     (hub-sync/mount-sync-hub state event)))
+
+(defmethod apply-verb :hub.identity/exec
+  [state event]
+  (if (contains? #{:wire :rpc :mcp} (:ingress event))
+    [state [{:fx/type :fx/diagnose
+             :code :hub-identity-untrusted-ingress
+             :op :hub.identity/exec
+             :action (:action event)
+             :ingress (:ingress event)}]]
+    (hub-identity/mount-identity-hub state event)))
 
 (defmethod apply-verb :hub.storage/seed-policies
   [state event]

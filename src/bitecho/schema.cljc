@@ -410,6 +410,20 @@
           :privkey-bytes :bytes
           :subnet-uri :subnet-uri
           :subnet-id :subnet-uri
+          :now-ms :nat-int}}
+
+   :hub.identity/exec
+   {:doc "BIP-059-S6-5c mounted pure Identity/Petnames/Directory/Rolodex/Backup/Export/Import Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.identity/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :res :map
+          :outcome :map
+          :privkey-bytes :bytes
+          :subnet-uri :subnet-uri
+          :subnet-id :subnet-uri
           :now-ms :nat-int}}})
 
 (def legacy-cli-aliases
