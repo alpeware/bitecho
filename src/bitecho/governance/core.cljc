@@ -9,6 +9,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
@@ -199,33 +200,36 @@
             path (str "bip/" bip-id)
             prev-ptr (get-in state [:pointers [sub-id path]])
             next-seq (inc (long (:pointer/seq prev-ptr 0)))
-            ptr (data/sign-pointer
-                 author-privkey
-                 {:pointer/authority (:author-pubkey bip)
-                  :pointer/subnet sub-id
-                  :pointer/path path
-                  :pointer/seq next-seq
-                  :pointer/target cid
-                  :pointer/proof {:proof/type :self}})
-            bip-record (assoc bip
-                              :subnet-id sub-id
-                              :cid cid
-                              :pointer ptr
-                              :status :under-review)
-            st' (-> state
-                    (assoc :blob-store (:store put-res))
-                    (assoc-in [:blobs cid] blob)
-                    (assoc-in [:pointers [sub-id path]] ptr)
-                    (assoc-in [:bips [sub-id bip-id]] bip-record)
-                    (assoc-in [:bips bip-id] bip-record))]
-        {:ok? true
-         :subnet-id sub-id
-         :bip-id bip-id
-         :cid cid
-         :blob blob
-         :pointer ptr
-         :state st'
-         :effects []}))))
+            sign-res (rc/sign-record-pointer
+                      author-privkey
+                      {:pointer/authority (:author-pubkey bip)
+                       :pointer/subnet sub-id
+                       :pointer/path path
+                       :pointer/seq next-seq
+                       :pointer/target cid
+                       :pointer/proof {:proof/type :self}})]
+        (if-not (:ok? sign-res)
+          (assoc sign-res :state state)
+          (let [ptr (:pointer sign-res)
+                bip-record (assoc bip
+                                  :subnet-id sub-id
+                                  :cid cid
+                                  :pointer ptr
+                                  :status :under-review)
+                st' (-> state
+                        (assoc :blob-store (:store put-res))
+                        (assoc-in [:blobs cid] blob)
+                        (assoc-in [:pointers [sub-id path]] ptr)
+                        (assoc-in [:bips [sub-id bip-id]] bip-record)
+                        (assoc-in [:bips bip-id] bip-record))]
+            {:ok? true
+             :subnet-id sub-id
+             :bip-id bip-id
+             :cid cid
+             :blob blob
+             :pointer ptr
+             :state st'
+             :effects []}))))))
 
 ;; =============================================================================
 ;; 3. Layer 3: Bilateral Builder/Auditor Bounties (`INV-D20-2`, `A-CARB-D20-1..2`, `INV-D22-2`)

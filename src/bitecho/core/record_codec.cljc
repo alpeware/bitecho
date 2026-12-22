@@ -23,10 +23,37 @@
   ([code detail]
    {:ok? false :error code :effects [(diag-fx code detail)]}))
 
-(defn- normalize-hex-lc
+(defn- parse-optional-cid64
+  "Validates an optional 64-hex CID string without collapsing malformed non-nil values to nil (L3)."
   [x]
-  (when (and (string? x) (not (str/blank? x)))
-    (str/lower-case (str/trim x))))
+  (if (nil? x)
+    {:ok? true :value nil}
+    (if (string? x)
+      (let [s (str/lower-case (str/trim x))]
+        (if (schema/valid-cid64? s)
+          {:ok? true :value s}
+          {:ok? false :value x}))
+      {:ok? false :value x})))
+
+(defn- parse-optional-authority
+  "Validates an optional authority principal without collapsing malformed non-nil values to nil (L3)."
+  [x]
+  (if (nil? x)
+    {:ok? true :value nil}
+    (if (and (string? x) (not (str/blank? x)))
+      (if-let [canon (principal/canonical-principal-id x {:allow-v0? true})]
+        {:ok? true :value canon}
+        {:ok? false :value x})
+      {:ok? false :value x})))
+
+(defn- parse-optional-safe-int
+  "Validates an optional safe integer field before `(long ...)` casting (L1)."
+  [x]
+  (if (nil? x)
+    {:ok? true :value nil}
+    (if (schema/safe-long-int? x)
+      {:ok? true :value (long x)}
+      {:ok? false :value x})))
 
 (defn effective-retention-policy
   "Returns authoritative retention policy for a record: durable subnet policy strictly
@@ -43,7 +70,9 @@
    body shape aligned with `S5-1a` (`envelope_v2.cljc`).
    - Defaults omitted `:pointer/leader-term` to `0` (`S3-D1`).
    - Drops `:pointer/retention-policy` unless caller passes explicit `{:retention-policy p}`
-     in `opts` for v2-only metadata (never mutating v1 signed bytes)."
+     in `opts` for v2-only metadata (never mutating v1 signed bytes).
+   - Preserves `:size-bytes` and `:zone-serial` on `:record/put` (note: intentionally
+     omitted in `record-put->pointer` because v1 `canonical-pointer-map` does not sign them; L2)."
   ([ptr] (pointer->record-put ptr {}))
   ([ptr opts]
    (if-not (map? ptr)
@@ -53,54 +82,64 @@
          (fail-record (:error norm-res))
          (let [nrec (:record norm-res)
                mode (or (:mode nrec) :full)
-               raw-auth (:pointer/authority ptr)
-               auth (when (some? raw-auth)
-                      (or (principal/canonical-principal-id raw-auth {:allow-v0? true})
-                          (normalize-hex-lc raw-auth)))
-               ret-opt (:retention-policy opts)
-               ret-bad? (and (some? ret-opt) (not (contains? record/valid-retention-policies ret-opt)))
-               base (cond-> {:subnet (:subnet nrec)
-                             :path (:path nrec)
-                             :seq (long (:seq nrec))
-                             :target-cid (:target nrec)
-                             :mode mode
-                             :leader-term (long (or (:leader-term nrec) 0))}
-                      (some? (:prev-cid nrec)) (assoc :prev-cid (:prev-cid nrec))
-                      (some? (:anchor-cid nrec)) (assoc :anchor-cid (:anchor-cid nrec))
-                      (some? (:chain-depth nrec)) (assoc :chain-depth (long (:chain-depth nrec)))
-                      (some? auth) (assoc :authority auth)
-                      (some? (:pointer/proof ptr)) (assoc :proof (:pointer/proof ptr))
-                      (and (contains? ptr :size-bytes) (some? (:size-bytes ptr)))
-                      (assoc :size-bytes (long (:size-bytes ptr)))
-                      (some? (:pointer/expires ptr)) (assoc :expires (long (:pointer/expires ptr)))
-                      (some? (:pointer/issued-epoch ptr))
-                      (assoc :issued-epoch (long (:pointer/issued-epoch ptr)))
-                      (some? (:pointer/expires-epoch ptr))
-                      (assoc :expires-epoch (long (:pointer/expires-epoch ptr)))
-                      (some? (:zone-serial nrec)) (assoc :zone-serial (long (:zone-serial nrec)))
-                      (some? ret-opt) (assoc :retention-policy ret-opt))]
+               auth-res (parse-optional-authority (:pointer/authority ptr))
+               size-res (parse-optional-safe-int (:size-bytes ptr))
+               exp-res (parse-optional-safe-int (:pointer/expires ptr))
+               iss-ep-res (parse-optional-safe-int (:pointer/issued-epoch ptr))
+               exp-ep-res (parse-optional-safe-int (:pointer/expires-epoch ptr))
+               depth-res (parse-optional-safe-int (:chain-depth nrec))
+               zone-res (parse-optional-safe-int (:zone-serial nrec))
+               ret-opt (:retention-policy opts)]
            (cond
-             ret-bad? (fail-record :invalid-retention-policy {:retention-policy ret-opt})
-             (and (some? (:expires base)) (not (schema/safe-long-int? (:expires base))))
-             (fail-record :invalid-pointer-expires {:expires (:expires base)})
-             :else {:ok? true :record-put base :effects []})))))))
+             (not (:ok? auth-res)) (fail-record :invalid-pointer-authority {:authority (:pointer/authority ptr)})
+             (not (:ok? size-res)) (fail-record :invalid-pointer-numeric-field {:field :size-bytes})
+             (not (:ok? exp-res)) (fail-record :invalid-pointer-numeric-field {:field :expires})
+             (not (:ok? iss-ep-res)) (fail-record :invalid-pointer-numeric-field {:field :issued-epoch})
+             (not (:ok? exp-ep-res)) (fail-record :invalid-pointer-numeric-field {:field :expires-epoch})
+             (not (:ok? depth-res)) (fail-record :invalid-pointer-numeric-field {:field :chain-depth})
+             (not (:ok? zone-res)) (fail-record :invalid-pointer-numeric-field {:field :zone-serial})
+             (and (some? ret-opt) (not (contains? record/valid-retention-policies ret-opt)))
+             (fail-record :invalid-retention-policy {:retention-policy ret-opt})
+             :else
+             (let [base (cond-> {:subnet (:subnet nrec)
+                                 :path (:path nrec)
+                                 :seq (long (:seq nrec))
+                                 :target-cid (:target nrec)
+                                 :mode mode
+                                 :leader-term (long (or (:leader-term nrec) 0))}
+                          (some? (:prev-cid nrec)) (assoc :prev-cid (:prev-cid nrec))
+                          (some? (:anchor-cid nrec)) (assoc :anchor-cid (:anchor-cid nrec))
+                          (some? (:value depth-res)) (assoc :chain-depth (:value depth-res))
+                          (some? (:value auth-res)) (assoc :authority (:value auth-res))
+                          (some? (:pointer/proof ptr)) (assoc :proof (:pointer/proof ptr))
+                          (some? (:value size-res)) (assoc :size-bytes (:value size-res))
+                          (some? (:value exp-res)) (assoc :expires (:value exp-res))
+                          (some? (:value iss-ep-res)) (assoc :issued-epoch (:value iss-ep-res))
+                          (some? (:value exp-ep-res)) (assoc :expires-epoch (:value exp-ep-res))
+                          (some? (:value zone-res)) (assoc :zone-serial (:value zone-res))
+                          (some? ret-opt) (assoc :retention-policy ret-opt))]
+               {:ok? true :record-put base :effects []}))))))))
 
 (defn record-put->pointer
   "Converts an unnamespaced Envelope v2 `:record/put` body map back into a canonical
    `:pointer/*` map (preserving `[leader-term seq]`, `:mode`, delta links, and epoch fields).
-   Explicitly omits `:pointer/retention-policy` so v1 signed payloads stay clean."
+   - Explicitly omits `:pointer/retention-policy` so v1 signed payloads stay clean.
+   - Intentionally omits `:size-bytes` and `:zone-serial` because v1 `canonical-pointer-map`
+     does not sign them (L2)."
   [rec-put]
   (if-not (map? rec-put)
     (fail-record :malformed-pointer)
     (let [mode (or (:mode rec-put) :full)
           raw-term (:leader-term rec-put)
           term (if (nil? raw-term) 0 raw-term)
-          raw-auth (:authority rec-put)
-          auth (when (some? raw-auth)
-                 (or (principal/canonical-principal-id raw-auth {:allow-v0? true})
-                     (normalize-hex-lc raw-auth)))
-          raw-target (:target-cid rec-put)
-          target (when (some? raw-target) (normalize-hex-lc raw-target))]
+          auth-res (parse-optional-authority (:authority rec-put))
+          target-res (parse-optional-cid64 (:target-cid rec-put))
+          prev-res (parse-optional-cid64 (:prev-cid rec-put))
+          anchor-res (parse-optional-cid64 (:anchor-cid rec-put))
+          depth-res (parse-optional-safe-int (:chain-depth rec-put))
+          exp-res (parse-optional-safe-int (:expires rec-put))
+          iss-ep-res (parse-optional-safe-int (:issued-epoch rec-put))
+          exp-ep-res (parse-optional-safe-int (:expires-epoch rec-put))]
       (cond
         (not (contains? record/valid-storage-modes mode))
         (fail-record :invalid-record-mode {:mode mode})
@@ -112,21 +151,30 @@
              (not (contains? record/valid-retention-policies (:retention-policy rec-put))))
         (fail-record :invalid-retention-policy {:retention-policy (:retention-policy rec-put)})
 
+        (not (:ok? auth-res)) (fail-record :invalid-pointer-authority {:authority (:authority rec-put)})
+        (not (:ok? target-res)) (fail-record :invalid-pointer-target {:target-cid (:target-cid rec-put)})
+        (not (:ok? prev-res)) (fail-record :invalid-pointer-prev-cid {:prev-cid (:prev-cid rec-put)})
+        (not (:ok? anchor-res)) (fail-record :invalid-pointer-anchor-cid {:anchor-cid (:anchor-cid rec-put)})
+        (not (:ok? depth-res)) (fail-record :invalid-pointer-numeric-field {:field :chain-depth})
+        (not (:ok? exp-res)) (fail-record :invalid-pointer-numeric-field {:field :expires})
+        (not (:ok? iss-ep-res)) (fail-record :invalid-pointer-numeric-field {:field :issued-epoch})
+        (not (:ok? exp-ep-res)) (fail-record :invalid-pointer-numeric-field {:field :expires-epoch})
+
         :else
         (let [ptr (cond-> {:pointer/subnet (:subnet rec-put)
                            :pointer/path (:path rec-put)
                            :pointer/seq (:seq rec-put)
-                           :pointer/target target
+                           :pointer/target (:value target-res)
                            :pointer/mode mode
                            :pointer/leader-term (long term)}
-                    (some? auth) (assoc :pointer/authority auth)
+                    (some? (:value auth-res)) (assoc :pointer/authority (:value auth-res))
                     (some? (:proof rec-put)) (assoc :pointer/proof (:proof rec-put))
-                    (some? (:prev-cid rec-put)) (assoc :pointer/prev-cid (normalize-hex-lc (:prev-cid rec-put)))
-                    (some? (:anchor-cid rec-put)) (assoc :pointer/anchor-cid (normalize-hex-lc (:anchor-cid rec-put)))
-                    (some? (:chain-depth rec-put)) (assoc :pointer/chain-depth (long (:chain-depth rec-put)))
-                    (some? (:expires rec-put)) (assoc :pointer/expires (long (:expires rec-put)))
-                    (some? (:issued-epoch rec-put)) (assoc :pointer/issued-epoch (long (:issued-epoch rec-put)))
-                    (some? (:expires-epoch rec-put)) (assoc :pointer/expires-epoch (long (:expires-epoch rec-put))))
+                    (some? (:value prev-res)) (assoc :pointer/prev-cid (:value prev-res))
+                    (some? (:value anchor-res)) (assoc :pointer/anchor-cid (:value anchor-res))
+                    (some? (:value depth-res)) (assoc :pointer/chain-depth (:value depth-res))
+                    (some? (:value exp-res)) (assoc :pointer/expires (:value exp-res))
+                    (some? (:value iss-ep-res)) (assoc :pointer/issued-epoch (:value iss-ep-res))
+                    (some? (:value exp-ep-res)) (assoc :pointer/expires-epoch (:value exp-ep-res)))
               norm-res (record/normalize-record ptr)]
           (if-not (:ok? norm-res)
             (fail-record (:error norm-res))

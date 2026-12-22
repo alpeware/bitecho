@@ -9,6 +9,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.core.data :as data]
             [bitecho.core.delta :as delta]
+            [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
@@ -165,17 +166,19 @@
                               :pointer/leader-term term-num
                               :pointer/target (:blob/cid blob)
                               :pointer/proof {:proof/type :self}}
-                pointer (data/sign-pointer privkey ptr-template)]
-            {:ok? true
-             :blob blob
-             :pointer pointer
-             :cid (:blob/cid blob)
-             :path path
-             :subnet-id sub-id
-             :seq seq-num
-             :mode :full
-             :base-bytes b-len
-             :chain-bytes b-len})
+                sign-res (rc/sign-record-pointer privkey ptr-template)]
+            (if-not (:ok? sign-res)
+              sign-res
+              {:ok? true
+               :blob blob
+               :pointer (:pointer sign-res)
+               :cid (:blob/cid blob)
+               :path path
+               :subnet-id sub-id
+               :seq seq-num
+               :mode :full
+               :base-bytes b-len
+               :chain-bytes b-len}))
 
           :delta
           (cond
@@ -217,17 +220,19 @@
                                 :pointer/anchor-cid anchor-cid
                                 :pointer/chain-depth (inc prev-depth)
                                 :pointer/proof {:proof/type :self}}
-                  pointer (data/sign-pointer privkey ptr-template)]
-              {:ok? true
-               :blob delta-blob
-               :pointer pointer
-               :cid (:blob/cid delta-blob)
-               :path path
-               :subnet-id sub-id
-               :seq seq-num
-               :mode :delta
-               :base-bytes b-bytes
-               :chain-bytes c-bytes}))
+                  sign-res (rc/sign-record-pointer privkey ptr-template)]
+              (if-not (:ok? sign-res)
+                sign-res
+                {:ok? true
+                 :blob delta-blob
+                 :pointer (:pointer sign-res)
+                 :cid (:blob/cid delta-blob)
+                 :path path
+                 :subnet-id sub-id
+                 :seq seq-num
+                 :mode :delta
+                 :base-bytes b-bytes
+                 :chain-bytes c-bytes})))
 
           :auto
           (if (or (nil? prev-pointer)
@@ -243,17 +248,19 @@
                                 :pointer/leader-term term-num
                                 :pointer/target (:blob/cid blob)
                                 :pointer/proof {:proof/type :self}}
-                  pointer (data/sign-pointer privkey ptr-template)]
-              {:ok? true
-               :blob blob
-               :pointer pointer
-               :cid (:blob/cid blob)
-               :path path
-               :subnet-id sub-id
-               :seq seq-num
-               :mode :full
-               :base-bytes b-len
-               :chain-bytes b-len})
+                  sign-res (rc/sign-record-pointer privkey ptr-template)]
+              (if-not (:ok? sign-res)
+                sign-res
+                {:ok? true
+                 :blob blob
+                 :pointer (:pointer sign-res)
+                 :cid (:blob/cid blob)
+                 :path path
+                 :subnet-id sub-id
+                 :seq seq-num
+                 :mode :full
+                 :base-bytes b-len
+                 :chain-bytes b-len}))
             (let [full-blob (encrypt-doc state-data)
                   anchor-cid (or (:pointer/anchor-cid prev-pointer)
                                  (:pointer/target prev-pointer))
@@ -289,17 +296,19 @@
                                     :pointer/anchor-cid anchor-cid
                                     :pointer/chain-depth (inc prev-depth)
                                     :pointer/proof {:proof/type :self}}
-                      pointer (data/sign-pointer privkey ptr-template)]
-                  {:ok? true
-                   :blob delta-blob
-                   :pointer pointer
-                   :cid (:blob/cid delta-blob)
-                   :path path
-                   :subnet-id sub-id
-                   :seq seq-num
-                   :mode :delta
-                   :base-bytes b-bytes
-                   :chain-bytes c-bytes})
+                      sign-res (rc/sign-record-pointer privkey ptr-template)]
+                  (if-not (:ok? sign-res)
+                    sign-res
+                    {:ok? true
+                     :blob delta-blob
+                     :pointer (:pointer sign-res)
+                     :cid (:blob/cid delta-blob)
+                     :path path
+                     :subnet-id sub-id
+                     :seq seq-num
+                     :mode :delta
+                     :base-bytes b-bytes
+                     :chain-bytes c-bytes}))
                 (let [ptr-template {:pointer/subnet sub-id
                                     :pointer/path path
                                     :pointer/authority pubkey-str
@@ -307,17 +316,19 @@
                                     :pointer/leader-term term-num
                                     :pointer/target (:blob/cid full-blob)
                                     :pointer/proof {:proof/type :self}}
-                      pointer (data/sign-pointer privkey ptr-template)]
-                  {:ok? true
-                   :blob full-blob
-                   :pointer pointer
-                   :cid (:blob/cid full-blob)
-                   :path path
-                   :subnet-id sub-id
-                   :seq seq-num
-                   :mode :full
-                   :base-bytes full-bytes
-                   :chain-bytes full-bytes})))))))))
+                      sign-res (rc/sign-record-pointer privkey ptr-template)]
+                  (if-not (:ok? sign-res)
+                    sign-res
+                    {:ok? true
+                     :blob full-blob
+                     :pointer (:pointer sign-res)
+                     :cid (:blob/cid full-blob)
+                     :path path
+                     :subnet-id sub-id
+                     :seq seq-num
+                     :mode :full
+                     :base-bytes full-bytes
+                     :chain-bytes full-bytes}))))))))))
 
 (defn- canonical-fressian-decode-exact
   "Decodes `pt` with `fressian/decode-canonical` and verifies exact canonical
@@ -648,14 +659,16 @@
                             :pointer/leader-term term-num
                             :pointer/target (:blob/cid blob)
                             :pointer/proof {:proof/type :self}}
-              pointer (data/sign-pointer privkey ptr-template)]
-          {:ok? true
-           :blob blob
-           :pointer pointer
-           :cid (:blob/cid blob)
-           :path cap-path
-           :subnet-id sub-id
-           :seq seq-num})))))
+              sign-res (rc/sign-record-pointer privkey ptr-template)]
+          (if-not (:ok? sign-res)
+            sign-res
+            {:ok? true
+             :blob blob
+             :pointer (:pointer sign-res)
+             :cid (:blob/cid blob)
+             :path cap-path
+             :subnet-id sub-id
+             :seq seq-num}))))))
 
 (defn unpack-capability-descriptor
   "Verifies Blob and Pointer, checks size cap (`<= 192 KiB`), anti-rollback, active `supported-capability-types`,

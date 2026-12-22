@@ -155,7 +155,24 @@
       (is (= :invalid-retention-policy
              (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
                                               :pointer/seq 1 :pointer/target cid-a}
-                                             {:retention-policy :forever})))))))
+                                             {:retention-policy :forever}))))
+      (is (= :invalid-pointer-numeric-field
+             (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
+                                              :pointer/seq 1 :pointer/target cid-a
+                                              :size-bytes "not-an-int"}))))
+      (is (= :invalid-pointer-numeric-field
+             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                              :target-cid cid-a :expires "soon"}))))
+      (is (= :invalid-pointer-target
+             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                              :target-cid 12345}))))
+      (is (= :invalid-pointer-authority
+             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                              :target-cid cid-a :authority "not-a-principal"}))))
+      (is (= :invalid-pointer-prev-cid
+             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 2
+                                              :target-cid cid-a :mode :delta
+                                              :prev-cid "short" :anchor-cid cid-a :chain-depth 1})))))))
 
 (deftest prop-record-codec-roundtrip-and-term-ordering-test
   (let [kp (kp-from-seed 37)]
