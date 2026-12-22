@@ -27,6 +27,12 @@
 
 (def default-max-attenuation-depth "Ratified §7 maximum `:parent-cid` delegation depth (`0..8`)." 8)
 (def default-max-revocation-staleness-epochs "Ratified §7 offline revocation staleness ceiling (`64`)." 64)
+(def valid-revocation-reasons
+  "Closed `:grant/reason` enum for `:grant-revocation-v1` (BIP-059-S5b r2 §1.2.1)."
+  #{:key-compromise :policy-change :superseded :expired-early :operator-revoke :other})
+(def ^:private revocation-fields
+  #{:bitecho/type :grant/id :grant/issuer :grant/network-uri :grant/genesis-cid
+    :grant/subnet :grant/revoked-at-epoch :grant/reason :grant/proof})
 
 (defn- diag-fx
   [code detail]
@@ -278,6 +284,64 @@
          (fail-grant :grant-invalid-budget-or-window nil {:budget budget :not-before nb :expires exp :depth depth})
          :else {:ok? true :grant grant})))))
 
+(defn- bytes->lc-hex
+  [x]
+  (cond
+    (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
+    (string? x) (str/lower-case (str/trim x))
+    :else x))
+
+(defn- hex-str?
+  [x]
+  (and (string? x) (pos? (count x)) (boolean (re-matches #"[0-9a-f]+" x))))
+
+(defn- normalize-proof-hex
+  "Hex-normalizes raw byte arrays (`byte[]`/`Uint8Array`) inside P2 proof maps
+   so `:grant-v1` and `:grant-revocation-v1` records roundtrip safely through EDN."
+  [proof]
+  (when (map? proof)
+    (let [norm-pk (cond
+                    (map? (:signer-pk proof))
+                    (cond-> (:signer-pk proof)
+                      (some? (:ed25519-pk (:signer-pk proof))) (update :ed25519-pk bytes->lc-hex)
+                      (some? (:mldsa65-pk (:signer-pk proof))) (update :mldsa65-pk bytes->lc-hex))
+                    (some? (:signer-pk proof)) (bytes->lc-hex (:signer-pk proof))
+                    :else nil)
+          norm-sig (cond
+                     (map? (:sig proof))
+                     (cond-> (:sig proof)
+                       (some? (:ed25519-sig (:sig proof))) (update :ed25519-sig bytes->lc-hex)
+                       (some? (:mldsa65-sig (:sig proof))) (update :mldsa65-sig bytes->lc-hex))
+                     (some? (:sig proof)) (bytes->lc-hex (:sig proof))
+                     :else nil)]
+      (cond-> proof
+        (some? norm-pk) (assoc :signer-pk norm-pk)
+        (some? norm-sig) (assoc :sig norm-sig)
+        (sequential? (:member-proofs proof))
+        (update :member-proofs #(mapv normalize-proof-hex %))))))
+
+(defn- valid-hex-proof?
+  "Verifies normalized P2 proof fields are present lowercase hex strings (no raw bytes/nil/unknowns)."
+  [proof]
+  (and (map? proof)
+       (keyword? (:signer-alg proof))
+       (case (:signer-alg proof)
+         (:ed25519 :mldsa65)
+         (and (hex-str? (:signer-pk proof))
+              (hex-str? (:sig proof)))
+         :hybrid-ed25519-mldsa65
+         (and (map? (:signer-pk proof))
+              (hex-str? (:ed25519-pk (:signer-pk proof)))
+              (hex-str? (:mldsa65-pk (:signer-pk proof)))
+              (map? (:sig proof))
+              (hex-str? (:ed25519-sig (:sig proof)))
+              (hex-str? (:mldsa65-sig (:sig proof))))
+         :multisig-mldsa65
+         (and (sequential? (:member-proofs proof))
+              (seq (:member-proofs proof))
+              (every? valid-hex-proof? (:member-proofs proof)))
+         false)))
+
 (defn sign-grant
   "Computes canonical `:grant/id` and signs `:bitecho/grant-v1` via P2 `:context :grant`."
   ([signer-or-priv grant-map] (sign-grant signer-or-priv grant-map (pqc/default-mldsa65-provider)))
@@ -293,7 +357,8 @@
          gid (grant-id base)
          sb-res (principal/signing-bytes "bitecho-grant-v1" (:grant/network-uri base) base)
          proof (if (map? signer-or-priv)
-                 (:proof (principal/sign-principal-proof (assoc signer-or-priv :context :grant) (:bytes sb-res) dsa-provider))
+                 (normalize-proof-hex
+                  (:proof (principal/sign-principal-proof (assoc signer-or-priv :context :grant) (:bytes sb-res) dsa-provider)))
                  (let [derived-spki (when (str/starts-with? (str (:grant/issuer base)) "echp1")
                                       (let [bs (cond (fressian/bytes? signer-or-priv) signer-or-priv
                                                      (string? signer-or-priv) (try (basalt/hex->bytes signer-or-priv)
@@ -744,3 +809,391 @@
           (or (some? amount) (contains? spend-ops op-kw))
           (fail-grant :grant-kind-forbids-spend nil {:kind (:grant/kind grant) :op op})
           :else {:ok? true :grant grant :effects []})))))
+
+;; =============================================================================
+;; BIP-059-S5b-1 Wave A: Signed `:grant-revocation-v1` & Non-Vault Grant Builders
+;; =============================================================================
+
+(defn- valid-sha256-hex?
+  [s]
+  (and (string? s)
+       (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim s))))))
+
+(defn- valid-subnet-field?
+  [sub]
+  (cond
+    (string? sub) (not (str/blank? sub))
+    (set? sub) (and (seq sub) (every? #(and (string? %) (not (str/blank? %))) sub))
+    :else false))
+
+(defn- sign-grant-context-proof
+  "Signs `msg-bytes` under P2 `:context :grant`, failing closed on invalid signer maps
+   or issuer mismatch, and returns hex-normalized `{:ok? true :proof ...}`."
+  [signer-or-priv expected-issuer msg-bytes dsa-provider]
+  (let [issuer-canon (principal/canonical-principal-id expected-issuer {:allow-v0? true})]
+    (if (map? signer-or-priv)
+      (let [p-res (principal/sign-principal-proof
+                   (assoc signer-or-priv :context :grant)
+                   msg-bytes
+                   dsa-provider)]
+        (cond
+          (not (:ok? p-res))
+          (fail-grant (or (:error p-res) :grant-signature-failed) nil {:detail (:error p-res)})
+
+          (and issuer-canon
+               (not= (principal/canonical-principal-id (:principal-id (:proof p-res)) {:allow-v0? true})
+                     issuer-canon))
+          (fail-grant :grant-issuer-signer-mismatch
+                      nil
+                      {:expected issuer-canon :actual (:principal-id (:proof p-res))})
+
+          :else
+          (let [norm-proof (normalize-proof-hex (:proof p-res))]
+            (if (valid-hex-proof? norm-proof)
+              {:ok? true :proof norm-proof}
+              (fail-grant :grant-malformed-proof nil {:signer-alg (:signer-alg norm-proof)})))))
+      (let [bs (cond (fressian/bytes? signer-or-priv) signer-or-priv
+                     (string? signer-or-priv) (try (basalt/hex->bytes signer-or-priv)
+                                                   (catch #?(:clj Exception :cljs :default) _ nil))
+                     :else nil)
+            n (when bs (fressian/count-bytes bs))
+            seed32 (cond
+                     (= n 32) bs
+                     (= n 48) (fressian/hex->bytes (subs (basalt/bytes->hex bs) 32 96))
+                     :else nil)
+            derived-spki (when seed32
+                           (str/lower-case (basalt/bytes->hex (:public (crypto/generate-keypair seed32)))))
+            wrapped (principal/wrap-context-bytes :grant msg-bytes)]
+        (cond
+          (nil? bs) (fail-grant :grant-invalid-signer)
+          (not (:ok? wrapped)) (fail-grant (:error wrapped))
+          (and (str/starts-with? (str issuer-canon) "echp1")
+               (nil? derived-spki))
+          (fail-grant :grant-invalid-signer)
+          :else
+          (let [sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign signer-or-priv (:bytes wrapped))))]
+            {:ok? true
+             :proof {:principal-id (or issuer-canon expected-issuer)
+                     :signer-alg :ed25519
+                     :signer-pk (or derived-spki issuer-canon expected-issuer)
+                     :sig sig-hex
+                     :context :grant}}))))))
+
+(defn- normalize-revocation-fields
+  [rev]
+  (when (map? rev)
+    (let [issuer-canon (principal/canonical-principal-id (:grant/issuer rev) {:allow-v0? true})
+          sub (:grant/subnet rev)]
+      (cond-> rev
+        (some? (:grant/id rev)) (update :grant/id normalize-hex-lc)
+        (some? issuer-canon) (assoc :grant/issuer issuer-canon)
+        (some? (:grant/genesis-cid rev)) (update :grant/genesis-cid normalize-hex-lc)
+        (string? sub) (assoc :grant/subnet (str/trim sub))))))
+
+(defn canonical-revocation-body
+  "Extracts the canonical signable `:grant-revocation-v1` body map (proof metadata stripped)."
+  [rev]
+  (when (map? rev)
+    (-> rev
+        (dissoc :grant/proof :grant/sig :sig :signature)
+        normalize-revocation-fields)))
+
+(defn revocation-id
+  "Deterministic lowercase 64-hex SHA-256 CID of a canonical `:grant-revocation-v1` body."
+  [rev]
+  (when-let [body (canonical-revocation-body rev)]
+    (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical body))))))
+
+(defn validate-revocation-schema
+  "Fail-closed structural validation for `:grant-revocation-v1` (closed fields & reason enum)."
+  ([rev] (validate-revocation-schema rev {}))
+  ([rev opts]
+   (if-not (map? rev)
+     (fail-grant :grant-revocation-malformed)
+     (let [allow-unsigned? (true? (:allow-unsigned? opts))
+           extra-keys (set/difference (set (keys rev)) revocation-fields)
+           {t :bitecho/type gid :grant/id issuer :grant/issuer net-uri :grant/network-uri
+            gen-cid :grant/genesis-cid subnet :grant/subnet rev-ep :grant/revoked-at-epoch
+            reason :grant/reason proof :grant/proof} rev
+           issuer-res (principal/normalize-principal issuer {:allow-v0? true})]
+       (cond
+         (seq extra-keys)
+         (fail-grant :grant-revocation-unknown-field nil {:fields extra-keys})
+
+         (not= :grant-revocation-v1 t)
+         (fail-grant :grant-revocation-unsupported-type nil {:type t})
+
+         (not (valid-sha256-hex? gid))
+         (fail-grant :grant-revocation-invalid-id nil {:grant-id gid})
+
+         (not (:ok? issuer-res))
+         (fail-grant :grant-revocation-invalid-issuer nil {:issuer issuer})
+
+         (or (not (string? net-uri)) (str/blank? net-uri))
+         (fail-grant :grant-revocation-missing-network-uri)
+
+         (not (valid-sha256-hex? gen-cid))
+         (fail-grant :grant-revocation-invalid-genesis-cid)
+
+         (not (valid-subnet-field? subnet))
+         (fail-grant :grant-revocation-missing-subnet)
+
+         (not (nonneg-int? rev-ep))
+         (fail-grant :grant-revocation-invalid-epoch nil {:revoked-at-epoch rev-ep})
+
+         (not (contains? valid-revocation-reasons reason))
+         (fail-grant :grant-revocation-invalid-reason nil {:reason reason})
+
+         (and (not allow-unsigned?) (not (map? proof)))
+         (fail-grant :grant-revocation-missing-proof)
+
+         :else
+         {:ok? true :revocation (normalize-revocation-fields rev)})))))
+
+(defn make-grant-revocation
+  "Constructs and validates an unsigned `:grant-revocation-v1` record."
+  [{:keys [grant-id issuer network-uri genesis-cid subnet revoked-at-epoch reason]}]
+  (let [raw {:bitecho/type :grant-revocation-v1
+             :grant/id grant-id
+             :grant/issuer issuer
+             :grant/network-uri network-uri
+             :grant/genesis-cid genesis-cid
+             :grant/subnet subnet
+             :grant/revoked-at-epoch revoked-at-epoch
+             :grant/reason reason}]
+    (validate-revocation-schema raw {:allow-unsigned? true})))
+
+(defn sign-grant-revocation
+  "Validates and signs `:grant-revocation-v1` via `bitecho-grant-revocation-v1` and P2 `:context :grant`.
+   Hex-normalizes `:grant/proof` so Ed25519, ML-DSA-65, and Hybrid revocations roundtrip through EDN."
+  ([signer-or-priv rev-map]
+   (sign-grant-revocation signer-or-priv rev-map (pqc/default-mldsa65-provider)))
+  ([signer-or-priv rev-map dsa-provider]
+   (let [v-res (validate-revocation-schema rev-map {:allow-unsigned? true})]
+     (if-not (:ok? v-res)
+       v-res
+       (let [base (canonical-revocation-body (:revocation v-res))
+             sb-res (principal/signing-bytes "bitecho-grant-revocation-v1" (:grant/network-uri base) base)]
+         (if-not (:ok? sb-res)
+           (fail-grant (:error sb-res))
+           (let [p-res (sign-grant-context-proof signer-or-priv (:grant/issuer base) (:bytes sb-res) dsa-provider)]
+             (if-not (:ok? p-res)
+               p-res
+               {:ok? true
+                :revocation (assoc base :grant/proof (:proof p-res))
+                :effects []}))))))))
+
+(defn- expand-anchor-aliases
+  [pinned-anchors rotation-registry]
+  (into #{}
+        (mapcat #(or (principal/identity-alias-set % rotation-registry)
+                     (when-let [c (principal/canonical-principal-id % {:allow-v0? true})] #{c})))
+        (or pinned-anchors #{})))
+
+(defn verify-grant-revocation
+  "Verifies `:grant-revocation-v1` schema, future epoch bound, cross-network/genesis/subnet
+   isolation, pinned-config-only anchor or target-grant issuer binding, and P2 `:context :grant` proof.
+   Never trusts anchor sets embedded in the revocation record or target grant."
+  ([rev] (verify-grant-revocation rev {}))
+  ([rev opts]
+   (let [v-res (validate-revocation-schema rev opts)]
+     (if-not (:ok? v-res)
+       v-res
+       (let [norm-rev (:revocation v-res)
+             fin-ep (:finalized-epoch opts)
+             max-skew (:max-revocation-staleness-epochs opts default-max-revocation-staleness-epochs)
+             rot-reg (:rotation-registry opts)
+             target (:target-grant opts)
+             pinned-anchors (expand-anchor-aliases (:pinned-anchors opts) rot-reg)
+             rev-issuer (:grant/issuer norm-rev)
+             rev-issuer-als (or (principal/identity-alias-set rev-issuer rot-reg) #{rev-issuer})
+             rev-ep (:grant/revoked-at-epoch norm-rev)
+             target-gid (when (map? target) (grant-id target))
+             target-issuer (when (map? target)
+                             (principal/canonical-principal-id (:grant/issuer target) {:allow-v0? true}))
+             expected-issuer (or target-issuer
+                                 (when (some? (:expected-grant-issuer opts))
+                                   (principal/canonical-principal-id (:expected-grant-issuer opts) {:allow-v0? true})))
+             authorized-issuer? (cond
+                                  (some? expected-issuer)
+                                  (or (principal/principal-equal? rev-issuer expected-issuer rot-reg)
+                                      (boolean (some pinned-anchors rev-issuer-als)))
+                                  (seq pinned-anchors)
+                                  (boolean (some pinned-anchors rev-issuer-als))
+                                  :else false)
+             body (canonical-revocation-body norm-rev)
+             sb-res (principal/signing-bytes "bitecho-grant-revocation-v1" (:grant/network-uri body) body)
+             allow-v0? (not (boolean (:require-pqc-identity? opts)))]
+         (cond
+           (or (not (nonneg-int? fin-ep)) (not (nonneg-int? max-skew)))
+           (fail-grant :grant-revocation-missing-clock nil {:finalized-epoch fin-ep})
+
+           (exact> rev-ep (exact+ fin-ep max-skew))
+           (fail-grant :grant-revocation-future-epoch
+                       nil
+                       {:revoked-at-epoch rev-ep :finalized-epoch fin-ep :max-skew max-skew})
+
+           (and (string? (:network-uri opts)) (not= (:network-uri opts) (:grant/network-uri norm-rev)))
+           (fail-grant :grant-revocation-network-mismatch)
+
+           (and (string? (:genesis-cid opts))
+                (not (str/blank? (:genesis-cid opts)))
+                (not= (normalize-hex-lc (:genesis-cid opts)) (:grant/genesis-cid norm-rev)))
+           (fail-grant :grant-revocation-genesis-mismatch)
+
+           (and (some? (:subnet opts)) (not (subnet-subset? (:grant/subnet norm-rev) (:subnet opts))))
+           (fail-grant :grant-revocation-subnet-mismatch)
+
+           (and (some? target)
+                (or (nil? target-gid) (not= target-gid (:grant/id norm-rev))))
+           (fail-grant :grant-revocation-id-mismatch
+                       nil
+                       {:expected target-gid :actual (:grant/id norm-rev)})
+
+           (and (some? target) (not= (:grant/network-uri target) (:grant/network-uri norm-rev)))
+           (fail-grant :grant-revocation-network-mismatch)
+
+           (and (some? target)
+                (not= (normalize-hex-lc (:grant/genesis-cid target)) (:grant/genesis-cid norm-rev)))
+           (fail-grant :grant-revocation-genesis-mismatch)
+
+           (and (some? target)
+                (not (subnet-subset? (:grant/subnet norm-rev) (:grant/subnet target))))
+           (fail-grant :grant-revocation-subnet-mismatch)
+
+           (not authorized-issuer?)
+           (fail-grant :grant-revocation-unauthorized-issuer
+                       nil
+                       {:issuer rev-issuer :expected expected-issuer})
+
+           (not (:ok? sb-res))
+           (fail-grant (:error sb-res))
+
+           :else
+           (let [p-res (principal/verify rev-issuer (:bytes sb-res) (:grant/proof norm-rev)
+                                         (merge opts {:context :grant :allow-v0? allow-v0? :pqc-only? (not allow-v0?)}))]
+             (if (:ok? p-res)
+               {:ok? true :revocation norm-rev :revocation-id (revocation-id norm-rev) :issuer rev-issuer :effects []}
+               (fail-grant (or (:error p-res) :grant-revocation-signature-invalid) nil {:detail (:error p-res)})))))))))
+
+(defn apply-grant-revocation
+  "Monotonically folds a verified `:grant-revocation-v1` into `{:by-grant-id {} :revoked-ids #{}}`.
+   Exact duplicates are accepted idempotently; older epochs never overwrite newer revocations."
+  ([rev-state rev] (apply-grant-revocation rev-state rev {}))
+  ([rev-state rev opts]
+   (let [v-res (verify-grant-revocation rev opts)]
+     (if-not (:ok? v-res)
+       v-res
+       (let [st (merge {:by-grant-id {} :revoked-ids #{}} rev-state)
+             norm-rev (:revocation v-res)
+             gid (:grant/id norm-rev)
+             rid (:revocation-id v-res)
+             existing (get-in st [:by-grant-id gid])]
+         (cond
+           (nil? existing)
+           {:ok? true
+            :status :revoked
+            :revocation norm-rev
+            :state (-> st
+                       (assoc-in [:by-grant-id gid] norm-rev)
+                       (update :revoked-ids (fnil conj #{}) gid))
+            :effects []}
+
+           (= rid (revocation-id existing))
+           {:ok? true :status :duplicate :revocation existing :state st :effects []}
+
+           (exact> (:grant/revoked-at-epoch norm-rev) (:grant/revoked-at-epoch existing))
+           {:ok? true
+            :status :updated
+            :revocation norm-rev
+            :state (assoc-in st [:by-grant-id gid] norm-rev)
+            :effects []}
+
+           :else
+           {:ok? true :status :ignored-stale :revocation existing :state st :effects []}))))))
+
+(defn issue-grant
+  "Pure Wave A root `:grant-v1` issuer wrapping `validate-grant-schema` + P2 `:context :grant`.
+   Rejects `:vault-spend` (`:grant-vault-issuance-held`), legacy adapters, parent-cid roots,
+   and nil/missing `:grant/budget`. Signs with hex-normalized proof for EDN safety."
+  ([signer-or-priv spec] (issue-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+  ([signer-or-priv spec dsa-provider]
+   (cond
+     (not (map? spec))
+     (fail-grant :grant-malformed)
+
+     (= :vault-spend (:grant/kind spec))
+     (fail-grant :grant-vault-issuance-held nil {:kind :vault-spend})
+
+     (contains? spec :legacy-adapter?)
+     (fail-grant :grant-legacy-adapter-forbidden)
+
+     (some? (:grant/parent-cid spec))
+     (fail-grant :grant-root-cannot-have-parent)
+
+     (nil? (:grant/budget spec))
+     (fail-grant :grant-missing-budget)
+
+     :else
+     (let [issuer-canon (principal/canonical-principal-id (:grant/issuer spec) {:allow-v0? true})
+           sub-raw (:grant/subject spec)
+           base (-> (canonical-grant-body spec)
+                    (assoc :bitecho/type :grant-v1
+                           :grant/issuer (or issuer-canon (:grant/issuer spec))
+                           :grant/subject (if (string? sub-raw)
+                                            (or (principal/canonical-principal-id sub-raw {:allow-v0? true}) sub-raw)
+                                            sub-raw)
+                           :grant/depth 0))
+           v-res (validate-grant-schema base)]
+       (if-not (:ok? v-res)
+         v-res
+         (let [gid (grant-id base)
+               sb-res (principal/signing-bytes "bitecho-grant-v1" (:grant/network-uri base) base)]
+           (if-not (:ok? sb-res)
+             (fail-grant (:error sb-res))
+             (let [p-res (sign-grant-context-proof signer-or-priv (:grant/issuer base) (:bytes sb-res) dsa-provider)]
+               (if-not (:ok? p-res)
+                 p-res
+                 {:ok? true
+                  :grant (assoc base :grant/id gid :grant/proof (:proof p-res))
+                  :effects []})))))))))
+
+(defn- build-typed-grant
+  [signer-or-priv kind default-budget spec dsa-provider]
+  (if-not (map? spec)
+    (fail-grant :grant-malformed)
+    (let [merged (cond-> (assoc spec :grant/kind kind)
+                   (and (some? default-budget) (not (contains? spec :grant/budget)))
+                   (assoc :grant/budget default-budget))]
+      (issue-grant signer-or-priv merged dsa-provider))))
+
+(defn issue-admission-grant
+  "Pure Wave A `:admission` root grant builder (explicitly non-monetary `{:kind :none}`)."
+  ([signer-or-priv spec] (issue-admission-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+  ([signer-or-priv spec dsa-provider]
+   (build-typed-grant signer-or-priv :admission {:kind :none} spec dsa-provider)))
+
+(defn issue-peer-rpc-grant
+  "Pure Wave A `:peer-rpc` root grant builder (requires explicit `:grant/budget`)."
+  ([signer-or-priv spec] (issue-peer-rpc-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+  ([signer-or-priv spec dsa-provider]
+   (build-typed-grant signer-or-priv :peer-rpc nil spec dsa-provider)))
+
+(defn issue-app-grant
+  "Pure Wave A `:app-grant` root grant builder (requires explicit `:grant/budget`)."
+  ([signer-or-priv spec] (issue-app-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+  ([signer-or-priv spec dsa-provider]
+   (build-typed-grant signer-or-priv :app-grant nil spec dsa-provider)))
+
+(defn issue-caretaker-grant
+  "Pure Wave A `:caretaker` root grant builder (requires explicit `:grant/budget`)."
+  ([signer-or-priv spec] (issue-caretaker-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+  ([signer-or-priv spec dsa-provider]
+   (build-typed-grant signer-or-priv :caretaker nil spec dsa-provider)))
+
+(defn issue-read-grant
+  "Pure Wave A `:read` root grant builder (explicitly non-monetary `{:kind :none}`)."
+  ([signer-or-priv spec] (issue-read-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+  ([signer-or-priv spec dsa-provider]
+   (build-typed-grant signer-or-priv :read {:kind :none} spec dsa-provider)))
+

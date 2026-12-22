@@ -58,6 +58,7 @@
             [bitecho.bip059-s4-call-pipeline-model-test]
             [bitecho.bip059-s4a2-live-wiring-test]
             [bitecho.bip059-s4b-server-ctx-and-envelope-v2-test]
+            [bitecho.bip059-s5b1-grant-issuance-test]
             [bitecho.bip059-s5b3-tracker-marker-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
@@ -375,6 +376,7 @@
                'bitecho.bip059-s4-call-pipeline-model-test
                'bitecho.bip059-s4a2-live-wiring-test
                'bitecho.bip059-s4b-server-ctx-and-envelope-v2-test
+               'bitecho.bip059-s5b1-grant-issuance-test
                'bitecho.bip059-s5b3-tracker-marker-test
                'bitecho.fast-test-plan-test)))
 
