@@ -877,9 +877,7 @@
   [node-atom]
   (when (and node-atom @node-atom (nil? (:relay-poll-timer @node-atom)) (exists? js/fetch))
     (let [relay-url (:relay-url @node-atom)
-          relay-urls (browser/select-browser-relay-urls relay-url)
-          active-relay-idx (atom 0)
-          current-relay-url (fn [] (nth relay-urls (mod @active-relay-idx (count relay-urls))))]
+          relay-urls (browser/select-browser-relay-urls relay-url)]
       (when relay-url
         (fetch-relay-chain-state! relay-url {:node-atom node-atom}))
       (let [saved-mseq (or (get-in @node-atom [:light-state :relay-since-seq])
@@ -890,12 +888,15 @@
                            (when (exists? js/localStorage)
                              (try (js/parseInt (.getItem js/localStorage "relay-since-broadcast-seq")) (catch :default _ nil)))
                            0)
-            since-mseq (atom (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0)))
-            since-bseq (atom (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0)))
-            polling? (atom false)
+            poll-atom (atom {:active-relay-idx 0
+                             :since-mseq (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0))
+                             :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
+                             :polling? false
+                             :poll-gate nil})
+            current-relay-url (fn [] (nth relay-urls (mod (:active-relay-idx @poll-atom) (count relay-urls))))
             record-poll-failure!
             (fn [r-url err-msg]
-              (swap! active-relay-idx inc)
+              (swap! poll-atom update :active-relay-idx inc)
               (when (and node-atom @node-atom)
                 (swap! node-atom
                        (fn [curr]
@@ -909,22 +910,21 @@
                                       :relay-url r-url
                                       :error (str err-msg)
                                       :timestamp-ms (.now js/Date)})))
-            poll-gate-atom (atom nil)
             poll-tick!
             (fn poll-tick! []
               (when-let [cur-node @node-atom]
                 (let [mesh-diag (browser/summarize-mesh-diagnostics (:mesh-conns cur-node))
-                      gate-input (when-not (:force-boot-catchup? cur-node) @poll-gate-atom)
+                      gate-input (when-not (:force-boot-catchup? cur-node) (:poll-gate @poll-atom))
                       gate-res (browser/should-poll-http-relay?
                                 gate-input
                                 {:conn-phase (get-in cur-node [:conn :phase])
                                  :open-mesh-peers (count (:open-peers mesh-diag))
                                  :instance-role (get-in cur-node [:instance-lock :role])})]
-                     ;; Commit poll-gate-atom whenever no poll is needed (e.g. WebRTC recovery updates
+                     ;; Commit poll-gate whenever no poll is needed (e.g. WebRTC recovery updates
                      ;; :last-webrtc-open?) OR privkey is unlocked; only withhold when poll needed & locked.
                   (let [cur-priv (get-in cur-node [:keypair :private-key])]
                     (when (or (not (:poll? gate-res)) (some? cur-priv))
-                      (reset! poll-gate-atom (:next-state gate-res))
+                      (swap! poll-atom assoc :poll-gate (:next-state gate-res))
                       (when (:force-boot-catchup? cur-node)
                         (swap! node-atom dissoc :force-boot-catchup?))))
                   (when-let [diag (:diagnose gate-res)]
@@ -934,61 +934,67 @@
                                                 :type "diagnose"
                                                 :kind :webrtc-to-http-fallback
                                                 :timestamp-ms (.now js/Date))))
-                  (when (and (:poll? gate-res)
-                             (compare-and-set! polling? false true))
-                    (let [st (:light-state cur-node)
-                          pk-hex (or (:pubkey st)
-                                     (when-let [pb (get-in cur-node [:keypair :public-key])]
-                                       (fressian/bytes->hex pb)))
-                          privkey (:private-key (:keypair cur-node))
-                          r-url (current-relay-url)]
-                      (if-not privkey
-                        (reset! polling? false)
-                        (-> (poll-relay-envelopes!
-                             r-url pk-hex privkey
-                             {:since-seq @since-mseq
-                              :since-broadcast-seq @since-bseq
-                              :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
-                              :timeout-ms 2000})
-                            (.then (fn [poll-res]
-                                     (try
-                                       (if (false? (:ok poll-res))
-                                         (record-poll-failure! r-url (or (:error poll-res) "relay-poll-failed"))
-                                         (let [msgs (or (:messages poll-res) [])
-                                               bcasts (or (:broadcasts poll-res) [])
-                                               all-items (concat msgs bcasts)]
-                                           (when (seq msgs)
-                                             (let [last-m (last msgs)
-                                                   mseq (or (:relay_seq last-m) (:relay-seq last-m))]
-                                               (when mseq (reset! since-mseq (long mseq)))))
-                                           (when (seq bcasts)
-                                             (let [last-b (last bcasts)
-                                                   bseq (or (:broadcast_seq last-b) (:broadcast-seq last-b))]
-                                               (when bseq (reset! since-bseq (long bseq)))))
-                                           (swap! node-atom (fn [n]
-                                                              (-> n
-                                                                  (assoc-in [:light-state :relay-since-seq] @since-mseq)
-                                                                  (assoc-in [:light-state :relay-since-broadcast-seq] @since-bseq))))
-                                           (when (or (seq msgs) (seq bcasts))
-                                             (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
-                                             (when (exists? js/localStorage)
-                                               (try
-                                                 (.setItem js/localStorage "relay-since-seq" (str @since-mseq))
-                                                 (.setItem js/localStorage "relay-since-broadcast-seq" (str @since-bseq))
-                                                 (catch :default _ nil))))
-                                           (doseq [item all-items]
-                                             (let [env-raw (or (:envelope_hex item) (:envelope item))
-                                                   wire-bytes (when env-raw
-                                                                (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
-                                               (when wire-bytes
-                                                 (handle-inbound-wire-envelope! node-atom wire-bytes))))
-                                           (when (or (seq msgs) (seq bcasts))
-                                             (ack-relay-envelopes! r-url pk-hex privkey @since-mseq {:ack-broadcast-seq @since-bseq}))))
-                                       (finally
-                                         (reset! polling? false)))))
-                            (.catch (fn [err]
-                                      (record-poll-failure! r-url (or (when err (.-message err)) err "poll-exception"))
-                                      (reset! polling? false))))))))))]
+                  (when (:poll? gate-res)
+                    (let [prev (first (swap-vals! poll-atom assoc :polling? true))]
+                      (when-not (:polling? prev)
+                        (let [st (:light-state cur-node)
+                              pk-hex (or (:pubkey st)
+                                         (when-let [pb (get-in cur-node [:keypair :public-key])]
+                                           (fressian/bytes->hex pb)))
+                              privkey (:private-key (:keypair cur-node))
+                              r-url (current-relay-url)]
+                          (if-not privkey
+                            (swap! poll-atom assoc :polling? false)
+                            (-> (poll-relay-envelopes!
+                                 r-url pk-hex privkey
+                                 {:since-seq (:since-mseq @poll-atom)
+                                  :since-broadcast-seq (:since-bseq @poll-atom)
+                                  :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
+                                  :timeout-ms 2000})
+                                (.then (fn [poll-res]
+                                         (try
+                                           (if (false? (:ok poll-res))
+                                             (record-poll-failure! r-url (or (:error poll-res) "relay-poll-failed"))
+                                             (let [msgs (or (:messages poll-res) [])
+                                                   bcasts (or (:broadcasts poll-res) [])
+                                                   all-items (concat msgs bcasts)
+                                                   new-mseq (when (seq msgs)
+                                                              (let [last-m (last msgs)]
+                                                                (some-> (or (:relay_seq last-m) (:relay-seq last-m)) long)))
+                                                   new-bseq (when (seq bcasts)
+                                                              (let [last-b (last bcasts)]
+                                                                (some-> (or (:broadcast_seq last-b) (:broadcast-seq last-b)) long)))
+                                                   cur-poll (swap! poll-atom
+                                                                   (fn [p]
+                                                                     (cond-> p
+                                                                       new-mseq (assoc :since-mseq new-mseq)
+                                                                       new-bseq (assoc :since-bseq new-bseq))))
+                                                   mseq-val (:since-mseq cur-poll)
+                                                   bseq-val (:since-bseq cur-poll)]
+                                               (swap! node-atom (fn [n]
+                                                                  (-> n
+                                                                      (assoc-in [:light-state :relay-since-seq] mseq-val)
+                                                                      (assoc-in [:light-state :relay-since-broadcast-seq] bseq-val))))
+                                               (when (or (seq msgs) (seq bcasts))
+                                                 (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                                                 (when (exists? js/localStorage)
+                                                   (try
+                                                     (.setItem js/localStorage "relay-since-seq" (str mseq-val))
+                                                     (.setItem js/localStorage "relay-since-broadcast-seq" (str bseq-val))
+                                                     (catch :default _ nil))))
+                                               (doseq [item all-items]
+                                                 (let [env-raw (or (:envelope_hex item) (:envelope item))
+                                                       wire-bytes (when env-raw
+                                                                    (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
+                                                   (when wire-bytes
+                                                     (handle-inbound-wire-envelope! node-atom wire-bytes))))
+                                               (when (or (seq msgs) (seq bcasts))
+                                                 (ack-relay-envelopes! r-url pk-hex privkey mseq-val {:ack-broadcast-seq bseq-val}))))
+                                           (finally
+                                             (swap! poll-atom assoc :polling? false)))))
+                                (.catch (fn [err]
+                                          (record-poll-failure! r-url (or (when err (.-message err)) err "poll-exception"))
+                                          (swap! poll-atom assoc :polling? false))))))))))))]
         (poll-tick!)
         (let [t (js/setInterval poll-tick! 1000)]
           (when (and t (fn? (aget t "unref")))
@@ -7213,18 +7219,18 @@
                       (js/Promise.resolve #js {"ok" false "error" (name (:error init-res)) "manifestCid" raw-cid})
                       (js/Promise.
                        (fn [resolve _reject]
-                         (let [st-atom (atom (:state init-res))
-                               pool-atom (atom (relay-pool/init-relay-pool mirrors {:generation 1}))
-                               staged-bytes-atom (atom {})
-                               ordered-chunks-atom (atom [])
-                               done-atom (atom false)]
+                         (let [fetch-atom (atom {:st (:state init-res)
+                                                 :pool (relay-pool/init-relay-pool mirrors {:generation 1})
+                                                 :staged-bytes {}
+                                                 :ordered-chunks []
+                                                 :done? false})]
                            (letfn [(finish! [res-obj]
-                                     (when-not @done-atom
-                                       (reset! done-atom true)
-                                       (resolve res-obj)))
+                                     (let [prev (first (swap-vals! fetch-atom assoc :done? true))]
+                                       (when-not (:done? prev)
+                                         (resolve res-obj))))
                                    (record-pool-event! [ev]
                                      (let [effs-box (volatile! [])]
-                                       (swap! pool-atom
+                                       (swap! fetch-atom update :pool
                                               (fn [p]
                                                 (let [[p' effs] (relay-pool/transition p ev)]
                                                   (vreset! effs-box effs)
@@ -7233,7 +7239,7 @@
                                          (emit-diag! d))))
                                    (run-effects! [effs]
                                      (doseq [eff effs]
-                                       (when-not @done-atom
+                                       (when-not (:done? @fetch-atom)
                                          (case (:type eff)
                                            :diagnose
                                            (emit-diag! eff)
@@ -7241,32 +7247,33 @@
                                            :emit
                                            (cond
                                              (= :chunked-artifact-complete (:event eff))
-                                             (let [st @st-atom
-                                                   assembled (concat-uint8-arrays @ordered-chunks-atom (:total-bytes st))]
+                                             (let [{:keys [st pool ordered-chunks]} @fetch-atom
+                                                   assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))]
                                                (finish! #js {"ok" true
                                                              "manifestCid" (:manifest-cid st)
                                                              "totalSha256" (:total-sha256 st)
                                                              "totalBytes" (:total-bytes st)
                                                              "bytes" assembled
                                                              "diagnostics" (clj->js (:diagnostics st))
-                                                             "relayPoolDiagnostics" (clj->js (:diagnostics @pool-atom))}))
+                                                             "relayPoolDiagnostics" (clj->js (:diagnostics pool))}))
 
                                              (= :chunked-artifact-failed (:event eff))
-                                             (let [st @st-atom]
+                                             (let [{:keys [st pool]} @fetch-atom]
                                                (finish! #js {"ok" false
                                                              "error" (name (or (:reason eff) :chunked-artifact-failed))
                                                              "manifestCid" (:manifest-cid st)
                                                              "diagnostics" (clj->js (:diagnostics st))
-                                                             "relayPoolDiagnostics" (clj->js (:diagnostics @pool-atom))})))
+                                                             "relayPoolDiagnostics" (clj->js (:diagnostics pool))})))
 
                                            :fetch-chunk
                                            (let [idx (:index eff)
                                                  cid (:cid eff)
                                                  now-ms (.now js/Date)
-                                                 mirror (or (relay-pool/select-healthy-relay @pool-atom now-ms #{})
+                                                 cur-pool (:pool @fetch-atom)
+                                                 mirror (or (relay-pool/select-healthy-relay cur-pool now-ms #{})
                                                             (:mirror eff))
                                                  gen (:generation eff)
-                                                 pool-gen (:generation @pool-atom)
+                                                 pool-gen (:generation cur-pool)
                                                  c-path (str "/artifact/v1/blob/" cid)
                                                  url (str (str/replace mirror #"/+$" "") c-path)]
                                              (-> (browser-read-auth-fetch-opts-async na "GET" c-path "")
@@ -7283,16 +7290,16 @@
                                                                                                 :rtt-ms (max 0 (- done-ms now-ms))
                                                                                                 :generation pool-gen
                                                                                                 :now-ms done-ms})
-                                                                           (swap! staged-bytes-atom assoc idx u8)
+                                                                           (swap! fetch-atom assoc-in [:staged-bytes idx] u8)
                                                                            (let [[ns next-effs]
-                                                                                 (chunk-fetch/transition @st-atom
+                                                                                 (chunk-fetch/transition (:st @fetch-atom)
                                                                                                          {:type :chunk-fetched
                                                                                                           :generation gen
                                                                                                           :index idx
                                                                                                           :mirror mirror
                                                                                                           :cid actual-cid
                                                                                                           :size (.-length u8)})]
-                                                                             (reset! st-atom ns)
+                                                                             (swap! fetch-atom assoc :st ns)
                                                                              (run-effects! next-effs))))))
                                                             (let [status (if resp (.-status resp) 0)
                                                                   reason (str "http-" status)
@@ -7305,14 +7312,14 @@
                                                                                    :generation pool-gen
                                                                                    :now-ms fail-ms})
                                                               (let [[ns next-effs]
-                                                                    (chunk-fetch/transition @st-atom
+                                                                    (chunk-fetch/transition (:st @fetch-atom)
                                                                                             {:type :chunk-http-error
                                                                                              :generation gen
                                                                                              :index idx
                                                                                              :mirror mirror
                                                                                              :status status
                                                                                              :reason reason})]
-                                                                (reset! st-atom ns)
+                                                                (swap! fetch-atom assoc :st ns)
                                                                 (run-effects! next-effs))))))
                                                  (.catch (fn [err]
                                                            (let [reason (str (or (when err (.-message err)) err "fetch-error"))
@@ -7325,58 +7332,57 @@
                                                                                   :generation pool-gen
                                                                                   :now-ms fail-ms})
                                                              (let [[ns next-effs]
-                                                                   (chunk-fetch/transition @st-atom
+                                                                   (chunk-fetch/transition (:st @fetch-atom)
                                                                                            {:type :chunk-http-error
                                                                                             :generation gen
                                                                                             :index idx
                                                                                             :mirror mirror
                                                                                             :status 0
                                                                                             :reason reason})]
-                                                               (reset! st-atom ns)
+                                                               (swap! fetch-atom assoc :st ns)
                                                                (run-effects! next-effs)))))))
 
                                            :digest-chunk
                                            (let [idx (:index eff)
                                                  gen (:generation eff)
-                                                 u8 (get @staged-bytes-atom idx)]
+                                                 u8 (get-in @fetch-atom [:staged-bytes idx])]
                                              (if (and u8 (= (crypto/sha256-hex u8) (:cid eff)))
                                                (do
-                                                 (swap! ordered-chunks-atom conj u8)
-                                                 (swap! staged-bytes-atom dissoc idx)
+                                                 (swap! fetch-atom #(-> % (update :ordered-chunks conj u8) (update :staged-bytes dissoc idx)))
                                                  (let [[ns next-effs]
-                                                       (chunk-fetch/transition @st-atom
+                                                       (chunk-fetch/transition (:st @fetch-atom)
                                                                                {:type :digest-result
                                                                                 :generation gen
                                                                                 :index idx
                                                                                 :ok? true})]
-                                                   (reset! st-atom ns)
+                                                   (swap! fetch-atom assoc :st ns)
                                                    (run-effects! next-effs)))
                                                (let [[ns next-effs]
-                                                     (chunk-fetch/transition @st-atom
+                                                     (chunk-fetch/transition (:st @fetch-atom)
                                                                              {:type :digest-result
                                                                               :generation gen
                                                                               :index idx
                                                                               :ok? false
                                                                               :reason "staged-chunk-missing-or-corrupt"})]
-                                                 (reset! st-atom ns)
+                                                 (swap! fetch-atom assoc :st ns)
                                                  (run-effects! next-effs))))
 
                                            :digest-final
                                            (let [gen (:generation eff)
-                                                 st @st-atom
-                                                 assembled (concat-uint8-arrays @ordered-chunks-atom (:total-bytes st))
+                                                 {:keys [st ordered-chunks]} @fetch-atom
+                                                 assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))
                                                  actual-total-sha (crypto/sha256-hex assembled)
                                                  [ns next-effs]
-                                                 (chunk-fetch/transition @st-atom
+                                                 (chunk-fetch/transition st
                                                                          {:type :digest-final
                                                                           :generation gen
                                                                           :sha256 actual-total-sha})]
-                                             (reset! st-atom ns)
+                                             (swap! fetch-atom assoc :st ns)
                                              (run-effects! next-effs))
 
                                            nil))))]
-                             (let [[st1 start-effs] (chunk-fetch/transition @st-atom {:type :start :generation 1})]
-                               (reset! st-atom st1)
+                             (let [[st1 start-effs] (chunk-fetch/transition (:st @fetch-atom) {:type :start :generation 1})]
+                               (swap! fetch-atom assoc :st st1)
                                (run-effects! (into (:effects init-res) start-effs)))))))))))))))))))
 
 (defn- record-browser-backup-diag!
