@@ -25,8 +25,8 @@
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.index.artifact-browser :as artifact-browser]
-            [bitecho.index.datalog :as read-index]
             [bitecho.light-node.core :as light-core]
+            [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
@@ -40,8 +40,7 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [datachannel.api :as api]
-            [datalog.query :as dq])
+            [datachannel.api :as api])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer HttpsConfigurator HttpsExchange HttpsParameters HttpsServer]
            [java.io ByteArrayInputStream ByteArrayOutputStream File InputStream OutputStream RandomAccessFile]
            [java.lang.management BufferPoolMXBean ManagementFactory]
@@ -1568,17 +1567,15 @@
     (swap! a (fn [st] (let [r (f st)] (vreset! box r) (:state r))))
     @box))
 
-(defn- apply-storage-rpc-metering!
-  "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`
-   (default `:metering-mode :shadow`, zero voucher secrets logged)."
-  [meter-atom ev policy]
-  (let [res-box (volatile! nil)]
-    (swap! meter-atom
-           (fn [st]
-             (let [[st' r] (transport-rpc/reduce-storage-rpc-metering st ev policy)]
-               (vreset! res-box r)
-               st')))
-    @res-box))
+(defn- step-atom-pair!
+  "Applies a pure `[st' res]` transition function `f` atomically to `a` and returns `res`."
+  [a f]
+  (let [box (volatile! nil)]
+    (swap! a (fn [st]
+               (let [[st' r] (f st)]
+                 (vreset! box r)
+                 st')))
+    @box))
 
 (defn- read-local-config-blob-utf8
   "Reads an immutable local blob by CID as UTF-8 string for `resolve-public-config-asset-cids-cached`."
@@ -1608,322 +1605,117 @@
       base)))
 
 (defn build-jvm-rpc-ctx
-  "BIP-039 Wave E (Axiom H1) + BIP-038 Gate 4 (Axiom H1) + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 2:
-   Production JVM RPC context builder invoked by `handle-relay-send` (`POST /relay/v1/send`)
-   when `:rpc-ctx` is not overridden. Binds all canonical RPC ops directly to `relay-atom`,
-   `subnet-runtime`, and `config`, threading `:voucher-ledger-atom` and `:storage-metering-atom`."
+  "BIP-039 Wave E + BIP-038 Gate 4 + BIP-059 Wave S4b:
+   Production JVM RPC context builder delegating to shared pure `bitecho.rpc.server-ctx/build-server-rpc-ctx`
+   with thin JVM shell adapters (unifying `voucher-atom` + `gw-atom` cross-stack Spend-DAC accounting
+   and `:enforce` atomic reserve-before-write)."
   [relay-atom subnet-runtime config]
-  (let [subnet-st (when (and subnet-runtime (:subnet-atom subnet-runtime))
-                    @(:subnet-atom subnet-runtime))
-        cur-ep (long (or (:current-epoch config)
-                         (when-let [vn (:validator-node subnet-runtime)]
-                           (when-let [sa (:state-atom vn)]
-                             (:epoch @sa)))
-                         (:epoch subnet-st)
-                         0))
-        trusted-anchors (transport-rpc/resolve-trusted-dac-anchors config subnet-st)
-        revoked-dacs (set (or (:revoked-dacs config) []))
+  (let [subnet-st-fn (fn []
+                       (when (and subnet-runtime (:subnet-atom subnet-runtime))
+                         @(:subnet-atom subnet-runtime)))
+        cur-ep-fn (fn []
+                    (let [st (subnet-st-fn)]
+                      (long (or (:current-epoch config)
+                                (when-let [vn (:validator-node subnet-runtime)]
+                                  (when-let [sa (:state-atom vn)]
+                                    (:epoch @sa)))
+                                (:epoch st)
+                                0))))
         meter-atom (or (:storage-metering-atom config)
                        (:storage-metering-atom subnet-runtime)
                        default-storage-metering-atom)
         voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
-        meter-policy (transport-rpc/resolve-storage-metering-policy config)
-        check-voucher (fn [op auth-ctx]
-                        (transport-rpc/verify-storage-rpc-voucher-balance
-                         (:voucher auth-ctx)
-                         {:current-epoch cur-ep
-                          :trusted-dac-anchors trusted-anchors
-                          :revoked-dacs revoked-dacs
-                          :op op
-                          :req-id (:req-id auth-ctx)
-                          :verified-sender (:sender auth-ctx)
-                          :require-verified-sender? (boolean (:paid-reads-enabled? config))
-                          :voucher-ledger-state @voucher-atom}))
-        commit-voucher-charge! (fn [op auth-ctx mres]
-                                 (when (and (= :enforce (:metering-mode meter-policy))
-                                            (:voucher-verified? mres)
-                                            (pos? (long (or (:charged-ech mres) 0)))
-                                            (map? (:voucher auth-ctx)))
-                                   (let [res-box (volatile! nil)]
-                                     (swap! voucher-atom
-                                            (fn [st]
-                                              (let [[st' r] (transport-rpc/reduce-rpc-voucher-charge
-                                                             st
-                                                             {:op op :voucher (:voucher auth-ctx) :req-id (:req-id auth-ctx)}
-                                                             {:current-epoch cur-ep
-                                                              :trusted-dac-anchors trusted-anchors
-                                                              :revoked-dacs revoked-dacs
-                                                              :charge-amount (:charged-ech mres)})]
-                                                (vreset! res-box r)
-                                                st')))
-                                     (let [r @res-box]
-                                       (if (and (map? r) (not (:ok? r)))
-                                         (do
-                                           (swap! voucher-atom update-in [:diagnostics :commit-failed] (fnil inc 0))
-                                           (assoc r :diagnose (or (:diagnose r)
-                                                                  {:effect :diagnose
-                                                                   :type :diagnose
-                                                                   :reason :voucher-commit-failed
-                                                                   :op op
-                                                                   :error (:error r)})))
-                                         r)))))]
-    {:paid-reads-enabled? (boolean (:paid-reads-enabled? config))
-     :require-verified-sender? (boolean (:paid-reads-enabled? config))
-     :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
-     :gateway-paid-ops (when (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
-                         #{:datalog-query})
-     :current-epoch cur-ep
-     :trusted-dac-anchors trusted-anchors
-     :revoked-dacs revoked-dacs
-     :voucher-ledger-atom voucher-atom
-     :voucher-ledger-read-fn (fn [] @voucher-atom)
-     :voucher-charge-fn (fn [reduce-fn]
-                          (let [box (volatile! nil)]
-                            (swap! voucher-atom
-                                   (fn [st]
-                                     (let [[st' r] (reduce-fn st)]
-                                       (vreset! box r)
-                                       st')))
-                            @box))
-     :handlers
-     {:relay-send
-      (fn [p]
-        (let [r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope (:envelope p) :now-ms (System/currentTimeMillis)}))]
-          (if (:ok? r)
-            {:ok? true :data (:response r)}
-            {:ok? false :error (or (:error r) :relay-submit-failed)})))
+        gw-atom (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
+        def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
+        dl-atom (or (:datalog-conn-atom config) relay-atom)
+        eff-config (cond-> (or config {})
+                     (and (nil? (:datalog-ech-cost-opts config)) (:datalog-ech-cost-opts subnet-runtime))
+                     (assoc :datalog-ech-cost-opts (:datalog-ech-cost-opts subnet-runtime))
+                     (and (nil? (:datalog-require-paid? config)) (:datalog-require-paid? subnet-runtime))
+                     (assoc :datalog-require-paid? (:datalog-require-paid? subnet-runtime)))]
+    (rpc-server-ctx/build-server-rpc-ctx
+     {:runtime-name "jvm"
+      :config eff-config
+      :node-role (if (or (:validator-node subnet-runtime)
+                         (= :validator (:role subnet-runtime))
+                         (= :validator (:role config)))
+                   :validator
+                   :relay)
+      :trusted-socket-addr-default (:trusted-socket-addr config)
+      :subnet-read-fn subnet-st-fn
+      :current-epoch-fn cur-ep-fn
+      :now-ms-fn #(System/currentTimeMillis)
+      :meter-step-fn #(step-atom-pair! meter-atom %)
+      :meter-read-fn #(deref meter-atom)
+      :voucher-step-fn #(step-atom-pair! voucher-atom %)
+      :voucher-read-fn #(deref voucher-atom)
+      :gw-step-fn (when gw-atom #(step-atom-pair! gw-atom %))
+      :gw-read-fn (when gw-atom #(deref gw-atom))
+      :cross-stack-lock-fn (fn [f] (locking voucher-atom (f)))
+      :gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
+      :gw-sign-fn (or (:service-gateway-sign-fn config) (:service-gateway-sign-fn subnet-runtime))
+      :relay-step-fn (fn [op p now-ms]
+                       (case op
+                         :relay-send
+                         (let [r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope (:envelope p) :now-ms now-ms}))]
+                           (if (:ok? r)
+                             {:ok? true :data (:response r)}
+                             {:ok? false :error (or (:error r) :relay-submit-failed)}))
 
-      :relay-poll
-      (fn [p]
-        (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-poll :now-ms (System/currentTimeMillis))))]
-          (if (:ok? r)
-            {:ok? true :data (:response r)}
-            {:ok? false :error (or (:error r) :relay-poll-failed)})))
+                         :relay-poll
+                         (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-poll :now-ms now-ms)))]
+                           (if (:ok? r)
+                             {:ok? true :data (:response r)}
+                             {:ok? false :error (or (:error r) :relay-poll-failed)}))
 
-      :relay-ack
-      (fn [p]
-        (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-ack :now-ms (System/currentTimeMillis))))]
-          (if (:ok? r)
-            {:ok? true :data (:response r)}
-            {:ok? false :error (or (:error r) :relay-ack-failed)})))
+                         :relay-ack
+                         (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-ack :now-ms now-ms)))]
+                           (if (:ok? r)
+                             {:ok? true :data (:response r)}
+                             {:ok? false :error (or (:error r) :relay-ack-failed)}))
 
-      :chain-state
-      (fn [p]
-        (let [pk (or (:pubkey p) (get p "pubkey"))
-              nonce (or (:nonce p) (get p "nonce"))
-              snaps (cond
-                      (:validator-state-fn config)
-                      (let [r ((:validator-state-fn config) pk nonce)]
-                        (if (sequential? r) (vec r) (if (map? r) [r] [])))
+                         {:ok? false :error :unsupported-relay-op}))
+      :chain-state-fn (fn [p cur-ep]
+                        (let [pk (or (:pubkey p) (get p "pubkey"))
+                              nonce (or (:nonce p) (get p "nonce"))
+                              snaps (cond
+                                      (:validator-state-fn config)
+                                      (let [r ((:validator-state-fn config) pk nonce)]
+                                        (if (sequential? r) (vec r) (if (map? r) [r] [])))
 
-                      (:chain-state-fetcher config)
-                      (vec (or ((:chain-state-fetcher config) pk nonce) []))
+                                      (:chain-state-fetcher config)
+                                      (vec (or ((:chain-state-fetcher config) pk nonce) []))
 
-                      (and subnet-runtime (:validator-node subnet-runtime) pk)
-                      (vec (or (infra/fetch-validator-chain-state-snapshots!
-                                subnet-runtime nil pk (or nonce (str (System/currentTimeMillis)))
-                                {:local-only? (boolean (or (:local-only? p) (:local_only p)))})
-                               []))
+                                      (and subnet-runtime (:validator-node subnet-runtime) pk)
+                                      (vec (or (infra/fetch-validator-chain-state-snapshots!
+                                                subnet-runtime nil pk (or nonce (str (System/currentTimeMillis)))
+                                                {:local-only? (boolean (or (:local-only? p) (:local_only p)))})
+                                               []))
 
-                      :else [])]
-          {:ok? true :data {:epoch cur-ep :snapshots snaps :runtime "jvm"}}))
-
-      :statusz
-      (fn [_]
-        (let [sfn (or (:statusz-fn config) (:statusz-fn subnet-runtime))
-              m-sum (transport-rpc/storage-metering-status-summary @meter-atom meter-policy @voucher-atom)
-              base-payload (if (fn? sfn)
-                             (sfn)
-                             {:role (if (:validator-node subnet-runtime) "validator" "relay")
-                              :epoch cur-ep
-                              :runtime "jvm"})
-              payload (if (map? base-payload)
-                        (if (or (contains? base-payload :storage_rpc_metering)
-                                (contains? base-payload "storage_rpc_metering"))
-                          base-payload
-                          (assoc base-payload :storage_rpc_metering m-sum))
-                        base-payload)]
-          {:ok? true :data payload}))
-
-      :blob-put
-      (fn [p auth-ctx]
-        (let [raw-bytes (or (:bytes p)
-                            (when-let [hx (:bytes-hex p)] (basalt/hex->bytes hx)))
-              verified-sender (:sender auth-ctx)]
-          (cond
-            (not raw-bytes)
-            {:ok? false :error :missing-blob-bytes}
-
-            (not subnet-runtime)
-            {:ok? false :error :subnet-runtime-unavailable}
-
-            (or (not (string? verified-sender)) (str/blank? verified-sender))
-            {:ok? false :error :rpc-unverified-sender}
-
-            :else
-            (let [cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
-                  vchk (check-voucher :blob-put auth-ctx)
-                  mev {:op :blob-put
-                       :sender verified-sender
-                       :cid cid
-                       :bytes-count (alength ^bytes raw-bytes)
-                       :subnet (or (:subnet p) (:subnet-id subnet-st))
-                       :voucher-balance (:balance vchk)
-                       :voucher-present? (:present? vchk)
-                       :voucher-verified? (:ok? vchk)}
-                  mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
-              (if-not (:ok? mres)
-                (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                  (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (let [r (infra/submit-event! subnet-runtime
-                                             {:type :publish-blob
-                                              :sender verified-sender
-                                              :blob {:blob/cid cid
-                                                     :blob/bytes raw-bytes
-                                                     :blob/media-type (or (:media-type p) "application/octet-stream")}
-                                              :now-ms (System/currentTimeMillis)})]
-                  (if (:ok? r)
-                    (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
-                          cres (commit-voucher-charge! :blob-put auth-ctx cm)]
-                      (if (and (map? cres) (false? (:ok? cres)))
-                        (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                          (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                        {:ok? true :data {:cid cid :size_bytes (alength ^bytes raw-bytes)}}))
-                    {:ok? false :error (or (:error r) :blob-put-failed)})))))))
-
-      :blob-put-chunk
-      (fn [p auth-ctx]
-        (let [raw-bytes (:bytes p)
-              cid (when (string? (:cid p)) (str/lower-case (:cid p)))
-              verified-sender (:sender auth-ctx)]
-          (cond
-            (not (and raw-bytes cid))
-            {:ok? false :error :invalid-chunk-bytes}
-
-            (not subnet-runtime)
-            {:ok? false :error :subnet-runtime-unavailable}
-
-            (or (not (string? verified-sender)) (str/blank? verified-sender))
-            {:ok? false :error :rpc-unverified-sender}
-
-            :else
-            (let [sz (alength ^bytes raw-bytes)
-                  vchk (check-voucher :blob-put-chunk auth-ctx)
-                  mev {:op :blob-put-chunk
-                       :sender verified-sender
-                       :cid cid
-                       :bytes-count sz
-                       :subnet (or (:subnet p) (:subnet-id subnet-st))
-                       :voucher-balance (:balance vchk)
-                       :voucher-present? (:present? vchk)
-                       :voucher-verified? (:ok? vchk)}
-                  mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
-              (if-not (:ok? mres)
-                (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                  (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (let [r (infra/submit-event! subnet-runtime
-                                             {:type :publish-blob
-                                              :sender verified-sender
-                                              :blob {:blob/cid cid
-                                                     :blob/bytes raw-bytes
-                                                     :blob/media-type (or (:media-type p) "application/octet-stream")}
-                                              :now-ms (System/currentTimeMillis)})]
-                  (if (:ok? r)
-                    (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
-                          cres (commit-voucher-charge! :blob-put-chunk auth-ctx cm)]
-                      (if (and (map? cres) (false? (:ok? cres)))
-                        (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                          (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                        {:ok? true :data {:cid cid :stored? true :bytes_received sz}}))
-                    {:ok? false :error (or (:error r) :blob-put-failed)})))))))
-
-      :blob-get-chunk
-      (fn [p auth-ctx]
-        (let [cid (or (:cid p) (get p "cid"))
-              offset (long (or (:offset p) 0))
-              length (long (or (:length p) transport-rpc/max-blob-chunk-bytes))
-              res (when (and subnet-runtime cid) (infra/resolve-cid-blob! subnet-runtime cid))
-              blob (or (when (:ok? res) (:blob res))
-                       (when (and subnet-st cid)
-                         (or (get-in subnet-st [:data :blobs :entries cid])
-                             (get-in subnet-st [:blobs cid]))))
-              raw-bytes (or (:blob/bytes blob)
-                            (when-let [^File f (and (:ok? res) (:disk-file res))]
-                              (when (.exists f)
-                                (java.nio.file.Files/readAllBytes (.toPath f)))))]
-          (if-not raw-bytes
-            {:ok? false :error :not-found}
-            (let [total (alength ^bytes raw-bytes)
-                  start (min total (max 0 offset))
-                  end (min total (+ start (min length transport-rpc/max-blob-chunk-bytes)))
-                  slice (java.util.Arrays/copyOfRange ^bytes raw-bytes (int start) (int end))
-                  vchk (check-voucher :blob-get-chunk auth-ctx)
-                  mres (apply-storage-rpc-metering!
-                        meter-atom
-                        {:op :blob-get-chunk
-                         :sender (or (:sender auth-ctx) "anon")
-                         :cid cid
-                         :bytes-count (alength slice)
-                         :subnet (or (:subnet p) (:subnet-id subnet-st))
-                         :public-web-allowlisted? (contains? (or (effective-public-blob-cids subnet-runtime subnet-st config meter-policy) #{})
-                                                             (str/lower-case (str cid)))
-                         :voucher-balance (:balance vchk)
-                         :voucher-present? (:present? vchk)
-                         :voucher-verified? (:ok? vchk)}
-                        meter-policy)]
-              (if-not (:ok? mres)
-                (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                  (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (let [cres (commit-voucher-charge! :blob-get-chunk auth-ctx mres)]
-                  (if (and (map? cres) (false? (:ok? cres)))
-                    (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                      (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                    (let [mt (transport-rpc/normalize-blob-media-type blob)]
-                      {:ok? true
-                       :data {:cid cid
-                              :offset start
-                              :length (alength slice)
-                              :total_bytes total
-                              :media_type mt
-                              :media-type mt
-                              :bytes slice}}))))))))
-
-      :pointer-put
-      (fn [p auth-ctx]
-        (let [verified-sender (:sender auth-ctx)]
-          (cond
-            (not (map? (:pointer p)))
-            {:ok? false :error :invalid-pointer}
-
-            (not subnet-runtime)
-            {:ok? false :error :subnet-runtime-unavailable}
-
-            (or (not (string? verified-sender)) (str/blank? verified-sender))
-            {:ok? false :error :rpc-unverified-sender}
-
-            :else
-            (let [ptr (core-infra/normalize-artifact-pointer (:pointer p))
-                  signers-by-path (when (map? subnet-st)
-                                    (subnet/resolve-circle-signers-map subnet-st))
-                  quorum-signers (transport-rpc/extract-quorum-signers-for-pointer
-                                  (:policy subnet-st) ptr {:signers-by-path signers-by-path})]
-              (if-not (transport-rpc/pointer-sender-authorized? ptr verified-sender {:quorum-signers quorum-signers})
-                {:ok? false :error :unauthorized-pointer-sender}
-                (let [vchk (check-voucher :pointer-put auth-ctx)
-                      mev {:op :pointer-put
-                           :sender verified-sender
-                           :cid (str (or (:pointer/subnet ptr) "") "/" (or (:pointer/path ptr) "") "@" (or (:pointer/seq ptr) 0))
-                           :bytes-count 0
-                           :subnet (:pointer/subnet ptr)
-                           :voucher-balance (:balance vchk)
-                           :voucher-present? (:present? vchk)
-                           :voucher-verified? (:ok? vchk)}
-                      mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
-                  (if-not (:ok? mres)
-                    (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                      (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                    (let [now-ms (System/currentTimeMillis)
-                          _ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
+                                      :else [])]
+                          {:ok? true :data {:epoch cur-ep :snapshots snaps :runtime "jvm"}}))
+      :statusz-fn (fn [_m-sum cur-ep]
+                    (let [sfn (or (:statusz-fn config) (:statusz-fn subnet-runtime))]
+                      (if (fn? sfn)
+                        (sfn)
+                        {:role (if (:validator-node subnet-runtime) "validator" "relay")
+                         :epoch cur-ep
+                         :runtime "jvm"})))
+      :resolve-cid-blob-fn (when subnet-runtime
+                             (fn [cid]
+                               (let [res (infra/resolve-cid-blob! subnet-runtime cid)
+                                     blob (when (:ok? res) (:blob res))
+                                     disk-bs (when (and (nil? (:blob/bytes blob)) (:ok? res))
+                                               (when-let [^File f (:disk-file res)]
+                                                 (when (.exists f)
+                                                   (java.nio.file.Files/readAllBytes (.toPath f)))))]
+                                 (cond-> res
+                                   disk-bs (assoc :bytes disk-bs)))))
+      :submit-event-fn (when subnet-runtime
+                         (fn [ev]
+                           (infra/submit-event! subnet-runtime ev)))
+      :hydrate-pointer-fn (when subnet-runtime
+                            (fn [ptr now-ms]
                               (infra/resolve-cid-blob! subnet-runtime (:pointer/target ptr) now-ms)
                               (when (or (str/starts-with? (str (:pointer/path ptr)) "anchor/")
                                         (str/starts-with? (str (:pointer/path ptr)) "witness/"))
@@ -1933,296 +1725,54 @@
                                                    (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
                                       prev-target (:pointer/target prev-ptr)]
                                   (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
-                                    (infra/resolve-cid-blob! subnet-runtime prev-target now-ms)))))
-                          r (infra/submit-event! subnet-runtime
-                                                 {:type :publish-pointer
-                                                  :pointer ptr
-                                                  :sender verified-sender
-                                                  :now-ms now-ms})]
-                      (if (:ok? r)
-                        (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
-                              cres (commit-voucher-charge! :pointer-put auth-ctx cm)]
-                          (if (and (map? cres) (false? (:ok? cres)))
-                            (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                              (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                            {:ok? true :data {:pointer ptr}}))
-                        {:ok? false :error (or (:error r) :pointer-put-failed)})))))))))
-
-      :pointer-get
-      (fn [p]
-        (let [path (or (:path p) (get p "path"))
-              sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) ""))
-              ptr (when (and subnet-st path)
-                    (or (get-in subnet-st [:data :pointers [sid path]])
-                        (get-in subnet-st [:pointers [sid path]])
-                        (get-in subnet-st [:pointers path])))]
-          (if ptr
-            {:ok? true :data {:pointer ptr}}
-            {:ok? false :error :not-found})))
-
-      :pointer-list
-      (fn [p]
-        (let [prefix (str (or (:prefix p) ""))
-              req-sid (or (:subnet-id p) (:subnet_id p))
-              ptrs (or (get-in subnet-st [:data :pointers])
-                       (:pointers subnet-st)
-                       {})
-              matched (->> ptrs
-                           (keep (fn [[k v]]
-                                   (let [[ksid kpath] (if (vector? k)
-                                                        [(str (first k)) (str (second k))]
-                                                        [(str (or (:pointer/subnet v) (:subnet-id subnet-st) "")) (str k)])]
-                                     (when (and (or (nil? req-sid) (= (str req-sid) ksid))
-                                                (str/starts-with? kpath prefix))
-                                       (assoc v :path kpath :subnet ksid)))))
-                           vec)]
-          {:ok? true :data {:pointers matched :count (count matched)}}))
-
-      :directory-lookup
-      (fn [p]
-        (let [raw-name (or (:name p) (get p "name"))
-              domain (or (:domain p)
-                         (when (and (string? raw-name) (str/includes? raw-name "/"))
-                           (first (str/split raw-name #"/" 2)))
-                         "bitecho.org")
-              nick (or (:nickname p)
-                       (when (string? raw-name)
-                         (if (str/includes? raw-name "/")
-                           (second (str/split raw-name #"/" 2))
-                           raw-name)))
-              candidates (when (and (string? nick) (not (str/blank? nick)))
-                           [(str "dir/" domain "/" nick)
-                            (str "dir/" nick)
-                            (str "directory/" nick ".json")])
-              desc (when subnet-runtime
-                     (some (fn [cand]
-                             (let [r (infra/resolve-path-blob! subnet-runtime cand)]
-                               (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
-                                 (or (try
-                                       (let [d (fressian/decode-wire bs)]
-                                         (when (map? d) d))
-                                       (catch Exception _ nil))
-                                     (try
-                                       (light-core/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8))
-                                       (catch Exception _ nil))))))
-                           candidates))]
-          (if desc
-            {:ok? true :data {:descriptor desc}}
-            {:ok? false :error :not-found})))
-
-      :directory-register
-      (fn [_]
-        {:ok? false :error :directory-register-not-configured})
-
-      :datalog-query
-      (fn [p auth-ctx]
-        (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
-                        (when (or (:where p) (:subnet-id p)) p))
-              parsed (cap-dl/parse-datalog-rpc-query raw-q)
-              node-role (if (or (:validator-node subnet-runtime)
-                                (= :validator (:role subnet-runtime))
-                                (= :validator (:role config)))
-                          :validator
-                          :relay)
-              def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
-              dl-atom (or (:datalog-conn-atom config) relay-atom)
-              now-ms (long (or (:now-ms auth-ctx) (System/currentTimeMillis)))
-              gw-payment (let [pm (or (:payment p) (get p "payment") (:payment auth-ctx))]
-                           (when (map? pm) pm))
-              gw-atom (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
-              gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
-              cur-ep-gw (max (long (or cur-ep 0))
-                             (long (or (:epoch subnet-st) (:finalized-epoch subnet-st) 0)))
-              gw-adm (when (and gw-payment gw-atom)
-                       (let [norm-pm (service-gw/normalize-wire-payment gw-payment)
-                             ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
-                             svc-mode (get-in @gw-atom [:services service-gw/native-datalog-service-id :settlement-mode])
-                             ch-meta (service-gw/resolve-local-channel-meta
-                                      subnet-st ch-id cur-ep-gw
-                                      {:sender (:sender auth-ctx)
-                                       :settlement-mode svc-mode
-                                       :require-explicit-holder? true})
-                             prior-spent (long (or (get-in @gw-atom [:channel-hwm ch-id :spent]) 0))
-                             rem-bal (max 0 (- (long (or (:channel-cap ch-meta) 0)) prior-spent))
-                             res-cell (volatile! nil)]
-                         (swap! gw-atom
-                                (fn [g]
-                                  (let [r (service-gw/admit-native-datalog-gateway-request
-                                           g {:sender (:sender auth-ctx)
-                                              :req-id (or (:req-id auth-ctx) (str "dl-" now-ms))
-                                              :payload (dissoc p :payment "payment")
-                                              :current-epoch cur-ep-gw
-                                              :now-ms now-ms
-                                              :channel-id ch-id
-                                              :channel-cap (:channel-cap ch-meta)
-                                              :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                              :faucet-dac? (:faucet-dac? ch-meta)
-                                              :payment norm-pm})]
-                                    (vreset! res-cell (assoc r :channel-meta ch-meta :remaining-balance rem-bal))
-                                    (:gateway r))))
-                         (let [ar @res-cell]
-                           (when (and (fn? gw-wal-fn) (seq (:effects ar)))
-                             (gw-wal-fn (:effects ar)))
-                           ar)))
-              gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
-              vchk (if gw-adm {:ok? gw-paid? :present? gw-paid? :balance (long (or (:remaining-balance gw-adm) 0))}
-                       (check-voucher :datalog-query auth-ctx))
-              paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
-              finish-gw! (fn [out-res]
-                           (if-not (and gw-paid? (:lease-id gw-adm))
-                             out-res
-                             (let [comp-cell (volatile! nil)
-                                   gw-sign-fn (or (:service-gateway-sign-fn config)
-                                                  (:service-gateway-sign-fn subnet-runtime))
-                                   comp-now-ms (long (or (:complete-now-ms auth-ctx) (:now-ms auth-ctx) (System/currentTimeMillis)))]
-                               (swap! gw-atom
-                                      (fn [g]
-                                        (let [r (service-gw/complete-native-datalog-gateway-request
-                                                 g (cond-> {:lease-id (:lease-id gw-adm)
-                                                            :generation (:generation gw-adm)
-                                                            :ok? (true? (:ok? out-res))
-                                                            :result (:data out-res)
-                                                            :error (:error out-res)
-                                                            :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
-                                                            :now-ms comp-now-ms
-                                                            :current-epoch cur-ep-gw
-                                                            :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))}
-                                                     (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn)))]
-                                          (vreset! comp-cell r)
-                                          (:gateway r))))
-                               (let [cr @comp-cell]
-                                 (when (and (fn? gw-wal-fn) (seq (:effects cr)))
-                                   (gw-wal-fn (:effects cr)))
-                                 (if (:ok? out-res)
-                                   (if (:ok? cr)
-                                     (assoc out-res :settlement-receipt (:settlement-receipt cr))
-                                     ;; Nexus M1 / Lumen H1: fail closed on settlement failure (NEVER return unbilled data)
-                                     (cond-> {:ok? false :error (or (:error cr) :rpc-settlement-failed)}
-                                       (:diagnose cr) (assoc :diagnose (:diagnose cr))))
-                                   out-res)))))
-              trusted-ip (or (:trusted-socket-addr auth-ctx) (:trusted-socket-addr config))
-              hmac-salt (or (:hmac-salt config)
-                            (:datalog-hmac-salt @relay-atom)
-                            (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
-                              (swap! relay-atom update :datalog-hmac-salt #(or % fresh))
-                              (:datalog-hmac-salt @relay-atom)))]
-          (cond
-            (and gw-adm (:cached? gw-adm))
-            {:ok? true :data (:result gw-adm) :settlement-receipt (:settlement-receipt gw-adm)}
-
-            (and gw-adm (not (:ok? gw-adm)))
-            (cond-> {:ok? false :error (or (:error gw-adm) :rpc-payment-rejected)}
-              (:diagnose gw-adm) (assoc :diagnose (:diagnose gw-adm)))
-
-            (not (:ok? parsed))
-            (finish-gw! {:ok? false :error (:error parsed)})
-
-            :else
-            (let [q (:q parsed)
-                  map-q? (map? q)
-                  ri-src (when-not map-q?
-                           (let [base (or subnet-st {})]
-                             (if (and (empty? (:pointers base))
-                                      (map? (get-in base [:data :pointers])))
-                               (assoc base :pointers (get-in base [:data :pointers]))
-                               base)))
-                  ri (when-not map-q? (read-index/ensure-read-index ri-src))
-                  datoms (if map-q?
-                           (vec (or (:mode-b-datoms config)
-                                    (:mode-b-datoms subnet-st)
-                                    (get-in subnet-st [:data :mode-b-datoms])
-                                    []))
-                           (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
-                  scan-q (if map-q? q {:where []})
-                  proofs-by-cid (or (:mode-b-proofs-by-cid config)
-                                    (:mode-b-proofs-by-cid subnet-st)
-                                    (get-in subnet-st [:data :mode-b-proofs-by-cid])
-                                    {})
-                  qc (or (:chain-state-qc config)
-                         (:chain-state-qc subnet-st)
-                         (get-in subnet-st [:data :chain-state-qc]))
-                  srv-sub (or (:subnet-id config) (:subnet-id subnet-st) "global")
-                  basis (assoc (or (:mode-b-basis config)
-                                   (:mode-b-basis subnet-st)
-                                   {:epoch cur-ep})
-                               :subnet-id srv-sub)
-                  run-res (locking dl-atom
-                            (let [cur-conn (or (:datalog-conn @dl-atom) (cap-dl/init-datalog-conn))
-                                  cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
-                                  res (cap-dl/run-mode-b-server-query
-                                       cur-conn cur-def
-                                       {:node-role node-role
-                                        :verified-sender (:sender auth-ctx)
-                                        :trusted-socket-addr trusted-ip
-                                        :query scan-q
-                                        :datoms datoms
-                                        :proofs-by-cid proofs-by-cid
-                                        :basis basis
-                                        :chain-state-qc qc
-                                        :paid? paid?
-                                        :voucher-balance (when paid? (long (or (:balance vchk) 0)))
-                                        :now-ms now-ms
-                                        :hmac-salt hmac-salt
-                                        :limits (:datalog-limits config)
-                                        :ech-cost-opts (or (:datalog-ech-cost-opts config)
-                                                           (:datalog-ech-cost-opts subnet-runtime))
-                                        :require-paid? (boolean (or (:datalog-require-paid? config)
-                                                                    (:datalog-require-paid? subnet-runtime)))})]
-                              (swap! dl-atom assoc :datalog-conn (:conn-state res))
-                              (swap! def-atom assoc :defense-state (:defense-state res))
-                              res))]
-              (if-not (:ok? run-res)
-                (finish-gw! {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])})
-                (let [cres (when (and paid? (not gw-paid?) (pos? (long (or (:charged-ech run-res) 0))))
-                             (let [mev {:op :datalog-query
-                                        :sender (or (:sender auth-ctx) "anon")
-                                        :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
-                                        :bytes-count (long (or (:fuel-used run-res) 0))
-                                        :charge-ech (:charged-ech run-res)
-                                        :subnet (:subnet-id basis)
-                                        :voucher-balance (:balance vchk)
-                                        :voucher-present? (:present? vchk)
-                                        :voucher-verified? (:ok? vchk)}
-                                   cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
-                               (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))]
-                  (if (and (map? cres) (false? (:ok? cres)))
-                    (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                      (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                    (let [max-res (long (max 1 (or (:max-datalog-results config) (if paid? 4096 256))))]
-                      (if map-q?
-                        (let [d0 (:data run-res)
-                              rows (vec (or (:results d0) (:tuples d0) []))
-                              trunc? (> (count rows) max-res)
-                              capped (if trunc? (subvec rows 0 max-res) rows)
-                              d1 (cond-> (-> d0
-                                             (assoc-in [:basis :subnet-id] srv-sub)
-                                             (assoc :count (count capped)
-                                                    :total-count (count rows)
-                                                    :truncated? trunc?))
-                                   (contains? d0 :results) (assoc :results capped)
-                                   (contains? d0 :tuples) (assoc :tuples capped))]
-                          (finish-gw! {:ok? true :data d1}))
-                        (let [qres (try
-                                     (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
-                                     (catch Exception _
-                                       {:ok? false :error :invalid-datalog-query}))]
-                          (if (:ok? qres)
-                            (let [all-rows (vec (:results qres))
-                                  trunc? (> (count all-rows) max-res)
-                                  rows (if trunc? (subvec all-rows 0 max-res) all-rows)
-                                  out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
-                              (finish-gw! {:ok? true :data {:results rows
-                                                            :count (count rows)
-                                                            :total-count (count all-rows)
-                                                            :truncated? trunc?
-                                                            :basis out-basis
-                                                            :fuel-used (:fuel-used run-res)
-                                                            :scanned (:scanned run-res)}}))
-                            (finish-gw! {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))))
-
-      :capability-invoke
-      (fn [_]
-        {:ok? false :error :capability-invoke-not-configured})}}))
+                                    (infra/resolve-cid-blob! subnet-runtime prev-target now-ms))))))
+      :public-blob-cids-fn (fn [inst meter-policy]
+                             (effective-public-blob-cids subnet-runtime inst config meter-policy))
+      :directory-lookup-fn (fn [p _now-ms]
+                             (let [raw-name (or (:name p) (get p "name"))
+                                   domain (or (:domain p)
+                                              (when (and (string? raw-name) (str/includes? raw-name "/"))
+                                                (first (str/split raw-name #"/" 2)))
+                                              "bitecho.org")
+                                   nick (or (:nickname p)
+                                            (when (string? raw-name)
+                                              (if (str/includes? raw-name "/")
+                                                (second (str/split raw-name #"/" 2))
+                                                raw-name)))
+                                   candidates (when (and (string? nick) (not (str/blank? nick)))
+                                                [(str "dir/" domain "/" nick)
+                                                 (str "dir/" nick)
+                                                 (str "directory/" nick ".json")])
+                                   desc (when subnet-runtime
+                                          (some (fn [cand]
+                                                  (let [r (infra/resolve-path-blob! subnet-runtime cand)]
+                                                    (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
+                                                      (or (try
+                                                            (let [d (fressian/decode-wire bs)]
+                                                              (when (map? d) d))
+                                                            (catch Exception _ nil))
+                                                          (try
+                                                            (light-core/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8))
+                                                            (catch Exception _ nil))))))
+                                                candidates))]
+                               (if desc
+                                 {:ok? true :data {:descriptor desc}}
+                                 {:ok? false :error :not-found})))
+      :hmac-salt-fn (fn []
+                      (or (:hmac-salt config)
+                          (:datalog-hmac-salt @relay-atom)
+                          (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
+                            (swap! relay-atom update :datalog-hmac-salt #(or % fresh))
+                            (:datalog-hmac-salt @relay-atom))))
+      :dl-run-fn (fn [dl-req _cfg]
+                   (locking dl-atom
+                     (let [cur-conn (or (:datalog-conn @dl-atom) (cap-dl/init-datalog-conn))
+                           cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
+                           res (cap-dl/run-mode-b-server-query cur-conn cur-def dl-req)]
+                       (swap! dl-atom assoc :datalog-conn (:conn-state res))
+                       (swap! def-atom assoc :defense-state (:defense-state res))
+                       res)))
+      :extra-ctx {:voucher-ledger-atom voucher-atom}})))
 
 (defonce ^:private upstream-validator-http-client
   (delay

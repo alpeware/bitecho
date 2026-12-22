@@ -157,9 +157,11 @@
           (is (= (:pubkey-hex nexus) (:sender (first @submitted)))))))))
 
 (deftest nodejs-full-node-rpc-phase2-wiring-audit-test
-  (testing "full_node_main.cljs wires :blob-put-chunk, pointer-sender-authorized?, reduce-storage-rpc-metering, and :wire :verified-sender"
-    (let [src (slurp "src/bitecho/full_node_main.cljs")]
-      (is (str/includes? src ":blob-put-chunk"))
-      (is (str/includes? src "pointer-sender-authorized?"))
-      (is (str/includes? src "reduce-storage-rpc-metering"))
-      (is (str/includes? src ":verified-sender")))))
+  (testing "full_node_main.cljs delegates to server_ctx.cljc which wires :blob-put-chunk, pointer-sender-authorized?, reduce-storage-rpc-metering, and :wire :verified-sender"
+    (let [node-src (slurp "src/bitecho/full_node_main.cljs")
+          ctx-src (slurp "src/bitecho/rpc/server_ctx.cljc")]
+      (is (str/includes? node-src "rpc-server-ctx/build-server-rpc-ctx"))
+      (is (str/includes? node-src ":verified-sender"))
+      (is (str/includes? ctx-src ":blob-put-chunk"))
+      (is (str/includes? ctx-src "pointer-sender-authorized?"))
+      (is (str/includes? ctx-src "reduce-storage-rpc-metering")))))

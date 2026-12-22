@@ -113,6 +113,8 @@
                      "src/bitecho/rpc/correlate.cljc"
                      "src/bitecho/rpc/registry.cljc"
                      "src/bitecho/rpc/pipeline.cljc"
+                     "src/bitecho/rpc/server_ctx.cljc"
+                     "src/bitecho/rpc/envelope_v2.cljc"
                      "src/bitecho/rpc/service_gateway.cljc"]]
          (let [src (slurp (io/file path))
                ns-form (subs src 0 (min (count src) 2500))]

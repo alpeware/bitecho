@@ -46,12 +46,12 @@
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
             [bitecho.index.artifact-browser :as artifact-browser]
-            [bitecho.index.datalog :as read-index]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
+            [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.runtime :as bip048-rt]
             [bitecho.shell.mesh-shared :as mesh-shared]
@@ -3548,677 +3548,312 @@
               (js->clj (js/JSON.parse s) :keywordize-keys true))))
       (catch :default _ nil))))
 
-(defn- apply-storage-rpc-metering!
-  "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`."
-  [meter-atom ev policy]
-  (let [res-box (volatile! nil)]
-    (swap! meter-atom
-           (fn [st]
-             (let [[st' r] (transport-rpc/reduce-storage-rpc-metering st ev policy)]
-               (vreset! res-box r)
-               st')))
-    @res-box))
+(defn- step-atom-pair!
+  "Applies a pure `[st' res]` transition function `f` atomically to `a` and returns `res`."
+  [a f]
+  (let [box (volatile! nil)]
+    (swap! a (fn [st]
+               (let [[st' r] (f st)]
+                 (vreset! box r)
+                 st')))
+    @box))
 
 (defn build-full-node-rpc-ctx
-  "BIP-039 Wave C/D (H1/H2/L3) + BIP-038 Gate 4 (Axiom H1) + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 2:
-   Unified RPC handler context shared identically between HTTP `POST /relay/v1/send` (`:http`)
-   and UDP/DataChannel wire listeners (`:wire`)."
+  "BIP-039 Wave C/D + BIP-038 Gate 4 + BIP-059 Wave S4b:
+   Unified Node.js RPC handler context delegating to shared pure `bitecho.rpc.server-ctx/build-server-rpc-ctx`
+   with thin Node.js shell adapters (unifying `voucher-atom` + `gw-atom` cross-stack Spend-DAC accounting
+   and `:enforce` atomic reserve-before-write)."
   [rt relay-atom state-atom]
-  (let [now-ms (.now js/Date)
-        inst (when-let [sa (or (:subnet-atom rt) state-atom)] @sa)
-        sid-default (or (get-in inst [:policy :subnet/id]) "global")
-        cur-ep (current-finalized-epoch rt)
-        anchors (transport-rpc/resolve-trusted-dac-anchors (:config rt) inst)
-        revoked (or (get-in inst [:data :revoked-dacs]) (:revoked-dacs inst) #{})
+  (let [sa (or (:subnet-atom rt) state-atom)
+        subnet-st-fn (fn [] (when sa @sa))
         meter-atom (or (:storage-metering-atom rt) (root-key-cursor :default-storage-metering))
         voucher-atom (or (:voucher-ledger-atom rt) (root-key-cursor :default-voucher-ledger))
-        meter-policy (transport-rpc/resolve-storage-metering-policy (:config rt))
-        check-voucher (fn [op auth-ctx]
-                        (transport-rpc/verify-storage-rpc-voucher-balance
-                         (:voucher auth-ctx)
-                         {:current-epoch cur-ep
-                          :trusted-dac-anchors anchors
-                          :revoked-dacs revoked
-                          :op op
-                          :req-id (:req-id auth-ctx)
-                          :verified-sender (:sender auth-ctx)
-                          :require-verified-sender? (boolean (:paid-reads-enabled? rt))
-                          :voucher-ledger-state @voucher-atom}))
-        commit-voucher-charge! (fn [op auth-ctx mres]
-                                 (when (and (= :enforce (:metering-mode meter-policy))
-                                            (:voucher-verified? mres)
-                                            (pos? (long (or (:charged-ech mres) 0)))
-                                            (map? (:voucher auth-ctx)))
-                                   (let [res-box (volatile! nil)]
-                                     (swap! voucher-atom
-                                            (fn [st]
-                                              (let [[st' r] (transport-rpc/reduce-rpc-voucher-charge
-                                                             st
-                                                             {:op op :voucher (:voucher auth-ctx) :req-id (:req-id auth-ctx)}
-                                                             {:current-epoch cur-ep
-                                                              :trusted-dac-anchors anchors
-                                                              :revoked-dacs revoked
-                                                              :charge-amount (:charged-ech mres)})]
-                                                (vreset! res-box r)
-                                                st')))
-                                     (let [r @res-box]
-                                       (when (and (map? r) (not (:ok? r)))
-                                         (log-diagnostic! {:effect :diagnose
-                                                           :type :diagnose
-                                                           :reason :voucher-commit-failed
-                                                           :op op
-                                                           :error (:error r)}))
-                                       r))))]
-    {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
-     :require-verified-sender? (boolean (:paid-reads-enabled? rt))
-     :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
-     :gateway-paid-ops (when (or (:service-gateway-atom rt) (get-in rt [:config :service-gateway-atom]))
-                         #{:datalog-query})
-     :current-epoch cur-ep
-     :trusted-dac-anchors anchors
-     :revoked-dacs revoked
-     :voucher-ledger-atom voucher-atom
-     :voucher-ledger-read-fn (fn [] @voucher-atom)
-     :voucher-charge-fn (fn [reduce-fn]
-                          (let [box (volatile! nil)]
-                            (swap! voucher-atom
-                                   (fn [st]
-                                     (let [[st' r] (reduce-fn st)]
-                                       (vreset! box r)
-                                       st')))
-                            @box))
-     :handlers
-     {:chain-state
-      (fn [_]
-        {:ok? true
-         :data {:epoch (current-finalized-epoch rt)
-                :node_id (name (or (:node-id rt) :ns3))}})
-
-      :statusz
-      (fn [_]
-        (let [sfn (:statusz-fn rt)
-              m-sum (transport-rpc/storage-metering-status-summary @meter-atom meter-policy @voucher-atom)
-              payload (if (fn? sfn)
+        gw-atom (or (:service-gateway-atom rt) (get-in rt [:config :service-gateway-atom]))
+        def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
+        dl-atom (or (:datalog-conn-atom rt) (root-key-cursor :datalog-conn))
+        base-cfg (or (:config rt) {})
+        eff-config (cond-> base-cfg
+                     (some? (:paid-reads-enabled? rt))
+                     (assoc :paid-reads-enabled? (boolean (:paid-reads-enabled? rt)))
+                     (and (nil? (:datalog-ech-cost-opts base-cfg)) (:datalog-ech-cost-opts rt))
+                     (assoc :datalog-ech-cost-opts (:datalog-ech-cost-opts rt))
+                     (and (nil? (:datalog-require-paid? base-cfg)) (:datalog-require-paid? rt))
+                     (assoc :datalog-require-paid? (:datalog-require-paid? rt)))]
+    (rpc-server-ctx/build-server-rpc-ctx
+     {:runtime-name "nodejs"
+      :config eff-config
+      :node-role (if (or (:validator-node rt)
+                         (= :validator (:role rt))
+                         (= :validator (:role base-cfg)))
+                   :validator
+                   :relay)
+      :trusted-socket-addr-default (:trusted-socket-addr base-cfg)
+      :subnet-read-fn subnet-st-fn
+      :current-epoch-fn #(current-finalized-epoch rt)
+      :now-ms-fn #(.now js/Date)
+      :meter-step-fn #(step-atom-pair! meter-atom %)
+      :meter-read-fn #(deref meter-atom)
+      :voucher-step-fn (fn [f]
+                         (let [r (step-atom-pair! voucher-atom f)]
+                           (when (and (map? r) (false? (:ok? r)) (:diagnose r))
+                             (log-diagnostic! (:diagnose r)))
+                           r))
+      :voucher-read-fn #(deref voucher-atom)
+      :gw-step-fn (when gw-atom #(step-atom-pair! gw-atom %))
+      :gw-read-fn (when gw-atom #(deref gw-atom))
+      :gw-wal-fn (or (:service-gateway-wal-fn rt) (:service-gateway-wal-fn base-cfg))
+      :gw-sign-fn (or (:service-gateway-sign-fn rt) (:service-gateway-sign-fn base-cfg))
+      :chain-state-fn (fn [_p cur-ep]
+                        {:ok? true
+                         :data {:epoch cur-ep
+                                :node_id (name (or (:node-id rt) :ns3))}})
+      :statusz-fn (fn [m-sum cur-ep]
+                    (let [sfn (:statusz-fn rt)]
+                      (if (fn? sfn)
                         (sfn)
                         {:role (if (:validator-node rt) "validator" "node")
-                         :epoch (current-finalized-epoch rt)
+                         :epoch cur-ep
                          :node_id (name (or (:node-id rt) :ns3))
-                         :storage_rpc_metering m-sum})]
-          {:ok? true :data payload}))
+                         :storage_rpc_metering m-sum})))
+      :resolve-cid-blob-fn (fn [req-cid]
+                             (let [inst (subnet-st-fn)
+                                   hot-entry (or (get-in inst [:data :blobs :entries req-cid])
+                                                 (get-in inst [:data :blob-store :entries req-cid]))
+                                   hot-bytes (or (:blob/bytes hot-entry) (:bytes hot-entry))
+                                   cands (transport-rpc/disk-blob-candidate-paths
+                                          [(:state-dir rt)
+                                           (:state-dir base-cfg)
+                                           (:infra-state-dir base-cfg)]
+                                          req-cid)
+                                   find-disk-path (fn []
+                                                    (some (fn [segs]
+                                                            (let [p (.apply (.-join node-path) node-path (clj->js segs))]
+                                                              (when (.existsSync node-fs p) p)))
+                                                          cands))
+                                   disk-path (when-not (fressian/bytes? hot-bytes) (find-disk-path))
+                                   bytes-u8 (if (fressian/bytes? hot-bytes)
+                                              hot-bytes
+                                              (when disk-path
+                                                (buf->u8 (.readFileSync node-fs disk-path))))]
+                               (if-not (fressian/bytes? bytes-u8)
+                                 {:ok? false :error :not-found}
+                                 (let [hot-mt (transport-rpc/normalize-blob-media-type hot-entry)
+                                       media-type (if (not= hot-mt "application/octet-stream")
+                                                    hot-mt
+                                                    (let [dp (or disk-path (find-disk-path))
+                                                          mp (when dp (str dp ".meta.edn"))
+                                                          meta-map (when (and mp (.existsSync node-fs mp))
+                                                                     (try (edn/read-string {:readers {}} (.readFileSync node-fs mp "utf8"))
+                                                                          (catch :default _ nil)))]
+                                                      (transport-rpc/normalize-blob-media-type meta-map)))]
+                                   {:ok? true :bytes bytes-u8 :media-type media-type :blob hot-entry}))))
+      :blob-get-chunk-extra-fn (fn [slice end total]
+                                 {:eof (>= end total)
+                                  :bytes_hex (fressian/bytes->hex slice)})
+      :public-blob-cids-fn (fn [inst meter-policy]
+                             (let [base (or (:public-blob-cids base-cfg)
+                                            (:public-blob-cids meter-policy))
+                                   prev-cache (when sa (:config-manifest-cids-cache @sa))
+                                   {:keys [cids cache]} (core-infra/resolve-public-config-asset-cids-cached
+                                                         inst
+                                                         prev-cache
+                                                         (fn [cid]
+                                                           (let [r (resolve-cid-blob! rt cid (.now js/Date))]
+                                                             (when-let [bs (and (:ok? r) (get-in r [:blob :blob/bytes]))]
+                                                               (.toString (.from js/Buffer bs) "utf8")))))]
+                               (when (and sa (not= cache prev-cache))
+                                 (swap! sa assoc :config-manifest-cids-cache cache))
+                               (if (seq cids)
+                                 (into (set (or base #{})) cids)
+                                 base)))
+      :submit-event-fn (fn [ev]
+                         (let [ev' (if (= :publish-blob (:type ev))
+                                     (let [b (:blob ev)]
+                                       (assoc ev
+                                              :type :put-blob
+                                              :blob (data/make-blob (:blob/bytes b) (or (:blob/media-type b) "application/octet-stream"))))
+                                     ev)
+                               res (submit-subnet-event! rt ev')]
+                           (assoc res :ok? (boolean (:applied? res)))))
+      :blob-put-success-fn (fn [cid sz _wres]
+                             {:ok? true :data {:cid cid :size_bytes sz :persisted true}})
+      :hydrate-pointer-fn (fn [norm-ptr now-ms]
+                            (resolve-cid-blob! rt (:pointer/target norm-ptr) now-ms))
+      :pointer-put-success-fn (fn [sid p norm-ptr _wres]
+                                {:ok? true :data {:subnet_id sid :path (or (:path p) (:pointer/path norm-ptr)) :persisted true}})
+      :pointer-get-fn (fn [{:keys [subnet-id subnet_id path]} inst sid-default]
+                        (let [sid (or subnet-id subnet_id sid-default)
+                              ptr (get-in inst [:data :pointers [sid path]])]
+                          (if ptr
+                            {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
+                            {:ok? false :error :not-found})))
+      :pointer-list-fn (fn [{:keys [subnet-id subnet_id prefix]} inst sid-default]
+                         (let [sid (or subnet-id subnet_id sid-default)
+                               ptrs (get-in inst [:data :pointers] {})
+                               matched (into []
+                                             (keep (fn [[[s p] ptr]]
+                                                     (when (and (= s sid)
+                                                                (or (nil? prefix)
+                                                                    (str/starts-with? (str p) (str prefix))))
+                                                       {:path p :pointer_seq (:pointer/seq ptr) :pointer_target (:pointer/target ptr)})))
+                                             ptrs)]
+                           {:ok? true :data {:subnet_id sid :pointers matched}}))
+      :directory-lookup-fn (fn [{:keys [name domain nickname]} now-ms]
+                             (let [net-uri (or domain (:domain base-cfg) "bitecho.org")
+                                   raw-target (or nickname name)
+                                   [eff-net eff-path] (if (and (string? raw-target) (str/includes? raw-target "/"))
+                                                        (let [idx (.indexOf raw-target "/")]
+                                                          [(subs raw-target 0 idx) (subs raw-target (inc idx))])
+                                                        [net-uri raw-target])
+                                   r (when (and eff-path (not (str/blank? eff-path)))
+                                       (let [r1 (resolve-path-blob! rt (str "dir/" eff-net "/" eff-path) now-ms)]
+                                         (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" eff-path) now-ms))))]
+                               (if (and r (:ok? r))
+                                 (let [desc (decode-directory-blob (:blob r))
+                                       pk (or (:pubkey desc) (get desc "pubkey")
+                                              (:authority desc) (get desc "authority"))]
+                                   {:ok? true
+                                    :data (cond-> {:path (str "dir/" eff-net "/" eff-path)
+                                                   :uri (str eff-net "/" eff-path)
+                                                   :descriptor (or desc {})}
+                                            pk (assoc :pubkey pk))})
+                                 {:ok? false :error :not-found})))
+      :directory-register-fn (fn [{:keys [pop domain rotation-record]} cur-ep now-ms]
+                               (let [inst (subnet-st-fn)
+                                     sid-default (or (get-in inst [:policy :subnet/id]) "global")
+                                     net-uri (str/lower-case (str/trim (str (or domain
+                                                                                (when (map? pop) (or (:domain pop) (get pop "domain")))
+                                                                                (:domain base-cfg)
+                                                                                "bitecho.org"))))
+                                     raw-dir-path (when (map? pop) (or (:nickname pop) (get pop "nickname")))
+                                     norm-dir-path (when (and (string? raw-dir-path) (light-core/valid-directory-path? raw-dir-path))
+                                                     (light-core/normalize-directory-path raw-dir-path))
+                                     ptr-path (when norm-dir-path (str "dir/" net-uri "/" norm-dir-path))
+                                     existing-res (when ptr-path
+                                                    (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
+                                                      (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms))))
+                                     existing-desc (when (:ok? existing-res)
+                                                     (decode-directory-blob (:blob existing-res)))
+                                     val-res (light-core/validate-directory-register-request
+                                              {:net-uri net-uri
+                                               :dir-path norm-dir-path
+                                               :pop pop
+                                               :existing-descriptor existing-desc
+                                               :rotation-record rotation-record
+                                               :current-epoch cur-ep})]
+                                 (if-not (:ok? val-res)
+                                   {:ok? false :error (or (:error val-res) :invalid-directory-pop)}
+                                   (let [prev-seq (long (or (get-in inst [:data :pointers [sid-default ptr-path] :pointer/seq]) 0))
+                                         resolved-auth (core-infra/resolve-directory-authority rt)
+                                         kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid-default)))
+                                         auth-priv (or (:auth-priv resolved-auth) (:private kp))
+                                         auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
+                                         cs (light-core/countersign-directory-pop auth-priv auth-pub pop cur-ep)]
+                                     (if-not (:ok? cs)
+                                       {:ok? false :error :invalid-directory-pop}
+                                       (let [desc-wire (:descriptor cs)
+                                             blob (data/make-blob (fressian/encode-wire desc-wire) "application/fressian")
+                                             pop-tuple ["bitecho-pointer-pop-v1"
+                                                        (str/lower-case auth-pub)
+                                                        (str sid-default)
+                                                        ptr-path
+                                                        (:blob/cid blob)
+                                                        (str/lower-case auth-pub)
+                                                        ""]
+                                             pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
+                                             pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+                                             ptr (data/sign-pointer auth-priv
+                                                                    {:pointer/subnet sid-default
+                                                                     :pointer/path ptr-path
+                                                                     :pointer/authority auth-pub
+                                                                     :pointer/seq (inc prev-seq)
+                                                                     :pointer/leader-term 1
+                                                                     :pointer/target (:blob/cid blob)
+                                                                     :pointer/proof {:proof/type :pop
+                                                                                     :agent-pubkey auth-pub
+                                                                                     :pop-sig pop-sig}
+                                                                     :pointer/timestamp now-ms})
+                                             blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
+                                             ptr-res (when (:applied? blob-res)
+                                                       (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
+                                         (if (and (:applied? blob-res) (:applied? ptr-res))
+                                           {:ok? true
+                                            :data {:persisted true
+                                                   :uri (str net-uri "/" norm-dir-path)
+                                                   :path ptr-path
+                                                   :cid (:blob/cid blob)
+                                                   :nickname norm-dir-path}}
+                                           {:ok? false
+                                            :error (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)})))))))
+      :relay-step-fn (fn [op p now-ms]
+                       (if-not relay-atom
+                         {:ok? false :error :relay-unavailable}
+                         (case op
+                           :relay-send
+                           (if-not (map? (:envelope p))
+                             {:ok? false :error :relay-unavailable}
+                             (let [r (reduce-relay-atom! relay-atom {:type :relay-submit
+                                                                     :envelope (:envelope p)
+                                                                     :current-epoch (current-finalized-epoch rt)
+                                                                     :now-ms now-ms})]
+                               (if (:ok? r)
+                                 {:ok? true :data {:seq (:seq r) :accepted true}}
+                                 {:ok? false :error (or (:error r) :relay-submit-rejected)})))
 
-      :blob-get-chunk
-      (fn [{:keys [cid offset length subnet]} auth-ctx]
-        (let [req-cid (or (core-infra/normalize-cid cid) (str cid))
-              off (long (or offset 0))
-              len (long (or length 0))
-              hot-entry (or (get-in inst [:data :blobs :entries req-cid])
-                            (get-in inst [:data :blob-store :entries req-cid]))
-              hot-bytes (or (:blob/bytes hot-entry) (:bytes hot-entry))
-              cands (transport-rpc/disk-blob-candidate-paths
-                     [(:state-dir rt)
-                      (get-in rt [:config :state-dir])
-                      (get-in rt [:config :infra-state-dir])]
-                     req-cid)
-              find-disk-path (fn []
-                               (some (fn [segs]
-                                       (let [p (.apply (.-join node-path) node-path (clj->js segs))]
-                                         (when (.existsSync node-fs p) p)))
-                                     cands))
-              disk-path (when-not (fressian/bytes? hot-bytes) (find-disk-path))
-              bytes-u8 (if (fressian/bytes? hot-bytes)
-                         hot-bytes
-                         (when disk-path
-                           (buf->u8 (.readFileSync node-fs disk-path))))]
-          (if-not (fressian/bytes? bytes-u8)
-            {:ok? false :error :not-found}
-            (let [hot-mt (transport-rpc/normalize-blob-media-type hot-entry)
-                  media-type (if (not= hot-mt "application/octet-stream")
-                               hot-mt
-                               (let [dp (or disk-path (find-disk-path))
-                                     mp (when dp (str dp ".meta.edn"))
-                                     meta-map (when (and mp (.existsSync node-fs mp))
-                                                (try (edn/read-string {:readers {}} (.readFileSync node-fs mp "utf8"))
-                                                     (catch :default _ nil)))]
-                                 (transport-rpc/normalize-blob-media-type meta-map)))
-                  total (alength bytes-u8)
-                  end (min total (+ off len))
-                  slice (if (< off total) (.subarray bytes-u8 off end) (js/Uint8Array. 0))
-                  vchk (check-voucher :blob-get-chunk auth-ctx)
-                  mres (apply-storage-rpc-metering!
-                        meter-atom
-                        {:op :blob-get-chunk
-                         :sender (or (:sender auth-ctx) "anon")
-                         :cid req-cid
-                         :bytes-count (alength slice)
-                         :subnet (or subnet sid-default)
-                         :public-web-allowlisted? (contains? (or (get-in rt [:config :public-blob-cids]) #{})
-                                                             (str/lower-case req-cid))
-                         :voucher-balance (:balance vchk)
-                         :voucher-present? (:present? vchk)
-                         :voucher-verified? (:ok? vchk)}
-                        meter-policy)]
-              (if-not (:ok? mres)
-                (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                  (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (let [cres (commit-voucher-charge! :blob-get-chunk auth-ctx mres)]
-                  (if (and (map? cres) (false? (:ok? cres)))
-                    (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                      (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                    {:ok? true
-                     :data {:cid req-cid
-                            :offset off
-                            :length (alength slice)
-                            :total_bytes total
-                            :media_type media-type
-                            :media-type media-type
-                            :eof (>= end total)
-                            :bytes slice
-                            :bytes_hex (fressian/bytes->hex slice)}})))))))
-
-      :blob-put
-      (fn [{:keys [bytes bytes-hex bytes_hex text media-type media_type subnet]} auth-ctx]
-        (let [raw-bytes (cond
-                          (fressian/bytes? bytes) bytes
-                          (string? (or bytes-hex bytes_hex)) (fressian/hex->bytes (or bytes-hex bytes_hex))
-                          (string? text) (buf->u8 (.from js/Buffer text "utf8"))
-                          :else nil)
-              verified-sender (:sender auth-ctx)]
-          (cond
-            (not raw-bytes)
-            {:ok? false :error :missing-blob-bytes}
-
-            (or (not (string? verified-sender)) (str/blank? verified-sender))
-            {:ok? false :error :rpc-unverified-sender}
-
-            :else
-            (let [blob (data/make-blob raw-bytes (or media-type media_type "application/octet-stream"))
-                  vchk (check-voucher :blob-put auth-ctx)
-                  mev {:op :blob-put
-                       :sender verified-sender
-                       :cid (:blob/cid blob)
-                       :bytes-count (alength raw-bytes)
-                       :subnet (or subnet sid-default)
-                       :voucher-balance (:balance vchk)
-                       :voucher-present? (:present? vchk)
-                       :voucher-verified? (:ok? vchk)}
-                  mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
-              (if-not (:ok? mres)
-                (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                  (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (let [sub-res (submit-subnet-event! rt {:type :put-blob
-                                                        :blob blob
-                                                        :sender verified-sender
+                           :relay-poll
+                           (let [r (reduce-relay-atom! relay-atom
+                                                       {:type :relay-poll
+                                                        :pubkey (:pubkey p)
+                                                        :subnet-id (or (:subnet-id p) (:subnet_id p))
+                                                        :since-seq (long (or (:since-seq p) (:since_seq p) 0))
                                                         :now-ms now-ms})]
-                  (if (:applied? sub-res)
-                    (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
-                          cres (commit-voucher-charge! :blob-put auth-ctx cm)]
-                      (if (and (map? cres) (false? (:ok? cres)))
-                        (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                          (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                        {:ok? true
-                         :data {:cid (:blob/cid blob)
-                                :size_bytes (alength raw-bytes)
-                                :persisted true}}))
-                    {:ok? false
-                     :error (or (:error sub-res) :blob-put-rejected)})))))))
+                             {:ok? true :data {:messages (vec (or (:messages r) []))
+                                               :broadcasts (vec (or (:broadcasts r) []))}})
 
-      :blob-put-chunk
-      (fn [{:keys [cid bytes media-type media_type subnet]} auth-ctx]
-        (let [norm-cid (when (string? cid) (str/lower-case cid))
-              verified-sender (:sender auth-ctx)]
-          (cond
-            (not (and (fressian/bytes? bytes) norm-cid))
-            {:ok? false :error :invalid-chunk-bytes}
-
-            (or (not (string? verified-sender)) (str/blank? verified-sender))
-            {:ok? false :error :rpc-unverified-sender}
-
-            :else
-            (let [sz (alength bytes)
-                  vchk (check-voucher :blob-put-chunk auth-ctx)
-                  mev {:op :blob-put-chunk
-                       :sender verified-sender
-                       :cid norm-cid
-                       :bytes-count sz
-                       :subnet (or subnet sid-default)
-                       :voucher-balance (:balance vchk)
-                       :voucher-present? (:present? vchk)
-                       :voucher-verified? (:ok? vchk)}
-                  mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
-              (if-not (:ok? mres)
-                (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                  (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (let [blob (data/make-blob bytes (or media-type media_type "application/octet-stream"))
-                      sub-res (submit-subnet-event! rt {:type :put-blob
-                                                        :blob blob
-                                                        :sender verified-sender
+                           :relay-ack
+                           (let [up (long (or (:up-to-seq p) (:up_to_seq p) 0))
+                                 r (reduce-relay-atom! relay-atom
+                                                       {:type :relay-ack
+                                                        :pubkey (:pubkey p)
+                                                        :up-to-seq up
                                                         :now-ms now-ms})]
-                  (if (:applied? sub-res)
-                    (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
-                          cres (commit-voucher-charge! :blob-put-chunk auth-ctx cm)]
-                      (if (and (map? cres) (false? (:ok? cres)))
-                        (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                          (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                        {:ok? true
-                         :data {:cid norm-cid
-                                :stored? true
-                                :bytes_received sz}}))
-                    {:ok? false
-                     :error (or (:error sub-res) :blob-put-rejected)})))))))
+                             {:ok? (boolean (:ok? r true)) :data {:acked_seq up}})
 
-      :pointer-get
-      (fn [{:keys [subnet-id subnet_id path]}]
-        (let [sid (or subnet-id subnet_id sid-default)
-              ptr (get-in inst [:data :pointers [sid path]])]
-          (if ptr
-            {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
-            {:ok? false :error :not-found})))
-
-      :pointer-list
-      (fn [{:keys [subnet-id subnet_id prefix]}]
-        (let [sid (or subnet-id subnet_id sid-default)
-              ptrs (get-in inst [:data :pointers] {})
-              matched (into []
-                            (keep (fn [[[s p] ptr]]
-                                    (when (and (= s sid)
-                                               (or (nil? prefix)
-                                                   (str/starts-with? (str p) (str prefix))))
-                                      {:path p :pointer_seq (:pointer/seq ptr) :pointer_target (:pointer/target ptr)})))
-                            ptrs)]
-          {:ok? true :data {:subnet_id sid :pointers matched}}))
-
-      :pointer-put
-      (fn [{:keys [subnet-id subnet_id path pointer]} auth-ctx]
-        (let [sid (or subnet-id subnet_id (:pointer/subnet pointer) sid-default)
-              verified-sender (:sender auth-ctx)]
-          (cond
-            (not (map? pointer))
-            {:ok? false :error :invalid-pointer-put}
-
-            (or (not (string? verified-sender)) (str/blank? verified-sender))
-            {:ok? false :error :rpc-unverified-sender}
-
-            :else
-            (let [norm-ptr (core-infra/normalize-artifact-pointer pointer)
-                  signers-by-path (when (map? inst)
-                                    (subnet/resolve-circle-signers-map inst))
-                  quorum-signers (transport-rpc/extract-quorum-signers-for-pointer
-                                  (:policy inst) norm-ptr {:signers-by-path signers-by-path})]
-              (if-not (transport-rpc/pointer-sender-authorized? norm-ptr verified-sender {:quorum-signers quorum-signers})
-                {:ok? false :error :unauthorized-pointer-sender}
-                (let [vchk (check-voucher :pointer-put auth-ctx)
-                      mev {:op :pointer-put
-                           :sender verified-sender
-                           :cid (str sid "/" (or path (:pointer/path norm-ptr) "") "@" (or (:pointer/seq norm-ptr) 0))
-                           :bytes-count 0
-                           :subnet sid
-                           :voucher-balance (:balance vchk)
-                           :voucher-present? (:present? vchk)
-                           :voucher-verified? (:ok? vchk)}
-                      mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
-                  (if-not (:ok? mres)
-                    (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                      (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                    (let [_ (when (core-infra/pointer-requires-target-blob-hydration? norm-ptr)
-                              (resolve-cid-blob! rt (:pointer/target norm-ptr) now-ms))
-                          sub-res (submit-subnet-event! rt {:type :publish-pointer
-                                                            :pointer norm-ptr
-                                                            :sender verified-sender
-                                                            :now-ms now-ms})]
-                      (if (:applied? sub-res)
-                        (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
-                              cres (commit-voucher-charge! :pointer-put auth-ctx cm)]
-                          (if (and (map? cres) (false? (:ok? cres)))
-                            (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                              (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                            {:ok? true :data {:subnet_id sid :path (or path (:pointer/path norm-ptr)) :persisted true}}))
-                        {:ok? false :error (or (:error sub-res) :pointer-put-rejected)})))))))))
-
-      :directory-lookup
-      (fn [{:keys [name domain nickname]}]
-        (let [net-uri (or domain (:domain (:config rt)) "bitecho.org")
-              raw-target (or nickname name)
-              [eff-net eff-path] (if (and (string? raw-target) (str/includes? raw-target "/"))
-                                   (let [idx (.indexOf raw-target "/")]
-                                     [(subs raw-target 0 idx) (subs raw-target (inc idx))])
-                                   [net-uri raw-target])
-              r (when (and eff-path (not (str/blank? eff-path)))
-                  (let [r1 (resolve-path-blob! rt (str "dir/" eff-net "/" eff-path) now-ms)]
-                    (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" eff-path) now-ms))))]
-          (if (and r (:ok? r))
-            (let [desc (decode-directory-blob (:blob r))
-                  pk (or (:pubkey desc) (get desc "pubkey")
-                         (:authority desc) (get desc "authority"))]
-              {:ok? true
-               :data (cond-> {:path (str "dir/" eff-net "/" eff-path)
-                              :uri (str eff-net "/" eff-path)
-                              :descriptor (or desc {})}
-                       pk (assoc :pubkey pk))})
-            {:ok? false :error :not-found})))
-
-      :directory-register
-      (fn [{:keys [pop domain rotation-record]}]
-        (let [net-uri (str/lower-case (str/trim (str (or domain
-                                                         (when (map? pop) (or (:domain pop) (get pop "domain")))
-                                                         (:domain (:config rt))
-                                                         "bitecho.org"))))
-              raw-dir-path (when (map? pop) (or (:nickname pop) (get pop "nickname")))
-              norm-dir-path (when (and (string? raw-dir-path) (light-core/valid-directory-path? raw-dir-path))
-                              (light-core/normalize-directory-path raw-dir-path))
-              ptr-path (when norm-dir-path (str "dir/" net-uri "/" norm-dir-path))
-              existing-res (when ptr-path
-                             (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
-                               (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms))))
-              existing-desc (when (:ok? existing-res)
-                              (decode-directory-blob (:blob existing-res)))
-              val-res (light-core/validate-directory-register-request
-                       {:net-uri net-uri
-                        :dir-path norm-dir-path
-                        :pop pop
-                        :existing-descriptor existing-desc
-                        :rotation-record rotation-record
-                        :current-epoch (current-finalized-epoch rt)})]
-          (if-not (:ok? val-res)
-            {:ok? false :error (or (:error val-res) :invalid-directory-pop)}
-            (let [prev-seq (long (or (get-in inst [:data :pointers [sid-default ptr-path] :pointer/seq]) 0))
-                  resolved-auth (core-infra/resolve-directory-authority rt)
-                  kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid-default)))
-                  auth-priv (or (:auth-priv resolved-auth) (:private kp))
-                  auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
-                  cs (light-core/countersign-directory-pop auth-priv auth-pub pop (current-finalized-epoch rt))]
-              (if-not (:ok? cs)
-                {:ok? false :error :invalid-directory-pop}
-                (let [desc-wire (:descriptor cs)
-                      blob (data/make-blob (fressian/encode-wire desc-wire) "application/fressian")
-                      pop-tuple ["bitecho-pointer-pop-v1"
-                                 (str/lower-case auth-pub)
-                                 (str sid-default)
-                                 ptr-path
-                                 (:blob/cid blob)
-                                 (str/lower-case auth-pub)
-                                 ""]
-                      pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-                      pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                      ptr (data/sign-pointer auth-priv
-                                             {:pointer/subnet sid-default
-                                              :pointer/path ptr-path
-                                              :pointer/authority auth-pub
-                                              :pointer/seq (inc prev-seq)
-                                              :pointer/leader-term 1
-                                              :pointer/target (:blob/cid blob)
-                                              :pointer/proof {:proof/type :pop
-                                                              :agent-pubkey auth-pub
-                                                              :pop-sig pop-sig}
-                                              :pointer/timestamp now-ms})
-                      blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                      ptr-res (when (:applied? blob-res)
-                                (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
-                  (if (and (:applied? blob-res) (:applied? ptr-res))
-                    {:ok? true
-                     :data {:persisted true
-                            :uri (str net-uri "/" norm-dir-path)
-                            :path ptr-path
-                            :cid (:blob/cid blob)
-                            :nickname norm-dir-path}}
-                    {:ok? false
-                     :error (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)})))))))
-
-      :relay-send
-      (fn [{:keys [envelope]}]
-        (if-not (and relay-atom (map? envelope))
-          {:ok? false :error :relay-unavailable}
-          (let [r (reduce-relay-atom! relay-atom {:type :relay-submit
-                                                  :envelope envelope
-                                                  :current-epoch (current-finalized-epoch rt)
-                                                  :now-ms now-ms})]
-            (if (:ok? r)
-              {:ok? true :data {:seq (:seq r) :accepted true}}
-              {:ok? false :error (or (:error r) :relay-submit-rejected)}))))
-
-      :relay-poll
-      (fn [{:keys [pubkey subnet-id subnet_id since-seq since_seq]}]
-        (if-not relay-atom
-          {:ok? false :error :relay-unavailable}
-          (let [r (reduce-relay-atom! relay-atom
-                                      {:type :relay-poll
-                                       :pubkey pubkey
-                                       :subnet-id (or subnet-id subnet_id)
-                                       :since-seq (long (or since-seq since_seq 0))
-                                       :now-ms now-ms})]
-            {:ok? true :data {:messages (vec (or (:messages r) []))
-                              :broadcasts (vec (or (:broadcasts r) []))}})))
-
-      :relay-ack
-      (fn [{:keys [pubkey up-to-seq up_to_seq]}]
-        (if-not relay-atom
-          {:ok? false :error :relay-unavailable}
-          (let [r (reduce-relay-atom! relay-atom
-                                      {:type :relay-ack
-                                       :pubkey pubkey
-                                       :up-to-seq (long (or up-to-seq up_to_seq 0))
-                                       :now-ms now-ms})]
-            {:ok? (boolean (:ok? r true)) :data {:acked_seq (long (or up-to-seq up_to_seq 0))}})))
-
-      :datalog-query
-      (fn [p auth-ctx]
-        (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
-                        (when (or (:where p) (:subnet-id p)) p))
-              parsed (cap-dl/parse-datalog-rpc-query raw-q)
-              node-role (if (or (:validator-node rt)
-                                (= :validator (:role rt))
-                                (= :validator (get-in rt [:config :role])))
-                          :validator
-                          :relay)
-              def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
-              dl-atom (or (:datalog-conn-atom rt) (root-key-cursor :datalog-conn))
-              now-ms (long (or (:now-ms auth-ctx) (.now js/Date)))
-              gw-payment (let [pm (or (:payment p) (get p "payment") (:payment auth-ctx))]
-                           (when (map? pm) pm))
-              gw-atom (or (:service-gateway-atom rt) (get-in rt [:config :service-gateway-atom]))
-              gw-wal-fn (or (:service-gateway-wal-fn rt) (get-in rt [:config :service-gateway-wal-fn]))
-              cur-ep-gw (max (long (or cur-ep 0))
-                             (long (or (:epoch inst) (:finalized-epoch inst) 0)))
-              gw-adm (when (and gw-payment gw-atom)
-                       (let [norm-pm (service-gw/normalize-wire-payment gw-payment)
-                             ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
-                             svc-mode (get-in @gw-atom [:services service-gw/native-datalog-service-id :settlement-mode])
-                             ch-meta (service-gw/resolve-local-channel-meta
-                                      inst ch-id cur-ep-gw
-                                      {:sender (:sender auth-ctx)
-                                       :settlement-mode svc-mode
-                                       :require-explicit-holder? true})
-                             prior-spent (long (or (get-in @gw-atom [:channel-hwm ch-id :spent]) 0))
-                             rem-bal (max 0 (- (long (or (:channel-cap ch-meta) 0)) prior-spent))
-                             res-cell (volatile! nil)]
-                         (swap! gw-atom
-                                (fn [g]
-                                  (let [r (service-gw/admit-native-datalog-gateway-request
-                                           g {:sender (:sender auth-ctx)
-                                              :req-id (or (:req-id auth-ctx) (str "dl-" now-ms))
-                                              :payload (dissoc p :payment "payment")
-                                              :current-epoch cur-ep-gw
-                                              :now-ms now-ms
-                                              :channel-id ch-id
-                                              :channel-cap (:channel-cap ch-meta)
-                                              :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                              :faucet-dac? (:faucet-dac? ch-meta)
-                                              :payment norm-pm})]
-                                    (vreset! res-cell (assoc r :channel-meta ch-meta :remaining-balance rem-bal))
-                                    (:gateway r))))
-                         (let [ar @res-cell]
-                           (when (and (fn? gw-wal-fn) (seq (:effects ar)))
-                             (gw-wal-fn (:effects ar)))
-                           ar)))
-              gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
-              vchk (if gw-adm {:ok? gw-paid? :present? gw-paid? :balance (long (or (:remaining-balance gw-adm) 0))}
-                       (check-voucher :datalog-query auth-ctx))
-              paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
-              finish-gw! (fn [out-res]
-                           (if-not (and gw-paid? (:lease-id gw-adm))
-                             out-res
-                             (let [comp-cell (volatile! nil)
-                                   gw-sign-fn (or (:service-gateway-sign-fn rt)
-                                                  (get-in rt [:config :service-gateway-sign-fn]))
-                                   comp-now-ms (long (or (:complete-now-ms auth-ctx) (:now-ms auth-ctx) (.now js/Date)))]
-                               (swap! gw-atom
-                                      (fn [g]
-                                        (let [r (service-gw/complete-native-datalog-gateway-request
-                                                 g (cond-> {:lease-id (:lease-id gw-adm)
-                                                            :generation (:generation gw-adm)
-                                                            :ok? (true? (:ok? out-res))
-                                                            :result (:data out-res)
-                                                            :error (:error out-res)
-                                                            :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
-                                                            :now-ms comp-now-ms
-                                                            :current-epoch cur-ep-gw
-                                                            :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))}
-                                                     (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn)))]
-                                          (vreset! comp-cell r)
-                                          (:gateway r))))
-                               (let [cr @comp-cell]
-                                 (when (and (fn? gw-wal-fn) (seq (:effects cr)))
-                                   (gw-wal-fn (:effects cr)))
-                                 (if (:ok? out-res)
-                                   (if (:ok? cr)
-                                     (assoc out-res :settlement-receipt (:settlement-receipt cr))
-                                     ;; Nexus M1 / Lumen H1: fail closed on settlement failure (NEVER return unbilled data)
-                                     (cond-> {:ok? false :error (or (:error cr) :rpc-settlement-failed)}
-                                       (:diagnose cr) (assoc :diagnose (:diagnose cr))))
-                                   out-res)))))
-              trusted-ip (or (:trusted-socket-addr auth-ctx) (get-in rt [:config :trusted-socket-addr]))
-              hmac-salt (or (get-in rt [:config :hmac-salt])
-                            (:datalog-hmac-salt @def-atom)
-                            (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
-                              (swap! def-atom update :datalog-hmac-salt #(or % fresh))
-                              (:datalog-hmac-salt @def-atom)))]
-          (cond
-            (and gw-adm (:cached? gw-adm))
-            {:ok? true :data (:result gw-adm) :settlement-receipt (:settlement-receipt gw-adm)}
-
-            (and gw-adm (not (:ok? gw-adm)))
-            (cond-> {:ok? false :error (or (:error gw-adm) :rpc-payment-rejected)}
-              (:diagnose gw-adm) (assoc :diagnose (:diagnose gw-adm)))
-
-            (not (:ok? parsed))
-            (finish-gw! {:ok? false :error (:error parsed)})
-
-            :else
-            (let [q (:q parsed)
-                  map-q? (map? q)
-                  ri-src (when-not map-q?
-                           (let [base (or inst {})]
-                             (if (and (empty? (:pointers base))
-                                      (map? (get-in base [:data :pointers])))
-                               (assoc base :pointers (get-in base [:data :pointers]))
-                               base)))
-                  ri (when-not map-q? (read-index/ensure-read-index ri-src))
-                  datoms (if map-q?
-                           (vec (or (get-in rt [:config :mode-b-datoms])
-                                    (:mode-b-datoms inst)
-                                    (get-in inst [:data :mode-b-datoms])
-                                    []))
-                           (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
-                  scan-q (if map-q? q {:where []})
-                  proofs-by-cid (or (get-in rt [:config :mode-b-proofs-by-cid])
-                                    (:mode-b-proofs-by-cid inst)
-                                    (get-in inst [:data :mode-b-proofs-by-cid])
-                                    {})
-                  qc (or (get-in rt [:config :chain-state-qc])
-                         (:chain-state-qc inst)
-                         (get-in inst [:data :chain-state-qc]))
-                  srv-sub (or (get-in rt [:config :subnet-id]) sid-default "global")
-                  basis (assoc (or (get-in rt [:config :mode-b-basis])
-                                   (:mode-b-basis inst)
-                                   {:epoch cur-ep})
-                               :subnet-id srv-sub)
-                  cur-conn (let [v @dl-atom]
-                             (if (and (map? v) (map? (:datalog v)) (map? (:limits v)))
-                               v
-                               (cap-dl/init-datalog-conn {:limits (get-in rt [:config :datalog-limits])})))
-                  cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
-                  run-res (cap-dl/run-mode-b-server-query
-                           cur-conn cur-def
-                           {:node-role node-role
-                            :verified-sender (:sender auth-ctx)
-                            :trusted-socket-addr trusted-ip
-                            :query scan-q
-                            :datoms datoms
-                            :proofs-by-cid proofs-by-cid
-                            :basis basis
-                            :chain-state-qc qc
-                            :paid? paid?
-                            :voucher-balance (when paid? (long (or (:balance vchk) 0)))
-                            :now-ms now-ms
-                            :hmac-salt hmac-salt
-                            :limits (get-in rt [:config :datalog-limits])
-                            :ech-cost-opts (or (get-in rt [:config :datalog-ech-cost-opts])
-                                               (:datalog-ech-cost-opts rt))
-                            :require-paid? (boolean (or (get-in rt [:config :datalog-require-paid?])
-                                                        (:datalog-require-paid? rt)))})]
-              (reset! dl-atom (:conn-state run-res))
-              (swap! def-atom assoc :defense-state (:defense-state run-res))
-              (if-not (:ok? run-res)
-                (finish-gw! {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])})
-                (let [cres (when (and paid? (not gw-paid?) (pos? (long (or (:charged-ech run-res) 0))))
-                             (let [mev {:op :datalog-query
-                                        :sender (or (:sender auth-ctx) "anon")
-                                        :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
-                                        :bytes-count (long (or (:fuel-used run-res) 0))
-                                        :charge-ech (:charged-ech run-res)
-                                        :subnet (:subnet-id basis)
-                                        :voucher-balance (:balance vchk)
-                                        :voucher-present? (:present? vchk)
-                                        :voucher-verified? (:ok? vchk)}
-                                   cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
-                               (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))]
-                  (if (and (map? cres) (false? (:ok? cres)))
-                    (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                      (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                    (let [max-res (long (max 1 (or (get-in rt [:config :max-datalog-results]) (if paid? 4096 256))))]
-                      (if map-q?
-                        (let [d0 (:data run-res)
-                              rows (vec (or (:results d0) (:tuples d0) []))
-                              trunc? (> (count rows) max-res)
-                              capped (if trunc? (subvec rows 0 max-res) rows)
-                              d1 (cond-> (-> d0
-                                             (assoc-in [:basis :subnet-id] srv-sub)
-                                             (assoc :count (count capped)
-                                                    :total-count (count rows)
-                                                    :truncated? trunc?))
-                                   (contains? d0 :results) (assoc :results capped)
-                                   (contains? d0 :tuples) (assoc :tuples capped))]
-                          (finish-gw! {:ok? true :data d1}))
-                        (let [qres (try
-                                     (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
-                                     (catch :default e
-                                       (log-diagnostic! {:effect :diagnose
-                                                         :reason :datalog-query-eval-failed
-                                                         :detail (if e (.-message e) "unknown")})
-                                       {:ok? false :error :invalid-datalog-query}))]
-                          (if (:ok? qres)
-                            (let [all-rows (vec (:results qres))
-                                  trunc? (> (count all-rows) max-res)
-                                  rows (if trunc? (subvec all-rows 0 max-res) all-rows)
-                                  out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
-                              (finish-gw! {:ok? true :data {:results rows
-                                                            :count (count rows)
-                                                            :total-count (count all-rows)
-                                                            :truncated? trunc?
-                                                            :basis out-basis
-                                                            :fuel-used (:fuel-used run-res)
-                                                            :scanned (:scanned run-res)}}))
-                            (finish-gw! {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))))
-
-      :capability-invoke
-      (fn [{:keys [capability-id capability_id subnet-id subnet_id]}]
-        (let [cap-id (or capability-id capability_id)
-              sid (or subnet-id subnet_id sid-default)]
-          (if (or (nil? cap-id) (str/blank? (str cap-id)))
-            {:ok? false :error :missing-capability-id}
-            (let [ptr (get-in inst [:data :pointers [sid (str "capabilities/" cap-id)]])]
-              (if ptr
-                {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
-                {:ok? false :error :capability-not-found})))))}}))
+                           {:ok? false :error :unsupported-relay-op})))
+      :hmac-salt-fn (fn []
+                      (or (:hmac-salt base-cfg)
+                          (:datalog-hmac-salt @def-atom)
+                          (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
+                            (swap! def-atom update :datalog-hmac-salt #(or % fresh))
+                            (:datalog-hmac-salt @def-atom))))
+      :dl-run-fn (fn [dl-req _cfg]
+                   (let [cur-conn (let [v @dl-atom]
+                                    (if (and (map? v) (map? (:datalog v)) (map? (:limits v)))
+                                      v
+                                      (cap-dl/init-datalog-conn {:limits (:datalog-limits base-cfg)})))
+                         cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
+                         res (cap-dl/run-mode-b-server-query cur-conn cur-def dl-req)]
+                     (reset! dl-atom (:conn-state res))
+                     (swap! def-atom assoc :defense-state (:defense-state res))
+                     res))
+      :dl-query-fn (fn [db q paid?]
+                     (try
+                       (dq/q db q {:allow-partial? true :allow-full-scan? paid?})
+                       (catch :default e
+                         (log-diagnostic! {:effect :diagnose
+                                           :reason :datalog-query-eval-failed
+                                           :detail (if e (.-message e) "unknown")})
+                         {:ok? false :error :invalid-datalog-query})))
+      :capability-invoke-fn (fn [{:keys [capability-id capability_id subnet-id subnet_id]} inst sid-default]
+                              (let [cap-id (or capability-id capability_id)
+                                    sid (or subnet-id subnet_id sid-default)]
+                                (if (or (nil? cap-id) (str/blank? (str cap-id)))
+                                  {:ok? false :error :missing-capability-id}
+                                  (let [ptr (get-in inst [:data :pointers [sid (str "capabilities/" cap-id)]])]
+                                    (if ptr
+                                      {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
+                                      {:ok? false :error :capability-not-found})))))
+      :extra-ctx {:voucher-ledger-atom voucher-atom}})))
 
 (defn- resolve-faucet-validator-urls
   "Resolves upstream validator HTTPS URLs for standalone faucet epoch sync and Spend-DAC

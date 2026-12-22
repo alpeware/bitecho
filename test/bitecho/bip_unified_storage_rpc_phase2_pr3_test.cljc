@@ -233,10 +233,13 @@
 
 #?(:clj
    (deftest axiom-pr3-m2-l1-shell-wiring-audit-test
-     (testing "both JVM http.clj and Node.js full_node_main.cljs wire resolve-circle-signers-map and remaining-voucher-balance (zero raw :cap metering)"
+     (testing "both JVM http.clj and Node.js full_node_main.cljs delegate to server_ctx.cljc wiring resolve-circle-signers-map (zero raw :cap metering)"
        (let [http-src (slurp "src/bitecho/shell/http.clj")
-             node-src (slurp "src/bitecho/full_node_main.cljs")]
-         (is (.contains http-src "subnet/resolve-circle-signers-map"))
-         (is (.contains node-src "subnet/resolve-circle-signers-map"))
+             node-src (slurp "src/bitecho/full_node_main.cljs")
+             ctx-src (slurp "src/bitecho/rpc/server_ctx.cljc")]
+         (is (.contains http-src "rpc-server-ctx/build-server-rpc-ctx"))
+         (is (.contains node-src "rpc-server-ctx/build-server-rpc-ctx"))
+         (is (.contains ctx-src "subnet/resolve-circle-signers-map"))
          (is (not (.contains http-src "(get-in auth-ctx [:voucher :cap])")))
-         (is (not (.contains node-src "(get-in auth-ctx [:voucher :cap])")))))))
+         (is (not (.contains node-src "(get-in auth-ctx [:voucher :cap])")))
+         (is (not (.contains ctx-src "(get-in auth-ctx [:voucher :cap])")))))))
