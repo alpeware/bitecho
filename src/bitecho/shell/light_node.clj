@@ -12,6 +12,7 @@
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.transport-disco :as disco]
@@ -55,14 +56,16 @@
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.io BufferedReader ByteArrayOutputStream InputStreamReader PrintWriter RandomAccessFile]
            [java.lang ProcessHandle ProcessBuilder ProcessBuilder$Redirect]
-           [java.net InetSocketAddress StandardSocketOptions URI]
+           [java.net DatagramPacket DatagramSocket InetAddress InetSocketAddress StandardSocketOptions URI]
            [java.net.http HttpClient HttpClient$Redirect HttpClient$Version HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio ByteBuffer]
            [java.nio.channels DatagramChannel FileChannel]
            [java.nio.charset StandardCharsets]
            [java.nio.file FileAlreadyExistsException FileSystemLoopException Files LinkOption OpenOption StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute BasicFileAttributes PosixFilePermission PosixFilePermissions]
+           [java.security SecureRandom]
            [java.time Duration]
+           [java.util Arrays]
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
 
 (defn execute-structured-devops-plan!
@@ -3690,7 +3693,7 @@
                     (if (= true (deref connected-prom 3000 :timeout))
                       (do (ln-shared/register-p2p-peer-and-bind!
                            state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                           peer-send! peer-close! {} assigned-gen build-p2p-link-bind-envelope nil nil)
+                           peer-send! peer-close! {:transport (name transport)} assigned-gen build-p2p-link-bind-envelope nil nil)
                           true)
                       (do (try (api/close! client-node) (catch Throwable _ nil)) false)))
                   (catch Throwable _
@@ -3746,14 +3749,66 @@
         (when (and state-atom (:reason d))
           (swap! state-atom update-in [:diagnostics (:reason d)] (fnil inc 0)))))))
 
+(defn sanitize-p2p-diagnostic-info
+  "Pure Wave 14A sanitizer ensuring zero raw IPv4/IPv6 addresses enter JVM P2P/STUN diagnostics."
+  [info]
+  (let [redact-str (fn [s]
+                     (-> (str s)
+                         (str/replace #"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b" "[redacted-ip]")
+                         (str/replace #"\[[0-9a-fA-F:]{2,}\](?::\d{1,5})?" "[redacted-ip]")
+                         (str/replace #"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b" "[redacted-ip]")))]
+    (if-not (map? info)
+      {}
+      (reduce-kv
+       (fn [acc k v]
+         (if (contains? #{:host :ip :address :remote-ip :transport-ip :srflx-ip :lan-ip} k)
+           acc
+           (assoc acc k (if (string? v) (redact-str v) v))))
+       {}
+       info))))
+
+(defn resolve-p2p-ingress-ports
+  "Pure Wave 14A port resolver (`GAP-JVM-P2P-UDP-ICE-LITE-PARITY`):
+   Decouples `:p2p-udp-port` from `:ingress-tcp-port` (falling back to valid TCP port ONLY when
+   `:p2p-udp-port` is nil), validates `[0..65535]`, and prevents collisions with `:reserved-udp-ports`
+   / `:mesh-udp-port`. Returns `{:tcp-port int :udp-port int :diagnostics [...]}`."
+  [opts]
+  (let [raw-tcp (:ingress-tcp-port opts)
+        raw-udp (:p2p-udp-port opts)
+        reserved (into #{}
+                       (filter #(and (integer? %) (pos? (long %))))
+                       (concat (or (:reserved-udp-ports opts) [])
+                               (when (some? (:mesh-udp-port opts)) [(:mesh-udp-port opts)])))
+        [tcp-port tcp-diags]
+        (cond
+          (nil? raw-tcp) [0 []]
+          (and (integer? raw-tcp) (<= 0 (long raw-tcp) 65535)) [(int raw-tcp) []]
+          :else [0 [{:effect :diagnose :reason :tcp-port-invalid :port raw-tcp}]])
+        effective-raw-udp (if (some? raw-udp) raw-udp tcp-port)
+        [udp-port udp-diags]
+        (cond
+          (nil? effective-raw-udp) [0 []]
+          (not (and (integer? effective-raw-udp) (<= 0 (long effective-raw-udp) 65535)))
+          [0 [{:effect :diagnose :reason :udp-port-invalid :port effective-raw-udp}]]
+          (and (pos? (long effective-raw-udp)) (contains? reserved (int effective-raw-udp)))
+          [0 [{:effect :diagnose :reason :udp-port-collision :port (int effective-raw-udp)}]]
+          :else [(int effective-raw-udp) []])]
+    {:tcp-port tcp-port
+     :udp-port udp-port
+     :diagnostics (into tcp-diags udp-diags)}))
+
 (defn start-ingress-tcp-listener!
-  "Starts a passive RFC 4571 DTLS-over-TCP DataChannel ingress listener on `:ingress-tcp-port`,
+  "Starts passive RFC 4571 DTLS-over-TCP and/or decoupled UDP ICE-lite DataChannel ingress
+   listeners on `:ingress-tcp-port` and `:p2p-udp-port` (`Wave 14A` parity with Node.js),
    delegating peer connection lifecycle to `ln-shared/make-ingress-on-connection-fn`."
   [identity opts]
-  (let [port (int (or (:ingress-tcp-port opts) 0))]
-    (when (pos? port)
-      (let [{:keys [state-atom p2p-peers-atom]} opts
-            ingress-peers-atom (or (:ingress-peers-atom opts) (atom {}))
+  (let [{:keys [state-atom p2p-peers-atom]} opts
+        {:keys [tcp-port udp-port diagnostics]} (resolve-p2p-ingress-ports opts)]
+    (doseq [d diagnostics]
+      (when (and state-atom (:reason d))
+        (record-conn-diagnostic! state-atom (:reason d) (sanitize-p2p-diagnostic-info (dissoc d :effect :reason)))))
+    (when (or (pos? tcp-port) (pos? udp-port))
+      (let [ingress-peers-atom (or (:ingress-peers-atom opts) (atom {}))
             peer-ice-pwds (or (:peer-ice-pwds opts) (atom {:order []}))
             on-conn-fn
             (ln-shared/make-ingress-on-connection-fn
@@ -3782,23 +3837,78 @@
               :dial-p2p-peer! dial-p2p-peer!
               :send-routed-envelopes! send-routed-envelopes!
               :connection-live? connection-live?})
-            listen-opts {:port port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
-            listener (api/listen-tcp! listen-opts {:on-connection on-conn-fn})
-            udp-listener (try
-                           (let [ul (api/listen! listen-opts {:on-connection on-conn-fn})]
-                             (configure-udp-receive-buffer! ul)
-                             ul)
-                           (catch Exception e
-                             (when state-atom
-                               (record-conn-diagnostic! state-atom :udp-listen-failed {:port port :error (or (.getMessage e) (str e))}))
-                             nil))]
+            tcp-listen-opts {:port tcp-port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
+            udp-listen-opts {:port udp-port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
+            listener (when (pos? tcp-port)
+                       (api/listen-tcp! tcp-listen-opts {:on-connection on-conn-fn}))
+            udp-listener (when (pos? udp-port)
+                           (try
+                             (let [ul (api/listen! udp-listen-opts {:on-connection on-conn-fn})]
+                               (configure-udp-receive-buffer! ul)
+                               ul)
+                             (catch Exception e
+                               (when state-atom
+                                 (record-conn-diagnostic! state-atom :udp-listen-failed
+                                                          (sanitize-p2p-diagnostic-info {:port udp-port :error (or (.getMessage e) (str e))})))
+                               nil)))]
         {:listener listener
          :udp-listener udp-listener
+         :tcp-port tcp-port
+         :udp-port udp-port
          :ingress-peers-atom ingress-peers-atom
          :p2p-peers-atom p2p-peers-atom
          :stop! (fn []
-                  (try (api/close! listener) (catch Exception _ nil))
+                  (when listener (try (api/close! listener) (catch Exception _ nil)))
                   (when udp-listener (try (api/close! udp-listener) (catch Exception _ nil))))}))))
+
+(defn probe-stun-srflx!
+  "Probes Bitecho bootstrap STUN servers (`[{:host :port}]`) over UDP with an RFC 5389
+   Binding Request to discover a server-reflexive (`srflx`) UDP address (`Wave 14A` parity
+   with Node.js). Always closes sockets, fails closed with counted `:stun-gather-failed`
+   diagnostic (zero raw IPs), and invokes optional `cb`."
+  ([stun-servers opts]
+   (probe-stun-srflx! stun-servers opts nil))
+  ([stun-servers opts cb]
+   (let [servers (vec (or stun-servers []))
+         timeout-ms (int (max 50 (long (or (:timeout-ms opts) 1500))))
+         state-atom (:state-atom opts)
+         finish! (fn [res]
+                   (when cb (cb res))
+                   res)]
+     (if (empty? servers)
+       (finish! {:ok? false :error :no-stun-servers})
+       (let [rng (SecureRandom.)
+             result (loop [idx 0]
+                      (if (>= idx (count servers))
+                        (do
+                          (when state-atom
+                            (record-conn-diagnostic! state-atom :stun-gather-failed
+                                                     (sanitize-p2p-diagnostic-info {:servers (count servers)})))
+                          {:ok? false :error :stun-gather-failed})
+                        (let [{:keys [host port]} (nth servers idx)
+                              probe-res (try
+                                          (let [tx-id (byte-array 12)
+                                                _ (.nextBytes rng tx-id)
+                                                req-bytes ^bytes (stun-proto/encode-binding-request tx-id)]
+                                            (with-open [sock (DatagramSocket.)]
+                                              (.setSoTimeout sock timeout-ms)
+                                              (let [addr (InetAddress/getByName (str host))
+                                                    send-pkt (DatagramPacket. req-bytes (alength req-bytes) addr (int port))
+                                                    recv-buf (byte-array 512)
+                                                    recv-pkt (DatagramPacket. recv-buf (alength recv-buf))]
+                                                (.send sock send-pkt)
+                                                (.receive sock recv-pkt)
+                                                (let [resp-bytes (Arrays/copyOf (.getData recv-pkt) (.getLength recv-pkt))
+                                                      dec-res (stun-proto/decode-binding-response resp-bytes tx-id)]
+                                                  (if (:ok? dec-res)
+                                                    (assoc dec-res :server {:port (int port)})
+                                                    {:ok? false :error (or (:error dec-res) :stun-invalid-response)})))))
+                                          (catch Exception _
+                                            {:ok? false :error :stun-timeout}))]
+                          (if (:ok? probe-res)
+                            probe-res
+                            (recur (inc idx))))))]
+         (finish! result))))))
 
 (defn- maybe-wait-open!
   [resp sid wait-ms state-atom conn-opts relay-url emit!]
@@ -5679,7 +5789,11 @@
                             clojure.core/identity))
             mdns-host (mdns/generate-mdns-hostname)
             lan-ip (detect-lan-ipv4)
-            default-cands (light-rt/build-default-p2p-candidates mdns-host lan-ip (:ingress-tcp-port opts))
+            {:keys [tcp-port udp-port]} (resolve-p2p-ingress-ports opts)
+            stun-servers (or (stun-proto/parse-stun-server-list (:stun-servers opts))
+                             (stun-proto/extract-bootstrap-stun-servers bootstrap))
+            default-cands (stun-proto/build-light-node-p2p-candidates
+                           {:mdns-host mdns-host :lan-ip lan-ip :udp-port udp-port :tcp-port tcp-port})
             sync-interval-ms (max 1000 (long (or (:sync-interval-ms opts) sync-core/default-sync-interval-ms)))
             sync-atom (atom (sync-core/init-sync-state {:interval-ms sync-interval-ms
                                                         :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
@@ -5743,6 +5857,21 @@
                  :cmd-lock serve-cmd-lock :serve-cmd-lock serve-cmd-lock :daemon-running? daemon-running?}
             start-daemon-thread! (fn [tname f]
                                    (doto (Thread. ^Runnable f) (.setDaemon true) (.setName tname) (.start)))
+            _ (when (and (pos? udp-port) (seq stun-servers))
+                (start-daemon-thread!
+                 "bitecho-light-node-stun-probe"
+                 (fn []
+                   (probe-stun-srflx!
+                    stun-servers {:state-atom state-atom :timeout-ms 1500}
+                    (fn [res]
+                      (when (:ok? res)
+                        (let [srflx-ip (:ip res)
+                              srflx-port (or (:port res) udp-port)]
+                          (swap! state-atom assoc
+                                 :srflx-address (str srflx-ip ":" srflx-port)
+                                 :default-p2p-candidates (stun-proto/build-light-node-p2p-candidates
+                                                          {:mdns-host mdns-host :lan-ip lan-ip :udp-port udp-port
+                                                           :srflx-ip srflx-ip :srflx-port srflx-port :tcp-port tcp-port})))))))))
             _ (when (boolean (:auto-sync? opts true))
                 (start-daemon-thread!
                  "bitecho-light-node-auto-sync"

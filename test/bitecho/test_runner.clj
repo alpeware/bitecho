@@ -266,6 +266,7 @@
             [bitecho.wave13a-browser-disconnect-and-backoff-test]
             [bitecho.wave13b-dtls-flood-defense-test]
             [bitecho.wave13c-hardening-and-inventory-test]
+            [bitecho.wave14a-jvm-p2p-udp-ice-lite-parity-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]
