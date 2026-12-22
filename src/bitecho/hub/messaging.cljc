@@ -580,17 +580,36 @@
                               (if (nil? c) false (boolean c)))
                  transport (or (get cmd-map "transport") (:transport cmd-map))
                  error (or (get cmd-map "error") (:error cmd-map))
+                 raw-gen (or (get cmd-map "generation") (:generation cmd-map))
+                 ev-gen (when (some? raw-gen) (common/parse-long-safe raw-gen nil))
+                 cur-gen (long (or (get-in session [:p2p :generation]) 0))
+                 stale? (and (some? ev-gen) (pos? cur-gen) (< (long ev-gen) cur-gen))
                  pname (pubkey->petname state (:peer session))]
-             (if connected?
-               (let [eff-transport (str (or transport
+             (cond
+               stale?
+               (let [cur-p2p (get session :p2p {})]
+                 {:state (common/bump-diag state :ignored-stale)
+                  :response {"ok" true
+                             "session_id" session-id
+                             "ignored_stale" true
+                             "connected" (boolean (:connected? cur-p2p))
+                             "phase" (name (or (:phase cur-p2p) :closed))}
+                  :net-envelopes []
+                  :stdout-events []})
+
+               connected?
+               (let [eff-gen (if (some? ev-gen) (max (long ev-gen) cur-gen) cur-gen)
+                     eff-transport (str (or transport
                                             (get-in session [:p2p :remote-transport])
                                             (get-in session [:p2p :local-transport])
                                             "udp"))
-                     p2p-entry (merge (get session :p2p {})
-                                      {:phase :open
-                                       :connected? true
-                                       :zero-burn? true
-                                       :transport eff-transport})
+                     p2p-entry (cond-> (merge (get session :p2p {})
+                                              {:phase :open
+                                               :connected? true
+                                               :force-redial? false
+                                               :zero-burn? true
+                                               :transport eff-transport})
+                                 (pos? eff-gen) (assoc :generation eff-gen))
                      p2p-meta (merge (get session :p2p-meta {})
                                      {:reconnect-needed? false
                                       :reconnect-attempts 0
@@ -619,11 +638,16 @@
                              "phase" "open"}
                   :net-envelopes (:net-envelopes retrans)
                   :stdout-events [evt]})
-               (let [auto-relay? (not= false (:auto-relay-fallback? state))
+
+               :else
+               (let [eff-gen (if (some? ev-gen) (max (long ev-gen) cur-gen) cur-gen)
+                     auto-relay? (not= false (:auto-relay-fallback? state))
                      p2p-entry (cond-> (merge (get session :p2p {})
                                               {:phase :closed
                                                :connected? false
+                                               :force-redial? false
                                                :zero-burn? false})
+                                 (pos? eff-gen) (assoc :generation eff-gen)
                                  error (assoc :last-error error)
                                  auto-relay? (assoc :relay-fallback? true))
                      p2p-meta (merge (get session :p2p-meta {})
@@ -639,12 +663,17 @@
                                   "peer" (:peer session)
                                   "reason" (or error "closed")}
                            auto-relay? (assoc "relay_fallback" true)
-                           pname (assoc "peer_petname" pname))]
+                           pname (assoc "peer_petname" pname))
+                     close-peer (cond-> {:peer (normalize-pubkey-hex (:peer session))
+                                         :session-id session-id
+                                         :reason (or error "closed")}
+                                  (pos? eff-gen) (assoc :generation eff-gen))]
                  {:state new-state
                   :response {"ok" true
                              "session_id" session-id
                              "connected" false
                              "phase" "closed"}
+                  :p2p-close-peer close-peer
                   :net-envelopes []
                   :stdout-events [evt]})))))))))
 
@@ -1528,9 +1557,9 @@
                        :stdout-events [diag-evt]})
                     (let [norm-sender (normalize-pubkey-hex (:sender msg))
                           force-redial? (true? (get-in session [:p2p :force-redial?]))
-                          already-connected? (and (not force-redial?)
-                                                  (or (true? (get-in session [:p2p :connected?]))
-                                                      (= :open (get-in session [:p2p :phase]))))
+                          already-open? (or (true? (get-in session [:p2p :connected?]))
+                                            (= :open (get-in session [:p2p :phase])))
+                          already-connected? (and (not force-redial?) already-open?)
                           local-cands-set (set (concat (get-in session [:p2p :local-candidates])
                                                        (get-in session [:p2p-meta :local-candidates])
                                                        (get-in session [:p2p-meta :preferred-candidates])))
@@ -1551,6 +1580,8 @@
                         (let [p2p-entry (assoc p2p-base
                                                :phase :open
                                                :connected? true
+                                               :force-redial? false
+                                               :zero-burn? true
                                                :remote-candidates (vec candidates)
                                                :remote-transport transport
                                                :remote-ice-ufrag ice-ufrag
@@ -1597,6 +1628,29 @@
                            :net-envelopes []
                            :stdout-events [evt]
                            :p2p-dial p2p-dial})
+
+                        already-open?
+                        (let [p2p-entry (assoc p2p-base
+                                               :phase :open
+                                               :connected? true
+                                               :force-redial? false
+                                               :zero-burn? true
+                                               :remote-candidates (vec candidates)
+                                               :remote-transport transport
+                                               :remote-ice-ufrag ice-ufrag
+                                               :remote-ice-pwd ice-pwd
+                                               :remote-fingerprint fp
+                                               :remote-answer-seq signal-seq
+                                               :updated-epoch (long (or (:epoch state) 0)))
+                              new-state (-> state
+                                            (assoc-in [:sessions sid :p2p] p2p-entry)
+                                            (assoc-in [:sessions sid :p2p-meta :remote-answer-seq] signal-seq)
+                                            (common/bump-diag :p2p-answer-preserved-open)
+                                            (common/bump-diag :p2p-signal-deduped))]
+                          {:state new-state
+                           :net-envelopes []
+                           :stdout-events []
+                           :p2p-dial nil})
 
                         has-local-candidates?
                         (let [p2p-entry (merge p2p-base

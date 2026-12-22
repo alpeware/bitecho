@@ -24,6 +24,7 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.statusz-dashboard :as statusz-dashboard]
             [bitecho.index.tracker :as tracker]
@@ -835,8 +836,7 @@
                                             :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
                                             :registry/reaper {:on-close true :on-overwrite true}
                                             :registry/destroy! (fn [entry]
-                                                                 (when-let [^js ch (:channel entry)]
-                                                                   (try (.close ch) (catch :default _ nil))))}
+                                                                 (browser/close-p2p-channel-and-transport! entry))}
                                            {:registry/name :shell/active-channels
                                             :registry/bound {:max-entries 32 :max-bytes nil :eviction :reconnect-reset}
                                             :registry/reaper {:on-reconnect true}
@@ -1898,6 +1898,40 @@
     (let [mesh-res (send-to-all-channels! node-atom env)]
       (assoc mesh-res :p2p-direct? false :p2p-peers-targeted 0))))
 
+(defn- close-browser-p2p-peer!
+  "Generation & session-id guarded browser P2P teardown (`Wave 12A` / Axiom M1 & L1).
+   Closes BOTH DataChannel and RTCPeerConnection (DTLS `close_notify`) idempotently,
+   counting `:p2p-peer-closed`, `:p2p-transport-close-failed`, or `:p2p-close-peer-stale-ignored`."
+  [node-atom close-info]
+  (when (and node-atom @node-atom (map? close-info))
+    (let [pk (when-let [raw-pk (or (:peer-pk close-info) (:peer close-info))]
+               (light-core/normalize-pubkey-hex raw-pk))
+          entry (when pk (get-in @node-atom [:p2p-channels pk]))
+          decision (ln-shared/decide-p2p-peer-close entry close-info)]
+      (case (:action decision)
+        :close
+        (let [close-res (browser/close-p2p-channel-and-transport! entry)]
+          (swap! node-atom
+                 (fn [curr]
+                   (-> curr
+                       (update :p2p-channels dissoc pk)
+                       (update :light-state
+                               (fn [ls]
+                                 (cond-> (hub-common/bump-diag ls :p2p-peer-closed)
+                                   (:error close-res) (hub-common/bump-diag :p2p-transport-close-failed)))))))
+          close-res)
+
+        :ignore-stale
+        (do
+          (swap! node-atom update :light-state
+                 (fn [ls]
+                   (-> ls
+                       (hub-common/bump-diag :p2p-close-peer-stale-ignored)
+                       (hub-common/bump-diag :ignored-stale))))
+          decision)
+
+        decision))))
+
 (defn- apply-p2p-liveness-event!
   "BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Drives pure single-authority `browser/transition-p2p-liveness`
    on `node-atom` and executes resulting `:close-p2p-peer`, `:downgrade-to-mesh`, and `:diagnose` effects."
@@ -1908,15 +1942,13 @@
       (doseq [eff effs]
         (case (:effect eff)
           :close-p2p-peer
-          (let [pk (:peer-pk eff)
-                entry (get-in @node-atom [:p2p-channels pk])]
-            (when-let [^js ch (:channel entry)]
-              (try (.close ch) (catch :default _ nil)))
-            (swap! node-atom update :p2p-channels dissoc pk))
+          (close-browser-p2p-peer! node-atom eff)
 
           :downgrade-to-mesh
           (when-let [sid (:session-id eff)]
-            (set-p2p-channel-state node-atom sid false {:error (or (:reason eff) "p2p-failover")}))
+            (set-p2p-channel-state node-atom sid false
+                                   (cond-> {:error (or (:reason eff) "p2p-failover")}
+                                     (some? (:generation eff)) (assoc :generation (:generation eff)))))
 
           :diagnose
           (let [reason (or (:reason eff) :p2p-liveness-diagnose)]
@@ -1969,13 +2001,14 @@
                         :answer-sdp answer-sdp
                         :channel-label "bitecho-p2p"
                         :on-open
-                        (fn [{:keys [channel]}]
+                        (fn [{:keys [channel transport]}]
                           (let [st-snap @node-atom
                                 my-gen (browser/next-p2p-peer-generation
                                         (:p2p-channels st-snap)
                                         (:p2p-liveness st-snap)
                                         peer-pk)
                                 new-entry {:channel channel
+                                           :transport transport
                                            :conn-atom p2p-conn-atom
                                            :session-id sid
                                            :generation my-gen}
@@ -1995,32 +2028,33 @@
                             (doseq [eff @effs-box]
                               (case (:effect eff)
                                 :close-peer
-                                (when-let [^js old-ch (get-in eff [:entry :channel])]
-                                  (try (.close old-ch) (catch :default _ nil)))
+                                (let [cr (browser/close-p2p-channel-and-transport! (:entry eff))]
+                                  (when (:error cr)
+                                    (swap! node-atom update :light-state hub-common/bump-diag :p2p-transport-close-failed)))
                                 :diagnose
-                                (swap! node-atom update-in [:light-state :diagnostics (:reason eff)] (fnil inc 0))
+                                (swap! node-atom update :light-state hub-common/bump-diag (:reason eff))
                                 nil))
                             (try
                               (.addEventListener channel "close"
                                                  (fn [_]
                                                    (let [cur-gen (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 0))]
                                                      (if (and (pos? cur-gen) (< my-gen cur-gen))
-                                                       (swap! node-atom update-in [:light-state :diagnostics :ignored-stale] (fnil inc 0))
+                                                       (swap! node-atom update :light-state hub-common/bump-diag :ignored-stale)
                                                        (do
-                                                         (swap! node-atom update :p2p-channels dissoc peer-pk)
-                                                         (set-p2p-channel-state node-atom sid false {:error "channel-closed"}))))))
-                              (catch :default _ nil)))
-                          (let [local-pub (get-in @node-atom [:light-state :pubkey])
-                                local-priv (get-in @node-atom [:keypair :private-key])
-                                bind-env (build-p2p-link-bind-envelope local-pub local-priv sid)
-                                wire-bytes (fressian/encode-wire bind-env)]
-                            (try (.send channel wire-bytes) (catch :default _ nil)))
-                          (apply-p2p-liveness-event! node-atom {:type :p2p-open
-                                                                :peer-pk peer-pk
-                                                                :session-id sid
-                                                                :generation (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 1))
-                                                                :now-ms (.now js/Date)})
-                          (set-p2p-channel-state node-atom sid true {:transport tr-name}))
+                                                         (close-browser-p2p-peer! node-atom {:peer-pk peer-pk :session-id sid :generation my-gen})
+                                                         (set-p2p-channel-state node-atom sid false {:error "channel-closed" :generation my-gen}))))))
+                              (catch :default _ nil))
+                            (let [local-pub (get-in @node-atom [:light-state :pubkey])
+                                  local-priv (get-in @node-atom [:keypair :private-key])
+                                  bind-env (build-p2p-link-bind-envelope local-pub local-priv sid)
+                                  wire-bytes (fressian/encode-wire bind-env)]
+                              (try (.send channel wire-bytes) (catch :default _ nil)))
+                            (apply-p2p-liveness-event! node-atom {:type :p2p-open
+                                                                  :peer-pk peer-pk
+                                                                  :session-id sid
+                                                                  :generation my-gen
+                                                                  :now-ms (.now js/Date)})
+                            (set-p2p-channel-state node-atom sid true {:transport tr-name :generation my-gen})))
                         :on-deliver-message
                         (fn [env]
                           (apply-p2p-liveness-event! node-atom {:type :p2p-rx
@@ -3784,11 +3818,13 @@
              opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
              transport (:transport opts-map)
              err-val (or (:error opts-map) (:reason opts-map))
+             gen-val (:generation opts-map)
              cmd-map (cond-> {"cmd" "p2p-channel-state"
                               "session_id" (str session-id)
                               "connected" (boolean connected?)}
                        transport (assoc "transport" (str transport))
-                       err-val (assoc "error" (str err-val)))
+                       err-val (assoc "error" (str err-val))
+                       (some? gen-val) (assoc "generation" (long gen-val)))
              cmd-res (light-core/handle-command (:light-state node) cmd-map privkey)
              new-st (:state cmd-res)
              resp (:response cmd-res)
@@ -3797,6 +3833,8 @@
                      (-> curr
                          (assoc :light-state new-st)
                          (assoc :sessions (:sessions new-st)))))
+         (when-let [close-info (:p2p-close-peer cmd-res)]
+           (close-browser-p2p-peer! na close-info))
          (browser/persist-state! (browser/sanitize-state-for-persistence @na))
          (notify-ui-listeners!)
          (clj->js (cond-> {:ok cmd-ok?

@@ -20,6 +20,7 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
@@ -37,6 +38,7 @@
             [clojure.string :as str]))
 
 (declare emit-legacy-artifact-rep-envelopes?)
+(declare close-p2p-peer-entry!)
 
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
@@ -569,6 +571,8 @@
                                               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info))
                                             (when-let [dial-info (:p2p-dial res)]
                                               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info)))
+                                          (when-let [close-info (:p2p-close-peer res)]
+                                            (close-p2p-peer-entry! state-atom p2p-peers-atom ingress-peers-atom close-info))
                                           (let [finish-resp!
                                                 (fn [resp]
                                                   (if (and (contains? #{"offer" "connect" "rendezvous-offer"} verb) (pos? wait-ms))
@@ -927,6 +931,73 @@
 ;; 4. Shared P2P Dial & Channel Lifecycle Helpers (`dial-p2p-peer!`)
 ;; =============================================================================
 
+(defn decide-p2p-peer-close
+  "Pure Rule 4/5 decision helper (`Wave 12A` / Axiom M1 + Lumen L-note):
+   Determines whether a delayed `:p2p-close-peer` effect (`{:peer :session-id :generation}`)
+   matches the currently active peer handle `entry` or is stale and must be ignored.
+   Returns `{:action (:close | :ignore-stale | :missing) :reason <kw-or-nil>}`."
+  [entry close-info]
+  (if-not (map? entry)
+    {:action :missing}
+    (let [entry-sid (:session-id entry)
+          close-sid (:session-id close-info)
+          entry-gen (long (or (:generation entry) 0))
+          raw-close-gen (:generation close-info)
+          close-gen (when (some? raw-close-gen) (long raw-close-gen))]
+      (cond
+        (and (string? entry-sid) (not (str/blank? entry-sid))
+             (string? close-sid) (not (str/blank? close-sid))
+             (not= entry-sid close-sid))
+        {:action :ignore-stale :reason :session-id-mismatch}
+
+        (and (pos? entry-gen) (some? close-gen) (< close-gen entry-gen))
+        {:action :ignore-stale :reason :stale-generation}
+
+        :else
+        {:action :close}))))
+
+(defn close-p2p-peer-entry!
+  "Boundary-shell executor (`Wave 12A` / Rule 4 & Rule 5):
+   Applies `decide-p2p-peer-close` to `p2p-peers-atom` (and invokes `:close-fn`, which closes
+   the underlying peer connection and cleans up `ingress-peers-atom`) ONLY when session-id and
+   generation match. Counts `:p2p-peer-closed` or `:p2p-close-peer-stale-ignored` + `:ignored-stale`."
+  [state-atom p2p-peers-atom _ingress-peers-atom close-info]
+  (let [peer-pk (when (and (map? close-info) (:peer close-info))
+                  (light-core/normalize-pubkey-hex (:peer close-info)))
+        entry (when (and p2p-peers-atom peer-pk)
+                (get @p2p-peers-atom peer-pk))
+        decision (decide-p2p-peer-close entry close-info)]
+    (case (:action decision)
+      :close
+      (do
+        (when (and p2p-peers-atom peer-pk)
+          (swap! p2p-peers-atom dissoc peer-pk))
+        (let [close-err (when-let [cf (:close-fn entry)]
+                          (try
+                            (cf)
+                            nil
+                            (catch #?(:clj Throwable :cljs :default) ex
+                              (or (ex-message ex) (str ex)))))]
+          (when state-atom
+            (swap! state-atom
+                   (fn [st]
+                     (cond-> (hub-common/bump-diag st :p2p-peer-closed)
+                       close-err (hub-common/bump-diag :p2p-transport-close-failed)))))
+          (cond-> decision
+            close-err (assoc :error close-err))))
+
+      :ignore-stale
+      (do
+        (when state-atom
+          (swap! state-atom
+                 (fn [st]
+                   (-> st
+                       (hub-common/bump-diag :p2p-close-peer-stale-ignored)
+                       (hub-common/bump-diag :ignored-stale)))))
+        decision)
+
+      decision)))
+
 (defn emit-p2p-channel-state!
   "Applies a `p2p-channel-state` command to `state-atom`, persists if `save-state!`
    and `state-file` are provided, and emits stdout events."
@@ -973,7 +1044,9 @@
             (when p2p-peers-atom
               (swap! p2p-peers-atom dissoc peer-pk))
             (emit-p2p-channel-state! state-atom privkey-bytes emit-event!
-                                     sid false {:error "channel-closed"} state-file save-state!)))))))
+                                     sid false (cond-> {:error "channel-closed"}
+                                                 (and my-gen (pos? (long my-gen))) (assoc :generation (long my-gen)))
+                                     state-file save-state!)))))))
 
 (defn register-p2p-peer-and-bind!
   "Registers a newly connected P2P peer leg in `p2p-peers-atom`, sends the signed
@@ -994,7 +1067,9 @@
     (when build-bind-env
       (peer-send! (build-bind-env local-pub privkey-bytes sid)))
     (emit-p2p-channel-state! state-atom privkey-bytes emit-event!
-                             sid true (when eff-tr {:transport eff-tr}) state-file save-state!)
+                             sid true (cond-> {:generation my-gen}
+                                        eff-tr (assoc :transport eff-tr))
+                             state-file save-state!)
     my-gen))
 
 (defn dial-p2p-peer!
@@ -3520,7 +3595,10 @@
                                         (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer))
                                         (when (and state-atom sid (get-in @state-atom [:sessions sid]))
                                           (emit-p2p-channel-state!
-                                           state-atom (:privkey-bytes identity) event-out sid false {:error "channel-closed"} nil nil))))))))))
+                                           state-atom (:privkey-bytes identity) event-out sid false
+                                           (cond-> {:error "channel-closed"}
+                                             (and my-gen (pos? (long my-gen))) (assoc :generation (long my-gen)))
+                                           nil nil))))))))))
             peer-close! (fn []
                           (try
                             (when-let [close-extra! (:close-peer-extra! io)] (close-extra! peer-node))
@@ -3562,7 +3640,7 @@
                              p2p-peers-atom norm-sender
                              {:send-fn peer-send! :close-fn peer-close! :session-id sid :generation my-gen}
                              state-root/default-max-p2p-peers :shell/p2p-peers state-atom))
-                          (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {} nil nil))
+                          (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {:generation my-gen} nil nil))
                         (when state-atom
                           (swap! state-atom update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0)))))
 

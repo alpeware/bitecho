@@ -355,12 +355,13 @@
 
 (defn build-p2p-channel-state-cmd
   "Builds the canonical `p2p-channel-state` command map for `light-core/handle-command`."
-  [sid connected? {:keys [transport error]}]
+  [sid connected? {:keys [transport error generation]}]
   (cond-> {"cmd" "p2p-channel-state"
            "session_id" sid
            "connected" (boolean connected?)}
     transport (assoc "transport" (if (keyword? transport) (name transport) (str transport)))
-    error (assoc "error" (if (keyword? error) (name error) (str error)))))
+    error (assoc "error" (if (keyword? error) (name error) (str error)))
+    (some? generation) (assoc "generation" (long generation))))
 
 (defn plan-net-envelope-route
   "Pure envelope routing planner shared by `route-net-envelope!` across shells.

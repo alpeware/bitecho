@@ -3292,6 +3292,66 @@
                              :hybrid-principal-id hyb-pid
                              :guidance "Derived :live-mldsa65 key diverges from rotated [:light-state :principal-id]; unlock with original WebAuthn PRF tap or re-run rotatePrincipal."}})))))))))
 
+(defn close-p2p-channel-and-transport!
+  "Idempotent browser P2P teardown helper (`Wave 12A` / Axiom L1, Rules 4 & 5):
+   Closes BOTH the `RTCDataChannel` (`dc.close()`) AND the underlying `RTCPeerConnection`
+   (`pc.close()`, emitting DTLS `close_notify` so remote Node/JVM peers never stay stuck on
+   a half-closed `state=closing` SCTP stream).
+   Supports both real JS handles (`:channel`, `:transport`) and test doubles
+   (`:channel-close!`, `:transport-close!`). Never swallows errors silently."
+  [entry]
+  (if-not (map? entry)
+    {:dc-closed? false :pc-closed? false :already-closed? false :error nil}
+    (let [closed-a (:closed-atom entry)
+          already-closed? (cond
+                            (some? closed-a)
+                            (not (compare-and-set! closed-a false true))
+
+                            #?@(:cljs
+                                [(and (some? (:channel entry))
+                                      (true? (aget (:channel entry) "__bitechoP2pClosed")))
+                                 true
+                                 (and (some? (:transport entry))
+                                      (true? (aget (:transport entry) "__bitechoP2pClosed")))
+                                 true])
+
+                            :else false)]
+      (if already-closed?
+        {:dc-closed? false :pc-closed? false :already-closed? true :error nil}
+        (let [_ #?(:cljs (do
+                           (when-let [ch (:channel entry)]
+                             (try (aset ch "__bitechoP2pClosed" true) (catch :default _ nil)))
+                           (when-let [pc (:transport entry)]
+                             (try (aset pc "__bitechoP2pClosed" true) (catch :default _ nil))))
+                   :clj nil)
+              dc-res (let [dc-fn (or (:channel-close! entry)
+                                     #?(:cljs (when-let [^js ch (:channel entry)]
+                                                (fn [] (.close ch)))
+                                        :clj nil))]
+                       (if-not dc-fn
+                         {:ok? false :err nil}
+                         (try
+                           (dc-fn)
+                           {:ok? true :err nil}
+                           (catch #?(:clj Throwable :cljs :default) ex
+                             {:ok? false :err (str "dc-close:" (or (ex-message ex) (str ex)))}))))
+              pc-res (let [pc-fn (or (:transport-close! entry)
+                                     #?(:cljs (when-let [^js pc (:transport entry)]
+                                                (fn [] (.close pc)))
+                                        :clj nil))]
+                       (if-not pc-fn
+                         {:ok? false :err nil}
+                         (try
+                           (pc-fn)
+                           {:ok? true :err nil}
+                           (catch #?(:clj Throwable :cljs :default) ex
+                             {:ok? false :err (str "pc-close:" (or (ex-message ex) (str ex)))}))))
+              errs (vec (remove nil? [(:err dc-res) (:err pc-res)]))]
+          {:dc-closed? (true? (:ok? dc-res))
+           :pc-closed? (true? (:ok? pc-res))
+           :already-closed? false
+           :error (when (seq errs) (str/join "; " errs))})))))
+
 (defn guard-browser-live-mldsa65-node
   "Pure node-map guard verifying `live-candidate` against `[:light-state :principal-id]`.
    On match or unrotated v0 identity, returns `{:ok? true :live ... :node (assoc node :live-mldsa65 ...)}`.
