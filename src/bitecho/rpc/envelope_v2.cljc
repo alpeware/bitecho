@@ -1024,9 +1024,96 @@
 
 (declare transition-peer-wire-cap)
 
+(defn check-predecoded-map-bounds
+  "Pure iterative structural and payload-size guard for pre-decoded map callers of
+   `decode-inbound-wire-v1-or-v2` (`Axiom 2880 L2` / `Prism 155 L2`).
+   Enforces `max-depth`, `max-nodes`, `max-collection-len`, and `max-payload-bytes`
+   without JVM/JS call-stack recursion and without mixed-key sorted-map probes."
+  [root {:keys [max-depth max-nodes max-collection-len max-payload-bytes]}]
+  (let [d-lim (long max-depth)
+        n-lim (long max-nodes)
+        c-lim (long max-collection-len)
+        b-lim (long max-payload-bytes)]
+    (loop [stack [[root 0]]
+           nodes 0
+           payload-bytes 0]
+      (if (empty? stack)
+        {:ok? true :stats {:nodes nodes :payload-bytes payload-bytes}}
+        (let [[x depth] (peek stack)
+              rest-stack (pop stack)
+              next-nodes (inc nodes)]
+          (cond
+            (> depth d-lim)
+            {:ok? false
+             :error :wire-bounds-exceeded
+             :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-depth-exceeded
+                                                       :depth depth
+                                                       :limit d-lim})]}
+
+            (> next-nodes n-lim)
+            {:ok? false
+             :error :wire-bounds-exceeded
+             :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-nodes-exceeded
+                                                       :nodes next-nodes
+                                                       :limit n-lim})]}
+
+            (map? x)
+            (let [n (count x)]
+              (if (> n c-lim)
+                {:ok? false
+                 :error :wire-bounds-exceeded
+                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
+                                                           :len n
+                                                           :limit c-lim})]}
+                (let [next-depth (inc depth)
+                      pushed (reduce (fn [st entry]
+                                       (-> st
+                                           (conj [(key entry) next-depth])
+                                           (conj [(val entry) next-depth])))
+                                     rest-stack
+                                     (seq x))]
+                  (recur pushed next-nodes payload-bytes))))
+
+            (or (vector? x) (set? x) (list? x) (seq? x))
+            (let [n (count x)]
+              (if (> n c-lim)
+                {:ok? false
+                 :error :wire-bounds-exceeded
+                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
+                                                           :len n
+                                                           :limit c-lim})]}
+                (let [next-depth (inc depth)
+                      pushed (reduce (fn [st el] (conj st [el next-depth]))
+                                     rest-stack
+                                     (seq x))]
+                  (recur pushed next-nodes payload-bytes))))
+
+            (fressian/bytes? x)
+            (let [nb (+ payload-bytes (fressian/count-bytes x))]
+              (if (> nb b-lim)
+                {:ok? false
+                 :error :wire-bounds-exceeded
+                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
+                                                           :bytes nb
+                                                           :limit b-lim})]}
+                (recur rest-stack next-nodes nb)))
+
+            (string? x)
+            (let [nb (+ payload-bytes (count x))]
+              (if (> nb b-lim)
+                {:ok? false
+                 :error :wire-bounds-exceeded
+                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
+                                                           :bytes nb
+                                                           :limit b-lim})]}
+                (recur rest-stack next-nodes nb)))
+
+            :else
+            (recur rest-stack next-nodes payload-bytes)))))))
+
 (defn decode-inbound-wire-v1-or-v2
-  "Pure single-entry dual-read inbound adapter (`BIP-059 S5-1b r2`):
-   - Accepts raw Fressian bytes OR a pre-decoded map.
+  "Pure single-entry dual-read inbound adapter (`BIP-059 S5-1b r2` + hygiene `L2`):
+   - Accepts raw Fressian bytes (PREFERRED for all wire ingress callers) OR a pre-decoded map.
    - Raw bytes are first pre-scanned/decoded with the v1-compat budget (`1 MiB` raw/decompressed,
      `max-depth 64`, `max-nodes 131072`, `max-collection-len 65536`, scalar-only backrefs,
      v1-compat `:forbidden-tags`) so 192 KiB v1 CAS chunks and 200+ KiB Streamlet checkpoints
@@ -1034,6 +1121,12 @@
    - Whenever the decoded frame is `:v 2`, raw bytes are strictly re-verified via
      `decode-envelope-v2-wire` (`64 KiB` `:standard` / `256 KiB` `:cas/chunk`, `0` backrefs,
      `max-depth 32`, `max-nodes 4096`, `max-collection-len 1024`, strict v2 `:forbidden-tags`).
+   - Pre-decoded map callers (`L2`) MUST only be used by internal/already-parsed tests or
+     trusted in-memory adapters; this arm still enforces iterative structural & payload-size
+     bounds (`check-predecoded-map-bounds`: v2 `depth <= 32`, `nodes <= 4096`,
+     `collection-len <= 1024`, `payload-bytes <= 64 KiB` / `256 KiB` for `:cas/chunk`;
+     v1 `depth <= 64`, `nodes <= 131072`, `collection-len <= 65536`, `payload-bytes <= 1 MiB`)
+     before schema validation.
    - Rejects polyglot frames (`:v 2` + v1 wrapper keys) fail-closed on BOTH v1 and v2 paths.
    - Rejects wire-forged `:dtls-attestation` on v2 and strips it recursively from untrusted v1 maps.
    - Enforces mandatory `:net-uri` binding (defaulting to `default-net-uri`, never skipping `:net`)
@@ -1082,13 +1175,32 @@
              {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
 
              (= 2 (get raw-or-map :v))
-             (let [v-res (validate-envelope-v2 raw-or-map {:from-wire? true})]
-               (if (:ok? v-res)
-                 {:ok? true :wire-version :v2 :envelope (:envelope v-res)}
-                 v-res))
+             (let [v2-budget (if (= :cas/chunk (get raw-or-map :t))
+                               (:cas-chunk fressian/wire-class-max-bytes)
+                               (:standard fressian/wire-class-max-bytes))
+                   b-res (check-predecoded-map-bounds
+                          raw-or-map
+                          {:max-depth (:max-depth fressian/default-bounded-decode-opts)
+                           :max-nodes (:max-nodes fressian/default-bounded-decode-opts)
+                           :max-collection-len (:max-collection-len fressian/default-bounded-decode-opts)
+                           :max-payload-bytes v2-budget})]
+               (if-not (:ok? b-res)
+                 b-res
+                 (let [v-res (validate-envelope-v2 raw-or-map {:from-wire? true})]
+                   (if (:ok? v-res)
+                     {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats (:stats b-res)}
+                     v-res))))
 
              :else
-             {:ok? true :wire-version :v1 :envelope raw-or-map}))]
+             (let [b-res (check-predecoded-map-bounds
+                          raw-or-map
+                          {:max-depth (:max-depth fressian/default-v1-compat-decode-opts)
+                           :max-nodes (:max-nodes fressian/default-v1-compat-decode-opts)
+                           :max-collection-len (:max-collection-len fressian/default-v1-compat-decode-opts)
+                           :max-payload-bytes fressian/max-wire-decompressed-bytes})]
+               (if-not (:ok? b-res)
+                 b-res
+                 {:ok? true :wire-version :v1 :envelope raw-or-map :stats (:stats b-res)}))))]
      (if-not (:ok? decoded-res)
        decoded-res
        (if (= :v2 (:wire-version decoded-res))

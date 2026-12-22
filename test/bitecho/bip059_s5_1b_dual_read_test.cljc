@@ -498,3 +498,53 @@
              (is (contains? graph edge-ns) (str "Expected namespace in src graph: " edge-ns))
              (is (empty? bad)
                  (str edge-ns " must NEVER transitively require " forbidden ", found: " (vec bad)))))))))
+
+;; =============================================================================
+;; 6. S5-1b Carry-Over Hygiene (L1 single-pass mesh unwrap & L2 pre-decoded bounds)
+;; =============================================================================
+
+(deftest s5-1b-hygiene-l2-predecoded-map-bounds-test
+  (testing "Axiom 2880 L2 / Prism 155 L2: pre-decoded :v 2 maps enforce strict iterative depth, collection-len, nodes, and payload-bytes bounds"
+    (let [mldsa (deterministic-mldsa65-signer 51)
+          deep-payload (reduce (fn [acc _] {:nest acc}) {:leaf 1} (range 40))
+          deep-env (build-signed-v2-rpc-call mldsa {:args deep-payload})
+          deep-res (env2/decode-inbound-wire-v1-or-v2 deep-env {:envelope-v2-read? true
+                                                                :net-uri env2/default-net-uri})
+          wide-payload {:items (vec (range 1050))}
+          wide-env (build-signed-v2-rpc-call mldsa {:args wide-payload})
+          wide-res (env2/decode-inbound-wire-v1-or-v2 wide-env {:envelope-v2-read? true
+                                                                :net-uri env2/default-net-uri})
+          big-str (apply str (repeat 70000 "a"))
+          big-env (build-signed-v2-rpc-call mldsa {:args {:blob big-str}})
+          big-res (env2/decode-inbound-wire-v1-or-v2 big-env {:envelope-v2-read? true
+                                                              :net-uri env2/default-net-uri})
+          valid-env (build-signed-v2-rpc-call mldsa {:args {:ok true}})
+          valid-res (env2/decode-inbound-wire-v1-or-v2 valid-env {:envelope-v2-read? true
+                                                                  :net-uri env2/default-net-uri})]
+      (is (false? (:ok? deep-res)))
+      (is (= :wire-bounds-exceeded (:error deep-res)))
+      (is (false? (:ok? wide-res)))
+      (is (= :wire-bounds-exceeded (:error wide-res)))
+      (is (false? (:ok? big-res)))
+      (is (= :wire-bounds-exceeded (:error big-res)))
+      (is (true? (:ok? valid-res)))
+      (is (= 2 (:wire-version valid-res))))))
+
+#?(:clj
+   (deftest s5-1b-hygiene-l1-single-pass-mesh-unwrap-test
+     (testing "Lumen 444 L1 / Axiom 2880 L1: unwrap-authenticated-agent-event does NOT invoke unbounded fressian/decode-wire before decode-inbound-wire-v1-or-v2"
+       (let [mldsa (deterministic-mldsa65-signer 52)
+             env (build-signed-v2-rpc-call mldsa {:op :chain-state :args {:subnet "bitecho.org/dev"}})
+             raw-bytes (fr/encode-canonical env)
+             unbounded-calls (atom 0)
+             orig-decode fr/decode-wire]
+         (with-redefs [fr/decode-wire (fn [& args]
+                                        (swap! unbounded-calls inc)
+                                        (apply orig-decode args))]
+           (let [ev (core-mesh/unwrap-authenticated-agent-event raw-bytes {:envelope-v2-read? true
+                                                                           :net-uri env2/default-net-uri})]
+             (is (map? ev))
+             (is (= 2 (:envelope-version ev)))
+             (is (= :rpc-req (:type ev)))
+             (is (zero? @unbounded-calls)
+                 "unwrap-authenticated-agent-event must decode raw bytes in a single bounded pass via decode-inbound-wire-v1-or-v2 without calling unbounded fressian/decode-wire")))))))
