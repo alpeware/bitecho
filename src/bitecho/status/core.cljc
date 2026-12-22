@@ -1339,6 +1339,66 @@
         (some? defense-wire) (assoc "defense" defense-wire)
         (some? metering-wire) (assoc "storage_rpc_metering" metering-wire)))))
 
+(def default-ab-dedup-ttl-ms
+  "Default TTL (10s) for cached off-heap ArrayBuffer dedup walks (`BUG-NS1-LEADER-CPU-STALL`).
+   Prevents repeated 25k-node synchronous graph walks on every `/statusz` scrape while
+   still bypassing the cache during first-boot `:runtime-baseline-ab` initialization."
+  10000)
+
+(defn active-conn-entries
+  "Pure helper returning non-closed connection entries with a live `:node` from a
+   connection registry map (e.g., `@agent-conns` or `@peer-conns`)."
+  [conns-map]
+  (if-not (map? conns-map)
+    []
+    (reduce-kv
+     (fn [acc _ c]
+       (if (and (map? c)
+                (some? (:node c))
+                (not= :closed (:phase c)))
+         (conj acc c)
+         acc))
+     []
+     conns-map)))
+
+(defn resolve-ab-dedup-cache
+  "Pure Sans-IO TTL lookup for cached `{:st-ab-bytes :dc-total-ab-bytes}` measurements
+   in `full-node-runtime-metrics` (`BUG-NS1-LEADER-CPU-STALL`).
+   Always misses on first boot (`nil? (:runtime-baseline-ab state)`), explicit `:bypass?`,
+   empty cache, non-monotonic clock regression, or TTL expiry (`age >= ttl-ms`)."
+  ([state now-ms]
+   (resolve-ab-dedup-cache state now-ms nil))
+  ([state now-ms {:keys [ttl-ms bypass?]}]
+   (let [ttl (long (max 1 (long (or ttl-ms default-ab-dedup-ttl-ms))))
+         now (long (or now-ms 0))
+         cache (:ab-dedup-cache state)
+         st-b (:st-ab-bytes cache)
+         dc-b (:dc-total-ab-bytes cache)
+         measured-ms (long (or (:measured-at-ms cache) 0))]
+     (cond
+       (true? bypass?)
+       {:hit? false :reason :bypassed}
+
+       (nil? (:runtime-baseline-ab state))
+       {:hit? false :reason :first-boot-baseline}
+
+       (or (not (number? st-b))
+           (not (number? dc-b))
+           (<= measured-ms 0))
+       {:hit? false :reason :empty}
+
+       (< now measured-ms)
+       {:hit? false :reason :clock-backwards}
+
+       (>= (- now measured-ms) ttl)
+       {:hit? false :reason :expired}
+
+       :else
+       {:hit? true
+        :st-ab-bytes (max 0 (long st-b))
+        :dc-total-ab-bytes (max 0 (long dc-b))
+        :age-ms (- now measured-ms)}))))
+
 (defn init-full-node-runtime-metrics
   "BIP-048 Wave 2.5 Patch 5 + §5.2 Slice A1-1 (Pure Sans-IO, Rule 4):
    Initializes the single-authority full-node root state map (metrics, status cache/rate-limiter,
@@ -1361,7 +1421,14 @@
                  :snapshot-encode-slow 0
                  :snapshot-shutdown-flush-skipped-fresh 0
                  :snapshot-orphan-tmp-cleaned 0
-                 :agent-conn-idle-reaped 0}
+                 :agent-conn-idle-reaped 0
+                 :ab-dedup-cache-hits 0
+                 :ab-dedup-cache-misses 0}
+   :ab-dedup-cache {:st-ab-bytes nil
+                    :dc-total-ab-bytes nil
+                    :measured-at-ms 0
+                    :hits 0
+                    :misses 0}
    :status-rate-limiter status-rate-limiter
    :status-snapshot-cache {:json nil :updated-at-ms 0}
    :poll-telemetry {:poll-count 0 :last-sample-ms 0 :last-heap-used 0}
@@ -1454,6 +1521,25 @@
           (assoc-in st [:runtime-baseline-ab :bytes] measured)
 
           :else st))
+
+      :ab-dedup-cache-hit
+      (-> st
+          (update-in [:ab-dedup-cache :hits] (fnil inc 0))
+          (update :diagnostics update :ab-dedup-cache-hits (fnil inc 0)))
+
+      :ab-dedup-cache-store
+      (let [st-b (max 0 (long (or (:st-ab-bytes event) 0)))
+            dc-b (max 0 (long (or (:dc-total-ab-bytes event) 0)))
+            now-ms (long (or (:now-ms event) 0))]
+        (-> st
+            (update :ab-dedup-cache
+                    (fn [c]
+                      (-> (or c {:hits 0 :misses 0})
+                          (assoc :st-ab-bytes st-b
+                                 :dc-total-ab-bytes dc-b
+                                 :measured-at-ms now-ms)
+                          (update :misses (fnil inc 0)))))
+            (update :diagnostics update :ab-dedup-cache-misses (fnil inc 0))))
 
       st)))
 

@@ -1,6 +1,7 @@
 (ns bitecho.test-runner
   "Test runner for Bitecho"
-  (:require [bitecho.anchor-webauthn-test]
+  (:require [bitecho.ab-dedup-cache-test]
+            [bitecho.anchor-webauthn-test]
             [bitecho.basalt.core-test]
             [bitecho.batch2-matrix-v2-fixes-test]
             [bitecho.batch3-faucet-spend-dac-test]

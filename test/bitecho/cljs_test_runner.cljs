@@ -1,6 +1,7 @@
 (ns bitecho.cljs-test-runner
   "Node.js ClojureScript test runner for Bitecho portable core namespaces."
-  (:require [bitecho.anchor-webauthn-test]
+  (:require [bitecho.ab-dedup-cache-test]
+            [bitecho.anchor-webauthn-test]
             [bitecho.basalt.core-test]
             [bitecho.bip-a-wave1b-relay-hardening-test]
             [bitecho.bip-a-wave2-read-isolation-red-test]
@@ -225,7 +226,8 @@
     (println (if fast?
                "Running Bitecho ClojureScript tests on Node.js (:fast mode, skipping d46 soak)..."
                "Running Bitecho ClojureScript tests on Node.js..."))
-    (run-tests 'bitecho.anchor-webauthn-test
+    (run-tests 'bitecho.ab-dedup-cache-test
+               'bitecho.anchor-webauthn-test
                'bitecho.bip-unified-storage-rpc-phase2-pr1-test
                'bitecho.bip-unified-storage-rpc-phase2-pr3-test
                'bitecho.bip-unified-storage-rpc-phase2-pr3b-test

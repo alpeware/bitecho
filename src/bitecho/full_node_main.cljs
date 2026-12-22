@@ -1655,27 +1655,50 @@
                                       (sum-attr (:agent-tcp-listener vnode)))]
                        (+ peer-sum agent-sum lst-sum))
                      (record-missing! :validator/datachannel-queue-bytes))
-        seen-abs (js/Set.)
+        ab-now-ms (.now js/Date)
+        ab-cached (status-core/resolve-ab-dedup-cache
+                   rt-metrics
+                   ab-now-ms
+                   {:ttl-ms status-core/default-ab-dedup-ttl-ms})
         scratch-ab-bytes (long (fressian/writer-capacity-bytes snapshot-scratch-writer))
-        st-ab-bytes (measure-ab-bytes-dedup
-                     seen-abs
-                     [(when (and vnode (:state-atom vnode)) @(:state-atom vnode))
-                      (when-let [sa (:subnet-atom rt)] @sa)])
-        dc-roots (when vnode
-                   (let [extract-node (fn [n]
-                                        (when n
-                                          [(:state-atom n) (:deframer-atom n)]))
-                         extract-listener (fn [lst]
-                                            (when lst
-                                              (if-let [rt-atom (:routing-table lst)]
-                                                (mapcat extract-node (vals @rt-atom))
-                                                (extract-node lst))))]
-                     (concat
-                      (mapcat (fn [[_ c]] (extract-node (:node c))) (or (when (:agent-conns vnode) @(:agent-conns vnode)) {}))
-                      (mapcat (fn [[_ c]] (extract-node (:node c))) (or (when (:peer-conns vnode) @(:peer-conns vnode)) {}))
-                      (extract-listener (:agent-listener vnode))
-                      (extract-listener (:agent-tcp-listener vnode)))))
-        dc-total-ab-bytes (measure-ab-bytes-dedup seen-abs dc-roots)
+        [st-ab-bytes dc-total-ab-bytes]
+        (if (:hit? ab-cached)
+          (do
+            (swap! runtime-metrics-atom
+                   status-core/transition-full-node-runtime-metrics
+                   {:type :ab-dedup-cache-hit})
+            [(:st-ab-bytes ab-cached) (:dc-total-ab-bytes ab-cached)])
+          (let [seen-abs (js/Set.)
+                st-b (measure-ab-bytes-dedup
+                      seen-abs
+                      [(when (and vnode (:state-atom vnode)) @(:state-atom vnode))
+                       (when-let [sa (:subnet-atom rt)] @sa)])
+                dc-roots (when vnode
+                           (let [extract-node (fn [n]
+                                                (when n
+                                                  [(:state-atom n) (:deframer-atom n)]))
+                                 extract-listener (fn [lst]
+                                                    (when lst
+                                                      (if-let [rt-atom (:routing-table lst)]
+                                                        (mapcat extract-node (vals @rt-atom))
+                                                        (extract-node lst))))
+                                 live-agents (status-core/active-conn-entries
+                                              (when (:agent-conns vnode) @(:agent-conns vnode)))
+                                 live-peers (status-core/active-conn-entries
+                                             (when (:peer-conns vnode) @(:peer-conns vnode)))]
+                             (concat
+                              (mapcat (fn [c] (extract-node (:node c))) live-agents)
+                              (mapcat (fn [c] (extract-node (:node c))) live-peers)
+                              (extract-listener (:agent-listener vnode))
+                              (extract-listener (:agent-tcp-listener vnode)))))
+                dc-b (measure-ab-bytes-dedup seen-abs dc-roots)]
+            (swap! runtime-metrics-atom
+                   status-core/transition-full-node-runtime-metrics
+                   {:type :ab-dedup-cache-store
+                    :st-ab-bytes st-b
+                    :dc-total-ab-bytes dc-b
+                    :now-ms ab-now-ms})
+            [st-b dc-b]))
         dc-sess-ab-bytes (max 0 (- dc-total-ab-bytes (long (or dc-q-bytes 0))))
         tls-ab-bytes (long (or (:tls-static-ab-bytes rt-metrics) 0))
         app-buckets-sum (+ (long (or hot-blob-bytes 0))
@@ -1838,6 +1861,8 @@
                             :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
                             :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
                             :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))
+                            :ab_dedup_cache_hits (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-hits] 0))
+                            :ab_dedup_cache_misses (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-misses] 0))
                             :telemetry_source_missing telem-missing-cnt
                             :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}}]
     (status-core/merge-full-node-statusz-contract
