@@ -368,6 +368,17 @@
     :opt {:policies :map
           :source-state :map}}
 
+   :hub.economy/exec
+   {:doc "BIP-059-S6-5b mounted pure Economy, Transfer, Escrow, Vault, Spend-DAC, DAC & Voucher Hub transition."
+    :strict-cli? true
+    :req {:op [:= :hub.economy/exec]
+          :genesis-cid :genesis-cid
+          :action :keyword}
+    :opt {:cmd :map
+          :msg :map
+          :opts :map
+          :privkey-bytes :bytes}}
+
    :hub.msg/exec
    {:doc "BIP-059-S6-2 mounted pure Messaging, E2EE Broadcast & P2P Signaling Hub transition."
     :strict-cli? true
