@@ -222,4 +222,7 @@
          (is (not (re-find #"System/currentTimeMillis|js/Date\.now" codec-src)))
          (is (not (re-find #"update-in .* :diagnostics" codec-src)))
          (is (not (re-find #"sci\.core|edamame\.core|bitecho\.economy\.puzzle" codec-src)))
-         (is (not (re-find #"bitecho\.crypto" leaf-src)))))))
+         (is (not (re-find #"bitecho\.crypto" leaf-src)))
+         (is (= 1 (count (re-seq #"\(long\s+[a-zA-Z(]" codec-src))))
+         (let [subnet-src (slurp (io/file "src/bitecho/core/subnet.cljc"))]
+           (is (not (re-find #"Invalid record pointer" subnet-src))))))))

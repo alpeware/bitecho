@@ -50,10 +50,7 @@
 
 (defn- sign-canonical-pointer
   [priv raw-ptr]
-  (let [res (rc/sign-record-pointer priv raw-ptr)]
-    (if (:ok? res)
-      (:pointer res)
-      (throw (ex-info "Invalid record pointer" res)))))
+  (rc/sign-record-pointer priv raw-ptr))
 
 ;; =============================================================================
 ;; 1. Subnet Policy Hashing & Constrained-Axis Validation (Gaps G5 & G10)
@@ -713,11 +710,13 @@
                      :pointer/seq a-seq
                      :pointer/target target-cid
                      :pointer/proof q-proof}
-            pointer (sign-canonical-pointer auth-priv raw-ptr)]
-        {:blob blob
-         :pointer pointer
-         :state-root state-root-map
-         :merkle-root root})
+            ptr-res (sign-canonical-pointer auth-priv raw-ptr)]
+        (if-not (:ok? ptr-res)
+          ptr-res
+          {:blob blob
+           :pointer (:pointer ptr-res)
+           :state-root state-root-map
+           :merkle-root root}))
       (let [auth-pub (normalize-hex (or authority-pubkey
                                         (when (map? authority-privkey)
                                           (basalt/bytes->hex (:public authority-privkey)))))
@@ -734,11 +733,13 @@
                      :pointer/seq a-seq
                      :pointer/target target-cid
                      :pointer/proof proof}
-            pointer (sign-canonical-pointer priv raw-ptr)]
-        {:blob blob
-         :pointer pointer
-         :state-root state-root-map
-         :merkle-root root}))))
+            ptr-res (sign-canonical-pointer priv raw-ptr)]
+        (if-not (:ok? ptr-res)
+          ptr-res
+          {:blob blob
+           :pointer (:pointer ptr-res)
+           :state-root state-root-map
+           :merkle-root root})))))
 
 (defn verify-subnet-anchor
   "Non-circular parent-side verification of a child subnet's anchor `Blob` + `Pointer`:
@@ -1345,15 +1346,17 @@
           dir-proof (data/create-directory-entity-proof
                      [{:pubkey norm-dir :privkey directory-privkey}]
                      sub-id path seq-n (:blob/cid blob) 1 [norm-dir])
-          ptr (sign-canonical-pointer directory-privkey
-                                      {:pointer/authority norm-dir
-                                       :pointer/subnet sub-id
-                                       :pointer/path path
-                                       :pointer/seq seq-n
-                                       :pointer/target (:blob/cid blob)
-                                       :pointer/expires-epoch exp-ep
-                                       :pointer/proof dir-proof})]
-      {:blob blob :pointer ptr :descriptor desc})))
+          ptr-res (sign-canonical-pointer directory-privkey
+                                          {:pointer/authority norm-dir
+                                           :pointer/subnet sub-id
+                                           :pointer/path path
+                                           :pointer/seq seq-n
+                                           :pointer/target (:blob/cid blob)
+                                           :pointer/expires-epoch exp-ep
+                                           :pointer/proof dir-proof})]
+      (if-not (:ok? ptr-res)
+        ptr-res
+        {:blob blob :pointer (:pointer ptr-res) :descriptor desc}))))
 
 (defn verify-directory-pointer
   "Verifies a directory `Pointer` + target `Blob` (including agent PoP signature or ML-DSA-65
@@ -1408,14 +1411,16 @@
   (let [auth-pub (normalize-hex (:authority-pubkey descriptor))
         blob (data/make-blob (fressian/encode-canonical descriptor) "application/fressian")
         sub-id (str (or subnet "global"))
-        ptr (sign-canonical-pointer authority-privkey
-                                    {:pointer/authority auth-pub
-                                     :pointer/subnet sub-id
-                                     :pointer/path "bootstrap"
-                                     :pointer/seq (long (or seq-num 1))
-                                     :pointer/target (:blob/cid blob)
-                                     :pointer/proof {:proof/type :self}})]
-    {:blob blob :pointer ptr :descriptor descriptor}))
+        ptr-res (sign-canonical-pointer authority-privkey
+                                        {:pointer/authority auth-pub
+                                         :pointer/subnet sub-id
+                                         :pointer/path "bootstrap"
+                                         :pointer/seq (long (or seq-num 1))
+                                         :pointer/target (:blob/cid blob)
+                                         :pointer/proof {:proof/type :self}})]
+    (if-not (:ok? ptr-res)
+      ptr-res
+      {:blob blob :pointer (:pointer ptr-res) :descriptor descriptor})))
 
 (defn verify-bootstrap-pointer
   "Verifies a `\"bootstrap\"` `Pointer` + `Blob` against `expected-authority-pubkey` and `current-epoch`."
@@ -1472,16 +1477,18 @@
                  :signature (str/lower-case dac-sig)}
         blob (data/make-blob (fressian/encode-canonical dac-map) "application/fressian")
         sub-id (str (or subnet "global"))
-        ptr (sign-canonical-pointer anchor-privkey
-                                    {:pointer/authority norm-anchor
-                                     :pointer/subnet sub-id
-                                     :pointer/path (str "dac/" norm-agent)
-                                     :pointer/seq (long (or seq-num 1))
-                                     :pointer/target (:blob/cid blob)
-                                     :pointer/proof {:proof/type :dac
-                                                     :agent-pubkey norm-agent
-                                                     :capabilities caps}})]
-    {:blob blob :pointer ptr :dac dac-map}))
+        ptr-res (sign-canonical-pointer anchor-privkey
+                                        {:pointer/authority norm-anchor
+                                         :pointer/subnet sub-id
+                                         :pointer/path (str "dac/" norm-agent)
+                                         :pointer/seq (long (or seq-num 1))
+                                         :pointer/target (:blob/cid blob)
+                                         :pointer/proof {:proof/type :dac
+                                                         :agent-pubkey norm-agent
+                                                         :capabilities caps}})]
+    (if-not (:ok? ptr-res)
+      ptr-res
+      {:blob blob :pointer (:pointer ptr-res) :dac dac-map})))
 
 (defn verify-dac-pointer
   "Verifies a `\"dac/<agent>\"` `Pointer` + `Blob` against `expected-anchor-pubkey` and `current-epoch`."
@@ -1533,15 +1540,17 @@
                  ice-pwd (assoc :ice-pwd ice-pwd))
         blob (data/make-blob (fressian/encode-canonical hs-map) "application/fressian")
         sub-id (str (or subnet "global"))
-        ptr (sign-canonical-pointer agent-privkey
-                                    {:pointer/authority norm-agent
-                                     :pointer/subnet sub-id
-                                     :pointer/path (str "homeset/" norm-agent)
-                                     :pointer/seq (long (or seq-num 1))
-                                     :pointer/target (:blob/cid blob)
-                                     :pointer/proof {:proof/type :home-set
-                                                     :candidates norm-cands}})]
-    {:blob blob :pointer ptr :home-set hs-map}))
+        ptr-res (sign-canonical-pointer agent-privkey
+                                        {:pointer/authority norm-agent
+                                         :pointer/subnet sub-id
+                                         :pointer/path (str "homeset/" norm-agent)
+                                         :pointer/seq (long (or seq-num 1))
+                                         :pointer/target (:blob/cid blob)
+                                         :pointer/proof {:proof/type :home-set
+                                                         :candidates norm-cands}})]
+    (if-not (:ok? ptr-res)
+      ptr-res
+      {:blob blob :pointer (:pointer ptr-res) :home-set hs-map})))
 
 (defn verify-home-set-pointer
   "Verifies a `\"homeset/<agent>\"` `Pointer` + `Blob` under `:self-path-owner` ACL."

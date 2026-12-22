@@ -18,6 +18,7 @@
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
+            [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -1204,111 +1205,117 @@
                                    :nullifier-path     nullifier-path}
                  nullifier-blob (data/make-blob (fressian/utf8->bytes (pr-str nullifier-record)) "application/edn")
                  nullifier-cid (:blob/cid nullifier-blob)
-                 nullifier-ptr (when (and treasury-sk treasury-pk)
-                                 (data/sign-pointer
-                                  treasury-sk
-                                  {:pointer/authority   treasury-pk
-                                   :pointer/subnet      net-uri
-                                   :pointer/path        nullifier-path
-                                   :pointer/seq         1
-                                   :pointer/leader-term 1
-                                   :pointer/target      nullifier-cid
-                                   :pointer/proof       {:proof/type :self}}))]
-             (if blinded?
-               ;; Blinded voucher flow (F10): earmark balance, issue blinded voucher, publish ONLY nullifier
-               (let [v-res (issue-blinded-voucher state voucher-comm drip-amount epoch)]
-                 (if-not (:ok? v-res)
-                   (fail! (update state :challenges dissoc nonce) (:error v-res) (name (:error v-res)))
-                   (let [st' (-> (:state v-res)
-                                 (assoc :claim-seq next-seq)
-                                 (update :challenges dissoc nonce)
-                                 (update :claimed-credentials (fnil conj #{}) cred-hash)
-                                 (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
-                                 (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
-                                 (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
-                                 (update :total-issued-ech (fnil + 0) drip-amount)
-                                 (assoc-in [:blobs nullifier-cid] nullifier-blob)
-                                 (cond-> nullifier-ptr
-                                   (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))]
-                     (cond-> {:ok?                true
-                              :mode               :blinded-voucher
-                              :blinded-voucher    (:voucher v-res)
-                              :nullifier-path     nullifier-path
-                              :nullifier-cid      nullifier-cid
-                              :nullifier-record   nullifier-record
-                              :nullifier-blob     nullifier-blob
-                              :hardware-nullifier hw-nullifier
-                              :effects            []
-                              :state              st'}
-                       nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))
-               ;; Direct claim flow: receipt omits :hardware-nullifier; nullifier-blob omits :claimant & :credential-id-hash
-               (let [receipt-path (str "faucet/" net-uri "/claims/" cred-hash)
-                     transfer-intent {:from        treasury-pk
-                                      :to          claimant-pk
-                                      :amount      drip-amount
-                                      :seq         next-seq
-                                      :memo        receipt-path
-                                      :network-uri net-uri}
-                     receipt {:claimed-at         (long now-ms)
-                              :claimant           claimant-pk
-                              :credential-id-hash cred-hash
-                              :amount             drip-amount
-                              :seq                next-seq
-                              :epoch              epoch
-                              :network-uri        net-uri
-                              :receipt-path       receipt-path}
-                     receipt-blob (data/make-blob (fressian/utf8->bytes (pr-str receipt)) "application/edn")
-                     receipt-cid (:blob/cid receipt-blob)
-                     receipt-ptr (when (and treasury-sk treasury-pk)
-                                   (data/sign-pointer
-                                    treasury-sk
-                                    {:pointer/authority   treasury-pk
-                                     :pointer/subnet      net-uri
-                                     :pointer/path        receipt-path
-                                     :pointer/seq         1
-                                     :pointer/leader-term 1
-                                     :pointer/target      receipt-cid
-                                     :pointer/proof       {:proof/type :self}}))
-                     signed-transfer (when (and treasury-sk treasury-pk)
-                                       (let [unsigned {:sender      treasury-pk
-                                                       :receiver    claimant-pk
-                                                       :amount      drip-amount
-                                                       :seq         next-seq
-                                                       :deps        []
-                                                       :network-uri net-uri}
-                                             tf (account/create-transfer treasury-sk unsigned)]
-                                         (into {} tf)))]
-                 (cond-> {:ok?                true
-                          :mode               :direct
-                          :transfer-intent    transfer-intent
-                          :receipt-path       receipt-path
-                          :nullifier-path     nullifier-path
-                          :nullifier-cid      nullifier-cid
-                          :nullifier-record   nullifier-record
-                          :nullifier-blob     nullifier-blob
-                          :hardware-nullifier hw-nullifier
-                          :receipt-cid        receipt-cid
-                          :receipt            receipt
-                          :receipt-blob       receipt-blob
-                          :effects            []
-                          :state              (-> state
-                                                  (assoc :claim-seq next-seq)
-                                                  (update :challenges dissoc nonce)
-                                                  (update :claimed-credentials (fnil conj #{}) cred-hash)
-                                                  (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
-                                                  (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
-                                                  (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
-                                                  (update :total-issued-ech (fnil + 0) drip-amount)
-                                                  (assoc-in [:receipts cred-hash] receipt)
-                                                  (assoc-in [:blobs receipt-cid] receipt-blob)
-                                                  (assoc-in [:blobs nullifier-cid] nullifier-blob)
-                                                  (cond-> receipt-ptr
-                                                    (assoc-in [:pointers [net-uri receipt-path]] receipt-ptr))
-                                                  (cond-> nullifier-ptr
-                                                    (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))}
-                   receipt-ptr (assoc :receipt-pointer receipt-ptr)
-                   nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)
-                   signed-transfer (assoc :signed-transfer signed-transfer)))))))))))
+                 nullifier-ptr-res (when (and treasury-sk treasury-pk)
+                                     (rc/sign-record-pointer
+                                      treasury-sk
+                                      {:pointer/authority   treasury-pk
+                                       :pointer/subnet      net-uri
+                                       :pointer/path        nullifier-path
+                                       :pointer/seq         1
+                                       :pointer/leader-term 1
+                                       :pointer/target      nullifier-cid
+                                       :pointer/proof       {:proof/type :self}}))]
+             (if (and nullifier-ptr-res (not (:ok? nullifier-ptr-res)))
+               (fail! state (:error nullifier-ptr-res) (name (:error nullifier-ptr-res)))
+               (let [nullifier-ptr (:pointer nullifier-ptr-res)]
+                 (if blinded?
+                   ;; Blinded voucher flow (F10): earmark balance, issue blinded voucher, publish ONLY nullifier
+                   (let [v-res (issue-blinded-voucher state voucher-comm drip-amount epoch)]
+                     (if-not (:ok? v-res)
+                       (fail! (update state :challenges dissoc nonce) (:error v-res) (name (:error v-res)))
+                       (let [st' (-> (:state v-res)
+                                     (assoc :claim-seq next-seq)
+                                     (update :challenges dissoc nonce)
+                                     (update :claimed-credentials (fnil conj #{}) cred-hash)
+                                     (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
+                                     (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
+                                     (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
+                                     (update :total-issued-ech (fnil + 0) drip-amount)
+                                     (assoc-in [:blobs nullifier-cid] nullifier-blob)
+                                     (cond-> nullifier-ptr
+                                       (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))]
+                         (cond-> {:ok?                true
+                                  :mode               :blinded-voucher
+                                  :blinded-voucher    (:voucher v-res)
+                                  :nullifier-path     nullifier-path
+                                  :nullifier-cid      nullifier-cid
+                                  :nullifier-record   nullifier-record
+                                  :nullifier-blob     nullifier-blob
+                                  :hardware-nullifier hw-nullifier
+                                  :effects            []
+                                  :state              st'}
+                           nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))
+                   ;; Direct claim flow: receipt omits :hardware-nullifier; nullifier-blob omits :claimant & :credential-id-hash
+                   (let [receipt-path (str "faucet/" net-uri "/claims/" cred-hash)
+                         transfer-intent {:from        treasury-pk
+                                          :to          claimant-pk
+                                          :amount      drip-amount
+                                          :seq         next-seq
+                                          :memo        receipt-path
+                                          :network-uri net-uri}
+                         receipt {:claimed-at         (long now-ms)
+                                  :claimant           claimant-pk
+                                  :credential-id-hash cred-hash
+                                  :amount             drip-amount
+                                  :seq                next-seq
+                                  :epoch              epoch
+                                  :network-uri        net-uri
+                                  :receipt-path       receipt-path}
+                         receipt-blob (data/make-blob (fressian/utf8->bytes (pr-str receipt)) "application/edn")
+                         receipt-cid (:blob/cid receipt-blob)
+                         receipt-ptr-res (when (and treasury-sk treasury-pk)
+                                           (rc/sign-record-pointer
+                                            treasury-sk
+                                            {:pointer/authority   treasury-pk
+                                             :pointer/subnet      net-uri
+                                             :pointer/path        receipt-path
+                                             :pointer/seq         1
+                                             :pointer/leader-term 1
+                                             :pointer/target      receipt-cid
+                                             :pointer/proof       {:proof/type :self}}))]
+                     (if (and receipt-ptr-res (not (:ok? receipt-ptr-res)))
+                       (fail! state (:error receipt-ptr-res) (name (:error receipt-ptr-res)))
+                       (let [receipt-ptr (:pointer receipt-ptr-res)
+                             signed-transfer (when (and treasury-sk treasury-pk)
+                                               (let [unsigned {:sender      treasury-pk
+                                                               :receiver    claimant-pk
+                                                               :amount      drip-amount
+                                                               :seq         next-seq
+                                                               :deps        []
+                                                               :network-uri net-uri}
+                                                     tf (account/create-transfer treasury-sk unsigned)]
+                                                 (into {} tf)))]
+                         (cond-> {:ok?                true
+                                  :mode               :direct
+                                  :transfer-intent    transfer-intent
+                                  :receipt-path       receipt-path
+                                  :nullifier-path     nullifier-path
+                                  :nullifier-cid      nullifier-cid
+                                  :nullifier-record   nullifier-record
+                                  :nullifier-blob     nullifier-blob
+                                  :hardware-nullifier hw-nullifier
+                                  :receipt-cid        receipt-cid
+                                  :receipt            receipt
+                                  :receipt-blob       receipt-blob
+                                  :effects            []
+                                  :state              (-> state
+                                                          (assoc :claim-seq next-seq)
+                                                          (update :challenges dissoc nonce)
+                                                          (update :claimed-credentials (fnil conj #{}) cred-hash)
+                                                          (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
+                                                          (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
+                                                          (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
+                                                          (update :total-issued-ech (fnil + 0) drip-amount)
+                                                          (assoc-in [:receipts cred-hash] receipt)
+                                                          (assoc-in [:blobs receipt-cid] receipt-blob)
+                                                          (assoc-in [:blobs nullifier-cid] nullifier-blob)
+                                                          (cond-> receipt-ptr
+                                                            (assoc-in [:pointers [net-uri receipt-path]] receipt-ptr))
+                                                          (cond-> nullifier-ptr
+                                                            (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))}
+                           receipt-ptr (assoc :receipt-pointer receipt-ptr)
+                           nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)
+                           signed-transfer (assoc :signed-transfer signed-transfer)))))))))))))))
 
 ;; =============================================================================
 ;; 3. Unlinkable Blinded Voucher Funding & Redemption (BIP-024 §2.9 item 4, F10)
@@ -1863,67 +1870,70 @@
                      nullifier-blob (when nullifier-record
                                       (data/make-blob (fressian/utf8->bytes (pr-str nullifier-record)) "application/edn"))
                      nullifier-cid (when nullifier-blob (:blob/cid nullifier-blob))
-                     nullifier-ptr (when nullifier-cid
-                                     (data/sign-pointer
-                                      treasury-sk
-                                      {:pointer/authority treasury-pk
-                                       :pointer/subnet net-uri
-                                       :pointer/path nullifier-path
-                                       :pointer/seq 1
-                                       :pointer/leader-term 1
-                                       :pointer/target nullifier-cid
-                                       :pointer/proof {:proof/type :self}}))
-                     issued-meta {:dac-id dac-id
-                                  :vault-id vault-id
-                                  :issuer treasury-pk
-                                  :holder holder-pk
-                                  :cap cap
-                                  :max-per-epoch-bps bps
-                                  :issued-epoch cur-ep
-                                  :expires-epoch exp-ep
-                                  :auth-mode (:auth-mode auth-res)
-                                  :issued-at (long now-ms)}
-                     st' (cond-> (-> st-consumed
-                                     (assoc :spend-dac-seq next-seq)
-                                     (update-in [:epoch-spend-dac-issued cur-ep] (fnil + 0) cap)
-                                     (update :daily-spend-dac-issued record-bounded-bucket day-bucket cap max-hist)
-                                     (update :total-issued-ech (fnil + 0) cap)
-                                     (assoc-in [:issued-spend-dacs dac-id] issued-meta))
-                           (= :invite (:auth-mode auth-res))
-                           (assoc-in [:invites (:invite-hash auth-res) :claimed?] true)
+                     nullifier-ptr-res (when nullifier-cid
+                                         (rc/sign-record-pointer
+                                          treasury-sk
+                                          {:pointer/authority treasury-pk
+                                           :pointer/subnet net-uri
+                                           :pointer/path nullifier-path
+                                           :pointer/seq 1
+                                           :pointer/leader-term 1
+                                           :pointer/target nullifier-cid
+                                           :pointer/proof {:proof/type :self}}))]
+                 (if (and nullifier-ptr-res (not (:ok? nullifier-ptr-res)))
+                   (fail! state (:error nullifier-ptr-res) (name (:error nullifier-ptr-res)))
+                   (let [nullifier-ptr (:pointer nullifier-ptr-res)
+                         issued-meta {:dac-id dac-id
+                                      :vault-id vault-id
+                                      :issuer treasury-pk
+                                      :holder holder-pk
+                                      :cap cap
+                                      :max-per-epoch-bps bps
+                                      :issued-epoch cur-ep
+                                      :expires-epoch exp-ep
+                                      :auth-mode (:auth-mode auth-res)
+                                      :issued-at (long now-ms)}
+                         st' (cond-> (-> st-consumed
+                                         (assoc :spend-dac-seq next-seq)
+                                         (update-in [:epoch-spend-dac-issued cur-ep] (fnil + 0) cap)
+                                         (update :daily-spend-dac-issued record-bounded-bucket day-bucket cap max-hist)
+                                         (update :total-issued-ech (fnil + 0) cap)
+                                         (assoc-in [:issued-spend-dacs dac-id] issued-meta))
+                               (= :invite (:auth-mode auth-res))
+                               (assoc-in [:invites (:invite-hash auth-res) :claimed?] true)
 
-                           cred-hash
-                           (update :claimed-credentials (fnil conj #{}) cred-hash)
+                               cred-hash
+                               (update :claimed-credentials (fnil conj #{}) cred-hash)
 
-                           hw-nullifier
-                           (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
+                               hw-nullifier
+                               (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
 
-                           nullifier-blob
-                           (assoc-in [:blobs nullifier-cid] nullifier-blob)
+                               nullifier-blob
+                               (assoc-in [:blobs nullifier-cid] nullifier-blob)
 
-                           nullifier-ptr
-                           (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))]
-                 (cond-> {:ok? true
-                          :dac-id dac-id
-                          :vault-id vault-id
-                          :issuer treasury-pk
-                          :holder holder-pk
-                          :cap cap
-                          :max-per-epoch-bps bps
-                          :issued-epoch cur-ep
-                          :expires-epoch exp-ep
-                          :auth-mode (:auth-mode auth-res)
-                          :vault-spend-dac-issue-payload vault-payload
-                          :signed-spend-dac signed-dac
-                          :effects [{:effect :submit-vault-spend-dac-issue
-                                     :payload vault-payload}]
-                          :state st'}
-                   hw-nullifier (assoc :hardware-nullifier hw-nullifier
-                                       :nullifier-path nullifier-path
-                                       :nullifier-cid nullifier-cid
-                                       :nullifier-record nullifier-record
-                                       :nullifier-blob nullifier-blob)
-                   nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))))))))
+                               nullifier-ptr
+                               (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))]
+                     (cond-> {:ok? true
+                              :dac-id dac-id
+                              :vault-id vault-id
+                              :issuer treasury-pk
+                              :holder holder-pk
+                              :cap cap
+                              :max-per-epoch-bps bps
+                              :issued-epoch cur-ep
+                              :expires-epoch exp-ep
+                              :auth-mode (:auth-mode auth-res)
+                              :vault-spend-dac-issue-payload vault-payload
+                              :signed-spend-dac signed-dac
+                              :effects [{:effect :submit-vault-spend-dac-issue
+                                         :payload vault-payload}]
+                              :state st'}
+                       hw-nullifier (assoc :hardware-nullifier hw-nullifier
+                                           :nullifier-path nullifier-path
+                                           :nullifier-cid nullifier-cid
+                                           :nullifier-record nullifier-record
+                                           :nullifier-blob nullifier-blob)
+                       nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))))))))))
 
 ;; =============================================================================
 ;; 7. Standalone Faucet Upstream Epoch Sync & Validator Spend-DAC Forwarding

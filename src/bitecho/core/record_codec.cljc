@@ -89,6 +89,8 @@
                exp-ep-res (parse-optional-safe-int (:pointer/expires-epoch ptr))
                depth-res (parse-optional-safe-int (:chain-depth nrec))
                zone-res (parse-optional-safe-int (:zone-serial nrec))
+               seq-res (parse-optional-safe-int (:seq nrec))
+               term-res (parse-optional-safe-int (or (:leader-term nrec) 0))
                ret-opt (:retention-policy opts)]
            (cond
              (not (:ok? auth-res)) (fail-record :invalid-pointer-authority {:authority (:pointer/authority ptr)})
@@ -98,15 +100,19 @@
              (not (:ok? exp-ep-res)) (fail-record :invalid-pointer-numeric-field {:field :expires-epoch})
              (not (:ok? depth-res)) (fail-record :invalid-pointer-numeric-field {:field :chain-depth})
              (not (:ok? zone-res)) (fail-record :invalid-pointer-numeric-field {:field :zone-serial})
+             (not (and (:ok? seq-res) (some? (:value seq-res)) (>= (:value seq-res) 1)))
+             (fail-record :invalid-pointer-numeric-field {:field :seq})
+             (not (and (:ok? term-res) (some? (:value term-res)) (>= (:value term-res) 0)))
+             (fail-record :invalid-leader-term {:leader-term (:leader-term nrec)})
              (and (some? ret-opt) (not (contains? record/valid-retention-policies ret-opt)))
              (fail-record :invalid-retention-policy {:retention-policy ret-opt})
              :else
              (let [base (cond-> {:subnet (:subnet nrec)
                                  :path (:path nrec)
-                                 :seq (long (:seq nrec))
+                                 :seq (:value seq-res)
                                  :target-cid (:target nrec)
                                  :mode mode
-                                 :leader-term (long (or (:leader-term nrec) 0))}
+                                 :leader-term (:value term-res)}
                           (some? (:prev-cid nrec)) (assoc :prev-cid (:prev-cid nrec))
                           (some? (:anchor-cid nrec)) (assoc :anchor-cid (:anchor-cid nrec))
                           (some? (:value depth-res)) (assoc :chain-depth (:value depth-res))
@@ -131,7 +137,7 @@
     (fail-record :malformed-pointer)
     (let [mode (or (:mode rec-put) :full)
           raw-term (:leader-term rec-put)
-          term (if (nil? raw-term) 0 raw-term)
+          term-res (parse-optional-safe-int (if (nil? raw-term) 0 raw-term))
           auth-res (parse-optional-authority (:authority rec-put))
           target-res (parse-optional-cid64 (:target-cid rec-put))
           prev-res (parse-optional-cid64 (:prev-cid rec-put))
@@ -144,7 +150,7 @@
         (not (contains? record/valid-storage-modes mode))
         (fail-record :invalid-record-mode {:mode mode})
 
-        (not (and (schema/safe-long-int? term) (>= (long term) 0)))
+        (not (and (:ok? term-res) (some? (:value term-res)) (>= (:value term-res) 0)))
         (fail-record :invalid-leader-term {:leader-term raw-term})
 
         (and (some? (:retention-policy rec-put))
@@ -166,7 +172,7 @@
                            :pointer/seq (:seq rec-put)
                            :pointer/target (:value target-res)
                            :pointer/mode mode
-                           :pointer/leader-term (long term)}
+                           :pointer/leader-term (:value term-res)}
                     (some? (:value auth-res)) (assoc :pointer/authority (:value auth-res))
                     (some? (:proof rec-put)) (assoc :pointer/proof (:proof rec-put))
                     (some? (:value prev-res)) (assoc :pointer/prev-cid (:value prev-res))
@@ -196,15 +202,16 @@
                       (contains? opts :leader-term) (:leader-term opts)
                       (contains? ptr :pointer/leader-term) (:pointer/leader-term ptr)
                       (contains? ptr :leader-term) (:leader-term ptr)
-                      :else 0)]
+                      :else 0)
+           term-res (parse-optional-safe-int raw-term)]
        (cond
-         (not (and (schema/safe-long-int? raw-term) (>= (long raw-term) 0)))
+         (not (and (:ok? term-res) (some? (:value term-res)) (>= (:value term-res) 0)))
          (fail-record :invalid-leader-term {:leader-term raw-term})
 
          :else
          (let [sanitized (-> ptr
                              (dissoc :pointer/retention-policy :retention-policy :leader-term)
-                             (assoc :pointer/leader-term (long raw-term)))
+                             (assoc :pointer/leader-term (:value term-res)))
                norm-res (record/normalize-record sanitized)]
            (if-not (:ok? norm-res)
              (fail-record (:error norm-res))

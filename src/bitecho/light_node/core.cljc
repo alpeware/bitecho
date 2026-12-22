@@ -16,6 +16,7 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.record :as record]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
@@ -9405,32 +9406,39 @@
                                           :pointer/proof (artifact-put-pointer-proof state path)
                                           :pointer/timestamp ts}
                                    (seq replicas) (assoc :pointer/replicas replicas))
-                    ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
-                          (seq replicas) (assoc :pointer/replicas replicas))
-                    rep-payload {:protocol-version current-wire-version
-                                 :type :artifact-replicate
-                                 :subnet-id subnet
-                                 :blob blob
-                                 :pointer ptr}
-                    gossip-env (when (not (boolean (or (get effective-map "local_only")
-                                                       (get effective-map "local-only")
-                                                       (:local-only effective-map))))
-                                 (build-gossip-envelope eff-pub eff-priv (freeze-payload rep-payload) burn-amt subnet))
-                    committed-burn (if gossip-env burn-amt 0)]
-                {:ok? true
-                 :state state
-                 :publish-intent {:subnet subnet
-                                  :path path
-                                  :cid cid
-                                  :seq seq-num
-                                  :burn committed-burn
-                                  :blob blob
-                                  :pointer ptr
-                                  "cid" cid
-                                  "blob" blob
-                                  "pointer" ptr}
-                 :net-envelopes (if gossip-env [gossip-env] [])
-                 :stdout-events []}))))))))
+                    ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
+                (if-not (:ok? ptr-res)
+                  {:ok? false
+                   :state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+                   :response {"ok" false "error" (name (:error ptr-res)) "path" path}
+                   :net-envelopes []
+                   :stdout-events []}
+                  (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
+                              (seq replicas) (assoc :pointer/replicas replicas))
+                        rep-payload {:protocol-version current-wire-version
+                                     :type :artifact-replicate
+                                     :subnet-id subnet
+                                     :blob blob
+                                     :pointer ptr}
+                        gossip-env (when (not (boolean (or (get effective-map "local_only")
+                                                           (get effective-map "local-only")
+                                                           (:local-only effective-map))))
+                                     (build-gossip-envelope eff-pub eff-priv (freeze-payload rep-payload) burn-amt subnet))
+                        committed-burn (if gossip-env burn-amt 0)]
+                    {:ok? true
+                     :state state
+                     :publish-intent {:subnet subnet
+                                      :path path
+                                      :cid cid
+                                      :seq seq-num
+                                      :burn committed-burn
+                                      :blob blob
+                                      :pointer ptr
+                                      "cid" cid
+                                      "blob" blob
+                                      "pointer" ptr}
+                     :net-envelopes (if gossip-env [gossip-env] [])
+                     :stdout-events []}))))))))))
 
 (defn- auth-rejected-artifact-upload?
   "Pure predicate: returns true when all failed replica attempts in `net-receipt`
@@ -9662,59 +9670,65 @@
                                               :pointer/proof (artifact-put-pointer-proof st-after-burn path)
                                               :pointer/timestamp ts}
                                        (seq replicas) (assoc :pointer/replicas replicas))
-                        ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
-                              (seq replicas) (assoc :pointer/replicas replicas))
-                        rep-payload {:protocol-version current-wire-version
-                                     :wire-format current-wire-format
-                                     :bitecho/type :artifact-replicate
-                                     :type :artifact-replicate
-                                     :subnet-id subnet
-                                     :path path
-                                     :cid cid
-                                     :seq seq-num
-                                     :blob blob
-                                     :pointer ptr
-                                     :replicas replicas
-                                     :sender eff-pub
-                                     :epoch (long (or (:epoch st-after-burn) 0))
-                                     :timestamp ts}
-                        outer-sub (if (pos? burn-amt) "*" subnet)
-                        rep-envelope (when eff-priv
-                                       (let [gossip-env (build-gossip-envelope
-                                                         eff-pub
-                                                         eff-priv
-                                                         (freeze-payload rep-payload)
-                                                         burn-amt
-                                                         outer-sub)]
-                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                    {:state (-> st-after-burn
-                                (assoc-in [:blobs cid] blob)
-                                (assoc-in [:pointers [subnet path]] ptr)
-                                (assoc-in [:artifact-pointers [subnet path]] ptr)
-                                (update :artifact-tombstones dissoc [subnet path])
-                                (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
-                                (sync-read-index-pointer st-after-burn subnet path :artifact ptr))
-                     :cache-effects [{:effect :cache-put
-                                      :cid cid
-                                      :blob blob
-                                      :size-bytes (fressian/count-bytes bs)
-                                      :media-type (:blob/media-type blob)
-                                      :tier :active-pointer}]
-                     :response (cond-> {"ok" true
-                                        "subnet_id" subnet
-                                        "path" path
-                                        "cid" cid
-                                        "seq" seq-num
-                                        "authority" eff-pub
-                                        "size_bytes" (fressian/count-bytes bs)
-                                        "burn" burn-amt
-                                        "blob" blob
-                                        "pointer" ptr}
-                                 (seq replicas) (assoc "replicas" replicas)
-                                 (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
-                                                           "quorum_confirmed" true))
-                     :net-envelopes (if rep-envelope [rep-envelope] [])
-                     :stdout-events []}))))))))))
+                        ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
+                    (if-not (:ok? ptr-res)
+                      {:state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+                       :response {"ok" false "error" (name (:error ptr-res)) "path" path}
+                       :net-envelopes []
+                       :stdout-events []}
+                      (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
+                                  (seq replicas) (assoc :pointer/replicas replicas))
+                            rep-payload {:protocol-version current-wire-version
+                                         :wire-format current-wire-format
+                                         :bitecho/type :artifact-replicate
+                                         :type :artifact-replicate
+                                         :subnet-id subnet
+                                         :path path
+                                         :cid cid
+                                         :seq seq-num
+                                         :blob blob
+                                         :pointer ptr
+                                         :replicas replicas
+                                         :sender eff-pub
+                                         :epoch (long (or (:epoch st-after-burn) 0))
+                                         :timestamp ts}
+                            outer-sub (if (pos? burn-amt) "*" subnet)
+                            rep-envelope (when eff-priv
+                                           (let [gossip-env (build-gossip-envelope
+                                                             eff-pub
+                                                             eff-priv
+                                                             (freeze-payload rep-payload)
+                                                             burn-amt
+                                                             outer-sub)]
+                                             (merge rep-payload gossip-env {:p2p-broadcast? true})))]
+                        {:state (-> st-after-burn
+                                    (assoc-in [:blobs cid] blob)
+                                    (assoc-in [:pointers [subnet path]] ptr)
+                                    (assoc-in [:artifact-pointers [subnet path]] ptr)
+                                    (update :artifact-tombstones dissoc [subnet path])
+                                    (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
+                                    (sync-read-index-pointer st-after-burn subnet path :artifact ptr))
+                         :cache-effects [{:effect :cache-put
+                                          :cid cid
+                                          :blob blob
+                                          :size-bytes (fressian/count-bytes bs)
+                                          :media-type (:blob/media-type blob)
+                                          :tier :active-pointer}]
+                         :response (cond-> {"ok" true
+                                            "subnet_id" subnet
+                                            "path" path
+                                            "cid" cid
+                                            "seq" seq-num
+                                            "authority" eff-pub
+                                            "size_bytes" (fressian/count-bytes bs)
+                                            "burn" burn-amt
+                                            "blob" blob
+                                            "pointer" ptr}
+                                     (seq replicas) (assoc "replicas" replicas)
+                                     (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
+                                                               "quorum_confirmed" true))
+                         :net-envelopes (if rep-envelope [rep-envelope] [])
+                         :stdout-events []}))))))))))))
 
 (defn- exec-artifact-revoke
   [state effective-map privkey-bytes sub-id]
@@ -9773,47 +9787,53 @@
                                   :pointer/target nil
                                   :pointer/proof (artifact-put-pointer-proof st-after-burn path)
                                   :pointer/timestamp ts}
-                    ptr (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
-                    rep-payload {:protocol-version current-wire-version
-                                 :wire-format current-wire-format
-                                 :bitecho/type :artifact-replicate
-                                 :type :artifact-replicate
-                                 :subnet-id subnet
-                                 :path path
-                                 :cid nil
-                                 :tombstoned true
-                                 :seq seq-num
-                                 :blob nil
-                                 :pointer ptr
-                                 :sender eff-pub
-                                 :epoch (long (or (:epoch st-after-burn) 0))
-                                 :timestamp ts}
-                    outer-sub (if (pos? burn-amt) "*" subnet)
-                    rep-envelope (when eff-priv
-                                   (let [gossip-env (build-gossip-envelope
-                                                     eff-pub
-                                                     eff-priv
-                                                     (freeze-payload rep-payload)
-                                                     burn-amt
-                                                     outer-sub)]
-                                     (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                {:state (-> st-after-burn
-                            (assoc-in [:pointers [subnet path]] ptr)
-                            (update :artifact-pointers dissoc [subnet path])
-                            (assoc-in [:artifact-tombstones [subnet path]] ptr)
-                            (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
-                            (sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
-                 :response {"ok" true
-                            "subnet_id" subnet
-                            "path" path
-                            "cid" nil
-                            "tombstoned" true
-                            "seq" seq-num
-                            "authority" eff-pub
-                            "burn" burn-amt
-                            "pointer" ptr}
-                 :net-envelopes (if rep-envelope [rep-envelope] [])
-                 :stdout-events []}))))))))
+                    ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
+                (if-not (:ok? ptr-res)
+                  {:state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+                   :response {"ok" false "error" (name (:error ptr-res)) "path" path}
+                   :net-envelopes []
+                   :stdout-events []}
+                  (let [ptr (assoc (:pointer ptr-res) :pointer/timestamp ts)
+                        rep-payload {:protocol-version current-wire-version
+                                     :wire-format current-wire-format
+                                     :bitecho/type :artifact-replicate
+                                     :type :artifact-replicate
+                                     :subnet-id subnet
+                                     :path path
+                                     :cid nil
+                                     :tombstoned true
+                                     :seq seq-num
+                                     :blob nil
+                                     :pointer ptr
+                                     :sender eff-pub
+                                     :epoch (long (or (:epoch st-after-burn) 0))
+                                     :timestamp ts}
+                        outer-sub (if (pos? burn-amt) "*" subnet)
+                        rep-envelope (when eff-priv
+                                       (let [gossip-env (build-gossip-envelope
+                                                         eff-pub
+                                                         eff-priv
+                                                         (freeze-payload rep-payload)
+                                                         burn-amt
+                                                         outer-sub)]
+                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))]
+                    {:state (-> st-after-burn
+                                (assoc-in [:pointers [subnet path]] ptr)
+                                (update :artifact-pointers dissoc [subnet path])
+                                (assoc-in [:artifact-tombstones [subnet path]] ptr)
+                                (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
+                                (sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
+                     :response {"ok" true
+                                "subnet_id" subnet
+                                "path" path
+                                "cid" nil
+                                "tombstoned" true
+                                "seq" seq-num
+                                "authority" eff-pub
+                                "burn" burn-amt
+                                "pointer" ptr}
+                     :net-envelopes (if rep-envelope [rep-envelope] [])
+                     :stdout-events []}))))))))))
 
 (defn- resolve-artifact-get-blob-payload
   "If `blob` is a canonical BIP-017a v1 chunk manifest and its verified reassembled payload
@@ -13822,46 +13842,50 @@
                     ts (now-utc-ms)
                     replicas (when (sequential? (:artifact-replicas state))
                                (vec (map str (:artifact-replicas state))))
-                    ptr (when (and (not local-only?) privkey-bytes)
-                          (let [unsigned-ptr (cond-> {:pointer/subnet subnet
-                                                      :pointer/path ptr-path
-                                                      :pointer/authority my-pub
-                                                      :pointer/seq seq-num
-                                                      :pointer/leader-term 1
-                                                      :pointer/target tree-cid
-                                                      :pointer/proof (artifact-put-pointer-proof state ptr-path)
-                                                      :pointer/timestamp ts}
-                                               (seq replicas) (assoc :pointer/replicas replicas))]
-                            (cond-> (assoc (data/sign-pointer privkey-bytes unsigned-ptr) :pointer/timestamp ts)
-                              (seq replicas) (assoc :pointer/replicas replicas))))
-                    rep-payload (when ptr
-                                  {:protocol-version current-wire-version
-                                   :type :artifact-replicate
-                                   :subnet-id subnet
-                                   :blob tree-blob
-                                   :pointer ptr})
-                    gossip-env (when (and (not local-only?) rep-payload privkey-bytes)
-                                 (build-gossip-envelope my-pub privkey-bytes (freeze-payload rep-payload) burn-amt subnet))
-                    committed-burn (if gossip-env burn-amt 0)]
-                {:ok? true
-                 :state state
-                 :write-intent {:op op
-                                :op-name op-name
-                                :subnet subnet
-                                :path ptr-path
-                                :seq seq-num
-                                :pointer ptr
-                                :tree tree
-                                :tree-cid tree-cid
-                                :tree-blob tree-blob
-                                :file-blobs file-blobs
-                                :upload-blobs ordered-blobs
-                                :base-tree-cid base-tree-cid
-                                :files-count (long (or files-count (count (:entries tree))))
-                                :total-bytes (long (or total-bytes 0))
-                                :burn committed-burn
-                                :local-only? local-only?
-                                :net-envelopes (if gossip-env [gossip-env] [])}}))))))))
+                    ptr-res (when (and (not local-only?) privkey-bytes)
+                              (let [unsigned-ptr (cond-> {:pointer/subnet subnet
+                                                          :pointer/path ptr-path
+                                                          :pointer/authority my-pub
+                                                          :pointer/seq seq-num
+                                                          :pointer/leader-term 1
+                                                          :pointer/target tree-cid
+                                                          :pointer/proof (artifact-put-pointer-proof state ptr-path)
+                                                          :pointer/timestamp ts}
+                                                   (seq replicas) (assoc :pointer/replicas replicas))]
+                                (rc/sign-record-pointer privkey-bytes unsigned-ptr)))]
+                (if (and ptr-res (not (:ok? ptr-res)))
+                  (vcs-fail-response state (:error ptr-res) {:op op-name :path ptr-path} op-name)
+                  (let [ptr (when ptr-res
+                              (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
+                                (seq replicas) (assoc :pointer/replicas replicas)))
+                        rep-payload (when ptr
+                                      {:protocol-version current-wire-version
+                                       :type :artifact-replicate
+                                       :subnet-id subnet
+                                       :blob tree-blob
+                                       :pointer ptr})
+                        gossip-env (when (and (not local-only?) rep-payload privkey-bytes)
+                                     (build-gossip-envelope my-pub privkey-bytes (freeze-payload rep-payload) burn-amt subnet))
+                        committed-burn (if gossip-env burn-amt 0)]
+                    {:ok? true
+                     :state state
+                     :write-intent {:op op
+                                    :op-name op-name
+                                    :subnet subnet
+                                    :path ptr-path
+                                    :seq seq-num
+                                    :pointer ptr
+                                    :tree tree
+                                    :tree-cid tree-cid
+                                    :tree-blob tree-blob
+                                    :file-blobs file-blobs
+                                    :upload-blobs ordered-blobs
+                                    :base-tree-cid base-tree-cid
+                                    :files-count (long (or files-count (count (:entries tree))))
+                                    :total-bytes (long (or total-bytes 0))
+                                    :burn committed-burn
+                                    :local-only? local-only?
+                                    :net-envelopes (if gossip-env [gossip-env] [])}}))))))))))
 
 (defn commit-vcs-write-outcome
   "BIP-052 Phase A (Pure Sans-IO): Phase 2 of fail-closed `vcs import` / `vcs apply`.

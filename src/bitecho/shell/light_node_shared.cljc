@@ -13,6 +13,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
@@ -2655,18 +2656,23 @@
              (contains? storage-semantic-errors rpc-err)))))
 
 (defn- retarget-and-resign-pointer
-  "Re-targets `pointer` to `target-cid` and re-signs via `data/sign-pointer` when `privkey-bytes`
-   is supplied, preserving `:pointer/timestamp` and `:pointer/replicas`."
+  "Re-targets `pointer` to `target-cid` and re-signs via `rc/sign-record-pointer` when
+   `privkey-bytes` is supplied, preserving `:pointer/timestamp` and `:pointer/replicas`.
+   Returns `{:ok? true :pointer ptr}` or fail-closed `{:ok? false :error ... :effects ...}`."
   [pointer target-cid privkey-bytes]
   (let [retargeted (cond-> (assoc pointer :pointer/target target-cid)
                      (contains? pointer :pointer/cid) (assoc :pointer/cid target-cid)
                      (nil? (:pointer/proof pointer)) (assoc :pointer/proof {:proof/type :self})
                      (nil? (:pointer/leader-term pointer)) (assoc :pointer/leader-term 1))]
     (if privkey-bytes
-      (cond-> (data/sign-pointer privkey-bytes retargeted)
-        (:pointer/timestamp pointer) (assoc :pointer/timestamp (:pointer/timestamp pointer))
-        (seq (:pointer/replicas pointer)) (assoc :pointer/replicas (:pointer/replicas pointer)))
-      retargeted)))
+      (let [res (rc/sign-record-pointer privkey-bytes retargeted)]
+        (if-not (:ok? res)
+          res
+          {:ok? true
+           :pointer (cond-> (:pointer res)
+                      (:pointer/timestamp pointer) (assoc :pointer/timestamp (:pointer/timestamp pointer))
+                      (seq (:pointer/replicas pointer)) (assoc :pointer/replicas (:pointer/replicas pointer)))}))
+      {:ok? true :pointer retargeted})))
 
 (defn storage-rpc-put-artifact!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b + FIX-STORAGE-RPC-MULTICHUNK-PUT:
@@ -2820,22 +2826,29 @@
                                                        :stage :manifest-put
                                                        :manifest-cid manifest-cid
                                                        :diagnose diag)))
-                                     (let [eff-ptr (when pointer
+                                     (let [ptr-res (when pointer
                                                      (retarget-and-resign-pointer
-                                                      pointer manifest-blob-cid (:privkey-bytes opts)))
-                                           mblob (data/make-blob manifest-bytes "application/json")
-                                           extra (cond-> {:chunked? true
-                                                          :cid manifest-blob-cid
-                                                          :manifest-cid manifest-cid
-                                                          :total-bytes total-bytes
-                                                          :total-sha256 cid
-                                                          :chunk-size eff-cs
-                                                          :chunks-count (count acc)
-                                                          :manifest-blob mblob}
-                                                   eff-ptr (assoc :pointer eff-ptr))]
-                                       (put-pointer! eff-ptr
-                                                     (assoc mres :transport (or (:transport mres) last-transport))
-                                                     extra)))))))))
+                                                      pointer manifest-blob-cid (:privkey-bytes opts)))]
+                                       (if (and ptr-res (not (:ok? ptr-res)))
+                                         (do
+                                           (doseq [fx (:effects ptr-res)] (record-diag! fx))
+                                           (on-done (assoc ptr-res
+                                                           :stage :pointer-resign
+                                                           :manifest-cid manifest-cid)))
+                                         (let [eff-ptr (:pointer ptr-res)
+                                               mblob (data/make-blob manifest-bytes "application/json")
+                                               extra (cond-> {:chunked? true
+                                                              :cid manifest-blob-cid
+                                                              :manifest-cid manifest-cid
+                                                              :total-bytes total-bytes
+                                                              :total-sha256 cid
+                                                              :chunk-size eff-cs
+                                                              :chunks-count (count acc)
+                                                              :manifest-blob mblob}
+                                                       eff-ptr (assoc :pointer eff-ptr))]
+                                           (put-pointer! eff-ptr
+                                                         (assoc mres :transport (or (:transport mres) last-transport))
+                                                         extra)))))))))))
                         (let [{:keys [index offset size]} (nth slices idx)
                               ch-bytes (slice-bytes raw-bytes offset (+ offset size))
                               ch-cid (crypto/sha256-hex ch-bytes)]
