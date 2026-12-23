@@ -32,10 +32,10 @@
          (is (str/includes? bm "(defn- put-keystore-idb!"))
          (is (= 1 (count (re-seq #"\(def \^:private keystore-idb-name \"bitecho-keystore\"\)" bm))))
          (is (zero? (count (re-seq #"\"open\"\) idb \"bitecho-keystore\"" bm))))
-         ;; persist-node-state! replaces all direct persist+sanitize call sites (25 after commit-hub-cmd-res! collapses 6 -> 1)
+         ;; persist-node-state! replaces all direct persist+sanitize call sites (24 after 22C commit-hub-cmd-res! + 23C route-and-commit-delivery!)
          (is (str/includes? bm "(defn- persist-node-state!"))
          (is (<= (count (re-seq #"\(browser/persist-state! \(browser/sanitize-state-for-persistence\b" bm)) 1))
-         (is (>= (count (re-seq #"\(persist-node-state! " bm)) 25))
+         (is (>= (count (re-seq #"\(persist-node-state! " bm)) 24))
          ;; resolve-node-atom replaces all 13 duplicate lookup expressions
          (is (str/includes? bm "(defn- resolve-node-atom"))
          (is (= 1 (count (re-seq #"\(or \(:node-atom opts-clj\) \(get opts-clj \"nodeAtom\"\) @active-node-atom\)" bm))))

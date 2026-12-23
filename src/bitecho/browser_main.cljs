@@ -92,6 +92,23 @@
   [state]
   (browser/persist-state! (browser/sanitize-state-for-persistence state)))
 
+(defn- verify-browser-boot-trusted-root
+  "Verifies the browser boot trusted-root manifest from `opts-map` or bundled wire data."
+  [opts-map]
+  (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
+        tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
+        tr-dig (or (:trustedRootDigest opts-map) (:trusted-root-digest opts-map) (:expected-trust-root-digest opts-map))
+        allow-ovr? (boolean (or (:allowUnpinnedTrustedRootOverride opts-map) (:allow-unpinned-override? opts-map)))
+        ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+    (if app-rel
+      (state-root/verify-app-release-bound-trust-root
+       nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
+      (state-root/verify-boot-trusted-root
+       (or tr-m (:manifest ext))
+       (cond-> {:source (if tr-m :config :bundled)
+                :allow-unpinned-override? allow-ovr?}
+         tr-dig (assoc :expected-digest tr-dig))))))
+
 (defn- resolve-node-atom
   "Resolves the active browser node atom from `opts-clj`, falling back to `active-node-atom`."
   [opts-clj]
@@ -768,19 +785,7 @@
                                                  principal-id (assoc :principal-id principal-id)
                                                  sig-alg (assoc :sig-alg sig-alg)))
          subnet-id (:subnet-id init-light)
-         tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
-                       tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
-                       tr-dig (or (:trustedRootDigest opts-map) (:trusted-root-digest opts-map) (:expected-trust-root-digest opts-map))
-                       allow-ovr? (boolean (or (:allowUnpinnedTrustedRootOverride opts-map) (:allow-unpinned-override? opts-map)))
-                       ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
-                   (if app-rel
-                     (state-root/verify-app-release-bound-trust-root
-                      nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
-                     (state-root/verify-boot-trusted-root
-                      (or tr-m (:manifest ext))
-                      (cond-> {:source (if tr-m :config :bundled)
-                               :allow-unpinned-override? allow-ovr?}
-                        tr-dig (assoc :expected-digest tr-dig)))))
+         tr-boot (verify-browser-boot-trusted-root opts-map)
          _ (when-not (:ok? tr-boot)
              (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
                (swap! browser-runtime-atom
@@ -1029,6 +1034,21 @@
     (name v)
     default-str))
 
+(defn- format-recent-events-js
+  [events]
+  (mapv (fn [e]
+          (cond-> {:seq (:seq e)
+                   :peerId (:peer-id e)
+                   :kind (kw-or-str->name (:kind e) "unknown")
+                   :generation (long (or (:generation e) 0))
+                   :phase (kw-or-str->name (:phase e) "idle")
+                   :reason (:reason e)}
+            (:ice-state e) (assoc :iceState (:ice-state e))
+            (:connection-state e) (assoc :connectionState (:connection-state e))
+            (:event-gen e) (assoc :eventGen (:event-gen e))
+            (:timestamp-ms e) (assoc :timestampMs (:timestamp-ms e))))
+        (or events [])))
+
 (defn- format-peer-diagnostics-js
   [peer-map]
   (into {}
@@ -1047,34 +1067,8 @@
                      :dialFailures (long (or (:dial-failures p) 0))
                      :lastIceState (:last-ice-state p)
                      :lastConnectionState (:last-connection-state p)
-                     :recentEvents (mapv (fn [e]
-                                           (cond-> {:seq (:seq e)
-                                                    :kind (kw-or-str->name (:kind e) "unknown")
-                                                    :peerId (:peer-id e)
-                                                    :generation (long (or (:generation e) 0))
-                                                    :phase (kw-or-str->name (:phase e) "idle")
-                                                    :reason (:reason e)}
-                                             (:ice-state e) (assoc :iceState (:ice-state e))
-                                             (:connection-state e) (assoc :connectionState (:connection-state e))
-                                             (:event-gen e) (assoc :eventGen (:event-gen e))
-                                             (:timestamp-ms e) (assoc :timestampMs (:timestamp-ms e))))
-                                         (or (:recent-events p) []))}]))
+                     :recentEvents (format-recent-events-js (:recent-events p))}]))
         (or peer-map {})))
-
-(defn- format-recent-events-js
-  [events]
-  (mapv (fn [e]
-          (cond-> {:seq (:seq e)
-                   :peerId (:peer-id e)
-                   :kind (kw-or-str->name (:kind e) "unknown")
-                   :generation (long (or (:generation e) 0))
-                   :phase (kw-or-str->name (:phase e) "idle")
-                   :reason (:reason e)}
-            (:ice-state e) (assoc :iceState (:ice-state e))
-            (:connection-state e) (assoc :connectionState (:connection-state e))
-            (:event-gen e) (assoc :eventGen (:event-gen e))
-            (:timestamp-ms e) (assoc :timestampMs (:timestamp-ms e))))
-        (or events [])))
 
 (defn- browser-webcrypto-available?
   "Closure :advanced-safe feature detection for WebCrypto SubtleCrypto + IndexedDB."
@@ -2691,19 +2685,7 @@
                              (get-in cur-node [:light-state :finalized-epoch])
                              (get-in cur-node [:light-state :current-epoch])
                              0))
-         tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
-                       tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
-                       tr-dig (or (:trustedRootDigest opts-map) (:trusted-root-digest opts-map) (:expected-trust-root-digest opts-map))
-                       allow-ovr? (boolean (or (:allowUnpinnedTrustedRootOverride opts-map) (:allow-unpinned-override? opts-map)))
-                       ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
-                   (if app-rel
-                     (state-root/verify-app-release-bound-trust-root
-                      nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
-                     (state-root/verify-boot-trusted-root
-                      (or tr-m (:manifest ext))
-                      (cond-> {:source (if tr-m :config :bundled)
-                               :allow-unpinned-override? allow-ovr?}
-                        tr-dig (assoc :expected-digest tr-dig)))))
+         tr-boot (verify-browser-boot-trusted-root opts-map)
          v-res (hub-fed/verify-bootstrap-descriptor
                 (:authority v-opts)
                 target-desc
@@ -4408,56 +4390,65 @@
                            :path (str (or path ""))
                            :timestamp-ms (.now js/Date)}))
 
+(defn- run-relay-poll-v2-with-v1-fallback!
+  "Shared HTTP relay runner for epoch-bound `poll-v2` requests with single-shot N-1 v1 retry."
+  [relay-url pubkey opts fallback-path build-req-fn]
+  (js/Promise.
+   (fn [resolve _]
+     (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
+           na (:node-atom opts)
+           poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when na (browser-synced-epoch na)))
+           run-once!
+           (fn [force-v1?]
+             (let [now-ms (.now js/Date)
+                   nonce (if (and (not force-v1?) (:nonce opts))
+                           (:nonce opts)
+                           (fressian/bytes->hex (crypto/random-bytes 16)))
+                   req (build-req-fn
+                        pk-hex
+                        (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
+                          poll-ep (assoc :poll-epoch poll-ep)))
+                   ep-used (:ep-used req)
+                   fetch-opts (cond-> {:method (:method req)
+                                       :headers (clj->js (:headers req))}
+                                (:body-map req) (assoc :body (js/JSON.stringify (clj->js (:body-map req)))))]
+               (-> (js/fetch (:url req) (clj->js fetch-opts))
+                   (.then (fn [res]
+                            (let [st (gobj/get res "status")]
+                              (apply-http-relay-cooldown! na st res relay-url)
+                              (-> (.json res)
+                                  (.then (fn [data]
+                                           {:status st
+                                            :ep-used ep-used
+                                            :data (js->clj data :keywordize-keys true)}))))))
+                   (.catch (fn [err]
+                             {:status nil
+                              :ep-used ep-used
+                              :data {:ok false :error (.-message err)}})))))]
+       (-> (run-once! false)
+           (.then (fn [{:keys [status ep-used data]}]
+                    (if (and ep-used
+                             (false? (:ok data))
+                             (relay/should-fallback-poll-auth-v1?
+                              {:status status
+                               :error (:error data)
+                               :reason (:reason data)
+                               :auth-v2? (boolean (:auth_v2 data))}))
+                      (do
+                        (record-browser-poll-auth-v1-fallback! na fallback-path)
+                        (-> (run-once! true)
+                            (.then (fn [r2] (resolve (:data r2))))))
+                      (resolve data)))))))))
+
 (defn poll-relay-envelopes!
   "Polls HTTP relay at `relay-url` for envelopes addressed to `pubkey`. Returns a Promise.
    Wave 11A: Signs epoch-bound `poll-v2` (`X-Bitecho-Poll-Epoch`) when synced `:poll-epoch > 0`
    (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry & Rule 5 counter."
   ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil))
   ([relay-url pubkey privkey opts]
-   (js/Promise.
-    (fn [resolve _]
-      (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
-            na (:node-atom opts)
-            poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when na (browser-synced-epoch na)))
-            run-once!
-            (fn [force-v1?]
-              (let [now-ms (.now js/Date)
-                    nonce (if (and (not force-v1?) (:nonce opts))
-                            (:nonce opts)
-                            (fressian/bytes->hex (crypto/random-bytes 16)))
-                    req (relay/build-relay-poll-request
-                         relay-url pk-hex privkey
-                         (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
-                           poll-ep (assoc :poll-epoch poll-ep)))
-                    ep-used (:ep-used req)]
-                (-> (js/fetch (:url req) #js {:method (:method req)
-                                              :headers (clj->js (:headers req))})
-                    (.then (fn [res]
-                             (let [st (gobj/get res "status")]
-                               (apply-http-relay-cooldown! na st res relay-url)
-                               (-> (.json res)
-                                   (.then (fn [data]
-                                            {:status st
-                                             :ep-used ep-used
-                                             :data (js->clj data :keywordize-keys true)}))))))
-                    (.catch (fn [err]
-                              {:status nil
-                               :ep-used ep-used
-                               :data {:ok false :error (.-message err)}})))))]
-        (-> (run-once! false)
-            (.then (fn [{:keys [status ep-used data]}]
-                     (if (and ep-used
-                              (false? (:ok data))
-                              (relay/should-fallback-poll-auth-v1?
-                               {:status status
-                                :error (:error data)
-                                :reason (:reason data)
-                                :auth-v2? (boolean (:auth_v2 data))}))
-                       (do
-                         (record-browser-poll-auth-v1-fallback! na "/relay/v1/poll")
-                         (-> (run-once! true)
-                             (.then (fn [r2] (resolve (:data r2))))))
-                       (resolve data))))))))))
+   (run-relay-poll-v2-with-v1-fallback!
+    relay-url pubkey opts "/relay/v1/poll"
+    #(relay/build-relay-poll-request relay-url %1 privkey %2))))
 
 (defn ack-relay-envelopes!
   "Acknowledges envelopes processed up to `up-to-seq` at `relay-url`. Returns a Promise.
@@ -4465,52 +4456,9 @@
    `:poll-epoch > 0` (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry."
   ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil))
   ([relay-url pubkey privkey up-to-seq opts]
-   (js/Promise.
-    (fn [resolve _]
-      (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
-            na (:node-atom opts)
-            poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when na (browser-synced-epoch na)))
-            run-once!
-            (fn [force-v1?]
-              (let [now-ms (.now js/Date)
-                    nonce (if (and (not force-v1?) (:nonce opts))
-                            (:nonce opts)
-                            (fressian/bytes->hex (crypto/random-bytes 16)))
-                    req (relay/build-relay-ack-request
-                         relay-url pk-hex privkey up-to-seq
-                         (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
-                           poll-ep (assoc :poll-epoch poll-ep)))
-                    ep-used (:ep-used req)
-                    payload (js/JSON.stringify (clj->js (:body-map req)))]
-                (-> (js/fetch (:url req) #js {:method (:method req)
-                                              :headers (clj->js (:headers req))
-                                              :body payload})
-                    (.then (fn [res]
-                             (let [st (gobj/get res "status")]
-                               (apply-http-relay-cooldown! na st res relay-url)
-                               (-> (.json res)
-                                   (.then (fn [data]
-                                            {:status st
-                                             :ep-used ep-used
-                                             :data (js->clj data :keywordize-keys true)}))))))
-                    (.catch (fn [err]
-                              {:status nil
-                               :ep-used ep-used
-                               :data {:ok false :error (.-message err)}})))))]
-        (-> (run-once! false)
-            (.then (fn [{:keys [status ep-used data]}]
-                     (if (and ep-used
-                              (false? (:ok data))
-                              (relay/should-fallback-poll-auth-v1?
-                               {:status status
-                                :error (:error data)
-                                :reason (:reason data)
-                                :auth-v2? (boolean (:auth_v2 data))}))
-                       (do
-                         (record-browser-poll-auth-v1-fallback! na "/relay/v1/ack")
-                         (-> (run-once! true)
-                             (.then (fn [r2] (resolve (:data r2))))))
-                       (resolve data))))))))))
+   (run-relay-poll-v2-with-v1-fallback!
+    relay-url pubkey opts "/relay/v1/ack"
+    #(relay/build-relay-ack-request relay-url %1 privkey up-to-seq %2))))
 
 (defn fetch-relay-chain-state!
   "Queries 2f+1 signed chain-state snapshots respecting transport preference:
@@ -5982,6 +5930,44 @@
          (js/Promise.resolve #js {"ok" (boolean (get resp "ok" true))
                                   "subnets" (clj->js (vec (sort (hub-dispatch/effective-subscribed-subnets new-st))))}))))))
 
+(defn- route-and-commit-delivery!
+  "Routes `out-envs`, commits delivery outcome via `hub-dispatch/commit-delivery-outcome`,
+   updates `:light-state`/`:sessions`/`:chat-history`, emits diagnostics, persists, and notifies UI."
+  [na prep-res intent out-envs make-history-entry]
+  (let [route-outcomes (mapv #(route-browser-envelope! na %) out-envs)
+        mesh-ok? (boolean (some :mesh-submitted? route-outcomes))
+        p2p-ok? (boolean (some :p2p-direct? route-outcomes))
+        mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) route-outcomes))
+        p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) route-outcomes))
+        first-err (some :error route-outcomes)
+        committed (hub-dispatch/commit-delivery-outcome
+                   (:state prep-res)
+                   intent
+                   {:mesh-submitted? mesh-ok?
+                    :p2p-direct? p2p-ok?
+                    :mesh-peers-targeted mesh-peers
+                    :p2p-peers-targeted p2p-peers
+                    :error first-err
+                    :now-ms (.now js/Date)})
+        new-st (:state committed)
+        resp (:response committed)
+        cmd-ok? (boolean (:ok? committed))]
+    (swap! na (fn [curr]
+                (-> curr
+                    (assoc :light-state new-st)
+                    (assoc :sessions (:sessions new-st))
+                    (update :chat-history
+                            (fn [h] (conj (vec (or h [])) (make-history-entry curr cmd-ok? resp)))))))
+    (doseq [diag-ev (:stdout-events committed)]
+      (emit-browser-event! na (assoc diag-ev :type "diagnose" :timestamp-ms (.now js/Date))))
+    (persist-node-state! @na)
+    (notify-ui-listeners!)
+    {:ok? cmd-ok?
+     :resp resp
+     :mesh-ok? mesh-ok?
+     :p2p-ok? p2p-ok?
+     :peers-targeted (+ mesh-peers p2p-peers)}))
+
 (defn send-message-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe sealed message sender accepting either
    `(sessionId, text)` positional or `({sessionId, text})` object.
@@ -6052,55 +6038,27 @@
                                           "p2pDirect" false
                                           "peersTargeted" 0
                                           "error" (or (get-in prep-res [:response "error"]) "no-open-session-for-peer")}))
-               (let [route-outcomes (mapv #(route-browser-envelope! na %) out-envs)
-                     mesh-ok? (boolean (some :mesh-submitted? route-outcomes))
-                     p2p-ok? (boolean (some :p2p-direct? route-outcomes))
-                     mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) route-outcomes))
-                     p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) route-outcomes))
-                     first-err (some :error route-outcomes)
-                     committed (hub-dispatch/commit-delivery-outcome
-                                (:state prep-res)
-                                intent
-                                {:mesh-submitted? mesh-ok?
-                                 :p2p-direct? p2p-ok?
-                                 :mesh-peers-targeted mesh-peers
-                                 :p2p-peers-targeted p2p-peers
-                                 :error first-err
-                                 :now-ms (.now js/Date)})
-                     new-st (:state committed)
-                     resp (:response committed)
-                     cmd-ok? (boolean (:ok? committed))
-                     out-sid (or (get resp "session_id") resolved-sid sid)
-                     out-seq (get resp "seq")
-                     out-burn (long (or (get resp "burn") 0))]
-                 (swap! na (fn [curr]
-                             (-> curr
-                                 (assoc :light-state new-st)
-                                 (assoc :sessions (:sessions new-st))
-                                 (update :chat-history
-                                         (fn [h]
-                                           (conj (vec (or h []))
-                                                 {:timestamp (.toISOString (js/Date.))
-                                                  :direction :outgoing
-                                                  :peer (or (:petname (browser-cli/resolve-petname-entry curr actual-peer-pub))
-                                                            actual-peer-pub)
-                                                  :sessionId out-sid
-                                                  :seq out-seq
-                                                  :text text
-                                                  :status (if cmd-ok? :sent :failed)
-                                                  :error (when-not cmd-ok? (get resp "error"))}))))))
-                 (doseq [diag-ev (:stdout-events committed)]
-                   (emit-browser-event! na (assoc diag-ev :type "diagnose" :timestamp-ms (.now js/Date))))
-                 (persist-node-state! @na)
-                 (notify-ui-listeners!)
-                 (js/Promise.resolve #js {"ok" cmd-ok?
-                                          "sessionId" out-sid
-                                          "seq" out-seq
-                                          "burn" out-burn
+               (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
+                     (route-and-commit-delivery!
+                      na prep-res intent out-envs
+                      (fn [curr cmd-ok? r]
+                        {:timestamp (.toISOString (js/Date.))
+                         :direction :outgoing
+                         :peer (or (:petname (browser-cli/resolve-petname-entry curr actual-peer-pub))
+                                   actual-peer-pub)
+                         :sessionId (or (get r "session_id") resolved-sid sid)
+                         :seq (get r "seq")
+                         :text text
+                         :status (if cmd-ok? :sent :failed)
+                         :error (when-not cmd-ok? (get r "error"))}))]
+                 (js/Promise.resolve #js {"ok" ok?
+                                          "sessionId" (or (get resp "session_id") resolved-sid sid)
+                                          "seq" (get resp "seq")
+                                          "burn" (long (or (get resp "burn") 0))
                                           "meshSubmitted" mesh-ok?
                                           "p2pDirect" p2p-ok?
-                                          "peersTargeted" (+ mesh-peers p2p-peers)
-                                          "error" (when-not cmd-ok?
+                                          "peersTargeted" peers-targeted
+                                          "error" (when-not ok?
                                                     (or (get resp "error") "mesh-submit-failed"))}))))))))))
 
 (defn hydrate-browser-live-mldsa65!
@@ -6227,66 +6185,39 @@
                                           "p2pDirect" false
                                           "peersTargeted" 0
                                           "error" (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed")}))
-               (let [route-outcomes (mapv #(route-browser-envelope! na %) out-envs)
-                     mesh-ok? (boolean (some :mesh-submitted? route-outcomes))
-                     p2p-ok? (boolean (some :p2p-direct? route-outcomes))
-                     mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) route-outcomes))
-                     p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) route-outcomes))
-                     first-err (some :error route-outcomes)
-                     committed (hub-dispatch/commit-delivery-outcome
-                                (:state prep-res)
-                                intent
-                                {:mesh-submitted? mesh-ok?
-                                 :p2p-direct? p2p-ok?
-                                 :mesh-peers-targeted mesh-peers
-                                 :p2p-peers-targeted p2p-peers
-                                 :error first-err
-                                 :now-ms (.now js/Date)})
-                     new-st (:state committed)
-                     resp (:response committed)
-                     cmd-ok? (boolean (:ok? committed))
-                     out-sub (or (get resp "subnet_id") sub-id)
-                     out-seq (get resp "seq")
-                     out-msg-id (get resp "msg_id")
-                     out-encrypted? (true? (get resp "encrypted"))
-                     out-key-epoch (get resp "key_epoch")
-                     out-suite-id (get resp "suite_id")
-                     out-burn (long (or (get resp "burn") 0))]
-                 (swap! na (fn [curr]
-                             (-> curr
-                                 (assoc :light-state new-st)
-                                 (assoc :sessions (:sessions new-st))
-                                 (update :chat-history
-                                         (fn [h]
-                                           (conj (vec (or h []))
-                                                 (cond-> {:timestamp (.toISOString (js/Date.))
-                                                          :direction :outgoing
-                                                          :peer out-sub
-                                                          :sessionId out-sub
-                                                          :seq out-seq
-                                                          :text text
-                                                          :status (if cmd-ok? :sent :failed)
-                                                          :error (when-not cmd-ok? (get resp "error"))}
-                                                   out-msg-id (assoc :msgId out-msg-id)
-                                                   out-encrypted? (assoc :encrypted true)
-                                                   (some? out-key-epoch) (assoc :keyEpoch out-key-epoch)
-                                                   out-suite-id (assoc :suiteId out-suite-id))))))))
-                 (doseq [diag-ev (:stdout-events committed)]
-                   (emit-browser-event! na (assoc diag-ev :type "diagnose" :timestamp-ms (.now js/Date))))
-                 (persist-node-state! @na)
-                 (notify-ui-listeners!)
-                 (js/Promise.resolve #js {"ok" cmd-ok?
-                                          "subnetId" out-sub
-                                          "seq" out-seq
-                                          "msgId" out-msg-id
-                                          "burn" out-burn
-                                          "encrypted" out-encrypted?
-                                          "keyEpoch" out-key-epoch
-                                          "suiteId" out-suite-id
+               (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
+                     (route-and-commit-delivery!
+                      na prep-res intent out-envs
+                      (fn [_ cmd-ok? r]
+                        (let [out-sub (or (get r "subnet_id") sub-id)
+                              out-msg-id (get r "msg_id")
+                              out-encrypted? (true? (get r "encrypted"))
+                              out-key-epoch (get r "key_epoch")
+                              out-suite-id (get r "suite_id")]
+                          (cond-> {:timestamp (.toISOString (js/Date.))
+                                   :direction :outgoing
+                                   :peer out-sub
+                                   :sessionId out-sub
+                                   :seq (get r "seq")
+                                   :text text
+                                   :status (if cmd-ok? :sent :failed)
+                                   :error (when-not cmd-ok? (get r "error"))}
+                            out-msg-id (assoc :msgId out-msg-id)
+                            out-encrypted? (assoc :encrypted true)
+                            (some? out-key-epoch) (assoc :keyEpoch out-key-epoch)
+                            out-suite-id (assoc :suiteId out-suite-id)))))]
+                 (js/Promise.resolve #js {"ok" ok?
+                                          "subnetId" (or (get resp "subnet_id") sub-id)
+                                          "seq" (get resp "seq")
+                                          "msgId" (get resp "msg_id")
+                                          "burn" (long (or (get resp "burn") 0))
+                                          "encrypted" (true? (get resp "encrypted"))
+                                          "keyEpoch" (get resp "key_epoch")
+                                          "suiteId" (get resp "suite_id")
                                           "meshSubmitted" mesh-ok?
                                           "p2pDirect" p2p-ok?
-                                          "peersTargeted" (+ mesh-peers p2p-peers)
-                                          "error" (when-not cmd-ok? (get resp "error"))}))))))))))
+                                          "peersTargeted" peers-targeted
+                                          "error" (when-not ok? (get resp "error"))}))))))))))
 
 (defn browser-http-rpc-sender!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Browser `js/fetch` sender for signed binary
@@ -8103,6 +8034,18 @@
     (swap! na assoc :active-channels {} :relay-poll-timer nil))
   (js/Promise.resolve (connect-mesh opts)))
 
+(defn- format-sign-async-result-js
+  "Formats a `kp/sign-async` outcome map or signature bytes into the canonical JS payload."
+  ([provider sig-or-err] (format-sign-async-result-js provider sig-or-err nil))
+  ([provider sig-or-err extra]
+   (if (and (map? sig-or-err) (false? (:ok? sig-or-err)))
+     (clj->js {"ok" false "error" (name (or (:error sig-or-err) :sign-failed))})
+     (clj->js (merge {"ok" true
+                      "pubkey" (kp/public-key provider)
+                      "keystore_security_tier" (name (kp/security-tier provider))
+                      "signature_hex" (fressian/bytes->hex sig-or-err)}
+                     extra)))))
+
 (defn build-light-node-api
   "Constructs the unified `BitechoLightNode` browser console CLI & v1.1.0 Headless API object
    exposing EVERY Node/JVM CLI verb from `browser-cli/browser-cli-verb-inventory` as a camelCase
@@ -8203,12 +8146,7 @@
                                    :else (fressian/utf8->bytes (str (or msg ""))))]
                       (-> (kp/sign-async provider msg-u8)
                           (.then (fn [sig-or-err]
-                                   (if (and (map? sig-or-err) (false? (:ok? sig-or-err)))
-                                     (clj->js {"ok" false "error" (name (or (:error sig-or-err) :sign-failed))})
-                                     (clj->js {"ok" true
-                                               "pubkey" (kp/public-key provider)
-                                               "keystore_security_tier" (name (kp/security-tier provider))
-                                               "signature_hex" (fressian/bytes->hex sig-or-err)}))))))))))
+                                   (format-sign-async-result-js provider sig-or-err)))))))))
     (gobj/set obj "signQuorumPointer"
               (fn [req]
                 (let [na @active-node-atom]
@@ -8225,17 +8163,13 @@
                         (js/Promise.resolve (clj->js {"ok" false "error" "invalid-quorum-pointer-params"}))
                         (-> (kp/sign-async provider msg-u8)
                             (.then (fn [sig-or-err]
-                                     (if (and (map? sig-or-err) (false? (:ok? sig-or-err)))
-                                       (clj->js {"ok" false "error" (name (or (:error sig-or-err) :sign-failed))})
-                                       (clj->js {"ok" true
-                                                 "pubkey" (kp/public-key provider)
-                                                 "keystore_security_tier" (name (kp/security-tier provider))
-                                                 "subnet" subnet
-                                                 "path" path
-                                                 "seq" seq-num
-                                                 "target_cid" (or target-cid "tombstone")
-                                                 "signing_bytes_hex" (fressian/bytes->hex msg-u8)
-                                                 "signature_hex" (fressian/bytes->hex sig-or-err)})))))))))))
+                                     (format-sign-async-result-js
+                                      provider sig-or-err
+                                      {"subnet" subnet
+                                       "path" path
+                                       "seq" seq-num
+                                       "target_cid" (or target-cid "tombstone")
+                                       "signing_bytes_hex" (fressian/bytes->hex msg-u8)}))))))))))
     obj))
 
 (def light-node-api
