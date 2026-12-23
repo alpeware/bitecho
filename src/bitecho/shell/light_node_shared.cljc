@@ -17,6 +17,8 @@
             [bitecho.core.record-codec :as rc]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
@@ -6790,3 +6792,506 @@
       :else
       (fail! (or (:missing-target-err io) "missing-cid-or-path")
              (or (:missing-target-detail io) "provide --cid or --path")))))
+
+;; =============================================================================
+;; Wave 28B: Cross-Runtime Pointer Read-Through, Replication & Stage-C Helpers
+;; =============================================================================
+
+(defn extract-cmd-passphrase-opts
+  "Extracts `{:passphrase :passphrase-file}` from `cmd-map` with fallback to `opts`."
+  [cmd-map opts]
+  (let [pw (or (get cmd-map "passphrase") (:passphrase cmd-map) (:passphrase opts))
+        pw-file (or (get cmd-map "passphrase_file")
+                    (get cmd-map "passphrase-file")
+                    (get cmd-map "keystore_passphrase_file")
+                    (get cmd-map "keystore-passphrase-file")
+                    (:passphrase-file cmd-map)
+                    (:keystore-passphrase-file cmd-map)
+                    (:keystore-passphrase-file opts)
+                    (:passphrase-file opts))]
+    {:passphrase pw :passphrase-file pw-file}))
+
+(defn parse-positive-kem-seq
+  "Parses optional `--kem-seq` into a positive long, `nil` when absent, or `:invalid`."
+  [raw]
+  (when (some? raw)
+    (let [parsed (cond
+                   (integer? raw) (long raw)
+                   (and (string? raw) (re-matches #"[0-9]+" (str/trim raw)))
+                   #?(:clj (try (Long/parseLong (str/trim raw)) (catch Exception _ nil))
+                      :cljs (js/parseInt (str/trim raw) 10))
+                   :else nil)]
+      (if (and (some? parsed) (pos? parsed)) parsed :invalid))))
+
+(defn- parse-json-or-edn-str
+  [body parse-json prefer-edn?]
+  (when (and (string? body) (not (str/blank? body)))
+    (if prefer-edn?
+      (or (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil))
+          (try (parse-json body) (catch #?(:clj Exception :cljs :default) _ nil)))
+      (or (try (parse-json body) (catch #?(:clj Exception :cljs :default) _ nil))
+          (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil))))))
+
+(defn- extract-list-entries
+  [parsed]
+  (or (when (map? parsed)
+        (or (get parsed "pointers") (:pointers parsed)
+            (get parsed "entries") (:entries parsed)))
+      (when (sequential? parsed) parsed)
+      []))
+
+(defn hydrate-pointer-readthrough!
+  "CPS-capable cross-platform pointer-layer read-through orchestrator across Node.js & JVM.
+   Supports `:capability-list`, `:capability-resolve`, `:artifact-list`, `:storage-list`,
+   `:artifact-cid`, and single-pointer (`:fallback-path`) plans with Rule 5 diagnostics."
+  [state-atom eff-verb cmd-map relay-urls
+   {:keys [url-encode get-string! get-bytes! parse-json compact-bytes bytes-pred]}
+   on-done]
+  (let [plan (hub-storage/plan-pointer-readthrough @state-atom eff-verb cmd-map)
+        bases (->> relay-urls
+                   (remove #(or (nil? %) (str/blank? (str %))))
+                   (keep (fn [u] (or (relay/normalize-relay-base-url u)
+                                     (let [t (str/replace (str/trim (str u)) #"/+$" "")]
+                                       (when-not (str/blank? t) t)))))
+                   vec)
+        compact (or compact-bytes identity)
+        bpred (or bytes-pred fressian/bytes?)]
+    (if-not (and (:needed? plan) (seq bases))
+      (on-done @state-atom)
+      (let [kind (:kind plan)
+            sub (:subnet plan)
+            primary-path (:path plan)
+            fallback-path (:fallback-path plan)
+            commit-ptr-blob!
+            (fn [k q-sub p-path raw-ptr bs]
+              (let [hyd (hub-storage/hydrate-fetched-pointer-and-blob @state-atom k q-sub p-path raw-ptr bs)]
+                (if (:ok? hyd)
+                  (do (reset! state-atom (:state hyd)) true)
+                  (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                    (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                    false))))
+            run-on-base!
+            (fn [base done-base!]
+              (cond
+                (or (= :capability-list kind) (= :capability-resolve kind))
+                (let [subs (vec (distinct (remove str/blank? (or (:subnets plan) (when sub [(str sub)]) []))))
+                      prefixes (vec (distinct (remove str/blank? (or (:prefixes plan) (when-let [p (:prefix plan)] [p]) ["capability/"]))))
+                      queries (vec (for [s subs p prefixes] [s p]))
+                      cap-id (:capability-id plan)
+                      req-provider (:provider plan)
+                      any-list-ok? (volatile! false)
+                      hydrate-matching!
+                      (fn [q-sub entries done-cb]
+                        (letfn [(step [rem]
+                                  (if (empty? rem)
+                                    (done-cb)
+                                    (let [e (first rem)
+                                          raw-ptr (or (get e "pointer") (:pointer e) e)
+                                          norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                          p-path (when norm-ptr (:pointer/path norm-ptr))
+                                          cid (when norm-ptr (:pointer/target norm-ptr))
+                                          matches? (and cid p-path
+                                                        (or (= :capability-list kind)
+                                                            (hub-storage/matching-capability-entry? norm-ptr cap-id req-provider)))]
+                                      (if-not matches?
+                                        (step (rest rem))
+                                        (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
+                                              cached-blob (get-in @state-atom [:capability-blobs cid])]
+                                          (cond
+                                            (and cached-ptr cached-blob
+                                                 (>= (long (or (:pointer/seq cached-ptr) 0))
+                                                     (long (or (:pointer/seq norm-ptr) 0))))
+                                            (step (rest rem))
+
+                                            (and cached-blob (bpred (:blob/bytes cached-blob)))
+                                            (do (commit-ptr-blob! :capability q-sub p-path raw-ptr (:blob/bytes cached-blob))
+                                                (step (rest rem)))
+
+                                            :else
+                                            (let [b-path (str "/artifact/v1/blob/" cid)]
+                                              (get-bytes!
+                                               (str base b-path "?subnet=" (url-encode (str q-sub)))
+                                               b-path (str q-sub) 15000
+                                               (fn [res]
+                                                 (if-not (:ok? res)
+                                                   (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
+                                                   (commit-ptr-blob! :capability q-sub p-path raw-ptr (compact (:bytes res))))
+                                                 (step (rest rem)))))))))))]
+                          (step entries)))]
+                  (letfn [(run-q [rem-q]
+                            (if (empty? rem-q)
+                              (done-base! @any-list-ok?)
+                              (let [[q-sub q-prefix] (first rem-q)
+                                    list-url (str base "/artifact/v1/list?subnet=" (url-encode (str q-sub))
+                                                  "&prefix=" (url-encode (str q-prefix)))]
+                                (get-string!
+                                 list-url "/artifact/v1/list" (str q-sub) 10000
+                                 (fn [body]
+                                   (let [parsed (parse-json-or-edn-str body parse-json false)]
+                                     (if-not (or (map? parsed) (sequential? parsed))
+                                       (do (swap! state-atom update-in [:diagnostics :remote-capability-list-failed] (fnil inc 0))
+                                           (run-q (rest rem-q)))
+                                       (let [_ (vreset! any-list-ok? true)
+                                             planned (hub-storage/plan-capability-list-readthrough-entries
+                                                      @state-atom q-sub (extract-list-entries parsed))
+                                             _ (reset! state-atom (:state planned))
+                                             entries (:entries planned)]
+                                         (if (seq entries)
+                                           (hydrate-matching! q-sub entries #(run-q (rest rem-q)))
+                                           (run-q (rest rem-q)))))))))))]
+                    (run-q queries)))
+
+                (or (= :artifact-list kind) (= :storage-list kind))
+                (let [prefix (str (or (:prefix plan) ""))
+                      list-url (str base "/artifact/v1/list?subnet=" (url-encode (str sub))
+                                    "&prefix=" (url-encode prefix))]
+                  (get-string!
+                   list-url "/artifact/v1/list" (str sub) 10000
+                   (fn [body]
+                     (if (nil? body)
+                       (done-base! false)
+                       (let [parsed (parse-json-or-edn-str body parse-json false)
+                             raw-entries (extract-list-entries parsed)]
+                         (swap! state-atom
+                                (fn [st]
+                                  (:state (if (= :storage-list kind)
+                                            (hub-storage/hydrate-fetched-storage-list st sub raw-entries)
+                                            (hub-storage/hydrate-fetched-artifact-list st sub raw-entries)))))
+                         (done-base! true))))))
+
+                (= :artifact-cid kind)
+                (let [cid (:cid plan)
+                      b-path (str "/artifact/v1/blob/" cid)
+                      b-url (str base b-path (when (and sub (not (str/blank? (str sub))))
+                                               (str "?subnet=" (url-encode (str sub)))))]
+                  (get-bytes!
+                   b-url b-path (str (or sub "")) 15000
+                   (fn [res]
+                     (if-not (:ok? res)
+                       (done-base! false)
+                       (let [hyd (hub-storage/hydrate-fetched-artifact-blob @state-atom cid (compact (:bytes res)))]
+                         (if (:ok? hyd)
+                           (do (reset! state-atom (:state hyd)) (done-base! true))
+                           (do (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                               (done-base! false))))))))
+
+                :else
+                (letfn [(fetch-ptr! [target-path try-fb?]
+                          (let [ptr-url (str base "/artifact/v1/pointer?subnet=" (url-encode (str sub))
+                                             "&path=" (url-encode (str target-path)))]
+                            (get-string!
+                             ptr-url "/artifact/v1/pointer" (str sub) 10000
+                             (fn [body]
+                               (let [parsed (parse-json-or-edn-str body parse-json true)
+                                     raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                                     norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                     cid (when norm-ptr (:pointer/target norm-ptr))]
+                                 (if-not (and cid (string? cid) (not (str/blank? cid)))
+                                   (if (and try-fb? (string? fallback-path) (not (str/blank? fallback-path)))
+                                     (fetch-ptr! fallback-path false)
+                                     (do (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                                         (done-base! false)))
+                                   (let [b-path (str "/artifact/v1/blob/" cid)]
+                                     (get-bytes!
+                                      (str base b-path "?subnet=" (url-encode (str sub)))
+                                      b-path (str sub) 15000
+                                      (fn [res]
+                                        (if-not (:ok? res)
+                                          (do (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
+                                              (done-base! false))
+                                          (done-base! (commit-ptr-blob! kind sub target-path raw-ptr (compact (:bytes res))))))))))))))]
+                  (fetch-ptr! primary-path true))))]
+        (letfn [(try-bases [rem-b]
+                  (if (empty? rem-b)
+                    (on-done @state-atom)
+                    (run-on-base! (first rem-b)
+                                  (fn [ok?]
+                                    (if ok?
+                                      (on-done @state-atom)
+                                      (try-bases (rest rem-b)))))))]
+          (try-bases bases))))))
+
+(defn replicate-published-pointer!
+  "CPS-capable cross-platform `anchor-subnet` / `capability-publish` replication orchestrator:
+   routes via signed `storage-rpc-put-artifact!` primary, fails closed on payment/enforce
+   errors, and falls back to signed HTTP blob+pointer with v2->v1 auth retry + Rule 5 diagnostics."
+  [state-atom eff-verb res relay-url
+   {:keys [bytes-pred send-http-rpc! synced-epoch-fn on-legacy-fallback! on-v1-fallback!
+           post-legacy-blob! post-legacy-pointer! storage-rpc-put!]}
+   on-done]
+  (let [pub-art (hub-storage/extract-publishable-pointer-artifact @state-atom eff-verb res)
+        base (relay/normalize-relay-base-url relay-url)]
+    (if-not (and pub-art base)
+      (on-done {:ok? true :skipped? true})
+      (let [id-map (:blob-auth-identity res)
+            blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
+            blob-signer (or (:privkey-bytes id-map)
+                            (when-let [kprov (:key-provider id-map)] #(kp/sign kprov %)))
+            blob-pk (or (:pubkey-hex id-map) (:pubkey id-map)
+                        (when-let [kprov (:key-provider id-map)] (kp/public-key kprov)))
+            rpc-sk (:privkey-bytes id-map)
+            bpred (or bytes-pred fressian/bytes?)
+            can-rpc? (and (string? blob-pk) (not (str/blank? blob-pk)) (bpred rpc-sk))
+            legacy-replicate!
+            (fn [fallback-reason]
+              (swap! state-atom update-in [:diagnostics :capability-publish-legacy-http-fallback] (fnil inc 0))
+              (when on-legacy-fallback! (on-legacy-fallback! fallback-reason))
+              (let [blob-url (str base "/artifact/v1/blob")
+                    ptr-url (str base "/artifact/v1/pointer")
+                    ptr-edn (pr-str (:pointer pub-art))
+                    ep (when synced-epoch-fn (synced-epoch-fn state-atom))
+                    post-blob!
+                    (fn post-blob! [force-v1?]
+                      (let [auth-hdrs (when (and blob-signer blob-pk blob-cid)
+                                        (core-infra/sign-http-blob-auth
+                                         blob-signer blob-pk blob-cid (now-ms)
+                                         (cond-> {:epoch ep} force-v1? (assoc :force-v1? true))))
+                            hdrs (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
+                                        (when blob-cid {"X-Bitecho-Blob-Cid" (str blob-cid)})
+                                        auth-hdrs)]
+                        (post-legacy-blob!
+                         blob-url (:blob-bytes pub-art) hdrs
+                         (fn [b-res]
+                           (cond
+                             (and (not force-v1?) ep blob-signer blob-pk blob-cid
+                                  (core-infra/should-fallback-http-auth-v1?
+                                   {:kind :blob :status (:status b-res) :body-str (:body b-res)}))
+                             (do (when on-v1-fallback! (on-v1-fallback!))
+                                 (post-blob! true))
+
+                             (not (and (:status b-res) (<= 200 (:status b-res) 299)))
+                             (do (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                                 (on-done {:ok? false :status (:status b-res) :stage :put-blob :body (:body b-res)}))
+
+                             :else
+                             (post-legacy-pointer!
+                              ptr-url ptr-edn
+                              (fn [p-res]
+                                (if-not (and (:status p-res) (<= 200 (:status p-res) 299))
+                                  (do (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                                      (on-done {:ok? false :status (:status p-res) :stage :publish-pointer :body (:body p-res)}))
+                                  (on-done {:ok? true :status (:status p-res) :stage :publish-pointer})))))))))]
+                (post-blob! false)))]
+        (if can-rpc?
+          (let [st @state-atom
+                blob-map {:blob/cid blob-cid
+                          :blob/bytes (:blob-bytes pub-art)
+                          :blob/media-type (or (:media-type pub-art) "application/octet-stream")}
+                resp (:response res)
+                rpc-put! (or storage-rpc-put! storage-rpc-put-artifact!)]
+            (rpc-put!
+             state-atom
+             {:blob blob-map
+              :pointer (:pointer pub-art)
+              :subnet (or (:subnet pub-art) (get-in pub-art [:pointer :pointer/subnet]))
+              :voucher (or (:voucher resp) (get resp "voucher"))
+              :spend-dac-id (or (:spend-dac-id resp) (get resp "spend_dac_id"))}
+             {:pubkey-hex blob-pk :privkey-bytes rpc-sk :relay-url base
+              :relay-only? true :wire-available? false
+              :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
+             {:send-http-rpc! send-http-rpc!}
+             (fn [rpc-res]
+               (cond
+                 (:ok? rpc-res)
+                 (on-done {:ok? true :status 200 :stage :publish-pointer
+                           :transport (:transport rpc-res) :storage-rpc? true})
+
+                 (storage-rpc-payment-or-enforce-error? rpc-res)
+                 (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res) :payment-required)]
+                   (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                   (on-done {:ok? false
+                             :status (or (:status rpc-res) 402)
+                             :stage (or (:stage rpc-res) :storage-rpc)
+                             :error (name eff-rpc-err)
+                             :body (or (:detail rpc-res) (name eff-rpc-err))}))
+
+                 :else
+                 (legacy-replicate! (name (or (:error rpc-res) :storage-rpc-transport-error)))))))
+          (legacy-replicate! "missing-signing-credentials"))))))
+
+(defn handle-rotate-principal!
+  "CPS-capable cross-platform `rotate-principal` handler across Node.js & JVM light nodes."
+  [cmd-map state-atom id-map relay-url opts
+   {:keys [resolve-passphrase! on-diagnostics! ensure-enc-file! file-exists? read-utf8!
+           write-sealed-and-reopen! submit-envelope! format-error build-base-meta
+           on-rotated-commit! jvm-cmd-format?]}
+   on-done]
+  (let [st @state-atom
+        {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))]
+    (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
+    (if (str/blank? (str passphrase))
+      (on-done {:ok? false :state st :response (format-error "missing-passphrase")})
+      (let [enc-file (ensure-enc-file!)
+            enc-exists? (file-exists? enc-file)
+            existing-open (when enc-exists?
+                            (try (kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase)
+                                 (catch #?(:clj Exception :cljs :default) _ nil)))
+            existing-meta (when (:ok? existing-open) (:metadata existing-open))
+            existing-mldsa (when (:ok? existing-open) (kp/open-keystore-mldsa65 existing-open))
+            ed-pub (or (:pubkey-hex id-map) (when-let [p (:key-provider id-map)] (kp/public-key p)))
+            ed-priv (or (:privkey-bytes id-map) (get-in id-map [:keypair :private]))
+            epoch (long (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch st) 0))
+            sub-target (or (:subnet-id st) "devnet.bitecho.org")
+            maybe-submit! (fn [rot-env done-sub!]
+                            (if (and (string? relay-url) (not (str/blank? relay-url)))
+                              (submit-envelope! relay-url rot-env done-sub!)
+                              (done-sub! false)))]
+        (cond
+          (and enc-exists? (not (:ok? existing-open)))
+          (on-done {:ok? false :state st :response (format-error "existing-keystore-unlock-failed")})
+
+          (and (some? existing-mldsa) (not (:ok? existing-mldsa)))
+          (on-done {:ok? false :state st :response (format-error (name (or (:error existing-mldsa) :invalid-mldsa65-seed)))})
+
+          (and (:ok? existing-mldsa) (:present? existing-mldsa))
+          (let [rebuilt (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
+                         existing-open
+                         {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
+            (if-not (:ok? rebuilt)
+              (on-done {:ok? false :state st
+                        :response (cond-> {"ok" false
+                                           "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
+                                           "principal_id" (:principal-id existing-mldsa)}
+                                    jvm-cmd-format? (assoc "cmd" "rotate-principal"))})
+              (let [rot-env (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv sub-target (:record rebuilt))]
+                (maybe-submit!
+                 rot-env
+                 (fn [submitted?]
+                   (when-let [la (:live-mldsa65-atom id-map)]
+                     (reset! la {:principal-id (:principal-id existing-mldsa)
+                                 :sig-alg (:sig-alg existing-mldsa)
+                                 :mldsa65-pk-hex (:pk-hex existing-mldsa)
+                                 :mldsa65-privkey-bytes (:private-key existing-mldsa)}))
+                   (let [st' (if jvm-cmd-format?
+                               (assoc st :principal-id (:principal-id rebuilt) :sig-alg (:sig-alg rebuilt)
+                                      :keystore-security-tier :encrypted-keystore-0600)
+                               st)]
+                     (on-done {:ok? true :state st'
+                               :response (cond-> {"ok" true
+                                                  "already_rotated" true
+                                                  "resubmitted" (if jvm-cmd-format? (boolean submitted?) true)
+                                                  "prev_principal_id" (:prev-principal-id rebuilt)
+                                                  "principal_id" (:principal-id rebuilt)
+                                                  "sig_alg" (:sig-alg rebuilt)
+                                                  "epoch" epoch
+                                                  "mesh_submitted" (boolean submitted?)
+                                                  "keystore_security_tier" "encrypted-keystore-0600"
+                                                  "path" enc-file}
+                                           jvm-cmd-format? (assoc "cmd" "rotate-principal"))})))))))
+
+          :else
+          (let [bundle (kp/build-v0-to-mldsa65-rotation-bundle
+                        {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
+            (if-not (:ok? bundle)
+              (on-done {:ok? false :state st
+                        :response (cond-> {"ok" false "error" (name (or (:error bundle) :principal-rotation-failed))}
+                                    jvm-cmd-format? (assoc "cmd" "rotate-principal"))})
+              (let [seed (or (:seed-bytes existing-open) (kp/extract-ed25519-seed ed-priv))
+                    meta-merged (merge (when (map? existing-meta) existing-meta)
+                                       (when build-base-meta (build-base-meta))
+                                       (:metadata-patch bundle))
+                    verify-open (write-sealed-and-reopen!
+                                 enc-file
+                                 {:pubkey ed-pub :seed-bytes seed :passphrase passphrase
+                                  :iterations (long (or (:kdf-iterations opts) kp/min-kdf-iterations))
+                                  :created-ms (long (or (:created-ms existing-open) (now-ms)))
+                                  :metadata meta-merged})
+                    verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
+                (if-not (and (:ok? verify-open) (:ok? verify-mldsa) (:present? verify-mldsa)
+                             (or (not jvm-cmd-format?) (= (:principal-id bundle) (:principal-id verify-mldsa))))
+                  (on-done {:ok? false :state st
+                            :response (if jvm-cmd-format?
+                                        {"ok" false "cmd" "rotate-principal" "error" "keystore-rotation-verify-failed"}
+                                        (format-error "rotation-verify-failed"))})
+                  (let [st' (cond-> (assoc st :keystore-security-tier :encrypted-keystore-0600
+                                           :principal-id (:principal-id bundle)
+                                           :sig-alg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65"))
+                              (not jvm-cmd-format?) (update-in [:diagnostics :principal-rotated] (fnil inc 0)))
+                        rot-env (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle))]
+                    (maybe-submit!
+                     rot-env
+                     (fn [submitted?]
+                       (when-let [la (:live-mldsa65-atom id-map)]
+                         (reset! la {:principal-id (:principal-id verify-mldsa)
+                                     :sig-alg (:sig-alg verify-mldsa)
+                                     :mldsa65-pk-hex (:pk-hex verify-mldsa)
+                                     :mldsa65-privkey-bytes (:private-key verify-mldsa)}))
+                       (when on-rotated-commit! (on-rotated-commit! st' bundle enc-file))
+                       (on-done {:ok? true :state st'
+                                 :response (merge {"ok" true
+                                                   "prev_principal_id" (:prev-principal-id bundle)
+                                                   "principal_id" (:principal-id bundle)
+                                                   "sig_alg" (if jvm-cmd-format? (:sig-alg bundle) "mldsa65")
+                                                   "epoch" epoch
+                                                   "mesh_submitted" (boolean submitted?)
+                                                   "keystore_security_tier" "encrypted-keystore-0600"
+                                                   "path" enc-file}
+                                                  (if jvm-cmd-format?
+                                                    {"cmd" "rotate-principal" "already_rotated" false}
+                                                    {"rotated" true}))})))))))))))))
+
+(defn handle-provision-or-rotate-kem-keys!
+  "Cross-platform `provision-kem-keys` / `rotate-kem-keys` handler across Node.js & JVM."
+  [verb cmd-map state-atom id-map opts
+   {:keys [resolve-passphrase! on-diagnostics! enc-file-path file-exists? read-utf8!
+           write-utf8-atomic! on-committed!] :as io}
+   on-done]
+  (let [rotate? (boolean (or (= verb "rotate-kem-keys") (true? (get cmd-map "rotate")) (true? (:rotate cmd-map))))
+        enc-file (enc-file-path)
+        {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))
+        st @state-atom]
+    (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
+    (cond
+      (not (file-exists? enc-file))
+      (on-done {:ok? false :state st
+                :response {"ok" false "cmd" verb "error" "encrypted-keystore-required"
+                           "detail" "keystore.enc.edn does not exist; run identity-migrate first"
+                           "path" enc-file}})
+
+      (str/blank? (str passphrase))
+      (on-done {:ok? false :state st
+                :response {"ok" false "cmd" verb "error" "keystore-unlock-failed"
+                           "detail" "missing-passphrase"}})
+
+      :else
+      (let [existing-ks (try (edn/read-string (read-utf8! enc-file))
+                             (catch #?(:clj Exception :cljs :default) _ nil))
+            kem-seq-num (parse-positive-kem-seq (or (get cmd-map "kem_seq") (get cmd-map "kem-seq")
+                                                    (:kem-seq cmd-map) (:kem_seq cmd-map)))
+            prov (cond
+                   (= kem-seq-num :invalid) {:ok? false :error :invalid-kem-seq}
+                   (not (map? existing-ks)) {:ok? false :error :keystore-unlock-failed}
+                   :else ((or (:provision-kem-keys io) kp/provision-keystore-kem-keys)
+                          (cond-> {:keystore-map existing-ks :passphrase passphrase
+                                   :iterations (long (or (:kdf-iterations opts) kp/min-kdf-iterations))
+                                   :rotate? rotate? :now-ms (now-ms)}
+                            (some? kem-seq-num) (assoc :kem-seq kem-seq-num))))]
+        (if-not (:ok? prov)
+          (on-done {:ok? false :state st
+                    :response {"ok" false "cmd" verb "error" (name (or (:error prov) :kem-provision-failed))}})
+          (let [persist-ok?
+                (if-not (:modified? prov)
+                  true
+                  (do
+                    (write-utf8-atomic! enc-file (pr-str (:keystore-map prov)))
+                    (let [reopen (try (kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase)
+                                      (catch #?(:clj Exception :cljs :default) _ nil))
+                          rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
+                      (boolean (and (:ok? reopen) (:ok? rekem) (:present? rekem)
+                                    (= (:kem-keys prov) (:kem-keys rekem)))))))]
+            (if-not persist-ok?
+              (on-done {:ok? false :state st :response {"ok" false "cmd" verb "error" "keystore-kem-verify-failed"}})
+              (let [kem-pub (:kem-keys prov)
+                    st' (assoc st :kem-keys kem-pub :keystore-security-tier :encrypted-keystore-0600)]
+                (when-let [ka (:live-kem-keys-atom id-map)]
+                  (reset! ka {:kem-keys kem-pub :kem-member-keys (:member-keys prov)}))
+                (when state-atom (reset! state-atom st'))
+                (when on-committed! (on-committed! st'))
+                (on-done {:ok? true :state st'
+                          :response {"ok" true "cmd" verb "provisioned" true
+                                     "modified" (boolean (:modified? prov))
+                                     "already_provisioned" (boolean (:already-provisioned? prov))
+                                     "rotated" (boolean (and (:modified? prov) rotate?))
+                                     "kem_keys" (sb/kem-keys->wire-map kem-pub)
+                                     "keystore_security_tier" "encrypted-keystore-0600"
+                                     "path" enc-file}})))))))))
