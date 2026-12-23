@@ -46,9 +46,11 @@
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
@@ -132,19 +134,67 @@
           :default-voucher-ledger (transport-rpc/init-voucher-ledger-state)})))
 
 (defn- root-path-cursor
-  "Non-nil `IDeref`/`IReset`/`ISwap` cursor backed by `(get-in @runtime-metrics-atom path)` (zero extra atoms)."
-  [path-or-k]
-  (let [path (if (vector? path-or-k) path-or-k [path-or-k])]
+  "Non-nil `IDeref`/`IReset`/`ISwap` single-authority cursor backed by `(get-in @root path)` (zero extra atoms)."
+  ([path-or-k]
+   (root-path-cursor runtime-metrics-atom path-or-k))
+  ([root path-or-k]
+   (let [path (if (vector? path-or-k) path-or-k [path-or-k])]
+     (reify
+       IDeref
+       (-deref [_] (get-in @root path))
+       IReset
+       (-reset! [_ newval] (swap! root assoc-in path newval) newval)
+       ISwap
+       (-swap! [_ f] (get-in (swap! root update-in path f) path))
+       (-swap! [_ f a] (get-in (swap! root update-in path f a) path))
+       (-swap! [_ f a b] (get-in (swap! root update-in path f a b) path))
+       (-swap! [_ f a b xs] (get-in (swap! root update-in path #(apply f % a b xs)) path))))))
+
+(defn- init-cursor!
+  "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
+  [root path-or-k init-val]
+  (let [c (root-path-cursor root path-or-k)]
+    (reset! c init-val)
+    c))
+
+(defn- make-io-cell
+  "Wave 17A (mirrors `node_main.cljs` BIP-039 Wave A): Ephemeral single-request/single-socket IO
+   callback cell (`IDeref`/`IReset`/`ISwap`). Used strictly for per-request/per-callback guards
+   (never for persistent domain or daemon lifecycle state, which lives in the 4 single-authority roots)."
+  [init]
+  (let [box (array init)]
     (reify
       IDeref
-      (-deref [_] (get-in @runtime-metrics-atom path))
+      (-deref [_] (aget box 0))
       IReset
-      (-reset! [_ newval] (swap! runtime-metrics-atom assoc-in path newval) newval)
+      (-reset! [_ new-val]
+        (aset box 0 new-val)
+        new-val)
       ISwap
-      (-swap! [_ f] (get-in (swap! runtime-metrics-atom update-in path f) path))
-      (-swap! [_ f a] (get-in (swap! runtime-metrics-atom update-in path f a) path))
-      (-swap! [_ f a b] (get-in (swap! runtime-metrics-atom update-in path f a b) path))
-      (-swap! [_ f a b xs] (get-in (swap! runtime-metrics-atom update-in path #(apply f % a b xs)) path)))))
+      (-swap! [_ f]
+        (let [nv (f (aget box 0))]
+          (aset box 0 nv)
+          nv))
+      (-swap! [_ f a]
+        (let [nv (f (aget box 0) a)]
+          (aset box 0 nv)
+          nv))
+      (-swap! [_ f a b]
+        (let [nv (f (aget box 0) a b)]
+          (aset box 0 nv)
+          nv))
+      (-swap! [_ f a b xs]
+        (let [nv (apply f (aget box 0) a b xs)]
+          (aset box 0 nv)
+          nv)))))
+
+(defn- swap-prev!
+  "Single-threaded Node.js swap returning the previous value before applying `(apply swap! cell f args)`.
+   Works uniformly on atoms, single-authority `root-path-cursor` lenses, and `make-io-cell` cells."
+  [cell f & args]
+  (let [prev @cell]
+    (apply swap! cell f args)
+    prev))
 
 (defn- root-key-cursor
   "Non-nil `IDeref`/`IReset`/`ISwap` cursor backed by `(get @runtime-metrics-atom k)` (zero extra atoms)."
@@ -392,7 +442,7 @@
   ([shell-atom]
    (start-offheap-gc-monitor! shell-atom nil))
   ([shell-atom state-dir]
-   (let [gc-state-atom (atom (core-infra/init-offheap-gc-state))
+   (let [gc-state-atom (init-cursor! runtime-metrics-atom [:subsystems :offheap-gc] (core-infra/init-offheap-gc-state))
          read-mem (fn []
                     (let [raw-mem (.memoryUsage js/process)]
                       (core-infra/normalize-memory-telemetry
@@ -1177,7 +1227,7 @@
   ([peer endpoint headers body-buf shell-atom diag-reason]
    (post-to-peer! peer endpoint headers body-buf shell-atom diag-reason nil))
   ([peer endpoint headers body-buf shell-atom diag-reason opts]
-   (let [done? (atom false)
+   (let [done? (make-io-cell false)
          finish! (fn [outcome]
                    (when (compare-and-set! done? false true)
                      (when-let [cb (:on-complete opts)]
@@ -1381,12 +1431,12 @@
 
 (defn- start-dns-server!
   [config rt on-ready]
-  (let [shell-atom (atom (core-infra/init-shell-state :dns-shell))
+  (let [shell-atom (init-cursor! runtime-metrics-atom [:subsystems :dns-shell] (core-infra/init-shell-state :dns-shell))
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         bind-ip (get-in config [:dns :bind-ip] "0.0.0.0")
         bind-port (long (get-in config [:dns :port] 53))
-        limiter-atom (atom (dns-proto/init-limiter {:capacity 40.0 :refill-per-sec 20.0}))
+        limiter-atom (init-cursor! runtime-metrics-atom [:subsystems :dns-limiter] (dns-proto/init-limiter {:capacity 40.0 :refill-per-sec 20.0}))
         sock (.createSocket node-dgram #js {:type "udp4" :reuseAddr true})]
     (.on sock "message"
          (fn [msg rinfo]
@@ -1434,12 +1484,12 @@
    `bitecho.core.protocol.stun/handle-stun-binding-request` with per-subnet rate limiting
    and counted Rule 5 `:diagnose` effects."
   [config _rt on-ready]
-  (let [shell-atom (atom (core-infra/init-shell-state :stun-shell))
+  (let [shell-atom (init-cursor! runtime-metrics-atom [:subsystems :stun-shell] (core-infra/init-shell-state :stun-shell))
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         bind-ip (or (get-in config [:stun :bind-ip]) (get-in config [:dns :bind-ip]) "0.0.0.0")
         bind-port (long (or (get-in config [:stun :port]) (:stun-port config) stun-proto/default-stun-port))
-        limiter-atom (atom (dns-proto/init-limiter {:capacity 40.0 :refill-per-sec 20.0}))
+        limiter-atom (init-cursor! runtime-metrics-atom [:subsystems :stun-limiter] (dns-proto/init-limiter {:capacity 40.0 :refill-per-sec 20.0}))
         sock (.createSocket node-dgram #js {:type "udp4" :reuseAddr true})
         ready-called? (volatile! false)
         emit-ready! (fn [handle]
@@ -1629,7 +1679,7 @@
         pt-reg (:passthrough-registry rt-metrics)
         blob-store (get-in sub [:data :blobs])
         vnode (:validator-node rt)
-        missing-sources (atom [])
+        missing-sources (make-io-cell [])
         record-missing! (fn [src-kw]
                           (swap! missing-sources conj src-kw)
                           (when-let [sra (:state-root-atom rt)]
@@ -1854,20 +1904,22 @@
                                                                            (get-in cfg [:validator :validator-keys])
                                                                            (when-let [sa (get-in rt [:validator-node :state-atom])]
                                                                              (:validator-keys @sa))))))
-                                   :envelope-v2-read? (let [v (cond
-                                                                (contains? cfg :envelope-v2-read?) (:envelope-v2-read? cfg)
-                                                                (contains? rt :envelope-v2-read?) (:envelope-v2-read? rt)
-                                                                :else nil)]
-                                                        (if (some? v) (boolean v) true))
-                                   :envelope-v2-emit? (boolean (if (contains? cfg :envelope-v2-emit?)
-                                                                 (:envelope-v2-emit? cfg)
-                                                                 (:envelope-v2-emit? rt)))
-                                   :envelope-v2-pin-enforce? (boolean (if (contains? cfg :envelope-v2-pin-enforce?)
-                                                                        (:envelope-v2-pin-enforce? cfg)
-                                                                        (:envelope-v2-pin-enforce? rt)))
-                                   :envelope-v2-pin-persist? (boolean (if (contains? cfg :envelope-v2-pin-persist?)
-                                                                        (:envelope-v2-pin-persist? cfg)
-                                                                        (:envelope-v2-pin-persist? rt)))})))
+                                   :envelope-v2-read? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                                                      @sa)
+                                                            pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
+                                                        (boolean (:envelope-v2-read? pol true)))
+                                   :envelope-v2-emit? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                                                      @sa)
+                                                            pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
+                                                        (boolean (:envelope-v2-emit? pol false)))
+                                   :envelope-v2-pin-enforce? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                                                             @sa)
+                                                                   pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
+                                                               (boolean (:envelope-v2-pin-enforce? pol false)))
+                                   :envelope-v2-pin-persist? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                                                             @sa)
+                                                                   pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
+                                                               (boolean (:envelope-v2-pin-persist? pol false)))})))
               :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                 (deploy/statusz-config-pointer-summary @sa))
               :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
@@ -2264,24 +2316,32 @@
                      (send-text! res 404 "Not Found\n" method))))))))))))
 
 (defn- eval-http-defense!
-  "Evaluates unauthenticated HTTP ingress defense against `:defense-state` in `runtime-metrics-atom`
-   and logs any returned Rule 5 `:diagnose` effects outside the state transition."
-  [remote-ip route now-ms]
-  (let [res-box (volatile! [nil []])]
-    (swap! runtime-metrics-atom update :defense-state
-           (fn [dst]
-             (let [[def-st def-dec def-effs] (defense/evaluate-request
-                                              dst {:source-id remote-ip
-                                                   :traffic-class :unauthenticated-ingress
-                                                   :authenticated? false
-                                                   :route route
-                                                   :now-ms now-ms})]
-               (vreset! res-box [(:action def-dec) (vec (or def-effs []))])
-               def-st)))
-    (let [[act effs] @res-box]
-      (doseq [eff effs]
-        (log-diagnostic! eff))
-      act)))
+  "Evaluates HTTP ingress defense against `:defense-state` in `runtime-metrics-atom`
+   and logs any returned Rule 5 `:diagnose` effects outside the state transition.
+   Wave 17A (`BUG-RELAY-RATE-LIMIT-PRISM-STALL`): optional 4th arg `opts` accepts verified
+   `:traffic-class`, `:authenticated?`, and `:source-pubkey` from `relay/extract-authenticated-relay-*-source`."
+  ([source-id route now-ms]
+   (eval-http-defense! source-id route now-ms nil))
+  ([source-id route now-ms opts]
+   (let [res-box (volatile! [nil []])
+         tclass (or (:traffic-class opts) :unauthenticated-ingress)
+         auth? (boolean (:authenticated? opts))
+         src-pk (:source-pubkey opts)]
+     (swap! runtime-metrics-atom update :defense-state
+            (fn [dst]
+              (let [[def-st def-dec def-effs] (defense/evaluate-request
+                                               dst (cond-> {:source-id source-id
+                                                            :traffic-class tclass
+                                                            :authenticated? auth?
+                                                            :route route
+                                                            :now-ms now-ms}
+                                                     src-pk (assoc :source-pubkey src-pk)))]
+                (vreset! res-box [(:action def-dec) (vec (or def-effs []))])
+                def-st)))
+     (let [[act effs] @res-box]
+       (doseq [eff effs]
+         (log-diagnostic! eff))
+       act))))
 
 (defn- check-artifact-http-pressure!
   ([rt method replicated? now-ms]
@@ -3041,7 +3101,7 @@
       (let [env-val (if (and (string? raw-env) (re-matches #"[0-9a-fA-F]+" (str/trim raw-env)))
                       (try (basalt/hex->bytes (str/trim raw-env)) (catch :default _ raw-env))
                       raw-env)
-            unwrapped (or (try (light-core/unwrap-wire-message env-val) (catch :default _ nil))
+            unwrapped (or (try (hub-wire/unwrap-wire-message env-val) (catch :default _ nil))
                           (when (fressian/bytes? env-val) (try (fressian/decode-wire env-val) (catch :default _ nil)))
                           (when (map? env-val) env-val))]
         (when (map? unwrapped)
@@ -3213,9 +3273,34 @@
          (send-json! res 413 {:ok false :error "payload-too-large"})
          (let [rep-auth (check-relay-replication-auth req rt "/relay/v1/send" (or body-buf (.alloc js/Buffer 0)))
                remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+               ct (str (or (get-header req "content-type") ""))
+               parsed-json (try
+                             (when (or (str/includes? (str/lower-case ct) "application/json")
+                                       (and body-buf (pos? (.-length body-buf)) (= 0x7B (aget body-buf 0))))
+                               (js->clj (js/JSON.parse (.toString body-buf "utf8"))))
+                             (catch :default _ nil))
+               env (if (map? parsed-json)
+                     (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
+                     (buf->u8 body-buf))
+               rt-cfg (:config rt)
+               auth-src (when-not (:replicated? rep-auth)
+                          (relay/extract-authenticated-relay-send-source
+                           env remote-ip
+                           {:verify-v2-fn
+                            (fn [raw-v2]
+                              (let [u-opts (cond-> {:envelope-v2-read? (if (contains? rt-cfg :envelope-v2-read?)
+                                                                         (boolean (:envelope-v2-read? rt-cfg))
+                                                                         true)
+                                                    :channel :http}
+                                             (:network-uri rt-cfg) (assoc :net-uri (:network-uri rt-cfg)))
+                                    u (core-mesh/unwrap-authenticated-agent-event raw-v2 u-opts)]
+                                (when (and (map? u) (:ok? u) (= 2 (:wire-version u)))
+                                  {:ok? true
+                                   :wire-version 2
+                                   :verified-sender (or (:verified-sender u) (:agent-pubkey u) (:from u))})))}))
                def-action (if (:replicated? rep-auth)
                             :allow
-                            (eval-http-defense! remote-ip "/relay/v1/send" (.now js/Date)))]
+                            (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
            (cond
              (not (:ok? rep-auth))
              (do
@@ -3228,16 +3313,7 @@
                (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)}))
 
              :else
-             (let [ct (str (or (get-header req "content-type") ""))
-                   parsed-json (try
-                                 (when (or (str/includes? (str/lower-case ct) "application/json")
-                                           (and body-buf (pos? (.-length body-buf)) (= 0x7B (aget body-buf 0))))
-                                   (js->clj (js/JSON.parse (.toString body-buf "utf8"))))
-                                 (catch :default _ nil))
-                   env (if (map? parsed-json)
-                         (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
-                         (buf->u8 body-buf))
-                   async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
+             (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                    rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
                                   :trusted-socket-addr remote-ip)
                    rt-cfg (:config rt)
@@ -3307,122 +3383,123 @@
              {:type :poll-inc})
       (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
       (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-            def-action (eval-http-defense! remote-ip "/relay/v1/poll" (.now js/Date))
             process-poll!
             (fn [body-buf exceeded?]
-              (if (contains? #{:ban :drop} def-action)
-                (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
-                (if exceeded?
-                  (send-json! res 413 {:ok false :error "payload-too-large"})
-                  (let [body-json (when (and body-buf (pos? (.-length body-buf)))
-                                    (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                        qparams (core-infra/parse-query-params query-str)
-                        pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
-                        parse-int (fn [v d] (let [n (js/parseInt (str (or v d)) 10)] (long (if (js/isNaN n) d n))))
-                        since-seq (parse-int (or (get body-json "since_seq") (get body-json "since-seq")
-                                                 (get qparams "since_seq") (get qparams "since-seq")
-                                                 (get-header req "x-bitecho-since-seq")) 0)
-                        since-bseq (parse-int (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
-                                                  (get qparams "since_broadcast_seq") (get qparams "since-broadcast-seq")
-                                                  (get-header req "x-bitecho-since-broadcast-seq")) 0)
-                        raw-poll-epoch (let [v (cond
-                                                 (contains? body-json "poll_epoch") (get body-json "poll_epoch")
-                                                 (contains? body-json "poll-epoch") (get body-json "poll-epoch")
-                                                 (contains? qparams "poll_epoch") (get qparams "poll_epoch")
-                                                 (contains? qparams "poll-epoch") (get qparams "poll-epoch")
-                                                 :else (get-header req "x-bitecho-poll-epoch"))]
-                                         (when (some? v) v))
-                        ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
-                                             (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
-                        nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
-                        sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
-                        raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
-                                     (get body-json "timeout_ms") (get body-json "timeout-ms")
-                                     (get qparams "wait_ms") (get qparams "wait-ms")
-                                     (get qparams "timeout_ms") (get qparams "timeout-ms")
-                                     (get-header req "x-bitecho-wait-ms"))
-                        wait-ms (min 25000 (max 0 (parse-int raw-wait 0)))
-                        raw-subs (or (get body-json "subnets") (get qparams "subnets") (get-header req "x-bitecho-subnets"))
-                        subs (cond
-                               (coll? raw-subs) (mapv (comp str/trim str) raw-subs)
-                               (and (string? raw-subs) (not (str/blank? raw-subs))) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
-                               :else nil)
-                        sub-filter-set (when (seq subs) (set subs))
-                        now-ms (.now js/Date)
-                        poll-ev (cond-> {:type :relay-poll
-                                         :pubkey pubkey
-                                         :since-seq since-seq
-                                         :since-broadcast-seq since-bseq
-                                         :timestamp-ms ts-ms
-                                         :nonce nonce
-                                         :signature sig
-                                         :current-epoch (current-finalized-epoch rt)
-                                         :now-ms now-ms}
-                                  (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                                  (seq subs) (assoc :subnets subs))
-                        r (reduce-relay-atom! relay-atom poll-ev)]
-                    (if-not (:ok? r)
-                      (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
-                      (let [msgs (get-in r [:response "messages"] [])
-                            bcasts (get-in r [:response "broadcasts"] [])
-                            norm-pk (get-in r [:response "pubkey"])]
-                        (if (and (pos? wait-ms) (empty? msgs) (empty? bcasts) norm-pk)
-                          (let [poll-st (atom {:finished? false :timer-id nil})
-                                finish! (fn []
-                                          (let [prev (first (swap-vals! poll-st assoc :finished? true))]
-                                            (when-not (:finished? prev)
-                                              (when-let [t (:timer-id prev)] (js/clearTimeout t))
-                                              (let [st @relay-atom
-                                                    now-fin (.now js/Date)
-                                                    cutoff (- now-fin (long (get st :ttl-ms 86400000)))
-                                                    max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
-                                                    eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
-                                                    raw-inbox (get-in st [:inboxes norm-pk] [])
-                                                    fresh-m (if (empty? raw-inbox)
-                                                              []
-                                                              (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
-                                                                             (>= (long (:received-at % 0)) cutoff))
-                                                                       raw-inbox))
-                                                    bcast-sel (relay/select-poll-broadcasts st since-bseq now-fin sub-filter-set)
-                                                    min-avail-bseq (:min-available-broadcast-seq bcast-sel)
-                                                    max-bseq (:last-broadcast-seq bcast-sel)
-                                                    fresh-b (:filtered-bcasts bcast-sel)]
-                                                (when-not (.-writableEnded res)
-                                                  (send-json! res 200 {"ok" true
-                                                                       "pubkey" norm-pk
-                                                                       "relay_id" (str (or (:relay-id st) "relay-default"))
-                                                                       "messages" fresh-m
-                                                                       "broadcasts" fresh-b
-                                                                       "last_broadcast_seq" max-bseq
-                                                                       "min_available_broadcast_seq" min-avail-bseq}))))))
-                                wake-fn (letfn [(do-wake []
-                                                  (swap! waiters-atom
-                                                         (fn [m]
-                                                           (let [m1 (if-let [s (get m norm-pk)]
-                                                                      (let [s' (disj s do-wake)]
-                                                                        (if (empty? s') (dissoc m norm-pk) (assoc m norm-pk s')))
-                                                                      m)
-                                                                 m2 (if-let [s (get m1 :broadcast)]
-                                                                      (let [s' (disj s do-wake)]
-                                                                        (if (empty? s') (dissoc m1 :broadcast) (assoc m1 :broadcast s')))
-                                                                      m1)]
-                                                             m2)))
-                                                  (try (.removeListener req "close" do-wake) (catch :default _ nil))
-                                                  (finish!))]
-                                          do-wake)
-                                [admitted? w-effs]
-                                (check-bounded-waiter-admission waiters-atom norm-pk wake-fn)]
-                            (if-not admitted?
-                              (do
-                                (when (:shell-atom rt)
-                                  (doseq [eff w-effs]
-                                    (swap! (:shell-atom rt) core-infra/record-shell-diagnostic eff)))
-                                (send-json! res 503 {:ok false :error "http-waiter-cap-exceeded"}))
-                              (do
-                                (swap! waiters-atom #(-> % (update norm-pk (fnil conj #{}) wake-fn) (update :broadcast (fnil conj #{}) wake-fn)))
-                                (swap! poll-st assoc :timer-id (js/setTimeout wake-fn wait-ms))
-                                (.on req "close" wake-fn))))
-                          (send-json! res 200 (:response r)))))))))]
+              (if exceeded?
+                (send-json! res 413 {:ok false :error "payload-too-large"})
+                (let [body-json (when (and body-buf (pos? (.-length body-buf)))
+                                  (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
+                      qparams (core-infra/parse-query-params query-str)
+                      pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
+                      parse-int (fn [v d] (let [n (js/parseInt (str (or v d)) 10)] (long (if (js/isNaN n) d n))))
+                      since-seq (parse-int (or (get body-json "since_seq") (get body-json "since-seq")
+                                               (get qparams "since_seq") (get qparams "since-seq")
+                                               (get-header req "x-bitecho-since-seq")) 0)
+                      since-bseq (parse-int (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
+                                                (get qparams "since_broadcast_seq") (get qparams "since-broadcast-seq")
+                                                (get-header req "x-bitecho-since-broadcast-seq")) 0)
+                      raw-poll-epoch (let [v (cond
+                                               (contains? body-json "poll_epoch") (get body-json "poll_epoch")
+                                               (contains? body-json "poll-epoch") (get body-json "poll-epoch")
+                                               (contains? qparams "poll_epoch") (get qparams "poll_epoch")
+                                               (contains? qparams "poll-epoch") (get qparams "poll-epoch")
+                                               :else (get-header req "x-bitecho-poll-epoch"))]
+                                       (when (some? v) v))
+                      ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
+                                           (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
+                      nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
+                      sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
+                      raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
+                                   (get body-json "timeout_ms") (get body-json "timeout-ms")
+                                   (get qparams "wait_ms") (get qparams "wait-ms")
+                                   (get qparams "timeout_ms") (get qparams "timeout-ms")
+                                   (get-header req "x-bitecho-wait-ms"))
+                      wait-ms (min 25000 (max 0 (parse-int raw-wait 0)))
+                      raw-subs (or (get body-json "subnets") (get qparams "subnets") (get-header req "x-bitecho-subnets"))
+                      subs (cond
+                             (coll? raw-subs) (mapv (comp str/trim str) raw-subs)
+                             (and (string? raw-subs) (not (str/blank? raw-subs))) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
+                             :else nil)
+                      sub-filter-set (when (seq subs) (set subs))
+                      now-ms (.now js/Date)
+                      poll-ev (cond-> {:type :relay-poll
+                                       :pubkey pubkey
+                                       :since-seq since-seq
+                                       :since-broadcast-seq since-bseq
+                                       :timestamp-ms ts-ms
+                                       :nonce nonce
+                                       :signature sig
+                                       :current-epoch (current-finalized-epoch rt)
+                                       :now-ms now-ms}
+                                (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
+                                (seq subs) (assoc :subnets subs))
+                      auth-src (relay/extract-authenticated-relay-poll-source @relay-atom poll-ev remote-ip)
+                      def-action (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
+                  (if (contains? #{:ban :drop} def-action)
+                    (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+                    (let [r (reduce-relay-atom! relay-atom poll-ev)]
+                      (if-not (:ok? r)
+                        (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
+                        (let [msgs (get-in r [:response "messages"] [])
+                              bcasts (get-in r [:response "broadcasts"] [])
+                              norm-pk (get-in r [:response "pubkey"])]
+                          (if (and (pos? wait-ms) (empty? msgs) (empty? bcasts) norm-pk)
+                            (let [poll-st (make-io-cell {:finished? false :timer-id nil})
+                                  finish! (fn []
+                                            (let [prev (swap-prev! poll-st assoc :finished? true)]
+                                              (when-not (:finished? prev)
+                                                (when-let [t (:timer-id prev)] (js/clearTimeout t))
+                                                (let [st @relay-atom
+                                                      now-fin (.now js/Date)
+                                                      cutoff (- now-fin (long (get st :ttl-ms 86400000)))
+                                                      max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
+                                                      eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
+                                                      raw-inbox (get-in st [:inboxes norm-pk] [])
+                                                      fresh-m (if (empty? raw-inbox)
+                                                                []
+                                                                (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
+                                                                               (>= (long (:received-at % 0)) cutoff))
+                                                                         raw-inbox))
+                                                      bcast-sel (relay/select-poll-broadcasts st since-bseq now-fin sub-filter-set)
+                                                      min-avail-bseq (:min-available-broadcast-seq bcast-sel)
+                                                      max-bseq (:last-broadcast-seq bcast-sel)
+                                                      fresh-b (:filtered-bcasts bcast-sel)]
+                                                  (when-not (.-writableEnded res)
+                                                    (send-json! res 200 {"ok" true
+                                                                         "pubkey" norm-pk
+                                                                         "relay_id" (str (or (:relay-id st) "relay-default"))
+                                                                         "messages" fresh-m
+                                                                         "broadcasts" fresh-b
+                                                                         "last_broadcast_seq" max-bseq
+                                                                         "min_available_broadcast_seq" min-avail-bseq}))))))
+                                  wake-fn (letfn [(do-wake []
+                                                    (swap! waiters-atom
+                                                           (fn [m]
+                                                             (let [m1 (if-let [s (get m norm-pk)]
+                                                                        (let [s' (disj s do-wake)]
+                                                                          (if (empty? s') (dissoc m norm-pk) (assoc m norm-pk s')))
+                                                                        m)
+                                                                   m2 (if-let [s (get m1 :broadcast)]
+                                                                        (let [s' (disj s do-wake)]
+                                                                          (if (empty? s') (dissoc m1 :broadcast) (assoc m1 :broadcast s')))
+                                                                        m1)]
+                                                               m2)))
+                                                    (try (.removeListener req "close" do-wake) (catch :default _ nil))
+                                                    (finish!))]
+                                            do-wake)
+                                  [admitted? w-effs]
+                                  (check-bounded-waiter-admission waiters-atom norm-pk wake-fn)]
+                              (if-not admitted?
+                                (do
+                                  (when (:shell-atom rt)
+                                    (doseq [eff w-effs]
+                                      (swap! (:shell-atom rt) core-infra/record-shell-diagnostic eff)))
+                                  (send-json! res 503 {:ok false :error "http-waiter-cap-exceeded"}))
+                                (do
+                                  (swap! waiters-atom #(-> % (update norm-pk (fnil conj #{}) wake-fn) (update :broadcast (fnil conj #{}) wake-fn)))
+                                  (swap! poll-st assoc :timer-id (js/setTimeout wake-fn wait-ms))
+                                  (.on req "close" wake-fn))))
+                            (send-json! res 200 (:response r))))))))))]
         (if (= method "POST")
           (read-req-body-bounded! req 65536 process-poll!)
           (process-poll! nil false))))
@@ -3588,7 +3665,7 @@
           (contains? #{:ban :drop} def-action)
           (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
 
-          (not (and dir-path (light-core/valid-directory-path? dir-path)))
+          (not (and dir-path (hub-identity/valid-directory-path? dir-path)))
           (send-json! res 400 {:ok false :error "invalid-directory-path" :path dir-path})
 
           :else
@@ -3610,13 +3687,13 @@
                                (or (get parsed "rotation_record")
                                    (get parsed "rotation-record")
                                    (:rotation-record parsed)))
-                     norm-dir-path (light-core/normalize-directory-path dir-path)
+                     norm-dir-path (hub-identity/normalize-directory-path dir-path)
                      ptr-path (str "dir/" net-uri "/" norm-dir-path)
                      existing-res (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
                                     (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms)))
                      existing-desc (when (:ok? existing-res)
                                      (decode-directory-blob (:blob existing-res)))
-                     val-res (light-core/validate-directory-register-request
+                     val-res (hub-identity/validate-directory-register-request
                               {:net-uri net-uri
                                :dir-path norm-dir-path
                                :pop pop-map
@@ -3636,7 +3713,7 @@
                               (crypto/generate-keypair (str "dir-authority-" sid)))
                          auth-priv (or (:auth-priv resolved-auth) (:private kp))
                          auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
-                         cs (light-core/countersign-directory-pop
+                         cs (hub-identity/countersign-directory-pop
                              auth-priv auth-pub pop-map (current-finalized-epoch rt))]
                      (if-not (:ok? cs)
                        (send-json! res 400 {:ok false :error "invalid-directory-pop"})
@@ -3714,7 +3791,7 @@
       (if (= "application/fressian" (:blob/media-type blob))
         (fressian/decode-wire b)
         (let [s (.toString (u8->buf b) "utf8")]
-          (or (light-core/parse-directory-descriptor-text s)
+          (or (hub-identity/parse-directory-descriptor-text s)
               (js->clj (js/JSON.parse s) :keywordize-keys true))))
       (catch :default _ nil))))
 
@@ -3902,15 +3979,15 @@
                                                                                 (:domain base-cfg)
                                                                                 "bitecho.org"))))
                                      raw-dir-path (when (map? pop) (or (:nickname pop) (get pop "nickname")))
-                                     norm-dir-path (when (and (string? raw-dir-path) (light-core/valid-directory-path? raw-dir-path))
-                                                     (light-core/normalize-directory-path raw-dir-path))
+                                     norm-dir-path (when (and (string? raw-dir-path) (hub-identity/valid-directory-path? raw-dir-path))
+                                                     (hub-identity/normalize-directory-path raw-dir-path))
                                      ptr-path (when norm-dir-path (str "dir/" net-uri "/" norm-dir-path))
                                      existing-res (when ptr-path
                                                     (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
                                                       (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms))))
                                      existing-desc (when (:ok? existing-res)
                                                      (decode-directory-blob (:blob existing-res)))
-                                     val-res (light-core/validate-directory-register-request
+                                     val-res (hub-identity/validate-directory-register-request
                                               {:net-uri net-uri
                                                :dir-path norm-dir-path
                                                :pop pop
@@ -3924,7 +4001,7 @@
                                          kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid-default)))
                                          auth-priv (or (:auth-priv resolved-auth) (:private kp))
                                          auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
-                                         cs (light-core/countersign-directory-pop auth-priv auth-pub pop cur-ep)]
+                                         cs (hub-identity/countersign-directory-pop auth-priv auth-pub pop cur-ep)]
                                      (if-not (:ok? cs)
                                        {:ok? false :error :invalid-directory-pop}
                                        (let [desc-wire (:descriptor cs)
@@ -4070,7 +4147,7 @@
     (let [urls (resolve-faucet-validator-urls (:config rt))
           total (count urls)]
       (when (pos? total)
-        (let [acc-atom (atom {:snaps [] :done 0})
+        (let [acc-atom (make-io-cell {:snaps [] :done 0})
               finish! (fn []
                         (let [{:keys [snaps done]} (swap! acc-atom update :done inc)]
                           (when (= done total)
@@ -4458,7 +4535,9 @@
                      (send-json! res 503 {:ok false :error "validator-consensus-unavailable"})
 
                      :else
-                     (let [chk (deploy/stage-config-pointer @sa ptr-map {:bft? true})]
+                     (let [chk (deploy/stage-config-pointer
+                                @sa ptr-map
+                                (core-infra/resolve-full-node-stage-admission-epoch @sa))]
                        (if-not (:ok? chk)
                          (do
                            (doseq [eff (:effects chk)]
@@ -4759,15 +4838,15 @@
   [^js client-sock ^js backend-sock shell-atom]
   (let [pair-id (str "pt-" (get-in (swap! runtime-metrics-atom update-in [:passthrough-registry :next-id] (fnil inc 0))
                                    [:passthrough-registry :next-id]))
-        pair-atom (atom (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id}))
-        drain-atom (atom {:started-at nil :timer nil})
+        pair-atom (make-io-cell (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id}))
+        drain-atom (make-io-cell {:started-at nil :timer nil})
         diag-cleanup-err! (fn [op ^js e]
                             (apply-shell-event! shell-atom
                                                 {:type :drop
                                                  :reason :passthrough-cleanup-error
                                                  :detail (str op ":" (or (when e (.-message e)) (str e)))}))
         clear-timer! (fn []
-                       (let [prev (first (swap-vals! drain-atom assoc :timer nil))]
+                       (let [prev (swap-prev! drain-atom assoc :timer nil)]
                          (when-let [t (:timer prev)]
                            (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long (or % 0)))))
                            (js/clearTimeout t))))
@@ -4860,7 +4939,7 @@
                               ms (long (or (:timeout-ms eff) core-infra/default-passthrough-drain-timeout-ms))
                               ^js t (js/setTimeout
                                      (fn []
-                                       (let [prev (first (swap-vals! drain-atom assoc :timer nil))]
+                                       (let [prev (swap-prev! drain-atom assoc :timer nil)]
                                          (when (:timer prev)
                                            (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long (or % 0)))))))
                                        (step! {:type :drain-timeout :side side :generation 1}))
@@ -4923,7 +5002,7 @@
 (defn- handle-passthrough-socket!
   [^js client-sock {:keys [domain sni-domain sni-routes internal-https-port ingress-target connect-targets connect-routes peek-timeout-ms shell-atom]}]
   (let [^js chunks #js []
-        handled? (atom false)
+        handled? (make-io-cell false)
         on-pre-error (fn [_] (reset! handled? true))
         dispatch! (fn []
                     (when (compare-and-set! handled? false true)
@@ -5077,7 +5156,7 @@
 
 (defn- start-smtp-server!
   [config rt on-ready]
-  (let [shell-atom (atom (core-infra/init-shell-state :smtp-shell))
+  (let [shell-atom (init-cursor! runtime-metrics-atom [:subsystems :smtp-shell] (core-infra/init-shell-state :smtp-shell))
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         smtp-cfg (get config :smtp {})
@@ -5087,7 +5166,7 @@
         max-bytes (long (get smtp-cfg :max-message-bytes 131072))
         allowed (get smtp-cfg :allowed-recipients #{})
         socket-timeout-ms (long (get smtp-cfg :socket-timeout-ms 30000))
-        seq-counter (atom 0)
+        seq-counter (init-cursor! runtime-metrics-atom [:subsystems :smtp-seq] 0)
         srv (.createServer
              node-net
              (fn [sock]
@@ -5098,7 +5177,7 @@
                                                                           :allowed-recipients allowed
                                                                           :tls-active? false
                                                                           :tls-capable? (boolean tls-ctx)}))
-                     sess-atom (atom {:st (:state greet) :buf ""})
+                     sess-atom (make-io-cell {:st (:state greet) :buf ""})
                      attach-stream!
                      (fn attach-stream! [stream]
                        (.setTimeout stream socket-timeout-ms)
@@ -5375,11 +5454,11 @@
   (let [budget (max 1 (long (or slice-budget-ms 4)))
         gap-ms (max 1 (long (or yield-ms 8)))
         t0 (.now js/Date)
-        enc-state (atom {:cpu-ms 0
-                         :enc (fressian/init-chunked-encode
-                               safe-state
-                               (cond-> {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}
-                                 reusable-writer (assoc :reusable-writer reusable-writer)))})]
+        enc-state (make-io-cell {:cpu-ms 0
+                                 :enc (fressian/init-chunked-encode
+                                       safe-state
+                                       (cond-> {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}
+                                         reusable-writer (assoc :reusable-writer reusable-writer)))})]
     (letfn [(run-slice! []
               (js/setTimeout
                (fn []
@@ -5789,7 +5868,7 @@
       (do
         (swap! state-atom update :dropped-network-events-count (fnil inc 0))
         (log-diagnostic! {:effect :diagnose :reason :dropped-network-event :event-type (:type event)}))
-      (let [queue-atom (atom (conj #queue [] event))
+      (let [queue-atom (make-io-cell (conj #queue [] event))
             tick? (= (:type event) :tick)]
         (loop [steps 0]
           (when (and (seq @queue-atom) (< steps 256))
@@ -5993,9 +6072,9 @@
             (try (api/close! agent-node) (catch :default _ nil)))
 
           :else
-          (let [conn-key (atom [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq (fnil inc 0)))])
+          (let [conn-key (make-io-cell [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq (fnil inc 0)))])
                 init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns @agent-conns) {}))))))
-                node-gen (atom init-gen)]
+                node-gen (make-io-cell init-gen)]
             (when-let [sh (:source-hash conn-dec)]
               (swap! runtime-metrics-atom assoc-in [:anon-source-hashes @conn-key] sh))
             (try (api/set-max-message-size! agent-node) (catch :default _ nil))
@@ -6515,8 +6594,8 @@
         auth-pub (:pubkey-hex identity)
         auth-priv (:privkey-bytes identity)
         targets ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org"]
-        pub-atom (atom {:seq 0 :prev-rates nil :voucher-state {}})
-        ledger-atom (atom (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
+        pub-atom (init-cursor! runtime-metrics-atom [:subsystems :validator-telemetry-pub] {:seq 0 :prev-rates nil :voucher-state {}})
+        ledger-atom (init-cursor! runtime-metrics-atom [:subsystems :validator-telemetry-ledger] (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
         sample-stall-10s!
         (fn []
           (try
@@ -6696,9 +6775,9 @@
   ([url-str timeout-ms cb]
    (fetch-url-bytes-async! url-str timeout-ms nil cb))
   ([url-str timeout-ms extra-opts cb]
-   (let [req-atom (atom {:settled? false :total-timer nil :active-req nil :received-len 0})
+   (let [req-atom (make-io-cell {:settled? false :total-timer nil :active-req nil :received-len 0})
          done! (fn [res]
-                 (let [prev (first (swap-vals! req-atom assoc :settled? true :total-timer nil))]
+                 (let [prev (swap-prev! req-atom assoc :settled? true :total-timer nil)]
                    (when-not (:settled? prev)
                      (when-let [t (:total-timer prev)]
                        (js/clearTimeout t))
@@ -6833,9 +6912,9 @@
             probe-ms (long (or (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms))
             chunk-ms (long (or (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms))
             total-ms (long (or (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0)))
-            overall-atom (atom {:settled? false :timer nil})
+            overall-atom (make-io-cell {:settled? false :timer nil})
             finish! (fn [res]
-                      (let [prev (first (swap-vals! overall-atom assoc :settled? true :timer nil))]
+                      (let [prev (swap-prev! overall-atom assoc :settled? true :timer nil)]
                         (when-not (:settled? prev)
                           (when-let [t (:timer prev)]
                             (js/clearTimeout t))
@@ -6849,16 +6928,16 @@
                         peer-node (:node conn)
                         ch-id (or (core-mesh/conn-channel-id conn) 0)
                         req-id (str "full-mesh-upd-" gen "-" idx "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (.now js/Date))
-                        peer-atom (atom {:asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
-                                         :settled? false
-                                         :chunk-timer nil})
+                        peer-atom (make-io-cell {:asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
+                                                 :settled? false
+                                                 :chunk-timer nil})
                         cleanup-peer! (fn []
                                         (swap! runtime-metrics-atom update :peer-mesh-chunk-handlers dissoc req-id)
-                                        (let [prev (first (swap-vals! peer-atom assoc :chunk-timer nil))]
+                                        (let [prev (swap-prev! peer-atom assoc :chunk-timer nil)]
                                           (when-let [t (:chunk-timer prev)]
                                             (js/clearTimeout t))))
                         fail-peer! (fn [reason]
-                                     (let [prev (first (swap-vals! peer-atom assoc :settled? true))]
+                                     (let [prev (swap-prev! peer-atom assoc :settled? true)]
                                        (when-not (:settled? prev)
                                          (cleanup-peer!)
                                          (try-peer! (inc idx) reason))))
@@ -6888,7 +6967,7 @@
                                        (fail-peer! (or (:error step) :mesh-chunk-error))
 
                                        (:done? step)
-                                       (let [prev (first (swap-vals! peer-atom assoc :settled? true))]
+                                       (let [prev (swap-prev! peer-atom assoc :settled? true)]
                                          (when-not (:settled? prev)
                                            (cleanup-peer!)
                                            (finish! {:ok? true :bytes (:bytes step) :source :mesh :peer peer-hex})))
@@ -6934,26 +7013,26 @@
            read-cur-epoch (fn []
                             (let [ep (when state-atom (:epoch @state-atom))]
                               (when (and (integer? ep) (pos? ep)) ep)))
-           updater-atom (atom (deploy/init-light-updater-state
-                               (cond-> {:node-id nid
-                                        :artifact-role :full-node
-                                        :current-version full-node-version
-                                        :current-cid (running-bundle-sha256)
-                                        :pointer-url pointer-url
-                                        :force-http? (boolean (:auto-update-force-http? config))
-                                        :trusted-deploy-authorities trusted-auths
-                                        :pinned-version (:pin-version config)
-                                        :poll-interval-ms poll-ms}
-                                 (some? (:deploy-crl-url config)) (assoc :crl-url (:deploy-crl-url config))
-                                 (some? (:require-pqc-identity? config)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? config)))
-                                 (some? (:enforce-deploy-quorum? config)) (assoc :enforce-deploy-quorum? (boolean (:enforce-deploy-quorum? config)))
-                                 (some? (:deploy-channel config)) (assoc :deploy-channel (:deploy-channel config))
-                                 (some? (:deploy-grace-until-epoch config)) (assoc :deploy-grace-until-epoch (:deploy-grace-until-epoch config))
-                                 (some? (:max-config-seq-floor-jump config)) (assoc :max-config-seq-floor-jump (:max-config-seq-floor-jump config))
-                                 (seq (:revoked-deploy-authorities config)) (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities config)))
-                                 (some? (:min-config-seq-floor config)) (assoc :min-config-seq-floor (:min-config-seq-floor config))
-                                 (some? persisted-pol) (assoc :persisted-policy persisted-pol))))
-           stage-atom (atom {:bytes nil :path nil :write-promise nil :retry-timer nil})
+           updater-atom (init-cursor! runtime-metrics-atom [:subsystems :auto-updater] (deploy/init-light-updater-state
+                                                                                        (cond-> {:node-id nid
+                                                                                                 :artifact-role :full-node
+                                                                                                 :current-version full-node-version
+                                                                                                 :current-cid (running-bundle-sha256)
+                                                                                                 :pointer-url pointer-url
+                                                                                                 :force-http? (boolean (:auto-update-force-http? config))
+                                                                                                 :trusted-deploy-authorities trusted-auths
+                                                                                                 :pinned-version (:pin-version config)
+                                                                                                 :poll-interval-ms poll-ms}
+                                                                                          (some? (:deploy-crl-url config)) (assoc :crl-url (:deploy-crl-url config))
+                                                                                          (some? (:require-pqc-identity? config)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? config)))
+                                                                                          (some? (:enforce-deploy-quorum? config)) (assoc :enforce-deploy-quorum? (boolean (:enforce-deploy-quorum? config)))
+                                                                                          (some? (:deploy-channel config)) (assoc :deploy-channel (:deploy-channel config))
+                                                                                          (some? (:deploy-grace-until-epoch config)) (assoc :deploy-grace-until-epoch (:deploy-grace-until-epoch config))
+                                                                                          (some? (:max-config-seq-floor-jump config)) (assoc :max-config-seq-floor-jump (:max-config-seq-floor-jump config))
+                                                                                          (seq (:revoked-deploy-authorities config)) (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities config)))
+                                                                                          (some? (:min-config-seq-floor config)) (assoc :min-config-seq-floor (:min-config-seq-floor config))
+                                                                                          (some? persisted-pol) (assoc :persisted-policy persisted-pol))))
+           stage-atom (init-cursor! runtime-metrics-atom [:subsystems :auto-updater-stage] {:bytes nil :path nil :write-promise nil :retry-timer nil})
            fsp (.-promises node-fs)
            peer-conns (:peer-conns mesh-ctx)
            rt (:rt mesh-ctx)
@@ -7203,7 +7282,7 @@
        (fn []
          (js/clearTimeout t0)
          (js/clearInterval iv)
-         (let [prev (first (swap-vals! stage-atom assoc :retry-timer nil))]
+         (let [prev (swap-prev! stage-atom assoc :retry-timer nil)]
            (when-let [rt-t (:retry-timer prev)]
              (js/clearTimeout rt-t))))))))
 
@@ -7249,10 +7328,18 @@
                            (bip048-rt/merge-voted-floor-into-state base loaded-floor)
                            base))
          state-atom (atom initial-state)
-         peer-conns (atom {})
-         agent-conns (atom {})
-         peer-snapshot-waiters (atom {})
-         ledger-sync-atom (atom (core-mesh/init-ledger-sync-state))
+         validator-shell-atom (atom {:peer-conns {}
+                                     :agent-conns {}
+                                     :peer-snapshot-waiters {}
+                                     :ledger-sync (core-mesh/init-ledger-sync-state)
+                                     :interval nil
+                                     :peer-ice-pwds {}
+                                     :val-aux {:stun-handle nil :stop-updater nil}
+                                     :http-srv nil})
+         peer-conns (root-path-cursor validator-shell-atom :peer-conns)
+         agent-conns (root-path-cursor validator-shell-atom :agent-conns)
+         peer-snapshot-waiters (root-path-cursor validator-shell-atom :peer-snapshot-waiters)
+         ledger-sync-atom (root-path-cursor validator-shell-atom :ledger-sync)
          cluster-cfg (get config :cluster {})
          nodes-cfg (get cluster-cfg :nodes {})
          sorted-ids (vec (sort-by name (keys nodes-cfg)))
@@ -7297,7 +7384,7 @@
          timeout-ms (max 20000 (* 2 tick-interval))
          rem-ms (mod (.now js/Date) tick-interval)
          initial-delay (if (zero? rem-ms) tick-interval (- tick-interval rem-ms))
-         interval-atom (atom nil)
+         interval-atom (root-path-cursor validator-shell-atom :interval)
          maybe-trigger-ledger-reconcile!
          (fn []
            (when (and (:needs-ledger-reconcile? @state-atom)
@@ -7353,7 +7440,7 @@
                                      (pos? (int ingress-tcp-port-raw))
                                      (not= (int ingress-tcp-port-raw) agent-tcp-port))
                             (int ingress-tcp-port-raw))
-         peer-ice-pwds (atom {})
+         peer-ice-pwds (root-path-cursor validator-shell-atom :peer-ice-pwds)
          agent-listener (when listen-agents?
                           (api/listen! {:port agent-port
                                         :cert-data (:cert-data identity)
@@ -7379,14 +7466,14 @@
          val-stun-enabled? (and (not (:embedded? opts))
                                 (or (true? (get-in config [:stun :enabled?]))
                                     (pos? val-stun-port)))
-         val-aux-atom (atom {:stun-handle nil :stop-updater nil})
+         val-aux-atom (root-path-cursor validator-shell-atom :val-aux)
          _ (when val-stun-enabled?
              (start-stun-server!
               (cond-> config
                 (pos? val-stun-port) (assoc-in [:stun :port] val-stun-port))
               nil
               (fn [h] (swap! val-aux-atom assoc :stun-handle h))))
-         http-srv-atom (atom nil)
+         http-srv-atom (root-path-cursor validator-shell-atom :http-srv)
          _ (start-validator-http-server!
             (get config :http {})
             ctx
@@ -7459,10 +7546,10 @@
       (cb [])
       (let [n-str (str (or nonce ""))
             k [target-pubkey n-str]
-            snaps-atom (atom [])
-            q-atom (atom {:settled? false :timer-id nil})
+            snaps-atom (make-io-cell [])
+            q-atom (make-io-cell {:settled? false :timer-id nil})
             finish! (fn []
-                      (let [prev (first (swap-vals! q-atom assoc :settled? true :timer-id nil))]
+                      (let [prev (swap-prev! q-atom assoc :settled? true :timer-id nil)]
                         (when-not (:settled? prev)
                           (when-let [t (:timer-id prev)] (js/clearTimeout t))
                           (swap! w-atom dissoc k)
@@ -7493,7 +7580,7 @@
                         80))]
     (if-not (and ip http-port target-pubkey)
       (cb nil)
-      (let [settled? (atom false)
+      (let [settled? (make-io-cell false)
             done! (fn [v] (when (compare-and-set! settled? false true) (cb v)))
             path (str "/relay/v1/chain-state?pubkey=" (js/encodeURIComponent (str target-pubkey))
                       "&nonce=" (js/encodeURIComponent (str (or nonce "")))
@@ -7541,19 +7628,19 @@
                base-snaps (cond-> []
                             local-snap (conj local-snap)
                             (seq mesh-snaps) (into mesh-snaps))
-               seen-pks (set (keep #(light-core/normalize-pubkey-hex (:validator-pubkey %)) base-snaps))
+               seen-pks (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) base-snaps))
                val-nodes (get-in (:config vnode) [:cluster :nodes] {})
                infra-nodes (get-in (:config rt) [:cluster :nodes] {})
                all-nodes (merge val-nodes infra-nodes)
                rem-http-nodes (->> (for [[nid ncfg] all-nodes]
                                      (assoc ncfg :node-id nid))
                                    (filter (fn [ncfg]
-                                             (let [pk (light-core/normalize-pubkey-hex (:pubkey ncfg))]
+                                             (let [pk (hub-common/normalize-pubkey-hex (:pubkey ncfg))]
                                                (and pk (not (contains? seen-pks pk))))))
                                    vec)]
            (if (or (>= (count seen-pks) 4) (empty? rem-http-nodes))
              (cb base-snaps)
-             (let [acc-atom (atom {:rem (count rem-http-nodes) :snaps base-snaps})]
+             (let [acc-atom (make-io-cell {:rem (count rem-http-nodes) :snaps base-snaps})]
                (doseq [n rem-http-nodes]
                  (query-peer-http-local-snapshot!
                   n target-pubkey nonce
@@ -7609,8 +7696,8 @@
   (let [started-ms (.now js/Date)
         nid (if (keyword? node-id) (name node-id) (str node-id))
         state-dir (:state-dir rt)
-        pub-atom (atom {:seq 0 :sla-seq 0 :idx-seq 0 :prev-rates nil})
-        ledger-atom (atom (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
+        pub-atom (init-cursor! runtime-metrics-atom [:subsystems :infra-telemetry-pub] {:seq 0 :sla-seq 0 :idx-seq 0 :prev-rates nil})
+        ledger-atom (init-cursor! runtime-metrics-atom [:subsystems :infra-telemetry-ledger] (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
         sample-stall-10s!
         (fn []
           (try
@@ -8097,7 +8184,7 @@
                     :advertise? (:advertise? pol)
                     :wal-lines wal-lines
                     :now-ms (.now js/Date)})
-            gw-atom (atom gw-st)
+            gw-atom (init-cursor! runtime-metrics-atom [:subsystems :service-gateway] gw-st)
             gw-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
             wal-fn (fn [effects]
                      (append-service-gateway-wal-effects! raw-sd effects))]
@@ -8158,7 +8245,8 @@
             lock-state (:lock-state lock-res)
             node-id (let [nid (or (:node/id config) (:node-id config) :ns3)]
                       (if (keyword? nid) nid (keyword (str nid))))
-            rt-shell-atom (atom (core-infra/init-shell-state :subnet-runtime))
+            infra-root-atom (atom {})
+            rt-shell-atom (init-cursor! infra-root-atom :rt-shell (core-infra/init-shell-state :subnet-runtime))
             _ (apply-shell-event! rt-shell-atom {:type :start})
             rt-gen (:generation @rt-shell-atom)
             ident (load-or-create-node-identity! state-dir node-id rt-shell-atom)
@@ -8183,17 +8271,19 @@
                                 {:error (:error policy-boot) :diagnose (:diagnose policy-boot)})))
             inst0 instance
             tls-secret (resolve-tls-secret config)
-            tls-ctx-atom (atom nil)
-            tls-pem-atom (atom nil)
+            tls-ctx-atom (init-cursor! infra-root-atom :tls-ctx nil)
+            tls-pem-atom (init-cursor! infra-root-atom :tls-pem nil)
             raw-val-cfg (or (:validator config) (when (:enable-validator? config) {}))
             has-embedded-val? (and (map? raw-val-cfg)
                                    (or (seq (:cluster raw-val-cfg))
                                        (seq (:genesis-ledger raw-val-cfg))
                                        (seq (:validators raw-val-cfg))
                                        (:enable-validator? config)))
-            rt-atom (atom nil)
+            rt-atom (init-cursor! infra-root-atom :rt nil)
             state-root-atom
-            (atom
+            (init-cursor!
+             infra-root-atom
+             :state-root
              (reduce (fn [r spec]
                        (first (state-root/register-resource-registry r spec)))
                      (state-root/register-persistence-sanitizer
@@ -8223,18 +8313,18 @@
                         :lock-state lock-state
                         :state-root-atom state-root-atom
                         :shell-atom rt-shell-atom
-                        :subnet-atom (atom inst0)
-                        :staged-unhashed-bytes-atom (atom 0)
-                        :compressed-cache-atom (atom (core-infra/new-compression-cache))
-                        :app-release-atom (atom (app-release/init-release-state
-                                                 {:genesis-anchor-cid (or (:genesis-anchor-cid config)
-                                                                          (get-in inst0 [:policy :subnet/genesis-policy-cid]))
-                                                  :trusted-signers (or (:release-signers config)
-                                                                       (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
-                                                  :threshold (or (:release-threshold config) 2)
-                                                  :require-pqc-identity? (boolean (:require-pqc-identity? config))
-                                                  :max-bytes (:app-release-max-bytes config)}))
-                        :epoch-atom (atom 1)
+                        :subnet-atom (init-cursor! infra-root-atom :subnet inst0)
+                        :staged-unhashed-bytes-atom (init-cursor! infra-root-atom :staged-unhashed-bytes 0)
+                        :compressed-cache-atom (init-cursor! infra-root-atom :compressed-cache (core-infra/new-compression-cache))
+                        :app-release-atom (init-cursor! infra-root-atom :app-release (app-release/init-release-state
+                                                                                      {:genesis-anchor-cid (or (:genesis-anchor-cid config)
+                                                                                                               (get-in inst0 [:policy :subnet/genesis-policy-cid]))
+                                                                                       :trusted-signers (or (:release-signers config)
+                                                                                                            (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
+                                                                                       :threshold (or (:release-threshold config) 2)
+                                                                                       :require-pqc-identity? (boolean (:require-pqc-identity? config))
+                                                                                       :max-bytes (:app-release-max-bytes config)}))
+                        :epoch-atom (init-cursor! infra-root-atom :epoch 1)
                         :peer-identity ident
                         :default-sender pk
                         :node-privkey sk
@@ -8269,20 +8359,20 @@
                            (swap! runtime-metrics-atom assoc :active-subnet-policies merged-pols))
                          (cond-> base
                            (seq merged-pols) (assoc :subnet-policies merged-pols)))
-            relay-atom (atom (relay/init-relay-state relay-opts))
+            relay-atom (init-cursor! infra-root-atom :relay (relay/init-relay-state relay-opts))
             _ (swap! rt-atom assoc :relay-atom relay-atom)
-            waiters-atom (atom {})
-            faucet-atom (atom (faucet/init-faucet-state (or (:faucet config) {})))
-            limiter-atom (atom (dns-proto/init-limiter {:capacity 100.0
-                                                        :refill-per-sec 20.0
-                                                        :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)}))
-            http-shell-atom (atom (core-infra/init-shell-state :http-shell))
+            waiters-atom (init-cursor! infra-root-atom :waiters {})
+            faucet-atom (init-cursor! infra-root-atom :faucet (faucet/init-faucet-state (or (:faucet config) {})))
+            limiter-atom (init-cursor! infra-root-atom :http-limiter (dns-proto/init-limiter {:capacity 100.0
+                                                                                              :refill-per-sec 20.0
+                                                                                              :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)}))
+            http-shell-atom (init-cursor! infra-root-atom :http-shell (core-infra/init-shell-state :http-shell))
             _ (apply-shell-event! http-shell-atom {:type :start})
             http-gen (:generation @http-shell-atom)
-            handles-atom (atom {:dns nil :smtp nil :stun nil})
-            ready-atom (atom {:ports {:http-port 0 :https-port 0 :dns-udp-port 0 :smtp-port 0 :stun-udp-port 0 :diag-port 0}
-                              :pending 0})
-            stop-fns (atom [])
+            handles-atom (init-cursor! infra-root-atom :handles {:dns nil :smtp nil :stun nil})
+            ready-atom (init-cursor! infra-root-atom :ready {:ports {:http-port 0 :https-port 0 :dns-udp-port 0 :smtp-port 0 :stun-udp-port 0 :diag-port 0}
+                                                             :pending 0})
+            stop-fns (init-cursor! infra-root-atom :stop-fns [])
             maybe-emit-ready! (fn []
                                 (let [st (swap! ready-atom update :pending dec)]
                                   (when (zero? (:pending st))
@@ -8543,7 +8633,7 @@
                           (if (and (not (js/isNaN parsed)) (> (long parsed) 0))
                             (long parsed)
                             0))
-                shutting-down? (atom false)
+                shutting-down? (make-io-cell false)
                 shutdown! (fn []
                             (when (compare-and-set! shutting-down? false true)
                               (swap! runtime-metrics-atom
@@ -8661,7 +8751,7 @@
                  (map? relay-st)
                  (map? gov-st)
                  (= 32 (fressian/count-bytes sym-key))
-                 (true? (light-core/valid-pubkey-hex? auth-pk))
+                 (true? (hub-common/valid-pubkey-hex? auth-pk))
                  host-proof-ok?
                  (some? acme-proto/base64url-encode))]
     {:ok ok?
@@ -8732,7 +8822,7 @@
                    (if (and (not (js/isNaN parsed)) (> (long parsed) 0))
                      (long parsed)
                      0))
-         shutting-down? (atom false)
+         shutting-down? (make-io-cell false)
          shutdown! (fn []
                      (when (compare-and-set! shutting-down? false true)
                        (let [wd (js/setTimeout
@@ -8877,7 +8967,15 @@
         require-pqc? (boolean (some #{"--require-pqc"} v))
         require-pqc-validator-qc? (boolean (some #{"--require-pqc-validator-qc"} v))
         enable-peer-devops-admin? (boolean (some #{"--enable-peer-devops-admin"} v))
-        env2-flags (flags/parse-envelope-v2-flags v)]
+        env2-flags (flags/parse-envelope-v2-flags v)
+        explicit-env2-keys (set (keep (fn [[flag k]]
+                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v)
+                                          k))
+                                      [["--envelope-v2-read" :envelope-v2-read?]
+                                       ["--envelope-v2-emit" :envelope-v2-emit?]
+                                       ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
+                                       ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]
+                                       ["--envelope-v2-unpin-epoch" :envelope-v2-unpin-epoch]]))]
     (when-not (:ok? env2-flags)
       (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags)))
                       env2-flags)))
@@ -8885,6 +8983,8 @@
              :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-flags))
              :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-flags))
              :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags))}
+      (seq explicit-env2-keys)
+      (assoc :explicit-cli-keys explicit-env2-keys)
       (some? (:envelope-v2-unpin-epoch env2-flags))
       (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
       principal-id (assoc :principal-id principal-id)

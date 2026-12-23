@@ -8,6 +8,7 @@
    - RFC 5321 `Received:` header builder for SMTP mail delivery."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
@@ -3272,3 +3273,59 @@
                    {:ok? false :valid? false :error "invalid-authority-signature"}))))))
        (catch #?(:clj Exception :cljs :default) e
          {:ok? false :valid? false :error (str "verification-failed: " #?(:clj (.getMessage e) :cljs (.-message e)))})))))
+
+;; =============================================================================
+;; Wave 17A: Finalized Stage Admission Epoch & Live Envelope v2 Policy Resolver
+;; =============================================================================
+
+(defn resolve-full-node-stage-admission-epoch
+  "Pure Wave 17A helper (`CHORE-STAGE-CONFIG-POINTER-L1-ADMISSION-EPOCH`, Axiom 2980 16A L1):
+   binds HTTP `POST /config/v1/stage` pre-admission validation strictly to the consensus finalized
+   epoch (`max` of `:last-executed-finalized-epoch`, `[:streamlet :finalized-epoch]`, `:epoch`, `0`)."
+  [state]
+  (let [s (if (map? state) state {})
+        safe-ep (fn [v] (if (and (integer? v) (not (neg? v))) (long v) 0))
+        eff-ep (max (safe-ep (:last-executed-finalized-epoch s))
+                    (safe-ep (get-in s [:streamlet :finalized-epoch]))
+                    (safe-ep (:epoch s)))]
+    {:bft? true
+     :block-epoch eff-ep}))
+
+(defn resolve-full-node-effective-env2-policy
+  "Pure Wave 17A helper uniting full-node static CLI/boot config (`rt-or-cli`), live consensus state
+   `(:config state)` (`:domains :envelope-v2` / flattened config-pointer overrides), and explicit
+   CLI precedence via `flags/resolve-effective-envelope-v2-policy`.
+   Fails closed (`:ok? false`, all holds OFF) on any invalid config-pointer override."
+  [rt-or-cli live-state boot-cfg]
+  (let [rt (if (map? rt-or-cli) rt-or-cli {})
+        cfg (if (map? boot-cfg) boot-cfg {})
+        live-cfg (if (map? (:config live-state)) (:config live-state) {})
+        env2-keys [:envelope-v2-read? :envelope-v2-emit?
+                   :envelope-v2-pin-enforce? :envelope-v2-pin-persist?
+                   :envelope-v2-unpin-epoch]
+        cli-flags (reduce (fn [m k]
+                            (cond
+                              (contains? rt k) (assoc m k (get rt k))
+                              (contains? cfg k) (assoc m k (get cfg k))
+                              :else m))
+                          {}
+                          env2-keys)
+        explicit-keys (set (or (:explicit-cli-keys rt)
+                               (:explicit-cli-keys cfg)
+                               #{}))
+        live-domain-ovr (let [d (get-in live-cfg [:domains :envelope-v2])]
+                          (cond
+                            (map? d) d
+                            (some #(contains? live-cfg %) env2-keys) (select-keys live-cfg env2-keys)
+                            :else nil))
+        resolved (flags/resolve-effective-envelope-v2-policy
+                  cli-flags
+                  {:explicit-cli-keys explicit-keys
+                   :config-pointer-override live-domain-ovr})]
+    (if (:ok? resolved)
+      resolved
+      (assoc resolved
+             :envelope-v2-read? true
+             :envelope-v2-emit? false
+             :envelope-v2-pin-enforce? false
+             :envelope-v2-pin-persist? false))))

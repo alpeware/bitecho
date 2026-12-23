@@ -2411,3 +2411,99 @@
            :signer (when sig-valid? norm-signer)
            :defense-state def1
            :effects effs1})))))
+
+(defn extract-authenticated-relay-poll-source
+  "Pure Wave 17A helper (`BUG-RELAY-RATE-LIMIT-PRISM-STALL`): cryptographically verifies a
+   `/relay/v1/poll` request BEFORE ingress defense bucketing so authenticated principals behind a
+   shared NAT IP get isolated per-principal `:zero-burn-relay-authenticated` rate buckets instead
+   of colliding in raw-IP `:unauthenticated-ingress` 300s ban buckets.
+   - Fails closed: any missing, malformed, out-of-skew, replayed, or forged signature classifies
+     strictly as `{:authenticated? false :traffic-class :unauthenticated-ingress :source-id remote-ip :source-pubkey nil}`."
+  [relay-state poll-req remote-ip]
+  (let [fallback-ip (let [s (str/trim (str (or remote-ip "unknown")))]
+                      (if (str/blank? s) "unknown" s))
+        v (when (map? poll-req)
+            (verify-poll-request (or relay-state {}) poll-req (:now-ms poll-req)))
+        norm-pk (when (and (map? v) (true? (:ok? v)))
+                  (normalize-pubkey-hex (or (:pubkey v) (:pubkey poll-req) (get poll-req "pubkey"))))]
+    (if (and (true? (:ok? v)) norm-pk)
+      {:authenticated? true
+       :traffic-class :zero-burn-relay-authenticated
+       :source-id (str "principal:" norm-pk)
+       :source-pubkey norm-pk}
+      {:authenticated? false
+       :traffic-class :unauthenticated-ingress
+       :source-id fallback-ip
+       :source-pubkey nil
+       :reason (or (:error v) (:reason v) :poll-auth-failed)})))
+
+(defn extract-authenticated-relay-send-source
+  "Pure Wave 17A helper (`BUG-RELAY-RATE-LIMIT-PRISM-STALL`): cryptographically verifies the outer
+   signature of a `/relay/v1/send` envelope (bytes, hex string, or map) BEFORE ingress defense
+   bucketing so authenticated principals behind a shared NAT IP get isolated per-principal
+   `:zero-burn-relay-authenticated` rate buckets.
+   - Wave 17A `r2` (`Vector 1676 M1`): uses strictly bounded `fressian/decode-wire-bounded` with
+     `fressian/default-v1-compat-decode-opts` so unauthenticated billion-laughs / deeply nested /
+     oversized Fressian payloads fail closed BEFORE rate-limiting without unbounded decode.
+   - Wave 17A `r2` (`Vector 1676 L1`): optional 3rd arg `opts` supports `:verify-v2-fn` (keeping
+     `relay.cljc` free of transitive `bitecho.rpc.envelope-v2` requires per BIP-059-S5 §5.7) so
+     verified `:v 2` frames also classify into `:zero-burn-relay-authenticated` by verified sender.
+   - Fails closed: malformed payloads or invalid signatures classify strictly as
+     `{:authenticated? false :traffic-class :unauthenticated-ingress :source-id remote-ip :source-pubkey nil}`."
+  ([raw-env remote-ip]
+   (extract-authenticated-relay-send-source raw-env remote-ip nil))
+  ([raw-env remote-ip opts]
+   (let [fallback-ip (let [s (str/trim (str (or remote-ip "unknown")))]
+                       (if (str/blank? s) "unknown" s))
+         decode-opts (or (:decode-opts opts) fressian/default-v1-compat-decode-opts)
+         max-bytes (long (or (:max-bytes decode-opts) 262144))
+         wire-bytes (cond
+                      (bytes? raw-env) raw-env
+                      (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes)))
+                      (try (basalt/hex->bytes raw-env)
+                           (catch #?(:clj Exception :cljs :default) _ nil))
+                      (map? raw-env) (try (fressian/encode-canonical raw-env)
+                                          (catch #?(:clj Exception :cljs :default) _ nil))
+                      :else nil)
+         size-ok? (boolean (and wire-bytes (<= (fressian/count-bytes wire-bytes) max-bytes)))
+         bounded-res (when size-ok?
+                       (try (fressian/decode-wire-bounded wire-bytes decode-opts)
+                            (catch #?(:clj Exception :cljs :default) _ nil)))
+         decoded (when (and (map? bounded-res) (true? (:ok? bounded-res)) (map? (:value bounded-res)))
+                   (:value bounded-res))
+         v2-candidate? (and (map? decoded) (= 2 (:v decoded)))
+         v2-fn (:verify-v2-fn opts)
+         v2-verified-sender (when (and v2-candidate? (fn? v2-fn))
+                              (let [v2-res (try (v2-fn (or wire-bytes raw-env))
+                                                (catch #?(:clj Exception :cljs :default) _ nil))]
+                                (when (and (map? v2-res)
+                                           (true? (:ok? v2-res))
+                                           (= 2 (:wire-version v2-res)))
+                                  (let [s (or (:verified-sender v2-res)
+                                              (get-in v2-res [:envelope :from])
+                                              (:from v2-res))]
+                                    (when (and (string? s) (not (str/blank? s)))
+                                      (str/lower-case (str/trim s)))))))
+         valid-v1-sig? (boolean (and (map? decoded)
+                                     (not v2-candidate?)
+                                     (verify-envelope-signature decoded)))
+         norm-v1-sender (when valid-v1-sig?
+                          (normalize-pubkey-hex (or (:sender decoded)
+                                                    (:agent-pubkey decoded)
+                                                    (get-in decoded [:event :sender])
+                                                    (get-in decoded [:event :pubkey]))))
+         verified-principal (or v2-verified-sender norm-v1-sender)]
+     (if verified-principal
+       {:authenticated? true
+        :traffic-class :zero-burn-relay-authenticated
+        :source-id (str "principal:" verified-principal)
+        :source-pubkey verified-principal}
+       {:authenticated? false
+        :traffic-class :unauthenticated-ingress
+        :source-id fallback-ip
+        :source-pubkey nil
+        :reason (cond
+                  (and wire-bytes (not size-ok?)) :payload-too-large
+                  (and (map? bounded-res) (false? (:ok? bounded-res))) (or (:error bounded-res) :malformed-envelope)
+                  (map? decoded) :invalid-signature
+                  :else :malformed-envelope)}))))

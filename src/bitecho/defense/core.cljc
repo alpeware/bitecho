@@ -401,8 +401,20 @@
         [st' {:action :allow :exempt? true :traffic-class effective-class :source-hash source-hash} []])
 
       :else
-      (let [tok-cap (long (:token-bucket-capacity policy 60))
-            tok-refill (long (:refill-per-sec policy 10))
+      (let [base-tok-cap (long (:token-bucket-capacity policy 60))
+            base-tok-refill (long (:refill-per-sec policy 10))
+            auth-relay? (and (true? (:authenticated? req-event))
+                             (= :zero-burn-relay-authenticated effective-class))
+            tok-cap (if (and auth-relay?
+                             (or (contains? policy :authenticated-relay-token-bucket-capacity)
+                                 (= base-tok-cap (:token-bucket-capacity default-defense-policy))))
+                      (long (:authenticated-relay-token-bucket-capacity policy 120))
+                      base-tok-cap)
+            tok-refill (if (and auth-relay?
+                                (or (contains? policy :authenticated-relay-refill-per-sec)
+                                    (= base-tok-refill (:refill-per-sec default-defense-policy))))
+                         (long (:authenticated-relay-refill-per-sec policy 20))
+                         base-tok-refill)
             byte-cap (long (:bytes-bucket-capacity policy 524288))
             byte-refill (long (:bytes-refill-per-sec policy 131072))
             win-ms (max 1 (long (:window-ms policy 60000)))
