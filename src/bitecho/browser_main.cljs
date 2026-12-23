@@ -145,6 +145,42 @@
        (gobj/set obj "peersTargeted" 0))
      (js/Promise.resolve obj))))
 
+(defn- format-statusz-node-entry
+  "Normalizes a raw JS `query-statusz!` response into a canonical CLI statusz entry map."
+  [peer res-js]
+  (let [rj (js->clj res-js :keywordize-keys false)
+        ok? (true? (get rj "ok"))
+        cause (get rj "fallback_cause")]
+    (cond-> {:ok ok?
+             :peer peer
+             :transport (get rj "transport")
+             :fallback (boolean (get rj "fallback"))}
+      (some? cause) (assoc :fallback_cause cause)
+      ok? (assoc :statusz rj)
+      (not ok?) (assoc :error (or (get rj "error") "statusz-failed")))))
+
+(defn- global-crypto-subtle
+  "Returns `globalThis.crypto.subtle` when available, else nil."
+  []
+  (when-let [gt js/globalThis]
+    (when-let [c (gobj/get gt "crypto")]
+      (gobj/get c "subtle"))))
+
+(defn- opts-obj->clj
+  "Converts a plain JS object or CLJ map to a keywordized CLJ map, else `{}`."
+  [opts]
+  (cond
+    (map? opts) opts
+    (and opts (object? opts)) (js->clj opts :keywordize-keys true)
+    :else {}))
+
+(defn- canonical-node-not-initialized-promise
+  "Returns a resolved Promise containing the canonical wire `:invalid-request` `node-not-initialized` payload."
+  []
+  (js/Promise.resolve
+   (clj->js (errors/canonical-error->wire
+             (errors/canonical-error :invalid-request {:reason "node-not-initialized"})))))
+
 (def default-authority-pubkey
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
@@ -1151,9 +1187,7 @@
       (security-tier [_] eff-tier)
       kp/IAsyncKeyProvider
       (sign-async [_ message-bytes]
-        (let [gt js/globalThis
-              c (when gt (gobj/get gt "crypto"))
-              subtle (when c (gobj/get c "subtle"))
+        (let [subtle (global-crypto-subtle)
               sign-fn (when subtle (gobj/get subtle "sign"))
               msg-u8 (if (instance? js/Uint8Array message-bytes)
                        message-bytes
@@ -1382,9 +1416,7 @@
                         :expected-pubkey expected-pk
                         :stored-pubkey stored-pk})
                      (if (= :wrapped-seed (:mode res))
-                       (let [gt js/globalThis
-                             c (when gt (gobj/get gt "crypto"))
-                             subtle (when c (gobj/get c "subtle"))
+                       (let [subtle (global-crypto-subtle)
                              dec-fn (when subtle (gobj/get subtle "decrypt"))]
                          (if-not (fn? dec-fn)
                            (js/Promise.resolve {:ok? false :error :webcrypto-decrypt-unavailable})
@@ -1452,8 +1484,7 @@
    (persisted to IndexedDB when available). Falls back cleanly to `make-memory-key-provider`
    (`:ephemeral-memory`) with a `:webcrypto-ed25519-unavailable` diagnostic when unsupported."
   [node-atom]
-  (let [gt js/globalThis
-        c (when gt (gobj/get gt "crypto"))
+  (let [c (when js/globalThis (gobj/get js/globalThis "crypto"))
         subtle (when c (gobj/get c "subtle"))
         gen-fn (when subtle (gobj/get subtle "generateKey"))
         exp-fn (when subtle (gobj/get subtle "exportKey"))]
@@ -4464,10 +4495,7 @@
   ([relay-url opts]
    (js/Promise.
     (fn [resolve _]
-      (let [opts-map (cond
-                       (map? opts) opts
-                       (and opts (object? opts)) (js->clj opts :keywordize-keys true)
-                       :else {})
+      (let [opts-map (opts-obj->clj opts)
             node-atom (or (:node-atom opts-map) (when (and opts (not (map? opts)) (not (object? opts))) opts) @active-node-atom)
             pk (when (and node-atom @node-atom)
                  (or (get-in @node-atom [:light-state :pubkey])
@@ -4531,25 +4559,22 @@
           (let [next-n (get-in (swap! browser-runtime-atom update-in [:pending-wire-rpcs :next-id] inc)
                                [:pending-wire-rpcs :next-id])
                 req-id (str "cs-" (.now js/Date) "-" next-n)
-                rpc-req (browser/build-chain-state-rpc-req req-id pk nonce)]
+                rpc-req (browser/build-chain-state-rpc-req req-id pk nonce)
+                http-fallback! (fn [cause]
+                                 (do-http! (:diagnose
+                                            (browser/choose-chain-state-transport
+                                             {:open-peers open-peers
+                                              :relay-only? false
+                                              :wire-failed? true
+                                              :cause cause}))))]
             (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
                 (.then (fn [wres]
                          (if (and (:ok wres) (map? (:data wres)))
                            (let [applied (verify-and-apply! (:data wres) :wire)]
                              (if (:ok applied)
                                (resolve applied)
-                               (let [fb (browser/choose-chain-state-transport
-                                         {:open-peers open-peers
-                                          :relay-only? false
-                                          :wire-failed? true
-                                          :cause (or (:error applied) :wire-quorum-failed)})]
-                                 (do-http! (:diagnose fb)))))
-                           (let [fb (browser/choose-chain-state-transport
-                                     {:open-peers open-peers
-                                      :relay-only? false
-                                      :wire-failed? true
-                                      :cause (or (:error wres) :wire-rpc-failed)})]
-                             (do-http! (:diagnose fb))))))))
+                               (http-fallback! (or (:error applied) :wire-quorum-failed))))
+                           (http-fallback! (or (:error wres) :wire-rpc-failed)))))))
           (do-http! (:diagnose decision))))))))
 
 (defn query-statusz!
@@ -4562,10 +4587,7 @@
   ([relay-url-or-peer opts]
    (js/Promise.
     (fn [resolve _]
-      (let [opts-map (cond
-                       (map? opts) opts
-                       (and opts (object? opts)) (js->clj opts :keywordize-keys true)
-                       :else {})
+      (let [opts-map (opts-obj->clj opts)
             node-atom (or (:node-atom opts-map) @active-node-atom)
             relay-only? (boolean (or (:relay-only? opts-map) (:relayOnly opts-map)))
             target-peer (browser/relay-url->peer-id relay-url-or-peer)
@@ -4812,18 +4834,7 @@
         (-> (js/Promise.all
              (clj->js (mapv #(query-statusz! % q-opts) targets)))
             (.then (fn [arr]
-                     (let [nodes (mapv (fn [idx r]
-                                         (let [peer (nth targets idx)
-                                               rj (js->clj r :keywordize-keys false)
-                                               ok? (true? (get rj "ok"))
-                                               cause (get rj "fallback_cause")]
-                                           (cond-> {:ok ok?
-                                                    :peer peer
-                                                    :transport (get rj "transport")
-                                                    :fallback (boolean (get rj "fallback"))}
-                                             (some? cause) (assoc :fallback_cause cause)
-                                             ok? (assoc :statusz rj)
-                                             (not ok?) (assoc :error (or (get rj "error") "statusz-failed")))))
+                     (let [nodes (mapv (fn [idx r] (format-statusz-node-entry (nth targets idx) r))
                                        (range (count targets))
                                        (array-seq arr))
                            fleet-sum (statusz-dashboard/summarize-fleet-telemetry
@@ -4838,17 +4849,8 @@
       :else
       (-> (query-statusz! peer-norm q-opts)
           (.then (fn [res-js]
-                   (let [rj (js->clj res-js :keywordize-keys false)
-                         ok? (true? (get rj "ok"))
-                         cause (get rj "fallback_cause")]
-                     (resolve (clj->js (cond-> {:ok ok?
-                                                :cmd "statusz"
-                                                :peer peer-norm
-                                                :transport (get rj "transport")
-                                                :fallback (boolean (get rj "fallback"))}
-                                         (some? cause) (assoc :fallback_cause cause)
-                                         ok? (assoc :statusz rj)
-                                         (not ok?) (assoc :error (or (get rj "error") "statusz-failed"))))))))))))
+                   (resolve (clj->js (assoc (format-statusz-node-entry peer-norm res-js)
+                                            :cmd "statusz")))))))))
 
 (defn- commit-exec-cli-state!
   "Commits an exec/dispatch CLI result state onto `node-atom`, executes optional cache
@@ -7624,7 +7626,7 @@
   (let [na @active-node-atom
         opts (if opts-js (js->clj opts-js :keywordize-keys true) {})]
     (if-not na
-      (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :invalid-request {:reason "node-not-initialized"}))))
+      (canonical-node-not-initialized-promise)
       (let [node @na
             provider (active-browser-key-provider node)
             st (or (:light-state node) {})
@@ -7792,7 +7794,7 @@
   (let [na @active-node-atom
         opts (if opts-js (js->clj opts-js :keywordize-keys true) {})]
     (if-not na
-      (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :invalid-request {:reason "node-not-initialized"}))))
+      (canonical-node-not-initialized-promise)
       (let [node @na
             provider (active-browser-key-provider node)
             st (or (:light-state node) {})
@@ -8140,6 +8142,14 @@
              (map? opts) opts
              (some? opts) (js->clj opts :keywordize-keys true)
              :else {}))
+         reply-rpc-error!
+         (fn [reply! req-id code msg]
+           (reply! (mcp-bridge/wrap-bridge-envelope
+                    (mcp-bridge/jsonrpc-error-response req-id code msg))))
+         deny-rpc!
+         (fn [stats-atom reply! req-id code msg]
+           (swap! stats-atom update :denied (fnil inc 0))
+           (reply-rpc-error! reply! req-id code msg))
          resolve-or-create-iframe!
          (fn [container-or-iframe]
            (let [tag (str/upper-case (str (or (gobj/get container-or-iframe "tagName") "")))]
@@ -8224,6 +8234,10 @@
                                      (catch :default _ item))
                                    item))
                                content)))))
+         reply-rpc-result!
+         (fn [reply! resp-js]
+           (reply! (mcp-bridge/wrap-bridge-envelope
+                    (sanitize-mcp-bridge-payload (js->clj resp-js :keywordize-keys false)))))
          execute-decision!
          (fn [stats-atom decision confirm-fn reply!]
            (case (:action decision)
@@ -8242,24 +8256,14 @@
              (let [rpc-js (clj->js (:rpc-req decision))]
                (-> (.request mcp-adapter rpc-js)
                    (.then (fn [resp-js]
-                            (let [resp-clj (js->clj resp-js :keywordize-keys false)
-                                  sanitized (sanitize-mcp-bridge-payload resp-clj)]
-                              (reply! (mcp-bridge/wrap-bridge-envelope sanitized)))))
+                            (reply-rpc-result! reply! resp-js)))
                    (.catch (fn [err]
-                             (let [req-id (get-in decision [:rpc-req "id"])
-                                   err-resp (mcp-bridge/jsonrpc-error-response
-                                             req-id -32603
-                                             (str (or (when err (.-message err)) err "bridge-exec-failed")))]
-                               (reply! (mcp-bridge/wrap-bridge-envelope err-resp)))))))
+                             (reply-rpc-error! reply! (get-in decision [:rpc-req "id"]) -32603 (str (or (when err (.-message err)) err "bridge-exec-failed")))))))
 
              :confirm-and-execute
              (let [req-id (get-in decision [:rpc-req "id"])]
                (if-not (fn? confirm-fn)
-                 (do
-                   (swap! stats-atom update :denied (fnil inc 0))
-                   (reply! (mcp-bridge/wrap-bridge-envelope
-                            (mcp-bridge/jsonrpc-error-response
-                             req-id -32002 "User confirmation callback required for mutating MCP tool"))))
+                 (deny-rpc! stats-atom reply! req-id -32002 "User confirmation callback required for mutating MCP tool")
                  (-> (js/Promise.resolve
                       (confirm-fn (clj->js {"tool" (:tool decision)
                                             "cmd" (:cmd decision)
@@ -8267,21 +8271,12 @@
                                             "rpcReq" (:rpc-req decision)})))
                      (.then (fn [approved?]
                               (if-not (boolean approved?)
-                                (do
-                                  (swap! stats-atom update :denied (fnil inc 0))
-                                  (reply! (mcp-bridge/wrap-bridge-envelope
-                                           (mcp-bridge/jsonrpc-error-response
-                                            req-id -32002 "User denied mutating MCP tool execution"))))
+                                (deny-rpc! stats-atom reply! req-id -32002 "User denied mutating MCP tool execution")
                                 (-> (.request mcp-adapter (clj->js (:rpc-req decision)))
                                     (.then (fn [resp-js]
-                                             (let [resp-clj (js->clj resp-js :keywordize-keys false)
-                                                   sanitized (sanitize-mcp-bridge-payload resp-clj)]
-                                               (reply! (mcp-bridge/wrap-bridge-envelope sanitized)))))))))
+                                             (reply-rpc-result! reply! resp-js)))))))
                      (.catch (fn [err]
-                               (swap! stats-atom update :denied (fnil inc 0))
-                               (reply! (mcp-bridge/wrap-bridge-envelope
-                                        (mcp-bridge/jsonrpc-error-response
-                                         req-id -32002 (str (or (when err (.-message err)) err "confirmation-error"))))))))))))
+                               (deny-rpc! stats-atom reply! req-id -32002 (str (or (when err (.-message err)) err "confirmation-error"))))))))))
          mount-iframe!
          (fn [iframe-el & [opts]]
            (let [pol (parse-policy opts)
@@ -8475,10 +8470,7 @@
 
                :reject
                (let [req-id (when (map? raw-req) (get raw-req "id"))]
-                 (swap! stats-atom update :denied (fnil inc 0))
-                 (reply! (mcp-bridge/wrap-bridge-envelope
-                          (mcp-bridge/jsonrpc-error-response
-                           req-id (:code shape) (:message shape)))))
+                 (deny-rpc! stats-atom reply! req-id (:code shape) (:message shape)))
 
                :ok
                (let [req-id (get raw-req "id")
@@ -8486,20 +8478,12 @@
                      app-cid (str (or (get env-clj "app_cid") ""))
                      id-chk (verify-attributed-app-in-host! app-origin app-cid)]
                  (if-not (:ok? id-chk)
-                   (do
-                     (swap! stats-atom update :denied (fnil inc 0))
-                     (reply! (mcp-bridge/wrap-bridge-envelope
-                              (mcp-bridge/jsonrpc-error-response
-                               req-id -32003 (str "App origin verification failed: " (name (:error id-chk)))))))
+                   (deny-rpc! stats-atom reply! req-id -32003 (str "App origin verification failed: " (name (:error id-chk))))
                    (let [method (str (or (get raw-req "method") ""))
                          raw-params (or (get raw-req "params") {})
                          stripped-res (artifact-browser/strip-caller-app-fields raw-params)]
                      (if-not (:ok? stripped-res)
-                       (do
-                         (swap! stats-atom update :denied (fnil inc 0))
-                         (reply! (mcp-bridge/wrap-bridge-envelope
-                                  (mcp-bridge/jsonrpc-error-response
-                                   req-id -32003 (name (:error stripped-res))))))
+                       (deny-rpc! stats-atom reply! req-id -32003 (name (:error stripped-res)))
                        (let [params (:value stripped-res)
                              tool-name (str (or (get params "name") ""))
                              raw-args (or (get params "arguments") {})
@@ -8534,31 +8518,18 @@
                              run-rpc! (fn []
                                         (-> (.request mcp-adapter (clj->js eff-req))
                                             (.then (fn [resp-js]
-                                                     (let [resp-clj (js->clj resp-js :keywordize-keys false)
-                                                           sanitized (sanitize-mcp-bridge-payload resp-clj)]
-                                                       (swap! stats-atom update :allowed (fnil inc 0))
-                                                       (reply! (mcp-bridge/wrap-bridge-envelope sanitized)))))
+                                                     (swap! stats-atom update :allowed (fnil inc 0))
+                                                     (reply-rpc-result! reply! resp-js)))
                                             (.catch (fn [err]
-                                                      (reply! (mcp-bridge/wrap-bridge-envelope
-                                                               (mcp-bridge/jsonrpc-error-response
-                                                                req-id -32603
-                                                                (str (or (when err (.-message err)) err "bridge-exec-failed")))))))))]
+                                                      (reply-rpc-error! reply! req-id -32603 (str (or (when err (.-message err)) err "bridge-exec-failed")))))))]
                          (cond
                            sid-smuggle?
-                           (do
-                             (swap! stats-atom update :denied (fnil inc 0))
-                             (reply! (mcp-bridge/wrap-bridge-envelope
-                                      (mcp-bridge/jsonrpc-error-response
-                                       req-id -32001 "Explicit session_id/to not permitted on bridged artifact RPC"))))
+                           (deny-rpc! stats-atom reply! req-id -32001 "Explicit session_id/to not permitted on bridged artifact RPC")
 
                            :else
                            (case scope
                              :forbidden
-                             (do
-                               (swap! stats-atom update :denied (fnil inc 0))
-                               (reply! (mcp-bridge/wrap-bridge-envelope
-                                        (mcp-bridge/jsonrpc-error-response
-                                         req-id -32003 "Operation forbidden for artifact app"))))
+                             (deny-rpc! stats-atom reply! req-id -32003 "Operation forbidden for artifact app")
 
                              :public-read
                              (run-rpc!)
@@ -8577,11 +8548,7 @@
                                  (.then (fn [approved?]
                                           (if approved?
                                             (run-rpc!)
-                                            (do
-                                              (swap! stats-atom update :denied (fnil inc 0))
-                                              (reply! (mcp-bridge/wrap-bridge-envelope
-                                                       (mcp-bridge/jsonrpc-error-response
-                                                        req-id -32002 (str "User denied artifact app " (name scope) " grant")))))))))))))))))))
+                                            (deny-rpc! stats-atom reply! req-id -32002 (str "User denied artifact app " (name scope) " grant"))))))))))))))))
          start-bc!
          (fn [& [opts]]
            (let [pol (parse-policy opts)
@@ -8596,6 +8563,19 @@
              (if-not (fn? bc-factory)
                (clj->js {"ok" false "error" "broadcast-channel-unavailable"})
                (let [bc (bc-factory mcp-bridge/mcp-bridge-channel)
+                     make-bc-reply! (fn [ch cid]
+                                      (fn [msg-map]
+                                        (let [scoped-msg (cond-> msg-map
+                                                           ch (assoc "reply_channel" ch)
+                                                           cid (assoc "client_id" cid))]
+                                          (if ch
+                                            (let [rbc (bc-factory ch)]
+                                              (try
+                                                (.postMessage rbc (clj->js scoped-msg))
+                                                (finally
+                                                  (when-let [close-fn (gobj/get rbc "close")]
+                                                    (.call close-fn rbc)))))
+                                            (.postMessage bc (clj->js scoped-msg))))))
                      on-bc-msg (fn [ev]
                                  (when (or ignore-active? (some? @active-node-atom))
                                    (let [raw-data (gobj/get ev "data")
@@ -8610,16 +8590,7 @@
                                      (if (and attributed?
                                               (= src-origin self-origin)
                                               (mcp-bridge/valid-bc-reply-channel? reply-ch))
-                                       (let [reply! (fn [msg-map]
-                                                      (let [scoped-msg (cond-> msg-map
-                                                                         reply-ch (assoc "reply_channel" reply-ch)
-                                                                         client-id (assoc "client_id" client-id))
-                                                            rbc (bc-factory reply-ch)]
-                                                        (try
-                                                          (.postMessage rbc (clj->js scoped-msg))
-                                                          (finally
-                                                            (when-let [close-fn (gobj/get rbc "close")]
-                                                              (.call close-fn rbc))))))]
+                                       (let [reply! (make-bc-reply! reply-ch client-id)]
                                          (swap! stats-atom update :requests (fnil inc 0))
                                          (handle-attributed-app-bc! stats-atom env-clj reply!))
                                        (let [decision (mcp-bridge/evaluate-bridge-request
@@ -8631,18 +8602,7 @@
                                                         :policy pol})
                                              d-reply-ch (:reply-channel decision)
                                              d-client-id (:client-id decision)
-                                             reply! (fn [msg-map]
-                                                      (let [scoped-msg (cond-> msg-map
-                                                                         d-reply-ch (assoc "reply_channel" d-reply-ch)
-                                                                         d-client-id (assoc "client_id" d-client-id))]
-                                                        (if d-reply-ch
-                                                          (let [rbc (bc-factory d-reply-ch)]
-                                                            (try
-                                                              (.postMessage rbc (clj->js scoped-msg))
-                                                              (finally
-                                                                (when-let [close-fn (gobj/get rbc "close")]
-                                                                  (.call close-fn rbc)))))
-                                                          (.postMessage bc (clj->js scoped-msg)))))]
+                                             reply! (make-bc-reply! d-reply-ch d-client-id)]
                                          (when-not (contains? #{:ignore-notification :ignore-response} (:action decision))
                                            (record-diags! stats-atom decision))
                                          (execute-decision! stats-atom decision confirm-fn reply!))))))]
