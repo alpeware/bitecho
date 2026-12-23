@@ -6,8 +6,12 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.dns :as dns-proto]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.storage.app-release :as app-release]
@@ -580,3 +584,211 @@
      :service-gateway-wal-fn (fn [effects] (append-wal-fn state-dir effects))
      :boot-diagnostics (:boot-diagnostics gw-st)
      :policy policy}))
+
+;; =============================================================================
+;; 8. Wave 25A: Pointer Snapshots, TLS Reload, STUN, Peer Chain-State, & Agent DC
+;; =============================================================================
+
+(defn build-pointers-snapshot-payload
+  "Builds canonical `subnet-pointers.fressian` snapshot payload map from `subnet-state`."
+  [subnet-state]
+  (cond-> {:subnet-id (:subnet-id subnet-state)
+           :policy (:policy subnet-state)
+           :pointers (get-in subnet-state [:data :pointers] {})}
+    (some? (:policy-seq-floor subnet-state)) (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
+    (map? (:operational-params subnet-state)) (assoc :operational-params (:operational-params subnet-state))))
+
+(defn encode-pointers-snapshot
+  "Canonically Fressian-encodes `subnet-state` pointer snapshot payload."
+  [subnet-state]
+  (fressian/encode-canonical (build-pointers-snapshot-payload subnet-state)))
+
+(defn load-pointers-snapshot
+  "Cross-platform loader for `subnet-pointers.fressian`; returns decoded map or `nil` on missing/corrupt."
+  [state-dir {:keys [read-bytes! on-error!]}]
+  (when state-dir
+    (try (when-let [bs (read-bytes! state-dir)] (fressian/decode-wire bs))
+         (catch #?(:clj Exception :cljs :default) e (when on-error! (on-error! e)) nil))))
+
+(defn maybe-hot-reload-tls!
+  "Cross-platform hot-reload hook for `tls/current-cert` pointers with Rule 5 error reporting."
+  [rt ptr {:keys [load-cert-key! apply-cert-key! on-error!]}]
+  (when (and (= "tls/current-cert" (:pointer/path ptr)) (some? (:pointer/target ptr)) (:tls-secret rt))
+    (try
+      (when-let [{:keys [cert-pem key-pem]} (load-cert-key! rt)]
+        (when (and cert-pem key-pem apply-cert-key!) (apply-cert-key! cert-pem key-pem)))
+      (catch #?(:clj Exception :cljs :default) e (when on-error! (on-error! e))))))
+
+(defn handle-stun-datagram!
+  "Cross-platform RFC 5389 UDP STUN Binding datagram handler with per-subnet rate limiting and Rule 5 callbacks."
+  [limiter-atom req-bytes peer-ip peer-port now-ms {:keys [send-response! on-rate-limited! on-invalid! on-send-error!]}]
+  (let [subnet-key (dns-proto/ip->subnet-key peer-ip)
+        allowed? (step-atom-pair! limiter-atom (fn [st] (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
+                                                          [(:state r) (:allowed? r)])))]
+    (if-not allowed?
+      (when on-rate-limited! (on-rate-limited! subnet-key))
+      (let [res (stun-proto/handle-stun-binding-request req-bytes {:ip peer-ip :port peer-port})]
+        (if (:ok? res)
+          (try (when send-response! (send-response! (:response res)))
+               (catch #?(:clj Exception :cljs :default) e (when on-send-error! (on-send-error! e))))
+          (when on-invalid! (on-invalid! res)))))))
+
+(defn resolve-peer-http-snapshot-target
+  "Resolves `{:ip :http-port :accountz-port}` for a peer node's local chain-state HTTP query."
+  [node]
+  (let [ip (or (:ip4 node) (:ip node) (:host node))
+        http-port (or (:http-port node)
+                      (when (or (contains? #{:ns1 :ns2 :ns3 "ns1" "ns2" "ns3"} (:node-id node))
+                                (contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} ip)
+                                (and (string? (:ingress-host node)) (not (str/includes? (:ingress-host node) ".ingress."))))
+                        80))]
+    {:ip ip :http-port http-port :accountz-port (:accountz-port node)}))
+
+(defn build-peer-chain-state-path
+  "Builds the URL path for `/relay/v1/chain-state?pubkey=...&nonce=...&local_only=true`."
+  [target-pubkey nonce encode-uri-fn]
+  (str "/relay/v1/chain-state?pubkey=" (encode-uri-fn (str target-pubkey))
+       "&nonce=" (encode-uri-fn (str (or nonce ""))) "&local_only=true"))
+
+(defn extract-first-verified-snapshot
+  "Returns the first normalized verified chain-state snapshot from `raw-snaps`."
+  [raw-snaps]
+  (first (keep relay/normalize-verified-chain-state-snapshot raw-snaps)))
+
+(defn collect-seen-validator-pks
+  "Collects normalized hex validator pubkeys from a collection of chain-state snapshots."
+  [snaps]
+  (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) snaps)))
+
+(defn collect-remaining-snapshot-peers
+  "Returns peer node configs from `nodes-map` whose normalized `:pubkey` is not in `seen-pks`."
+  [nodes-map seen-pks]
+  (into [] (comp (map (fn [[nid ncfg]] (assoc ncfg :node-id (or (:node-id ncfg) nid))))
+                 (filter (fn [ncfg] (when-let [pk (hub-common/normalize-pubkey-hex (:pubkey ncfg))]
+                                      (not (contains? seen-pks pk))))))
+        nodes-map))
+
+(defn build-peer-datachannel-opts
+  "Builds canonical peer DataChannel node options map with `:use-turn-relay?` precedence."
+  [local-port setup turn-config]
+  (cond-> {:port local-port :setup setup}
+    turn-config (assoc :turn-config turn-config)
+    (and turn-config (some? (:use-turn-relay? turn-config))) (assoc :use-turn-relay? (boolean (:use-turn-relay? turn-config)))
+    (and turn-config (nil? (:use-turn-relay? turn-config)) (true? (:force-relay? turn-config))) (assoc :use-turn-relay? true)))
+
+(defn apply-ledger-sync-response!
+  "Steps `ls-atom` via `core-mesh/transition-ledger-sync` for an incoming response and emits `:diagnose` effects."
+  [ls-atom msg on-diagnose!]
+  (let [cur-gen (:generation @ls-atom)
+        effs (step-atom-pair! ls-atom #(core-mesh/transition-ledger-sync % {:type :response :generation cur-gen :response msg}))]
+    (when on-diagnose! (doseq [ef effs :when (= :diagnose (:effect ef))] (on-diagnose! ef)))
+    effs))
+
+(defn open-peer-conns-for-query
+  "Returns open peer connection entries (`:phase :open` with non-nil `:node`) from `pconns-atom`."
+  [pconns-atom]
+  (when (and pconns-atom #?(:clj (instance? clojure.lang.IDeref pconns-atom) :cljs (satisfies? IDeref pconns-atom)))
+    (filterv #(and (= :open (:phase %)) (:node %)) (vals @pconns-atom))))
+
+(defn encode-peer-chain-state-query
+  "Encodes a `:peer-chain-state-query` Fressian wire payload."
+  [target-pubkey nonce]
+  (fressian/encode-wire {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))}))
+
+(defn send-peer-chain-state-queries!
+  "Broadcasts encoded `:peer-chain-state-query` `payload` across `open-conns`, isolating per-peer send errors."
+  [open-conns payload send-fn channel-id-fn]
+  (doseq [c open-conns]
+    (try (send-fn (:node c) payload (or (channel-id-fn c) 0)) (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn extract-dc-channel-id
+  "Extracts numeric DataChannel stream/channel ID from an incoming callback event (default 0)."
+  [evt]
+  (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0))
+
+(defn has-dc-channel-id?
+  "Returns true when `evt` explicitly carries a channel/stream ID."
+  [evt]
+  (boolean (or (contains? evt :channel-id) (contains? evt :stream-id) (some? (get-in evt [:channel :id])))))
+
+(defn next-agent-conn-generation
+  "Computes the next strictly monotonic generation number (`>= 1`) above all entries in `conns-map`."
+  [conns-map]
+  (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or conns-map {})))))))
+
+(defn build-agent-unwrap-opts
+  "Builds canonical options map for `unwrap-authenticated-agent-event` from node config `cfg`."
+  [cfg]
+  (cond-> {:envelope-v2-read? (if (contains? cfg :envelope-v2-read?) (boolean (:envelope-v2-read? cfg)) true)}
+    (:network-uri cfg) (assoc :net-uri (:network-uri cfg))))
+
+(defn make-agent-open-callbacks
+  "Builds shared `:on-open` and `:on-data-channel` callbacks for incoming agent DataChannels."
+  [{:keys [agent-conns conn-key-fn node-gen-fn agent-node apply-event! replay-gossip!]}]
+  (let [handle! (fn [ev-type require-cid? evt]
+                  (let [ck (conn-key-fn)
+                        updated (when agent-conns
+                                  (apply-event! agent-conns ck {:type ev-type :generation (node-gen-fn)
+                                                                :node agent-node :channel-id (extract-dc-channel-id evt)}))]
+                    (when (and (or (not require-cid?) (has-dc-channel-id? evt))
+                               (or (nil? agent-conns) (= agent-node (:node updated)))
+                               (not (core-mesh/anon-conn-key? ck)))
+                      (replay-gossip! ck))))]
+    {:on-open (partial handle! :on-open true)
+     :on-data-channel (partial handle! :on-data-channel false)}))
+
+(defn apply-register-home-set-ice!
+  "Validates and applies `:register-home-set` ICE credentials on `agent-node` and bounded `peer-ice-pwds`."
+  [agent-node unwrapped peer-ice-pwds {:keys [max-pwds set-remote-ice! on-evict-diag!]}]
+  (when (and (= :register-home-set (:type unwrapped)) (:ice-ufrag unwrapped) (:ice-pwd unwrapped))
+    (let [ufrag (:ice-ufrag unwrapped)
+          pwd (:ice-pwd unwrapped)
+          sender (:sender unwrapped)
+          node-ufrag (when-let [sa (:state-atom agent-node)] (:remote-ice-ufrag @sa))
+          pwds-atom? (and peer-ice-pwds #?(:clj (instance? clojure.lang.IAtom peer-ice-pwds)
+                                           :cljs (satisfies? ISwap peer-ice-pwds)))
+          can-set? (and (or (nil? node-ufrag) (= node-ufrag ufrag))
+                        (or (not pwds-atom?)
+                            (let [owner (get @peer-ice-pwds [:owner ufrag])]
+                              (or (nil? owner) (= owner sender)))))]
+      (when can-set?
+        (when pwds-atom?
+          (let [effs (step-atom-pair! peer-ice-pwds
+                                      #(core-infra/put-bounded-peer-ice-pwd
+                                        % ufrag pwd sender (or max-pwds core-infra/default-max-peer-ice-pwds)))]
+            (when on-evict-diag! (doseq [d effs] (on-evict-diag! d)))))
+        (try (set-remote-ice! agent-node ufrag pwd)
+             (catch #?(:clj Exception :cljs :default) _
+               (when-let [st-atom (:state-atom agent-node)]
+                 (swap! st-atom assoc :remote-ice-ufrag ufrag :remote-ice-pwd pwd))))))))
+
+(defn forward-agent-dm-and-bridges!
+  "Forwards a non-gossip unicast DM payload to `recip`'s authenticated DataChannel (deduped) and all active bridge conns."
+  [agent-conns recip payload-bytes {:keys [send-node! apply-event! channel-id-fn]}]
+  (when-let [dm-bytes (and recip agent-conns (core-mesh/ensure-fressian-wire-bytes payload-bytes))]
+    (let [dm-id (core-mesh/extract-gossip-msg-id dm-bytes)]
+      (when-let [conn (get @agent-conns recip)]
+        (when (and (not (core-mesh/anon-conn-key? recip))
+                   (not (and dm-id (contains? (core-mesh/conn-sent-msg-ids conn) dm-id))))
+          (when-let [node (:node conn)]
+            (try
+              (send-node! node dm-bytes (or (channel-id-fn conn) 0))
+              (when dm-id (apply-event! agent-conns recip {:type :record-sent-msg :msg-id dm-id}))
+              (catch #?(:clj Exception :cljs :default) e
+                (apply-event! agent-conns recip {:type :send-failed :error (or #?(:clj (.getMessage e) :cljs (.-message e)) "send-failed")})
+                nil)))))
+      (doseq [[bkey bconn] @agent-conns
+              :when (and (core-mesh/bridge-agent-conn-key? bkey) (some? (:on-message bconn)))]
+        (try ((:on-message bconn) dm-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))))
+
+(defn build-disk-blob-chunk-res
+  "Builds canonical `:artifact-blob-chunk-res` wire map from a disk blob slice read result."
+  [req-cid req-id disk-res]
+  (if (:ok? disk-res)
+    (cond-> {:type :artifact-blob-chunk-res :ok? true :cid req-cid
+             :offset (:offset disk-res) :length (:length disk-res)
+             :total-bytes (:total-bytes disk-res) :eof? (:eof? disk-res) :bytes (:bytes disk-res)}
+      req-id (assoc :req-id req-id))
+    (cond-> {:type :artifact-blob-chunk-res :ok? false :error (or (:error disk-res) :not-found) :cid req-cid}
+      (:total-bytes disk-res) (assoc :total-bytes (:total-bytes disk-res))
+      req-id (assoc :req-id req-id))))

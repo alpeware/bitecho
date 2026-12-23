@@ -5,7 +5,6 @@
    embedded HTTP /healthz & /statusz diagnostics, and node lifecycle management."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.deploy.core :as deploy]
@@ -694,12 +693,7 @@
   ([local-port setup cert-data local-ice local-fp]
    (create-peer-datachannel-node local-port setup cert-data local-ice local-fp nil))
   ([local-port setup cert-data local-ice local-fp turn-config]
-   (let [opts (cond-> {:port local-port :setup setup}
-                turn-config (assoc :turn-config turn-config)
-                (and turn-config (some? (:use-turn-relay? turn-config)))
-                (assoc :use-turn-relay? (boolean (:use-turn-relay? turn-config)))
-                (and turn-config (nil? (:use-turn-relay? turn-config)) (true? (:force-relay? turn-config)))
-                (assoc :use-turn-relay? true))
+   (let [opts (server-shared/build-peer-datachannel-opts local-port setup turn-config)
          local-sdp-params {:port local-port
                            :ice-ufrag (:ufrag local-ice)
                            :ice-pwd (:pwd local-ice)
@@ -777,7 +771,6 @@
                           TimeUnit/MILLISECONDS)
     executor))
 
-(def ^:private extract-gossip-msg-id "Alias for `core-mesh/extract-gossip-msg-id`." core-mesh/extract-gossip-msg-id)
 (def ensure-fressian-wire-bytes "Alias for `core-mesh/ensure-fressian-wire-bytes`." core-mesh/ensure-fressian-wire-bytes)
 
 (defn set-active-subnet-policies!
@@ -895,13 +888,7 @@
                           (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e)
                           (log-mesh-error (format "Failed to connect to peer %s" p) e)))
       :on-ledger-sync-response! (fn [ls-atom msg]
-                                  (let [cur-gen (:generation @ls-atom)]
-                                    (swap! ls-atom
-                                           (fn [ls]
-                                             (first (core-mesh/transition-ledger-sync
-                                                     ls {:type :response
-                                                         :generation cur-gen
-                                                         :response msg}))))))
+                                  (server-shared/apply-ledger-sync-response! ls-atom msg nil))
       :handle-chunk-req! (fn [node ch-id msg]
                            (let [res-map (if-let [sdir (or (:state-dir shell-node)
                                                            (get-in shell-node [:config :state-dir]))]
@@ -944,29 +931,20 @@
   ([vnode target-pubkey nonce timeout-ms]
    (let [pconns-atom (:peer-conns vnode)
          w-atom (:peer-snapshot-waiters vnode)
-         open-conns (when (instance? clojure.lang.IDeref pconns-atom)
-                      (->> (vals @pconns-atom)
-                           (filter (fn [c] (and (= :open (:phase c)) (:node c))))
-                           vec))]
+         open-conns (server-shared/open-peer-conns-for-query pconns-atom)]
      (if-not (and target-pubkey (instance? clojure.lang.IAtom w-atom) (seq open-conns))
        []
        (let [n-str (str (or nonce ""))
              k [target-pubkey n-str]
              snaps-atom (server-shared/make-atom-cursor w-atom [k :snapshots])
              done-prom (promise)
-             target-cnt (count open-conns)
-             payload (fressian/encode-wire {:type :peer-chain-state-query
-                                            :target-pubkey target-pubkey
-                                            :nonce n-str})]
+             payload (server-shared/encode-peer-chain-state-query target-pubkey n-str)]
          (swap! w-atom assoc k {:snapshots []
                                 :snapshots-atom snaps-atom
                                 :done-promise done-prom
-                                :target-count target-cnt})
+                                :target-count (count open-conns)})
          (try
-           (doseq [c open-conns]
-             (try
-               (api/send! (:node c) payload (or (conn-channel-id c) 0))
-               (catch Exception _ nil)))
+           (server-shared/send-peer-chain-state-queries! open-conns payload api/send! conn-channel-id)
            (deref done-prom (long (or timeout-ms 800)) false)
            (or @snaps-atom [])
            (finally
@@ -993,7 +971,7 @@
          (do
            (log-mesh-error (str "Agent conn cap exceeded (" active-agent-cnt "/" state-root/default-max-agent-conns "), closing incoming node") nil)
            (try (api/close! agent-node) (catch Exception _ nil)))
-         (let [init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns (deref agent-conns)) {}))))))
+         (let [init-gen (server-shared/next-agent-conn-generation (when agent-conns @agent-conns))
                agent-meta-atom (atom {:conn-key [:anon (System/identityHashCode agent-node)]
                                       :node-gen init-gen})
                conn-key (server-shared/make-atom-cursor agent-meta-atom [:conn-key])
@@ -1004,176 +982,117 @@
                                      {:type :accept-started :generation @node-gen :node agent-node :channel-id 0}))
            (api/set-callbacks!
             agent-node
-            {:on-open (fn [evt]
-                        (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
-                              has-cid? (or (contains? evt :channel-id)
-                                           (contains? evt :stream-id)
-                                           (some? (get-in evt [:channel :id])))
-                              updated (when agent-conns
-                                        (apply-mesh-conn-event! agent-conns @conn-key
-                                                                {:type :on-open :generation @node-gen :node agent-node :channel-id cid}))]
-                          (when (and has-cid? (or (nil? agent-conns) (= agent-node (:node updated))))
-                            (when-not (anon-conn-key? @conn-key)
-                              (replay-cached-gossip-to-agent! shell-node agent-conns @conn-key)))))
-             :on-data-channel (fn [evt]
-                                (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
-                                      updated (when agent-conns
-                                                (apply-mesh-conn-event! agent-conns @conn-key
-                                                                        {:type :on-data-channel :generation @node-gen :node agent-node :channel-id cid}))]
-                                  (when (or (nil? agent-conns) (= agent-node (:node updated)))
-                                    (when-not (anon-conn-key? @conn-key)
-                                      (replay-cached-gossip-to-agent! shell-node agent-conns @conn-key)))))
-             :on-message
-             (fn [evt]
-               (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
-                     active? (or (nil? agent-conns)
-                                 (= agent-node (:node (get @agent-conns @conn-key))))]
-                 (if-not active?
-                   (when agent-conns
-                     (apply-mesh-conn-event! agent-conns @conn-key
-                                             {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
-                   (let [sn-cfg (:config shell-node)
-                         unwrap-opts (cond-> {:envelope-v2-read? (if (contains? sn-cfg :envelope-v2-read?)
-                                                                   (boolean (:envelope-v2-read? sn-cfg))
-                                                                   true)}
-                                       (:network-uri sn-cfg) (assoc :net-uri (:network-uri sn-cfg)))
-                         unwrapped (unwrap-authenticated-agent-event (:payload evt) unwrap-opts)]
-                     (if-not unwrapped
-                       (when agent-conns
-                         (apply-mesh-conn-event! agent-conns @conn-key
-                                                 {:type :invalid-frame :generation @node-gen :node agent-node :error "invalid-agent-envelope"}))
-                       (do
-                         (when (and (= :register-home-set (:type unwrapped))
-                                    (:ice-ufrag unwrapped)
-                                    (:ice-pwd unwrapped))
-                           (let [ufrag (:ice-ufrag unwrapped)
-                                 pwd (:ice-pwd unwrapped)
-                                 sender (:sender unwrapped)
-                                 node-ufrag (when-let [sa (:state-atom agent-node)] (:remote-ice-ufrag @sa))
-                                 can-set? (and (or (nil? node-ufrag) (= node-ufrag ufrag))
-                                               (or (nil? peer-ice-pwds)
-                                                   (not (instance? clojure.lang.Atom peer-ice-pwds))
-                                                   (let [curr-pwds @peer-ice-pwds
-                                                         owner (get curr-pwds [:owner ufrag])]
-                                                     (or (nil? owner) (= owner sender)))))]
-                             (when can-set?
-                               (when (instance? clojure.lang.Atom peer-ice-pwds)
-                                 (let [evict-diag (volatile! nil)]
-                                   (swap! peer-ice-pwds
-                                          (fn [m]
-                                            (let [[pwds' effs]
-                                                  (core-infra/put-bounded-peer-ice-pwd m ufrag pwd sender 512)]
-                                              (vreset! evict-diag effs)
-                                              pwds')))
-                                   (doseq [d @evict-diag]
-                                     (log-mesh-error (str "peer-ice-pwds evicted: " (pr-str d)) nil))))
-                               (try
-                                 (api/set-remote-ice-credentials! agent-node ufrag pwd)
-                                 (catch Exception _
-                                   (when-let [st-atom (:state-atom agent-node)]
-                                     (swap! st-atom assoc
-                                            :remote-ice-ufrag ufrag
-                                            :remote-ice-pwd pwd)))))))
-                         (let [sender (:sender unwrapped)
-                               query-only? (= (:type unwrapped) :query-chain-state)
-                               chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
-                               ephemeral-rpc? (or query-only? chunk-req?)]
-                           (when (and sender (not ephemeral-rpc?) (anon-conn-key? @conn-key) (not= sender @conn-key))
-                             (let [old-key @conn-key]
-                               (if agent-conns
-                                 (let [rebound (apply-agent-sender-rebind! agent-conns old-key sender cid (System/currentTimeMillis))]
-                                   (when (= agent-node (:node rebound))
-                                     (reset! conn-key sender)
-                                     (reset! node-gen (long (or (:generation rebound) @node-gen)))
-                                     (replay-cached-gossip-to-agent! shell-node agent-conns sender)))
-                                 (reset! conn-key sender))))
-                           (let [evt-type (:type unwrapped)
-                                 updated (when (and agent-conns
-                                                    (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
-                                           (apply-mesh-conn-event! agent-conns @conn-key
-                                                                   {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
-                                 live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))]
-                             (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
-                               (do
-                                 (record-ignored-stale-rpc! agent-conns @conn-key evt-type @node-gen)
-                                 (log-mesh-error (str "Ignored stale agent RPC (" evt-type ") on conn " @conn-key) nil))
-                               (cond
-                                 chunk-req?
-                                 (let [req-cid (str (:cid unwrapped))
-                                       st (or (when-let [sa (:state-atom shell-node)] @sa)
-                                              (when shell-node (query-node-state shell-node 500)))
-                                       blob-bs (get-in st [:data :blob-store :entries req-cid :bytes])
-                                       res-map (if (fressian/bytes? blob-bs)
-                                                 (deploy/serve-mesh-blob-chunk blob-bs unwrapped)
-                                                 (if-let [sdir (or (:state-dir shell-node)
-                                                                   (get-in shell-node [:config :state-dir]))]
-                                                   (serve-disk-blob-chunk-req sdir unwrapped)
-                                                   (deploy/serve-mesh-blob-chunk nil unwrapped)))]
-                                   (try
-                                     (api/send! agent-node (fressian/encode-wire res-map) cid)
-                                     (catch Exception e
-                                       (log-mesh-error "Failed to send artifact-blob-chunk-res to agent" e))))
-
-                                 query-only?
-                                 (let [st (or (when-let [sa (:state-atom shell-node)] @sa)
-                                              (when shell-node (query-node-state shell-node 500)))
-                                       v-id (or validator-identity (:identity shell-node))
-                                       snapshot (when (and (map? st) (seq st))
-                                                  (build-validator-chain-state-snapshot st v-id (:pubkey unwrapped) (:nonce unwrapped)))]
-                                   (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
-                                     (try
-                                       (api/send! agent-node (fressian/encode-wire snapshot) cid)
-                                       (catch Exception e
-                                         (log-mesh-error "Failed to send chain-state-snapshot to agent" e))))
-                                   (when (anon-conn-key? @conn-key)
-                                     (when agent-conns
-                                       (apply-mesh-conn-event! agent-conns @conn-key
-                                                               {:type :on-close :generation @node-gen :node agent-node}))
-                                     (try (api/close! agent-node) (catch Exception _ nil))))
-
-                                 :else
-                                 (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
-                                                  (let [cr (relay/check-gossip-wire-confidentiality
-                                                            (:active-subnet-policies @jvm-mesh-runtime-atom)
-                                                            (:payload evt))]
-                                                    (when-not (:ok? cr)
-                                                      (log-mesh-error
-                                                       (str "Rejected DC gossip by confidentiality policy: "
-                                                            (name (or (:error cr) :cleartext-rejected-on-encrypted-subnet)))
-                                                       nil))
-                                                    (boolean (:ok? cr)))
-                                                  true)]
-                                   (when conf-ok?
-                                     (async/put! (:network-in shell-node) unwrapped)
-                                     (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                       (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))
-                                   (when (and (not= (:type unwrapped) :receive-gossip)
-                                              (:recipient unwrapped)
-                                              agent-conns)
-                                     (let [recip (:recipient unwrapped)
-                                           dm-bytes (core-mesh/ensure-fressian-wire-bytes (:payload evt))
-                                           dm-id (when dm-bytes (core-mesh/extract-gossip-msg-id dm-bytes))]
-                                       (when dm-bytes
-                                         (when-let [conn (get @agent-conns recip)]
-                                           (when (and (not (anon-conn-key? recip))
-                                                      (not (and dm-id (contains? (core-mesh/conn-sent-msg-ids conn) dm-id))))
-                                             (when-let [node (:node conn)]
-                                               (let [cid (or (conn-channel-id conn) 0)]
-                                                 (try
-                                                   (api/send! node dm-bytes cid)
-                                                   (when dm-id
-                                                     (apply-mesh-conn-event! agent-conns recip {:type :record-sent-msg :msg-id dm-id}))
-                                                   (catch Exception e
-                                                     (apply-mesh-conn-event! agent-conns recip {:type :send-failed :error (or (.getMessage e) "send-failed")})
-                                                     nil))))))
-                                         (doseq [[bkey bconn] @agent-conns
-                                                 :when (and (core-mesh/bridge-agent-conn-key? bkey)
-                                                            (some? (:on-message bconn)))]
-                                           (try ((:on-message bconn) dm-bytes) (catch Exception _ nil)))))))))))))))))
-             :on-close (fn [_]
+            (assoc (server-shared/make-agent-open-callbacks
+                    {:agent-conns agent-conns
+                     :conn-key-fn #(deref conn-key)
+                     :node-gen-fn #(deref node-gen)
+                     :agent-node agent-node
+                     :apply-event! apply-mesh-conn-event!
+                     :replay-gossip! #(replay-cached-gossip-to-agent! shell-node agent-conns %)})
+                   :on-message
+                   (fn [evt]
+                     (let [cid (server-shared/extract-dc-channel-id evt)
+                           active? (or (nil? agent-conns)
+                                       (= agent-node (:node (get @agent-conns @conn-key))))]
+                       (if-not active?
                          (when agent-conns
                            (apply-mesh-conn-event! agent-conns @conn-key
-                                                   {:type :on-close :generation @node-gen :node agent-node})))})))))))
+                                                   {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
+                         (let [unwrap-opts (server-shared/build-agent-unwrap-opts (:config shell-node))
+                               unwrapped (unwrap-authenticated-agent-event (:payload evt) unwrap-opts)]
+                           (if-not unwrapped
+                             (when agent-conns
+                               (apply-mesh-conn-event! agent-conns @conn-key
+                                                       {:type :invalid-frame :generation @node-gen :node agent-node :error "invalid-agent-envelope"}))
+                             (do
+                               (server-shared/apply-register-home-set-ice!
+                                agent-node unwrapped peer-ice-pwds
+                                {:max-pwds 512
+                                 :set-remote-ice! api/set-remote-ice-credentials!
+                                 :on-evict-diag! #(log-mesh-error (str "peer-ice-pwds evicted: " (pr-str %)) nil)})
+                               (let [sender (:sender unwrapped)
+                                     query-only? (= (:type unwrapped) :query-chain-state)
+                                     chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
+                                     ephemeral-rpc? (or query-only? chunk-req?)]
+                                 (when (and sender (not ephemeral-rpc?) (anon-conn-key? @conn-key) (not= sender @conn-key))
+                                   (let [old-key @conn-key]
+                                     (if agent-conns
+                                       (let [rebound (apply-agent-sender-rebind! agent-conns old-key sender cid (System/currentTimeMillis))]
+                                         (when (= agent-node (:node rebound))
+                                           (reset! conn-key sender)
+                                           (reset! node-gen (long (or (:generation rebound) @node-gen)))
+                                           (replay-cached-gossip-to-agent! shell-node agent-conns sender)))
+                                       (reset! conn-key sender))))
+                                 (let [evt-type (:type unwrapped)
+                                       updated (when (and agent-conns
+                                                          (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
+                                                 (apply-mesh-conn-event! agent-conns @conn-key
+                                                                         {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
+                                       live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))]
+                                   (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
+                                     (do
+                                       (record-ignored-stale-rpc! agent-conns @conn-key evt-type @node-gen)
+                                       (log-mesh-error (str "Ignored stale agent RPC (" evt-type ") on conn " @conn-key) nil))
+                                     (cond
+                                       chunk-req?
+                                       (let [req-cid (str (:cid unwrapped))
+                                             st (or (when-let [sa (:state-atom shell-node)] @sa)
+                                                    (when shell-node (query-node-state shell-node 500)))
+                                             blob-bs (get-in st [:data :blob-store :entries req-cid :bytes])
+                                             res-map (if (fressian/bytes? blob-bs)
+                                                       (deploy/serve-mesh-blob-chunk blob-bs unwrapped)
+                                                       (if-let [sdir (or (:state-dir shell-node)
+                                                                         (get-in shell-node [:config :state-dir]))]
+                                                         (serve-disk-blob-chunk-req sdir unwrapped)
+                                                         (deploy/serve-mesh-blob-chunk nil unwrapped)))]
+                                         (try
+                                           (api/send! agent-node (fressian/encode-wire res-map) cid)
+                                           (catch Exception e
+                                             (log-mesh-error "Failed to send artifact-blob-chunk-res to agent" e))))
+
+                                       query-only?
+                                       (let [st (or (when-let [sa (:state-atom shell-node)] @sa)
+                                                    (when shell-node (query-node-state shell-node 500)))
+                                             v-id (or validator-identity (:identity shell-node))
+                                             snapshot (when (and (map? st) (seq st))
+                                                        (build-validator-chain-state-snapshot st v-id (:pubkey unwrapped) (:nonce unwrapped)))]
+                                         (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
+                                           (try
+                                             (api/send! agent-node (fressian/encode-wire snapshot) cid)
+                                             (catch Exception e
+                                               (log-mesh-error "Failed to send chain-state-snapshot to agent" e))))
+                                         (when (anon-conn-key? @conn-key)
+                                           (when agent-conns
+                                             (apply-mesh-conn-event! agent-conns @conn-key
+                                                                     {:type :on-close :generation @node-gen :node agent-node}))
+                                           (try (api/close! agent-node) (catch Exception _ nil))))
+
+                                       :else
+                                       (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
+                                                        (let [cr (relay/check-gossip-wire-confidentiality
+                                                                  (:active-subnet-policies @jvm-mesh-runtime-atom)
+                                                                  (:payload evt))]
+                                                          (when-not (:ok? cr)
+                                                            (log-mesh-error
+                                                             (str "Rejected DC gossip by confidentiality policy: "
+                                                                  (name (or (:error cr) :cleartext-rejected-on-encrypted-subnet)))
+                                                             nil))
+                                                          (boolean (:ok? cr)))
+                                                        true)]
+                                         (when conf-ok?
+                                           (async/put! (:network-in shell-node) unwrapped)
+                                           (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
+                                             (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))
+                                         (when (not= (:type unwrapped) :receive-gossip)
+                                           (server-shared/forward-agent-dm-and-bridges!
+                                            agent-conns (:recipient unwrapped) (:payload evt)
+                                            {:send-node! api/send!
+                                             :apply-event! apply-mesh-conn-event!
+                                             :channel-id-fn conn-channel-id}))))))))))))))
+            :on-close (fn [_]
+                        (when agent-conns
+                          (apply-mesh-conn-event! agent-conns @conn-key
+                                                  {:type :on-close :generation @node-gen :node agent-node}))))))))))
 
 (defn- init-agent-listener!
   "Starts agent ingress listener when enabled.

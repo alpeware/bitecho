@@ -230,22 +230,15 @@
   ^File [state-dir]
   (io/file state-dir "subnet-pointers.fressian"))
 
-(defn- save-pointers-snapshot!
+(defn- write-jvm-pointers-snapshot!
   [state-dir subnet-state]
   (when state-dir
     (let [f (snapshot-file state-dir)
           parent (.getParentFile f)
           _ (.mkdirs parent)
-          tmp (File/createTempFile "ptrs-" ".tmp" parent)
-          payload (cond-> {:subnet-id (:subnet-id subnet-state)
-                           :policy (:policy subnet-state)
-                           :pointers (get-in subnet-state [:data :pointers] {})}
-                    (some? (:policy-seq-floor subnet-state))
-                    (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
-                    (map? (:operational-params subnet-state))
-                    (assoc :operational-params (:operational-params subnet-state)))]
+          tmp (File/createTempFile "ptrs-" ".tmp" parent)]
       (try
-        (Files/write (.toPath tmp) ^bytes (fressian/encode-canonical payload) (into-array OpenOption []))
+        (Files/write (.toPath tmp) ^bytes (server-shared/encode-pointers-snapshot subnet-state) (into-array OpenOption []))
         (try
           (Files/move (.toPath tmp) (.toPath f)
                       (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
@@ -254,15 +247,6 @@
                         (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
         (finally
           (when (.exists tmp) (.delete tmp)))))))
-
-(defn- load-pointers-snapshot
-  [state-dir]
-  (when state-dir
-    (let [f (snapshot-file state-dir)]
-      (when (.exists f)
-        (try
-          (fressian/decode-wire (Files/readAllBytes (.toPath f)))
-          (catch Exception _ nil))))))
 
 ;; =============================================================================
 ;; 4. Unified Subnet Runtime, Epoch Tracking (`F-B1`), & Effect Executor (`F1`)
@@ -314,48 +298,22 @@
 (def ^:private normalize-http-chain-state-snapshot
   relay/normalize-verified-chain-state-snapshot)
 
-(defn- query-peer-http-local-snapshot!
+(defn- fetch-jvm-peer-http-snapshot!
   [node target-pubkey nonce]
-  (let [ip (or (:ip4 node) (:ip node) (:host node))
-        http-port (or (:http-port node)
-                      (when (or (contains? #{:ns1 :ns2 :ns3 "ns1" "ns2" "ns3"} (:node-id node))
-                                (contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} ip)
-                                (and (string? (:ingress-host node))
-                                     (not (str/includes? (:ingress-host node) ".ingress."))))
-                        80))
-        acc-port (:accountz-port node)]
+  (let [{:keys [ip http-port accountz-port]} (server-shared/resolve-peer-http-snapshot-target node)
+        enc #(java.net.URLEncoder/encode (str %) StandardCharsets/UTF_8)
+        http-get-200 (fn [url timeout-ms]
+                       (try
+                         (let [req (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofMillis timeout-ms)) (.GET) (.build))
+                               resp (.send (light-node/default-http-client) req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
+                           (when (= 200 (.statusCode resp)) (.body resp)))
+                         (catch Exception _ nil)))]
     (or (when (and ip http-port target-pubkey)
-          (try
-            (let [client (light-node/default-http-client)
-                  url (str "http://" ip ":" http-port "/relay/v1/chain-state?pubkey="
-                           (java.net.URLEncoder/encode (str target-pubkey) StandardCharsets/UTF_8)
-                           "&nonce=" (java.net.URLEncoder/encode (str (or nonce "")) StandardCharsets/UTF_8)
-                           "&local_only=true")
-                  req (-> (HttpRequest/newBuilder (URI/create url))
-                          (.timeout (Duration/ofMillis 1200))
-                          (.GET)
-                          (.build))
-                  resp (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
-              (when (= 200 (.statusCode resp))
-                (let [parsed (json/read-str (.body resp))
-                      raw-snaps (get parsed "snapshots" [])]
-                  (first (keep normalize-http-chain-state-snapshot raw-snaps)))))
-            (catch Exception _ nil)))
-        (when (and ip acc-port target-pubkey)
-          (try
-            (let [client (light-node/default-http-client)
-                  url (str "http://" ip ":" acc-port "/accountz?pubkey="
-                           (java.net.URLEncoder/encode (str target-pubkey) StandardCharsets/UTF_8)
-                           "&nonce=" (java.net.URLEncoder/encode (str (or nonce "")) StandardCharsets/UTF_8))
-                  req (-> (HttpRequest/newBuilder (URI/create url))
-                          (.timeout (Duration/ofMillis 1000))
-                          (.GET)
-                          (.build))
-                  resp (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
-              (when (= 200 (.statusCode resp))
-                (let [parsed (edn/read-string (.body resp))]
-                  (relay/normalize-verified-chain-state-snapshot (:snapshot parsed)))))
-            (catch Exception _ nil))))))
+          (when-let [body (http-get-200 (str "http://" ip ":" http-port (server-shared/build-peer-chain-state-path target-pubkey nonce enc)) 1200)]
+            (try (server-shared/extract-first-verified-snapshot (get (json/read-str body) "snapshots" [])) (catch Exception _ nil))))
+        (when (and ip accountz-port target-pubkey)
+          (when-let [body (http-get-200 (str "http://" ip ":" accountz-port "/accountz?pubkey=" (enc target-pubkey) "&nonce=" (enc (or nonce ""))) 1000)]
+            (try (normalize-http-chain-state-snapshot (:snapshot (edn/read-string body))) (catch Exception _ nil)))))))
 
 (defn fetch-validator-chain-state-snapshots!
   "Queries validator nodes in parallel for chain-state snapshots for target-pubkey.
@@ -395,17 +353,17 @@
                                         (keep relay/normalize-verified-chain-state-snapshot)
                                         vec))
                                  (catch Exception _ nil)))
-             mesh-pks (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) mesh-peer-snaps))
+             mesh-pks (server-shared/collect-seen-validator-pks mesh-peer-snaps)
              http-target-nodes (filterv #(not (contains? mesh-pks (hub-common/normalize-pubkey-hex (:pubkey %))))
                                         remote-nodes)
              http-snaps (->> http-target-nodes
-                             (pmap #(query-peer-http-local-snapshot! % target-pubkey nonce))
+                             (pmap #(fetch-jvm-peer-http-snapshot! % target-pubkey nonce))
                              (filterv some?))
              collected-snaps (cond-> []
                                local-snap (conj local-snap)
                                (seq mesh-peer-snaps) (into mesh-peer-snaps)
                                (seq http-snaps) (into http-snaps))
-             collected-pks (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) collected-snaps))
+             collected-pks (server-shared/collect-seen-validator-pks collected-snaps)
              total-n (max 1 (count (:nodes bootstrap)))
              quorum-target (long (Math/ceil (/ (* 2.0 total-n) 3.0)))
              remaining-nodes (if (>= (count collected-pks) quorum-target)
@@ -542,26 +500,6 @@
   (or (:on-fetch-blob rt)
       (when-let [a (:on-fetch-blob-atom rt)] @a)))
 
-(defn- maybe-hot-reload-tls!
-  [rt ptr]
-  (when (and (= "tls/current-cert" (:pointer/path ptr))
-             (some? (:pointer/target ptr))
-             (:tls-manager rt)
-             (:tls-secret rt))
-    (try
-      (let [res (resolve-path-blob! rt "tls/current-cert" (System/currentTimeMillis))]
-        (when (:ok? res)
-          (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
-                cert-pem (:cert-pem decoded)
-                enc-key (:encrypted-key decoded)
-                key-pem (when enc-key (decrypt-tls-key-pem (:tls-secret rt) enc-key))
-                reload-fn (:reload-fn (:tls-manager rt))]
-            (when (and cert-pem key-pem (fn? reload-fn))
-              (reload-fn cert-pem key-pem)))))
-      (catch Exception e
-        (apply-shell-event! (:shell-atom rt)
-                            {:type :diagnose :reason :tls-hot-reload-failed :message (.getMessage e)})))))
-
 (defn- submit-async-disk-io!
   "Offloads disk persistence work onto the runtime's bounded `:io-executor` so Netty/WebRTC
    threads never block on disk I/O (BIP-014 / P-ASYNC-3). Emits counted `:diagnose` on failure."
@@ -617,7 +555,7 @@
                  (loop [cur-eff eff]
                    (let [gen (:generation cur-eff)
                          ok? (try
-                               (save-pointers-snapshot! state-dir (:payload cur-eff))
+                               (write-jvm-pointers-snapshot! state-dir (:payload cur-eff))
                                true
                                (catch Exception e
                                  (apply-shell-event! (:shell-atom rt)
@@ -641,7 +579,7 @@
 
               nil)))
         (submit-async-disk-io! rt :pointers-snapshot-write-failed
-                               #(save-pointers-snapshot! state-dir sub-snap))))))
+                               #(write-jvm-pointers-snapshot! state-dir sub-snap))))))
 
 (defn- execute-subnet-effects!
   "Executes all 7 `bitecho.core.subnet/reduce-subnet` effects outside the pure state transition (Rule 4 & Flag F1)."
@@ -702,7 +640,22 @@
         :replicate-pointer
         (let [ptr (:pointer eff)]
           (schedule-async-pointers-save! rt)
-          (maybe-hot-reload-tls! rt ptr)
+          (when (:tls-manager rt)
+            (server-shared/maybe-hot-reload-tls!
+             rt ptr
+             {:load-cert-key! (fn [r]
+                                (let [res (resolve-path-blob! r "tls/current-cert" (System/currentTimeMillis))]
+                                  (when (:ok? res)
+                                    (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
+                                          enc-key (:encrypted-key decoded)]
+                                      {:cert-pem (:cert-pem decoded)
+                                       :key-pem (when enc-key (decrypt-tls-key-pem (:tls-secret r) enc-key))}))))
+              :apply-cert-key! (fn [c k]
+                                 (when-let [rfn (:reload-fn (:tls-manager rt))]
+                                   (when (fn? rfn) (rfn c k))))
+              :on-error! (fn [e]
+                           (apply-shell-event! (:shell-atom rt)
+                                               {:type :diagnose :reason :tls-hot-reload-failed :message (.getMessage e)}))}))
           (when (and (fn? send-fn) (not (:from-peer? event)))
             (try
               (send-fn (cond-> {:type :peer-publish-pointer
@@ -991,7 +944,11 @@
         (apply-shell-event! shell-atom {:type :failed :generation gen :error :missing-shared-tls-secret})
         (throw (ex-info "Multi-node infra runtime requires explicit shared :tls-secret or :tls-secret-file"
                         {:error :missing-shared-tls-secret})))
-      (let [snap (load-pointers-snapshot state-dir)
+      (let [snap (server-shared/load-pointers-snapshot
+                  state-dir
+                  {:read-bytes! (fn [sd]
+                                  (let [f (snapshot-file sd)]
+                                    (when (.exists f) (Files/readAllBytes (.toPath f)))))})
             sid (or (get-in opts [:policy :subnet/id]) "bitecho.org/infra")
             persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
                                 (get-in snap [:pointers [sid "subnet/policy"]]))
@@ -1806,32 +1763,23 @@
                                  (.receive sock pkt)
                                  (let [req-bytes (Arrays/copyOf buf (.getLength pkt))
                                        peer-ip (.getHostAddress (.getAddress pkt))
-                                       peer-port (.getPort pkt)
-                                       subnet-key (dns-proto/ip->subnet-key peer-ip)
-                                       now-ms (System/currentTimeMillis)
-                                       [old-lim _] (swap-vals! limiter-atom
-                                                               (fn [st]
-                                                                 (:state (dns-proto/check-and-consume st subnet-key 1.0 now-ms))))
-                                       allowed? (:allowed? (dns-proto/check-and-consume old-lim subnet-key 1.0 now-ms))]
-                                   (if-not allowed?
-                                     (when diagnose-fn
-                                       (try
-                                         (diagnose-fn {:effect :diagnose
-                                                       :reason :stun-rate-limited
-                                                       :detail subnet-key})
-                                         (catch Exception _ nil)))
-                                     (let [res (stun-proto/handle-stun-binding-request
-                                                req-bytes {:ip peer-ip :port peer-port})]
-                                       (if (:ok? res)
-                                         (let [^bytes resp-bytes (:response res)
-                                               resp-pkt (DatagramPacket. resp-bytes
-                                                                         (alength resp-bytes)
-                                                                         (.getAddress pkt)
-                                                                         peer-port)]
-                                           (.send sock resp-pkt))
-                                         (when diagnose-fn
-                                           (doseq [eff (:effects res)]
-                                             (try (diagnose-fn eff) (catch Exception _ nil)))))))))
+                                       peer-port (.getPort pkt)]
+                                   (server-shared/handle-stun-datagram!
+                                    limiter-atom req-bytes peer-ip peer-port (System/currentTimeMillis)
+                                    {:send-response! (fn [^bytes resp-bytes]
+                                                       (.send sock (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) peer-port)))
+                                     :on-rate-limited! (fn [sk]
+                                                         (when diagnose-fn
+                                                           (try (diagnose-fn {:effect :diagnose :reason :stun-rate-limited :detail sk})
+                                                                (catch Exception _ nil))))
+                                     :on-invalid! (fn [res]
+                                                    (when diagnose-fn
+                                                      (doseq [eff (:effects res)]
+                                                        (try (diagnose-fn eff) (catch Exception _ nil)))))
+                                     :on-send-error! (fn [e]
+                                                       (when (and (.get running?) diagnose-fn)
+                                                         (try (diagnose-fn {:effect :diagnose :reason :stun-server-io-error :message (.getMessage e)})
+                                                              (catch Exception _ nil))))})))
                                (catch SocketException _
                                  nil)
                                (catch Exception e
