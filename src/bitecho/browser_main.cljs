@@ -1315,6 +1315,22 @@
                (gobj/set greq "onerror" (fn [_] (resolve {:ok? false :error :webcrypto-idb-read-error})))))
            (catch :default _ (resolve {:ok? false :error :webcrypto-idb-read-error}))))))))
 
+(defn- apply-webcrypto-restored-identity!
+  "Applies a restored non-extractable WebCrypto identity onto `node-atom` and notifies UI."
+  [node-atom stored-pk provider extra-attrs]
+  (when node-atom
+    (swap! node-atom
+           (fn [n]
+             (-> (merge n
+                        {:pubkey stored-pk
+                         :key-provider provider
+                         :webcrypto-non-extractable? true
+                         :keystore-security-tier :webcrypto-non-extractable}
+                        extra-attrs)
+                 (assoc-in [:light-state :pubkey] stored-pk)
+                 (assoc-in [:light-state :keystore-security-tier] :webcrypto-non-extractable)))))
+  (notify-ui-listeners!))
+
 (defn restore-webcrypto-key-provider-from-idb!
   "Restores a persisted WebCrypto keystore record from IndexedDB (`bitecho-keystore`) onto
    `node-atom` when its canonical SPKI pubkey matches the node's restored `:pubkey` (or when
@@ -1368,19 +1384,9 @@
                                                  (fn [dom-u8]
                                                    (let [provider (kp/make-memory-key-provider seed-u8 :webcrypto-non-extractable)
                                                          kp-map {:public-key pub-u8 :private-key seed-u8}]
-                                                     (when node-atom
-                                                       (swap! node-atom
-                                                              (fn [n]
-                                                                (-> n
-                                                                    (assoc :pubkey stored-pk
-                                                                           :keypair kp-map
-                                                                           :key-provider provider
-                                                                           :webcrypto-non-extractable? true
-                                                                           :webcrypto-domain-secret dom-u8
-                                                                           :keystore-security-tier :webcrypto-non-extractable)
-                                                                    (assoc-in [:light-state :pubkey] stored-pk)
-                                                                    (assoc-in [:light-state :keystore-security-tier] :webcrypto-non-extractable)))))
-                                                     (notify-ui-listeners!)
+                                                     (apply-webcrypto-restored-identity!
+                                                      node-atom stored-pk provider
+                                                      {:keypair kp-map :webcrypto-domain-secret dom-u8})
                                                      {:ok? true
                                                       :mode :wrapped-seed
                                                       :provider provider
@@ -1399,18 +1405,9 @@
                                               (.call grv c buf)
                                               buf)))
                              provider (make-browser-webcrypto-key-provider pub-u8 priv-k domain-sec :webcrypto-non-extractable)]
-                         (when node-atom
-                           (swap! node-atom
-                                  (fn [n]
-                                    (-> n
-                                        (assoc :pubkey stored-pk
-                                               :key-provider provider
-                                               :webcrypto-non-extractable? true
-                                               :webcrypto-key priv-k
-                                               :keystore-security-tier :webcrypto-non-extractable)
-                                        (assoc-in [:light-state :pubkey] stored-pk)
-                                        (assoc-in [:light-state :keystore-security-tier] :webcrypto-non-extractable)))))
-                         (notify-ui-listeners!)
+                         (apply-webcrypto-restored-identity!
+                          node-atom stored-pk provider
+                          {:webcrypto-key priv-k})
                          {:ok? true
                           :mode :ed25519-cryptokey
                           :provider provider
@@ -3375,6 +3372,18 @@
         (try (.call close-fn channel) (catch :default _ nil))))
     (swap! browser-runtime-atom assoc :tab-lock {:release-fn nil :channel nil :tab-id nil})))
 
+(defn- transition-tab-lock!
+  "Applies a `lock-core/transition-lock` event onto `node-atom` and executes effects."
+  [node-atom event]
+  (when (and node-atom @node-atom)
+    (let [[l-st' l-effs] (lock-core/transition-lock
+                          (:instance-lock @node-atom)
+                          (assoc event
+                                 :generation (get-in @node-atom [:instance-lock :generation] 1)
+                                 :now-ms (.now js/Date)))]
+      (swap! node-atom assoc :instance-lock l-st')
+      (execute-browser-tab-lock-effects! node-atom l-effs))))
+
 (defn- start-browser-tab-lock!
   "Two-phase `navigator.locks` + `BroadcastChannel` multi-tab leader election & automatic handoff
    driven by `bitecho.lifecycle.lock-core/transition-lock` (BIP-022 Stage B Row 10).
@@ -3429,27 +3438,10 @@
                    (js/Promise.
                     (fn [resolve-hold _]
                       (swap! browser-runtime-atom assoc-in [:tab-lock :release-fn] resolve-hold)
-                      (when (and node-atom @node-atom)
-                        (let [[l-st' l-effs] (lock-core/transition-lock
-                                              (:instance-lock @node-atom)
-                                              {:type :web-lock-probe
-                                               :generation (get-in @node-atom [:instance-lock :generation] 1)
-                                               :available? true
-                                               :now-ms (.now js/Date)})]
-                          (swap! node-atom assoc :instance-lock l-st')
-                          (execute-browser-tab-lock-effects! node-atom l-effs)))))
+                      (transition-tab-lock! node-atom {:type :web-lock-probe :available? true})))
                    ;; Lock already held by primary tab -> enter :secondary & queue handoff wait
                    (do
-                     (when (and node-atom @node-atom)
-                       (let [[l-st' l-effs] (lock-core/transition-lock
-                                             (:instance-lock @node-atom)
-                                             {:type :web-lock-probe
-                                              :generation (get-in @node-atom [:instance-lock :generation] 1)
-                                              :available? false
-                                              :holder-tab-id nil
-                                              :now-ms (.now js/Date)})]
-                         (swap! node-atom assoc :instance-lock l-st')
-                         (execute-browser-tab-lock-effects! node-atom l-effs)))
+                     (transition-tab-lock! node-atom {:type :web-lock-probe :available? false :holder-tab-id nil})
                      (.call req-fn
                             locks-api
                             lock-name
@@ -3458,23 +3450,9 @@
                               (js/Promise.
                                (fn [resolve-hold _]
                                  (swap! browser-runtime-atom assoc-in [:tab-lock :release-fn] resolve-hold)
-                                 (when (and node-atom @node-atom)
-                                   (let [[l-st' l-effs] (lock-core/transition-lock
-                                                         (:instance-lock @node-atom)
-                                                         {:type :web-lock-acquired
-                                                          :generation (get-in @node-atom [:instance-lock :generation] 1)
-                                                          :handoff? true
-                                                          :now-ms (.now js/Date)})]
-                                     (swap! node-atom assoc :instance-lock l-st')
-                                     (execute-browser-tab-lock-effects! node-atom l-effs)))))))))))
+                                 (transition-tab-lock! node-atom {:type :web-lock-acquired :handoff? true})))))))))
         ;; navigator.locks unavailable -> :single with counted :web-locks-unavailable diagnostic
-        (let [[l-st' l-effs] (lock-core/transition-lock
-                              (:instance-lock @node-atom)
-                              {:type :web-lock-unavailable
-                               :generation (get-in @node-atom [:instance-lock :generation] 1)
-                               :now-ms (.now js/Date)})]
-          (swap! node-atom assoc :instance-lock l-st')
-          (execute-browser-tab-lock-effects! node-atom l-effs))))))
+        (transition-tab-lock! node-atom {:type :web-lock-unavailable})))))
 
 (defn handle-visibility-change!
   "Dispatches visibility change ('visible' | 'hidden') into active node's connection state,
@@ -4860,6 +4838,26 @@
                                          ok? (assoc :statusz rj)
                                          (not ok?) (assoc :error (or (get rj "error") "statusz-failed"))))))))))))
 
+(defn- commit-exec-cli-state!
+  "Commits an exec/dispatch CLI result state onto `node-atom`, executes optional cache
+   effects, routes `:net-envelopes`, dials `:p2p-dial`, persists, and notifies UI."
+  ([node-atom exec-res] (commit-exec-cli-state! node-atom exec-res false))
+  ([node-atom exec-res hydrated-from-cache?]
+   (when (:state exec-res)
+     (let [next-node (if hydrated-from-cache?
+                       (update (:state exec-res) :light-state #(cache/prune-inline-hot-blobs % 0))
+                       (:state exec-res))]
+       (reset! node-atom next-node)
+       (when (seq (:cache-effects exec-res))
+         (browser/execute-browser-cache-effects! (:cache-effects exec-res) node-atom))
+       (when (seq (:net-envelopes exec-res))
+         (doseq [env (:net-envelopes exec-res)]
+           (route-browser-envelope! node-atom env)))
+       (when-let [dial-info (:p2p-dial exec-res)]
+         (dial-browser-p2p-peer! node-atom dial-info))
+       (persist-node-state! @node-atom)
+       (notify-ui-listeners!)))))
+
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
    Returns a Promise resolving to the JSON response map (Priority 4)."
@@ -4912,20 +4910,7 @@
                            resp (browser/annotate-browser-keystore-error
                                  (:response exec-res)
                                  (detect-browser-keystore-tier node-snap))]
-                       (when (:state exec-res)
-                         (let [next-node (if hydrated-from-cache?
-                                           (update (:state exec-res) :light-state #(cache/prune-inline-hot-blobs % 0))
-                                           (:state exec-res))]
-                           (reset! node-atom next-node)
-                           (when (seq (:cache-effects exec-res))
-                             (browser/execute-browser-cache-effects! (:cache-effects exec-res) node-atom))
-                           (when (seq (:net-envelopes exec-res))
-                             (doseq [env (:net-envelopes exec-res)]
-                               (route-browser-envelope! node-atom env)))
-                           (when-let [dial-info (:p2p-dial exec-res)]
-                             (dial-browser-p2p-peer! node-atom dial-info))
-                           (persist-node-state! @node-atom)
-                           (notify-ui-listeners!)))
+                       (commit-exec-cli-state! node-atom exec-res hydrated-from-cache?)
                        (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
                          (cond
                            dir-eff
@@ -5687,15 +5672,7 @@
                         resp (browser/annotate-browser-keystore-error
                               (:response exec-res)
                               (detect-browser-keystore-tier node-snap))]
-                    (when (:state exec-res)
-                      (reset! node-atom (:state exec-res))
-                      (when (seq (:net-envelopes exec-res))
-                        (doseq [env (:net-envelopes exec-res)]
-                          (route-browser-envelope! node-atom env)))
-                      (when-let [dial-info (:p2p-dial exec-res)]
-                        (dial-browser-p2p-peer! node-atom dial-info))
-                      (persist-node-state! @node-atom)
-                      (notify-ui-listeners!))
+                    (commit-exec-cli-state! node-atom exec-res)
                     (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
                       (cond
                         dir-eff
@@ -7698,6 +7675,35 @@
       (str/replace #"/relay/v1/?$" "")
       (str/replace #"/+$" "")))
 
+(defn- run-browser-backup-storage-rpc!
+  "Shared HTTP Storage RPC promise runner for browser backup publish & restore with
+   voucher snapshot preparation, fail-closed payment/enforce handling, and legacy fallback."
+  [{:keys [na op pk sk opts relay-base st rpc-fn! on-ok on-payment-err on-fallback]}]
+  (js/Promise.
+   (fn [resolve reject]
+     (let [explicit-v (or (:voucher opts) (:voucher_id opts))
+           explicit-did (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))
+           {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
+                                        na op pk sk explicit-v explicit-did)
+           rpc-ctx {:pubkey-hex pk
+                    :privkey-bytes sk
+                    :relay-url relay-base
+                    :relay-only? true
+                    :wire-available? false
+                    :current-epoch eff-ep
+                    :state-snapshot (or state-snap (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))}]
+       (rpc-fn!
+        {:voucher explicit-v :spend-dac-id explicit-did}
+        rpc-ctx
+        (fn [rpc-res]
+          (if-some [ok-val (on-ok rpc-res)]
+            (resolve ok-val)
+            (if (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+              (resolve (on-payment-err rpc-res))
+              (-> (on-fallback (name (or (:error rpc-res) :storage-rpc-transport-error)))
+                  (.then resolve)
+                  (.catch reject))))))))))
+
 (defn- browser-backup-put-v1
   [& [opts-js]]
   (let [na @active-node-atom
@@ -7815,48 +7821,26 @@
                                                                                                   (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "pointer" :status p-status}))))
                                                                                                 (finish-ok! nil))))))))))))))))))))]
                                  (if can-rpc?
-                                   (js/Promise.
-                                    (fn [resolve reject]
-                                      (let [explicit-v (or (:voucher opts) (:voucher_id opts))
-                                            explicit-did (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))
-                                            {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
-                                                                         na :blob-put-chunk own-pk rpc-sk explicit-v explicit-did)]
-                                        (ln-shared/storage-rpc-put-artifact!
-                                         nil
-                                         {:blob blob
-                                          :pointer ptr
-                                          :subnet (or (:pointer/subnet ptr) sub-id)
-                                          :voucher explicit-v
-                                          :spend-dac-id explicit-did}
-                                         {:pubkey-hex own-pk
-                                          :privkey-bytes rpc-sk
-                                          :relay-url relay-base
-                                          :relay-only? true
-                                          :wire-available? false
-                                          :current-epoch eff-ep
-                                          :state-snapshot (or state-snap (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))}
-                                         {:send-http-rpc! browser-http-rpc-sender!}
-                                         (fn [rpc-res]
-                                           (cond
-                                             (:ok? rpc-res)
-                                             (resolve (finish-ok! (:transport rpc-res)))
-
-                                             (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                                             (let [stage (or (:stage rpc-res) :storage-rpc)
-                                                   status (or (:status rpc-res) 402)
-                                                   eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
-                                                   err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
-                                               (record-browser-backup-diag! na :backup-publish-failed
-                                                                            {:stage stage
-                                                                             :status status
-                                                                             :error (when eff-rpc-err (name eff-rpc-err))})
-                                               (resolve (clj->js (cond-> (errors/canonical-error->wire err)
-                                                                   eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
-
-                                             :else
-                                             (-> (legacy-backup! (name (or (:error rpc-res) :storage-rpc-transport-error)))
-                                                 (.then resolve)
-                                                 (.catch reject))))))))
+                                   (run-browser-backup-storage-rpc!
+                                    {:na na :op :blob-put-chunk :pk own-pk :sk rpc-sk
+                                     :opts opts :relay-base relay-base :st st
+                                     :rpc-fn! (fn [{:keys [voucher spend-dac-id]} rpc-ctx cb]
+                                                (ln-shared/storage-rpc-put-artifact!
+                                                 nil
+                                                 {:blob blob :pointer ptr :subnet (or (:pointer/subnet ptr) sub-id)
+                                                  :voucher voucher :spend-dac-id spend-dac-id}
+                                                 rpc-ctx {:send-http-rpc! browser-http-rpc-sender!} cb))
+                                     :on-ok (fn [rpc-res] (when (:ok? rpc-res) (finish-ok! (:transport rpc-res))))
+                                     :on-payment-err (fn [rpc-res]
+                                                       (let [stage (or (:stage rpc-res) :storage-rpc)
+                                                             status (or (:status rpc-res) 402)
+                                                             eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
+                                                             err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
+                                                         (record-browser-backup-diag! na :backup-publish-failed
+                                                                                      {:stage stage :status status :error (when eff-rpc-err (name eff-rpc-err))})
+                                                         (clj->js (cond-> (errors/canonical-error->wire err)
+                                                                    eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
+                                     :on-fallback legacy-backup!})
                                    (legacy-backup! "missing-signing-credentials")))))))
                   (.catch (fn [e]
                             (let [msg (or (when e (gobj/get e "message")) (str e))]
@@ -7973,52 +7957,31 @@
                                                                                                     :blob/bytes u8}]
                                                                                       (apply-browser-backup-restore! na provider st blob-map ptr-map opts)))))))))))]
                                                   (if can-rpc?
-                                                    (js/Promise.
-                                                     (fn [resolve reject]
-                                                       (let [explicit-v (or (:voucher opts) (:voucher_id opts))
-                                                             explicit-did (or (:spend-dac-id opts) (:spend_dac_id opts) (:spendDacId opts))
-                                                             {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
-                                                                                          na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did)]
-                                                         (ln-shared/storage-rpc-get-blob!
-                                                          nil
-                                                          {:cid cid
-                                                           :subnet (or (:pointer/subnet ptr-map) sub-id)
-                                                           :voucher explicit-v
-                                                           :spend-dac-id explicit-did}
-                                                          {:pubkey-hex rpc-pk
-                                                           :privkey-bytes rpc-sk
-                                                           :relay-url relay-base
-                                                           :relay-only? true
-                                                           :wire-available? false
-                                                           :current-epoch eff-ep
-                                                           :state-snapshot (or state-snap (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))}
-                                                          {:send-http-rpc! browser-http-rpc-sender!}
-                                                          (fn [rpc-res]
-                                                            (cond
-                                                              (and (:ok? rpc-res) (some? (:bytes rpc-res)))
-                                                              (resolve (apply-browser-backup-restore!
-                                                                        na provider st
-                                                                        {:blob/cid cid
-                                                                         :blob/media-type (or (:media-type rpc-res) "application/x-bitecho-e2ee-fressian")
-                                                                         :blob/bytes (:bytes rpc-res)}
-                                                                        ptr-map opts))
-
-                                                              (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                                                              (let [st-code (or (:status rpc-res) 402)
-                                                                    eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
-                                                                (record-browser-backup-diag! na :backup-restore-failed
-                                                                                             {:stage :blob
-                                                                                              :status st-code
-                                                                                              :error (when eff-rpc-err (name eff-rpc-err))})
-                                                                (resolve (clj->js (cond-> {"ok" false
-                                                                                           "error" "backup-blob-fetch-failed"
-                                                                                           "status" st-code}
-                                                                                    eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
-
-                                                              :else
-                                                              (-> (legacy-blob-fetch! (name (or (:error rpc-res) :storage-rpc-transport-error)))
-                                                                  (.then resolve)
-                                                                  (.catch reject))))))))
+                                                    (run-browser-backup-storage-rpc!
+                                                     {:na na :op :blob-get-chunk :pk rpc-pk :sk rpc-sk
+                                                      :opts opts :relay-base relay-base :st st
+                                                      :rpc-fn! (fn [{:keys [voucher spend-dac-id]} rpc-ctx cb]
+                                                                 (ln-shared/storage-rpc-get-blob!
+                                                                  nil
+                                                                  {:cid cid :subnet (or (:pointer/subnet ptr-map) sub-id)
+                                                                   :voucher voucher :spend-dac-id spend-dac-id}
+                                                                  rpc-ctx {:send-http-rpc! browser-http-rpc-sender!} cb))
+                                                      :on-ok (fn [rpc-res]
+                                                               (when (and (:ok? rpc-res) (some? (:bytes rpc-res)))
+                                                                 (apply-browser-backup-restore!
+                                                                  na provider st
+                                                                  {:blob/cid cid
+                                                                   :blob/media-type (or (:media-type rpc-res) "application/x-bitecho-e2ee-fressian")
+                                                                   :blob/bytes (:bytes rpc-res)}
+                                                                  ptr-map opts)))
+                                                      :on-payment-err (fn [rpc-res]
+                                                                        (let [st-code (or (:status rpc-res) 402)
+                                                                              eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+                                                                          (record-browser-backup-diag! na :backup-restore-failed
+                                                                                                       {:stage :blob :status st-code :error (when eff-rpc-err (name eff-rpc-err))})
+                                                                          (clj->js (cond-> {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}
+                                                                                     eff-rpc-err (assoc "rpc_error" (name eff-rpc-err))))))
+                                                      :on-fallback legacy-blob-fetch!})
                                                     (legacy-blob-fetch! "missing-signing-credentials")))))))))))
                       (.catch (fn [e]
                                 (let [msg (or (when e (gobj/get e "message")) (str e))]
