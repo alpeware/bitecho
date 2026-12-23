@@ -124,6 +124,27 @@
        (gobj/set obj k v))
      (js/Promise.resolve obj))))
 
+(defn- resolve-direct-node-atom
+  "Returns `node-atom` when it is a derefable atom-like ref, else `@active-node-atom`."
+  [node-atom]
+  (or (when (or (satisfies? IAtom node-atom)
+                (and (some? node-atom) (fn? (.-deref node-atom))))
+        node-atom)
+      @active-node-atom))
+
+(defn- send-error-promise
+  "Returns a resolved Promise with the canonical failed send/broadcast JS payload."
+  ([id-key id-val error-str]
+   (send-error-promise id-key id-val error-str false))
+  ([id-key id-val error-str delivery-fields?]
+   (let [obj #js {"ok" false "seq" nil "burn" 0 "error" error-str}]
+     (gobj/set obj id-key id-val)
+     (when delivery-fields?
+       (gobj/set obj "meshSubmitted" false)
+       (gobj/set obj "p2pDirect" false)
+       (gobj/set obj "peersTargeted" 0))
+     (js/Promise.resolve obj))))
+
 (def default-authority-pubkey
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
@@ -3675,10 +3696,7 @@
   ([node-atom offer]
    (if (nil? offer)
      (clj->js {:ok false :accepted false :error "invalid-offer"})
-     (let [na (or (when (or (satisfies? IAtom node-atom)
-                            (and (some? node-atom) (fn? (.-deref node-atom))))
-                    node-atom)
-                  @active-node-atom)]
+     (let [na (resolve-direct-node-atom node-atom)]
        (if (nil? na)
          (clj->js {:ok false :accepted false :error "no-active-node"})
          (let [offer-clj (cond
@@ -3760,10 +3778,7 @@
      (clj->js {:ok false :sent false :error "invalid-message"})
 
      :else
-     (let [na (or (when (or (satisfies? IAtom node-atom)
-                            (and (some? node-atom) (fn? (.-deref node-atom))))
-                    node-atom)
-                  @active-node-atom)]
+     (let [na (resolve-direct-node-atom node-atom)]
        (if-not na
          (clj->js {:ok false :sent false :error "no-active-node"})
          (let [node @na
@@ -3878,10 +3893,7 @@
      (set-p2p-channel-state arg1 arg2 arg3 nil)
      (set-p2p-channel-state @active-node-atom arg1 arg2 arg3)))
   ([node-atom session-id connected? opts]
-   (let [na (or (when (or (satisfies? IAtom node-atom)
-                          (and (some? node-atom) (fn? (.-deref node-atom))))
-                  node-atom)
-                @active-node-atom)]
+   (let [na (resolve-direct-node-atom node-atom)]
      (if-not na
        (clj->js {:ok false :error "no-active-node"})
        (let [node @na
@@ -5769,10 +5781,7 @@
    finalizedEpoch, balance, spendable, lastError, dropped, diagnostics, ... }`."
   ([] (get-light-node-status @active-node-atom))
   ([node-atom]
-   (let [na (or (when (or (satisfies? IAtom node-atom)
-                          (and (some? node-atom) (fn? (.-deref node-atom))))
-                  node-atom)
-                @active-node-atom)]
+   (let [na (resolve-direct-node-atom node-atom)]
      (if-not (and na @na)
        (js/Promise.resolve #js {"ok" false
                                 "apiVersion" browser-cli/api-version
@@ -5960,18 +5969,10 @@
          parsed (browser-cli/normalize-send-message-args norm-arg1 arg2)]
      (cond
        (not (:ok? parsed))
-       (js/Promise.resolve #js {"ok" false
-                                "sessionId" nil
-                                "seq" nil
-                                "burn" 0
-                                "error" (name (:error parsed))})
+       (send-error-promise "sessionId" nil (name (:error parsed)))
 
        (not (and na @na))
-       (js/Promise.resolve #js {"ok" false
-                                "sessionId" (:session-id parsed)
-                                "seq" nil
-                                "burn" 0
-                                "error" "node-not-initialized"})
+       (send-error-promise "sessionId" (:session-id parsed) "node-not-initialized")
 
        :else
        (let [node @na
@@ -5980,11 +5981,7 @@
              sid (:session-id parsed)
              text (:text parsed)]
          (if-not privkey
-           (js/Promise.resolve #js {"ok" false
-                                    "sessionId" sid
-                                    "seq" nil
-                                    "burn" 0
-                                    "error" "hardware-unlock-required"})
+           (send-error-promise "sessionId" sid "hardware-unlock-required")
            (let [sessions (or (get-in node [:light-state :sessions]) {})
                  direct-sess (get sessions sid)
                  target-pub (if direct-sess
@@ -6007,14 +6004,7 @@
                (do
                  (swap! na assoc :light-state (:state prep-res))
                  (notify-ui-listeners!)
-                 (js/Promise.resolve #js {"ok" false
-                                          "sessionId" (or resolved-sid sid)
-                                          "seq" nil
-                                          "burn" 0
-                                          "meshSubmitted" false
-                                          "p2pDirect" false
-                                          "peersTargeted" 0
-                                          "error" (or (get-in prep-res [:response "error"]) "no-open-session-for-peer")}))
+                 (send-error-promise "sessionId" (or resolved-sid sid) (or (get-in prep-res [:response "error"]) "no-open-session-for-peer") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
                       na prep-res intent out-envs
@@ -6099,18 +6089,10 @@
          parsed (browser-cli/normalize-send-broadcast-args norm-arg1 arg2)]
      (cond
        (not (:ok? parsed))
-       (js/Promise.resolve #js {"ok" false
-                                "subnetId" nil
-                                "seq" nil
-                                "burn" 0
-                                "error" (name (:error parsed))})
+       (send-error-promise "subnetId" nil (name (:error parsed)))
 
        (not (and na @na))
-       (js/Promise.resolve #js {"ok" false
-                                "subnetId" (:subnet-id parsed)
-                                "seq" nil
-                                "burn" 0
-                                "error" "node-not-initialized"})
+       (send-error-promise "subnetId" (:subnet-id parsed) "node-not-initialized")
 
        :else
        (let [node @na
@@ -6122,21 +6104,10 @@
              pqc-fail (when privkey (reject-browser-broadcast-if-pqc-missing! na pqc-opts))]
          (cond
            (not privkey)
-           (js/Promise.resolve #js {"ok" false
-                                    "subnetId" sub-id
-                                    "seq" nil
-                                    "burn" 0
-                                    "error" "hardware-unlock-required"})
+           (send-error-promise "subnetId" sub-id "hardware-unlock-required")
 
            pqc-fail
-           (js/Promise.resolve #js {"ok" false
-                                    "subnetId" sub-id
-                                    "seq" nil
-                                    "burn" 0
-                                    "meshSubmitted" false
-                                    "p2pDirect" false
-                                    "peersTargeted" 0
-                                    "error" (:error pqc-fail)})
+           (send-error-promise "subnetId" sub-id (:error pqc-fail) true)
 
            :else
            (let [now-ms (.now js/Date)
@@ -6154,14 +6125,7 @@
                  (swap! na assoc :light-state (:state prep-res))
                  (persist-node-state! @na)
                  (notify-ui-listeners!)
-                 (js/Promise.resolve #js {"ok" false
-                                          "subnetId" sub-id
-                                          "seq" nil
-                                          "burn" 0
-                                          "meshSubmitted" false
-                                          "p2pDirect" false
-                                          "peersTargeted" 0
-                                          "error" (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed")}))
+                 (send-error-promise "subnetId" sub-id (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
                       na prep-res intent out-envs
@@ -7353,6 +7317,24 @@
                                                   rt)))
                                        (doseq [d @effs-box]
                                          (emit-diag! d))))
+                                   (dispatch-ev! [ev]
+                                     (let [[ns next-effs] (chunk-fetch/transition (:st @fetch-atom) ev)]
+                                       (swap! fetch-atom assoc :st ns)
+                                       (run-effects! next-effs)))
+                                   (record-http-error! [mirror pool-gen gen idx status reason]
+                                     (record-pool-event! {:type :request-failed
+                                                          :url mirror
+                                                          :status status
+                                                          :error reason
+                                                          :chunk-idx idx
+                                                          :generation pool-gen
+                                                          :now-ms (.now js/Date)})
+                                     (dispatch-ev! {:type :chunk-http-error
+                                                    :generation gen
+                                                    :index idx
+                                                    :mirror mirror
+                                                    :status status
+                                                    :reason reason}))
                                    (run-effects! [effs]
                                      (doseq [eff effs]
                                        (when (and @fetch-atom (not (:done? @fetch-atom)))
@@ -7406,56 +7388,11 @@
                                                                                                 :generation pool-gen
                                                                                                 :now-ms done-ms})
                                                                            (swap! fetch-atom assoc-in [:staged-bytes idx] u8)
-                                                                           (let [[ns next-effs]
-                                                                                 (chunk-fetch/transition (:st @fetch-atom)
-                                                                                                         {:type :chunk-fetched
-                                                                                                          :generation gen
-                                                                                                          :index idx
-                                                                                                          :mirror mirror
-                                                                                                          :cid actual-cid
-                                                                                                          :size (.-length u8)})]
-                                                                             (swap! fetch-atom assoc :st ns)
-                                                                             (run-effects! next-effs))))))
-                                                            (let [status (if resp (.-status resp) 0)
-                                                                  reason (str "http-" status)
-                                                                  fail-ms (.now js/Date)]
-                                                              (record-pool-event! {:type :request-failed
-                                                                                   :url mirror
-                                                                                   :status status
-                                                                                   :error reason
-                                                                                   :chunk-idx idx
-                                                                                   :generation pool-gen
-                                                                                   :now-ms fail-ms})
-                                                              (let [[ns next-effs]
-                                                                    (chunk-fetch/transition (:st @fetch-atom)
-                                                                                            {:type :chunk-http-error
-                                                                                             :generation gen
-                                                                                             :index idx
-                                                                                             :mirror mirror
-                                                                                             :status status
-                                                                                             :reason reason})]
-                                                                (swap! fetch-atom assoc :st ns)
-                                                                (run-effects! next-effs))))))
+                                                                           (dispatch-ev! {:type :chunk-fetched :generation gen :index idx :mirror mirror :cid actual-cid :size (.-length u8)})))))
+                                                            (let [status (if resp (.-status resp) 0)]
+                                                              (record-http-error! mirror pool-gen gen idx status (str "http-" status))))))
                                                  (.catch (fn [err]
-                                                           (let [reason (str (or (when err (.-message err)) err "fetch-error"))
-                                                                 fail-ms (.now js/Date)]
-                                                             (record-pool-event! {:type :request-failed
-                                                                                  :url mirror
-                                                                                  :status 0
-                                                                                  :error reason
-                                                                                  :chunk-idx idx
-                                                                                  :generation pool-gen
-                                                                                  :now-ms fail-ms})
-                                                             (let [[ns next-effs]
-                                                                   (chunk-fetch/transition (:st @fetch-atom)
-                                                                                           {:type :chunk-http-error
-                                                                                            :generation gen
-                                                                                            :index idx
-                                                                                            :mirror mirror
-                                                                                            :status 0
-                                                                                            :reason reason})]
-                                                               (swap! fetch-atom assoc :st ns)
-                                                               (run-effects! next-effs)))))))
+                                                           (record-http-error! mirror pool-gen gen idx 0 (str (or (when err (.-message err)) err "fetch-error")))))))
 
                                            :digest-chunk
                                            (let [idx (:index eff)
@@ -7464,36 +7401,14 @@
                                              (if (and u8 (= (crypto/sha256-hex u8) (:cid eff)))
                                                (do
                                                  (swap! fetch-atom #(-> % (update :ordered-chunks conj u8) (update :staged-bytes dissoc idx)))
-                                                 (let [[ns next-effs]
-                                                       (chunk-fetch/transition (:st @fetch-atom)
-                                                                               {:type :digest-result
-                                                                                :generation gen
-                                                                                :index idx
-                                                                                :ok? true})]
-                                                   (swap! fetch-atom assoc :st ns)
-                                                   (run-effects! next-effs)))
-                                               (let [[ns next-effs]
-                                                     (chunk-fetch/transition (:st @fetch-atom)
-                                                                             {:type :digest-result
-                                                                              :generation gen
-                                                                              :index idx
-                                                                              :ok? false
-                                                                              :reason "staged-chunk-missing-or-corrupt"})]
-                                                 (swap! fetch-atom assoc :st ns)
-                                                 (run-effects! next-effs))))
+                                                 (dispatch-ev! {:type :digest-result :generation gen :index idx :ok? true}))
+                                               (dispatch-ev! {:type :digest-result :generation gen :index idx :ok? false :reason "staged-chunk-missing-or-corrupt"})))
 
                                            :digest-final
                                            (let [gen (:generation eff)
                                                  {:keys [st ordered-chunks]} @fetch-atom
-                                                 assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))
-                                                 actual-total-sha (crypto/sha256-hex assembled)
-                                                 [ns next-effs]
-                                                 (chunk-fetch/transition st
-                                                                         {:type :digest-final
-                                                                          :generation gen
-                                                                          :sha256 actual-total-sha})]
-                                             (swap! fetch-atom assoc :st ns)
-                                             (run-effects! next-effs))
+                                                 assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))]
+                                             (dispatch-ev! {:type :digest-final :generation gen :sha256 (crypto/sha256-hex assembled)}))
 
                                            nil))))]
                              (let [[st1 start-effs] (chunk-fetch/transition (:st @fetch-atom) {:type :start :generation 1})]
@@ -8219,12 +8134,23 @@
    private keys/keystores/passphrases are never exposed and recursively redacted."
   ([] (build-browser-mcp-app-bridge light-node-mcp-api))
   ([mcp-adapter]
-   (let [parse-policy
+   (let [opts->clj
          (fn [opts]
-           (let [m (cond
-                     (map? opts) opts
-                     (some? opts) (js->clj opts :keywordize-keys true)
-                     :else {})
+           (cond
+             (map? opts) opts
+             (some? opts) (js->clj opts :keywordize-keys true)
+             :else {}))
+         resolve-or-create-iframe!
+         (fn [container-or-iframe]
+           (let [tag (str/upper-case (str (or (gobj/get container-or-iframe "tagName") "")))]
+             (if (= "IFRAME" tag)
+               container-or-iframe
+               (let [el (.createElement js/document "iframe")]
+                 (.appendChild container-or-iframe el)
+                 el))))
+         parse-policy
+         (fn [opts]
+           (let [m (opts->clj opts)
                  mut-raw (or (:mutationPolicy m) (:mutation-policy m) (:mutation_policy m))
                  mut-pol (cond
                            (= mut-raw "allow-with-confirm") :allow-with-confirm
@@ -8728,10 +8654,7 @@
                            "diagnostics" (fn [] (clj->js (:diagnostics @stats-atom)))})))))
          launch-app!
          (fn [container-or-iframe opts]
-           (let [m (cond
-                     (map? opts) opts
-                     (some? opts) (js->clj opts :keywordize-keys true)
-                     :else {})
+           (let [m (opts->clj opts)
                  self-origin (current-self-origin opts)
                  pol (parse-policy opts)
                  app-url (str (or (:url m) ""))
@@ -8750,12 +8673,7 @@
                (clj->js {"ok" false "error" "missing-app-container"})
 
                :else
-               (let [tag (str/upper-case (str (or (gobj/get container-or-iframe "tagName") "")))
-                     iframe (if (= "IFRAME" tag)
-                              container-or-iframe
-                              (let [el (.createElement js/document "iframe")]
-                                (.appendChild container-or-iframe el)
-                                el))]
+               (let [iframe (resolve-or-create-iframe! container-or-iframe)]
                  (.setAttribute iframe "sandbox" sandbox-str)
                  (let [mounted (mount-iframe! iframe opts)]
                    (if-not (boolean (gobj/get mounted "ok"))
@@ -8771,10 +8689,7 @@
                                  "diagnostics" (gobj/get mounted "diagnostics")}))))))))
          launch-artifact-app!
          (fn [container-or-iframe opts]
-           (let [m (cond
-                     (map? opts) opts
-                     (some? opts) (js->clj opts :keywordize-keys true)
-                     :else {})
+           (let [m (opts->clj opts)
                  html-str (str (or (:html m) ""))
                  claimed-cid (str/lower-case (str/trim (str (or (:cid m) ""))))
                  computed-cid (when-not (str/blank? html-str)
@@ -8805,12 +8720,7 @@
                      _ (.getRandomValues js/crypto nonce-bytes)
                      mount-nonce (apply str (map #(-> (.toString % 16) (.padStart 2 "0")) (array-seq nonce-bytes)))
                      wrapped-html (mcp-bridge/wrap-sandboxed-html-srcdoc html-str)
-                     tag (str/upper-case (str (or (gobj/get container-or-iframe "tagName") "")))
-                     iframe (if (= "IFRAME" tag)
-                              container-or-iframe
-                              (let [el (.createElement js/document "iframe")]
-                                (.appendChild container-or-iframe el)
-                                el))
+                     iframe (resolve-or-create-iframe! container-or-iframe)
                      _ (.setAttribute iframe "sandbox" "allow-scripts")
                      _ (.setAttribute iframe "referrerpolicy" "no-referrer")
                      mount-opts (assoc m
