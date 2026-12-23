@@ -335,25 +335,101 @@
      (cond-> {:explicit-cli-keys explicit-keys}
        (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))))
 
+(def ^:private env2-peer-probe-cooldown-ms 60000)
+
+(defn normalize-env2-peer-key
+  "Wave 34A (Lumen L2): Canonicalizes a peer/relay identifier for `[:env2-state :peer-caps]`
+   lookups so `record-peer-env2-capability!` and `build-outbound-env2-opts` always match
+   identically (trims whitespace, strips trailing slashes, lowercases URL scheme + host)."
+  [peer-id]
+  (when (string? peer-id)
+    (let [trimmed (str/trim peer-id)
+          no-slash (str/replace trimmed #"/+$" "")]
+      (when-not (str/blank? no-slash)
+        (if-let [[_ scheme host rest-path] (re-matches #"(?i)^(https?)://([^/]+)(.*)$" no-slash)]
+          (str (str/lower-case scheme) "://" (str/lower-case host) rest-path)
+          no-slash)))))
+
+(defn env2-peer-keys
+  "Wave 34A: Returns distinct canonical peer keys for `peer-id` (full normalized URL plus
+   normalized `<scheme>://<host>` origin when a path suffix like `/relay/v1` is present)."
+  [peer-id]
+  (if-let [norm (normalize-env2-peer-key peer-id)]
+    (if-let [[_ origin] (re-matches #"^(https?://[^/]+)/.+$" norm)]
+      [norm origin]
+      [norm])
+    []))
+
+(defn extract-statusz-env2-read?
+  "Wave 34A: Pure extractor returning `true` iff a `/statusz` response map explicitly
+   advertises `security_flags.env2_read == true` (keyword or string keys). Returns `false`
+   for legacy/unknown/false responses so N-1 safety (`M3`) is preserved."
+  [statusz]
+  (if-not (map? statusz)
+    false
+    (let [sf (or (get statusz :security_flags)
+                 (get statusz "security_flags")
+                 (get statusz :security-flags)
+                 (get statusz "security-flags"))]
+      (boolean
+       (and (map? sf)
+            (or (true? (get sf :env2_read))
+                (true? (get sf "env2_read"))
+                (true? (get sf :envelope-v2-read?))))))))
+
 (defn record-peer-env2-capability
-  "Wave 30B (W2): Records in-memory peer v2 read capability (`{:min-v 1 :max-v 2}`) in
-   `[:env2-state :peer-caps peer-id]` when `supports-v2?` is strictly `true`.
+  "Wave 30B (W2) + Wave 34A: Records in-memory peer v2 read capability (`{:min-v 1 :max-v 2}`) in
+   `[:env2-state :peer-caps peer-key]` when `supports-v2?` is strictly `true`.
    Leaves unknown/v1-only peers absent (N-1 safe); NEVER touches pin tables."
   [state peer-id supports-v2?]
-  (if (and (true? supports-v2?) (string? peer-id) (not (str/blank? peer-id)))
-    (assoc-in (or state {}) [:env2-state :peer-caps peer-id] {:min-v 1 :max-v 2})
+  (if-let [norm-key (when (true? supports-v2?) (normalize-env2-peer-key peer-id))]
+    (assoc-in (or state {}) [:env2-state :peer-caps norm-key] {:min-v 1 :max-v 2})
     (or state {})))
 
 (defn record-peer-env2-capability!
-  "Wave 30B (W2): Atom wrapper around `record-peer-env2-capability`."
+  "Wave 30B (W2) + Wave 34A: Atom wrapper around `record-peer-env2-capability`."
   [state-atom peer-id supports-v2?]
-  (when (and state-atom (true? supports-v2?) (string? peer-id) (not (str/blank? peer-id)))
+  (when (and state-atom (true? supports-v2?) (normalize-env2-peer-key peer-id))
     (try (swap! state-atom record-peer-env2-capability peer-id true)
          (catch #?(:clj Exception :cljs :default) _ nil))))
 
+(defn should-probe-peer-env2-cap?
+  "Wave 34A (Lumen L1): Pure cooldown guard (`0` new atoms) returning `true` iff `peer-id`
+   is non-blank, not yet recorded in `[:env2-state :peer-caps]`, and outside the 60s
+   negative-probe cooldown window in `[:env2-state :peer-probe-ms]`."
+  [state peer-id now-ms]
+  (if-let [norm-key (normalize-env2-peer-key peer-id)]
+    (and (nil? (get-in state [:env2-state :peer-caps norm-key]))
+         (let [last-ms (get-in state [:env2-state :peer-probe-ms norm-key])]
+           (or (not (number? last-ms))
+               (>= (- (long now-ms) (long last-ms)) env2-peer-probe-cooldown-ms))))
+    false))
+
+(defn maybe-probe-relay-env2-cap!
+  "Wave 34A: On-demand relay `/statusz` capability probe (`0` new atoms, zero traffic when
+   default-OFF). Fires `probe-fn` at most once per relay per 60s cooldown window when
+   effective `:envelope-v2-emit?` is `true` and `relay-url` is not yet in `:peer-caps`."
+  [state-atom cli-opts relay-url now-ms probe-fn]
+  (if-not (and state-atom (fn? probe-fn))
+    false
+    (let [st (try @state-atom (catch #?(:clj Exception :cljs :default) _ nil))
+          pol (resolve-light-node-effective-env2-policy st cli-opts)
+          norm-key (normalize-env2-peer-key relay-url)]
+      (if (and (true? (:ok? pol))
+               (true? (:envelope-v2-emit? pol))
+               norm-key
+               (should-probe-peer-env2-cap? st norm-key now-ms))
+        (do
+          (try (swap! state-atom assoc-in [:env2-state :peer-probe-ms norm-key] (long now-ms))
+               (catch #?(:clj Exception :cljs :default) _ nil))
+          (try (probe-fn relay-url (fn [_] nil))
+               (catch #?(:clj Exception :cljs :default) _ nil))
+          true)
+        false))))
+
 (defn build-outbound-env2-opts
-  "Wave 30B (W1–W4): Single-authority outbound Envelope v2 wrap-opts builder across light-node
-   shells (`node_main.cljs`, `shell/light_node.clj`, `light_node_shared.cljc`).
+  "Wave 30B (W1–W4) + Wave 34A: Single-authority outbound Envelope v2 wrap-opts builder across
+   light-node shells (`node_main.cljs`, `shell/light_node.clj`, `light_node_shared.cljc`).
    Strictly default-OFF (`:envelope-v2-emit? false`)."
   ([state-or-atom ident cli-opts]
    (build-outbound-env2-opts state-or-atom ident cli-opts nil))
@@ -370,10 +446,13 @@
          base-env2-state (or (when (map? (:env2-state st)) (:env2-state st))
                              (when (map? (:env2-state extra-opts)) (:env2-state extra-opts))
                              (when (map? (:env2-state cli-opts)) (:env2-state cli-opts)))
-         peer-id (or (:peer-id extra-opts) (:relay-url extra-opts) (:peer-id cli-opts) (:relay-url cli-opts))
+         raw-peer-id (or (:peer-id extra-opts) (:relay-url extra-opts) (:peer-id cli-opts) (:relay-url cli-opts))
+         peer-id (normalize-env2-peer-key raw-peer-id)
          peer-v2? (or (true? (:peer-supports-v2? extra-opts)) (true? (:peer-supports-v2? cli-opts)))
          net-uri (or (:net-uri extra-opts) (:net-uri cli-opts))
-         sub-ids (or (:subnet-subscriber-ids extra-opts) (:subnet-subscriber-ids cli-opts))
+         sub-ids (or (:subnet-subscriber-ids extra-opts)
+                     (:subnet-subscriber-ids cli-opts)
+                     (when peer-id [peer-id]))
          sub-min (or (:subnet-min-version extra-opts) (:subnet-min-version cli-opts))
          to-addr (or (:to extra-opts) (:to cli-opts))
          ep (or (:epoch extra-opts) (:epoch cli-opts) (:finalized-epoch st) (:epoch st))]
@@ -381,7 +460,7 @@
               :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
        signer (assoc :mldsa65-signer signer)
        base-env2-state (assoc :env2-state base-env2-state)
-       (and (string? peer-id) (not (str/blank? peer-id))) (assoc :peer-id peer-id)
+       peer-id (assoc :peer-id peer-id)
        peer-v2? (assoc :peer-supports-v2? true)
        net-uri (assoc :net-uri net-uri)
        sub-ids (assoc :subnet-subscriber-ids sub-ids)
@@ -2518,6 +2597,14 @@
                            (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
                          (when (fn? emit-diag!) (emit-diag! diag))))
         http-url (or (:http-url opts) (:relay-url opts))
+        peer-keys (env2-peer-keys (or http-url (:peer-id opts)))
+        deliver! (fn [res]
+                   (when (and (:ok? res)
+                              (some? state-atom)
+                              (extract-statusz-env2-read? (:statusz res)))
+                     (doseq [pk peer-keys]
+                       (record-peer-env2-capability! state-atom pk true)))
+                   (on-done res))
         wire-available? (boolean (and (fn? (:query-wire-statusz! io))
                                       (if (contains? opts :wire-available?)
                                         (:wire-available? opts)
@@ -2538,15 +2625,15 @@
                        http-url
                        (fn [http-res]
                          (if (:ok? http-res)
-                           (on-done {:ok? true
-                                     :transport :http
-                                     :fallback? (boolean fallback?)
-                                     :statusz (or (:data http-res) (:statusz http-res))})
-                           (on-done {:ok? false
-                                     :transport :http
-                                     :fallback? (boolean fallback?)
-                                     :error (or (:error http-res) :statusz-http-failed)}))))
-                      (on-done {:ok? false :error :http-statusz-adapter-missing})))]
+                           (deliver! {:ok? true
+                                      :transport :http
+                                      :fallback? (boolean fallback?)
+                                      :statusz (or (:data http-res) (:statusz http-res))})
+                           (deliver! {:ok? false
+                                      :transport :http
+                                      :fallback? (boolean fallback?)
+                                      :error (or (:error http-res) :statusz-http-failed)}))))
+                      (deliver! {:ok? false :error :http-statusz-adapter-missing})))]
     (cond
       (= [:http] (:order plan))
       (do
@@ -2559,17 +2646,17 @@
        rpc-req
        (fn [wire-res]
          (if (:ok? wire-res)
-           (on-done {:ok? true
-                     :transport :wire
-                     :fallback? false
-                     :statusz (or (:data wire-res) (:statusz wire-res))})
+           (deliver! {:ok? true
+                      :transport :wire
+                      :fallback? false
+                      :statusz (or (:data wire-res) (:statusz wire-res))})
            (if (and (= [:wire :http] (:order plan)) http-url)
              (do
                (record-diag! (rpc/make-http-fallback-diagnose :statusz (or (:error wire-res) :wire-failed)))
                (run-http! true))
-             (on-done {:ok? false
-                       :transport :wire
-                       :error (or (:error wire-res) :statusz-wire-failed)})))))
+             (deliver! {:ok? false
+                        :transport :wire
+                        :error (or (:error wire-res) :statusz-wire-failed)})))))
 
       :else
       (do

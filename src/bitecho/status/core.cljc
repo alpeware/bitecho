@@ -85,10 +85,38 @@
 (defn- normalize-security-flags
   [state runtime-ctx]
   (let [provided (safe-map-get runtime-ctx :security-flags)
+        ptr-ov (safe-map-get state :config-pointer-env2-override)
+        explicit-keys (set (or (safe-map-get state :envelope-v2-explicit-cli-keys) #{}))
+        cli-env2 (cond-> {}
+                   (some? (safe-map-get state :envelope-v2-read?))
+                   (assoc :envelope-v2-read? (boolean (safe-map-get state :envelope-v2-read?)))
+                   (some? (safe-map-get state :envelope-v2-emit?))
+                   (assoc :envelope-v2-emit? (boolean (safe-map-get state :envelope-v2-emit?)))
+                   (some? (safe-map-get state :envelope-v2-pin-enforce?))
+                   (assoc :envelope-v2-pin-enforce? (boolean (safe-map-get state :envelope-v2-pin-enforce?)))
+                   (some? (safe-map-get state :envelope-v2-pin-persist?))
+                   (assoc :envelope-v2-pin-persist? (boolean (safe-map-get state :envelope-v2-pin-persist?))))
+        eff-env2 (flags/resolve-effective-envelope-v2-policy
+                  cli-env2
+                  (cond-> {:explicit-cli-keys explicit-keys}
+                    (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))
+        eff-read? (if (some? (:envelope-v2-read? eff-env2))
+                    (boolean (:envelope-v2-read? eff-env2))
+                    true)
+        eff-emit? (boolean (:envelope-v2-emit? eff-env2))
+        eff-pin-enf? (boolean (:envelope-v2-pin-enforce? eff-env2))
+        eff-pin-per? (boolean (:envelope-v2-pin-persist? eff-env2))
         base-echo (if (map? provided)
-                    (if (contains? provided :keystore-security-tier)
-                      provided
-                      (flags/build-security-flags-echo provided))
+                    (let [b (if (contains? provided :keystore-security-tier)
+                              provided
+                              (flags/build-security-flags-echo provided))]
+                      (if (map? ptr-ov)
+                        (assoc b
+                               :envelope-v2-read? eff-read?
+                               :envelope-v2-emit? eff-emit?
+                               :envelope-v2-pin-enforce? eff-pin-enf?
+                               :envelope-v2-pin-persist? eff-pin-per?)
+                        b))
                     (flags/build-security-flags-echo
                      {:subnet-id (or (safe-map-get state :subnet-id) "global")
                       :subnet-id-overridden? (boolean (safe-map-get state :subnet-id-overridden? false))
@@ -104,11 +132,10 @@
                       :require-pqc? (boolean (safe-map-get state :require-pqc? false))
                       :require-pqc-validator-qc? (boolean (safe-map-get state :require-pqc-validator-qc? false))
                       :validator-pqc-qc-ready? (boolean (safe-map-get state :validator-pqc-qc-ready? false))
-                      :envelope-v2-read? (let [v (safe-map-get state :envelope-v2-read?)]
-                                           (if (some? v) (boolean v) true))
-                      :envelope-v2-emit? (boolean (safe-map-get state :envelope-v2-emit? false))
-                      :envelope-v2-pin-enforce? (boolean (safe-map-get state :envelope-v2-pin-enforce? false))
-                      :envelope-v2-pin-persist? (boolean (safe-map-get state :envelope-v2-pin-persist? false))}))
+                      :envelope-v2-read? eff-read?
+                      :envelope-v2-emit? eff-emit?
+                      :envelope-v2-pin-enforce? eff-pin-enf?
+                      :envelope-v2-pin-persist? eff-pin-per?}))
         wire (flags/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))

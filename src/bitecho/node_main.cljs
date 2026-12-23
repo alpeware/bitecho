@@ -4708,7 +4708,16 @@
                                                        (:ok? (deploy/verify-config-pointer
                                                               {:trusted-deploy-authorities trusted-auths}
                                                               ptr {:check-seq? false})))
-                                              (ln-shared/apply-config-pointer-env2-override! (:state-atom opts) ptr))
+                                              (ln-shared/apply-config-pointer-env2-override! (:state-atom opts) ptr)
+                                              (when-let [rurl (:relay-url opts)]
+                                                (ln-shared/maybe-probe-relay-env2-cap!
+                                                 (:state-atom opts) opts rurl now-ms
+                                                 (fn [probe-url cb]
+                                                   (query-statusz!
+                                                    (:state-atom opts)
+                                                    {:relay-url probe-url
+                                                     :relay-only? (boolean (:relay-only? opts))}
+                                                    cb)))))
                                             (dispatch! (cond-> {:type :pointer-seen
                                                                 :pointer ptr
                                                                 :pointer-url pointer-url

@@ -3570,7 +3570,18 @@
                                           :current-epoch-fn (fn [] (:finalized-epoch @state-atom))
                                           :on-event event-out
                                           :on-verified-pointer (fn [ptr]
-                                                                 (ln-shared/apply-config-pointer-env2-override! state-atom ptr))
+                                                                 (ln-shared/apply-config-pointer-env2-override! state-atom ptr)
+                                                                 (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
+                                                                   (ln-shared/maybe-probe-relay-env2-cap!
+                                                                    state-atom opts rurl (System/currentTimeMillis)
+                                                                    (fn [probe-url cb]
+                                                                      (future
+                                                                        (try
+                                                                          (cb (query-statusz!
+                                                                               state-atom
+                                                                               {:relay-url probe-url
+                                                                                :relay-only? (boolean (:relay-only? opts))}))
+                                                                          (catch Exception _ (cb {:ok? false}))))))))
                                           :stop-node-fn! (fn [] (try (save-light-state! state-file @state-atom) (catch Exception _ nil)))}
                                    (contains? opts :trusted-deploy-authorities)
                                    (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
