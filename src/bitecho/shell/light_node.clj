@@ -402,29 +402,11 @@
      effs)))
 
 (defn record-ctl-latency!
-  "BIP-025 §5.3 / F3: Records `ctl-ms` into `jvm-light-runtime-atom` `:telemetry`, emitting counted
-   `:ctl-latency-high` diagnostic when exceeding threshold."
-  ([ctl-ms] (record-ctl-latency! ctl-ms nil nil))
-  ([ctl-ms state-atom] (record-ctl-latency! ctl-ms state-atom nil))
+  "Delegates to canonical `bitecho.shell.light-node-shared/record-ctl-latency!`."
+  ([ctl-ms] (ln-shared/record-ctl-latency! jvm-light-runtime-atom ctl-ms nil nil))
+  ([ctl-ms state-atom] (ln-shared/record-ctl-latency! jvm-light-runtime-atom ctl-ms state-atom nil))
   ([ctl-ms state-atom warn-ms-override]
-   (let [tm (:telemetry @jvm-light-runtime-atom)
-         warn-ms (long (or warn-ms-override
-                           (get-in tm [:warn-thresholds :ctl-ms])
-                           (:ctl-ms status-core/default-latency-thresholds)))
-         [next-ring effs] (status-core/record-latency-sample
-                           (:ctl-ms tm)
-                           ctl-ms
-                           {:max-samples status-core/default-latency-ring-max
-                            :warn-ms warn-ms
-                            :diag-reason :ctl-latency-high})]
-     (swap! jvm-light-runtime-atom
-            update :telemetry
-            (fn [m]
-              (cond-> (assoc m :ctl-ms next-ring)
-                (seq effs) (update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))))
-     (when (and state-atom (seq effs))
-       (swap! state-atom update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))
-     effs)))
+   (ln-shared/record-ctl-latency! jvm-light-runtime-atom ctl-ms state-atom warn-ms-override)))
 
 (defn sample-jvm-os-fd-telemetry
   "Samples current process open FD count (`/proc/self/fd`) and soft NOFILE limit
@@ -3020,27 +3002,10 @@
   (conn-core/transition-conn conn event))
 
 (defn execute-conn-effects!
-  "Executes boundary side-effects resulting from connection state machine transitions.
-   Handles :close-node, :diagnose, and :ignore-stale effects."
-  ([effects]
-   (execute-conn-effects! effects nil))
+  "Delegates to canonical `bitecho.shell.light-node-shared/execute-conn-effects!`."
+  ([effects] (execute-conn-effects! effects nil))
   ([effects opts]
-   (doseq [eff effects]
-     (case (:effect eff)
-       :close-node
-       (when-let [n (:node eff)]
-         (try (api/close! n) (catch Exception _ nil)))
-
-       (:diagnose :ignore-stale)
-       (do
-         (when-let [dfn (:diagnose-fn opts)]
-           (when (fn? dfn)
-             (try (dfn eff) (catch Exception _ nil))))
-         (when-let [datom (:diagnostics-atom opts)]
-           (when (instance? clojure.lang.IAtom datom)
-             (swap! datom (fn [curr] (vec (take-last 64 (conj (vec curr) eff))))))))
-
-       nil))))
+   (ln-shared/execute-conn-effects! effects (assoc (or opts {}) :close-node! api/close!))))
 
 (defn apply-conn-event!
   "Atomically transitions conn-atom via transition-conn, executes effects outside the swap,
@@ -3048,12 +3013,8 @@
   ([conn-atom event]
    (apply-conn-event! conn-atom event nil))
   ([conn-atom event opts]
-   (let [effects-ref (volatile! [])]
-     (swap! conn-atom (fn [conn]
-                        (let [[new-conn effects] (transition-conn conn event)]
-                          (vreset! effects-ref effects)
-                          new-conn)))
-     (execute-conn-effects! @effects-ref opts)
+   (let [effects (state-root/swap-transition! conn-atom #(transition-conn % event))]
+     (execute-conn-effects! effects opts)
      (ln-shared/apply-shell-lifecycle-event! conn-atom :jvm-light-node event)
      @conn-atom)))
 
@@ -3167,44 +3128,18 @@
              (some? pending-rpc-count) (assoc :pending-rpc-count (long pending-rpc-count))))))
 
 (defn- sync-conn-diagnostics!
-  "Updates state-atom with connection liveness, conn-diagnostics summary, and live :runtime-ctx."
+  "Delegates to canonical `bitecho.shell.light-node-shared/sync-conn-diagnostics!`."
   [state-atom conn-atom]
-  (when (and state-atom conn-atom)
-    (let [c @conn-atom
-          diag (conn-diagnostics-summary c)]
-      (record-jvm-runtime-root-telemetry!
-       {:conn-phase (or (:phase c) (if (:ok? c) :open :closed))
-        :conn-generation (long (or (:generation c) 1))})
-      (swap! state-atom (fn [st]
-                          (-> st
-                              (assoc :connected? (boolean (:ok? c))
-                                     :connection-error (:error c)
-                                     :conn-diagnostics diag)
-                              (update :runtime-ctx merge
-                                      {:runtime :jvm
-                                       :conn (assoc c :diagnostics diag)
-                                       :connected? (boolean (:ok? c))})))))))
+  (ln-shared/sync-conn-diagnostics!
+   state-atom conn-atom
+   {:runtime :jvm
+    :on-telemetry! record-jvm-runtime-root-telemetry!}))
 
-(defn- record-conn-diagnostic!
-  "Records a connection-level diagnostic failure into state-atom under :diagnostics."
-  [state-atom tag info]
-  (when state-atom
-    (swap! state-atom (fn [st]
-                        (-> st
-                            (update-in [:diagnostics tag] (fnil inc 0))
-                            (assoc-in [:diagnostics :last-diagnostic] {:effect :diagnose :tag tag :info info}))))))
+(def ^:private record-conn-diagnostic! ln-shared/record-conn-diagnostic!)
 
-(defn connection-live?
-  "Checks if connection is marked ok and open, channel-id is present, and state is connected."
-  [conn state]
-  (and (boolean (:ok? conn))
-       (or (nil? (:phase conn)) (= :open (:phase conn)))
-       (not (false? (:connected? state)))
-       (if-let [cid (:channel-id conn)]
-         (if (instance? clojure.lang.IDeref cid)
-           (some? @cid)
-           (some? cid))
-         true)))
+(def connection-live?
+  "Canonical alias for `bitecho.shell.light-node-shared/connection-live?`."
+  ln-shared/connection-live?)
 
 (defn send-all-envelopes!
   "Transmits all envelopes using send-fn and returns true only if all succeeded."
@@ -3516,56 +3451,21 @@
                         (f))}
      clojure.core/identity)))
 
-(defn build-p2p-link-bind-envelope
-  "Builds and signs a :p2p-link-bind envelope proving peer pubkey and session identity."
-  [sender-pub sender-priv sid]
-  (let [norm-sender (hub-common/normalize-pubkey-hex sender-pub)
-        sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
-        sig-bytes (crypto/sign sender-priv (fressian/utf8->bytes sig-str))]
-    {:bitecho/type :p2p-link-bind
-     :type :p2p-link-bind
-     :sender norm-sender
-     :session-id sid
-     :signature (fressian/bytes->hex sig-bytes)}))
+(def build-p2p-link-bind-envelope
+  "Canonical alias for `bitecho.hub.messaging/build-p2p-link-bind-envelope`."
+  hub-msg/build-p2p-link-bind-envelope)
 
-(defn verify-p2p-link-bind
-  "Verifies a :p2p-link-bind message signature."
-  [msg]
-  (when (and (map? msg) (= :p2p-link-bind (or (:type msg) (:bitecho/type msg))))
-    (let [sender (hub-common/normalize-pubkey-hex (:sender msg))
-          sid (:session-id msg)
-          sig-hex (:signature msg)]
-      (when (and sender sid sig-hex)
-        (let [pub-bytes (try (basalt/hex->bytes sender) (catch Exception _ nil))
-              sig-bytes (try (basalt/hex->bytes sig-hex) (catch Exception _ nil))
-              sig-str (str "bitecho-p2p-link-bind-v1|" sender "|" sid)]
-          (boolean
-           (and pub-bytes sig-bytes
-                (crypto/verify pub-bytes (fressian/utf8->bytes sig-str) sig-bytes))))))))
+(def verify-p2p-link-bind
+  "Canonical alias for `bitecho.hub.messaging/verify-p2p-link-bind`."
+  hub-msg/verify-p2p-link-bind)
 
-(defn route-net-envelope!
-  "Routes an outgoing network envelope directly to P2P peer(s) or falls back to validator/relay mesh.
-   Delegates to shared `bitecho.shell.light-node-shared/route-net-envelope!`."
-  [env send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes]
-  (ln-shared/route-net-envelope! env send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))
+(def route-net-envelope!
+  "Canonical alias for `bitecho.shell.light-node-shared/route-net-envelope!`."
+  ln-shared/route-net-envelope!)
 
-(defn send-routed-envelopes!
-  "Routes a sequence of outgoing network envelopes via route-net-envelope! and returns
-   an aggregated delivery outcome map `{:ok? :mesh-submitted? :p2p-direct? :mesh-peers-targeted :p2p-peers-targeted :error}`."
-  [envs send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes]
-  (let [outcomes (mapv #(route-net-envelope! % send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes)
-                       envs)
-        mesh-ok? (boolean (some :mesh-submitted? outcomes))
-        p2p-ok? (boolean (some :p2p-direct? outcomes))
-        mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) outcomes))
-        p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) outcomes))]
-    {:ok? (or mesh-ok? p2p-ok? (empty? envs))
-     :mesh-submitted? mesh-ok?
-     :p2p-direct? p2p-ok?
-     :mesh-peers-targeted mesh-peers
-     :p2p-peers-targeted p2p-peers
-     :error (when-not (or mesh-ok? p2p-ok? (empty? envs))
-              (or (some :error outcomes) "send-routed-failed"))}))
+(def send-routed-envelopes!
+  "Canonical alias for `bitecho.shell.light-node-shared/send-routed-envelopes!`."
+  ln-shared/send-routed-envelopes!)
 
 (defn dial-p2p-peer!
   "Dials a remote P2P candidate peer via WebRTC DataChannel (TCP/UDP/mDNS) or HTTPS relay leg,
@@ -3708,38 +3608,9 @@
                     false))]
         (on-result ok?)))}))
 
-(defn admit-bounded-peer-entry!
-  "BIP-028 Phase 3: Admits a peer entry into `peers-atom` via pure `state-root/admit-bounded-peer`,
-   preserving flat `{peer-id entry}` map shape via `::order` metadata, executing `:close-peer`
-   cleanup outside the `swap!`, and counting `:diagnose` effects in `state-atom`."
-  [peers-atom peer-id entry max-peers registry-name state-atom]
-  (when peers-atom
-    (let [effs-ref (volatile! [])]
-      (swap! peers-atom
-             (fn [cur]
-               (let [cur-map (or cur {})
-                     reg {:entries cur-map
-                          :order (or (::order (meta cur-map))
-                                     (vec (keys cur-map)))}
-                     [next-reg effs]
-                     (state-root/admit-bounded-peer
-                      reg peer-id entry
-                      {:max-peers max-peers
-                       :registry-name registry-name})]
-                 (vreset! effs-ref effs)
-                 (with-meta (:entries next-reg) {::order (:order next-reg)}))))
-      (doseq [eff @effs-ref]
-        (case (:effect eff)
-          :close-peer
-          (when-let [close-fn (get-in eff [:entry :close-fn])]
-            (when (fn? close-fn)
-              (try (close-fn) (catch Exception _ nil))))
-
-          :diagnose
-          (when (and state-atom (:reason eff))
-            (swap! state-atom update-in [:diagnostics (:reason eff)] (fnil inc 0)))
-
-          nil)))))
+(def admit-bounded-peer-entry!
+  "Canonical alias for `bitecho.shell.light-node-shared/admit-bounded-peer-entry!`."
+  ln-shared/admit-bounded-peer-entry!)
 
 (defn put-bounded-light-ice-pwd!
   "BIP-028 Phase 3: Bounded FIFO (max 512) admission into light-node `peer-ice-pwds`."

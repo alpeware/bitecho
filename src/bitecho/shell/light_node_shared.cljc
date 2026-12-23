@@ -22,6 +22,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
@@ -33,6 +34,7 @@
             [bitecho.shell :as shell]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
+            [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
@@ -3742,7 +3744,7 @@
                           sess (when (and state-atom sid) (get-in @state-atom [:sessions sid]))
                           expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
                           p2p-phase (when sess (get-in sess [:p2p :phase]))
-                          valid? (and ((:verify-p2p-link-bind io) inner-ev)
+                          valid? (and ((or (:verify-p2p-link-bind io) hub-msg/verify-p2p-link-bind) inner-ev)
                                       (some? sess)
                                       (= "open" (:state sess))
                                       (= norm-sender expected-peer)
@@ -4801,3 +4803,163 @@
                                             handlers))]
                  (shell/exec-effects! platform-shell shell-fx enq!))))
            (:shell-lifecycle @target-atom)))))))
+
+;; =============================================================================
+;; 14. Canonical Shared Shell Helpers (Wave 20B Northstar S6 Deduplication)
+;; =============================================================================
+
+(defn send-routed-envelopes!
+  "Routes a sequence of outgoing network envelopes via `route-net-envelope!` and returns
+   an aggregated delivery outcome map `{:ok? :mesh-submitted? :p2p-direct? :mesh-peers-targeted :p2p-peers-targeted :error}`."
+  [envs send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes]
+  (let [outcomes (mapv #(route-net-envelope! % send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes)
+                       envs)
+        mesh-ok? (boolean (some :mesh-submitted? outcomes))
+        p2p-ok? (boolean (some :p2p-direct? outcomes))
+        mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) outcomes))
+        p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) outcomes))]
+    {:ok? (or mesh-ok? p2p-ok? (empty? envs))
+     :mesh-submitted? mesh-ok?
+     :p2p-direct? p2p-ok?
+     :mesh-peers-targeted mesh-peers
+     :p2p-peers-targeted p2p-peers
+     :error (when-not (or mesh-ok? p2p-ok? (empty? envs))
+              (or (some :error outcomes) "send-routed-failed"))}))
+
+(defn admit-bounded-peer-entry!
+  "Canonical bounded peer-registry admission (`state-root/swap-transition!` +
+   `state-root/admit-bounded-peer`), executing `:close-peer` outside the `swap!`
+   and counting `:diagnose` effects in `state-atom`. Supports both 4-arity opts map
+   and 6-arity positional call sites across Node.js & JVM."
+  ([peers-atom peer-id entry {:keys [max-peers registry-name state-atom]}]
+   (admit-bounded-peer-entry! peers-atom peer-id entry max-peers registry-name state-atom))
+  ([peers-atom peer-id entry max-peers registry-name state-atom]
+   (when peers-atom
+     (let [effs (state-root/swap-transition!
+                 peers-atom
+                 (fn [cur]
+                   (let [cur-map (or cur {})
+                         order (or (::order (meta cur-map)) (vec (keys cur-map)))
+                         [reg' effs] (state-root/admit-bounded-peer
+                                      {:entries cur-map :order order}
+                                      peer-id entry
+                                      {:max-peers max-peers
+                                       :registry-name registry-name})]
+                     [(with-meta (:entries reg') {::order (:order reg')}) effs])))]
+       (doseq [eff effs]
+         (case (:effect eff)
+           :close-peer
+           (when-let [close-fn (when (map? (:entry eff)) (:close-fn (:entry eff)))]
+             (when (fn? close-fn)
+               (try (close-fn) (catch #?(:clj Exception :cljs :default) _ nil))))
+
+           :diagnose
+           (when (and state-atom (:reason eff))
+             (swap! state-atom update-in [:diagnostics (:reason eff)] (fnil inc 0)))
+
+           nil))))))
+
+(defn execute-conn-effects!
+  "Canonical Rule 4/5 boundary side-effect executor for connection transitions.
+   Handles `:close-node` (via `(:close-node! opts)`), `:diagnose`, and `:ignore-stale`."
+  ([effects] (execute-conn-effects! effects nil))
+  ([effects opts]
+   (doseq [eff effects]
+     (case (:effect eff)
+       :close-node
+       (when-let [n (:node eff)]
+         (when-let [close! (:close-node! opts)]
+           (try (close! n) (catch #?(:clj Exception :cljs :default) _ nil))))
+
+       (:diagnose :ignore-stale)
+       (do
+         (when-let [dfn (:diagnose-fn opts)]
+           (when (fn? dfn)
+             (try (dfn eff) (catch #?(:clj Exception :cljs :default) _ nil))))
+         (when-let [datom (:diagnostics-atom opts)]
+           (when (atom-instance? datom)
+             (swap! datom (fn [curr] (vec (take-last 64 (conj (vec curr) eff))))))))
+
+       nil))))
+
+(defn record-conn-diagnostic!
+  "Records a connection-level diagnostic failure into `state-atom` under `:diagnostics`."
+  [state-atom tag info]
+  (when state-atom
+    (swap! state-atom (fn [st]
+                        (-> st
+                            (update-in [:diagnostics tag] (fnil inc 0))
+                            (assoc-in [:diagnostics :last-diagnostic]
+                                      {:effect :diagnose :tag tag :info info}))))))
+
+(defn connection-live?
+  "Checks if connection is marked ok and open, channel-id is present, and state is connected."
+  [conn state]
+  (and (boolean (:ok? conn))
+       (or (nil? (:phase conn)) (= :open (:phase conn)))
+       (not (false? (:connected? state)))
+       (if-let [cid (:channel-id conn)]
+         (if #?(:clj (instance? clojure.lang.IDeref cid)
+                :cljs (satisfies? IDeref cid))
+           (some? @cid)
+           (some? cid))
+         true)))
+
+(defn sync-conn-diagnostics!
+  "Synchronizes derived runtime liveness, conn-diagnostics summary, and live `:runtime-ctx`
+   into `state-atom` across Node.js and JVM shells."
+  ([state-atom conn-atom] (sync-conn-diagnostics! state-atom conn-atom nil))
+  ([state-atom conn-atom {:keys [runtime on-telemetry! mesh-summary-fn]}]
+   (when (and state-atom conn-atom)
+     (let [c @conn-atom
+           diag (conn-diagnostics-summary c)
+           mesh-summary (when (fn? mesh-summary-fn) (mesh-summary-fn c))
+           open? (if (= :nodejs runtime)
+                   (boolean (or (true? (:ok? c)) (#{:open :connected} (:phase c))))
+                   (boolean (:ok? c)))
+           conn-err (if (= :nodejs runtime)
+                      (when-not open? (:error c))
+                      (:error c))]
+       (when (fn? on-telemetry!)
+         (on-telemetry! {:conn-phase (or (:phase c) (if (:ok? c) :open :closed))
+                         :conn-generation (long (or (:generation c) 1))}))
+       (swap! state-atom (fn [st]
+                           (-> st
+                               (assoc :connected? open?
+                                      :connection-error conn-err
+                                      :conn-diagnostics diag)
+                               (update :runtime-ctx merge
+                                       (cond-> {:conn (assoc c :diagnostics diag)
+                                                :connected? open?}
+                                         runtime (assoc :runtime runtime)
+                                         (some? mesh-summary) (assoc :mesh-summary mesh-summary))))))))))
+
+(defn record-ctl-latency!
+  "BIP-025 §5.3 / F3: Records a `/ctl` latency sample in `runtime-atom` (supporting both
+   flat telemetry maps and nested `:telemetry` submaps) and emits a counted
+   `:ctl-latency-high` diagnostic when exceeding threshold."
+  ([runtime-atom ctl-ms] (record-ctl-latency! runtime-atom ctl-ms nil nil))
+  ([runtime-atom ctl-ms state-atom] (record-ctl-latency! runtime-atom ctl-ms state-atom nil))
+  ([runtime-atom ctl-ms state-atom warn-ms-override]
+   (let [cur @runtime-atom
+         nested? (contains? cur :telemetry)
+         tm (if nested? (:telemetry cur) cur)
+         ms (max 0 (long (or ctl-ms 0)))
+         warn-ms (long (or warn-ms-override
+                           (get-in tm [:warn-thresholds :ctl-ms])
+                           (:ctl-ms status-core/default-latency-thresholds)))
+         [next-ring effs] (status-core/record-latency-sample
+                           (:ctl-ms tm)
+                           ms
+                           {:max-samples status-core/default-latency-ring-max
+                            :warn-ms warn-ms
+                            :diag-reason :ctl-latency-high})
+         upd (fn [m]
+               (cond-> (assoc m :ctl-ms next-ring)
+                 (seq effs) (update-in [:diagnostics :ctl-latency-high] (fnil inc 0))))]
+     (if nested?
+       (swap! runtime-atom update :telemetry upd)
+       (swap! runtime-atom upd))
+     (when (and state-atom (seq effs))
+       (swap! state-atom update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))
+     effs)))

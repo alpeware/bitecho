@@ -194,7 +194,9 @@
          (is (or (str/includes? src "state-root/init-state-root")
                  (and (str/includes? src "ln-shared/init-light-state-root")
                       (str/includes? shared-src "state-root/init-state-root"))))
-         (is (str/includes? src "state-root/admit-bounded-peer"))
+         (is (or (str/includes? src "state-root/admit-bounded-peer")
+                 (and (str/includes? src "ln-shared/admit-bounded-peer-entry!")
+                      (str/includes? shared-src "state-root/admit-bounded-peer"))))
          (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd"))
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))
 

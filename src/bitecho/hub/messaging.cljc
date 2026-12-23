@@ -1948,8 +1948,22 @@
           :net-envelopes []
           :stdout-events [diag-evt]})))))
 
-(defn- verify-p2p-link-bind-msg
-  "Verifies a `:p2p-link-bind` wire message signature (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`)."
+(defn build-p2p-link-bind-envelope
+  "Canonical `:p2p-link-bind` envelope builder (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
+   Wave 20B Northstar S2 single-source trust consolidation)."
+  [sender-pub sender-priv sid]
+  (let [norm-sender (normalize-pubkey-hex sender-pub)
+        sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
+        sig-bytes (crypto/sign sender-priv (fressian/utf8->bytes sig-str))]
+    {:bitecho/type :p2p-link-bind
+     :type :p2p-link-bind
+     :sender norm-sender
+     :session-id sid
+     :signature (fressian/bytes->hex sig-bytes)}))
+
+(defn verify-p2p-link-bind
+  "Canonical `:p2p-link-bind` wire message signature verifier (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
+   Wave 20B Northstar S2 single-source trust consolidation)."
   [msg]
   (when (and (map? msg)
              (= :p2p-link-bind (or (:type msg) (:bitecho/type msg)))
@@ -1991,7 +2005,7 @@
                                            (= "open" (:state sess))
                                            (some? norm-sender)
                                            (= norm-sender expected-peer)))
-         valid? (and known-session-peer? (verify-p2p-link-bind-msg msg))
+         valid? (and known-session-peer? (verify-p2p-link-bind msg))
          def-st (or (:defense state) (defense/init-defense-state))
          raw-src-ip (or (:transport-ip opts-map)
                         (:source-ip opts-map)
