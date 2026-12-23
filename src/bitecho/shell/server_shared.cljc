@@ -15,9 +15,11 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.observability.core :as obs]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.storage.app-release :as app-release]
+            [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.data.json :as json])
             [clojure.edn :as edn]
             [clojure.string :as str])
@@ -1361,3 +1363,251 @@
               (:nullifier-path sd-res) (assoc "nullifier_path" (:nullifier-path sd-res)
                                               "nullifier_cid" (:nullifier-cid sd-res)
                                               "hardware_nullifier" (:hardware-nullifier sd-res)))})))
+
+;; =============================================================================
+;; 11. Wave 28A: /dist/*, RPC Context, Legacy-HTTP Sunset & Web Route Planners
+;; =============================================================================
+
+(defn parse-dist-request
+  "Pure parser for `/dist/*` (inline/separate `?cid=`, `If-Match`, `.sha256`). Nil on invalid/blank."
+  [{:keys [raw-path query-str if-match]}]
+  (let [[path-only inline-query] (str/split (or raw-path "") #"\?" 2)
+        subpath (core-infra/sanitize-web-subpath path-only)
+        rel-path (cond (nil? subpath) nil
+                       (str/starts-with? subpath "dist/") (subs subpath 5)
+                       (= subpath "dist") ""
+                       :else subpath)]
+    (when (and rel-path (not (str/blank? rel-path)))
+      (let [eff-query (or query-str inline-query)
+            qcid (some-> (get (core-infra/parse-query-params eff-query) "cid") str str/trim)
+            im-cid (when (and (string? if-match) (not (str/blank? if-match)))
+                     (-> if-match str/trim (str/replace #"^\"|\"$" "") str/lower-case))
+            pinned-cid (or (when (and qcid (core-infra/valid-cid? qcid)) (core-infra/normalize-cid qcid))
+                           (when (and im-cid (core-infra/valid-cid? im-cid)) (core-infra/normalize-cid im-cid)))
+            sha-req? (str/ends-with? rel-path ".sha256")
+            target-name (if sha-req? (subs rel-path 0 (- (count rel-path) 7)) rel-path)
+            slash-idx (str/last-index-of target-name "/")]
+        {:rel-path rel-path :sha-req? sha-req? :target-name target-name
+         :dist-path (str "dist/" rel-path) :base-dist-path (str "dist/" target-name)
+         :base-file-name (if slash-idx (subs target-name (inc slash-idx)) target-name)
+         :pinned-cid pinned-cid :query-str eff-query}))))
+
+(defn decide-dist-response
+  "Pure 5-branch priority planner for `/dist/*`: hard-404 on denied -> explicit/synthesized `.sha256` ->
+   pinned CID -> active pointer -> `:disk-fallback`."
+  [{:keys [parsed direct-res base-res pinned-res]}]
+  (let [{:keys [sha-req? dist-path base-file-name pinned-cid]} parsed]
+    (cond
+      (or (:denied? direct-res) (:denied? base-res) (:denied? pinned-res)) {:action :not-found}
+      (and sha-req? (:ok? direct-res)) {:action :serve-blob :resolved direct-res}
+      (and sha-req? (:ok? base-res))
+      (let [cid (get-in base-res [:blob :blob/cid])
+            ptr (:pointer base-res)
+            ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))
+            body (str cid "  " base-file-name "\n")]
+        {:action :serve-sha256 :cid cid :body body
+         :headers (cond-> {"Content-Type" "text/plain; charset=utf-8"
+                           "Content-Length" (str (count body))
+                           "ETag" (str "\"" cid "\"")
+                           "X-Checksum-SHA256" (or cid "")}
+                    cid (assoc "X-Bitecho-Blob-Cid" cid)
+                    ptr-pk (assoc "X-Bitecho-Pointer-Pubkey" ptr-pk)
+                    (:pointer/seq ptr) (assoc "X-Bitecho-Pointer-Seq" (str (:pointer/seq ptr)))
+                    (:pointer/sig ptr) (assoc "X-Bitecho-Pointer-Signature" (:pointer/sig ptr)))})
+      (and (not sha-req?) (:ok? pinned-res))
+      (let [active-ptr (:pointer direct-res)
+            eff-ptr (if (and active-ptr (= (:pointer/target active-ptr) pinned-cid))
+                      active-ptr
+                      {:pointer/path dist-path})]
+        {:action :serve-blob :resolved (assoc pinned-res :pointer eff-ptr)})
+      (and (not sha-req?) (:ok? direct-res)) {:action :serve-blob :resolved direct-res}
+      :else {:action :disk-fallback})))
+
+(defn resolve-directory-lookup-candidates
+  "Resolves `{:net-uri :path :candidates}` for RPC directory lookup."
+  [{:keys [name domain nickname default-domain]}]
+  (let [raw (or nickname name)
+        d0 (or default-domain "bitecho.org")
+        [net p] (if (and (string? raw) (str/includes? raw "/"))
+                  (let [[d seg] (str/split raw #"/" 2)] [(or domain d d0) seg])
+                  [(or domain d0) raw])]
+    {:net-uri net :path p
+     :candidates (when (and (string? p) (not (str/blank? p)))
+                   [(str "dir/" net "/" p) (str "dir/" p) (str "directory/" p ".json")])}))
+
+(defn rpc-pointer-get
+  "Pure RPC `pointer/get` lookup against subnet instance `inst`."
+  [{:keys [subnet-id subnet_id path]} inst sid-default]
+  (let [sid (or subnet-id subnet_id sid-default)]
+    (if-let [ptr (get-in inst [:data :pointers [sid path]])]
+      {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
+      {:ok? false :error :not-found})))
+
+(defn rpc-pointer-list
+  "Pure RPC `pointer/list` prefix scan against subnet instance `inst`."
+  [{:keys [subnet-id subnet_id prefix]} inst sid-default]
+  (let [sid (or subnet-id subnet_id sid-default)]
+    {:ok? true
+     :data {:subnet_id sid
+            :pointers (into []
+                            (keep (fn [[[s p] ptr]]
+                                    (when (and (= s sid) (or (nil? prefix) (str/starts-with? (str p) (str prefix))))
+                                      {:path p :pointer_seq (:pointer/seq ptr) :pointer_target (:pointer/target ptr)})))
+                            (get-in inst [:data :pointers] {}))}}))
+
+(defn rpc-capability-invoke
+  "Pure RPC `capability/invoke` pointer lookup against subnet instance `inst`."
+  [{:keys [capability-id capability_id subnet-id subnet_id]} inst sid-default]
+  (let [cap-id (or capability-id capability_id)
+        sid (or subnet-id subnet_id sid-default)]
+    (if (or (nil? cap-id) (str/blank? (str cap-id)))
+      {:ok? false :error :missing-capability-id}
+      (if-let [ptr (get-in inst [:data :pointers [sid (str "capabilities/" cap-id)]])]
+        {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
+        {:ok? false :error :capability-not-found}))))
+
+(defn build-rpc-relay-event
+  "Builds canonical relay reducer event for `:relay-send`, `:relay-poll`, and `:relay-ack`."
+  [op p {:keys [current-epoch now-ms]}]
+  (case op
+    :relay-send (if-not (map? (:envelope p))
+                  {:ok? false :error :relay-unavailable}
+                  {:ok? true :event (cond-> {:type :relay-submit :envelope (:envelope p) :now-ms now-ms}
+                                      (integer? current-epoch) (assoc :current-epoch current-epoch))})
+    :relay-poll {:ok? true :event (assoc p :type :relay-poll
+                                         :subnet-id (or (:subnet-id p) (:subnet_id p))
+                                         :since-seq (long (or (:since-seq p) (:since_seq p) 0))
+                                         :now-ms now-ms)}
+    :relay-ack (let [up (long (or (:up-to-seq p) (:up_to_seq p) (:ack-seq p) (:ack_seq p) 0))
+                     raw-ep (or (:poll-epoch p) (:poll_epoch p))]
+                 {:ok? true :ack-seq up
+                  :event (cond-> (assoc p :type :relay-ack :ack-seq up :up-to-seq up :now-ms now-ms)
+                           (integer? current-epoch) (assoc :current-epoch current-epoch)
+                           (some? raw-ep) (assoc :poll-epoch raw-ep))})
+    {:ok? false :error :unsupported-relay-op}))
+
+(defn resolve-or-init-hmac-salt!
+  "Resolves configured or atom-cached `:datalog-hmac-salt`, generating 16 random bytes on first call."
+  [config state-atom]
+  (or (:hmac-salt config)
+      (:datalog-hmac-salt @state-atom)
+      (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
+        (swap! state-atom update :datalog-hmac-salt #(or % fresh))
+        (:datalog-hmac-salt @state-atom))))
+
+(defn prepare-rpc-directory-register
+  "Validates RPC directory register request and builds signed fressian blob + record pointer."
+  [{:keys [rt inst pop domain rotation-record current-epoch now-ms resolve-existing-fn]}]
+  (let [net-uri (str/lower-case (str/trim (str (or domain (when (map? pop) (or (:domain pop) (get pop "domain")))
+                                                   (get-in rt [:config :domain]) "bitecho.org"))))
+        raw-p (when (map? pop) (or (:nickname pop) (get pop "nickname")))
+        norm-p (when (and (string? raw-p) (hub-identity/valid-directory-path? raw-p))
+                 (hub-identity/normalize-directory-path raw-p))
+        ptr-path (when norm-p (str "dir/" net-uri "/" norm-p))
+        existing (when (and ptr-path resolve-existing-fn) (resolve-existing-fn [ptr-path (str "dir/" norm-p)]))
+        val-res (hub-identity/validate-directory-register-request
+                 {:net-uri net-uri :dir-path norm-p :pop pop :existing-descriptor existing
+                  :rotation-record rotation-record :current-epoch current-epoch})]
+    (if-not (:ok? val-res)
+      {:ok? false :error (or (:error val-res) :invalid-directory-pop)}
+      (let [built (build-directory-signed-blob-and-pointer
+                   {:rt rt :inst inst :net-uri net-uri :ptr-path ptr-path
+                    :pop-map pop :current-epoch current-epoch :now-ms now-ms :fressian? true})]
+        (if-not (:ok? built)
+          built
+          (assoc built :net-uri net-uri :uri (str net-uri "/" norm-p) :ptr-path ptr-path :nickname norm-p))))))
+
+(defn verify-http-read-auth-with-nonce!
+  "Cross-platform epoch-aware `verify-http-read-auth` + atomic replay-nonce gate."
+  [{:keys [header-fn method clean-path subnet-id now-ms server-epoch nonce-atom on-diagnose-fn record-nonce-diag-fn]}]
+  (let [hdr (or header-fn (constantly nil))
+        raw (core-infra/verify-http-read-auth
+             {:pubkey (hdr "x-bitecho-pubkey") :sig-hex (hdr "x-bitecho-read-sig")
+              :ts-str (hdr "x-bitecho-read-ts") :epoch-str (hdr "x-bitecho-read-epoch")
+              :nonce (hdr "x-bitecho-read-nonce") :method method :path clean-path
+              :subnet subnet-id :now-ms now-ms :server-epoch server-epoch})]
+    (if-not (:ok? raw)
+      raw
+      (do
+        (when (and (:legacy-wallclock? raw) (:diagnose raw) on-diagnose-fn)
+          (on-diagnose-fn (:diagnose raw)))
+        (if-not nonce-atom
+          raw
+          (let [nr (step-atom-pair!
+                    nonce-atom
+                    (fn [st]
+                      (let [r (core-infra/check-and-record-http-read-nonce
+                               (:http-read-nonces st)
+                               {:reader (:reader raw) :nonce (:nonce raw) :auth-version (:auth-version raw)
+                                :epoch (:epoch raw) :ts-ms (:ts-ms raw) :server-epoch server-epoch :now-ms now-ms})
+                            st' (assoc st :http-read-nonces (:nonces r))]
+                        [(if (and (not (:ok? r)) record-nonce-diag-fn) (record-nonce-diag-fn st' r) st') r])))]
+            (if (:ok? nr)
+              raw
+              (do
+                (when (and (:diagnose nr) on-diagnose-fn) (on-diagnose-fn (:diagnose nr)))
+                {:ok? false :error (:error nr) :diagnose (:diagnose nr)}))))))))
+
+(defn http-status-text
+  "Canonical plain-text body for 403/503/404 web responses."
+  [status]
+  (case (int (or status 404))
+    403 "Forbidden\n"
+    503 "Service Unavailable\n"
+    "Not Found\n"))
+
+(defn build-sandbox-frame-response
+  "Canonical `/sandbox-frame` response descriptor (strict GET/HEAD `200`, else `405`)."
+  [method]
+  (let [m (str/upper-case (name method))]
+    (if-not (or (= m "GET") (= m "HEAD"))
+      {:status 405 :headers {"Allow" "GET, HEAD" "Content-Type" "text/plain; charset=utf-8"} :body "Method Not Allowed\n"}
+      {:status 200 :headers artifact-browser/sandbox-frame-headers
+       :body (when (not= m "HEAD") artifact-browser/sandbox-frame-html)})))
+
+(def ^:private app-alias-paths
+  #{"/onboard" "/onboard/" "/onboarding" "/onboarding/" "/chat" "/chat/"})
+
+(defn build-app-redirect-response
+  "Canonical `/app` (301) and `/onboard`/`/onboarding`/`/chat` (302) redirect descriptor preserving `?query`."
+  [raw-path query-str]
+  (let [loc (if (and (string? query-str) (not (str/blank? query-str))) (str "/app/?" query-str) "/app/")]
+    (cond
+      (= raw-path "/app")
+      {:status 301 :headers {"Location" loc "Cache-Control" "public, max-age=86400" "Content-Type" "text/plain; charset=utf-8"}
+       :body (str "Moved Permanently: " loc "\n")}
+      (contains? app-alias-paths raw-path)
+      {:status 302 :headers {"Location" loc "Cache-Control" "public, max-age=300" "Content-Type" "text/plain; charset=utf-8"}
+       :body (str "Found: " loc "\n")})))
+
+(defn resolve-incident-request
+  "Validates `/incidents/*` and `/infra/incidents/*` paths, resolves pointer target CID and Content-Type."
+  [clean-path sub]
+  (let [prefix (if (str/starts-with? clean-path "/infra/incidents/") "/infra/incidents/" "/incidents/")
+        fname (subs clean-path (count prefix))]
+    (if (or (str/blank? fname) (str/includes? fname "..") (str/includes? fname "/") (str/includes? fname "\\"))
+      {:ok? false :status 400 :body "Invalid incident path"}
+      (let [ptr-path (str "incidents/" fname)
+            ptrs (get-in sub [:data :pointers])
+            ptr (or (get ptrs [(str (:subnet-id sub)) ptr-path])
+                    (get ptrs ["bitecho.org/infra" ptr-path])
+                    (some (fn [[[_ p] v]] (when (= p ptr-path) v)) ptrs))
+            ct (cond (str/ends-with? fname ".md") "text/markdown; charset=utf-8"
+                     (str/ends-with? fname ".edn") "application/edn; charset=utf-8"
+                     (str/ends-with? fname ".json") "application/json; charset=utf-8"
+                     :else "text/plain; charset=utf-8")]
+        (if-let [cid (:pointer/target ptr)]
+          {:ok? true :cid cid :content-type ct}
+          {:ok? false :status 404 :body "Not Found"})))))
+
+(defn check-legacy-http-sunset
+  "Evaluates `transport-rpc/legacy-http-route-allowed?` from unified runtime/config/env inputs."
+  [clean-path {:keys [rt env-enforced? env-epoch current-epoch]}]
+  (transport-rpc/legacy-http-route-allowed?
+   clean-path
+   {:paid-reads-enabled? (boolean (or (:paid-reads-enabled? rt) (get-in rt [:config :paid-reads-enabled?])))
+    :legacy-http-sunset-enforced? (boolean (or (:legacy-http-sunset-enforced? rt)
+                                               (get-in rt [:config :legacy-http-sunset-enforced?])
+                                               env-enforced?))
+    :legacy-http-sunset-epoch (or (:legacy-http-sunset-epoch rt) (get-in rt [:config :legacy-http-sunset-epoch]) env-epoch)
+    :current-epoch current-epoch}))

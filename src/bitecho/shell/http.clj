@@ -22,12 +22,10 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
-            [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
@@ -779,160 +777,110 @@
    :body "Not Found\n"
    :response/body "Not Found\n"})
 
+(defn- dist-dual-response
+  [status headers body]
+  {:status status
+   :response/status status
+   :headers headers
+   :response/headers headers
+   :body body
+   :response/body body})
+
 (defn serve-dist-request
   "Serves /dist/* bundle artifacts, Node.js scripts, SEA binaries, and their .sha256 digests (`F-D29-19`, `BIP-004` `F-R7`, `F-R10`).
-   When `rt` (`:rt` or `:subnet-runtime`) is present in `ctx`:
-   1. Resolves `\"dist/<rel-path>\"` (and `\"dist/<base-name>\"` for `.sha256`) via `infra/resolve-path-blob!` FIRST.
-   2. Enforces hard `404 Not Found` immediately on tombstones (`:pointer/target nil`) or `:subnet/denied-cids`,
-      never falling back to disk `dist/`.
-   3. Supports pinned immutable CID fetches via `?cid=<cid>` or `If-Match: \"<cid>\"` across Pointer advances (`S-D30-4`).
-   4. Dynamically synthesizes `<cid>  <base-name>\\n` for `.sha256` from the active Pointer's target CID."
+   Delegates path parsing and 5-branch priority planning to `server-shared/parse-dist-request` and
+   `server-shared/decide-dist-response`."
   ([path ctx]
    (serve-dist-request path ctx :GET))
   ([path ctx method]
-   (let [dist-dir-path (or (get-in ctx [:config :dist-dir])
-                           (get-in ctx [:config :http :dist-dir])
-                           (get-in ctx [:dist-dir])
-                           "dist")
-         dist-dir (io/file dist-dir-path)
-         raw-p (or path "")
-         [path-only inline-query] (str/split raw-p #"\?" 2)
-         subpath (sanitize-web-subpath path-only)
-         rel-path (cond
-                    (nil? subpath) nil
-                    (str/starts-with? subpath "dist/") (subs subpath 5)
-                    (= subpath "dist") ""
-                    :else subpath)]
-     (if (or (nil? rel-path) (str/blank? rel-path))
+   (let [req-headers (or (:headers ctx) (get-in ctx [:req :request/headers]) {})
+         if-match-hdr (first (or (get req-headers :header/if-match)
+                                 (get req-headers "if-match")
+                                 (get req-headers "If-Match")))
+         parsed (server-shared/parse-dist-request
+                 {:raw-path path
+                  :query-str (or (:query ctx) (get-in ctx [:req :request/uri :query]))
+                  :if-match if-match-hdr})]
+     (if-not parsed
        (dist-404-response)
-       (let [rt (or (:rt ctx) (:subnet-runtime ctx) (get-in ctx [:config :rt]))
+       (let [{:keys [rel-path sha-req? target-name dist-path base-dist-path pinned-cid query-str]} parsed
+             rt (or (:rt ctx) (:subnet-runtime ctx) (get-in ctx [:config :rt]))
              now-ms (long (or (:now-ms ctx) (System/currentTimeMillis)))
-             req-headers (or (:headers ctx) (get-in ctx [:req :request/headers]) {})
-             query-str (or (:query ctx) (get-in ctx [:req :request/uri :query]) inline-query)
-             query-params (parse-query-params query-str)
-             if-match-hdr (first (or (get req-headers :header/if-match)
-                                     (get req-headers "if-match")
-                                     (get req-headers "If-Match")))
-             if-match-cid (when (and (string? if-match-hdr) (not (str/blank? if-match-hdr)))
-                            (-> if-match-hdr str/trim (str/replace #"^\"|\"$" "") str/lower-case))
-             query-cid (get query-params "cid")
-             pinned-cid (or (when (and (string? query-cid) (re-matches #"[0-9a-fA-F]{64}" (str/trim query-cid)))
-                              (str/lower-case (str/trim query-cid)))
-                            (when (and (string? if-match-cid) (re-matches #"[0-9a-fA-F]{64}" if-match-cid))
-                              if-match-cid))
              req-map (or (:req ctx)
                          {:request/method method
                           :request/uri {:path (str "/dist/" rel-path) :query query-str}
                           :request/headers req-headers})
-             sha-req? (str/ends-with? rel-path ".sha256")
-             target-name (if sha-req? (subs rel-path 0 (- (count rel-path) 7)) rel-path)
-             dist-path (str "dist/" rel-path)
-             base-dist-path (str "dist/" target-name)
-             direct-resolved (when rt (infra/resolve-path-blob! rt dist-path now-ms))
-             base-resolved (when (and rt sha-req?) (infra/resolve-path-blob! rt base-dist-path now-ms))
-             pinned-resolved (when (and rt (not sha-req?) pinned-cid)
-                               (infra/resolve-cid-blob! rt pinned-cid now-ms))]
-         (cond
-           ;; 1. Hard-404 on tombstoned or denied-cid Pointer (never fall back to disk!)
-           (or (:denied? direct-resolved)
-               (:denied? base-resolved)
-               (:denied? pinned-resolved))
-           (dist-404-response)
-
-           ;; 2. Explicit .sha256 Pointer or synthesized .sha256 from active base Pointer in rt
-           (and sha-req? (:ok? direct-resolved))
-           (normalize-dist-response (render-resolved-blob (:config ctx) req-map direct-resolved method))
-
-           (and sha-req? (:ok? base-resolved))
-           (let [cid (get-in base-resolved [:blob :blob/cid])
-                 ptr (:pointer base-resolved)
-                 ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))
-                 ptr-seq (:pointer/seq ptr)
-                 ptr-sig (:pointer/sig ptr)
-                 base-file-name (.getName (io/file target-name))
-                 body (str cid "  " base-file-name "\n")
-                 hdrs (cond-> {"Content-Type" "text/plain; charset=utf-8"
-                               "Content-Length" (str (count body))
-                               "ETag" (str "\"" cid "\"")
-                               "X-Checksum-SHA256" (or cid "")}
-                        cid (assoc "X-Bitecho-Blob-Cid" cid)
-                        ptr-pk (assoc "X-Bitecho-Pointer-Pubkey" ptr-pk)
-                        ptr-seq (assoc "X-Bitecho-Pointer-Seq" (str ptr-seq))
-                        ptr-sig (assoc "X-Bitecho-Pointer-Signature" ptr-sig))]
-             {:status 200
-              :response/status 200
-              :headers hdrs
-              :response/headers hdrs
-              :body (if (= method :HEAD) nil body)
-              :response/body (if (= method :HEAD) nil body)})
-
-           ;; 3. Pinned immutable CID (?cid=<cid> or If-Match: "<cid>") from rt / blob-fs
-           (and (not sha-req?) (:ok? pinned-resolved))
-           (let [active-ptr (:pointer direct-resolved)
-                 eff-ptr (if (and active-ptr (= (:pointer/target active-ptr) pinned-cid))
-                           active-ptr
-                           {:pointer/path dist-path})]
-             (normalize-dist-response
-              (render-resolved-blob (:config ctx) req-map (assoc pinned-resolved :pointer eff-ptr) method)))
-
-           ;; 4. Live active Pointer in rt for "dist/<rel-path>"
-           (and (not sha-req?) (:ok? direct-resolved))
-           (normalize-dist-response
-            (render-resolved-blob (:config ctx) req-map direct-resolved method))
-
-           ;; 5. Disk fallback when no active or denied Pointer exists in rt
-           :else
-           (let [target-file (io/file dist-dir target-name)
+             dec (server-shared/decide-dist-response
+                  {:parsed parsed
+                   :direct-res (when rt (infra/resolve-path-blob! rt dist-path now-ms))
+                   :base-res (when (and rt sha-req?) (infra/resolve-path-blob! rt base-dist-path now-ms))
+                   :pinned-res (when (and rt (not sha-req?) pinned-cid)
+                                 (infra/resolve-cid-blob! rt pinned-cid now-ms))})]
+         (case (:action dec)
+           :not-found (dist-404-response)
+           :serve-blob (normalize-dist-response (render-resolved-blob (:config ctx) req-map (:resolved dec) method))
+           :serve-sha256 (dist-dual-response 200 (:headers dec) (when (not= method :HEAD) (:body dec)))
+           :disk-fallback
+           (let [dist-dir (io/file (or (get-in ctx [:config :dist-dir])
+                                       (get-in ctx [:config :http :dist-dir])
+                                       (:dist-dir ctx)
+                                       "dist"))
+                 target-file (io/file dist-dir target-name)
                  direct-file (io/file dist-dir rel-path)]
              (cond
                (and sha-req? (.exists target-file))
-               (let [sha (sha256-file-hex target-file)
-                     body (str sha "  " (.getName target-file) "\n")]
-                 {:status 200
-                  :response/status 200
-                  :headers {"Content-Type" "text/plain; charset=utf-8"
-                            "Content-Length" (str (count body))}
-                  :response/headers {"Content-Type" "text/plain; charset=utf-8"
-                                     "Content-Length" (str (count body))}
-                  :body body
-                  :response/body body})
+               (let [body (str (sha256-file-hex target-file) "  " (.getName target-file) "\n")]
+                 (dist-dual-response 200 {"Content-Type" "text/plain; charset=utf-8" "Content-Length" (str (count body))} body))
 
                (and sha-req? (.exists direct-file))
                (let [body (slurp direct-file)]
-                 {:status 200
-                  :response/status 200
-                  :headers {"Content-Type" "text/plain; charset=utf-8"
-                            "Content-Length" (str (count body))}
-                  :response/headers {"Content-Type" "text/plain; charset=utf-8"
-                                     "Content-Length" (str (count body))}
-                  :body body
-                  :response/body body})
+                 (dist-dual-response 200 {"Content-Type" "text/plain; charset=utf-8" "Content-Length" (str (count body))} body))
 
                (.exists target-file)
                (let [total-size (.length target-file)
                      ct (content-type-for-file (.getName target-file))
                      max-tier1 (long (get-in ctx [:config :http :cache-max-file-bytes] 2097152))
-                     tier1? (<= total-size max-tier1)
                      sha (sha256-file-hex target-file)
                      body (cond
                             (= method :HEAD) nil
-                            tier1? (Files/readAllBytes (.toPath target-file))
+                            (<= total-size max-tier1) (Files/readAllBytes (.toPath target-file))
                             :else {:file target-file :offset 0 :length total-size})]
-                 {:status 200
-                  :response/status 200
-                  :headers {"Content-Type" ct
-                            "Content-Length" (str total-size)
-                            "X-Checksum-SHA256" sha
-                            "ETag" (str "\"" sha "\"")}
-                  :response/headers {"Content-Type" ct
-                                     "Content-Length" (str total-size)
-                                     "X-Checksum-SHA256" sha
-                                     "ETag" (str "\"" sha "\"")}
-                  :body body
-                  :response/body body})
+                 (dist-dual-response 200
+                                     {"Content-Type" ct
+                                      "Content-Length" (str total-size)
+                                      "X-Checksum-SHA256" sha
+                                      "ETag" (str "\"" sha "\"")}
+                                     body))
 
-               :else
-               (dist-404-response)))))))))
+               :else (dist-404-response)))))))))
+
+(defn- plain-text-response
+  ([status] (plain-text-response status (server-shared/http-status-text status)))
+  ([status body]
+   {:response/status status
+    :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+    :response/body body}))
+
+(defn- descriptor->jvm-response
+  [{:keys [status headers body]} method]
+  {:response/status status
+   :response/headers headers
+   :response/body (when (not= method :HEAD) body)})
+
+(defn- render-web-blob-result
+  [config shell-atom req resolved method]
+  (case (:error resolved)
+    :forbidden
+    (do
+      (infra/apply-shell-event! shell-atom {:type :drop :reason :http-forbidden-path})
+      (plain-text-response 403))
+
+    (:not-found :missing-blob :tombstoned :denied-cid)
+    (plain-text-response 404)
+
+    (if (:ok? resolved)
+      (render-resolved-blob config req resolved method)
+      (plain-text-response 404))))
 
 (defn serve-subnet-request
   "Evaluates target Subnet `:subnet/gate` (Gap G12 & `F-B1`) and serves Pointer -> Blob with `ETag: \"<cid>\"`,
@@ -987,152 +935,68 @@
                 {:response/status 403
                  :response/headers {"Content-Type" "text/plain; charset=utf-8"}
                  :response/body "Forbidden\n"})
-              (cond
-                (= subpath "bip")
-                (let [bips (list-all-bips rt now-ms)
-                      accept (first (get (:request/headers req) :header/accept))]
-                  (render-bips-index bips accept))
+              (if-let [redir (server-shared/build-app-redirect-response raw-path (get-in req [:request/uri :query]))]
+                (descriptor->jvm-response redir method)
+                (cond
+                  (= subpath "bip")
+                  (let [bips (list-all-bips rt now-ms)
+                        accept (first (get (:request/headers req) :header/accept))]
+                    (render-bips-index bips accept))
 
-                (str/starts-with? subpath "bip/")
-                (let [target-path subpath
-                      r1 (infra/resolve-path-blob! rt target-path now-ms)
-                      r (if (or (:ok? r1) (:denied? r1)) r1 (infra/resolve-path-blob! rt (str "web/" target-path) now-ms))]
-                  (if (:ok? r)
-                    (render-resolved-blob config req r method)
-                    (do
-                      (infra/apply-shell-event! shell-atom {:type :drop :reason :http-bip-not-found})
-                      {:response/status 404
-                       :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                       :response/body "Not Found\n"})))
+                  (str/starts-with? subpath "bip/")
+                  (let [r1 (infra/resolve-path-blob! rt subpath now-ms)
+                        r (if (or (:ok? r1) (:denied? r1)) r1 (infra/resolve-path-blob! rt (str "web/" subpath) now-ms))]
+                    (if (:ok? r)
+                      (render-resolved-blob config req r method)
+                      (do
+                        (infra/apply-shell-event! shell-atom {:type :drop :reason :http-bip-not-found})
+                        (plain-text-response 404))))
 
-                (str/starts-with? subpath "releases/")
-                (let [target-path subpath
-                      r1 (infra/resolve-path-blob! rt target-path now-ms)
-                      r2 (if (or (:ok? r1) (:denied? r1)) r1 (infra/resolve-path-blob! rt (str "web/" target-path) now-ms))
-                      r (cond
-                          (:ok? r2) r2
-                          (:denied? r2) r2
-                          :else
-                          (if-let [cr (get-in config [:http :content-root])]
-                            (resolve-safe-content-root cr raw-path)
-                            r2))]
-                  (if (:ok? r)
-                    (render-resolved-blob config req r method)
-                    (do
-                      (infra/apply-shell-event! shell-atom {:type :drop :reason :http-release-not-found})
-                      {:response/status 404
-                       :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                       :response/body "Not Found\n"})))
+                  (str/starts-with? subpath "releases/")
+                  (let [r1 (infra/resolve-path-blob! rt subpath now-ms)
+                        r2 (if (or (:ok? r1) (:denied? r1)) r1 (infra/resolve-path-blob! rt (str "web/" subpath) now-ms))
+                        r (cond
+                            (or (:ok? r2) (:denied? r2)) r2
+                            :else (if-let [cr (get-in config [:http :content-root])]
+                                    (resolve-safe-content-root cr raw-path)
+                                    r2))]
+                    (if (:ok? r)
+                      (render-resolved-blob config req r method)
+                      (do
+                        (infra/apply-shell-event! shell-atom {:type :drop :reason :http-release-not-found})
+                        (plain-text-response 404))))
 
-                (str/starts-with? subpath "dist/")
-                (serve-dist-request raw-path {:config config :rt rt :req req :headers (:request/headers req) :now-ms now-ms} method)
+                  (str/starts-with? subpath "dist/")
+                  (serve-dist-request raw-path {:config config :rt rt :req req :headers (:request/headers req) :now-ms now-ms} method)
 
-                (or (= subpath "blog") (str/starts-with? subpath "blog/"))
-                (let [target-path subpath
-                      r1 (infra/resolve-path-blob! rt target-path now-ms)
-                      r2 (if (or (:ok? r1) (:denied? r1)) r1 (infra/resolve-path-blob! rt (str "web/" target-path) now-ms))
-                      r3 (if (or (:ok? r2) (:denied? r2)) r2 (infra/resolve-path-blob! rt (str "web/" target-path ".html") now-ms))
-                      r (if (or (:ok? r3) (:denied? r3)) r3 (infra/resolve-path-blob! rt (str "web/" target-path ".md") now-ms))]
-                  (if (:ok? r)
-                    (render-resolved-blob config req r method)
-                    (do
-                      (infra/apply-shell-event! shell-atom {:type :drop :reason :http-blog-not-found})
-                      {:response/status 404
-                       :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                       :response/body "Not Found\n"})))
+                  (or (= subpath "blog") (str/starts-with? subpath "blog/"))
+                  (let [r (reduce (fn [prev cand]
+                                    (if (or (:ok? prev) (:denied? prev))
+                                      prev
+                                      (infra/resolve-path-blob! rt cand now-ms)))
+                                  nil
+                                  [subpath (str "web/" subpath) (str "web/" subpath ".html") (str "web/" subpath ".md")])]
+                    (if (:ok? r)
+                      (render-resolved-blob config req r method)
+                      (do
+                        (infra/apply-shell-event! shell-atom {:type :drop :reason :http-blog-not-found})
+                        (plain-text-response 404))))
 
-                ;; BIP-055 PR 2/PR 3: Static opaque-origin HTML artifact host outside /app/* CSP boundary (strict GET/HEAD)
-                (= raw-path "/sandbox-frame")
-                (if-not (or (= method :GET) (= method :HEAD))
-                  {:response/status 405
-                   :response/headers {"Allow" "GET, HEAD"
-                                      "Content-Type" "text/plain; charset=utf-8"}
-                   :response/body "Method Not Allowed\n"}
-                  {:response/status 200
-                   :response/headers artifact-browser/sandbox-frame-headers
-                   :response/body (when (not= method :HEAD) artifact-browser/sandbox-frame-html)})
+                  ;; BIP-055 PR 2/PR 3: Static opaque-origin HTML artifact host outside /app/* CSP boundary (strict GET/HEAD)
+                  (= raw-path "/sandbox-frame")
+                  (descriptor->jvm-response (server-shared/build-sandbox-frame-response method) method)
 
-                ;; BIP-026 S6.4: Permanent HTTP 301 redirect GET /app -> /app/ (preserving ?query)
-                (= raw-path "/app")
-                (let [q (get-in req [:request/uri :query])
-                      loc (if (and (string? q) (not (str/blank? q)))
-                            (str "/app/?" q)
-                            "/app/")]
-                  {:response/status 301
-                   :response/headers {"Location" loc
-                                      "Cache-Control" "public, max-age=86400"
-                                      "Content-Type" "text/plain; charset=utf-8"}
-                   :response/body (when (not= method :HEAD) (str "Moved Permanently: " loc "\n"))})
+                  (or (= subpath "app") (str/starts-with? subpath "app/"))
+                  (let [rel-res (infra/resolve-app-release-asset! rt raw-path now-ms)]
+                    (cond
+                      (:ok? rel-res) (apply-app-release-http-compression req rt rel-res method)
+                      (:fallback? rel-res) (render-web-blob-result config shell-atom req (resolve-web-blob! config rt raw-path now-ms) method)
+                      :else (do
+                              (infra/apply-shell-event! shell-atom {:type :drop :reason (or (:error rel-res) :http-app-release-error)})
+                              (plain-text-response (or (:status rel-res) 404)))))
 
-                ;; Onboarding Wizard alias redirects: /onboard, /onboarding, /chat -> /app/
-                (contains? #{"/onboard" "/onboard/" "/onboarding" "/onboarding/" "/chat" "/chat/"} raw-path)
-                (let [q (get-in req [:request/uri :query])
-                      loc (if (and (string? q) (not (str/blank? q)))
-                            (str "/app/?" q)
-                            "/app/")]
-                  {:response/status 302
-                   :response/headers {"Location" loc
-                                      "Cache-Control" "public, max-age=300"
-                                      "Content-Type" "text/plain; charset=utf-8"}
-                   :response/body (when (not= method :HEAD) (str "Found: " loc "\n"))})
-
-                (or (= subpath "app") (str/starts-with? subpath "app/"))
-                (let [rel-res (infra/resolve-app-release-asset! rt raw-path now-ms)]
-                  (cond
-                    (:ok? rel-res)
-                    (apply-app-release-http-compression req rt rel-res method)
-
-                    (:fallback? rel-res)
-                    (let [resolved (resolve-web-blob! config rt raw-path now-ms)]
-                      (case (:error resolved)
-                        :forbidden
-                        (do
-                          (infra/apply-shell-event! shell-atom {:type :drop :reason :http-forbidden-path})
-                          {:response/status 403
-                           :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                           :response/body "Forbidden\n"})
-
-                        (:not-found :missing-blob :tombstoned :denied-cid)
-                        {:response/status 404
-                         :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                         :response/body "Not Found\n"}
-
-                        (if (:ok? resolved)
-                          (render-resolved-blob config req resolved method)
-                          {:response/status 404
-                           :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                           :response/body "Not Found\n"})))
-
-                    :else
-                    (do
-                      (infra/apply-shell-event! shell-atom {:type :drop :reason (or (:error rel-res) :http-app-release-error)})
-                      {:response/status (or (:status rel-res) 404)
-                       :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                       :response/body (case (int (or (:status rel-res) 404))
-                                        403 "Forbidden\n"
-                                        503 "Service Unavailable\n"
-                                        "Not Found\n")})))
-
-                :else
-                (let [resolved (resolve-web-blob! config rt raw-path now-ms)]
-                  (case (:error resolved)
-                    :forbidden
-                    (do
-                      (infra/apply-shell-event! shell-atom {:type :drop :reason :http-forbidden-path})
-                      {:response/status 403
-                       :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                       :response/body "Forbidden\n"})
-
-                    (:not-found :missing-blob :tombstoned :denied-cid)
-                    {:response/status 404
-                     :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                     :response/body "Not Found\n"}
-
-                    (if (:ok? resolved)
-                      (render-resolved-blob config req resolved method)
-                      {:response/status 404
-                       :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                       :response/body "Not Found\n"})))))))))))
+                  :else
+                  (render-web-blob-result config shell-atom req (resolve-web-blob! config rt raw-path now-ms) method))))))))))
 
 ;; =============================================================================
 ;; 3. Port `:80` Handler, Port `:443` Handler, & Bounded-Peek Multiplexer
@@ -1304,6 +1168,20 @@
     (when-let [bs (:bytes res)]
       (String. ^bytes bs "UTF-8"))))
 
+(defn- hydrate-jvm-pointer-target!
+  [rt ptr now-ms include-witness?]
+  (infra/resolve-cid-blob! rt (:pointer/target ptr) now-ms)
+  (let [pstr (str (:pointer/path ptr))]
+    (when (or (str/starts-with? pstr "anchor/")
+              (and include-witness? (str/starts-with? pstr "witness/")))
+      (let [inst (when (:subnet-atom rt) @(:subnet-atom rt))
+            sid (or (:subnet-id inst) (:pointer/subnet ptr))
+            prev-target (:pointer/target
+                         (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                             (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])))]
+        (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
+          (infra/resolve-cid-blob! rt prev-target now-ms))))))
+
 (defn build-jvm-rpc-ctx
   "BIP-039 Wave E + BIP-038 Gate 4 + BIP-059 Wave S4b:
    Production JVM RPC context builder delegating to shared pure `bitecho.rpc.server-ctx/build-server-rpc-ctx`
@@ -1355,30 +1233,20 @@
       :gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
       :gw-sign-fn (or (:service-gateway-sign-fn config) (:service-gateway-sign-fn subnet-runtime))
       :relay-step-fn (fn [op p now-ms]
-                       (case op
-                         :relay-send
-                         (let [r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope (:envelope p) :now-ms now-ms}))]
-                           (if (:ok? r)
-                             {:ok? true :data (:response r)}
-                             {:ok? false :error (or (:error r) :relay-submit-failed)}))
-
-                         :relay-poll
-                         (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-poll :now-ms now-ms)))]
-                           (if (:ok? r)
-                             {:ok? true :data (:response r)}
-                             {:ok? false :error (or (:error r) :relay-poll-failed)}))
-
-                         :relay-ack
-                         (let [cur-ep (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
-                               srv-ep (or cur-ep (:current-epoch config))
-                               ack-ev (cond-> (assoc p :type :relay-ack :now-ms now-ms)
-                                        (integer? srv-ep) (assoc :current-epoch srv-ep))
-                               r (swap-state-result! relay-atom #(relay/reduce-relay % ack-ev))]
-                           (if (:ok? r)
-                             {:ok? true :data (:response r)}
-                             {:ok? false :error (or (:error r) :relay-ack-failed)}))
-
-                         {:ok? false :error :unsupported-relay-op}))
+                       (let [srv-ep (when (= op :relay-ack)
+                                      (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
+                                          (:current-epoch config)))
+                             built (server-shared/build-rpc-relay-event op p {:current-epoch srv-ep :now-ms now-ms})]
+                         (if-not (:ok? built)
+                           (if (= :relay-send op) {:ok? false :error :relay-submit-failed} built)
+                           (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (:event built)))]
+                             (if (:ok? r)
+                               {:ok? true :data (:response r)}
+                               {:ok? false :error (or (:error r)
+                                                      (case op
+                                                        :relay-send :relay-submit-failed
+                                                        :relay-poll :relay-poll-failed
+                                                        :relay-ack :relay-ack-failed))})))))
       :chain-state-fn (fn [p cur-ep]
                         (let [pk (or (:pubkey p) (get p "pubkey"))
                               nonce (or (:nonce p) (get p "nonce"))
@@ -1419,17 +1287,7 @@
                          (fn [ev]
                            (infra/submit-event! subnet-runtime ev)))
       :hydrate-pointer-fn (when subnet-runtime
-                            (fn [ptr now-ms]
-                              (infra/resolve-cid-blob! subnet-runtime (:pointer/target ptr) now-ms)
-                              (when (or (str/starts-with? (str (:pointer/path ptr)) "anchor/")
-                                        (str/starts-with? (str (:pointer/path ptr)) "witness/"))
-                                (let [inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
-                                      sid (or (:subnet-id inst) (:pointer/subnet ptr))
-                                      prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                                   (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
-                                      prev-target (:pointer/target prev-ptr)]
-                                  (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
-                                    (infra/resolve-cid-blob! subnet-runtime prev-target now-ms))))))
+                            #(hydrate-jvm-pointer-target! subnet-runtime %1 %2 true))
       :public-blob-cids-fn (fn [inst meter-policy]
                              (server-shared/effective-public-blob-cids
                               inst
@@ -1437,41 +1295,22 @@
                               (:subnet-atom subnet-runtime)
                               #(read-jvm-config-blob-utf8 subnet-runtime %)))
       :directory-lookup-fn (fn [p _now-ms]
-                             (let [raw-name (or (:name p) (get p "name"))
-                                   domain (or (:domain p)
-                                              (when (and (string? raw-name) (str/includes? raw-name "/"))
-                                                (first (str/split raw-name #"/" 2)))
-                                              "bitecho.org")
-                                   nick (or (:nickname p)
-                                            (when (string? raw-name)
-                                              (if (str/includes? raw-name "/")
-                                                (second (str/split raw-name #"/" 2))
-                                                raw-name)))
-                                   candidates (when (and (string? nick) (not (str/blank? nick)))
-                                                [(str "dir/" domain "/" nick)
-                                                 (str "dir/" nick)
-                                                 (str "directory/" nick ".json")])
+                             (let [{:keys [candidates]} (server-shared/resolve-directory-lookup-candidates
+                                                         {:name (or (:name p) (get p "name"))
+                                                          :domain (:domain p)
+                                                          :nickname (:nickname p)
+                                                          :default-domain "bitecho.org"})
                                    desc (when subnet-runtime
                                           (some (fn [cand]
                                                   (let [r (infra/resolve-path-blob! subnet-runtime cand)]
                                                     (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
-                                                      (or (try
-                                                            (let [d (fressian/decode-wire bs)]
-                                                              (when (map? d) d))
-                                                            (catch Exception _ nil))
-                                                          (try
-                                                            (hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8))
-                                                            (catch Exception _ nil))))))
+                                                      (or (try (let [d (fressian/decode-wire bs)] (when (map? d) d)) (catch Exception _ nil))
+                                                          (try (hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8)) (catch Exception _ nil))))))
                                                 candidates))]
                                (if desc
                                  {:ok? true :data {:descriptor desc}}
                                  {:ok? false :error :not-found})))
-      :hmac-salt-fn (fn []
-                      (or (:hmac-salt config)
-                          (:datalog-hmac-salt @relay-atom)
-                          (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
-                            (swap! relay-atom update :datalog-hmac-salt #(or % fresh))
-                            (:datalog-hmac-salt @relay-atom))))
+      :hmac-salt-fn #(server-shared/resolve-or-init-hmac-salt! config relay-atom)
       :dl-run-fn (fn [dl-req _cfg]
                    (locking dl-atom
                      (let [cur-conn (or (:datalog-conn @dl-atom) (cap-dl/init-datalog-conn))
@@ -2167,39 +2006,19 @@
                   qparams (parse-query-params (get-in req [:request/uri :query]))
                   q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
                   matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst req-cid)
-                  hdr-fn (fn [k] (first (get (:request/headers req) k)))
                   srv-ep (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
                                      (:last-executed-finalized-epoch @sa))
                                    (:epoch inst)
                                    0))
-                  now-read-ms (System/currentTimeMillis)
-                  raw-read-auth (core-infra/verify-http-read-auth
-                                 {:pubkey (hdr-fn :header/x-bitecho-pubkey)
-                                  :sig-hex (hdr-fn :header/x-bitecho-read-sig)
-                                  :ts-str (hdr-fn :header/x-bitecho-read-ts)
-                                  :epoch-str (hdr-fn :header/x-bitecho-read-epoch)
-                                  :nonce (hdr-fn :header/x-bitecho-read-nonce)
-                                  :method (name method) :path clean-path :subnet (or q-subnet "")
-                                  :now-ms now-read-ms :server-epoch srv-ep})
-                  _ (when (and (:ok? raw-read-auth) (:legacy-wallclock? raw-read-auth) (:diagnostics-atom target-rt))
-                      (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-read-auth (fnil inc 0)))
-                  read-auth (if-not (:ok? raw-read-auth)
-                              raw-read-auth
-                              (if-let [da (:diagnostics-atom target-rt)]
-                                (let [nr-ref (volatile! nil)
-                                      _ (swap! da
-                                               (fn [m]
-                                                 (let [nr (core-infra/check-and-record-http-read-nonce
-                                                           (:http-read-nonces m)
-                                                           {:reader (:reader raw-read-auth) :nonce (:nonce raw-read-auth)
-                                                            :auth-version (:auth-version raw-read-auth) :epoch (:epoch raw-read-auth)
-                                                            :ts-ms (:ts-ms raw-read-auth) :server-epoch srv-ep :now-ms now-read-ms})]
-                                                   (vreset! nr-ref nr)
-                                                   (cond-> (assoc m :http-read-nonces (:nonces nr))
-                                                     (not (:ok? nr)) (update (get-in nr [:diagnose :reason] :http-read-nonce-replayed) (fnil inc 0))))))
-                                      nr @nr-ref]
-                                  (if (:ok? nr) raw-read-auth {:ok? false :error (:error nr) :diagnose (:diagnose nr)}))
-                                raw-read-auth))
+                  read-auth (server-shared/verify-http-read-auth-with-nonce!
+                             {:header-fn (make-http-header-lookup req)
+                              :method (name method) :clean-path clean-path :subnet-id (or q-subnet "")
+                              :now-ms (System/currentTimeMillis) :server-epoch srv-ep
+                              :nonce-atom (:diagnostics-atom target-rt)
+                              :on-diagnose-fn (when-let [da (:diagnostics-atom target-rt)]
+                                                #(when (= :legacy-wallclock-read-auth (:reason %))
+                                                   (swap! da update :legacy-wallclock-read-auth (fnil inc 0))))
+                              :record-nonce-diag-fn #(update %1 (get-in %2 [:diagnose :reason] :http-read-nonce-replayed) (fnil inc 0))})
                   kb-read-acl (when (:ok? read-auth)
                                 (core-infra/evaluate-blob-read-acl
                                  {:cid req-cid :matching-ptrs matching-ptrs :requested-subnet q-subnet
@@ -2308,15 +2127,7 @@
                   (if-not ptr
                     (send-http-json! exchange 400 {"ok" false "error" "invalid-pointer"})
                     (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
-                              (infra/resolve-cid-blob! target-rt (:pointer/target ptr) now-ms)
-                              (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
-                                (let [inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                                      sid (or (:subnet-id inst) (:pointer/subnet ptr))
-                                      prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                                   (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
-                                      prev-target (:pointer/target prev-ptr)]
-                                  (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
-                                    (infra/resolve-cid-blob! target-rt prev-target now-ms)))))
+                              (hydrate-jvm-pointer-target! target-rt ptr now-ms false))
                           sub-res (infra/submit-event! target-rt
                                                        {:type :publish-pointer :pointer ptr
                                                         :sender (or (:pointer/authority ptr) (:default-sender target-rt))
@@ -2345,6 +2156,30 @@
           :else
           (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path}))))))
 
+(defn- dispatch-common-api-route!
+  "Dispatches API routes shared across HTTP (:80) and HTTPS (:443) listeners. Returns truthy if handled."
+  [exchange req path method config target-rt limiter-atom relay-atom relay-waiters-atom]
+  (cond
+    (str/starts-with? path "/relay/v1/")
+    (do (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config target-rt limiter-atom) true)
+
+    (str/starts-with? path "/artifact/v1/")
+    (do (handle-artifact-endpoint exchange req config target-rt) true)
+
+    (str/starts-with? path "/faucet/v1/")
+    (do (handle-faucet-endpoint exchange req (or (:faucet-atom config) default-faucet-atom) config target-rt limiter-atom) true)
+
+    (str/starts-with? path "/directory/v1/")
+    (do (handle-directory-endpoint exchange req config target-rt) true)
+
+    (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
+    (do (send-response exchange {:response/status 200
+                                 :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+                                 :response/body (when-not (= method :HEAD) "ok\n")})
+        true)
+
+    :else false))
+
 (defn- make-port-80-handler
   [config subnet-runtime https-port limiter-atom relay-atom relay-waiters-atom]
   (reify HttpHandler
@@ -2353,114 +2188,67 @@
             path (get-in req [:request/uri :path])
             method (:request/method req)
             now-ms (System/currentTimeMillis)]
-        (cond
-          (str/starts-with? path "/relay/v1/")
-          (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config subnet-runtime limiter-atom)
+        (when-not (dispatch-common-api-route! exchange req path method config subnet-runtime limiter-atom relay-atom relay-waiters-atom)
+          (cond
+            (and (or (= method :GET) (= method :HEAD))
+                 (str/starts-with? path "/.well-known/acme-challenge/"))
+            (if-let [key-auth (lookup-acme-http01-key-auth subnet-runtime (subs path (count "/.well-known/acme-challenge/")) now-ms)]
+              (send-response exchange {:response/status 200
+                                       :response/headers {"Content-Type" "application/octet-stream"}
+                                       :response/body (when-not (= method :HEAD) key-auth)})
+              (send-response exchange (plain-text-response 404)))
 
-          (str/starts-with? path "/artifact/v1/")
-          (handle-artifact-endpoint exchange req config subnet-runtime)
+            (and (or (= method :GET) (= method :HEAD))
+                 (= path "/statusz")
+                 (#{"127.0.0.1" "::1" "0:0:0:0:0:0:0:1"} (:request/remote-ip req)))
+            (let [st (when subnet-runtime (infra/runtime-status subnet-runtime))
+                  month-key (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))
+                  egress (get-in @limiter-atom [:egress-by-month month-key] 0)
+                  rt-jvm (Runtime/getRuntime)
+                  heap-used (- (.totalMemory rt-jvm) (.freeMemory rt-jvm))
+                  direct-pool (try (first (filter #(= "direct" (.getName ^BufferPoolMXBean %))
+                                                  (ManagementFactory/getPlatformMXBeans BufferPoolMXBean)))
+                                   (catch Exception _ nil))
+                  direct-bytes (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0)
+                  direct-count (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0)
+                  meter-atom (or (:storage-metering-atom config) (:storage-metering-atom subnet-runtime) default-storage-metering-atom)
+                  voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
+                  m-sum (transport-rpc/storage-metering-status-summary
+                         @meter-atom (transport-rpc/resolve-storage-metering-policy config) @voucher-atom)
+                  accept-hdr (str/lower-case (str (or (first (get (:request/headers req) :header/accept)) "")))
+                  q-str (str (or (get-in req [:request/uri :query]) ""))
+                  wants-json? (or (str/includes? accept-hdr "application/json") (str/includes? q-str "format=json"))]
+              (if wants-json?
+                (let [payload (status-core/merge-full-node-statusz-contract
+                               {"role" (name (or (:role st) :standalone)) "leader" (str (or (:leader-id st) :none))
+                                "term" (long (or (:term st) 0)) "epoch" (or (:epoch st) 0)
+                                "healthy" (count (or (:healthy-nodes st) #{})) "egress_bytes" (long egress)
+                                "jvm_heap_used" (long heap-used) "jvm_direct_buf_bytes" (long direct-bytes)
+                                "jvm_direct_buf_count" (long direct-count)}
+                               {:storage-rpc-metering m-sum})]
+                  (send-response exchange {:response/status 200
+                                           :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                           :response/body (when-not (= method :HEAD) (json/write-str payload))}))
+                (let [body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d\n"
+                                   (name (or (:role st) :standalone)) (str (or (:leader-id st) :none))
+                                   (str (or (:term st) 0)) (str (or (:epoch st) :none))
+                                   (count (or (:healthy-nodes st) #{})) (long egress)
+                                   (long heap-used) (long direct-bytes) (long direct-count)
+                                   (:mode m-sum) (long (:total_requests m-sum)) (long (:would_charge_count m-sum))
+                                   (long (:charged_count m-sum)) (long (:rejected_unpaid_count m-sum))
+                                   (long (:dedupe_hits m-sum)) (long (:dedupe_entries m-sum)) (long (:total_ech_metered m-sum)))]
+                  (send-response exchange {:response/status 200
+                                           :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+                                           :response/body (when-not (= method :HEAD) body)}))))
 
-          (str/starts-with? path "/faucet/v1/")
-          (let [f-atom (or (:faucet-atom config) default-faucet-atom)]
-            (handle-faucet-endpoint exchange req f-atom config subnet-runtime limiter-atom))
-
-          (str/starts-with? path "/directory/v1/")
-          (handle-directory-endpoint exchange req config subnet-runtime)
-
-          (and (or (= method :GET) (= method :HEAD))
-               (str/starts-with? path "/.well-known/acme-challenge/"))
-          (let [token (subs path (count "/.well-known/acme-challenge/"))
-                key-auth (lookup-acme-http01-key-auth subnet-runtime token now-ms)]
-            (if key-auth
-              (send-response exchange
-                             {:response/status 200
-                              :response/headers {"Content-Type" "application/octet-stream"}
-                              :response/body (if (= method :HEAD) nil key-auth)})
-              (send-response exchange
-                             {:response/status 404
-                              :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                              :response/body "Not Found\n"})))
-
-          (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
-          (send-response exchange
-                         {:response/status 200
-                          :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                          :response/body (if (= method :HEAD) nil "ok\n")})
-
-          (and (or (= method :GET) (= method :HEAD))
-               (= path "/statusz")
-               (#{"127.0.0.1" "::1" "0:0:0:0:0:0:0:1"} (:request/remote-ip req)))
-          (let [st (when subnet-runtime (infra/runtime-status subnet-runtime))
-                sdf (SimpleDateFormat. "yyyy-MM")
-                month-key (.format sdf (Date. now-ms))
-                egress (get-in @limiter-atom [:egress-by-month month-key] 0)
-                rt-jvm (Runtime/getRuntime)
-                heap-used (- (.totalMemory rt-jvm) (.freeMemory rt-jvm))
-                direct-pool (try
-                              (first (filter #(= "direct" (.getName ^BufferPoolMXBean %))
-                                             (ManagementFactory/getPlatformMXBeans BufferPoolMXBean)))
-                              (catch Exception _ nil))
-                direct-bytes (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0)
-                direct-count (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0)
-                meter-atom (or (:storage-metering-atom config)
-                               (:storage-metering-atom subnet-runtime)
-                               default-storage-metering-atom)
-                voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
-                meter-policy (transport-rpc/resolve-storage-metering-policy config)
-                m-sum (transport-rpc/storage-metering-status-summary @meter-atom meter-policy @voucher-atom)
-                accept-hdr (str/lower-case (str (or (first (get (:request/headers req) :header/accept)) "")))
-                q-str (str (or (get-in req [:request/uri :query]) ""))
-                wants-json? (or (str/includes? accept-hdr "application/json")
-                                (str/includes? q-str "format=json"))]
-            (if wants-json?
-              (let [payload (status-core/merge-full-node-statusz-contract
-                             {"role" (name (or (:role st) :standalone))
-                              "leader" (str (or (:leader-id st) :none))
-                              "term" (long (or (:term st) 0))
-                              "epoch" (or (:epoch st) 0)
-                              "healthy" (count (or (:healthy-nodes st) #{}))
-                              "egress_bytes" (long egress)
-                              "jvm_heap_used" (long heap-used)
-                              "jvm_direct_buf_bytes" (long direct-bytes)
-                              "jvm_direct_buf_count" (long direct-count)}
-                             {:storage-rpc-metering m-sum})]
-                (send-response exchange
-                               {:response/status 200
-                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                :response/body (if (= method :HEAD) nil (json/write-str payload))}))
-              (let [body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d\n"
-                                 (name (or (:role st) :standalone))
-                                 (str (or (:leader-id st) :none))
-                                 (str (or (:term st) 0))
-                                 (str (or (:epoch st) :none))
-                                 (count (or (:healthy-nodes st) #{}))
-                                 (long egress)
-                                 (long heap-used)
-                                 (long direct-bytes)
-                                 (long direct-count)
-                                 (:mode m-sum)
-                                 (long (:total_requests m-sum))
-                                 (long (:would_charge_count m-sum))
-                                 (long (:charged_count m-sum))
-                                 (long (:rejected_unpaid_count m-sum))
-                                 (long (:dedupe_hits m-sum))
-                                 (long (:dedupe_entries m-sum))
-                                 (long (:total_ech_metered m-sum)))]
-                (send-response exchange
-                               {:response/status 200
-                                :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                                :response/body (if (= method :HEAD) nil body)}))))
-
-          :else
-          (let [host (get-in req [:request/uri :host] "localhost")
-                port-suffix (if (and https-port (not= https-port 443)) (str ":" https-port) "")
-                query (get-in req [:request/uri :query])
-                q-suffix (if (seq query) (str "?" query) "")
-                loc (str "https://" host port-suffix path q-suffix)]
-            (send-response exchange
-                           {:response/status 308
-                            :response/headers {"Location" loc "Connection" "close"}
-                            :response/body nil})))))))
+            :else
+            (let [host (get-in req [:request/uri :host] "localhost")
+                  port-suffix (if (and https-port (not= https-port 443)) (str ":" https-port) "")
+                  query (get-in req [:request/uri :query])
+                  loc (str "https://" host port-suffix path (if (seq query) (str "?" query) ""))]
+              (send-response exchange {:response/status 308
+                                       :response/headers {"Location" loc "Connection" "close"}
+                                       :response/body nil}))))))))
 
 (defn- make-port-443-handler
   [config shell-atom default-runtime limiter-atom forwarded-ips-atom relay-atom relay-waiters-atom]
@@ -2470,62 +2258,35 @@
         (let [req (exchange->request exchange forwarded-ips-atom)
               path (get-in req [:request/uri :path])
               method (:request/method req)
-              host (get-in req [:request/uri :host])
-              target-rt (or (get host-subnets host) default-runtime)
-              remote-ip (:request/remote-ip req)
-              subnet-key (dns-proto/ip->subnet-key remote-ip)
+              target-rt (or (get host-subnets (get-in req [:request/uri :host])) default-runtime)
+              subnet-key (dns-proto/ip->subnet-key (:request/remote-ip req))
               now-ms (System/currentTimeMillis)]
-          (cond
-            (str/starts-with? path "/relay/v1/")
-            (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config target-rt limiter-atom)
-
-            (str/starts-with? path "/artifact/v1/")
-            (handle-artifact-endpoint exchange req config target-rt)
-
-            (str/starts-with? path "/faucet/v1/")
-            (let [f-atom (or (:faucet-atom config) default-faucet-atom)]
-              (handle-faucet-endpoint exchange req f-atom config target-rt limiter-atom))
-
-            (str/starts-with? path "/directory/v1/")
-            (handle-directory-endpoint exchange req config target-rt)
-
-            (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
-            (send-response exchange
-                           {:response/status 200
-                            :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                            :response/body (if (= method :HEAD) nil "ok\n")})
-
-            :else
+          (when-not (dispatch-common-api-route! exchange req path method config target-rt limiter-atom relay-atom relay-waiters-atom)
             (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
               (if-not (:allowed? rl-res)
                 (let [retry-s (max 1 (long (Math/ceil (/ (long (:retry-after-ms rl-res 1000)) 1000.0))))]
                   (infra/apply-shell-event! shell-atom {:type :drop :reason :https-rate-limited :detail subnet-key})
-                  (send-response exchange
-                                 {:response/status 429
-                                  :response/headers {"Retry-After" (str retry-s)
-                                                     "Content-Type" "text/plain; charset=utf-8"}
-                                  :response/body "Too Many Requests\n"}))
+                  (send-response exchange {:response/status 429
+                                           :response/headers {"Retry-After" (str retry-s) "Content-Type" "text/plain; charset=utf-8"}
+                                           :response/body "Too Many Requests\n"}))
                 (let [resp (-> (serve-subnet-request config shell-atom target-rt req now-ms)
                                (update :response/headers assoc
                                        "Strict-Transport-Security" "max-age=31536000; includeSubDomains"))
                       body (:response/body resp)
-                      body-len (cond
-                                 (bytes? body) (alength ^bytes body)
-                                 (string? body) (alength (.getBytes ^String body StandardCharsets/UTF_8))
-                                 (map? body) (long (or (:length body) 0))
-                                 (instance? File body) (.length ^File body)
-                                 :else 0)]
+                      body-len (cond (bytes? body) (alength ^bytes body)
+                                     (string? body) (alength (.getBytes ^String body StandardCharsets/UTF_8))
+                                     (map? body) (long (or (:length body) 0))
+                                     (instance? File body) (.length ^File body)
+                                     :else 0)]
                   (if (pos? body-len)
                     (let [month-key (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))
                           eg-res (swap-state-result! limiter-atom #(dns-proto/record-egress % body-len month-key))]
                       (if-not (:allowed? eg-res)
                         (do
                           (infra/apply-shell-event! shell-atom {:type :drop :reason :monthly-egress-exceeded})
-                          (send-response exchange
-                                         {:response/status 429
-                                          :response/headers {"Retry-After" "3600"
-                                                             "Content-Type" "text/plain; charset=utf-8"}
-                                          :response/body "Monthly egress limit exceeded\n"}))
+                          (send-response exchange {:response/status 429
+                                                   :response/headers {"Retry-After" "3600" "Content-Type" "text/plain; charset=utf-8"}
+                                                   :response/body "Monthly egress limit exceeded\n"}))
                         (send-response exchange resp)))
                     (send-response exchange resp)))))))))))
 
