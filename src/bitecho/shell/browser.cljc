@@ -12,6 +12,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
+            #?(:cljs [bitecho.core.mesh :as core-mesh])
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
@@ -2267,7 +2268,7 @@
     (reset! conn-atom new-conn)
     #?(:cljs
        (let [dc (:channel new-conn)
-             wire-bytes (fressian/encode-wire env)]
+             wire-bytes (core-mesh/encode-agent-envelope-wire env)]
          (if (and dc (= (.-readyState dc) "open"))
            (try
              (.send dc wire-bytes)

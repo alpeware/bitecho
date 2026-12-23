@@ -11,6 +11,7 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
             [bitecho.core.wave-c :as wave-c]
@@ -1775,7 +1776,7 @@
         dual-relay? (boolean (and (:p2p-broadcast? env)
                                   (string? relay-url)
                                   (not (str/blank? relay-url))))
-        wire-bytes (fressian/encode-wire env)
+        wire-bytes (core-mesh/encode-agent-envelope-wire env)
         open-dcs (filter (fn [[nid dc]]
                            (let [pid (if (or (keyword? nid) (symbol? nid)) (name nid) (str nid))
                                  p-phase (get-in mesh-peers [pid :phase])]
@@ -1848,7 +1849,7 @@
                                       (let [dc (:channel entry)]
                                         (when (and dc (= (.-readyState dc) "open")) dc)))
                                     p2p-chans))
-          wire-bytes (fressian/encode-wire env)
+          wire-bytes (core-mesh/encode-agent-envelope-wire env)
           p2p-sent (reduce
                     (fn [acc dc]
                       (try
@@ -1877,7 +1878,7 @@
           entry (get-in @node-atom [:p2p-channels peer-pk])
           dc (:channel entry)]
       (if (and dc (= (.-readyState dc) "open"))
-        (let [wire-bytes (fressian/encode-wire env)
+        (let [wire-bytes (core-mesh/encode-agent-envelope-wire env)
               p2p-ok? (try
                         (.send dc wire-bytes)
                         true
@@ -2059,7 +2060,7 @@
                             (let [local-pub (get-in @node-atom [:light-state :pubkey])
                                   local-priv (get-in @node-atom [:keypair :private-key])
                                   bind-env (build-p2p-link-bind-envelope local-pub local-priv sid)
-                                  wire-bytes (fressian/encode-wire bind-env)]
+                                  wire-bytes (core-mesh/encode-agent-envelope-wire bind-env)]
                               (try (.send channel wire-bytes) (catch :default _ nil)))
                             (apply-p2p-liveness-event! node-atom {:type :p2p-open
                                                                   :peer-pk peer-pk
@@ -2171,7 +2172,7 @@
                     (long (or timeout-ms 4000)))]
            (swap! browser-runtime-atom assoc-in [:pending-wire-rpcs :pending req-id] {:resolve resolve :timer tid :peer-id peer-id})
            (try
-             (.send dc (fressian/encode-wire signed-env))
+             (.send dc (core-mesh/encode-agent-envelope-wire signed-env))
              (catch :default e
                (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                (try (js/clearTimeout tid) (catch :default _ nil))
@@ -2518,7 +2519,7 @@
       (when (and pubkey privkey)
         (let [nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))
               q-env (hub-sync/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
-          (try (.send dc (fressian/encode-wire q-env)) (catch :default _ nil)))))))
+          (try (.send dc (core-mesh/encode-agent-envelope-wire q-env)) (catch :default _ nil)))))))
 
 (defn- default-relay-origin
   []
@@ -2643,7 +2644,7 @@
                                                privkey)]
       (swap! node-atom assoc :light-state (:state reg-res))
       (doseq [env (:net-envelopes reg-res)]
-        (try (.send dc (fressian/encode-wire env)) (catch :default _ nil)))))
+        (try (.send dc (core-mesh/encode-agent-envelope-wire env)) (catch :default _ nil)))))
   ;; Fast-path 4-of-6 HTTPS/wire chain-state quorum sync (BIP-007 / FOLLOWUP-BROWSER-WEBRTC-RPC-TIMEOUT-FALLBACK):
   ;; Trigger on infra aggregator open (ns1..ns3) rather than standalone validator node1 so wire :chain-state
   ;; hits a peer hosting snapshot aggregation (while send-chain-state-query! below still queries every peer).
