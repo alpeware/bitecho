@@ -173,10 +173,35 @@
   [payload]
   (fressian/encode-wire payload))
 
+(defn thaw-payload-detailed
+  "Wave 31B (Risk 10): Bounded Fressian wire decode returning `{:ok? true :value v}` or
+   `{:ok? false :error err-kw :diagnose {...}}` so light/browser ingress counts bounds
+   violations (`:wire-bounds-exceeded`) and never drops frames silently."
+  ([payload-bytes] (thaw-payload-detailed payload-bytes nil))
+  ([payload-bytes opts]
+   (if-not (bytes? payload-bytes)
+     {:ok? false
+      :error :wire-malformed
+      :diagnose {:effect :diagnose :type :diagnose :reason :wire-malformed}}
+     (let [res (try (fressian/decode-wire-bounded payload-bytes (merge {:allow-backrefs? true} opts))
+                    (catch #?(:clj Exception :cljs :default) e
+                      {:ok? false :error :wire-malformed :detail (str e)}))]
+       (if (:ok? res)
+         res
+         (let [err (or (:error res) :wire-malformed)]
+           {:ok? false
+            :error err
+            :diagnose {:effect :diagnose :type :diagnose :reason err}}))))))
+
 (defn thaw-payload
-  "Decodes a wire payload using Fressian wire codec (`decode-wire`)."
+  "Decodes a wire payload using bounded Fressian wire codec (`decode-wire-bounded`, Wave 31B Risk 10).
+   Throws `ex-info` with `:error` and `:diagnose` on bounds violation or malformed wire bytes."
   [payload-bytes]
-  (fressian/decode-wire payload-bytes))
+  (let [res (thaw-payload-detailed payload-bytes)]
+    (if (:ok? res)
+      (:value res)
+      (throw (ex-info (str "thaw-payload failed: " (name (or (:error res) :wire-malformed)))
+                      {:error (:error res) :diagnose (:diagnose res)})))))
 
 (defn sync-read-index-pointer
   "Incrementally updates `:read-index` with a verified pointer or rehydrates if stale."

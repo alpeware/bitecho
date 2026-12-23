@@ -296,8 +296,10 @@
                   (get (status-core/render-status st-loaded {:runtime :nodejs}) "security_flags")]]
         (is (false? (get sf "env2_read")))
         (is (true? (get sf "env2_emit")))
-        (is (true? (get sf "env2_pin_enforce")))
-        (is (true? (get sf "env2_pin_persist")))))))
+        ;; Wave 31B (Risk 3 / Rule 6): unwired pin flags never echo true as no-op security controls
+        (is (false? (get sf "env2_pin_enforce")))
+        (is (false? (get sf "env2_pin_persist")))
+        (is (= "unwired-disabled" (get sf "env2_pin_status")))))))
 
 (defspec ^{:doc "Phase 4 Invariant: hydrate-startup-state refreshes stale persisted classical-only :crypto-suites to sealed/default-crypto-suites."}
   prop-hydrate-refreshes-stale-persisted-crypto-suites 20

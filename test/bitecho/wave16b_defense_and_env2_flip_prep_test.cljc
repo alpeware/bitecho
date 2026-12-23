@@ -133,15 +133,15 @@
                                       (some? ptr-emit) ptr-emit
                                       :else false)
                       pin-requested? (or (true? ptr-pin-enf) (true? ptr-pin-per))]
-                  (if (and pin-requested? (not expected-emit))
-                    ;; Fail-closed: cannot enable pin-enforce or pin-persist while emit is OFF
+                  (if pin-requested?
+                    ;; Wave 31B (Risk 3 / Rule 6): fail closed whenever unwired pin flags are requested
                     (and (false? (:ok? eff))
-                         (= :envelope-v2-pin-requires-emit (:error eff)))
+                         (= :envelope-v2-pinning-not-yet-wired (:error eff)))
                     (and (true? (:ok? eff))
                          (= true (:envelope-v2-read? eff))
                          (= expected-emit (:envelope-v2-emit? eff))
-                         (= (boolean ptr-pin-enf) (:envelope-v2-pin-enforce? eff))
-                         (= (boolean ptr-pin-per) (:envelope-v2-pin-persist? eff)))))))
+                         (false? (:envelope-v2-pin-enforce? eff))
+                         (false? (:envelope-v2-pin-persist? eff)))))))
 
 (deftest envelope-v2-policy-rejects-malformed-config-overrides-test
   (testing "Malformed non-boolean config-pointer overrides fail closed and default holds remain OFF"

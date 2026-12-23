@@ -265,7 +265,7 @@
            require-pqc-identity? enforce-deploy-quorum? deploy-channel
            deploy-grace-until-epoch max-config-seq-floor-jump
            revoked-deploy-authorities min-config-seq-floor current-epoch-fn
-           on-event stop-node-fn! mesh-connected-fn mesh-chunk-fetch-fn]}]
+           on-event on-verified-pointer stop-node-fn! mesh-connected-fn mesh-chunk-fetch-fn]}]
   (when (and (string? pointer-url) (not (str/blank? pointer-url)))
     (let [jar-path (current-jar-path)
           cur-cid (file-sha256-hex jar-path)
@@ -328,12 +328,18 @@
                       (let [txt (String. ^bytes (:bytes res) StandardCharsets/UTF_8)
                             ptr (try (edn/read-string txt) (catch Exception _ nil))]
                         (if (map? ptr)
-                          (dispatch! (cond-> {:type :pointer-seen
-                                              :pointer ptr
-                                              :pointer-url pointer-url
-                                              :mesh-connected? (boolean (and mesh-connected-fn (mesh-connected-fn)))
-                                              :generation gen}
-                                       (integer? (read-epoch)) (assoc :epoch (read-epoch))))
+                          (do
+                            (when (and (fn? on-verified-pointer)
+                                       (:ok? (deploy/verify-config-pointer
+                                              {:trusted-deploy-authorities eff-trusted}
+                                              ptr {:check-seq? false})))
+                              (try (on-verified-pointer ptr) (catch Exception _ nil)))
+                            (dispatch! (cond-> {:type :pointer-seen
+                                                :pointer ptr
+                                                :pointer-url pointer-url
+                                                :mesh-connected? (boolean (and mesh-connected-fn (mesh-connected-fn)))
+                                                :generation gen}
+                                         (integer? (read-epoch)) (assoc :epoch (read-epoch)))))
                           (emit! {"event" "auto-update-diagnose" "reason" "malformed-pointer-edn"})))
                       (emit! {"event" "auto-update-diagnose" "reason" "fetch-pointer-failed" "error" (:error res)})))
 

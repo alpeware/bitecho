@@ -6,6 +6,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
@@ -190,6 +191,71 @@
     (fressian/strip-untrusted-crypto-tags raw-payload-or-event)
 
     :else nil))
+
+(defn- wire-bounds-error?
+  [err-kw]
+  (let [nm (when (keyword? err-kw) (name err-kw))]
+    (boolean
+     (or (contains? #{:wire-size-exceeded :wire-bounds-exceeded :wire-depth-exceeded
+                      :wire-nodes-exceeded :wire-collection-len-exceeded} err-kw)
+         (and nm (str/starts-with? nm "wire-max-"))))))
+
+(defn- env2-candidate-map?
+  [m]
+  (boolean (and (map? m)
+                (= 2 (:v m))
+                (or (contains? m :proof) (contains? m :sig) (contains? m :body)))))
+
+(defn unwrap-wire-message-detailed
+  "Wave 31B (Risks 5a & 10): Bounded v1/v2 wire unwrapper returning
+   `{:ok? true :msg m :wire-version (:v1|:v2) :peer-id <str-or-nil>}` or
+   `{:ok? false :error err-kw :wire-version (:v1|:v2) :diagnose {...}}`.
+   Eliminates silent drops on light-node and browser ingress."
+  ([raw-payload-or-event] (unwrap-wire-message-detailed raw-payload-or-event nil))
+  ([raw-payload-or-event unwrap-opts]
+   (let [eff-opts (merge {:envelope-v2-read? true} (when (map? unwrap-opts) unwrap-opts))
+         verify-v2 (fn [candidate raw-orig]
+                     (let [u (try (core-mesh/unwrap-authenticated-agent-event (or raw-orig candidate) eff-opts)
+                                  (catch #?(:clj Exception :cljs :default) _ nil))]
+                       (if (and (map? u) (= 2 (:envelope-version u)))
+                         {:ok? true
+                          :msg (fressian/strip-untrusted-crypto-tags u)
+                          :wire-version :v2
+                          :peer-id (:sender u)}
+                         {:ok? false
+                          :error :env2-invalid-signed-envelope
+                          :wire-version :v2
+                          :diagnose {:effect :diagnose :type :diagnose :reason :env2-invalid-signed-envelope}})))]
+     (cond
+       (bytes? raw-payload-or-event)
+       (let [thawed (hub-common/thaw-payload-detailed raw-payload-or-event)]
+         (if-not (:ok? thawed)
+           {:ok? false
+            :error (:error thawed)
+            :wire-version :v1
+            :diagnose (:diagnose thawed)}
+           (let [v (:value thawed)]
+             (if (env2-candidate-map? v)
+               (verify-v2 v raw-payload-or-event)
+               (let [m (unwrap-wire-message v)]
+                 (if (map? m)
+                   {:ok? true :msg m :wire-version :v1}
+                   {:ok? false
+                    :error :wire-ingress-decode-dropped
+                    :wire-version :v1
+                    :diagnose {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
+
+       (env2-candidate-map? raw-payload-or-event)
+       (verify-v2 raw-payload-or-event nil)
+
+       :else
+       (let [m (unwrap-wire-message raw-payload-or-event)]
+         (if (map? m)
+           {:ok? true :msg m :wire-version :v1}
+           {:ok? false
+            :error :wire-ingress-decode-dropped
+            :wire-version :v1
+            :diagnose {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Chain-State Quorum Sync Handler
@@ -851,9 +917,34 @@
                               (cond-> (or transport-opts {})
                                 (and (pos? raw-len) (nil? (:raw-bytes-len transport-opts)))
                                 (assoc :raw-bytes-len raw-len)))
-         msg (unwrap-wire-message raw-payload-or-event)]
+         unwrap-res (unwrap-wire-message-detailed
+                     raw-payload-or-event
+                     {:envelope-v2-read? (if (contains? state :envelope-v2-read?)
+                                           (boolean (:envelope-v2-read? state))
+                                           true)})
+         msg (when (:ok? unwrap-res) (:msg unwrap-res))
+         state (if (and (:ok? unwrap-res) (= :v2 (:wire-version unwrap-res)))
+                 (let [pid (:peer-id unwrap-res)
+                       norm-pid (when (and (string? pid) (not (str/blank? pid)))
+                                  (str/lower-case (str/trim pid)))]
+                   (cond-> (hub-common/bump-diag state :env2-rx-count)
+                     norm-pid (assoc-in [:env2-state :peer-caps norm-pid] {:min-v 1 :max-v 2})))
+                 state)]
      (if-not (map? msg)
-       {:state state :net-envelopes [] :stdout-events []}
+       (let [err (or (:error unwrap-res) :wire-ingress-decode-dropped)
+             wv (or (:wire-version unwrap-res) :v1)
+             new-state (cond-> state
+                         (= :v2 wv) (hub-common/bump-diag :env2-rejected-count)
+                         (= err :env2-forbidden-wire-backref) (hub-common/bump-diag :env2-forbidden-wire-backref)
+                         (wire-bounds-error? err) (hub-common/bump-diag :wire-bounds-exceeded)
+                         (and (not= :v2 wv) (not (wire-bounds-error? err)))
+                         (hub-common/bump-diag :wire-ingress-decode-dropped))
+             diag-event {"event" "wire-ingress-dropped"
+                         "reason" (name err)
+                         "wire_version" (name wv)}]
+         {:state new-state
+          :net-envelopes []
+          :stdout-events [diag-event]})
        (let [v-chk (check-ver-fn msg)]
          (if-not (:ok? v-chk)
            (let [unsupported-ver (:version v-chk)

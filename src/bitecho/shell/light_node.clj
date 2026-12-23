@@ -3569,6 +3569,8 @@
                                           :state-dir state-dir
                                           :current-epoch-fn (fn [] (:finalized-epoch @state-atom))
                                           :on-event event-out
+                                          :on-verified-pointer (fn [ptr]
+                                                                 (ln-shared/apply-config-pointer-env2-override! state-atom ptr))
                                           :stop-node-fn! (fn [] (try (save-light-state! state-file @state-atom) (catch Exception _ nil)))}
                                    (contains? opts :trusted-deploy-authorities)
                                    (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
