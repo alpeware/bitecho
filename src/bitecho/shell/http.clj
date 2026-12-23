@@ -463,9 +463,7 @@
         (do (.sendResponseHeaders exchange status -1)
             (.close exchange))))))
 
-(defn- compressible-content-type?
-  [ct]
-  (core-infra/compressible-content-type? ct))
+(def ^:private compressible-content-type? core-infra/compressible-content-type?)
 
 (defn- gzip-bytes
   [^bytes bs]
@@ -524,71 +522,10 @@
            :response/headers hdrs-with-vary
            :response/body (when (not= method :HEAD) raw-body)})))))
 
-(defn- parse-byte-range
-  [range-header ^long total-size]
-  (when (and range-header (str/starts-with? range-header "bytes="))
-    (let [spec (subs range-header 6)]
-      (cond
-        (re-matches #"^(\d+)-(\d+)$" spec)
-        (let [[_ s e] (re-matches #"^(\d+)-(\d+)$" spec)
-              start (Long/parseLong s)
-              end (Long/parseLong e)]
-          (when (and (<= start end) (< start total-size))
-            [start (min end (dec total-size))]))
-
-        (re-matches #"^(\d+)-$" spec)
-        (let [[_ s] (re-matches #"^(\d+)-$" spec)
-              start (Long/parseLong s)]
-          (when (< start total-size)
-            [start (dec total-size)]))
-
-        (re-matches #"^-(\d+)$" spec)
-        (let [[_ suf] (re-matches #"^-(\d+)$" spec)
-              slen (Long/parseLong suf)]
-          (when (pos? slen)
-            [(max 0 (- total-size slen)) (dec total-size)]))))))
-
-(def extension->media-type
-  "Canonical ordered extension-to-MIME-type table (`R2` & `M2a-3`).
-   Both `content-type-for-file` and `default-extension-media-types` are derived from this table."
-  [[".tar.gz" "application/gzip"]
-   [".tgz" "application/gzip"]
-   [".md" "text/markdown; charset=utf-8"]
-   [".js" "application/javascript; charset=utf-8"]
-   [".mjs" "application/javascript; charset=utf-8"]
-   [".cjs" "application/javascript; charset=utf-8"]
-   [".html" "text/html; charset=utf-8"]
-   [".htm" "text/html; charset=utf-8"]
-   [".css" "text/css; charset=utf-8"]
-   [".json" "application/json; charset=utf-8"]
-   [".xml" "application/xml; charset=utf-8"]
-   [".pom" "application/xml; charset=utf-8"]
-   [".clj" "text/plain; charset=utf-8"]
-   [".cljc" "text/plain; charset=utf-8"]
-   [".cljs" "text/plain; charset=utf-8"]
-   [".edn" "text/plain; charset=utf-8"]
-   [".txt" "text/plain; charset=utf-8"]
-   [".sha1" "text/plain; charset=utf-8"]
-   [".sha256" "text/plain; charset=utf-8"]
-   [".sri" "text/plain; charset=utf-8"]
-   [".sh" "text/x-shellscript; charset=utf-8"]
-   [".jar" "application/java-archive"]])
-
-(def default-extension-media-types
-  "Complete set of default extension-derived MIME types returned by `content-type-for-file`."
-  (conj (set (map second extension->media-type))
-        "application/octet-stream"))
-
-(defn content-type-for-file
-  "Resolves the default extension-based MIME type for `name-str` from `extension->media-type`."
-  [name-str]
-  (let [l (str/lower-case (or name-str ""))]
-    (if (= l "head")
-      "text/plain; charset=utf-8"
-      (or (some (fn [[ext mt]]
-                  (when (str/ends-with? l ext) mt))
-                extension->media-type)
-          "application/octet-stream"))))
+(def ^:private parse-byte-range core-infra/parse-byte-range)
+(def extension->media-type "Alias for `core-infra/extension->media-type`." core-infra/extension->media-type)
+(def default-extension-media-types "Alias for `core-infra/default-extension-media-types`." core-infra/default-extension-media-types)
+(def content-type-for-file "Alias for `core-infra/content-type-for-file`." core-infra/content-type-for-file)
 
 (defn- sha256-file-hex
   [^File f]
@@ -649,15 +586,7 @@
     (catch Exception _
       {:ok? false :error :not-found})))
 
-(defn- sanitize-web-subpath
-  [raw-path]
-  (when-not (str/includes? (or raw-path "") "\u0000")
-    (let [decoded (try (java.net.URLDecoder/decode (or raw-path "/") StandardCharsets/UTF_8)
-                       (catch Exception _ nil))]
-      (when (and decoded (not (str/includes? decoded "\u0000")))
-        (let [segs (remove str/blank? (str/split decoded #"[/\\]"))]
-          (when-not (some #(or (= % "..") (and (str/starts-with? % ".") (not= % "."))) segs)
-            (str/join "/" segs)))))))
+(def ^:private sanitize-web-subpath core-infra/sanitize-web-subpath)
 
 (defn- resolve-web-blob!
   [config rt req-path now-ms]
@@ -1226,17 +1155,7 @@
 ;; 6. HTTP Gateway Relay Handlers (/relay/v1/*)
 ;; =============================================================================
 
-(defn- parse-query-params
-  [^String raw-query]
-  (if (str/blank? raw-query)
-    {}
-    (into {}
-          (keep (fn [pair]
-                  (let [[k v] (str/split pair #"=" 2)]
-                    (when (and k (seq k))
-                      [(str/lower-case (java.net.URLDecoder/decode k StandardCharsets/UTF_8))
-                       (if v (java.net.URLDecoder/decode v StandardCharsets/UTF_8) "")]))))
-          (str/split raw-query #"&"))))
+(def ^:private parse-query-params core-infra/parse-query-params)
 
 (defn- read-body-bounded
   "Reads from InputStream up to `(inc max-bytes)`.
@@ -3419,41 +3338,7 @@
     (.submit vthread-executor ^Runnable (fn [] (pipe-stream! client-in backend-out backend-sock client-sock cleanup)))
     (.submit vthread-executor ^Runnable (fn [] (pipe-stream! backend-in client-out client-sock backend-sock cleanup)))))
 
-(defn- resolve-connect-backend
-  "Purely resolves an `HTTP CONNECT` request (`{:host <lowercase-host> :port <int>}`) against
-   `connect-targets` (set/vector of `\"host:port\"` strings or map of `{\"host:port\" {:host ... :port ...}}`),
-   optional `connect-routes` map, and `ingress-target`.
-   When an allowlisted external ingress hostname (e.g. `nexus.ingress.bitecho.org:443` or
-   `<bech32m>.ingress.bitecho.org:443`) is requested and `ingress-target` is present, routes directly
-   to `ingress-target` (the local RFC 4571 DTLS-over-TCP listener) instead of looping back to `:443`."
-  [conn-req connect-targets connect-routes ingress-target]
-  (let [h (str/lower-case (str (:host conn-req)))
-        p (int (:port conn-req))
-        target-key (str h ":" p)
-        routes-map (into {}
-                         (concat
-                          (when (map? connect-targets)
-                            (for [[k v] connect-targets]
-                              [(str/lower-case (str k)) v]))
-                          (when (map? connect-routes)
-                            (for [[k v] connect-routes]
-                              [(str/lower-case (str k)) v]))))
-        allowed-keys (if (map? connect-targets)
-                       (set (keys routes-map))
-                       (into (set (keys routes-map))
-                             (map #(str/lower-case (str %)) (or connect-targets #{}))))
-        wildcard-ingress? (some #(and (str/starts-with? % "*.")
-                                      (str/ends-with? target-key (subs % 1)))
-                                allowed-keys)
-        allowed? (or (contains? allowed-keys target-key)
-                     (boolean wildcard-ingress?))]
-    (when allowed?
-      (or (get routes-map target-key)
-          (if (and (map? ingress-target)
-                   (or (not (contains? #{"127.0.0.1" "localhost" "::1"} h))
-                       (= p 443)))
-            ingress-target
-            {:host h :port p})))))
+(def ^:private resolve-connect-backend core-infra/resolve-connect-backend)
 
 (defn- normalize-node-entries
   [m]
@@ -3935,21 +3820,13 @@
 
 (defn maybe-init-native-datalog-service-gateway!
   "BIP-057 Phase 3 (`L1`–`L3`): Opt-in native `:datalog-query` service gateway initializer.
-   - Strictly **default-OFF**: returns `nil` (zero atoms, zero disk I/O) unless
-     `:enable-datalog-service-gateway?` is explicitly `true`.
-   - When explicitly enabled, fails closed on blank `:state-dir` or missing provider signing
-     identity (`Axiom M1`/`L2`), replays `<state-dir>/rpc-receipts.wal.edn`, registers
-     `core.datalog`, and surfaces `:boot-diagnostics` (`Nexus L1`)."
+   Strictly default-OFF (`nil` unless `:enable-datalog-service-gateway?` is `true`)."
   [cfg ident]
-  (when-let [{:keys [policy state-dir prov-sk gw-st]}
-             (server-shared/validate-and-init-native-datalog-gateway
-              {:cfg cfg
-               :ident ident
-               :default-state-dir "data/infra"
-               :load-wal-lines-fn load-service-gateway-wal-lines!
-               :now-ms (System/currentTimeMillis)})]
-    {:service-gateway-atom (atom gw-st)
-     :service-gateway-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
-     :service-gateway-wal-fn (fn [effects] (append-service-gateway-wal-effects! state-dir effects))
-     :boot-diagnostics (:boot-diagnostics gw-st)
-     :policy policy}))
+  (server-shared/maybe-init-native-datalog-service-gateway!
+   {:cfg cfg
+    :ident ident
+    :default-state-dir "data/infra"
+    :load-wal-lines-fn load-service-gateway-wal-lines!
+    :make-atom-fn atom
+    :append-wal-fn append-service-gateway-wal-effects!
+    :now-ms (System/currentTimeMillis)}))

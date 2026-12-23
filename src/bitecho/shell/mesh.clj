@@ -255,27 +255,18 @@
   ([effects]
    (execute-mesh-conn-effects! effects nil))
   ([effects opts]
-   (doseq [eff effects]
-     (case (:effect eff)
-       :close-node
-       (when-let [n (:node eff)]
-         (when (and (map? n)
-                    (instance? clojure.lang.IAtom (:loop-future n))
-                    (nil? @(:loop-future n))
-                    (instance? clojure.lang.IAtom (:selector n)))
-           (reset! (:selector n) nil))
-         (try (api/close! n) (catch Exception _ nil)))
-
-       (:diagnose :ignore-stale)
-       (do
-         (when-let [dfn (:diagnose-fn opts)]
-           (when (fn? dfn)
-             (try (dfn eff) (catch Exception _ nil))))
-         (when-let [datom (:diagnostics-atom opts)]
-           (when (instance? clojure.lang.IAtom datom)
-             (swap! datom (fn [curr] (vec (take-last 64 (conj (vec curr) eff))))))))
-
-       nil))))
+   (server-shared/execute-mesh-conn-effects!
+    effects
+    {:close-node! (fn [n]
+                    (when (and (map? n)
+                               (instance? clojure.lang.IAtom (:loop-future n))
+                               (nil? @(:loop-future n))
+                               (instance? clojure.lang.IAtom (:selector n)))
+                      (reset! (:selector n) nil))
+                    (api/close! n))
+     :on-diagnose! (:diagnose-fn opts)
+     :diagnostics-atom (when (instance? clojure.lang.IAtom (:diagnostics-atom opts))
+                         (:diagnostics-atom opts))})))
 
 (def prune-closed-conn-tombstones "Alias for `core-mesh/prune-closed-conn-tombstones`." core-mesh/prune-closed-conn-tombstones)
 
@@ -831,15 +822,14 @@
   "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
    chat subnets and unicast DMs) to authenticated connected WebRTC agent DataChannels."
   [agent-conns eff]
-  (when agent-conns
-    (server-shared/dispatch-relay-agent-forward!
-     agent-conns
-     (core-mesh/plan-relay-agent-forward @agent-conns eff {:skip-bridge? true})
-     {:channel-id-fn conn-channel-id
-      :send-node! api/send!
-      :record-sent! record-bounded-sent-msg-id!
-      :on-send-failed! (fn [acs pk err]
-                         (apply-mesh-conn-event! acs pk {:type :send-failed :error err}))})))
+  (server-shared/dispatch-relay-agent-forward!
+   agent-conns eff
+   {:plan? true
+    :channel-id-fn conn-channel-id
+    :send-node! api/send!
+    :record-sent! record-bounded-sent-msg-id!
+    :on-send-failed! (fn [acs pk err]
+                       (apply-mesh-conn-event! acs pk {:type :send-failed :error err}))}))
 
 (defn- start-net-out-loop!
   "Consumes net-out commands, transforms them to peer events, and delivers to targets."

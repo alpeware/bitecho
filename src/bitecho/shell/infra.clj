@@ -907,35 +907,26 @@
   ([rt cid]
    (resolve-cid-blob! rt cid (System/currentTimeMillis)))
   ([rt cid now-ms]
-   (if (or (nil? rt) (nil? (:subnet-atom rt)) (nil? cid) (str/blank? (str cid)))
-     {:ok? false :error :not-found}
-     (let [norm-cid (str/lower-case (str/trim (str cid)))
-           inst @(:subnet-atom rt)
-           sid (:subnet-id inst)
-           denied-cids (into #{}
-                             (map #(str/lower-case (str/trim (str %))))
-                             (get-in inst [:policy :subnet/denied-cids] #{}))]
-       (if (contains? denied-cids norm-cid)
-         {:ok? false :denied? true :tombstoned? false :error :denied-cid :cid norm-cid}
-         (let [r1 (server-shared/step-atom-pair!
-                   (:subnet-atom rt)
-                   (fn [cur]
-                     (let [r (data/get-blob (get-in cur [:data :blobs]) norm-cid {:subnet sid :now-ms now-ms})]
-                       [(assoc-in cur [:data :blobs] (:store r)) r])))]
-           (if (:hit? r1)
-             {:ok? true
-              :cid norm-cid
-              :blob (:blob r1)
-              :file (when (:state-dir rt) (blob-fs/blob-file (:state-dir rt) norm-cid))}
-             (do
-               (execute-subnet-effects! rt (:effects r1) {:type :get-blob :cid norm-cid})
-               (let [r2 (data/get-blob (get-in @(:subnet-atom rt) [:data :blobs]) norm-cid {:subnet sid :now-ms now-ms})]
-                 (if (:hit? r2)
-                   {:ok? true
-                    :cid norm-cid
-                    :blob (:blob r2)
-                    :file (when (:state-dir rt) (blob-fs/blob-file (:state-dir rt) norm-cid))}
-                   {:ok? false :error :missing-blob :cid norm-cid}))))))))))
+   (server-shared/resolve-cid-blob!
+    rt cid now-ms
+    {:get-hot-fn (fn [r ncid sid t]
+                   (let [res (server-shared/step-atom-pair!
+                              (:subnet-atom r)
+                              (fn [cur]
+                                (let [g (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms t})]
+                                  [(assoc-in cur [:data :blobs] (:store g)) g])))]
+                     (when-not (:hit? res)
+                       (execute-subnet-effects! r (:effects res) {:type :get-blob :cid ncid}))
+                     res))
+     :fetch-cold-fn (fn [r ncid sid t]
+                      (let [r2 (data/get-blob (get-in @(:subnet-atom r) [:data :blobs]) ncid {:subnet sid :now-ms t})]
+                        (if (:hit? r2)
+                          {:ok? true
+                           :blob (:blob r2)
+                           :file (when (:state-dir r) (blob-fs/blob-file (:state-dir r) ncid))}
+                          {:ok? false})))
+     :file-entry-fn (fn [r ncid]
+                      {:file (when (:state-dir r) (blob-fs/blob-file (:state-dir r) ncid))})})))
 
 (defn resolve-path-blob!
   "Resolves `(subnet, path)` in `rt`, hydrating from `blob-fs` via `:fetch-blob` if cold-evicted from RAM.

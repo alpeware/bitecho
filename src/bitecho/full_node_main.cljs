@@ -768,12 +768,35 @@
                                          :reason :snapshot-save-failed
                                          :detail (or (.-message e) (str e))})))))
     (catch :default e
-      (apply-shell-event! shell-atom {:type :diagnose :reason :snapshot-save-failed :detail (.-message e)}))))
+      (apply-shell-event! shell-atom {:type :diagnose :reason :snapshot-save-failed :detail (.-message e)})
+      (js/Promise.resolve nil))))
+
+(defn- flush-pending-pointer-snapshot!
+  "Wave 24A (`23A L1`): Flushes any pending debounced pointer snapshot on SIGTERM/shutdown,
+   clearing its trailing timer and emitting a counted `:pointer-snapshot-shutdown-flushed` diagnostic."
+  []
+  (let [deb (:pointer-snapshot-debounce @runtime-metrics-atom)
+        sub-atom (:pending-subnet-atom deb)
+        plan (server-shared/plan-pointer-snapshot-shutdown-flush deb (when sub-atom @sub-atom))]
+    (when-let [tid (:clear-timer-id plan)]
+      (js/clearTimeout tid))
+    (swap! runtime-metrics-atom
+           (fn [m]
+             (cond-> (update m :pointer-snapshot-debounce
+                             dissoc :timer-id :pending-state :pending-state-dir :pending-shell-atom :pending-subnet-atom)
+               (:flush? plan)
+               (update-in [:diagnostics :pointer-snapshot-shutdown-flushed] (fnil inc 0)))))
+    (doseq [eff (:effects plan)]
+      (log-diagnostic! eff))
+    (if (:flush? plan)
+      (write-pointers-snapshot-now! (:state-dir plan) (:state plan) (:shell-atom plan))
+      (js/Promise.resolve nil))))
 
 (defn- save-pointers-snapshot!
   "Zero-Sync-IO async pointer snapshot persistence via `atomic-write-file-async!`.
-   Wave 23A: Nominal path persists immediately; under `:elevated`/`:shedding` pressure,
-   debounces trailing encodes via `obs/decide-pointer-snapshot-backoff` with counted `:diagnose`."
+   Wave 23A/24A: Nominal path persists immediately; under `:elevated`/`:shedding` pressure,
+   debounces trailing encodes via `obs/decide-pointer-snapshot-backoff` with counted `:diagnose`
+   and SIGTERM flush tracking (`23A L1`)."
   ([state-dir subnet-state shell-atom]
    (save-pointers-snapshot! state-dir subnet-state shell-atom nil))
   ([state-dir subnet-state shell-atom {:keys [force? subnet-atom]}]
@@ -789,14 +812,19 @@
          (do
            (when-let [prev-tid (get-in rm [:pointer-snapshot-debounce :timer-id])]
              (js/clearTimeout prev-tid)
-             (swap! runtime-metrics-atom update :pointer-snapshot-debounce dissoc :timer-id :pending-state))
+             (swap! runtime-metrics-atom update :pointer-snapshot-debounce
+                    dissoc :timer-id :pending-state :pending-state-dir :pending-shell-atom :pending-subnet-atom))
            (write-pointers-snapshot-now! state-dir subnet-state shell-atom))
          (do
            (swap! runtime-metrics-atom
                   (fn [m]
                     (-> m
                         (update-in [:diagnostics :pointer-snapshot-backoff-shedding] (fnil inc 0))
-                        (assoc-in [:pointer-snapshot-debounce :pending-state] subnet-state))))
+                        (update :pointer-snapshot-debounce assoc
+                                :pending-state subnet-state
+                                :pending-state-dir state-dir
+                                :pending-shell-atom shell-atom
+                                :pending-subnet-atom subnet-atom))))
            (doseq [eff (:effects dec-res)]
              (log-diagnostic! eff))
            (when-not (get-in @runtime-metrics-atom [:pointer-snapshot-debounce :timer-id])
@@ -804,7 +832,8 @@
                         (fn []
                           (let [latest (or (when subnet-atom @subnet-atom)
                                            (get-in @runtime-metrics-atom [:pointer-snapshot-debounce :pending-state]))]
-                            (swap! runtime-metrics-atom update :pointer-snapshot-debounce dissoc :timer-id :pending-state)
+                            (swap! runtime-metrics-atom update :pointer-snapshot-debounce
+                                   dissoc :timer-id :pending-state :pending-state-dir :pending-shell-atom :pending-subnet-atom)
                             (when latest
                               (write-pointers-snapshot-now! state-dir latest shell-atom))))
                         (long (:delay-ms dec-res)))]
@@ -1088,33 +1117,22 @@
                         :file-path (:path disk-res)}))
                  (cb {:ok? false :error :missing-blob :cid ncid}))))))))))
 
-(defn- resolve-cid-blob!
-  [rt cid now-ms]
-  (if (or (nil? cid) (str/blank? (str cid)))
-    {:ok? false :error :not-found}
-    (let [ncid (core-infra/normalize-cid cid)
-          inst @(:subnet-atom rt)
-          sid (:subnet-id inst)
-          denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
-      (if (contains? denied ncid)
-        {:ok? false :denied? true :error :denied-cid :cid ncid}
-        (let [r1 (get-mem-blob! rt ncid sid now-ms)]
-          (if (:hit? r1)
-            {:ok? true
-             :cid ncid
-             :blob (:blob r1)
-             :file-path (node-shell/blob-file-path (:state-dir rt) ncid)}
-            (let [disk-res (read-disk-blob! (:state-dir rt) ncid (:shell-atom rt))]
-              (if (:ok? disk-res)
-                (do
-                  (swap! (:subnet-atom rt)
-                         (fn [cur]
-                           (assoc cur :data (:state (data/put-data-blob (:data cur) (:blob disk-res) now-ms)))))
-                  {:ok? true
-                   :cid ncid
-                   :blob (:blob disk-res)
-                   :file-path (:path disk-res)})
-                {:ok? false :error :missing-blob :cid ncid}))))))))
+(def ^:private resolve-cid-blob!
+  (fn [rt cid now-ms]
+    (server-shared/resolve-cid-blob!
+     rt cid now-ms
+     {:get-hot-fn get-mem-blob!
+      :fetch-cold-fn (fn [r ncid _ t]
+                       (let [disk-res (read-disk-blob! (:state-dir r) ncid (:shell-atom r))]
+                         (if (:ok? disk-res)
+                           (do
+                             (swap! (:subnet-atom r)
+                                    (fn [cur]
+                                      (assoc cur :data (:state (data/put-data-blob (:data cur) (:blob disk-res) t)))))
+                             {:ok? true :blob (:blob disk-res) :file-path (:path disk-res)})
+                           {:ok? false})))
+      :file-entry-fn (fn [r ncid]
+                       {:file-path (node-shell/blob-file-path (:state-dir r) ncid)})})))
 
 (def ^:private resolve-path-blob!
   (fn [rt path now-ms]
@@ -1902,6 +1920,7 @@
                             :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
                             :snapshot_encode_backoff_shedding (long (get-in rt-metrics [:diagnostics :snapshot-encode-backoff-shedding] 0))
                             :pointer_snapshot_backoff_shedding (long (get-in rt-metrics [:diagnostics :pointer-snapshot-backoff-shedding] 0))
+                            :pointer_snapshot_shutdown_flushed (long (get-in rt-metrics [:diagnostics :pointer-snapshot-shutdown-flushed] 0))
                             :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
                             :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
                             :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
@@ -2913,34 +2932,21 @@
     (doseq [wake-fn to-wake]
       (try (wake-fn) (catch :default _ nil)))))
 
-(defn- forward-relay-agent-effect!
-  "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
-   chat subnets and unicast DMs) to authenticated connected WebRTC agent DataChannels."
-  [rt eff]
-  (when-let [vnode (:validator-node rt)]
-    (when-let [acs (:agent-conns vnode)]
-      (let [relay-st (when (:relay-atom rt) @(:relay-atom rt))
-            plan (core-mesh/plan-relay-agent-forward
-                  @acs eff
-                  {:skip-bridge? true
-                   :subnet-policies (:subnet-policies relay-st)
-                   :current-epoch (current-finalized-epoch rt)
-                   :revoked-dac-ids (:revoked-dac-ids relay-st)})]
-        (when (and (:shell-atom rt) (seq (:denied-read-targets plan)))
-          (apply-shell-event! (:shell-atom rt)
-                              {:effect :diagnose
-                               :type :diagnose
-                               :reason :subnet-read-denied
-                               :subnet (:subnet-id plan)
-                               :denied-count (count (:denied-read-targets plan))}))
+(def ^:private forward-relay-agent-effect!
+  (fn [rt eff]
+    (when-let [acs (some-> rt :validator-node :agent-conns)]
+      (let [relay-st (when (:relay-atom rt) @(:relay-atom rt))]
         (server-shared/dispatch-relay-agent-forward!
-         acs plan
-         {:channel-id-fn core-mesh/conn-channel-id
+         acs eff
+         {:plan? true
+          :plan-opts {:subnet-policies (:subnet-policies relay-st)
+                      :current-epoch (current-finalized-epoch rt)
+                      :revoked-dac-ids (:revoked-dac-ids relay-st)}
+          :on-read-denied! (when (:shell-atom rt) #(apply-shell-event! (:shell-atom rt) %))
+          :channel-id-fn core-mesh/conn-channel-id
           :send-node! api/send!
-          :record-sent! (fn [a pk _ mid]
-                          (apply-mesh-conn-event! a pk {:type :record-sent-msg :msg-id mid}))
-          :on-send-failed! (fn [a pk err]
-                             (apply-mesh-conn-event! a pk {:type :send-failed :error err}))})))))
+          :record-sent! (fn [a pk _ mid] (apply-mesh-conn-event! a pk {:type :record-sent-msg :msg-id mid}))
+          :on-send-failed! (fn [a pk err] (apply-mesh-conn-event! a pk {:type :send-failed :error err}))})))))
 
 (defn- forward-relay-to-validator-mesh!
   ([rt eff]
@@ -5569,87 +5575,72 @@
          (log-diagnostic! {:effect :diagnose :reason :validator-snapshot-load-failed :file filepath :detail (.-message e)})
          nil)))))
 
-(defn- execute-mesh-conn-effects!
-  [effects]
-  (doseq [eff effects]
-    (case (:effect eff)
-      :close-node
-      (when-let [n (:node eff)]
-        (try (api/close! n) (catch :default _ nil)))
+(def ^:private execute-mesh-conn-effects!
+  (fn [effects]
+    (server-shared/execute-mesh-conn-effects!
+     effects
+     {:close-node! api/close!
+      :on-diagnose! log-diagnostic!})))
 
-      (:diagnose :ignore-stale)
-      (log-diagnostic! eff)
+(def ^:private apply-mesh-conn-event!
+  (fn
+    ([conns-atom k event]
+     (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
+    ([conns-atom k event opts]
+     (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects! opts))))
 
-      nil)))
+(def ^:private reap-idle-anon-agent-conns!
+  (fn
+    ([agent-conns]
+     (reap-idle-anon-agent-conns! agent-conns core-infra/default-anon-agent-idle-ms))
+    ([agent-conns max-age-ms]
+     (let [now-ms (.now js/Date)
+           anon-hashes-snapshot (:anon-source-hashes @runtime-metrics-atom)]
+       (mesh-shared/reap-idle-anon-agent-conns!
+        agent-conns max-age-ms core-infra/default-auth-agent-idle-ms now-ms
+        {:apply-event! (fn [a k ev]
+                         (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
+         :max-tombstones core-mesh/default-max-agent-conn-tombstones
+         :on-diagnostics! (fn [effs]
+                            (let [def-effs-box (volatile! [])]
+                              (swap! runtime-metrics-atom
+                                     (fn [m]
+                                       (let [m1 (update m :diagnostics
+                                                        #(update (or % {}) :agent-conn-idle-reaped (fnil + 0) (count effs)))
+                                             reaped-keys (keep :conn-key effs)
+                                             m2 (update m1 :anon-source-hashes #(apply dissoc (or % {}) reaped-keys))
+                                             [m3 deffs]
+                                             (reduce
+                                              (fn [[acc acc-effs] eff]
+                                                (let [k (:conn-key eff)
+                                                      sh (or (get (:anon-source-hashes m1) k) (get anon-hashes-snapshot k))]
+                                                  (if (and (false? (:authenticated? eff)) (string? sh))
+                                                    (let [[dst' _ reffs] (defense/record-dtls-unauth-idle-reap
+                                                                          (:defense-state acc)
+                                                                          {:source-hash sh :route "/dtls/agent-idle-reap" :now-ms now-ms})]
+                                                      [(assoc acc :defense-state dst') (into acc-effs reffs)])
+                                                    [acc acc-effs])))
+                                              [m2 []]
+                                              effs)]
+                                         (vreset! def-effs-box deffs)
+                                         m3)))
+                              (doseq [eff effs] (log-diagnostic! eff))
+                              (doseq [deff @def-effs-box] (log-diagnostic! deff))))})))))
 
-(defn- apply-mesh-conn-event!
-  ([conns-atom k event]
-   (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
-  ([conns-atom k event opts]
-   (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects! opts)))
+(def ^:private forward-gossip-to-agents!
+  (fn [agent-conns frozen-evt exclude-sender]
+    (mesh-shared/forward-gossip-to-agents!
+     agent-conns frozen-evt exclude-sender
+     {:apply-event! apply-mesh-conn-event!
+      :require-established? true
+      :subnet-policies (:active-subnet-policies @runtime-metrics-atom)})))
 
-(defn- reap-idle-anon-agent-conns!
-  "BIP-027 S6.4 / Wave 9B: Reaps BOTH idle anonymous (`>= 10s`) AND stale authenticated (`>= 300s`)
-   `agent-conns` via pure `core-infra/plan-idle-agent-reap`, closing/destroying each stale
-   connection outside the state transition, bounding closed tombstones to `<= 8`, and emitting
-   counted `:agent-conn-idle-reaped`."
-  ([agent-conns]
-   (reap-idle-anon-agent-conns! agent-conns core-infra/default-anon-agent-idle-ms))
-  ([agent-conns max-age-ms]
-   (let [now-ms (.now js/Date)
-         anon-hashes-snapshot (:anon-source-hashes @runtime-metrics-atom)]
-     (mesh-shared/reap-idle-anon-agent-conns!
-      agent-conns max-age-ms core-infra/default-auth-agent-idle-ms now-ms
-      {:apply-event! (fn [a k ev]
-                       (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
-       :max-tombstones core-mesh/default-max-agent-conn-tombstones
-       :on-diagnostics! (fn [effs]
-                          (let [def-effs-box (volatile! [])]
-                            (swap! runtime-metrics-atom
-                                   (fn [m]
-                                     (let [m1 (update m :diagnostics
-                                                      (fn [d]
-                                                        (update (or d {}) :agent-conn-idle-reaped (fnil + 0) (count effs))))
-                                           reaped-keys (keep :conn-key effs)
-                                           m2 (update m1 :anon-source-hashes
-                                                      (fn [h] (apply dissoc (or h {}) reaped-keys)))
-                                           [m3 deffs]
-                                           (reduce
-                                            (fn [[acc acc-effs] eff]
-                                              (let [k (:conn-key eff)
-                                                    sh (or (get (:anon-source-hashes m1) k)
-                                                           (get anon-hashes-snapshot k))]
-                                                (if (and (false? (:authenticated? eff)) (string? sh))
-                                                  (let [[dst' _ reffs] (defense/record-dtls-unauth-idle-reap
-                                                                        (:defense-state acc)
-                                                                        {:source-hash sh
-                                                                         :route "/dtls/agent-idle-reap"
-                                                                         :now-ms now-ms})]
-                                                    [(assoc acc :defense-state dst') (into acc-effs reffs)])
-                                                  [acc acc-effs])))
-                                            [m2 []]
-                                            effs)]
-                                       (vreset! def-effs-box deffs)
-                                       m3)))
-                            (doseq [eff effs]
-                              (log-diagnostic! eff))
-                            (doseq [deff @def-effs-box]
-                              (log-diagnostic! deff))))}))))
-
-(defn- forward-gossip-to-agents!
-  [agent-conns frozen-evt exclude-sender]
-  (mesh-shared/forward-gossip-to-agents!
-   agent-conns frozen-evt exclude-sender
-   {:apply-event! apply-mesh-conn-event!
-    :require-established? true
-    :subnet-policies (:active-subnet-policies @runtime-metrics-atom)}))
-
-(defn- replay-cached-gossip-to-agent!
-  [state-atom agent-conns conn-key]
-  (mesh-shared/replay-cached-gossip-to-agent!
-   (when state-atom @state-atom) agent-conns conn-key
-   {:apply-event! apply-mesh-conn-event!
-    :subnet-policies (:active-subnet-policies @runtime-metrics-atom)}))
+(def ^:private replay-cached-gossip-to-agent!
+  (fn [state-atom agent-conns conn-key]
+    (mesh-shared/replay-cached-gossip-to-agent!
+     (when state-atom @state-atom) agent-conns conn-key
+     {:apply-event! apply-mesh-conn-event!
+      :subnet-policies (:active-subnet-policies @runtime-metrics-atom)})))
 
 (defn- send-net-out-cmd!
   [ctx cmd]
@@ -7942,9 +7933,7 @@
                     (name source) "\",\"digest\":\"" (:digest res) "\"}\n")))
      res)))
 
-(defn load-service-gateway-wal-lines!
-  "BIP-057 Phase 3 (`L1`, Node.js): Reads persisted EDN lines from
-   `<state-dir>/rpc-receipts.wal.edn`, returning `[]` when absent."
+(defn- node-read-service-gateway-wal-lines!
   [state-dir]
   (if (and (string? state-dir) (not (str/blank? state-dir)))
     (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")]
@@ -7953,10 +7942,7 @@
         []))
     []))
 
-(defn append-service-gateway-wal-effects!
-  "BIP-057 Phase 3 (`L1`, Node.js): Appends every `:wal-append-fsync` effect in `effects`
-   to `0600` `<state-dir>/rpc-receipts.wal.edn` and calls `fsyncSync` before returning.
-   Fails closed loudly if `state-dir` is blank (Axiom M1)."
+(defn- node-append-service-gateway-wal!
   [state-dir effects]
   (when-let [payload (server-shared/format-service-gateway-wal-payload state-dir effects)]
     (when-not (.existsSync ^js node-fs state-dir)
@@ -7966,28 +7952,8 @@
       (try
         (.writeSync ^js node-fs fd payload nil "utf8")
         (.fsyncSync ^js node-fs fd)
-        (finally
-          (.closeSync ^js node-fs fd)))
+        (finally (.closeSync ^js node-fs fd)))
       (try (.chmodSync ^js node-fs wfile 0600) (catch :default _ nil)))))
-
-(defn maybe-init-native-datalog-service-gateway!
-  "BIP-057 Phase 3 (`L1`–`L3`, Node.js): Opt-in native `:datalog-query` service gateway
-   initializer. Strictly **default-OFF**: returns `nil` (zero atoms, zero disk I/O) unless
-   `:enable-datalog-service-gateway?` is explicitly `true`. Fails closed on blank `:state-dir`
-   or missing provider signing key (`Axiom M1`/`L2`)."
-  [cfg ident]
-  (when-let [{:keys [policy state-dir prov-sk gw-st]}
-             (server-shared/validate-and-init-native-datalog-gateway
-              {:cfg cfg
-               :ident ident
-               :default-state-dir ".bitecho-node-infra"
-               :load-wal-lines-fn load-service-gateway-wal-lines!
-               :now-ms (.now js/Date)})]
-    {:service-gateway-atom (init-cursor! runtime-metrics-atom [:subsystems :service-gateway] gw-st)
-     :service-gateway-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
-     :service-gateway-wal-fn (fn [effects] (append-service-gateway-wal-effects! state-dir effects))
-     :boot-diagnostics (:boot-diagnostics gw-st)
-     :policy policy}))
 
 (defn start-infra-node!
   "Starts the complete Node.js infra-node stack (`runtime`, `dns`, `http`, `https`+`CONNECT`, `smtp`, `diag`, `heartbeat`).
@@ -8053,8 +8019,14 @@
                            (when (.existsSync node-fs p)
                              (edn/read-string (.readFileSync node-fs p "utf8")))))
             gw-ctx (when-not (:service-gateway-atom config)
-                     (maybe-init-native-datalog-service-gateway!
-                      (assoc config :state-dir state-dir) ident))
+                     (server-shared/maybe-init-native-datalog-service-gateway!
+                      {:cfg (assoc config :state-dir state-dir)
+                       :ident ident
+                       :default-state-dir ".bitecho-node-infra"
+                       :load-wal-lines-fn node-read-service-gateway-wal-lines!
+                       :make-atom-fn #(init-cursor! runtime-metrics-atom [:subsystems :service-gateway] %)
+                       :append-wal-fn node-append-service-gateway-wal!
+                       :now-ms (.now js/Date)}))
             eff-config (cond-> config
                          seed-pol (assoc :seed-genesis-policy seed-pol))
             {:keys [instance policy-boot]} (core-infra/hydrate-infra-subnet-instance eff-config node-id pk snap)
@@ -8454,6 +8426,9 @@
                                                   (js/Promise. (fn [resolve _] (js/setTimeout #(resolve true) hang-ms)))
                                                   (js/Promise.resolve true))]
                                 (-> pre-flush-p
+                                    (.then (fn [_]
+                                             (-> (flush-pending-pointer-snapshot!)
+                                                 (.catch (fn [_] nil)))))
                                     (.then (fn [_]
                                              (doseq [f @stop-fns]
                                                (try (f) (catch :default _ nil)))

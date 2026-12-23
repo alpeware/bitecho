@@ -5,6 +5,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.wire-ingress :as hub-wire]
@@ -248,30 +249,43 @@
 ;; =============================================================================
 
 (defn dispatch-relay-agent-forward!
-  "Cross-platform dispatcher for `core-mesh/plan-relay-agent-forward` across authenticated
-   connected agent DataChannels or colocated `:on-message` callbacks (Wave 22A)."
-  [agent-conns {:keys [wire-bytes msg-id envelope-id targets]}
-   {:keys [channel-id-fn send-node! record-sent! on-send-failed!]}]
-  (when (and wire-bytes (seq targets))
-    (doseq [pk targets]
-      (when-let [conn (get @agent-conns pk)]
-        (let [record! (fn []
-                        (when msg-id (record-sent! agent-conns pk conn msg-id))
-                        (when (and envelope-id (not= envelope-id msg-id))
-                          (record-sent! agent-conns pk conn envelope-id)))
-              fail! (fn [e]
-                      (when on-send-failed!
-                        (on-send-failed! agent-conns pk
-                                         (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e))
-                                             "send-failed")))
-                      nil)]
-          (if-let [on-msg (:on-message conn)]
-            (try (on-msg wire-bytes) (record!)
-                 (catch #?(:clj Exception :cljs :default) e (fail! e)))
-            (when-let [node (:node conn)]
-              (try (send-node! node wire-bytes (or (when channel-id-fn (channel-id-fn conn)) 0))
-                   (record!)
-                   (catch #?(:clj Exception :cljs :default) e (fail! e))))))))))
+  "Cross-platform planner & dispatcher for relay `:forward-to-agents` effects across
+   authenticated WebRTC agent DataChannels or colocated `:on-message` callbacks (Wave 22A/24A).
+   Accepts either a pre-computed `plan` (`:wire-bytes`/`:targets`) or a raw relay `eff` map
+   (planning via `core-mesh/plan-relay-agent-forward` when `:plan? true` or `:plan-opts` present)."
+  [agent-conns plan-or-eff
+   {:keys [plan? plan-opts on-read-denied! channel-id-fn send-node! record-sent! on-send-failed!]}]
+  (when agent-conns
+    (let [{:keys [wire-bytes msg-id envelope-id targets denied-read-targets subnet-id]}
+          (if (or plan? (some? plan-opts) (and (map? plan-or-eff) (not (contains? plan-or-eff :targets))))
+            (core-mesh/plan-relay-agent-forward @agent-conns plan-or-eff (merge {:skip-bridge? true} plan-opts))
+            plan-or-eff)]
+      (when (and on-read-denied! (seq denied-read-targets))
+        (on-read-denied! {:effect :diagnose
+                          :type :diagnose
+                          :reason :subnet-read-denied
+                          :subnet subnet-id
+                          :denied-count (count denied-read-targets)}))
+      (when (and wire-bytes (seq targets))
+        (doseq [pk targets]
+          (when-let [conn (get @agent-conns pk)]
+            (let [record! (fn []
+                            (when msg-id (record-sent! agent-conns pk conn msg-id))
+                            (when (and envelope-id (not= envelope-id msg-id))
+                              (record-sent! agent-conns pk conn envelope-id)))
+                  fail! (fn [e]
+                          (when on-send-failed!
+                            (on-send-failed! agent-conns pk
+                                             (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e))
+                                                 "send-failed")))
+                          nil)]
+              (if-let [on-msg (:on-message conn)]
+                (try (on-msg wire-bytes) (record!)
+                     (catch #?(:clj Exception :cljs :default) e (fail! e)))
+                (when-let [node (:node conn)]
+                  (try (send-node! node wire-bytes (or (when channel-id-fn (channel-id-fn conn)) 0))
+                       (record!)
+                       (catch #?(:clj Exception :cljs :default) e (fail! e))))))))))))
 
 ;; =============================================================================
 ;; 6. Shell Lifecycle Event Applier, TLS Secret/Decrypt & BIP-017b Helpers (Wave 23A)
@@ -481,3 +495,88 @@
                   resp (app-release/resolve-app-asset-response st req-path blobs)]
               (emit-diags! (:effects resp))
               resp)))))))
+
+;; =============================================================================
+;; 7. Wave 24A: SIGTERM Pointer-Snapshot Flush & Mesh/HTTP/Infra Shared Helpers
+;; =============================================================================
+
+(defn plan-pointer-snapshot-shutdown-flush
+  "Pure `23A L1` planner for flushing any pending debounced pointer snapshot on SIGTERM/shutdown.
+   Returns `{:flush? bool :clear-timer-id tid :state st :state-dir dir :shell-atom sa :effects [...]}`."
+  [debounce-state live-subnet-state]
+  (let [tid (:timer-id debounce-state)
+        pending-st (:pending-state debounce-state)
+        state-dir (:pending-state-dir debounce-state)
+        shell-atom (:pending-shell-atom debounce-state)
+        chosen-st (or live-subnet-state pending-st)
+        flush? (boolean (and (or (some? tid) (some? pending-st))
+                             (some? state-dir)
+                             (some? chosen-st)))]
+    {:flush? flush?
+     :clear-timer-id tid
+     :state (when flush? chosen-st)
+     :state-dir (when flush? state-dir)
+     :shell-atom (when flush? shell-atom)
+     :effects (if flush?
+                [{:effect :diagnose
+                  :type :diagnose
+                  :reason :pointer-snapshot-shutdown-flushed
+                  :had-timer? (some? tid)}]
+                [])}))
+
+(defn execute-mesh-conn-effects!
+  "Cross-platform runner for mesh connection transition effects (`:close-node`, `:diagnose`, `:ignore-stale`)."
+  [effects {:keys [close-node! on-diagnose! diagnostics-atom]}]
+  (doseq [eff effects]
+    (case (:effect eff)
+      :close-node
+      (when-let [n (:node eff)]
+        (when close-node!
+          (try (close-node! n) (catch #?(:clj Exception :cljs :default) _ nil))))
+
+      (:diagnose :ignore-stale)
+      (do
+        (when (fn? on-diagnose!)
+          (try (on-diagnose! eff) (catch #?(:clj Exception :cljs :default) _ nil)))
+        (when diagnostics-atom
+          (swap! diagnostics-atom (fn [curr] (vec (take-last 64 (conj (vec curr) eff)))))))
+
+      nil)))
+
+(defn resolve-cid-blob!
+  "Cross-platform immutable CID blob resolver (fail-closed `:subnet/denied-cids`, hot RAM, cold disk hydration)."
+  [rt cid now-ms {:keys [get-hot-fn fetch-cold-fn file-entry-fn]}]
+  (if (or (nil? rt) (nil? (:subnet-atom rt)) (nil? cid) (str/blank? (str cid)))
+    {:ok? false :error :not-found}
+    (let [ncid (core-infra/normalize-cid cid)
+          inst @(:subnet-atom rt)
+          sid (:subnet-id inst)
+          denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
+      (if (contains? denied ncid)
+        {:ok? false :denied? true :tombstoned? false :error :denied-cid :cid ncid}
+        (let [r1 (get-hot-fn rt ncid sid now-ms)]
+          (if (:hit? r1)
+            (merge {:ok? true :cid ncid :blob (:blob r1)}
+                   (when file-entry-fn (file-entry-fn rt ncid)))
+            (let [cold (fetch-cold-fn rt ncid sid now-ms)]
+              (if (:ok? cold)
+                (merge {:ok? true :cid ncid :blob (:blob cold)}
+                       (dissoc cold :ok? :cid :blob))
+                {:ok? false :error :missing-blob :cid ncid}))))))))
+
+(defn maybe-init-native-datalog-service-gateway!
+  "Cross-platform BIP-057 Phase 3 opt-in native `:datalog-query` service gateway initializer.
+   Strictly default-OFF: returns `nil` unless `:enable-datalog-service-gateway?` is `true`."
+  [{:keys [cfg ident default-state-dir load-wal-lines-fn make-atom-fn append-wal-fn now-ms]}]
+  (when-let [{:keys [policy state-dir prov-sk gw-st]}
+             (validate-and-init-native-datalog-gateway
+              {:cfg cfg
+               :ident ident
+               :default-state-dir default-state-dir
+               :load-wal-lines-fn load-wal-lines-fn
+               :now-ms now-ms})]
+    {:service-gateway-atom (make-atom-fn gw-st)
+     :service-gateway-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
+     :service-gateway-wal-fn (fn [effects] (append-wal-fn state-dir effects))
+     :boot-diagnostics (:boot-diagnostics gw-st)
+     :policy policy}))
