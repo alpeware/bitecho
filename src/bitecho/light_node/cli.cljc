@@ -2,7 +2,8 @@
   "Shared pure Sans-IO CLI parser and verb inventory for Bitecho light-node and browser shells.
    Provides canonical verb list, pure string tokenizer, and structured command parser conforming
    to Rules 1, 2, 5, and 6."
-  (:require [bitecho.schema :as schema]
+  (:require [bitecho.config.flags :as flags]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -3102,6 +3103,17 @@
       (get telemetry-archive-verb-desugar-table v)
       (get vcs-verb-desugar-table v)))
 
+(def public-help-command-flags
+  "Wave 32B (`31B L1`): Canonical public `--help` flag list excluding unwired (`:wired? false`)
+   no-op security flags (`flags/unwired-envelope-v2-pin-flags` / `flags/active-cli-flag-names`)."
+  (let [active-set (set (flags/active-cli-flag-names))
+        all-reg-set (set (map :flag flags/flag-registry))]
+    (filterv (fn [f]
+               (and (not (contains? flags/unwired-envelope-v2-pin-flags f))
+                    (or (not (contains? all-reg-set f))
+                        (contains? active-set f))))
+             known-command-flags)))
+
 (defn public-help-payload
   "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical
    CLI verbs (`connect`, `ctl`, `get`, `inbox`, `list`, `lock`, `put`, `query`, `send`,
@@ -3115,7 +3127,7 @@
     "verbs" canonical-cli-verbs
     "onboarding_verbs" ["faucet-claim"]
     "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
-    "flags" known-command-flags})
+    "flags" public-help-command-flags})
   ([verb]
    (if (or (nil? verb) (str/blank? (str verb)) (= "help" (str/lower-case (str/trim (str verb)))))
      (public-help-payload)
