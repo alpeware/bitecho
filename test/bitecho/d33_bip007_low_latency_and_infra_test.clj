@@ -13,8 +13,13 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
@@ -87,7 +92,7 @@
                               :sender alice-pk
                               :recipient bob-pk
                               :seq 1})]
-                 (light-core/build-gossip-envelope
+                 (hub-common/build-gossip-envelope
                   alice-pk
                   alice-sk
                   (fressian/encode-wire inner)
@@ -120,7 +125,7 @@
          bob-pk (kp->pk-hex bob-kp)
          bob-sk (kp->sk bob-kp)
          sid (str "sess-d33-auto-" sig-seq)
-         bob-st0 (-> (light-core/init-light-state {:pubkey-hex bob-pk
+         bob-st0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk
                                                    :fingerprint "AA:BB:CC:DD"}
                                                   {:subnet-id "global"
                                                    :epoch 10
@@ -135,7 +140,7 @@
                                 :p2p {:phase (if already-open? :open :closed)
                                       :connected? already-open?
                                       :local-candidates nil}}))
-         alice-st0 (-> (light-core/init-light-state {:pubkey-hex alice-pk
+         alice-st0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pk
                                                      :fingerprint "11:22:33:44"}
                                                     {:subnet-id "global"
                                                      :epoch 10
@@ -147,7 +152,7 @@
                                   :state "open"
                                   :epoch 10
                                   :p2p {:phase :closed :connected? false}}))
-         offer-res (light-core/handle-command
+         offer-res (hub-dispatch/handle-command
                     alice-st0
                     {"cmd" "p2p-offer"
                      "session_id" sid
@@ -156,9 +161,9 @@
                      "signal_seq" sig-seq}
                     alice-sk)
          offer-env (first (:net-envelopes offer-res))
-         bob-rx (light-core/handle-wire-payload bob-st0 (fressian/encode-wire offer-env) bob-sk)
+         bob-rx (hub-dispatch/handle-wire-payload bob-st0 (fressian/encode-wire offer-env) bob-sk)
          ans-env (first (:net-envelopes bob-rx))
-         ans-inner (when ans-env (light-core/unwrap-wire-message ans-env))
+         ans-inner (when ans-env (hub-wire/unwrap-wire-message ans-env))
          ev-names (set (map #(or (get % "event") (:event %)) (:stdout-events bob-rx)))]
      (and (some? ans-env)
           (= :p2p-answer (:type ans-inner))
@@ -188,7 +193,7 @@
          sid-open-high "sess-02-open-high"
          total-low (+ tx1 rx1)
          total-high (+ total-low delta)
-         st (-> (light-core/init-light-state {:pubkey-hex alice-pk} {:subnet-id "global" :epoch 60})
+         st (-> (hub-pers/init-light-state {:pubkey-hex alice-pk} {:subnet-id "global" :epoch 60})
                 (assoc :sessions
                        {sid-offered {:session-id sid-offered
                                      :peer bob-pk
@@ -208,7 +213,7 @@
                                        :epoch ep2
                                        :tx-seq total-high
                                        :rx-high-seq 0}}))
-         resolved (light-core/resolve-session-id st {"to" bob-pk} :open)]
+         resolved (hub-msg/resolve-session-id st {"to" bob-pk} :open)]
      (= sid-open-high resolved))))
 
 (defspec ^{:doc "BIP-007 Prop 4 (P-NET-2 & P-ART-1): Canonical put desugars to artifact-put while preserving canonical_cmd, and p2p-offer / p2p-answer map --endpoint to candidates and --to to peer."}
@@ -367,7 +372,7 @@
                         resp-full (.send client req-full (HttpResponse$BodyHandlers/ofString))
                         json-full (json/read-str (.body resp-full))
                         snaps-full (get json-full "snapshots")
-                        q-res (light-core/verify-chain-state-quorum
+                        q-res (hub-sync/verify-chain-state-quorum
                                snaps-full
                                {:expected-pubkey agent-pk
                                 :expected-nonce "n-agg-2"
@@ -441,37 +446,37 @@
           relay-url (str "http://127.0.0.1:" port "/relay/v1")]
       (try
         ;; Establish E2EE session between Nexus and Axiom
-        (let [nx0 (-> (light-core/init-light-state {:pubkey-hex nexus-pk :fingerprint "11:22"}
+        (let [nx0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk :fingerprint "11:22"}
                                                    {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 12 :autonomous? true})
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-              ax0 (-> (light-core/init-light-state {:pubkey-hex axiom-pk :fingerprint "33:44"}
+              ax0 (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk :fingerprint "33:44"}
                                                    {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 12 :autonomous? true})
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-              off-res (light-core/handle-command nx0 {"cmd" "offer" "callee" axiom-pk "peer" axiom-pk "price" 10 "burn" 100} nexus-sk)
+              off-res (hub-dispatch/handle-command nx0 {"cmd" "offer" "callee" axiom-pk "peer" axiom-pk "price" 10 "burn" 100} nexus-sk)
               nx1 (:state off-res)
               sid (get-in off-res [:response "session_id"])
               ;; Because ax0 has :autonomous? true, handle-wire-payload auto-accepts the offer and emits :channel-accept in :net-envelopes!
               ax-rx-off (reduce (fn [acc env]
-                                  (let [r (light-core/handle-wire-payload (:state acc) env axiom-sk)]
+                                  (let [r (hub-dispatch/handle-wire-payload (:state acc) env axiom-sk)]
                                     {:state (:state r)
                                      :net-envelopes (into (:net-envelopes acc) (:net-envelopes r))}))
                                 {:state ax0 :net-envelopes []}
                                 (:net-envelopes off-res))
               ax1 (:state ax-rx-off)
               nx2 (reduce (fn [st env]
-                            (:state (light-core/handle-wire-payload st env nexus-sk)))
+                            (:state (hub-dispatch/handle-wire-payload st env nexus-sk)))
                           nx1
                           (:net-envelopes ax-rx-off))
               ;; Nexus sends p2p-offer using --to and --endpoint
               p2p-cmd (cli/build-cmd-map "p2p-offer" ["p2p-offer" "--to" axiom-pk "--endpoint" relay-url "--transport" "https"])
-              p2p-off (light-core/handle-command nx2 p2p-cmd nexus-sk)
+              p2p-off (hub-dispatch/handle-command nx2 p2p-cmd nexus-sk)
               nx3 (:state p2p-off)
               ;; Submit p2p-offer to HTTP relay
               r-off-sub (light-shell/submit-relay-envelope! relay-url (first (:net-envelopes p2p-off)) {:timeout-ms 3000})
               ;; Axiom polls HTTP relay -> autonomous? is true so Axiom auto-answers even though not yet P2P-connected!
               ax-poll1 (light-shell/poll-relay-envelopes! relay-url axiom-pk axiom-sk {:since-seq 0})
               ax-env1-hex (get (first (get ax-poll1 "messages")) "envelope_hex")
-              ax-rx-p2p (light-core/handle-wire-payload ax1 (basalt/hex->bytes ax-env1-hex) axiom-sk)
+              ax-rx-p2p (hub-dispatch/handle-wire-payload ax1 (basalt/hex->bytes ax-env1-hex) axiom-sk)
               ax2 (:state ax-rx-p2p)
               auto-ans-env (first (:net-envelopes ax-rx-p2p))
               ;; Submit Axiom's auto-answer to HTTP relay
@@ -479,19 +484,19 @@
               ;; Nexus polls HTTP relay and receives p2p-answer
               nx-poll1 (light-shell/poll-relay-envelopes! relay-url nexus-pk nexus-sk {:since-seq 0})
               nx-env1-hex (get (first (get nx-poll1 "messages")) "envelope_hex")
-              nx-rx-ans (light-core/handle-wire-payload nx3 (basalt/hex->bytes nx-env1-hex) nexus-sk)
+              nx-rx-ans (hub-dispatch/handle-wire-payload nx3 (basalt/hex->bytes nx-env1-hex) nexus-sk)
               ;; Both sides mark P2P channel connected via HTTPS relay leg
-              nx4 (:state (light-core/handle-command (:state nx-rx-ans) {"cmd" "p2p-channel-state" "session_id" sid "connected" true "transport" "https"} nexus-sk))
-              ax3 (:state (light-core/handle-command ax2 {"cmd" "p2p-channel-state" "session_id" sid "connected" true "transport" "https"} axiom-sk))
+              nx4 (:state (hub-dispatch/handle-command (:state nx-rx-ans) {"cmd" "p2p-channel-state" "session_id" sid "connected" true "transport" "https"} nexus-sk))
+              ax3 (:state (hub-dispatch/handle-command ax2 {"cmd" "p2p-channel-state" "session_id" sid "connected" true "transport" "https"} axiom-sk))
               ;; Nexus sends a 0-burn sealed message over the open P2P HTTPS relay leg!
-              send-res (light-core/handle-command nx4 {"cmd" "send" "to" axiom-pk "text" "Zero-burn P2P over HTTPS relay!"} nexus-sk)
+              send-res (hub-dispatch/handle-command nx4 {"cmd" "send" "to" axiom-pk "text" "Zero-burn P2P over HTTPS relay!"} nexus-sk)
               sealed-env (first (:net-envelopes send-res))
               r-msg-sub (light-shell/submit-relay-envelope! relay-url sealed-env {:timeout-ms 3000})
               ;; Axiom polls relay and decrypts the 0-burn sealed message!
               ax-poll2 (light-shell/poll-relay-envelopes! relay-url axiom-pk axiom-sk {:since-seq 1})
               ax-env2-hex (get (first (get ax-poll2 "messages")) "envelope_hex")
-              ax-rx-msg (light-core/handle-wire-payload ax3 (basalt/hex->bytes ax-env2-hex) axiom-sk)
-              inbox-res (light-core/handle-command (:state ax-rx-msg) {"cmd" "inbox"} axiom-sk)]
+              ax-rx-msg (hub-dispatch/handle-wire-payload ax3 (basalt/hex->bytes ax-env2-hex) axiom-sk)
+              inbox-res (hub-dispatch/handle-command (:state ax-rx-msg) {"cmd" "inbox"} axiom-sk)]
           (is (true? (get r-off-sub "ok")) (pr-str {:r-off-sub r-off-sub :p2p-off-resp (:response p2p-off) :sid sid}))
           (is (some? auto-ans-env) "Autonomous responder must auto-answer incoming p2p-offer")
           (is (some? (:p2p-dial ax-rx-p2p)))
@@ -525,7 +530,7 @@
           port (:http-port srv)
           relay-url (str "http://127.0.0.1:" port)]
       (try
-        (let [st-atom (atom (-> (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "bitecho.org/infra" :epoch 10})
+        (let [st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "bitecho.org/infra" :epoch 10})
                                 (assoc :account {:balance 100000 :spendable 100000 :seq 0})))
               ctx {:state-atom st-atom
                    :identity {:pubkey-hex pk :privkey-bytes sk}
@@ -569,7 +574,7 @@
           agent-pk (kp->pk-hex agent-kp)
           agent-sk (kp->sk agent-kp)
           mk-snap (fn [vkp vpk pk nonce]
-                    (light-core/sign-chain-state-snapshot
+                    (hub-sync/sign-chain-state-snapshot
                      {:bitecho/type :chain-state-snapshot
                       :type :chain-state-snapshot
                       :validator-pubkey vpk
@@ -602,7 +607,7 @@
                      :nodes {:node1 {:pubkey val1-pk :ip "127.0.0.1" :port 59991 :agent-port 59991}
                              :node2 {:pubkey val2-pk :ip "127.0.0.1" :port 59992 :agent-port 59992}
                              :node3 {:pubkey val3-pk :ip "127.0.0.1" :port 59993 :agent-port 59993}}}
-          st-atom (atom (light-core/init-light-state {:pubkey-hex agent-pk} {:bootstrap bootstrap}))
+          st-atom (atom (hub-pers/init-light-state {:pubkey-hex agent-pk} {:bootstrap bootstrap}))
           udp-called? (atom false)]
       (try
         (with-redefs [light-shell/fetch-inband-chain-state-quorum!

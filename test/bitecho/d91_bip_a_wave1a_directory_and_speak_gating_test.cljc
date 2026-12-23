@@ -1,6 +1,6 @@
 (ns bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test
   "BIP A Wave 1a (Strict TDD Rules 1, 2, 5, 6):
-   - U1 Directory Anti-Hijack (`light-core/validate-directory-register-request`):
+   - U1 Directory Anti-Hijack (`hub-identity/validate-directory-register-request`):
      * PoP <-> URL domain/nickname binding (case-normalized); mismatch -> 400 :directory-pop-path-mismatch.
      * Sticky owner lock past expiry (never hijackable on lapse); different pubkey without valid
        `principal-rotation-record` -> 403 :directory-owner-mismatch; same pubkey or valid rotation -> ok.
@@ -24,7 +24,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.messaging :as hub-msg]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -45,9 +48,9 @@
         priv (:privkey-bytes id)
         seq-n 1
         epoch 10
-        msg-id (light-core/compute-broadcast-msg-id subnet-id pk seq-n text)
+        msg-id (hub-msg/compute-broadcast-msg-id subnet-id pk seq-n text)
         dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
-        sig-str (light-core/canonical-broadcast-str subnet-id pk seq-n msg-id text epoch dac-id)
+        sig-str (hub-msg/canonical-broadcast-str subnet-id pk seq-n msg-id text epoch dac-id)
         sig-hex (basalt/bytes->hex (crypto/sign priv (fressian/utf8->bytes sig-str)))
         inner (cond-> {:bitecho/type :p2p-broadcast
                        :type :p2p-broadcast
@@ -61,7 +64,7 @@
                        :signature sig-hex}
                 (map? dac) (assoc :dac dac))
         inner-bytes (fressian/encode-canonical inner)]
-    (light-core/build-gossip-envelope pk priv inner-bytes burn-amt subnet-id)))
+    (hub-common/build-gossip-envelope pk priv inner-bytes burn-amt subnet-id)))
 
 ;; =============================================================================
 ;; U1 — Directory Anti-Hijack (Sticky Owner Lock, PoP<->Path Binding, Reserved)
@@ -76,21 +79,21 @@
                               epoch (gen/choose 100 50000)]
                              (let [owner (make-ed-id (str "u1-owner-" nick "-" epoch))
                                    attacker (make-ed-id (str "u1-atk-" other-nick "-" epoch))
-                                   owner-pop (light-core/create-directory-pop
+                                   owner-pop (hub-identity/create-directory-pop
                                               (:privkey-bytes owner)
                                               {:domain "bitecho.org"
                                                :nickname nick
                                                :pubkey (:pubkey-hex owner)
                                                :home-set ["ns1"]
                                                :epoch epoch})
-                                   atk-pop-same-name (light-core/create-directory-pop
+                                   atk-pop-same-name (hub-identity/create-directory-pop
                                                       (:privkey-bytes attacker)
                                                       {:domain "bitecho.org"
                                                        :nickname nick
                                                        :pubkey (:pubkey-hex attacker)
                                                        :home-set ["ns1"]
                                                        :epoch (+ epoch 50000)})
-                                   atk-pop-wrong-name (light-core/create-directory-pop
+                                   atk-pop-wrong-name (hub-identity/create-directory-pop
                                                        (:privkey-bytes attacker)
                                                        {:domain "bitecho.org"
                                                         :nickname other-nick
@@ -103,28 +106,28 @@
                                                      :issued-epoch epoch
                                                      :expires-epoch (+ epoch 100)}
                                    ;; 1. Fresh registration by owner succeeds
-                                   r-fresh (light-core/validate-directory-register-request
+                                   r-fresh (hub-identity/validate-directory-register-request
                                             {:net-uri "bitecho.org"
                                              :dir-path nick
                                              :pop owner-pop
                                              :existing-descriptor nil
                                              :current-epoch epoch})
                                    ;; 2. Renewal by same owner even past expiry succeeds
-                                   r-renew (light-core/validate-directory-register-request
+                                   r-renew (hub-identity/validate-directory-register-request
                                             {:net-uri "bitecho.org"
                                              :dir-path (str/upper-case nick)
                                              :pop owner-pop
                                              :existing-descriptor existing-expired
                                              :current-epoch (+ epoch 99999)})
                                    ;; 3. Hijack by attacker on EXPIRED descriptor fails closed (sticky owner lock!)
-                                   r-hijack (light-core/validate-directory-register-request
+                                   r-hijack (hub-identity/validate-directory-register-request
                                              {:net-uri "bitecho.org"
                                               :dir-path nick
                                               :pop atk-pop-same-name
                                               :existing-descriptor existing-expired
                                               :current-epoch (+ epoch 99999)})
                                    ;; 4. PoP nickname != URL dir-path fails closed with 400
-                                   r-mismatch (light-core/validate-directory-register-request
+                                   r-mismatch (hub-identity/validate-directory-register-request
                                                {:net-uri "bitecho.org"
                                                 :dir-path nick
                                                 :pop atk-pop-wrong-name
@@ -147,22 +150,22 @@
         circle-member (make-ed-id "u1-res-member")]
     (testing "Reserved Circle/system names reject strangers (403) and admit allowlisted Circle members"
       (doseq [reserved ["simon" "SIMON" "axiom" "nexus" "vector" "lumen" "prism" "admin" "root" "infra" "dev" "ops" "team" "welcome-01" "statusz" "faucet"]]
-        (let [spop (light-core/create-directory-pop
+        (let [spop (hub-identity/create-directory-pop
                     (:privkey-bytes stranger)
                     {:domain "bitecho.org" :nickname (str/lower-case reserved)
                      :pubkey (:pubkey-hex stranger) :home-set ["ns1"] :epoch 200})
-              mpop (light-core/create-directory-pop
+              mpop (hub-identity/create-directory-pop
                     (:privkey-bytes circle-member)
                     {:domain "bitecho.org" :nickname (str/lower-case reserved)
                      :pubkey (:pubkey-hex circle-member) :home-set ["ns1"] :epoch 200})
-              r-stranger (light-core/validate-directory-register-request
+              r-stranger (hub-identity/validate-directory-register-request
                           {:net-uri "bitecho.org"
                            :dir-path reserved
                            :pop spop
                            :existing-descriptor nil
                            :allowlist #{(:pubkey-hex circle-member)}
                            :current-epoch 200})
-              r-member (light-core/validate-directory-register-request
+              r-member (hub-identity/validate-directory-register-request
                         {:net-uri "bitecho.org"
                          :dir-path reserved
                          :pop mpop
@@ -189,11 +192,11 @@
                                    :signer-sk (:privkey-bytes new-id)
                                    :signer-pk (:public-key new-id)}
                       :epoch 500})
-            new-pop (light-core/create-directory-pop
+            new-pop (hub-identity/create-directory-pop
                      (:privkey-bytes new-id)
                      {:domain "bitecho.org" :nickname "alice"
                       :pubkey (:pubkey-hex new-id) :home-set ["ns1"] :epoch 501})
-            r-rot (light-core/validate-directory-register-request
+            r-rot (hub-identity/validate-directory-register-request
                    {:net-uri "bitecho.org"
                     :dir-path "alice"
                     :pop new-pop
@@ -226,7 +229,7 @@
   (let [stranger (make-ed-id "u4-stranger")
         anchor (make-ed-id "u4-anchor")
         dac-holder (make-ed-id "u4-dac-holder")
-        valid-dac (light-core/create-dac (:privkey-bytes anchor)
+        valid-dac (hub-econ/create-dac (:privkey-bytes anchor)
                                          {:anchor-pubkey (:pubkey-hex anchor)
                                           :agent-pubkey (:pubkey-hex dac-holder)
                                           :issued-epoch 1
@@ -289,7 +292,7 @@
                                                     :subnet-id "chat/simon-nexus-axiom"
                                                     :text "impersonated circle message"
                                                     :epoch 10})
-            spoof-env (light-core/build-gossip-envelope (:pubkey-hex stranger)
+            spoof-env (hub-common/build-gossip-envelope (:pubkey-hex stranger)
                                                         (:privkey-bytes stranger)
                                                         spoof-inner
                                                         0
@@ -300,7 +303,7 @@
         (is (= 0 (count (get-in (:state r-spoof) [:broadcasts]))))))
 
     (testing "Axiom 1a M2: expired DAC with attacker-spoofed old inner :epoch (and cold-boot unsynced epoch 0) fails closed"
-      (let [expired-dac (light-core/create-dac (:privkey-bytes anchor)
+      (let [expired-dac (hub-econ/create-dac (:privkey-bytes anchor)
                                                {:anchor-pubkey (:pubkey-hex anchor)
                                                 :agent-pubkey (:pubkey-hex dac-holder)
                                                 :issued-epoch 1

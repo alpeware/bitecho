@@ -2,8 +2,10 @@
   "Strict TDD test suite for BIP-027 Wave B (S6.1, S6.2, S6.3, S6.5, S6.6, S6.7, S6.8)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node :as light-shell]
             [clojure.java.io :as io]
@@ -18,7 +20,7 @@
   ([opts]
    (let [kp (crypto/generate-keypair)
          pk-hex (fressian/bytes->hex (:public-key kp))
-         st (-> (light-core/init-light-state {:pubkey-hex pk-hex}
+         st (-> (hub-pers/init-light-state {:pubkey-hex pk-hex}
                                              (merge {:subnet-id "devnet.bitecho.org"
                                                      :economy-enabled? true
                                                      :burn-floor 0}
@@ -37,7 +39,7 @@
   (testing "cmd-file offer with action=accept transitions pending offer to open with zero counter-offers"
     (let [alice (make-test-node)
           bob (make-test-node)
-          offer-res (light-core/handle-command (:state alice)
+          offer-res (hub-dispatch/handle-command (:state alice)
                                                {"cmd" "offer"
                                                 "callee" (:pubkey bob)
                                                 "price" 0
@@ -48,13 +50,13 @@
           _ (is (string? sid))
           ;; Deliver offer gossip envelope to Bob
           offer-gossip (last (:net-envelopes offer-res))
-          bob-recv (light-core/handle-wire-payload (:state bob)
+          bob-recv (hub-dispatch/handle-wire-payload (:state bob)
                                                    (fressian/encode-wire offer-gossip)
                                                    (:privkey bob))
           _ (is (contains? (get-in bob-recv [:state :pending-offers]) sid)
                 "Bob must have Alice's offer in :pending-offers")
           ;; Bob accepts using the cmd-file syntax: {"cmd":"offer","action":"accept","peer":<alice>}
-          bob-acc (light-core/handle-command (:state bob-recv)
+          bob-acc (hub-dispatch/handle-command (:state bob-recv)
                                              {"cmd" "offer"
                                               "action" "accept"
                                               "peer" (:pubkey alice)}
@@ -68,7 +70,7 @@
           "Must have exactly 1 session on Bob (zero counter-offers)")
       ;; Deliver Bob's accept envelope back to Alice
       (let [acc-env (first (:net-envelopes bob-acc))
-            alice-recv (light-core/handle-wire-payload (:state offer-res)
+            alice-recv (hub-dispatch/handle-wire-payload (:state offer-res)
                                                        (fressian/encode-wire acc-env)
                                                        (:privkey alice))
             alice-sess (get-in alice-recv [:state :sessions sid])]
@@ -85,7 +87,7 @@
                (prop/for-all [bad-action gen-bad-action]
                              (let [alice (make-test-node)
                                    bob (make-test-node)
-                                   out (light-core/handle-command (:state alice)
+                                   out (hub-dispatch/handle-command (:state alice)
                                                                   {"cmd" "offer"
                                                                    "action" bad-action
                                                                    "peer" (:pubkey bob)
@@ -133,14 +135,14 @@
 (deftest s6-3-startup-subscribe-subnets-test
   (testing "Fresh init-light-state honors :subscribe-subnets and surfaces them in status"
     (let [node (make-test-node {:subscribe-subnets "hive/poc,chat/simon-nexus-axiom"})
-          status-res (light-core/handle-command (:state node) {"cmd" "status"} (:privkey node))
+          status-res (hub-dispatch/handle-command (:state node) {"cmd" "status"} (:privkey node))
           subs (set (get-in status-res [:response "subscribed_subnets"]))]
       (is (contains? subs "hive/poc"))
       (is (contains? subs "chat/simon-nexus-axiom"))))
 
   (testing "Explicit blank/malformed --subscribe-subnets emits counted startup diagnostic (no silent no-op)"
     (let [node (make-test-node {:subscribe-subnets " , , "})
-          rec (light-core/reconcile-startup-subnet-id (:state node) nil " , , ")]
+          rec (hub-dispatch/reconcile-startup-subnet-id (:state node) nil " , , ")]
       (is (pos? (long (get-in node [:state :diagnostics :subscribe-subnets-invalid] 0))))
       (is (pos? (long (get-in rec [:state :diagnostics :subscribe-subnets-invalid] 0))))
       (is (some #(= :subscribe-subnets-invalid (:reason %)) (:effects rec)))))
@@ -157,7 +159,7 @@
   (testing "CLI parser and core accept --petname, --name, and --nickname identically (generative)"
     (let [gen-pname (gen/such-that #(and (pos? (count %))
                                          (<= (count %) 24)
-                                         (light-core/valid-petname? %))
+                                         (hub-common/valid-petname? %))
                                    gen/string-alphanumeric)
           res (tc/quick-check
                30
@@ -166,7 +168,7 @@
                              (let [node (make-test-node)
                                    peer (make-test-node)
                                    cmd-map (light-shell/build-one-shot-cmd-map "petname-set" [flag pname "--pubkey" (:pubkey peer)])
-                                   out (light-core/handle-command (:state node) cmd-map (:privkey node))]
+                                   out (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
                                (and (true? (get-in out [:response "ok"]))
                                     (= (str/lower-case pname) (get-in out [:response "petname"]))))))]
       (is (:pass? res) (pr-str res))))
@@ -174,10 +176,10 @@
   (testing "Direct cmd-map with 'nickname' key works and invalid petname returns documented reason"
     (let [node (make-test-node)
           peer (make-test-node)
-          ok-res (light-core/handle-command (:state node)
+          ok-res (hub-dispatch/handle-command (:state node)
                                             {"cmd" "petname-set" "nickname" "lumen" "pubkey" (:pubkey peer)}
                                             (:privkey node))
-          bad-res (light-core/handle-command (:state node)
+          bad-res (hub-dispatch/handle-command (:state node)
                                              {"cmd" "petname-set" "nickname" "bad name!" "pubkey" (:pubkey peer)}
                                              (:privkey node))]
       (is (true? (get-in ok-res [:response "ok"])))
@@ -212,13 +214,13 @@
   (testing "Subscribed broadcast envelope is delivered into :broadcast-inbox with zero drops"
     (let [sender (make-test-node {:subscribe-subnets "chat/simon-nexus-axiom"})
           receiver (make-test-node {:subscribe-subnets "chat/simon-nexus-axiom"})
-          bcast-res (light-core/handle-command (:state sender)
+          bcast-res (hub-dispatch/handle-command (:state sender)
                                                {"cmd" "broadcast"
                                                 "subnet_id" "chat/simon-nexus-axiom"
                                                 "text" "hello browser circle"}
                                                (:privkey sender))
           env (first (:net-envelopes bcast-res))
-          recv-res (light-core/handle-wire-payload (:state receiver)
+          recv-res (hub-dispatch/handle-wire-payload (:state receiver)
                                                    (fressian/encode-wire env)
                                                    (:privkey receiver))]
       (is (= 1 (count (get-in recv-res [:state :broadcast-inbox]))))

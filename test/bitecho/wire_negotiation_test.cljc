@@ -16,7 +16,10 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rendezvous]
             #?(:clj [bitecho.shell.mesh :as mesh])
             [bitecho.sieve.core :as sieve]
@@ -187,16 +190,16 @@
 (deftest test-wire-format-compatibility-predicate
   (testing "check-wire-format-compatibility correctly classifies supported, unversioned, and reserved formats"
     ;; Unversioned legacy messages default to fressian-v1
-    (let [unver (light-node/check-wire-format-compatibility {:some "msg"})]
+    (let [unver (hub-pers/check-wire-format-compatibility {:some "msg"})]
       (is (:ok? unver))
       (is (= "fressian-v1" (:wire-format unver)))
       (is (:legacy-unversioned? unver)))
 
     ;; Supported formats (BIP-046 W1a: fressian-v1 only; legacy-nippy rejected fail-closed)
-    (let [f-str (light-node/check-wire-format-compatibility {:wire-format "fressian-v1"})
-          f-kw (light-node/check-wire-format-compatibility {:wire-format :fressian-v1})
-          n-str (light-node/check-wire-format-compatibility {:wire-format "legacy-nippy"})
-          n-kw (light-node/check-wire-format-compatibility {:wire-format :legacy-nippy})]
+    (let [f-str (hub-pers/check-wire-format-compatibility {:wire-format "fressian-v1"})
+          f-kw (hub-pers/check-wire-format-compatibility {:wire-format :fressian-v1})
+          n-str (hub-pers/check-wire-format-compatibility {:wire-format "legacy-nippy"})
+          n-kw (hub-pers/check-wire-format-compatibility {:wire-format :legacy-nippy})]
       (is (and (:ok? f-str) (= "fressian-v1" (:wire-format f-str))))
       (is (and (:ok? f-kw) (= "fressian-v1" (:wire-format f-kw))))
       (is (not (:ok? n-str)))
@@ -207,9 +210,9 @@
       (is (= ["fressian-v1"] (:supported-formats n-kw))))
 
     ;; Reserved formats fail-closed
-    (let [t-json (light-node/check-wire-format-compatibility {:wire-format "transit-json"})
-          t-msgpack (light-node/check-wire-format-compatibility {:wire-format "transit-msgpack"})
-          unknown (light-node/check-wire-format-compatibility {:wire-format "protobuf-v99"})]
+    (let [t-json (hub-pers/check-wire-format-compatibility {:wire-format "transit-json"})
+          t-msgpack (hub-pers/check-wire-format-compatibility {:wire-format "transit-msgpack"})
+          unknown (hub-pers/check-wire-format-compatibility {:wire-format "protobuf-v99"})]
       (is (not (:ok? t-json)))
       (is (= "unsupported-wire-format" (:error t-json)))
       (is (= "transit-json" (:wire-format t-json)))
@@ -222,12 +225,12 @@
   (testing "handle-wire-payload drops unsupported wire format, increments diagnostics, and emits rejection event"
     (let [kp (crypto/generate-keypair)
           pub-hex (basalt/bytes->hex (:public kp))
-          state (light-node/init-light-state {:pubkey-hex pub-hex} {:autonomous? false})
+          state (hub-pers/init-light-state {:pubkey-hex pub-hex} {:autonomous? false})
           msg {:protocol-version 1
                :wire-format "transit-json"
                :bitecho/type :channel-offer
                :caller pub-hex}
-          res (light-node/handle-wire-payload state msg (:private kp))]
+          res (hub-dispatch/handle-wire-payload state msg (:private kp))]
       (is (= [] (:net-envelopes res)))
       (is (= 1 (get-in (:state res) [:wire-version-diagnostics :unsupported-format-dropped])))
       (is (= "transit-json" (get-in (:state res) [:wire-version-diagnostics :last-unsupported-format])))
@@ -241,8 +244,8 @@
   (testing "exec-status exposes wire_format, supported_formats, and drop count under wire_protocol"
     (let [kp (crypto/generate-keypair)
           pub-hex (basalt/bytes->hex (:public kp))
-          state (light-node/init-light-state {:pubkey-hex pub-hex} {:autonomous? false})
-          st (light-node/handle-command state {"cmd" "status"} nil)
+          state (hub-pers/init-light-state {:pubkey-hex pub-hex} {:autonomous? false})
+          st (hub-dispatch/handle-command state {"cmd" "status"} nil)
           wp (get-in st [:response "wire_protocol"])]
       (is (= 1 (get wp "version")))
       (is (= "fressian-v1" (get wp "wire_format")))
@@ -254,7 +257,7 @@
   prop-bip046-w1a-legacy-nippy-wire-rejected-fail-closed 25
   (for-all
    [fmt (gen/elements ["legacy-nippy" :legacy-nippy "transit-json" "protobuf-v99"])]
-   (let [res (light-node/check-wire-format-compatibility {:wire-format fmt})]
+   (let [res (hub-pers/check-wire-format-compatibility {:wire-format fmt})]
      (and (false? (:ok? res))
           (= "unsupported-wire-format" (:error res))
           (= ["fressian-v1"] (:supported-formats res))))))
@@ -339,9 +342,9 @@
           kp-callee (crypto/generate-keypair)
           caller-pub (basalt/bytes->hex (:public kp-caller))
           callee-pub (basalt/bytes->hex (:public kp-callee))
-          caller-state (light-node/init-light-state {:pubkey-hex caller-pub} {:autonomous? false})
-          callee-state (light-node/init-light-state {:pubkey-hex callee-pub} {:autonomous? false})
-          offer-res (light-node/handle-command caller-state
+          caller-state (hub-pers/init-light-state {:pubkey-hex caller-pub} {:autonomous? false})
+          callee-state (hub-pers/init-light-state {:pubkey-hex callee-pub} {:autonomous? false})
+          offer-res (hub-dispatch/handle-command caller-state
                                                {"cmd" "offer"
                                                 "callee" callee-pub
                                                 "price" 10
@@ -352,23 +355,23 @@
                   (fressian/decode-wire (get-in gossip-env [:message :payload])))
           sid (:session-id msg)]
       ;; Legitimate offer is accepted into pending-offers
-      (let [ok-res (light-node/handle-wire-payload callee-state msg (:private kp-callee))]
+      (let [ok-res (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee))]
         (is (contains? (:pending-offers (:state ok-res)) sid))
         (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in (:state ok-res) [:pending-offers sid :selected-suite]))))
 
       ;; Downgrade 1: Attacker strips :crypto-suites from wire message
       (let [stripped-msg (dissoc msg :crypto-suites)
-            stripped-res (light-node/handle-wire-payload callee-state stripped-msg (:private kp-callee))]
+            stripped-res (hub-dispatch/handle-wire-payload callee-state stripped-msg (:private kp-callee))]
         (is (not (contains? (:pending-offers (:state stripped-res)) sid))))
 
       ;; Downgrade 2: Attacker replaces suite list with only chacha20poly1305
       (let [tampered-msg (assoc msg :crypto-suites ["suite-v1-chacha20poly1305"])
-            tampered-res (light-node/handle-wire-payload callee-state tampered-msg (:private kp-callee))]
+            tampered-res (hub-dispatch/handle-wire-payload callee-state tampered-msg (:private kp-callee))]
         (is (not (contains? (:pending-offers (:state tampered-res)) sid))))
 
       ;; Downgrade 3: Callee accepts offer, attacker strips or tampers :selected-suite on channel-accept
-      (let [callee-offered-state (:state (light-node/handle-wire-payload callee-state msg (:private kp-callee)))
-            accept-res (light-node/handle-command callee-offered-state
+      (let [callee-offered-state (:state (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee)))
+            accept-res (hub-dispatch/handle-command callee-offered-state
                                                   {"cmd" "accept" "session_id" sid}
                                                   (:private kp-callee))
             accept-env (first (:net-envelopes accept-res))
@@ -376,16 +379,16 @@
                            (fressian/decode-wire (get-in accept-env [:message :payload])))
             caller-offered-state (:state offer-res)]
         ;; Legitimate accept opens caller session with default hybrid suite-v2-x25519-mlkem768-aes256gcm
-        (let [caller-open (light-node/handle-wire-payload caller-offered-state accept-msg (:private kp-caller))]
+        (let [caller-open (hub-dispatch/handle-wire-payload caller-offered-state accept-msg (:private kp-caller))]
           (is (= "open" (get-in (:state caller-open) [:sessions sid :state])))
           (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in (:state caller-open) [:sessions sid :suite]))))
         ;; Stripping :selected-suite from channel-accept is rejected
         (let [stripped-accept (dissoc accept-msg :selected-suite)
-              bad-open-1 (light-node/handle-wire-payload caller-offered-state stripped-accept (:private kp-caller))]
+              bad-open-1 (hub-dispatch/handle-wire-payload caller-offered-state stripped-accept (:private kp-caller))]
           (is (= "offered" (get-in (:state bad-open-1) [:sessions sid :state]))))
         ;; Tampering :selected-suite to suite-v1-chacha20poly1305 on channel-accept is rejected
         (let [tampered-accept (assoc accept-msg :selected-suite "suite-v1-chacha20poly1305")
-              bad-open-2 (light-node/handle-wire-payload caller-offered-state tampered-accept (:private kp-caller))]
+              bad-open-2 (hub-dispatch/handle-wire-payload caller-offered-state tampered-accept (:private kp-caller))]
           (is (= "offered" (get-in (:state bad-open-2) [:sessions sid :state]))))))))
 
 (deftest test-rendezvous-offer-suite-downgrade-resistance
@@ -394,9 +397,9 @@
           kp-callee (crypto/generate-keypair)
           caller-pub (basalt/bytes->hex (:public kp-caller))
           callee-pub (basalt/bytes->hex (:public kp-callee))
-          caller-state (light-node/init-light-state {:pubkey-hex caller-pub} {:autonomous? false})
-          callee-state (light-node/init-light-state {:pubkey-hex callee-pub} {:autonomous? false})
-          rend-res (light-node/handle-command caller-state
+          caller-state (hub-pers/init-light-state {:pubkey-hex caller-pub} {:autonomous? false})
+          callee-state (hub-pers/init-light-state {:pubkey-hex callee-pub} {:autonomous? false})
+          rend-res (hub-dispatch/handle-command caller-state
                                               {"cmd" "rendezvous-offer"
                                                "callee" callee-pub
                                                "burn" 500
@@ -407,22 +410,22 @@
                   (fressian/decode-wire (get-in gossip-env [:message :payload])))
           oh (:offer-hash msg)]
       ;; Legitimate rendezvous offer is buffered in :pending-rendezvous
-      (let [ok-res (light-node/handle-wire-payload callee-state msg (:private kp-callee))]
+      (let [ok-res (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee))]
         (is (contains? (:pending-rendezvous (:state ok-res)) oh)))
 
       ;; Downgrade 1: Attacker strips :crypto-suites
       (let [stripped-msg (dissoc msg :crypto-suites)
-            stripped-res (light-node/handle-wire-payload callee-state stripped-msg (:private kp-callee))]
+            stripped-res (hub-dispatch/handle-wire-payload callee-state stripped-msg (:private kp-callee))]
         (is (not (contains? (:pending-rendezvous (:state stripped-res)) oh))))
 
       ;; Downgrade 2: Attacker tampers with :crypto-suites
       (let [tampered-msg (assoc msg :crypto-suites ["suite-v1-chacha20poly1305"])
-            tampered-res (light-node/handle-wire-payload callee-state tampered-msg (:private kp-callee))]
+            tampered-res (hub-dispatch/handle-wire-payload callee-state tampered-msg (:private kp-callee))]
         (is (not (contains? (:pending-rendezvous (:state tampered-res)) oh))))
 
       ;; Downgrade 3: Callee issues rendezvous-ack-voucher, attacker strips or tampers :selected-suite
-      (let [callee-pending-state (:state (light-node/handle-wire-payload callee-state msg (:private kp-callee)))
-            ack-res (light-node/handle-command callee-pending-state
+      (let [callee-pending-state (:state (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee)))
+            ack-res (hub-dispatch/handle-command callee-pending-state
                                                {"cmd" "rendezvous-accept" "offer_hash" oh}
                                                (:private kp-callee))
             ack-env (first (:net-envelopes ack-res))
@@ -430,17 +433,17 @@
                         (fressian/decode-wire (get-in ack-env [:message :payload])))
             caller-outbound-state (:state rend-res)]
         ;; Legitimate ack establishes caller session with classical suite-v1-aes256gcm (2-phase rendezvous does not perform ML-KEM-768)
-        (let [caller-est (light-node/handle-wire-payload caller-outbound-state ack-msg (:private kp-caller))
+        (let [caller-est (hub-dispatch/handle-wire-payload caller-outbound-state ack-msg (:private kp-caller))
               sid (get-in caller-outbound-state [:outbound-rendezvous oh :session-id])]
           (is (= "open" (get-in (:state caller-est) [:sessions sid :state])))
           (is (= sealed/suite-v1-aes256gcm (get-in (:state caller-est) [:sessions sid :suite]))))
         ;; Stripping :selected-suite from rendezvous-ack-voucher is rejected
         (let [stripped-ack (dissoc ack-msg :selected-suite)
-              bad-est-1 (light-node/handle-wire-payload caller-outbound-state stripped-ack (:private kp-caller))]
+              bad-est-1 (hub-dispatch/handle-wire-payload caller-outbound-state stripped-ack (:private kp-caller))]
           (is (contains? (:outbound-rendezvous (:state bad-est-1)) oh)))
         ;; Tampering :selected-suite on rendezvous-ack-voucher is rejected
         (let [tampered-ack (assoc ack-msg :selected-suite "suite-v1-chacha20poly1305")
-              bad-est-2 (light-node/handle-wire-payload caller-outbound-state tampered-ack (:private kp-caller))]
+              bad-est-2 (hub-dispatch/handle-wire-payload caller-outbound-state tampered-ack (:private kp-caller))]
           (is (contains? (:outbound-rendezvous (:state bad-est-2)) oh)))))))
 
 (deftest test-directory-descriptor-suite-binding-and-tamper-resistance
@@ -449,27 +452,27 @@
           kp-agent (crypto/generate-keypair)
           dir-pub (basalt/bytes->hex (:public kp-dir))
           agent-pub (basalt/bytes->hex (:public kp-agent))
-          pop (light-node/create-directory-pop (:private kp-agent)
+          pop (hub-identity/create-directory-pop (:private kp-agent)
                                                {:domain "bitecho.org"
                                                 :nickname "charlie"
                                                 :pubkey agent-pub
                                                 :epoch 10
                                                 :crypto-suites ["suite-v1-aes256gcm" "suite-v1-chacha20poly1305"]})
-          desc (light-node/sign-directory-descriptor (:private kp-dir) dir-pub pop
+          desc (hub-identity/sign-directory-descriptor (:private kp-dir) dir-pub pop
                                                      {:issued-epoch 10 :expires-epoch 20})
           ;; Valid descriptor verifies cleanly
-          v-ok (light-node/verify-directory-descriptor desc dir-pub 10)
+          v-ok (hub-identity/verify-directory-descriptor desc dir-pub 10)
           _ (is (:ok? v-ok))
           ;; Directory suite compatibility check
-          compat-ok (light-node/check-directory-suite-compatibility desc ["suite-v1-aes256gcm"])
+          compat-ok (hub-identity/check-directory-suite-compatibility desc ["suite-v1-aes256gcm"])
           _ (is (:ok? compat-ok))
           _ (is (= "suite-v1-aes256gcm" (:selected-suite compat-ok)))
           ;; Incompatible suites detected
-          compat-bad (light-node/check-directory-suite-compatibility desc ["suite-future-quantum"])
+          compat-bad (hub-identity/check-directory-suite-compatibility desc ["suite-future-quantum"])
           _ (is (not (:ok? compat-bad)))
           ;; Stripping :crypto-suites breaks directory authority signature
           tampered-desc (dissoc desc :crypto-suites)
-          v-bad (light-node/verify-directory-descriptor tampered-desc dir-pub 10)]
+          v-bad (hub-identity/verify-directory-descriptor tampered-desc dir-pub 10)]
       (is (not (:ok? v-bad))))))
 
 (deftest test-mid-session-suite-switching-rejection
@@ -603,48 +606,48 @@
                  val-pub (basalt/bytes->hex (:public val-kp))
                  bootstrap {:network :devnet
                             :nodes {:node1 {:pubkey val-pub :ip "127.0.0.1" :port 5000 :agent-port 5010}}}
-                 st-alice (-> (light-node/init-light-state {:pubkey-hex alice-pub} {:bootstrap bootstrap})
+                 st-alice (-> (hub-pers/init-light-state {:pubkey-hex alice-pub} {:bootstrap bootstrap})
                               (assoc :epoch 10
                                      :account {:balance 1000000 :spendable 1000000 :seq 0 :deps []}))
-                 st-bob (-> (light-node/init-light-state {:pubkey-hex bob-pub} {:bootstrap bootstrap})
+                 st-bob (-> (hub-pers/init-light-state {:pubkey-hex bob-pub} {:bootstrap bootstrap})
                             (assoc :epoch 10
                                    :account {:balance 1000000 :spendable 1000000 :seq 0 :deps []}))
           ;; 1. register-home-set
-                 r-hs (light-node/handle-command st-alice {"cmd" "register-home-set" "price" price "burn" burn} (:private alice-kp))
+                 r-hs (hub-dispatch/handle-command st-alice {"cmd" "register-home-set" "price" price "burn" burn} (:private alice-kp))
           ;; 2. offer + accept + send + close
-                 r-off (light-node/handle-command (:state r-hs) {"cmd" "offer" "callee" bob-pub "price" price "burn" burn} (:private alice-kp))
+                 r-off (hub-dispatch/handle-command (:state r-hs) {"cmd" "offer" "callee" bob-pub "price" price "burn" burn} (:private alice-kp))
                  sid (get-in r-off [:response "session_id"])
                  off-gossip (first (:net-envelopes r-off))
-                 st-bob-with-off (:state (light-node/handle-wire-payload st-bob (fressian/decode-wire (fressian/encode-wire off-gossip)) (:private bob-kp)))
-                 r-acc (light-node/handle-command st-bob-with-off {"cmd" "accept" "session_id" sid} (:private bob-kp))
+                 st-bob-with-off (:state (hub-dispatch/handle-wire-payload st-bob (fressian/decode-wire (fressian/encode-wire off-gossip)) (:private bob-kp)))
+                 r-acc (hub-dispatch/handle-command st-bob-with-off {"cmd" "accept" "session_id" sid} (:private bob-kp))
                  acc-gossip (first (:net-envelopes r-acc))
-                 st-alice-open (:state (light-node/handle-wire-payload (:state r-off) (fressian/decode-wire (fressian/encode-wire acc-gossip)) (:private alice-kp)))
-                 r-send (light-node/handle-command st-alice-open {"cmd" "send" "session_id" sid "text" msg-text "burn" burn} (:private alice-kp))
-                 r-close (light-node/handle-command (:state r-send) {"cmd" "close" "session_id" sid} (:private alice-kp))
+                 st-alice-open (:state (hub-dispatch/handle-wire-payload (:state r-off) (fressian/decode-wire (fressian/encode-wire acc-gossip)) (:private alice-kp)))
+                 r-send (hub-dispatch/handle-command st-alice-open {"cmd" "send" "session_id" sid "text" msg-text "burn" burn} (:private alice-kp))
+                 r-close (hub-dispatch/handle-command (:state r-send) {"cmd" "close" "session_id" sid} (:private alice-kp))
           ;; 3. transfer
-                 r-tf (light-node/handle-command st-alice {"cmd" "transfer" "receiver" bob-pub "amount" amount "burn" burn} (:private alice-kp))
+                 r-tf (hub-dispatch/handle-command st-alice {"cmd" "transfer" "receiver" bob-pub "amount" amount "burn" burn} (:private alice-kp))
           ;; 4. settle-intent, lock-intent, release-intent, refund-intent
-                 r-settle (light-node/handle-command st-alice {"cmd" "settle-intent" "receiver" bob-pub "amount" amount} (:private alice-kp))
+                 r-settle (hub-dispatch/handle-command st-alice {"cmd" "settle-intent" "receiver" bob-pub "amount" amount} (:private alice-kp))
                  preimage "secret-preimage-123"
                  deliv-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes preimage)))
-                 r-lock (light-node/handle-command st-alice {"cmd" "lock-intent" "receiver" bob-pub "amount" amount
+                 r-lock (hub-dispatch/handle-command st-alice {"cmd" "lock-intent" "receiver" bob-pub "amount" amount
                                                              "deliverable_hash" deliv-hash "expires_epoch" 50}
                                                    (:private alice-kp))
                  escrow-id (get-in r-lock [:response "escrow_id"])
-                 r-release (light-node/handle-command (:state r-lock) {"cmd" "release-intent" "escrow_id" escrow-id "preimage" preimage} (:private bob-kp))
-                 r-refund (light-node/handle-command (assoc (:state r-lock) :epoch 51) {"cmd" "refund-intent" "escrow_id" escrow-id} (:private alice-kp))
+                 r-release (hub-dispatch/handle-command (:state r-lock) {"cmd" "release-intent" "escrow_id" escrow-id "preimage" preimage} (:private bob-kp))
+                 r-refund (hub-dispatch/handle-command (assoc (:state r-lock) :epoch 51) {"cmd" "refund-intent" "escrow_id" escrow-id} (:private alice-kp))
           ;; 5. submit-vouchers
                  ack-v (rendezvous/create-delivery-ack (:private bob-kp) bob-pub :node1 10 "offer-hash-1" 1 price)
                  st-with-v (assoc st-alice :vouchers [(into {} ack-v)])
-                 r-vouch (light-node/handle-command st-with-v {"cmd" "submit-vouchers"} (:private alice-kp))
+                 r-vouch (hub-dispatch/handle-command st-with-v {"cmd" "submit-vouchers"} (:private alice-kp))
           ;; 6. rendezvous-offer + rendezvous-accept
-                 r-rv-off (light-node/handle-command st-alice {"cmd" "rendezvous-offer" "callee" bob-pub "burn" burn "topic" "chat"} (:private alice-kp))
+                 r-rv-off (hub-dispatch/handle-command st-alice {"cmd" "rendezvous-offer" "callee" bob-pub "burn" burn "topic" "chat"} (:private alice-kp))
                  rv-off-env (first (:net-envelopes r-rv-off))
-                 st-bob-rv (:state (light-node/handle-wire-payload st-bob (fressian/decode-wire (fressian/encode-wire rv-off-env)) (:private bob-kp)))
-                 r-rv-acc (light-node/handle-command st-bob-rv {"cmd" "rendezvous-accept" "from" alice-pub} (:private bob-kp))
+                 st-bob-rv (:state (hub-dispatch/handle-wire-payload st-bob (fressian/decode-wire (fressian/encode-wire rv-off-env)) (:private bob-kp)))
+                 r-rv-acc (hub-dispatch/handle-command st-bob-rv {"cmd" "rendezvous-accept" "from" alice-pub} (:private bob-kp))
           ;; 7. query-chain-state + chain-state-snapshot
-                 qcs-env (light-node/build-chain-state-query-envelope alice-pub (:private alice-kp) {:nonce "n-1" :epoch 10})
-                 snap-env (light-node/sign-chain-state-snapshot
+                 qcs-env (hub-sync/build-chain-state-query-envelope alice-pub (:private alice-kp) {:nonce "n-1" :epoch 10})
+                 snap-env (hub-sync/sign-chain-state-snapshot
                            {:pubkey alice-pub :validator-pubkey val-pub :finalized-epoch 10
                             :balance 900000 :spendable 900000 :seq 1 :deps ["d1"] :escrows [] :nonce "n-1"}
                            (:private val-kp))
@@ -767,12 +770,12 @@
                      :nodes {:node1 {:pubkey v1-pub :ip "127.0.0.1" :port 5000 :agent-port 5010}
                              :node2 {:pubkey v2-pub :ip "127.0.0.1" :port 5002 :agent-port 5012}
                              :node3 {:pubkey v3-pub :ip "127.0.0.1" :port 5004 :agent-port 5014}}}
-          alice-st0 (-> (light-node/init-light-state {:pubkey-hex alice-pub}
+          alice-st0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pub}
                                                      {:bootstrap (assoc bootstrap :network-uri "devnet.bitecho.org")
                                                       :network-uri "devnet.bitecho.org"})
                         (assoc :account {:balance 100000 :spendable 100000 :seq 0 :deps []}))
           ;; Step 1: Alice executes transfer command
-          tf-res (light-node/handle-command alice-st0
+          tf-res (hub-dispatch/handle-command alice-st0
                                             {"cmd" "transfer"
                                              "receiver" bob-pub
                                              "amount" 25000
@@ -862,7 +865,7 @@
                                (let [vst (get v-states-finalized vpub)
                                      vkp (get kp-by-pub vpub)
                                      acct (get-in vst [:ledger alice-pub])
-                                     snap (light-node/sign-chain-state-snapshot
+                                     snap (hub-sync/sign-chain-state-snapshot
                                            {:pubkey alice-pub
                                             :validator-pubkey vpub
                                             :finalized-epoch (:last-executed-finalized-epoch vst)
@@ -875,14 +878,14 @@
                                            (:private vkp))]
                                  (fressian/decode-wire (fressian/encode-wire snap))))
                              validators)
-            quorum-res (light-node/verify-chain-state-quorum
+            quorum-res (hub-sync/verify-chain-state-quorum
                         wire-snaps
                         {:expected-pubkey alice-pub
                          :expected-nonce "sync-1"
                          :trusted-validators (set validators)
                          :quorum-size 2})
             _ (is (true? (:ok? quorum-res)))
-            alice-synced (light-node/apply-verified-chain-state-snapshot (:state tf-res) (:snapshot quorum-res))]
+            alice-synced (hub-sync/apply-verified-chain-state-snapshot (:state tf-res) (:snapshot quorum-res))]
         (is (= 74500 (get-in alice-synced [:account :balance])))
         (is (= 74500 (get-in alice-synced [:account :spendable])))
         (is (= 1 (get-in alice-synced [:account :seq])))))))

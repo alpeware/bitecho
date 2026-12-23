@@ -10,7 +10,8 @@
      `:http/fetch-keybox-bundle` effect to immediately hydrate the missing epoch key."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -21,7 +22,7 @@
   [sub-id known-epoch]
   (let [kp (crypto/generate-keypair)
         pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        st (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub-id})]
+        st (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub-id})]
     (-> st
         (assoc :balance 10000
                :keybox-known-epochs {(str/lower-case (str/trim sub-id))
@@ -35,8 +36,8 @@
                (prop/for-all [ep (gen/choose 1 50)
                               suffix (gen/fmap #(str "chat/team-" %) (gen/choose 1 999))]
                              (let [st (make-cold-state suffix ep)
-                                   resolved (light-core/resolve-outbound-broadcast-epoch-key st suffix)
-                                   prep (light-core/prepare-broadcast
+                                   resolved (hub-msg/resolve-outbound-broadcast-epoch-key st suffix)
+                                   prep (hub-msg/prepare-broadcast
                                          st
                                          {"subnet_id" suffix
                                           "message" "hello after restart"
@@ -61,12 +62,12 @@
     (let [kp (crypto/generate-keypair)
           pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
           sub "chat/simon-nexus-axiom"
-          st (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
+          st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
                  (assoc :subnet-policies {sub {:confidentiality/mode :encrypted-members
                                                :confidentiality/reject-cleartext? false
                                                :confidentiality/min-key-epoch 2}})
                  (dissoc :keybox-keyring :keybox-known-epochs))
-          resolved (light-core/resolve-outbound-broadcast-epoch-key st sub)]
+          resolved (hub-msg/resolve-outbound-broadcast-epoch-key st sub)]
       (is (= :missing-key (:status resolved)))
       (is (= 2 (:key-epoch resolved)))))
 
@@ -74,5 +75,5 @@
     (let [kp (crypto/generate-keypair)
           pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
           sub "bitecho.org/welcome-01"
-          st (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})]
-      (is (nil? (light-core/resolve-outbound-broadcast-epoch-key st sub))))))
+          st (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})]
+      (is (nil? (hub-msg/resolve-outbound-broadcast-epoch-key st sub))))))

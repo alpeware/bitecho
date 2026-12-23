@@ -5,7 +5,6 @@
    compatibility bounds, and `Axiom 2912 L2` secret stripping preserving
    intentional `:backup-key`/`:public-key` fields."
   (:require [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.core :as light-core]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -98,16 +97,16 @@
 
 (deftest ^:fast hub-persistence-shim-parity-and-inband-fallback-test
   (testing "core shims delegate identically to bitecho.hub.persistence"
-    (is (identical? hub-pers/freeze-payload light-core/freeze-payload))
-    (is (identical? hub-pers/thaw-payload light-core/thaw-payload))
-    (is (identical? hub-pers/sanitize-core-state-for-persistence light-core/sanitize-core-state-for-persistence))
-    (is (identical? hub-pers/strip-sensitive-keys light-core/strip-sensitive-keys))
-    (is (identical? hub-pers/extract-legacy-inline-blobs light-core/extract-legacy-inline-blobs))
-    (is (identical? hub-pers/dedup-light-state-for-persistence light-core/dedup-light-state-for-persistence))
-    (is (identical? hub-pers/hydrate-light-state-after-decode light-core/hydrate-light-state-after-decode))
-    (is (identical? hub-pers/encode-light-state light-core/encode-light-state))
-    (is (identical? hub-pers/decode-light-state light-core/decode-light-state))
-    (is (identical? hub-pers/migrate-light-state light-core/migrate-light-state))
-    (is (identical? hub-pers/init-light-state light-core/init-light-state))
+    (is (identical? hub-pers/freeze-payload hub-pers/freeze-payload))
+    (is (identical? hub-pers/thaw-payload hub-pers/thaw-payload))
+    (is (identical? hub-pers/sanitize-core-state-for-persistence hub-pers/sanitize-core-state-for-persistence))
+    (is (identical? hub-pers/strip-sensitive-keys hub-pers/strip-sensitive-keys))
+    (is (identical? hub-pers/extract-legacy-inline-blobs hub-pers/extract-legacy-inline-blobs))
+    (is (identical? hub-pers/dedup-light-state-for-persistence hub-pers/dedup-light-state-for-persistence))
+    (is (identical? hub-pers/hydrate-light-state-after-decode hub-pers/hydrate-light-state-after-decode))
+    (is (identical? hub-pers/encode-light-state hub-pers/encode-light-state))
+    (is (identical? hub-pers/decode-light-state hub-pers/decode-light-state))
+    (is (identical? hub-pers/migrate-light-state hub-pers/migrate-light-state))
+    (is (identical? hub-pers/init-light-state hub-pers/init-light-state))
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"})))))

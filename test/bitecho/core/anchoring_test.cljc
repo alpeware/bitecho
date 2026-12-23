@@ -9,7 +9,9 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -268,19 +270,19 @@
                                            :authority-pubkey pub-child}}
           parent-inst (:instance (subnet/init-subnet-instance parent-policy))
           child-inst (:instance (subnet/init-subnet-instance child-policy))
-          mux0 (-> (light-core/init-multi-subnet-multiplexer {})
-                   (light-core/register-subnet-instance parent-sid parent-inst)
-                   (light-core/register-subnet-instance child-sid child-inst))
+          mux0 (-> (hub-fed/init-multi-subnet-multiplexer {})
+                   (hub-fed/register-subnet-instance parent-sid parent-inst)
+                   (hub-fed/register-subnet-instance child-sid child-inst))
           ;; Publish a pointer in child subnet
           b1 (data/make-blob (fressian/utf8->bytes "simon-state-1") "text/plain")
           p1 (make-signed-pointer kp-child child-sid "head/simon" 1 (:blob/cid b1))
-          res-blob (light-core/route-multiplexed-envelope mux0
+          res-blob (hub-dispatch/route-multiplexed-envelope mux0
                                                           {:subnet-id child-sid
                                                            :type :put-blob
                                                            :blob b1
                                                            :sender pub-child}
                                                           nil)
-          res-ptr (light-core/route-multiplexed-envelope (:mux res-blob)
+          res-ptr (hub-dispatch/route-multiplexed-envelope (:mux res-blob)
                                                          {:subnet-id child-sid
                                                           :type :publish-pointer
                                                           :pointer p1
@@ -450,15 +452,15 @@
                                            :authority-pubkey pub-parent}}
           parent-inst (:instance (subnet/init-subnet-instance parent-policy))
           child-inst (:instance (subnet/init-subnet-instance child-policy))
-          mux (-> (light-core/init-multi-subnet-multiplexer {})
-                  (light-core/register-subnet-instance parent-sid parent-inst)
-                  (light-core/register-subnet-instance child-sid child-inst))
+          mux (-> (hub-fed/init-multi-subnet-multiplexer {})
+                  (hub-fed/register-subnet-instance parent-sid parent-inst)
+                  (hub-fed/register-subnet-instance child-sid child-inst))
           ;; Test command 'anchor-subnet' via handle-command on multiplexer
-          anc-cmd-res (light-core/handle-command mux {"cmd" "anchor-subnet" "subnet_id" child-sid} (:private kp-parent))]
+          anc-cmd-res (hub-dispatch/handle-command mux {"cmd" "anchor-subnet" "subnet_id" child-sid} (:private kp-parent))]
       (is (true? (get-in anc-cmd-res [:response "ok"])) "anchor-subnet command executed successfully")
       (is (some? (get-in anc-cmd-res [:response "anchor"])) "Response contains anchor")
       ;; Test command 'epoch-tick' via handle-command on multiplexer
-      (let [tick-cmd-res (light-core/handle-command (:state anc-cmd-res) {"cmd" "epoch-tick" "subnet_id" child-sid "epoch" 2} (:private kp-parent))]
+      (let [tick-cmd-res (hub-dispatch/handle-command (:state anc-cmd-res) {"cmd" "epoch-tick" "subnet_id" child-sid "epoch" 2} (:private kp-parent))]
         (is (true? (get-in tick-cmd-res [:response "ok"])) "epoch-tick command executed successfully")))))
 
 (deftest test-p2p-self-candidate-filter
@@ -476,7 +478,7 @@
                        :p2p {:phase :offered
                              :connected? false
                              :local-candidates [gateway-cand]}}
-          state (assoc (light-core/init-light-state {:pubkey-hex pub-local :pubkey pub-local} {})
+          state (assoc (hub-pers/init-light-state {:pubkey-hex pub-local :pubkey pub-local} {})
                        :sessions {sid session-map})
           make-answer (fn [candidates signal-seq]
                         (let [sig-str (str "bitecho-p2p-answer-v1|"
@@ -496,37 +498,37 @@
                            :signature (basalt/bytes->hex sig)}))
           ;; Responder echoes the initiator's own candidate
           answer-msg1 (make-answer [gateway-cand] 1)
-          res1 (light-core/handle-wire-payload state answer-msg1 (:private kp-local))]
+          res1 (hub-dispatch/handle-wire-payload state answer-msg1 (:private kp-local))]
       (is (nil? (:p2p-dial res1)) "p2p-dial is nil because dialable candidates were empty (filtered out self-candidate)")
       (is (= 0 (long (get-in (:state res1) [:diagnostics :p2p-signaling-rejected] 0))) "Not rejected at signature/session gate")
       (is (= 1 (long (get-in (:state res1) [:diagnostics :p2p-answer-empty-candidates] 0))) "Empty candidates diagnostic incremented")
       (is (= :offered (get-in (:state res1) [:sessions sid :p2p :phase])) "State remains in :offered waiting for inbound bind")
       ;; Second answer with self candidate + actual peer candidate
       (let [answer-msg2 (make-answer [gateway-cand peer-cand] 2)
-            res2 (light-core/handle-wire-payload (:state res1) answer-msg2 (:private kp-local))]
+            res2 (hub-dispatch/handle-wire-payload (:state res1) answer-msg2 (:private kp-local))]
         (is (some? (:p2p-dial res2)) "p2p-dial is non-nil for answer with remote candidate")
         (is (= [peer-cand] (:remote-candidates (:p2p-dial res2))) "Self-candidate filtered out and peer candidate dialed")
         (is (= :connecting (get-in (:state res2) [:sessions sid :p2p :phase]))))
       ;; Also verify exec-p2p-answer candidate fallback per D24 (A-CARB-D24-1) and nil p2p-dial when raw remote candidates are empty
-      (let [resp-state (assoc (light-core/init-light-state {:pubkey-hex pub-remote :pubkey pub-remote} {})
+      (let [resp-state (assoc (hub-pers/init-light-state {:pubkey-hex pub-remote :pubkey pub-remote} {})
                               :sessions {sid {:session-id sid
                                               :peer pub-local
                                               :state "open"
                                               :p2p {:phase :offered
                                                     :remote-candidates [gateway-cand]}}})
-            ans-res (light-core/handle-command resp-state
+            ans-res (hub-dispatch/handle-command resp-state
                                                {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
                                                (:private kp-remote))]
         (is (some? (:p2p-dial ans-res)) "exec-p2p-answer falls back to raw-remote-cands per D24 when filtered candidates are empty")
         (is (= 1 (get-in (:state ans-res) [:diagnostics :p2p-answer-candidate-self-filter-fallback])) "fallback diagnostic incremented")
         (is (= :connecting (get-in (:state ans-res) [:sessions sid :p2p :phase])) "Responder enters :connecting"))
-      (let [empty-resp-state (assoc (light-core/init-light-state {:pubkey-hex pub-remote :pubkey pub-remote} {})
+      (let [empty-resp-state (assoc (hub-pers/init-light-state {:pubkey-hex pub-remote :pubkey pub-remote} {})
                                     :sessions {sid {:session-id sid
                                                     :peer pub-local
                                                     :state "open"
                                                     :p2p {:phase :offered
                                                           :remote-candidates []}}})
-            ans-res-empty (light-core/handle-command empty-resp-state
+            ans-res-empty (hub-dispatch/handle-command empty-resp-state
                                                      {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
                                                      (:private kp-remote))]
         (is (nil? (:p2p-dial ans-res-empty)) "exec-p2p-answer returns nil p2p-dial when raw remote candidates are empty")))))
@@ -644,9 +646,9 @@
           pub-hex (basalt/bytes->hex (:public kp))
           parent-sid "devnet.bitecho.org"
           child-sid "devnet.bitecho.org/sub-cid-fallback"
-          st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id parent-sid})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id parent-sid})
                   (assoc :epoch 3))
-          anch-res (light-core/handle-command st0
+          anch-res (hub-dispatch/handle-command st0
                                               {"cmd" "anchor-subnet"
                                                "subnet_id" child-sid}
                                               (:private kp))
@@ -664,7 +666,7 @@
           st-store-only (-> st1
                             (assoc-in [:subnets parent-sid :data :blobs :entries target-cid] store-only-blob)
                             (assoc-in [:artifact-blobs target-cid] store-only-blob))
-          ver-res (light-core/handle-command st-store-only
+          ver-res (hub-dispatch/handle-command st-store-only
                                              {"cmd" "verify-subnet-anchor"
                                               "subnet_id" child-sid
                                               "parent_subnet" parent-sid}

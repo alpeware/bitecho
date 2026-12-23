@@ -15,9 +15,10 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -82,11 +83,11 @@
 
   (testing "connect --subnet <id> --leave & unsubscribe-subnets remove subnet from :subscribed-subnets (Lumen seq 91)"
     (let [id (make-id "wave-b-unsub-1")
-          st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
-          r1 (light-core/handle-command st0 {"cmd" "subscribe-subnets" "subnets" ["bitecho.org/welcome-01" "bitecho.org/dev"]} (:privkey-bytes id))
+          st0 (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          r1 (hub-dispatch/handle-command st0 {"cmd" "subscribe-subnets" "subnets" ["bitecho.org/welcome-01" "bitecho.org/dev"]} (:privkey-bytes id))
           st1 (:state r1)
           parsed (cli/parse-cli-command ["connect" "--subnet" "bitecho.org/welcome-01" "--leave"])
-          r2 (light-core/handle-command st1 (:cmd-map parsed) (:privkey-bytes id))]
+          r2 (hub-dispatch/handle-command st1 (:cmd-map parsed) (:privkey-bytes id))]
       (is (= "unsubscribe-subnets" (get-in parsed [:cmd-map "cmd"])))
       (is (true? (get-in r2 [:response "ok"])))
       (is (not (contains? (set (get-in r2 [:response "subscribed_subnets"])) "bitecho.org/welcome-01")))
@@ -94,11 +95,11 @@
 
   (testing "lock-intent with custom --puzzle-source works WITHOUT --receiver (welcome-01 Friction #3)"
     (let [id (make-id "wave-b-bearer-lock-1")
-          st0 (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st0 (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                   (assoc-in [:account :balance] 50000)
                   (assoc-in [:account :spendable] 50000)
                   (assoc :epoch 100))
-          res (light-core/handle-command
+          res (hub-dispatch/handle-command
                st0
                {"cmd" "lock-intent"
                 "amount" 10000
@@ -132,28 +133,28 @@
 
   (testing "H1 + H2 + L1: query --datalog, --puzzle-hash, --puzzle-eval, --protocols, --chain-state, --help live handle-command roundtrips"
     (let [id (make-id "d78-query-roundtrip")
-          st0 (-> (light-core/init-light-state id
+          st0 (-> (hub-pers/init-light-state id
                                                {:subnet-id "bitecho.org/dev"
                                                 :subscribed-subnets #{"bitecho.org/dev" "bitecho.org/lab-01"}})
                   (assoc :account {:balance 10000 :spendable 10000 :epoch 10}))
           ;; H1: query --datalog via args/parse-light-node-args -> handle-command
           dl-opts (args/parse-light-node-args ["query" "--datalog" "[:find ?s :where [?e :subnet/id ?s]]"] {})
-          dl-res (light-core/handle-command st0 (:cmd-map dl-opts) (:privkey-bytes id))
+          dl-res (hub-dispatch/handle-command st0 (:cmd-map dl-opts) (:privkey-bytes id))
           ;; H1 fail-closed: missing query and malformed EDN
-          bad-dl-res (light-core/handle-command st0 {"cmd" "query" "datalog" "[:find ?s :where ("} (:privkey-bytes id))
-          empty-dl-res (light-core/handle-command st0 {"cmd" "query"} (:privkey-bytes id))
+          bad-dl-res (hub-dispatch/handle-command st0 {"cmd" "query" "datalog" "[:find ?s :where ("} (:privkey-bytes id))
+          empty-dl-res (hub-dispatch/handle-command st0 {"cmd" "query"} (:privkey-bytes id))
           ;; H2: query --puzzle-hash with list/seq rest args (exact args.cljc path)
           ph-opts (args/parse-light-node-args ["query" "--state-dir" "/tmp/fake" "--puzzle-hash" "(fn [e s] true)"] {})
-          ph-res (light-core/handle-command st0 (:cmd-map ph-opts) (:privkey-bytes id))
+          ph-res (hub-dispatch/handle-command st0 (:cmd-map ph-opts) (:privkey-bytes id))
           ;; H2: query --puzzle-eval with list/seq rest args
           pe-opts (args/parse-light-node-args ["query" "--state-dir" "/tmp/fake" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"] {})
-          pe-res (light-core/handle-command st0 (:cmd-map pe-opts) (:privkey-bytes id))
+          pe-res (hub-dispatch/handle-command st0 (:cmd-map pe-opts) (:privkey-bytes id))
           ;; L1: query --protocols, --chain-state, --help
           proto-opts (args/parse-light-node-args ["query" "--protocols"] {})
-          proto-res (light-core/handle-command st0 (:cmd-map proto-opts) (:privkey-bytes id))
+          proto-res (hub-dispatch/handle-command st0 (:cmd-map proto-opts) (:privkey-bytes id))
           cs-opts (args/parse-light-node-args ["query" "--chain-state"] {})
-          cs-res (light-core/handle-command st0 (:cmd-map cs-opts) (:privkey-bytes id))
-          help-res (light-core/handle-command st0 {"cmd" "help"} (:privkey-bytes id))]
+          cs-res (hub-dispatch/handle-command st0 (:cmd-map cs-opts) (:privkey-bytes id))
+          help-res (hub-dispatch/handle-command st0 {"cmd" "help"} (:privkey-bytes id))]
       (is (true? (get-in dl-res [:response "ok"])) (pr-str (:response dl-res)))
       (is (= #{"bitecho.org/dev" "bitecho.org/lab-01"}
              (set (map first (get-in dl-res [:response "results"])))))
@@ -171,11 +172,11 @@
 
   (testing "M2 (Rule 5): legacy verb via args/parse-light-node-args + handle-command counts and emits :legacy-verb-used; canonical verb does not"
     (let [id (make-id "d78-legacy-diag")
-          st0 (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
+          st0 (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
           legacy-opts (args/parse-light-node-args ["status" "--state-dir" "/tmp/fake"] {})
-          legacy-res (light-core/handle-command st0 (:cmd-map legacy-opts) (:privkey-bytes id))
+          legacy-res (hub-dispatch/handle-command st0 (:cmd-map legacy-opts) (:privkey-bytes id))
           canon-opts (args/parse-light-node-args ["get" "--state-dir" "/tmp/fake"] {})
-          canon-res (light-core/handle-command st0 (:cmd-map canon-opts) (:privkey-bytes id))]
+          canon-res (hub-dispatch/handle-command st0 (:cmd-map canon-opts) (:privkey-bytes id))]
       (is (= 1 (get-in legacy-res [:state :diagnostics :legacy-verb-used])))
       (is (= 1 (get-in legacy-res [:response "diagnostics" :legacy-verb-used])))
       (is (some #(= :legacy-verb-used (:reason %)) (:effects legacy-res)))

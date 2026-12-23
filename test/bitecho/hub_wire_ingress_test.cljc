@@ -12,9 +12,10 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.light-node.core :as light-core]
             #?(:clj [clojure.java.io :as io])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -39,7 +40,7 @@
 (defn- base-state
   ([] (base-state {}))
   ([overrides]
-   (merge (light-core/init-light-state {:pubkey-hex alice-pub-hex}
+   (merge (hub-pers/init-light-state {:pubkey-hex alice-pub-hex}
                                        {:subnet-id "devnet.bitecho.org"})
           {:epoch 500
            :epoch-initialized? true}
@@ -63,7 +64,7 @@
 
 (defn- strip-volatile-event-ts
   "Normalizes volatile timestamps in `:event-queue` and `:event-history` when comparing
-   `light-core/handle-wire-payload` (wall-clock `now-utc-ms`) against pure `hub-wire/handle-wire-payload`."
+   `hub-dispatch/handle-wire-payload` (wall-clock `now-utc-ms`) against pure `hub-wire/handle-wire-payload`."
   [res]
   (let [strip-q (fn [q]
                   (if (sequential? q)
@@ -105,9 +106,9 @@
                                           :payload (fressian/encode-wire inner)}
                                    (some? outer-sub) (assoc :subnet-id outer-sub)))
          u-hub (hub-wire/unwrap-wire-message payload)
-         u-core (light-core/unwrap-wire-message payload)
+         u-core (hub-wire/unwrap-wire-message payload)
          r-hub (strip-volatile-event-ts (hub-wire/handle-wire-payload st payload (:private alice-kp)))
-         r-core (strip-volatile-event-ts (light-core/handle-wire-payload st payload (:private alice-kp)))]
+         r-core (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st payload (:private alice-kp)))]
      (and (= u-hub u-core)
           (= r-hub r-core)))))
 
@@ -128,14 +129,14 @@
                           req-pqc? (assoc :require-pqc-identity? true)
                           pin-present? (assoc :trusted-mldsa65-pubkeys {bob-pub-hex "deadbeef"})))
          ctx-hub (hub-wire/replication-pointer-verify-ctx st outer-sub pointer)
-         ctx-core (light-core/replication-pointer-verify-ctx st outer-sub pointer)
+         ctx-core (hub-wire/replication-pointer-verify-ctx st outer-sub pointer)
          msg {:type rep-type
               :subnet-id outer-sub
               :path path
               :blob blob
               :pointer pointer}
          r-hub (strip-volatile-event-ts (hub-wire/handle-wire-payload st msg nil))
-         r-core (strip-volatile-event-ts (light-core/handle-wire-payload st msg nil))
+         r-core (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st msg nil))
          mismatch? (not= (.toLowerCase (.trim ^String outer-sub))
                          (.toLowerCase (.trim ^String inner-sub)))
          should-reject? (or mismatch? req-pqc? pin-present?)]
@@ -167,7 +168,7 @@
                                [st0 []]
                                msgs)
           [st-c evs-c] (reduce (fn [[st evs] m]
-                                 (let [r (strip-volatile-event-ts (light-core/handle-wire-payload st m nil))]
+                                 (let [r (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st m nil))]
                                    [(:state r) (into evs (:stdout-events r))]))
                                [st0 []]
                                msgs)]
@@ -187,7 +188,7 @@
                    :body {:bip-id "BIP-999" :bip {:bip-id "BIP-999" :title "Test"}}
                    :signature "00"}
           rh-bad (strip-volatile-event-ts (hub-wire/handle-wire-payload st0 bad-msg nil))
-          rc-bad (strip-volatile-event-ts (light-core/handle-wire-payload st0 bad-msg nil))
+          rc-bad (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st0 bad-msg nil))
           body {:bip-id "BIP-999" :bip {:bip-id "BIP-999" :title "Test"}}
           sig-hex (basalt/bytes->hex
                    (crypto/sign-canonical (:private bob-kp)
@@ -195,7 +196,7 @@
                                            "bitecho.org/dev" :bip-submit bob-pub-hex 500 body)))
           good-msg (assoc bad-msg :signature sig-hex)
           rh-good (strip-volatile-event-ts (hub-wire/handle-wire-payload st0 good-msg nil))
-          rc-good (strip-volatile-event-ts (light-core/handle-wire-payload st0 good-msg nil))]
+          rc-good (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st0 good-msg nil))]
       (is (= rh-bad rc-bad))
       (is (= 1 (get-in rh-bad [:state :diagnostics :governance-replication-rejected])))
       (is (= rh-good rc-good))
@@ -219,9 +220,9 @@
           s1 (mk-snap val1-kp val1-pub-hex)
           s2 (mk-snap val2-kp val2-pub-hex)
           r1-h (hub-wire/handle-wire-chain-state-snapshot st0 s1)
-          r1-c (light-core/handle-wire-chain-state-snapshot st0 s1)
+          r1-c (hub-wire/handle-wire-chain-state-snapshot st0 s1)
           r2-h (hub-wire/handle-wire-chain-state-snapshot (:state r1-h) s2)
-          r2-c (light-core/handle-wire-chain-state-snapshot (:state r1-c) s2)]
+          r2-c (hub-wire/handle-wire-chain-state-snapshot (:state r1-c) s2)]
       (is (= r1-h r1-c))
       (is (empty? (:stdout-events r1-h)))
       (is (= r2-h r2-c))
@@ -234,8 +235,8 @@
     (let [st0 (base-state)]
       (doseq [line ["" "   " "{bad json" "{\"foo\": 1}" "{\"cmd\": \"status\"}"]]
         (let [r-h (hub-wire/process-jsonl-line st0 line (:private alice-kp)
-                                               {:handle-command-fn light-core/handle-command})
-              r-c (light-core/process-jsonl-line st0 line (:private alice-kp))]
+                                               {:handle-command-fn hub-dispatch/handle-command})
+              r-c (hub-dispatch/process-jsonl-line st0 line (:private alice-kp))]
           (is (= (:response r-h) (:response r-c)))
           (is (= (:net-envelopes r-h) (:net-envelopes r-c)))))))
 

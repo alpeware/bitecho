@@ -18,8 +18,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.airgap :as hub-airgap]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.string :as str])
@@ -34,7 +34,7 @@
 (defn- make-light-state []
   (let [kp (crypto/generate-keypair)
         pub-hex (fressian/bytes->hex (:public kp))]
-    {:state (assoc (light-core/init-light-state {:pubkey-hex pub-hex}
+    {:state (assoc (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                                 {:subnet-id "devnet.bitecho.org"})
                    :epoch 75
                    :balance 50000)
@@ -52,10 +52,10 @@
                       good-line (str "L01 [" (count payload) "c sha=" sha8 "]: " payload)
                       bad-sha (if (= sha8 "00000000") "ffffffff" "00000000")
                       bad-line (str "L01 [" (count payload) "c sha=" bad-sha "]: " payload)]
-                  (and (= (light-core/verify-and-strip-chunk-prefixes good-line)
+                  (and (= (hub-airgap/verify-and-strip-chunk-prefixes good-line)
                           (hub-airgap/verify-and-strip-chunk-prefixes good-line))
                        (= payload (:hex (hub-airgap/verify-and-strip-chunk-prefixes good-line)))
-                       (= (light-core/verify-and-strip-chunk-prefixes bad-line)
+                       (= (hub-airgap/verify-and-strip-chunk-prefixes bad-line)
                           (hub-airgap/verify-and-strip-chunk-prefixes bad-line))
                        (false? (:ok? (hub-airgap/verify-and-strip-chunk-prefixes bad-line)))))))
 
@@ -65,7 +65,7 @@
                  ack-bseq (gen/choose 0 5000)
                  now-ms (gen/choose 1000 999999)]
                 (let [{pub :pubkey-hex priv :privkey-bytes} (make-light-state)]
-                  (= (light-core/build-ack-request-map pub priv ack-seq ack-bseq now-ms)
+                  (= (hub-airgap/build-ack-request-map pub priv ack-seq ack-bseq now-ms)
                      (hub-airgap/build-ack-request-map pub priv ack-seq ack-bseq now-ms)))))
 
 (deftest airgap-hub-diag-conservation-and-anchor-test

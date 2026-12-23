@@ -21,13 +21,13 @@
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell :as shell]
@@ -108,7 +108,7 @@
         parsed (cap-dl/parse-datalog-rpc-query raw-q)
         pqc-opts (identity->pqc-cmd-opts identity)]
     (if-not (:ok? parsed)
-      (on-done (light-core/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
+      (on-done (hub-dispatch/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
       (let [parsed-q (:q parsed)
             sub-raw (or (get cmd-map "subnet_id")
                         (get cmd-map "subnet-id")
@@ -226,7 +226,7 @@
                                          "datalog" eff-q
                                          "mode_b_response" (:data rpc-res)
                                          "mode_b_verify_opts" v-opts)]
-                   (on-done (light-core/handle-command st mode-b-cmd (:privkey-bytes identity) pqc-opts))))))))))))
+                   (on-done (hub-dispatch/handle-command st mode-b-cmd (:privkey-bytes identity) pqc-opts))))))))))))
 
 (defn identity->pqc-cmd-opts
   "Extracts transient ML-DSA-65 signing credentials from `identity` (including live
@@ -350,7 +350,7 @@
             direct-send (or (:send-fn p2p-entry) ingress-send)
             mark-disconnected! (fn [err-str]
                                  (when (and state-atom (:p2p-session-id env))
-                                   (let [cmd-res (light-core/handle-command
+                                   (let [cmd-res (hub-dispatch/handle-command
                                                   @state-atom
                                                   (light-rt/build-p2p-channel-state-cmd
                                                    (:p2p-session-id env) false {:error err-str})
@@ -460,7 +460,7 @@
                             out)))]
                   (if (:auto-register-home-set? conn-opts)
                     (let [price (long (or (:home-set-price conn-opts) 10))
-                          hs-res (light-core/handle-command @state-atom {"cmd" "register-home-set" "price" price} privkey)
+                          hs-res (hub-dispatch/handle-command @state-atom {"cmd" "register-home-set" "price" price} privkey)
                           replay-envs (hub-session/build-unacked-replay-envelopes @state-atom privkey)
                           envs (into (vec replay-envs) (:net-envelopes hs-res))]
                       (if (seq envs)
@@ -529,7 +529,7 @@
         fetch-seq-fn (:fetch-remote-pointer-seq! io)
         run-prep-and-post!
         (fn [eff-cmd]
-          (let [prep (light-core/prepare-artifact-put @state-atom eff-cmd (:privkey-bytes identity) sub-str)]
+          (let [prep (hub-dispatch/prepare-artifact-put @state-atom eff-cmd (:privkey-bytes identity) sub-str)]
             (if-not (:ok? prep)
               (on-done (dissoc prep :ok?))
               (let [finish-art! (fn [net-receipt]
@@ -649,7 +649,7 @@
                                                 commit-intent!
                                                 (fn [res-map outcome]
                                                   (if-let [intent (:fanout-intent res-map)]
-                                                    (let [committed (light-core/commit-delivery-outcome
+                                                    (let [committed (hub-dispatch/commit-delivery-outcome
                                                                      @state-atom
                                                                      intent
                                                                      (assoc outcome :now-ms (now-ms)))]
@@ -747,7 +747,7 @@
                                                                    (if (= verb "send")
                                                                      (do
                                                                        (when-let [intent (:fanout-intent res)]
-                                                                         (swap! state-atom #(:state (light-core/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error perm-err :now-ms (now-ms)}))))
+                                                                         (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error perm-err :now-ms (now-ms)}))))
                                                                        ((:sync-conn-diagnostics! io) state-atom conn-atom)
                                                                        (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
                                                                          ((:save-state-async! io) state-file @state-atom))
@@ -808,7 +808,7 @@
                                                                                          (if (= verb "send")
                                                                                            (do
                                                                                              (when-let [intent (:fanout-intent res)]
-                                                                                               (swap! state-atom #(:state (light-core/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
+                                                                                               (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
                                                                                              (swap! state-atom assoc :connected? true :connection-error nil)
                                                                                              ((:sync-conn-diagnostics! io) state-atom conn-atom)
                                                                                              (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
@@ -831,7 +831,7 @@
                                                                                          (if (= verb "send")
                                                                                            (do
                                                                                              (when-let [intent (:fanout-intent res)]
-                                                                                               (swap! state-atom #(:state (light-core/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
+                                                                                               (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
                                                                                              ((:sync-conn-diagnostics! io) state-atom conn-atom)
                                                                                              (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
                                                                                                ((:save-state-async! io) state-file @state-atom))
@@ -896,7 +896,7 @@
                                   run-prep!
                                   (fn [st-for-prep]
                                     (let [sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id st-for-prep) "global"))
-                                          prep (light-core/prepare-storage-put st-for-prep effective-map-with-now (:privkey-bytes identity) sub-str)]
+                                          prep (hub-dispatch/prepare-storage-put st-for-prep effective-map-with-now (:privkey-bytes identity) sub-str)]
                                       (if-not (:ok? prep)
                                         (after-cmd! (cond-> (dissoc prep :ok?)
                                                       (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
@@ -936,7 +936,7 @@
                                                                          (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
                                   run-handle!
                                   (fn [st-for-cmd]
-                                    (let [cmd-res (light-core/handle-command
+                                    (let [cmd-res (hub-dispatch/handle-command
                                                    st-for-cmd effective-map-with-now (:privkey-bytes identity)
                                                    (identity->pqc-cmd-opts identity))]
                                       (after-cmd! (if hydrated-from-cache?
@@ -1068,7 +1068,7 @@
    and `state-file` are provided, and emits stdout events."
   [state-atom privkey-bytes emit-event! sid connected? opts state-file save-state!]
   (when state-atom
-    (let [cmd-res (light-core/handle-command
+    (let [cmd-res (hub-dispatch/handle-command
                    @state-atom
                    (light-rt/build-p2p-channel-state-cmd sid connected? opts)
                    privkey-bytes)]
@@ -1085,7 +1085,7 @@
    and routes any follow-up `:net-envelopes`."
   [state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom]
   (when (and payload state-atom)
-    (let [r (light-core/handle-wire-payload
+    (let [r (hub-dispatch/handle-wire-payload
              @state-atom payload privkey-bytes
              {:transport-ip transport-ip :now-ms (now-ms)})]
       (reset! state-atom (:state r))
@@ -1364,7 +1364,7 @@
                                 (:vcs-verb? cls)
                                 (if-let [h (:handle-vcs! io)]
                                   (h cmd-map state-atom identity state-file effective-relay-url done-one!)
-                                  (done-one! (light-core/handle-command
+                                  (done-one! (hub-dispatch/handle-command
                                               @state-atom cmd-map (:privkey-bytes identity)
                                               (identity->pqc-cmd-opts identity))))
 
@@ -1378,7 +1378,7 @@
                                         run-prep!
                                         (fn [st-for-prep]
                                           (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
-                                                prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
+                                                prep (hub-dispatch/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
                                             (if-not (:ok? prep)
                                               (done-one! (cond-> (dissoc prep :ok?)
                                                            (and hyd-read? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
@@ -1415,7 +1415,7 @@
                                                                   (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
                                       run-handle!
                                       (fn [st-for-cmd]
-                                        (let [cmd-res (light-core/handle-command
+                                        (let [cmd-res (hub-dispatch/handle-command
                                                        st-for-cmd cmd-map (:privkey-bytes identity)
                                                        (identity->pqc-cmd-opts identity))]
                                           (done-one! (if hyd-read?
@@ -1727,7 +1727,7 @@
                                           (catch #?(:clj Throwable :cljs :default) _ nil)))]
         (when wire-bytes
           (let [st0 @state-atom
-                r (light-core/handle-wire-payload
+                r (hub-dispatch/handle-wire-payload
                    st0 wire-bytes (:privkey-bytes identity)
                    {:transport-ip (str "relay:" (or (:relay-url st0) "http-relay"))
                     :now-ms (now-ms)})]
@@ -1764,7 +1764,7 @@
           st @state-atom]
       (doseq [[sid _] (:sessions st)]
         (try
-          (let [rx-res (light-core/retransmit-unacked-outbox @state-atom sid t 30000)]
+          (let [rx-res (hub-dispatch/retransmit-unacked-outbox @state-atom sid t 30000)]
             (when (not= @state-atom (:state rx-res))
               (reset! state-atom (:state rx-res))
               (when (some? state-file)
@@ -1776,7 +1776,7 @@
                 ((:emit! io) evt))))
           (catch #?(:clj Throwable :cljs :default) _ nil)))
       (doseq [{:keys [session-id cmd]} (light-rt/plan-auto-reoffer-commands @state-atom t (:autonomous? opts))]
-        (swap! state-atom light-core/record-reoffer-attempt session-id t)
+        (swap! state-atom hub-dispatch/record-reoffer-attempt session-id t)
         (when (some? state-file)
           ((:save-state-async! io) state-file @state-atom))
         ((:dispatch-cmd! io) cmd)))
@@ -1848,7 +1848,7 @@
                             ctx
                             (fn []
                               (let [st @state-atom
-                                    r (light-core/handle-wire-payload
+                                    r (hub-dispatch/handle-wire-payload
                                        st payload (:privkey-bytes identity)
                                        {:transport-ip ((:node-transport-ip io) client-node)
                                         :now-ms (now-ms)})
@@ -1922,7 +1922,7 @@
         poll-ep (let [st @state-atom
                       ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
                   (when (pos? ep) ep))
-        subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))]
+        subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))]
     ((:poll-relay! io)
      relay-url pk-hex priv-bytes
      (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 0 :state-atom state-atom}
@@ -1945,7 +1945,7 @@
                                                       (catch #?(:clj Throwable :cljs :default) _ nil)))]
                     (if-not wire-bytes
                       acc
-                      (let [r (light-core/handle-wire-payload
+                      (let [r (hub-dispatch/handle-wire-payload
                                @state-atom wire-bytes priv-bytes
                                {:transport-ip (str "relay:" (or (:relay-url opts) "http-relay"))
                                 :now-ms (now-ms)})]
@@ -2282,7 +2282,7 @@
                                 "seq" (get-in resp [:account :seq] 0)
                                 "deps" (vec (get-in resp [:account :deps] []))
                                 "finalized_epoch" (:finalized-epoch resp 0)}
-                           res (light-core/handle-command @state-atom cmd privkey-bytes)]
+                           res (hub-dispatch/handle-command @state-atom cmd privkey-bytes)]
                        (reset! state-atom (:state res))
                        (on-done {:ok? true :state @state-atom :accountz resp}))
                      (on-done {:ok? false :error "no-account-in-accountz"}))
@@ -3783,7 +3783,7 @@
                       (let [st @state-atom
                             st-rej (+ (long (or (get-in st [:diagnostics :p2p-signaling-rejected]) 0))
                                       (long (or (get-in st [:diagnostics :broadcast-rejected]) 0)))
-                            res (light-core/handle-wire-payload
+                            res (hub-dispatch/handle-wire-payload
                                  st payload (:privkey-bytes identity)
                                  {:transport-ip ((:node-transport-ip io) peer-node)
                                   :now-ms (now-ms)})
@@ -4083,8 +4083,8 @@
                                 curr-epoch (:epoch state)
                                 ice-ufrag (get-in state [:ice-creds :ufrag])
                                 ice-pwd (get-in state [:ice-creds :pwd])
-                                env-curr (light-core/build-home-set-envelope pub privkey-bytes home-set price curr-epoch ice-ufrag ice-pwd)
-                                env-nil (light-core/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
+                                env-curr (hub-session/build-home-set-envelope pub privkey-bytes home-set price curr-epoch ice-ufrag ice-pwd)
+                                env-nil (hub-session/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
                             [env-curr env-nil])
                           [])
           replay-envs (hub-session/build-unacked-replay-envelopes state privkey-bytes)]
@@ -4408,7 +4408,7 @@
                     ptr-path (:path parsed)
                     proceed-prep!
                     (fn [min-remote-seq]
-                      (let [prep (light-core/prepare-vcs-write
+                      (let [prep (hub-dispatch/prepare-vcs-write
                                   st0
                                   (assoc write-spec
                                          :parsed parsed
@@ -4536,7 +4536,7 @@
                                   hyd-st (reduce-kv (fn [st c bs] (cache/inject-hydrated-blob st c bs))
                                                     st0
                                                     (:blobs e-res))
-                                  cmd-res (light-core/handle-command
+                                  cmd-res (hub-dispatch/handle-command
                                            hyd-st cmd-map (:privkey-bytes identity)
                                            (identity->pqc-cmd-opts identity))
                                   resp0 (:response cmd-res)

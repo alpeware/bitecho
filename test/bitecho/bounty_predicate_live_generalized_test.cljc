@@ -19,8 +19,9 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
-            [bitecho.light-node.core :as light-core]
             [bitecho.state-machine :as sm]
             #?(:clj [bitecho.core.mesh :as mesh])
             #?(:clj [bitecho.light-node.cli :as cli])
@@ -88,13 +89,13 @@
                                   10)]
     (testing "Pure build-bounty-escrow-predicate works live through state_machine :lock-intent -> :release-intent"
       (is (true? (:ok? pred)))
-      (let [ln-payer (-> (light-core/init-light-state {:pubkey (:pubkey payer)
+      (let [ln-payer (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)
                                                        :principal-id (:principal-id payer)}
                                                       {:subnet-id "bitecho.org/dev"
                                                        :epoch 10})
                          (assoc-in [:account :balance] 10000)
                          (assoc-in [:account :spendable] 10000))
-            bcr (light-core/handle-command
+            bcr (hub-dispatch/handle-command
                  ln-payer
                  {"cmd" "bounty-create"
                   "subnet_id" "bitecho.org/dev"
@@ -160,7 +161,7 @@
                        :trace/actor-pubkey (str/upper-case (:pubkey claimant))
                        :trace/deliverable-cid "cid-head-1"}]
               deliv {:summary "shipped" :patch-cid "abcd" :trace-head-hash "cid-head-1"}
-              settle-res (light-core/handle-command
+              settle-res (hub-dispatch/handle-command
                           (:state bcr)
                           {"cmd" "bounty-settle"
                            "subnet_id" "bitecho.org/dev"
@@ -227,7 +228,7 @@
           (is (= (+ 500 expected-payout) (get-in sm-settled [:ledger (:pubkey claimant) :balance])))
           (is (= expected-take (:total-burned sm-settled)))
           ;; Failed predicate evaluation (wrong actor & mismatched trace-head-hash) must fail closed
-          (let [bad-settle (light-core/handle-command
+          (let [bad-settle (hub-dispatch/handle-command
                             (:state bcr)
                             {"cmd" "bounty-settle"
                              "subnet_id" "bitecho.org/dev"
@@ -250,7 +251,7 @@
                         {:bounty-id bid :amount-ech 2000 :claimant-pubkey (:pubkey claimant)
                          :current-epoch 10 :deliverable deliv :traces traces
                          :take-bps 25 :min-take-bps 50 :require-take-bps? true})
-                zero-amt (light-core/handle-command
+                zero-amt (hub-dispatch/handle-command
                           ln-payer
                           {"cmd" "bounty-create"
                            "subnet_id" "bitecho.org/dev"
@@ -263,7 +264,7 @@
                            "amount" 0}
                           (:priv payer)
                           (:opts payer))
-                legacy-bcr (light-core/handle-command
+                legacy-bcr (hub-dispatch/handle-command
                             ln-payer
                             {"cmd" "bounty-create"
                              "subnet_id" "bitecho.org/dev"
@@ -288,13 +289,13 @@
 (deftest generalized-bounty-mesh-and-datalog-projection-test
   (let [payer (make-ed-actor "payer-ed")
         claimant (make-ed-actor "claimant-ed")
-        st0 (-> (light-core/init-light-state {:pubkey (:pubkey payer)}
+        st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)}
                                              {:subnet-id "bitecho.org/dev"
                                               :epoch 20
                                               :economy-enabled? true})
                 (assoc-in [:account :balance] 5000)
                 (assoc-in [:account :spendable] 5000))
-        bcr (light-core/handle-command
+        bcr (hub-dispatch/handle-command
              st0
              {"cmd" "bounty-create"
               "subnet_id" "bitecho.org/dev"
@@ -307,7 +308,7 @@
               "amount" 1000}
              (:priv payer))
         st1 (:state bcr)
-        bcr2 (light-core/handle-command
+        bcr2 (hub-dispatch/handle-command
               st1
               {"cmd" "bounty-create"
                "subnet_id" "bitecho.org/dev"
@@ -322,7 +323,7 @@
         st2 (:state bcr2)
         indexed (read-index/query-bounties (:read-index st2) {:subnet "bitecho.org/dev" :escrowed? true})
         cap-indexed (read-index/query-capabilities (:read-index st2) {:subnet "bitecho.org/dev"})
-        clist (light-core/handle-command st2 {"cmd" "capability-list" "subnet_id" "bitecho.org/dev"} (:priv payer))
+        clist (hub-dispatch/handle-command st2 {"cmd" "capability-list" "subnet_id" "bitecho.org/dev"} (:priv payer))
         remote-pqc (make-pqc-actor "remote-claimant-pqc")
         remote-pred (escrow/build-bounty-escrow-predicate
                      {:bounty-id "b-remote-pqc"
@@ -331,14 +332,14 @@
                       :min-traces 1
                       :expires-epoch 45
                       :take-bps 100})
-        remote-ln (-> (light-core/init-light-state {:pubkey (:pubkey remote-pqc)
+        remote-ln (-> (hub-pers/init-light-state {:pubkey (:pubkey remote-pqc)
                                                     :principal-id (:principal-id remote-pqc)}
                                                    {:subnet-id "bitecho.org/dev"
                                                     :epoch 20
                                                     :economy-enabled? true})
                       (assoc-in [:account :balance] 5000)
                       (assoc-in [:account :spendable] 5000))
-        remote-settle (light-core/handle-command
+        remote-settle (hub-dispatch/handle-command
                        remote-ln
                        {"cmd" "bounty-settle"
                         "subnet_id" "bitecho.org/dev"
@@ -430,11 +431,11 @@
          bid (str "b-prop-" idx)
          curr-ep 100
          expires-ep 150
-         ln0 (-> (light-core/init-light-state {:pubkey (:pubkey payer)}
+         ln0 (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)}
                                               {:subnet-id "bitecho.org/dev" :epoch curr-ep})
                  (assoc-in [:account :balance] (+ amount-ech 1000))
                  (assoc-in [:account :spendable] (+ amount-ech 1000)))
-         bcr (light-core/handle-command
+         bcr (hub-dispatch/handle-command
               ln0
               {"cmd" "bounty-create"
                "subnet_id" "bitecho.org/dev"
@@ -452,7 +453,7 @@
                          :trace/deliverable-cid (str "cid-" idx "-" i)})
                       (range min-traces))
          deliv {:report "verified" :trace-head-hash (str "cid-" idx "-0")}
-         bst (light-core/handle-command
+         bst (hub-dispatch/handle-command
               (:state bcr)
               {"cmd" "bounty-settle"
                "subnet_id" "bitecho.org/dev"

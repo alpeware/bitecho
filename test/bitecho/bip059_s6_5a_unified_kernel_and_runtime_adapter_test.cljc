@@ -7,8 +7,9 @@
    - Static acyclicity, 4-shell live runtime_adapter wiring, and DIAG/ATOMS ratchet"
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -24,7 +25,7 @@
   []
   (let [kp (crypto/generate-keypair)
         pub-hex (fressian/bytes->hex (:public kp))]
-    {:state (light-core/init-light-state pub-hex {:subnet-id "devnet.bitecho.org"})
+    {:state (hub-pers/init-light-state pub-hex {:subnet-id "devnet.bitecho.org"})
      :privkey (:private kp)
      :pubkey pub-hex}))
 
@@ -241,12 +242,12 @@
   (testing "H1: handle-command via kernel/step preserves :fanout-intent (broadcast) and never drops extra keys"
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public kp))
-          st-funded (-> (light-core/init-light-state pub-hex
+          st-funded (-> (hub-pers/init-light-state pub-hex
                                                      {:epoch 85690
                                                       :subnet-id "s65a.test/soak"
                                                       :subscribed-subnets #{"s65a.test/soak"}})
                         (assoc :account {:balance 100000 :spendable 100000 :finalized-epoch 85690}))
-          b-res (light-core/handle-command
+          b-res (hub-dispatch/handle-command
                  st-funded
                  {"cmd" "broadcast" "subnet_id" "s65a.test/soak" "text" "hello-h1" "now_ms" 1795000000000}
                  (:private kp))]
@@ -274,7 +275,7 @@
                         :subnet-id "devnet.bitecho.org"
                         :dispatch-fn (fn [& _] (vswap! fallback-calls inc) {:state state :response {"ok" false}})})
               reply (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx))
-              direct (light-core/handle-command state cmd privkey)]
+              direct (hub-dispatch/handle-command state cmd privkey)]
           (is (= 0 @fallback-calls) (str "Hub-owned cmd " (get cmd "cmd") " MUST route directly in kernel, not fallback"))
           (is (some? reply) (str "Expected :light/command-result emit for " (get cmd "cmd")))
           (is (= (:response direct) (get-in reply [:payload :response]))

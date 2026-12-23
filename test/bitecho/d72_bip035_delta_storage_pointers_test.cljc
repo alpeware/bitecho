@@ -15,9 +15,11 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.state.root :as root]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -351,21 +353,21 @@
     (let [{:keys [priv pub]} (make-kp)
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           big-doc {:cfg (apply str (repeat 250 "config-")) :count 1 :tags #{"init"}}
-          prep0 (light-core/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
+          prep0 (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep0)))
-          com0 (light-core/commit-storage-put-outcome st0 (:publish-intent prep0) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+          com0 (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep0) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
           _ (is (true? (:ok? com0)))
           st1 (:state com0)
           ;; Swap! move on the same slot without needing explicit :seq
           doc2 (assoc big-doc :count 2)
-          prep1 (light-core/prepare-storage-put st1 {"cmd" "storage-put" "slot" "cfg" "mode" "swap" "data" doc2 "burn" 0} priv "devnet")
+          prep1 (hub-dispatch/prepare-storage-put st1 {"cmd" "storage-put" "slot" "cfg" "mode" "swap" "data" doc2 "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep1)))
           _ (is (= :delta (get-in prep1 [:publish-intent :mode])))
-          com1 (light-core/commit-storage-put-outcome st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+          com1 (hub-storage/commit-storage-put-outcome st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
           _ (is (true? (:ok? com1)))
           st2 (:state com1)
           ;; Simulate cold cache hydration after strip-sensitive-keys drops inline blobs & read-cache
-          st-persisted (light-core/strip-sensitive-keys st2)
+          st-persisted (hub-pers/strip-sensitive-keys st2)
           _ (is (empty? (:storage-blobs st-persisted)))
           _ (is (nil? (:storage-read-cache st-persisted)))
           needed-cids (cache/resolve-read-chain-cids st-persisted "storage-get" {"cmd" "storage-get" "slot" "cfg" "subnet_id" "devnet"})
@@ -376,7 +378,7 @@
           st-hyd (-> st-persisted
                      (cache/inject-hydrated-blob b0-cid (get-in st2 [:storage-blobs b0-cid]))
                      (cache/inject-hydrated-blob b1-cid (get-in st2 [:storage-blobs b1-cid])))
-          get-res (light-core/handle-command st-hyd {"cmd" "storage-get" "slot" "cfg" "subnet_id" "devnet"} priv)]
+          get-res (hub-dispatch/handle-command st-hyd {"cmd" "storage-get" "slot" "cfg" "subnet_id" "devnet"} priv)]
       (is (true? (get-in get-res [:response "ok"])))
       (is (= doc2 (get-in get-res [:response "data"])))
       ;; normalize-artifact-pointer preserves BIP-035 optional scalar fields cleanly
@@ -386,8 +388,8 @@
         (is (= b0-cid (:pointer/anchor-cid norm-v2))))
       ;; Live BIP-034 clj-datalog read-index tracks delta scalars on swap! and retracts on reset!
       (let [idx-delta (first (read-index/query-pointers (:read-index st2) {:kind :storage :subnet "devnet"}))
-            prep-rst (light-core/prepare-storage-put st2 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" (assoc doc2 :count 3) "burn" 0} priv "devnet")
-            com-rst (light-core/commit-storage-put-outcome st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+            prep-rst (hub-dispatch/prepare-storage-put st2 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" (assoc doc2 :count 3) "burn" 0} priv "devnet")
+            com-rst (hub-storage/commit-storage-put-outcome st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
             st3 (:state com-rst)
             idx-full (first (read-index/query-pointers (:read-index st3) {:kind :storage :subnet "devnet"}))]
         (is (= :delta (:pointer/mode idx-delta)))
@@ -407,8 +409,8 @@
     (let [{:keys [priv pub]} (make-kp)
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           ;; C1: failed commit-storage-put-outcome returns integer seq, never fn object
-          prep-fail (light-core/prepare-storage-put st0 {"cmd" "storage-put" "slot" "err" "mode" "reset" "data" {:x 1} "burn" 0} priv "devnet")
-          com-fail (light-core/commit-storage-put-outcome st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"})]
+          prep-fail (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "err" "mode" "reset" "data" {:x 1} "burn" 0} priv "devnet")
+          com-fail (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"})]
       (is (false? (:ok? com-fail)))
       (is (integer? (get-in com-fail [:response "seq"])))
       (is (= 1 (get-in com-fail [:response "seq"]))))
@@ -482,9 +484,9 @@
     (let [{:keys [priv pub]} (make-kp)
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           big-doc {:cfg (apply str (repeat 200 "z-")) :v 1}
-          p0 (light-core/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cold" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
-          st1 (:state (light-core/commit-storage-put-outcome st0 (:publish-intent p0) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
-          st-cold (light-core/strip-sensitive-keys st1)]
+          p0 (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cold" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
+          st1 (:state (hub-storage/commit-storage-put-outcome st0 (:publish-intent p0) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
+          st-cold (hub-pers/strip-sensitive-keys st1)]
       (is (= [(:cid (:publish-intent p0))]
              (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "swap" "subnet_id" "devnet"})))
       (is (= [(:cid (:publish-intent p0))]
@@ -509,13 +511,13 @@
                          :pointer (assoc (:pointer r0)
                                          :pointer/mode :delta
                                          "chain-depth" "not-a-num"))
-          bad-res (light-core/handle-wire-payload {:pubkey pub :subnet-id "devnet"} bad-msg priv)
+          bad-res (hub-dispatch/handle-wire-payload {:pubkey pub :subnet-id "devnet"} bad-msg priv)
           _ (is (= 1 (get-in bad-res [:state :diagnostics :replication-rejected])))
           ok-msg1 (assoc hdr :path (:pointer/path (:pointer r0)) :blob (:blob r0) :pointer (:pointer r0))
-          s-rep1 (:state (light-core/handle-wire-payload {:pubkey pub :subnet-id "devnet"} ok-msg1 priv))
+          s-rep1 (:state (hub-dispatch/handle-wire-payload {:pubkey pub :subnet-id "devnet"} ok-msg1 priv))
           _ (is (some? (get-in s-rep1 [:storage-blobs (:cid r0)])))
           ok-msg2 (assoc hdr :path (:pointer/path (:pointer r1)) :blob (:blob r1) :pointer (:pointer r1))
-          s-rep2 (:state (light-core/handle-wire-payload s-rep1 ok-msg2 priv))]
+          s-rep2 (:state (hub-dispatch/handle-wire-payload s-rep1 ok-msg2 priv))]
       (is (nil? (get-in s-rep2 [:storage-blobs (:cid r0)])))
       (is (nil? (get-in s-rep2 [:blobs (:cid r0)])))
       (is (some? (get-in s-rep2 [:storage-blobs (:cid r1)]))))
@@ -539,7 +541,7 @@
                        :economy-enabled? true
                        :storage-pointers {["devnet" (str "storage/" pub "/l4")] (:pointer r0)}
                        :storage-min-seqs {["devnet" (str "storage/" pub "/l4")] 1}}
-            prep-err (light-core/prepare-storage-put st-broken
+            prep-err (hub-dispatch/prepare-storage-put st-broken
                                                      {"cmd" "storage-put" "slot" "l4" "mode" "swap"
                                                       "data" (assoc base-doc :v 3) "burn" 0}
                                                      priv "devnet")]

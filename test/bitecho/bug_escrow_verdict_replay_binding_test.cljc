@@ -16,7 +16,8 @@
             [bitecho.economy.puzzle]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -188,7 +189,7 @@
         puzzle-cid (puzzle/puzzle-cid puzzle-src)
         sig-a (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "PASS")
         mk-state (fn [eid]
-                   (-> (light-core/init-light-state {:pubkey (:pubkey-hex receiver)} {:epoch 20})
+                   (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex receiver)} {:epoch 20})
                        (assoc :finalized-epoch 20
                               :escrows {eid {:escrow-id eid
                                              :payer (:pubkey-hex payer)
@@ -200,14 +201,14 @@
                                              :created-epoch 10
                                              :expires-epoch 50
                                              :status :locked}})))
-        res-a (light-core/handle-command
+        res-a (hub-dispatch/handle-command
                (mk-state eid-a)
                {"cmd" "release-intent"
                 "escrow_id" eid-a
                 "puzzle_source" puzzle-src
                 "solution" (pr-str {:sig sig-a})}
                (:privkey-bytes receiver))
-        res-b-replay (light-core/handle-command
+        res-b-replay (hub-dispatch/handle-command
                       (mk-state eid-b)
                       {"cmd" "release-intent"
                        "escrow_id" eid-b

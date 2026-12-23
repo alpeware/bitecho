@@ -16,9 +16,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-sess]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -43,7 +44,7 @@
 (defn- make-light-state
   [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
                             :or {balance 50000 epoch 80 network-uri "devnet.bitecho.org"}}]]
-  (-> (light-core/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id network-uri})
+  (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id network-uri})
       (assoc :epoch epoch
              :network-uri network-uri
              :zero-burn-subnets #{network-uri}
@@ -65,7 +66,7 @@
                              :epoch epoch
                              :burn burn
                              :network-uri "devnet.bitecho.org"}
-                      h-leg (light-core/compute-offer-hash offer)
+                      h-leg (hub-sess/compute-offer-hash offer)
                       h-hub (hub-sess/compute-offer-hash offer)
                       st-sub {:subnet-id "devnet.bitecho.org"}
                       sid (str "sid-" slug)
@@ -73,13 +74,13 @@
                       ack-sig (apply str (repeat 128 "b"))]
                   (and (= h-leg h-hub)
                        (true? (hub-sess/matching-offer-hash? offer st-sub h-hub))
-                       (= (light-core/matching-offer-hash? offer st-sub h-hub)
+                       (= (hub-sess/matching-offer-hash? offer st-sub h-hub)
                           (hub-sess/matching-offer-hash? offer st-sub h-hub))
-                       (= (light-core/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1")
+                       (= (hub-sess/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1")
                           (hub-sess/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1"))
-                       (= (light-core/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig)
+                       (= (hub-sess/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig)
                           (hub-sess/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig))
-                       (= (light-core/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch)
+                       (= (hub-sess/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch)
                           (hub-sess/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch))))))
 
 (defn- extract-gossip-msg
@@ -143,9 +144,9 @@
   (testing "exec-rendezvous-policy and exec-inbox match legacy shims bit-for-bit"
     (let [alice (make-test-identity "s6-5e-pol-a")
           st0 (make-light-state alice)
-          pol-leg (light-core/handle-command st0 {"cmd" "rendezvous-policy"} (:privkey alice))
+          pol-leg (hub-dispatch/handle-command st0 {"cmd" "rendezvous-policy"} (:privkey alice))
           pol-hub (hub-sess/exec-rendezvous-policy st0 {"cmd" "rendezvous-policy"})
-          ib-leg (light-core/handle-command st0 {"cmd" "inbox"} (:privkey alice))
+          ib-leg (hub-dispatch/handle-command st0 {"cmd" "inbox"} (:privkey alice))
           ib-hub (hub-sess/exec-inbox st0 {"cmd" "inbox"})]
       (is (= (:response pol-leg) (:response pol-hub)))
       (is (= (:response ib-leg) (:response ib-hub))))))

@@ -7,7 +7,7 @@
    - Item 9 (Gate 4): Monotonic `status/monotonic-delta-ms` + `status/ctl-latency-excluded-cmd?`.
    - Item 12 (Gate 6): Off-heap AB attribution (`snapshot_scratch_ab_bytes`, `gc_attribution_mode`, `<= 5%` gate)."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [clojure.test :refer [deftest is testing]]
@@ -247,15 +247,15 @@
                                   :pointers {"a/b" {:pointer/path "a/b" :pointer/cid (str "cid-" idx)}}})
                       st1 (mk-state 1)
                       st2 (mk-state 2)
-                      b1-reused (light-core/encode-light-state st1 {:reusable-writer rw})
+                      b1-reused (hub-pers/encode-light-state st1 {:reusable-writer rw})
                       cap1 (fressian/writer-capacity-bytes rw)
                       ;; Consume/decode b1-reused before reusing rw (zero-copy view on CLJS, guarded in shell)
-                      dec1 (light-core/decode-light-state b1-reused)
-                      b2-reused (light-core/encode-light-state st2 {:reusable-writer rw})
+                      dec1 (hub-pers/decode-light-state b1-reused)
+                      b2-reused (hub-pers/encode-light-state st2 {:reusable-writer rw})
                       cap2 (fressian/writer-capacity-bytes rw)
-                      b2-fresh (light-core/encode-light-state st2)
-                      dec2-reused (light-core/decode-light-state b2-reused)
-                      dec2-fresh (light-core/decode-light-state b2-fresh)]
+                      b2-fresh (hub-pers/encode-light-state st2)
+                      dec2-reused (hub-pers/decode-light-state b2-reused)
+                      dec2-fresh (hub-pers/decode-light-state b2-fresh)]
                   (and (pos? cap1)
                        (>= cap2 cap1)
                        (<= cap2 (* 4 (max 65536 (fressian/count-bytes b2-fresh))))

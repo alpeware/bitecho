@@ -5,7 +5,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.sync :as hub-sync]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -58,7 +58,7 @@
                                (core-mesh/build-validator-chain-state-snapshot st v axiom-pk "n-before"))
                              [[v-node1 st-node1] [v-node2 st-node2] [v-node3 st-node3]
                               [v-ns1 st-ns1-drifted] [v-ns2 st-ns2-drifted] [v-ns3 st-ns3-drifted]])
-          sel-before (light-core/verify-chain-state-quorum
+          sel-before (hub-sync/verify-chain-state-quorum
                       snaps-before {:trusted-validators (mapv :pubkey-hex vals6)
                                     :expected-nonce "n-before"
                                     :expected-pubkey axiom-pk})]
@@ -89,7 +89,7 @@
                                 (core-mesh/build-validator-chain-state-snapshot st v axiom-pk "n-after"))
                               [[v-node1 st-node1] [v-node2 st-node2] [v-node3 st-node3]
                                [v-ns1 st-ns1-healed] [v-ns2 st-ns2-repaired] [v-ns3 st-ns3-healed]])
-            sel-after (light-core/verify-chain-state-quorum
+            sel-after (hub-sync/verify-chain-state-quorum
                        snaps-after {:trusted-validators (mapv :pubkey-hex vals6)
                                     :expected-nonce "n-after"
                                     :expected-pubkey axiom-pk})]

@@ -9,8 +9,11 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node :as shell]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -42,7 +45,7 @@
           id (shell/load-or-create-light-identity! (str tmp-dir))
           pubkey (or (:pubkey-hex id) (:pubkey id))
           privkey-bytes (:privkey-bytes id)
-          state-atom (atom (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"}))
+          state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
           bootstrap {:nodes {:node1 {:pubkey "302a300506032b65700321001111111111111111111111111111111111111111111111111111111111111111"
                                      :ip "127.0.0.1" :port 5010}}}
           ;; opts without :accountz-fetcher, and with inband returning empty snapshots
@@ -60,7 +63,7 @@
           id (shell/load-or-create-light-identity! (str tmp-dir))
           pubkey (or (:pubkey-hex id) (:pubkey id))
           privkey-bytes (:privkey-bytes id)
-          state-atom (atom (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"}))
+          state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
           bootstrap {:nodes {:node1 {:pubkey "302a300506032b65700321001111111111111111111111111111111111111111111111111111111111111111"
                                      :ip "127.0.0.1" :port 5010}}}
           fetcher-called (atom false)
@@ -88,7 +91,7 @@
           peer-kp (crypto/generate-keypair)
           peer-pub (basalt/bytes->hex (:public peer-kp))
           sid "test-open-session-sid-001"
-          initial-st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          initial-st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                          (assoc-in [:sessions sid]
                                    {:session-id sid
                                     :state "open"
@@ -102,7 +105,7 @@
                       "session_id" sid
                       "transport" "udp"
                       "candidates" ["127.0.0.1:9002"]}
-          res (light-core/handle-command initial-st answer-cmd (:privkey-bytes id))]
+          res (hub-dispatch/handle-command initial-st answer-cmd (:privkey-bytes id))]
       ;; Response assertions
       (is (true? (get-in res [:response "ok"])))
       (is (= "open" (get-in res [:response "phase"])) "Response phase must remain 'open'")
@@ -123,7 +126,7 @@
           peer-kp (crypto/generate-keypair)
           peer-pub (basalt/bytes->hex (:public peer-kp))
           sid "test-open-session-sid-002"
-          initial-st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          initial-st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                          (assoc-in [:sessions sid]
                                    {:session-id sid
                                     :state "open"
@@ -138,7 +141,7 @@
                       "transport" "udp"
                       "candidates" ["127.0.0.1:9002"]
                       "force_dial" true}
-          res (light-core/handle-command initial-st answer-cmd (:privkey-bytes id))]
+          res (hub-dispatch/handle-command initial-st answer-cmd (:privkey-bytes id))]
       (is (some? (:p2p-dial res)) ":p2p-dial must be present when force_dial true is passed"))))
 
 ;; =============================================================================
@@ -160,10 +163,10 @@
           main-offer (assoc base-offer :network-uri "mainnet.bitecho.org")
           unbound-offer base-offer
 
-          h-dev (light-core/compute-offer-hash dev-offer)
-          h-test (light-core/compute-offer-hash test-offer)
-          h-main (light-core/compute-offer-hash main-offer)
-          h-unbound (light-core/compute-offer-hash unbound-offer)]
+          h-dev (hub-session/compute-offer-hash dev-offer)
+          h-test (hub-session/compute-offer-hash test-offer)
+          h-main (hub-session/compute-offer-hash main-offer)
+          h-unbound (hub-session/compute-offer-hash unbound-offer)]
       ;; All 3 network hashes must be distinct from each other and from unbound
       (is (not= h-dev h-test))
       (is (not= h-dev h-main))
@@ -191,28 +194,28 @@
                       :price 0
                       :home-node "node1"}
           bound-offer (assoc base-offer :network-uri "devnet.bitecho.org")
-          h-bound (light-core/compute-offer-hash bound-offer)
-          h-unbound (light-core/compute-offer-hash base-offer)
+          h-bound (hub-session/compute-offer-hash bound-offer)
+          h-unbound (hub-session/compute-offer-hash base-offer)
           h-sealed-bound (sealed/offer-hash bound-offer)
           h-sealed-unbound (sealed/offer-hash base-offer)]
-      (is (true? (light-core/matching-offer-hash? bound-offer st h-bound))
+      (is (true? (hub-session/matching-offer-hash? bound-offer st h-bound))
           "Must match bound compute-offer-hash")
-      (is (true? (light-core/matching-offer-hash? bound-offer st h-unbound))
+      (is (true? (hub-session/matching-offer-hash? bound-offer st h-unbound))
           "Must match legacy unbound compute-offer-hash during rolling upgrade")
-      (is (true? (light-core/matching-offer-hash? bound-offer st h-sealed-bound))
+      (is (true? (hub-session/matching-offer-hash? bound-offer st h-sealed-bound))
           "Must match bound sealed/offer-hash")
-      (is (true? (light-core/matching-offer-hash? bound-offer st h-sealed-unbound))
+      (is (true? (hub-session/matching-offer-hash? bound-offer st h-sealed-unbound))
           "Must match legacy unbound sealed/offer-hash during rolling upgrade")))
 
   (testing "handle-wire-offer rejects foreign :network-uri fail-closed"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          st (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           caller-kp (crypto/generate-keypair)
           caller-pub (basalt/bytes->hex (:public caller-kp))
           callee-pub (or (:pubkey-hex id) (:pubkey id))
           eph-pub "302a300506032b656e0321000102030405060708091011121314151617181920212223242526272829303132"
-          sid (light-core/compute-session-id caller-pub callee-pub eph-pub)
+          sid (hub-msg/compute-session-id caller-pub callee-pub eph-pub)
           foreign-offer {:session-id sid
                          :caller caller-pub
                          :callee callee-pub
@@ -222,7 +225,7 @@
                          :burn 0
                          :home-node "node1"
                          :network-uri "mainnet.bitecho.org"} ;; Mismatched network-uri!
-          off-hash (light-core/compute-offer-hash foreign-offer)
+          off-hash (hub-session/compute-offer-hash foreign-offer)
           sig (basalt/bytes->hex (crypto/sign (:private caller-kp) (fressian/utf8->bytes off-hash)))
           wire-msg (assoc foreign-offer
                           :offer-hash off-hash
@@ -230,7 +233,7 @@
                           :bitecho/type :channel-offer)
           wire-env {:bitecho/type :channel-offer
                     :event wire-msg}
-          res (light-core/handle-wire-payload st (fressian/encode-wire wire-env) (:privkey-bytes id))]
+          res (hub-dispatch/handle-wire-payload st (fressian/encode-wire wire-env) (:privkey-bytes id))]
       (is (empty? (get-in res [:state :pending-offers]))
           "Foreign network-uri offer MUST be rejected fail-closed")
       (is (pos? (long (get-in res [:state :diagnostics :network-replay-rejected] 0)))
@@ -268,7 +271,7 @@
   (testing "exec-bip-submit has zero fabricated passing defaults and admits BIP-000 with explicit spec"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 10000)
                  (assoc-in [:account :spendable] 10000))
           ;; 1. Submitting without spec_edn fails closed unconditionally (no fabricated defaults)
@@ -276,7 +279,7 @@
                      "bip_id" "BIP-999"
                      "title" "Unadmitted BIP Without Spec"
                      "burn" 100}
-          res-empty (light-core/handle-command st cmd-empty (:privkey-bytes id))
+          res-empty (hub-dispatch/handle-command st cmd-empty (:privkey-bytes id))
           ;; 2. Submitting BIP-000 with explicit charter spec succeeds
           charter-edn-str (slurp "docs/bips/bip-000-charter.edn")
           cmd-charter {"cmd" "bip-submit"
@@ -284,7 +287,7 @@
                        "subnet_id" "devnet.bitecho.org"
                        "spec_edn" charter-edn-str
                        "burn" 100}
-          res-charter (light-core/handle-command st cmd-charter (:privkey-bytes id))]
+          res-charter (hub-dispatch/handle-command st cmd-charter (:privkey-bytes id))]
       (is (false? (get-in res-empty [:response "ok"])))
       (is (= "bip-admission-rejected" (get-in res-empty [:response "error"])))
       (is (seq (get-in res-empty [:response "missing_gates"])))
@@ -294,7 +297,7 @@
       (is (= "under-review" (get-in res-charter [:response "status"])))
       ;; 3. Verify bip-consent emits integer (long) :weight in :bip-response and replicates cleanly across Fressian roundtrip
       (let [st-after-sub (:state res-charter)
-            consent-res (light-core/handle-command
+            consent-res (hub-dispatch/handle-command
                          st-after-sub
                          {"cmd" "bip-consent"
                           "bip_id" "BIP-000"
@@ -306,12 +309,12 @@
             rep-env (first (:net-envelopes consent-res))
             peer-dir (make-tmp-dir!)
             peer-id (shell/load-or-create-light-identity! (str peer-dir))
-            peer-st0 (-> (light-core/init-light-state peer-id {:subnet-id "devnet.bitecho.org"})
-                         (light-core/handle-wire-payload (fressian/encode-wire (first (:net-envelopes res-charter))) (:privkey-bytes peer-id))
+            peer-st0 (-> (hub-pers/init-light-state peer-id {:subnet-id "devnet.bitecho.org"})
+                         (hub-dispatch/handle-wire-payload (fressian/encode-wire (first (:net-envelopes res-charter))) (:privkey-bytes peer-id))
                          :state)
             ;; Simulate JS/Node.js Fressian roundtrip where :weight is integer long 12
             wire-bytes (fressian/encode-wire rep-env)
-            peer-res (light-core/handle-wire-payload peer-st0 wire-bytes (:privkey-bytes peer-id))]
+            peer-res (hub-dispatch/handle-wire-payload peer-st0 wire-bytes (:privkey-bytes peer-id))]
         (is (integer? (get-in rep-env [:body :weight]))
             ":weight in :bip-response body must be a long integer for JVM/Node.js Fressian parity")
         (is (= 12 (get-in rep-env [:body :weight])))
@@ -374,7 +377,7 @@
   (testing "handle-command enforces --min-balance pre-transition guard on burn commands"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 150)
                  (assoc-in [:account :spendable] 150))
           ;; Attempt broadcast burning 100 with min-balance 100: (150 - 100) = 50 < 100 -> REJECT!
@@ -382,7 +385,7 @@
                "text" "test min balance guard"
                "burn" 100
                "min_balance" 100}
-          res (light-core/handle-command st cmd (:privkey-bytes id))]
+          res (hub-dispatch/handle-command st cmd (:privkey-bytes id))]
       (is (false? (get-in res [:response "ok"])))
       (is (= "below-min-balance" (get-in res [:response "error"])))
       (is (= 150 (get-in res [:response "spendable"])))
@@ -398,7 +401,7 @@
   (testing "handle-command allows burn command when spendable minus burn >= min-balance"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 250)
                  (assoc-in [:account :spendable] 250))
           ;; Attempt broadcast burning 100 with min-balance 100: (250 - 100) = 150 >= 100 -> ACCEPT!
@@ -406,7 +409,7 @@
                "text" "test min balance allowed"
                "burn" 100
                "min_balance" 100}
-          res (light-core/handle-command st cmd (:privkey-bytes id))]
+          res (hub-dispatch/handle-command st cmd (:privkey-bytes id))]
       (is (true? (get-in res [:response "ok"])))
       (is (= 150 (get-in res [:state :account :spendable]))))))
 
@@ -527,16 +530,16 @@
                  net-a (gen/elements ["devnet.bitecho.org" "testnet.bitecho.org" "mainnet.bitecho.org"])
                  net-b (gen/elements ["devnet.bitecho.org" "testnet.bitecho.org" "mainnet.bitecho.org"])]
                 (let [base {:session-id sid :caller caller :callee callee :caller-ephemeral-pub eph :epoch epoch :price 0}
-                      ha (light-core/compute-offer-hash (assoc base :network-uri net-a))
-                      hb (light-core/compute-offer-hash (assoc base :network-uri net-b))
-                      hunbound (light-core/compute-offer-hash base)
+                      ha (hub-session/compute-offer-hash (assoc base :network-uri net-a))
+                      hb (hub-session/compute-offer-hash (assoc base :network-uri net-b))
+                      hunbound (hub-session/compute-offer-hash base)
                       st {:network-uri net-a :subnet-id net-a}]
                   (and (if (= net-a net-b)
                          (= ha hb)
                          (not= ha hb))
                        (not= ha hunbound)
-                       (light-core/matching-offer-hash? (assoc base :network-uri net-a) st ha)
-                       (light-core/matching-offer-hash? (assoc base :network-uri net-a) st hunbound)))))
+                       (hub-session/matching-offer-hash? (assoc base :network-uri net-a) st ha)
+                       (hub-session/matching-offer-hash? (assoc base :network-uri net-a) st hunbound)))))
 
 (defonce ^:private prop-test-kp (crypto/generate-keypair "d26-prop-min-balance"))
 
@@ -547,14 +550,14 @@
                  min-bal (gen/choose 50 5000)]
                 (let [id {:pubkey (basalt/bytes->hex (:public prop-test-kp))
                           :privkey-bytes (:private prop-test-kp)}
-                      st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+                      st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                              (assoc-in [:account :balance] initial-bal)
                              (assoc-in [:account :spendable] initial-bal))
                       cmd {"cmd" "broadcast"
                            "text" "prop test"
                            "burn" required-burn
                            "min_balance" min-bal}
-                      res (light-core/handle-command st cmd (:privkey-bytes id))
+                      res (hub-dispatch/handle-command st cmd (:privkey-bytes id))
                       expected-reject? (< (- initial-bal required-burn) min-bal)]
                   (if expected-reject?
                     (and (false? (get-in res [:response "ok"]))

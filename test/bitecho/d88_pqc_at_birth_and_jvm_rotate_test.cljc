@@ -7,7 +7,7 @@
      resubmit without regenerating the ML-DSA-65 seed)."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [bitecho.light-node.core :as light-core])
+            #?(:clj [bitecho.hub.persistence :as hub-pers])
             #?(:clj [bitecho.shell.identity :as identity])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             #?(:clj [bitecho.shell.light-node-shared :as ln-shared])
@@ -95,7 +95,7 @@
              (is (= (:principal-id id1) (:principal-id id2)))
              (is (= (:pubkey-hex id1) (:pubkey-hex id2)))
              ;; Idempotent JVM rotate-principal on already-PQC-at-birth keystore preserves exact principal-id
-             (let [st0 (light-core/init-light-state id1 {:subnet-id "devnet.bitecho.org"})
+             (let [st0 (hub-pers/init-light-state id1 {:subnet-id "devnet.bitecho.org"})
                    sa (atom st0)
                    rot-res (@#'jvm-ln/handle-jvm-stage-c-verb!
                             "rotate-principal"
@@ -131,7 +131,7 @@
            (.mkdirs id-dir)
            (spit enc-file (pr-str sealed-legacy))
            (let [loaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
-                 st0 (light-core/init-light-state loaded {:subnet-id "devnet.bitecho.org"})
+                 st0 (hub-pers/init-light-state loaded {:subnet-id "devnet.bitecho.org"})
                  sa (atom st0)
                  missing-pw (@#'jvm-ln/handle-jvm-stage-c-verb!
                              "rotate-principal" {"cmd" "rotate-principal"} sa loaded nil

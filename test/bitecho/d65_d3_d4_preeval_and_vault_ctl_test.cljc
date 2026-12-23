@@ -12,8 +12,9 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -39,10 +40,10 @@
                       src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret)
                                ") [[:release (:amount env) (:receiver env)]] []))")
                       ph (puzzle/puzzle-cid src)
-                      st0 (-> (light-core/init-light-state {:pubkey-hex payer-pk} {:subnet-id "devnet.bitecho.org"})
+                      st0 (-> (hub-pers/init-light-state {:pubkey-hex payer-pk} {:subnet-id "devnet.bitecho.org"})
                               (assoc :epoch 100
                                      :account {:balance 1000000 :spendable 1000000 :seq 1}))
-                      lock-res (light-core/handle-command
+                      lock-res (hub-dispatch/handle-command
                                 st0
                                 {"cmd" "lock-intent"
                                  "intent_id" "esc-d65"
@@ -54,22 +55,22 @@
                                 (:private payer-kp))
                       st1 (:state lock-res)
                       ;; (a) Wrong JSON-map solution on local puzzle escrow MUST fail closed + count diagnostic
-                      r-wrong (light-core/handle-command
+                      r-wrong (hub-dispatch/handle-command
                                st1
                                {"cmd" "release-intent"
                                 "intent_id" "esc-d65"
                                 "solution" {"preimage" (str secret "-wrong")}}
                                (:private payer-kp))
                       ;; (b) Missing solution on local puzzle escrow MUST fail closed + count diagnostic
-                      r-missing (light-core/handle-command
+                      r-missing (hub-dispatch/handle-command
                                  st1
                                  {"cmd" "release-intent"
                                   "intent_id" "esc-d65"}
                                  (:private payer-kp))
                       ;; (c) Remote/unseen escrow (no local :escrows entry) with puzzle_source + wrong solution MUST fail closed
-                      st-recv (-> (light-core/init-light-state {:pubkey-hex recv-pk} {:subnet-id "devnet.bitecho.org"})
+                      st-recv (-> (hub-pers/init-light-state {:pubkey-hex recv-pk} {:subnet-id "devnet.bitecho.org"})
                                   (assoc :epoch 100))
-                      r-remote-bad (light-core/handle-command
+                      r-remote-bad (hub-dispatch/handle-command
                                     st-recv
                                     {"cmd" "release-intent"
                                      "intent_id" "esc-remote"
@@ -79,7 +80,7 @@
                                      "solution" {"preimage" (str secret "-wrong")}}
                                     (:private recv-kp))
                       ;; (d) Valid JSON-map solution MUST succeed and emit 1 net-envelope
-                      r-ok (light-core/handle-command
+                      r-ok (hub-dispatch/handle-command
                             st1
                             {"cmd" "release-intent"
                              "intent_id" "esc-d65"
@@ -112,13 +113,13 @@
                       issuer-pk (kp->pk-hex issuer-kp)
                       holder-pk (kp->pk-hex holder-kp)
                       merch-pk (kp->pk-hex merch-kp)
-                      st0 (-> (light-core/init-light-state {:pubkey-hex issuer-pk} {:subnet-id "devnet.bitecho.org"})
+                      st0 (-> (hub-pers/init-light-state {:pubkey-hex issuer-pk} {:subnet-id "devnet.bitecho.org"})
                               (assoc :epoch 10
                                      :account {:balance 5000000 :spendable 5000000 :seq 1}))
                       spend-amt (max 100 (quot (* cap spend-frac) 100))
                       over-amt (+ (- cap spend-amt) 500)
                       ;; 1. Issue BIP-031 Spend-DAC restricted to :relay-burn & :storage-put
-                      r-iss (light-core/handle-command
+                      r-iss (hub-dispatch/handle-command
                              st0
                              {"cmd" "spend-dac-issue"
                               "dac_id" "sdac-d65"
@@ -129,9 +130,9 @@
                              (:private issuer-kp))
                       st1 (:state r-iss)
                       ;; 2. List Spend-DACs
-                      r-list (light-core/handle-command st1 {"cmd" "spend-dac-list"} (:private issuer-kp))
+                      r-list (hub-dispatch/handle-command st1 {"cmd" "spend-dac-list"} (:private issuer-kp))
                       ;; 3. Disallowed op (:transfer) MUST fail closed
-                      r-disallowed (light-core/handle-command
+                      r-disallowed (hub-dispatch/handle-command
                                     st1
                                     {"cmd" "spend-dac-spend"
                                      "dac_id" "sdac-d65"
@@ -143,7 +144,7 @@
                                      "nonce" "n-disallowed"}
                                     (:private issuer-kp))
                       ;; 4. Allowed op (:relay-burn) within cap MUST succeed
-                      r-ok (light-core/handle-command
+                      r-ok (hub-dispatch/handle-command
                             (:state r-disallowed)
                             {"cmd" "spend-dac-spend"
                              "dac_id" "sdac-d65"
@@ -155,7 +156,7 @@
                              "nonce" "n-ok"}
                             (:private issuer-kp))
                       ;; 5. Overspend (> remaining cap) MUST fail closed
-                      r-over (light-core/handle-command
+                      r-over (hub-dispatch/handle-command
                               (:state r-ok)
                               {"cmd" "spend-dac-spend"
                                "dac_id" "sdac-d65"
@@ -167,13 +168,13 @@
                                "nonce" "n-over"}
                               (:private issuer-kp))
                       ;; 6. Revoke Spend-DAC
-                      r-rev (light-core/handle-command
+                      r-rev (hub-dispatch/handle-command
                              (:state r-over)
                              {"cmd" "spend-dac-revoke"
                               "dac_id" "sdac-d65"}
                              (:private issuer-kp))
                       ;; 7. Post-revocation spend MUST fail closed
-                      r-post-rev (light-core/handle-command
+                      r-post-rev (hub-dispatch/handle-command
                                   (:state r-rev)
                                   {"cmd" "spend-dac-spend"
                                    "dac_id" "sdac-d65"
@@ -234,9 +235,9 @@
                                         :created-epoch 0
                                         :funding-source :root-unallocated
                                         :root-signatures {root-pk sig-hex}})
-          st (-> (light-core/init-light-state {:pubkey-hex root-pk} {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state {:pubkey-hex root-pk} {:subnet-id "devnet.bitecho.org"})
                  (assoc :epoch 5 :vault-state (:state r-v)))
-          res (light-core/handle-command st {"cmd" "vault-status"} (:private root-kp))
+          res (hub-dispatch/handle-command st {"cmd" "vault-status"} (:private root-kp))
           resp (:response res)]
       (is (true? (get resp "ok")))
       (is (= 1 (get resp "vaults_count")))
@@ -247,9 +248,9 @@
   (testing "spend-dac-issue defaults to Simon's decided 1,000,000 ECH cap and 720-epoch (30-day) expiry"
     (let [issuer-kp (crypto/generate-keypair "d65-def-issuer")
           holder-kp (crypto/generate-keypair "d65-def-holder")
-          st (-> (light-core/init-light-state {:pubkey-hex (kp->pk-hex issuer-kp)} {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex issuer-kp)} {:subnet-id "devnet.bitecho.org"})
                  (assoc :epoch 100))
-          res (light-core/handle-command st
+          res (hub-dispatch/handle-command st
                                          {"cmd" "spend-dac-issue"
                                           "dac_id" "sdac-default"
                                           "holder" (kp->pk-hex holder-kp)}

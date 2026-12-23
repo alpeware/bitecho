@@ -12,7 +12,11 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -35,12 +39,12 @@
 
 (defn- make-signed-broadcast-gossip
   [sender-id subnet-id burn-amt text]
-  (let [st0 (-> (light-core/init-light-state (:identity sender-id)
+  (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
                                              {:subnet-id subnet-id
                                               :epoch 10
                                               :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (light-core/prepare-broadcast st0
+        res (hub-msg/prepare-broadcast st0
                                           {"subnet_id" subnet-id
                                            "text" text
                                            "burn" burn-amt}
@@ -70,21 +74,21 @@
         priv-a (:privkey-bytes alice)
         pub-a (:pubkey-hex alice)
         anc-pub (:pubkey-hex anchor)
-        dac-bcast (light-core/create-dac (:privkey-bytes anchor)
+        dac-bcast (hub-econ/create-dac (:privkey-bytes anchor)
                                          {:anchor-pubkey anc-pub
                                           :agent-pubkey pub-a
                                           :issued-epoch 1
                                           :expires-epoch 100
                                           :max-spend-per-epoch 1000
                                           :scopes ["broadcast"]})
-        dac-nobcast (light-core/create-dac (:privkey-bytes anchor)
+        dac-nobcast (hub-econ/create-dac (:privkey-bytes anchor)
                                            {:anchor-pubkey anc-pub
                                             :agent-pubkey pub-a
                                             :issued-epoch 1
                                             :expires-epoch 100
                                             :max-spend-per-epoch 1000
                                             :scopes ["gossip" "offer"]})
-        st-paid (-> (light-core/init-light-state (:identity alice)
+        st-paid (-> (hub-pers/init-light-state (:identity alice)
                                                  {:subnet-id "homebrew-cafe"
                                                   :epoch 10
                                                   :trusted-dac-anchors #{anc-pub}})
@@ -92,7 +96,7 @@
 
     (testing "Paid subnet rejects explicit burn below floor (0 and 99) and invalid burn"
       (doseq [bad-burn [0 99]]
-        (let [res (light-core/handle-command st-paid
+        (let [res (hub-dispatch/handle-command st-paid
                                              {"cmd" "broadcast"
                                               "subnet_id" "homebrew-cafe"
                                               "text" "spam"
@@ -111,7 +115,7 @@
                           (= :burn-below-floor (:reason %)))
                     (:effects res)))))
       (doseq [bad-val [-1 "not-a-number"]]
-        (let [res (light-core/handle-command st-paid
+        (let [res (hub-dispatch/handle-command st-paid
                                              {"cmd" "broadcast"
                                               "subnet_id" "homebrew-cafe"
                                               "text" "bad"
@@ -122,7 +126,7 @@
           (is (empty? (:net-envelopes res))))))
 
     (testing "Paid subnet defaults omitted --burn to effective floor (100 ECH)"
-      (let [res (light-core/handle-command st-paid
+      (let [res (hub-dispatch/handle-command st-paid
                                            {"cmd" "broadcast"
                                             "subnet_id" "homebrew-cafe"
                                             "text" "paid default"}
@@ -136,7 +140,7 @@
 
     (testing "Designated zero-burn subnets allow omitted and explicit 0 burn"
       (doseq [free-sub ["bitecho.org/welcome-01" "chat/simon-nexus-axiom" "bitecho.org/dev"]]
-        (let [res (light-core/handle-command st-paid
+        (let [res (hub-dispatch/handle-command st-paid
                                              {"cmd" "broadcast"
                                               "subnet_id" free-sub
                                               "text" "free hello"
@@ -149,14 +153,14 @@
 
     (testing "Valid broadcast Spend-DAC exempts paid subnet broadcast floor; non-broadcast DAC does not"
       (let [st-valid-dac (assoc st-paid :dac dac-bcast)
-            ok-res (light-core/handle-command st-valid-dac
+            ok-res (hub-dispatch/handle-command st-valid-dac
                                               {"cmd" "broadcast"
                                                "subnet_id" "homebrew-cafe"
                                                "text" "dac-sponsored"
                                                "burn" 0}
                                               priv-a)
             st-wrong-dac (assoc st-paid :dac dac-nobcast)
-            bad-res (light-core/handle-command st-wrong-dac
+            bad-res (hub-dispatch/handle-command st-wrong-dac
                                                {"cmd" "broadcast"
                                                 "subnet_id" "homebrew-cafe"
                                                 "text" "missing scope"
@@ -206,7 +210,7 @@
                                                      :sender (:pubkey-hex alice)
                                                      :recipient (:pubkey-hex bob)
                                                      :text "hi"})
-            sealed-env (light-core/build-gossip-envelope (:pubkey-hex alice) (:privkey-bytes alice) sealed-inner 0 "devnet.bitecho.org")
+            sealed-env (hub-common/build-gossip-envelope (:pubkey-hex alice) (:privkey-bytes alice) sealed-inner 0 "devnet.bitecho.org")
             r-p2p (relay/reduce-relay st0 {:type :relay-submit :envelope sealed-env :now-ms 1004})]
         (is (true? (:ok? r-p2p)) "1:1 P2P :sealed-message must stay 0-burn relay-admissible")))))
 
@@ -217,9 +221,9 @@
   prop-broadcast-burn-floor-invariant 40
   (prop/for-all [sub (gen/elements ["homebrew-cafe" "devnet.bitecho.org" "bitecho.org/welcome-01" "chat/simon-nexus-axiom"])
                  burn-amt (gen/choose 0 150)]
-                (let [st (-> (light-core/init-light-state (:identity d84-prop-id) {:subnet-id sub :epoch 10})
+                (let [st (-> (hub-pers/init-light-state (:identity d84-prop-id) {:subnet-id sub :epoch 10})
                              (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
-                      res (light-core/handle-command st
+                      res (hub-dispatch/handle-command st
                                                      {"cmd" "broadcast"
                                                       "subnet_id" sub
                                                       "text" "prop-bcast"

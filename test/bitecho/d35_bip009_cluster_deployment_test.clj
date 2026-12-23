@@ -17,7 +17,10 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.governance.core :as gov]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.state-machine :as sm]
             [clojure.edn :as edn]
             [clojure.test :refer [deftest is testing]]
@@ -416,11 +419,11 @@
           axiom-sk (kp->sk axiom-kp)
           lumen-pk (kp->pk-hex lumen-kp)
           lumen-sk (kp->sk lumen-kp)
-          axiom-st (-> (light-core/init-light-state {:pubkey-hex axiom-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20})
+          axiom-st (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          lumen-st (-> (light-core/init-light-state {:pubkey-hex lumen-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20 :autonomous? true})
+          lumen-st (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20 :autonomous? true})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          off-res (light-core/handle-command axiom-st {"cmd" "offer" "callee" lumen-pk "peer" lumen-pk "price" 10 "burn" 100} axiom-sk)
+          off-res (hub-dispatch/handle-command axiom-st {"cmd" "offer" "callee" lumen-pk "peer" lumen-pk "price" 10 "burn" 100} axiom-sk)
           offer-env (last (:net-envelopes off-res))
           ;; Transport 1 (validator UDP) fails for unicast offer, Transport 2 (HTTPS relay) succeeds
           route-ok (deploy/route-control-plane-envelope
@@ -429,7 +432,7 @@
                     [{:id :validator-udp :available? true :send-ok? false}
                      {:id :https-relay :available? true :send-ok? true}])
           ;; Lumen receives the mirrored envelope from HTTPS relay and opens the session
-          lumen-rx (light-core/handle-wire-payload lumen-st offer-env lumen-sk)
+          lumen-rx (hub-dispatch/handle-wire-payload lumen-st offer-env lumen-sk)
           sid (get-in off-res [:response "session_id"])
           ;; Now both transports fail -> must emit counted :control-plane-transports-exhausted
           route-fail (deploy/route-control-plane-envelope
@@ -480,7 +483,7 @@
           stale-check (deploy/validate-envelope-network-generation st-reset {:network-generation 1 :type :transfer})
           ;; Light node observing generation 2 in a quorum-verified chain-state snapshot re-baselines epoch/seq while keeping petnames & sessions
           nodes-map (into {} (map-indexed (fn [i kp] [(keyword (str "node" (inc i))) {:pubkey (kp->pk-hex kp)}]) val-kps))
-          ln-st0 (-> (light-core/init-light-state {:pubkey-hex alice-pk} {:subnet-id "devnet.bitecho.org" :epoch 420 :bootstrap {:nodes nodes-map}})
+          ln-st0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pk} {:subnet-id "devnet.bitecho.org" :epoch 420 :bootstrap {:nodes nodes-map}})
                      (assoc :network-generation 1
                             :petnames {"bob" bob-pk}
                             :sessions {"sess-1" {:session-id "sess-1" :peer bob-pk :state "open"}}
@@ -488,7 +491,7 @@
                             :transfer-seq 9
                             :last-transfer-hash "tx-old-9"))
           snaps (mapv (fn [kp]
-                        (-> (light-core/sign-chain-state-snapshot
+                        (-> (hub-sync/sign-chain-state-snapshot
                              {:validator-pubkey (kp->pk-hex kp)
                               :pubkey alice-pk
                               :finalized-epoch 2
@@ -502,7 +505,7 @@
                             (assoc :network-generation 2)))
                       val-kps)
           ln-synced (reduce (fn [acc s]
-                              (let [r (light-core/handle-wire-chain-state-snapshot (:state acc) s)]
+                              (let [r (hub-wire/handle-wire-chain-state-snapshot (:state acc) s)]
                                 {:state (:state r)
                                  :events (into (:events acc) (:stdout-events r))}))
                             {:state ln-st0 :events []}

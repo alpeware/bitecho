@@ -12,7 +12,7 @@
       (never optimistic `ok: true`) when HTTP relay submission fails."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -28,7 +28,7 @@
         pk (str/lower-case (fressian/bytes->hex (:public kp)))]
     {:pubkey pk
      :privkey (:private kp)
-     :state (-> (light-core/init-light-state {:pubkey-hex pk}
+     :state (-> (hub-pers/init-light-state {:pubkey-hex pk}
                                              {:subnet-id "devnet.bitecho.org"
                                               :subscribed-subnets #{"devnet.bitecho.org" "chat/simon-nexus-axiom"}
                                               :bootstrap {:nodes {:node1 {:id :node1} :node2 {:id :node2} :node3 {:id :node3}}}

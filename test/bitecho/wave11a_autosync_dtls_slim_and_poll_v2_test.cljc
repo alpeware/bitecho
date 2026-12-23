@@ -16,8 +16,8 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
@@ -135,7 +135,7 @@
                              "node3" {:pubkey (:pub-hex v3) :host "127.0.0.1" :port 5012}}
                      :relay-url "https://ns2.bitecho.org/relay/v1"}
           ;; 1. Fresh periodic auto-sync tick: relay returns 2f+1 quorum at epoch 105 (> local 100)
-          st-fresh (atom (-> (light-core/init-light-state {:pubkey-hex (:pub-hex client)} {})
+          st-fresh (atom (-> (hub-pers/init-light-state {:pubkey-hex (:pub-hex client)} {})
                              (assoc-in [:account :finalized-epoch] 100)
                              (assoc :bootstrap bootstrap)))
           wire-calls-1 (atom 0)

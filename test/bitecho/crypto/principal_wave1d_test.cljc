@@ -17,7 +17,7 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
             #?(:clj [bitecho.shell.http :as http])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -147,9 +147,9 @@
       (is (= pid1 (subnet/normalize-principal-or-pubkey pid1)))
       (is (nil? (subnet/normalize-principal-or-pubkey bad-pid)))
       ;; Wave 1D: light_node/core accepts echp1... & rejects bad checksum
-      (is (true? (light-core/valid-pubkey-hex? pid1)))
-      (is (false? (light-core/valid-pubkey-hex? bad-pid)))
-      (is (= pid1 (light-core/normalize-pubkey-hex (str/upper-case pid1))))
+      (is (true? (hub-common/valid-pubkey-hex? pid1)))
+      (is (false? (hub-common/valid-pubkey-hex? bad-pid)))
+      (is (= pid1 (hub-common/normalize-pubkey-hex (str/upper-case pid1))))
       ;; Wave 1D: :require-pqc-identity? policy gate in state_machine/transfer-validation-opts
       (let [strict-opts (sm/transfer-validation-opts {:network-uri "devnet.bitecho.org" :require-pqc-identity? true})
             n1-opts (sm/transfer-validation-opts {:network-uri "devnet.bitecho.org" :require-pqc-identity? false})]

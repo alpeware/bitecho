@@ -5,7 +5,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -87,7 +87,7 @@
                                           :signature "deadbeef"
                                           :sealed-envelope (fressian/encode-wire {:type :sealed-message})}
                                      raw (fressian/encode-wire msg)
-                                     res (light-core/handle-wire-payload
+                                     res (hub-dispatch/handle-wire-payload
                                           st raw hub-priv
                                           {:transport-ip real-ip
                                            :now-ms (+ 10000 (* idx 10))})]
@@ -205,8 +205,8 @@
                     :source-ip spoof-ip
                     :transport-ip spoof-ip
                     :signature "bad-sig"}
-          r1 (light-core/handle-wire-payload st0 bad-bind node-priv {:transport-ip real-ip :now-ms 5000})
-          r2 (light-core/handle-wire-payload (:state r1)
+          r1 (hub-dispatch/handle-wire-payload st0 bad-bind node-priv {:transport-ip real-ip :now-ms 5000})
+          r2 (hub-dispatch/handle-wire-payload (:state r1)
                                              (assoc bad-bind :source-ip "198.51.100.100" :transport-ip "198.51.100.100")
                                              node-priv
                                              {:transport-ip real-ip :now-ms 5010})

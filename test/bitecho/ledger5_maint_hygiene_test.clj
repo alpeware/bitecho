@@ -12,7 +12,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.governance.integrity :as integrity]
-            [bitecho.light-node.core :as ln]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.shell.infra :as shell-infra]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -62,7 +65,7 @@
                 (let [anchor (make-kp (str "rev-anc-" iss "-" (name admission)))
                       agent (make-kp (str "rev-agt-" iss "-" (name admission)))
                       cur-ep (+ iss 5)
-                      dac (ln/create-dac (:priv anchor)
+                      dac (hub-econ/create-dac (:priv anchor)
                                          {:anchor-pubkey (:pub anchor)
                                           :agent-pubkey (:pub agent)
                                           :issued-epoch iss
@@ -103,7 +106,7 @@
   prop-verify-pointer-failure-diagnostics 30
   (prop/for-all [bad-seq (gen/choose 1 50)]
                 (let [pub-kp (make-kp (str "vp-pub-" bad-seq))
-                      st0 (ln/init-light-state {:pubkey (:pub pub-kp) :privkey-bytes (:priv pub-kp)}
+                      st0 (hub-pers/init-light-state {:pubkey (:pub pub-kp) :privkey-bytes (:priv pub-kp)}
                                                {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                       blob (data/make-blob (fressian/utf8->bytes "hello") "text/plain")
                       good-ptr (data/sign-pointer (:priv pub-kp)
@@ -123,7 +126,7 @@
                       ln-st (-> st0
                                 (assoc-in [:artifact-pointers ["bitecho.org/dev" "docs/vp.txt"]] bad-ptr)
                                 (assoc-in [:artifact-blobs (:blob/cid blob)] blob))
-                      g-res (ln/handle-command ln-st
+                      g-res (hub-dispatch/handle-command ln-st
                                                {"cmd" "artifact-get"
                                                 "subnet_id" "bitecho.org/dev"
                                                 "path" "docs/vp.txt"}
@@ -173,12 +176,12 @@
   prop-capability-list-readthrough-truncation-counter 40
   (prop/for-all [total-n (gen/choose 0 60)]
                 (let [kp (make-kp (str "cap-list-" total-n))
-                      st0 (ln/init-light-state {:pubkey (:pub kp) :privkey-bytes (:priv kp)}
+                      st0 (hub-pers/init-light-state {:pubkey (:pub kp) :privkey-bytes (:priv kp)}
                                                {:subnet-id "global" :economy-enabled? false})
                       entries (mapv (fn [i] {:id i}) (range total-n))
-                      res (ln/plan-capability-list-readthrough-entries st0 "global" entries)
-                      overflow? (> total-n ln/max-capability-list-readthrough-entries)]
-                  (and (= (min total-n ln/max-capability-list-readthrough-entries)
+                      res (hub-storage/plan-capability-list-readthrough-entries st0 "global" entries)
+                      overflow? (> total-n hub-storage/max-capability-list-readthrough-entries)]
+                  (and (= (min total-n hub-storage/max-capability-list-readthrough-entries)
                           (count (:entries res)))
                        (= overflow? (boolean (:truncated? res)))
                        (= total-n (:total-entries res))

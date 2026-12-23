@@ -51,11 +51,12 @@
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.index.entity-envelope :as entity-env]
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dash]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.physics.storage :as phys-storage]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -141,18 +142,18 @@
                   p-tomb-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
                   p-live-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
                   p-termbump-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-b :pointer/seq 1 :pointer/leader-term high-term :pointer/authority pk})
-                  ln0 (-> (light-core/init-light-state {:pubkey pk} {:subnet-id sub})
+                  ln0 (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
                           (assoc-in [:artifact-pointers [sub path]] p-tomb-ln)
                           (assoc-in [:pointers [sub path]] p-tomb-ln)
                           (assoc-in [:artifact-tombstones [sub path]] p-tomb-ln))
-                  ln-eq (light-core/hydrate-fetched-artifact-pointer ln0 sub path p-live-ln)
-                  ln-floor (-> (light-core/init-light-state {:pubkey pk} {:subnet-id sub})
+                  ln-eq (hub-storage/hydrate-fetched-artifact-pointer ln0 sub path p-live-ln)
+                  ln-floor (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
                                (assoc-in [:artifact-min-seqs [sub path]] (+ base-seq 5)))
-                  ln-bypass (light-core/hydrate-fetched-artifact-pointer ln-floor sub path p-termbump-ln)
+                  ln-bypass (hub-storage/hydrate-fetched-artifact-pointer ln-floor sub path p-termbump-ln)
                   ;; (h) migrate-light-state MUST NOT let stale :artifact-pointers resurrect higher-seq :artifact-tombstones
                   p-old-live (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/authority pk})
                   p-new-tomb (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq (inc base-seq) :pointer/authority pk})
-                  migrated (light-core/migrate-light-state {:artifact-pointers {[sub path] p-old-live}
+                  migrated (hub-pers/migrate-light-state {:artifact-pointers {[sub path] p-old-live}
                                                             :artifact-tombstones {[sub path] p-new-tomb}})
                   ;; (i) core/infra/matching-hosted-pointers-for-cid prefers authoritative [:data :pointers] over stale legacy :pointers
                   inst {:subnet-id sub

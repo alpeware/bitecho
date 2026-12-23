@@ -18,9 +18,10 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state.root :as sroot]
@@ -618,16 +619,16 @@
                        :local-clock-ms 1797700001000}
           vopts (assoc vopts-no-qc :chain-state-qc (:qc fix))
           ;; RED/M2: Indexer-embedded :chain-state-qc MUST NOT satisfy verification when absent from verify-opts & state
-          no-local-qc-res (light-core/apply-mode-b-query-result st0 q mode-b-resp vopts-no-qc)
+          no-local-qc-res (hub-ops/apply-mode-b-query-result st0 q mode-b-resp vopts-no-qc)
           ;; Local validator-sourced :chain-state-qc stored in client state succeeds even when omitted from response
-          state-qc-res (light-core/apply-mode-b-query-result
+          state-qc-res (hub-ops/apply-mode-b-query-result
                         (assoc st0 :chain-state-qc (:qc fix))
                         q
                         (dissoc mode-b-resp :chain-state-qc)
                         vopts-no-qc)
-          ok-res (light-core/apply-mode-b-query-result st0 q mode-b-resp vopts)
+          ok-res (hub-ops/apply-mode-b-query-result st0 q mode-b-resp vopts)
           bad-resp (assoc mode-b-resp :tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 9999}])
-          bad-res (light-core/apply-mode-b-query-result (:state ok-res) q bad-resp vopts)]
+          bad-res (hub-ops/apply-mode-b-query-result (:state ok-res) q bad-resp vopts)]
       (is (false? (:ok? no-local-qc-res)))
       (is (= :chain-state-quorum-epoch-missing (:error no-local-qc-res)))
       (is (= 1 (get-in no-local-qc-res [:state :diagnostics :chain-state-quorum-epoch-missing])))
@@ -699,7 +700,7 @@
              op-log (atom [])
              kp-auth (make-kp)
              id {:pubkey-hex (:pub-hex kp-auth) :privkey-bytes (:private kp-auth)}
-             high-gen-state (light-core/init-light-state id {:epoch 200})
+             high-gen-state (hub-pers/init-light-state id {:epoch 200})
              high-gen-state (assoc high-gen-state :mode-b-floors {:release-generation 7
                                                                   :floor-epoch 180
                                                                   :pointer-floor 180
@@ -847,7 +848,7 @@
           id {:pubkey-hex (:pub-hex kp-client)
               :pubkey (:pub-hex kp-client)
               :privkey-bytes (:private kp-client)}
-          base-st (assoc (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          base-st (assoc (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                          :mode-b-floors {:release-generation 2 :pointer-floor 0 :known-head-floors {}}
                          :trusted-root-anchors (:anchors fix)
                          :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
@@ -1035,7 +1036,7 @@
                                                        :ice-ufrag "u1"
                                                        :ice-pwd "pwd12345678901234567890"}}}))
                  state-file (str (io/file tmp-dir "state.fressian"))
-                 st0 (assoc (light-core/init-light-state id-auth {:subnet-id "devnet.bitecho.org"})
+                 st0 (assoc (hub-pers/init-light-state id-auth {:subnet-id "devnet.bitecho.org"})
                             :mode-b-floors {:release-generation 2 :pointer-floor 0 :known-head-floors {}}
                             :trusted-root-anchors (:anchors fix)
                             :expected-trust-root-digest (:manifest/sha256 (:anchors fix))

@@ -8,12 +8,13 @@
      DTLS-in-CONNECT (`>= 30s` floor, `>= 40s` at 2.27 MiB, monotonic, `<= 120s` cap).
    - (6) `start-light-node-auto-updater!` saves state & calls `stop-all!` (releasing `serve.lock`)
      BEFORE emitting `auto-update-applied` so supervisor respawn never races `serve.lock`.
-   - (7) `light-core/handle-wire-payload` exempts idempotent `:register-home-set` announcements
+   - (7) `hub-dispatch/handle-wire-payload` exempts idempotent `:register-home-set` announcements
      from the 15-epoch channel-offer skew gate (reproducing `offer 223507` vs `local 223525`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -123,7 +124,7 @@
           peer-kp (crypto/generate-keypair)
           local-pub (basalt/bytes->hex (:public-key local-kp))
           peer-pub (basalt/bytes->hex (:public-key peer-kp))
-          st (-> (light-core/init-light-state local-pub nil)
+          st (-> (hub-pers/init-light-state local-pub nil)
                  (assoc :epoch 223525
                         :epoch-initialized? true
                         :max-epoch-skew 15))
@@ -132,7 +133,7 @@
                :epoch 223507
                :price 10
                :nodes ["ns1" "ns2" "ns3"]}
-          res (light-core/handle-wire-payload st env (:private-key local-kp))]
+          res (hub-dispatch/handle-wire-payload st env (:private-key local-kp))]
       (is (zero? (long (get-in res [:state :diagnostics :epoch-skew-dropped] 0)))
           ":register-home-set must not be dropped as epoch-skew-dropped after restart")
       (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (:stdout-events res))

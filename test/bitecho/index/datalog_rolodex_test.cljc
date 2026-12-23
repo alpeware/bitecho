@@ -1,12 +1,14 @@
 (ns bitecho.index.datalog-rolodex-test
   "BIP-034 PR 2 (Wave 6 A2) — Strict TDD generative & unit tests for the derived
    Petnames & Rolodex Bidirectional AVET Read Index (`bitecho.index.datalog`)."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as didx]
-            [bitecho.light-node.core :as light-core]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -119,8 +121,8 @@
           pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
           peer-kp (crypto/generate-keypair "bip034-pr2-peer")
           peer-hex (str/lower-case (fressian/bytes->hex (:public peer-kp)))
-          st0 (light-core/init-light-state {:pubkey pub-hex} {:subnet-id "bitecho.org/dev" :epoch 10})
-          set-res (light-core/handle-command st0
+          st0 (hub-pers/init-light-state {:pubkey pub-hex} {:subnet-id "bitecho.org/dev" :epoch 10})
+          set-res (hub-dispatch/handle-command st0
                                              {"cmd" "petname-set"
                                               "name" "nexus"
                                               "pubkey" peer-hex}
@@ -128,16 +130,16 @@
           st1 (:state set-res)
           st1-hyd (assoc st1 :read-index (didx/hydrate-read-index st1))
           ;; Reverse lookup hits O(log N) AVET index
-          _ (is (= "nexus" (light-core/pubkey->petname st1-hyd peer-hex)))
+          _ (is (= "nexus" (hub-common/pubkey->petname st1-hyd peer-hex)))
           _ (is (= "nexus" (didx/query-petname-by-pubkey (:read-index st1-hyd) peer-hex)))
           ;; Removing petname invalidates AVET immediately
-          rm-res (light-core/handle-command st1-hyd
+          rm-res (hub-dispatch/handle-command st1-hyd
                                             {"cmd" "petname-remove"
                                              "name" "nexus"}
                                             (:private kp))
           st2 (:state rm-res)
           st2-hyd (assoc st2 :read-index (didx/ensure-read-index st2))]
-      (is (nil? (light-core/pubkey->petname st2-hyd peer-hex)))
+      (is (nil? (hub-common/pubkey->petname st2-hyd peer-hex)))
       (is (nil? (didx/query-petname-by-pubkey (:read-index st2-hyd) peer-hex))))
 
     ;; Secrets boundary: private key fields on contact map must never be transacted

@@ -11,9 +11,14 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.core :as light-core]
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -23,7 +28,7 @@
 (defn- make-node [seed]
   (let [kp (crypto/generate-keypair seed)
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
-        st (light-core/init-light-state {:pubkey pub-hex}
+        st (hub-pers/init-light-state {:pubkey pub-hex}
                                         {:subnet-id "bitecho.org/lab-01"
                                          :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
                                          :epoch 10})]
@@ -55,9 +60,9 @@
 (deftest a3-atomic-state-schema-migration-and-events-cursor-test
   (testing "migrate-light-state-schema upgrades v1 -> v2 and record-events-cursor commits cursor in state"
     (let [{:keys [state]} (make-node "w4-a3")
-          migrated (light-core/migrate-light-state-schema (dissoc state :state-schema-version :events-cursor))
-          with-cur (light-core/record-events-cursor migrated {:seq 42 :offset 8192})]
-      (is (= light-core/current-state-schema-version (:state-schema-version migrated)))
+          migrated (hub-ops/migrate-light-state-schema (dissoc state :state-schema-version :events-cursor))
+          with-cur (hub-ops/record-events-cursor migrated {:seq 42 :offset 8192})]
+      (is (= hub-ops/current-state-schema-version (:state-schema-version migrated)))
       (is (= {:seq 0 :offset 0} (:events-cursor migrated)))
       (is (= {:seq 42 :offset 8192} (:events-cursor with-cur))))))
 
@@ -68,7 +73,7 @@
 (deftest b5-protocols-introspection-verb-test
   (testing "protocols verb returns schema_version, verbs, command_specs, wire_versions, and capabilities"
     (let [{:keys [state privkey]} (make-node "w4-b5")
-          pub-res (light-core/handle-command state
+          pub-res (hub-dispatch/handle-command state
                                              {"cmd" "capability-publish"
                                               "subnet_id" "bitecho.org/lab-01"
                                               "capability_id" "introspect-cap-1"
@@ -77,7 +82,7 @@
                                               "burn_floor" 1
                                               "seq" 1}
                                              privkey)
-          proto-res (light-core/handle-command (:state pub-res)
+          proto-res (hub-dispatch/handle-command (:state pub-res)
                                                (cli/build-cmd-map "protocols" ["--subnet-id" "bitecho.org/lab-01"])
                                                privkey)
           resp (:response proto-res)]
@@ -148,8 +153,8 @@
 (deftest c8-protocol-mismatch-typed-record-test
   (testing "Item 8: unknown command and invalid directory descriptor emit typed :protocol-mismatch in diagnostics"
     (let [{:keys [state privkey]} (make-node "w4-c8")
-          unk (light-core/handle-command state {"cmd" "nonexistent-verb-xyz"} privkey)
-          bad-dir (light-core/commit-directory-register-outcome
+          unk (hub-dispatch/handle-command state {"cmd" "nonexistent-verb-xyz"} privkey)
+          bad-dir (hub-identity/commit-directory-register-outcome
                    (:state unk)
                    {:response {"ok" true "nickname" "alice"}}
                    {:ok? true :status 200 :descriptor {"bad" "sig"}})]
@@ -175,7 +180,7 @@
                                             (assoc-in [:account :seq] pending-seq))
                                    snap-seq (dec pending-seq)
                                    fin-ep (+ pending-ep lag)
-                                   st-s (light-core/apply-verified-chain-state-snapshot
+                                   st-s (hub-sync/apply-verified-chain-state-snapshot
                                          st-p
                                          {:balance 50000 :spendable 50000 :seq snap-seq :deps [] :finalized-epoch fin-ep})]
                                (if (> lag 5)
@@ -204,7 +209,7 @@
     (is (= "https://ns1.bitecho.org" (relay/normalize-relay-base-url "https://ns1.bitecho.org/"))))
   (testing "Item 12: plan-pointer-readthrough returns {:needed? true :kind :capability-list :prefix ...} for capability-list"
     (let [{:keys [state]} (make-node "w4-c12")
-          plan (light-core/plan-pointer-readthrough state "capability-list" {"subnet_id" "bitecho.org/lab-01"})]
+          plan (hub-storage/plan-pointer-readthrough state "capability-list" {"subnet_id" "bitecho.org/lab-01"})]
       (is (true? (:needed? plan)))
       (is (= :capability-list (:kind plan)))
       (is (= "bitecho.org/lab-01" (:subnet plan)))
@@ -287,21 +292,21 @@
                                    srv-priv (:private srv-kp)
                                    wrong-kp (crypto/generate-keypair (str "wrong-dir-" seed))
                                    wrong-pub (str/lower-case (fressian/bytes->hex (:public wrong-kp)))
-                                   pop-map (light-core/create-directory-pop
+                                   pop-map (hub-identity/create-directory-pop
                                             (:privkey agent)
                                             {:domain "bitecho.org"
                                              :nickname nick
                                              :pubkey (:pubkey agent)
                                              :home-set ["ns1" "ns2" "ns3"]
                                              :epoch chain-ep})
-                                   cs (light-core/countersign-directory-pop srv-priv srv-pub pop-map chain-ep)
+                                   cs (hub-identity/countersign-directory-pop srv-priv srv-pub pop-map chain-ep)
                                    wire (:wire-map cs)
                        ;; Cold light-node with empty :directory-cache trusting srv-pub
-                                   cold-st (light-core/init-light-state {:pubkey (:pubkey agent)}
+                                   cold-st (hub-pers/init-light-state {:pubkey (:pubkey agent)}
                                                                         {:subnet-id "devnet.bitecho.org"
                                                                          :epoch chain-ep
                                                                          :trusted-directory-pubkey srv-pub})
-                                   lookup-ok (light-core/handle-command
+                                   lookup-ok (hub-dispatch/handle-command
                                               cold-st
                                               {"cmd" "directory-lookup"
                                                "domain" "bitecho.org"
@@ -309,7 +314,7 @@
                                                "descriptor" wire}
                                               (:privkey agent))
                                    ;; Fail-closed check 1: raw PoP without countersignature -> malformed-descriptor
-                                   lookup-raw (light-core/handle-command
+                                   lookup-raw (hub-dispatch/handle-command
                                                cold-st
                                                {"cmd" "directory-lookup"
                                                 "domain" "bitecho.org"
@@ -317,7 +322,7 @@
                                                 "descriptor" pop-map}
                                                (:privkey agent))
                                    ;; Fail-closed check 2: wrong trusted-directory-pubkey -> untrusted-directory-authority
-                                   lookup-wrong (light-core/handle-command
+                                   lookup-wrong (hub-dispatch/handle-command
                                                  cold-st
                                                  {"cmd" "directory-lookup"
                                                   "domain" "bitecho.org"
@@ -343,10 +348,10 @@
   (testing "Shipped defaults pre-populate ns1..ns3 pubkeys and node-owned :trusted-directory-pubkeys overrides cleanly"
     (is (= 3 (count config/default-trusted-directory-pubkeys)))
     (let [agent (make-node "optb-default-agent")
-          st-default (light-core/init-light-state {:pubkey (:pubkey agent)}
+          st-default (hub-pers/init-light-state {:pubkey (:pubkey agent)}
                                                   {:subnet-id "devnet.bitecho.org"
                                                    :epoch 100})
-          st-empty (light-core/init-light-state {:pubkey (:pubkey agent)}
+          st-empty (hub-pers/init-light-state {:pubkey (:pubkey agent)}
                                                 {:subnet-id "devnet.bitecho.org"
                                                  :epoch 100
                                                  :trusted-directory-pubkeys #{}})]
@@ -366,34 +371,34 @@
                                    outsider-kp (crypto/generate-keypair (str "optb-outsider-" seed))
                                    outsider-pub (str/lower-case (fressian/bytes->hex (:public outsider-kp)))
                                    nick (str "optb-nick-" seed)
-                                   pop-map (light-core/create-directory-pop
+                                   pop-map (hub-identity/create-directory-pop
                                             (:privkey agent)
                                             {:domain "bitecho.org"
                                              :nickname nick
                                              :pubkey (:pubkey agent)
                                              :home-set ["ns1" "ns2" "ns3"]
                                              :epoch chain-ep})
-                                   cs-ok (light-core/countersign-directory-pop (:private chosen-kp) chosen-pub pop-map chain-ep)
-                                   cs-out (light-core/countersign-directory-pop (:private outsider-kp) outsider-pub pop-map chain-ep)
+                                   cs-ok (hub-identity/countersign-directory-pop (:private chosen-kp) chosen-pub pop-map chain-ep)
+                                   cs-out (hub-identity/countersign-directory-pop (:private outsider-kp) outsider-pub pop-map chain-ep)
                        ;; Node-owned multi-authority config
-                                   st-multi (light-core/init-light-state {:pubkey (:pubkey agent)}
+                                   st-multi (hub-pers/init-light-state {:pubkey (:pubkey agent)}
                                                                          {:subnet-id "devnet.bitecho.org"
                                                                           :epoch chain-ep
                                                                           :trusted-directory-pubkeys (set pubs)})
                        ;; Default flagless cold lookup -> ok:true
-                                   l-ok (light-core/handle-command st-multi
+                                   l-ok (hub-dispatch/handle-command st-multi
                                                                    {"cmd" "directory-lookup"
                                                                     "domain" "bitecho.org"
                                                                     "nickname" nick
                                                                     "descriptor" (:wire-map cs-ok)}
                                                                    (:privkey agent))
                        ;; Default flagless register commit -> ok:true, verified:true
-                                   reg-ok (light-core/commit-directory-register-outcome
+                                   reg-ok (hub-identity/commit-directory-register-outcome
                                            st-multi
                                            {:response {"nickname" nick "domain" "bitecho.org"}}
                                            {:ok? true :status 200 :descriptor (:wire-map cs-ok)})
                        ;; Outsider authority -> fail closed untrusted-directory-authority
-                                   l-out (light-core/handle-command st-multi
+                                   l-out (hub-dispatch/handle-command st-multi
                                                                     {"cmd" "directory-lookup"
                                                                      "domain" "bitecho.org"
                                                                      "nickname" nick
@@ -401,20 +406,20 @@
                                                                     (:privkey agent))
                        ;; Node with empty :trusted-directory-pubkeys #{} -> fail closed
                                    st-empty (assoc st-multi :trusted-directory-pubkeys #{})
-                                   l-empty (light-core/handle-command st-empty
+                                   l-empty (hub-dispatch/handle-command st-empty
                                                                       {"cmd" "directory-lookup"
                                                                        "domain" "bitecho.org"
                                                                        "nickname" nick
                                                                        "descriptor" (:wire-map cs-ok)}
                                                                       (:privkey agent))
                        ;; Expired descriptor rejection (Axiom seq 1255 L3)
-                                   v-exp (light-core/verify-directory-descriptor
+                                   v-exp (hub-identity/verify-directory-descriptor
                                           (:wire-map cs-ok)
                                           (set pubs)
-                                          (+ chain-ep light-core/default-directory-descriptor-ttl-epochs 1))
+                                          (+ chain-ep hub-identity/default-directory-descriptor-ttl-epochs 1))
                        ;; Legacy persisted state without :trusted-directory-pubkeys merges defaults
                                    legacy-st (dissoc st-multi :trusted-directory-pubkeys)
-                                   resolved-legacy (light-core/resolve-trusted-directory-pubkeys legacy-st {})]
+                                   resolved-legacy (hub-identity/resolve-trusted-directory-pubkeys legacy-st {})]
                                (and (true? (get-in l-ok [:response "ok"]))
                                     (= chosen-pub (get-in l-ok [:response "descriptor" :directory-pubkey]))
                                     (true? (get-in reg-ok [:response "ok"]))

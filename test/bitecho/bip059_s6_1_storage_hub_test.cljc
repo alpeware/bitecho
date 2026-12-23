@@ -13,9 +13,10 @@
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             #?(:clj [bitecho.hub.common :as hub-common])
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -39,7 +40,7 @@
 
 (defn- make-light-state
   [{:keys [pubkey-hex]}]
-  (-> (light-core/init-light-state {:pubkey-hex pubkey-hex} {})
+  (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {})
       (assoc :subnet-id "bitecho.org/dev"
              :epoch 100
              :account {:balance 10000 :spendable 10000 :seq 0})))
@@ -63,7 +64,7 @@
                            "data" payload
                            "local_only" true
                            "now_ms" ts}
-                      legacy-res (light-core/handle-command st0 cmd (:privkey ident))
+                      legacy-res (hub-dispatch/handle-command st0 cmd (:privkey ident))
                       hub-direct (hub-storage/exec-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
                       k-put (kernel/step k0 [{:op :hub.storage/exec
@@ -101,9 +102,9 @@
                "path" "patches/prep-test.txt"
                "data" "hello-s6-1"
                "now_ms" 1797915000000}
-          prep-legacy (light-core/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
+          prep-legacy (hub-dispatch/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
           prep-hub (hub-storage/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
-          fail-legacy (light-core/commit-artifact-put-outcome st0 prep-legacy {:confirmed-replicas []})
+          fail-legacy (hub-storage/commit-artifact-put-outcome st0 prep-legacy {:confirmed-replicas []})
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
           k-fail (kernel/step k0 [{:op :hub.storage/exec
                                    :genesis-cid test-genesis-cid

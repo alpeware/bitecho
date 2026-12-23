@@ -1572,7 +1572,8 @@
                    {:open-peer-count (count connected-nodes)
                     :relay-fallback-active? relay-fallback-active?
                     :conn-transport tr-val
-                    :relay-url (:relay-url node)})
+                    :relay-url (:relay-url node)
+                    :user-disconnected? user-disconnected?})
            eff-gen (if has-mesh-peers? (long (or (:generation mesh-summary) 0)) (long (or (:generation conn) 0)))
            eff-last-err (if has-mesh-peers? (:last-error mesh-summary) (:last-error diag))
            eff-dropped (if has-mesh-peers? (:dropped mesh-summary) (or (:dropped diag) 0))
@@ -1625,9 +1626,11 @@
                         :now-ms now-ms
                         :version config/version
                         :conn conn
-                        :connected? (boolean (:connected? projected))
-                        :transport-healthy? (boolean (:transport-healthy? projected))
-                        :mesh-summary {:phase (if has-mesh-peers? (:phase mesh-summary) (:phase conn))
+                        :user-disconnected? user-disconnected?
+                        :connected? (if user-disconnected? false (boolean (:connected? projected)))
+                        :transport-healthy? (if user-disconnected? false (boolean (:transport-healthy? projected)))
+                        :mesh-summary {:user-disconnected? user-disconnected?
+                                       :phase (if has-mesh-peers? (:phase mesh-summary) (:phase conn))
                                        :generation eff-gen
                                        :last-error eff-last-err
                                        :dropped eff-dropped
@@ -2095,7 +2098,12 @@
         entry (get-in @browser-runtime-atom [:pending-wire-rpcs :pending req-id])]
     (if entry
       (do
-        (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
+        (swap! browser-runtime-atom
+               (fn [rt]
+                 (-> rt
+                     (update-in [:pending-wire-rpcs :pending] dissoc req-id)
+                     (update-in [:pending-wire-rpcs :peer-timeouts]
+                                browser/reset-peer-rpc-timeouts (:peer-id entry)))))
         (when-let [t (:timer entry)]
           (try (js/clearTimeout t) (catch :default _ nil)))
         ((:resolve entry)
@@ -2134,10 +2142,34 @@
                       (when (get-in @browser-runtime-atom [:pending-wire-rpcs :pending req-id])
                         (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                         (when (and node-atom @node-atom)
-                          (swap! node-atom update-in [:light-state :diagnostics :wire-rpc-timeout] (fnil inc 0)))
+                          (swap! node-atom update-in [:light-state :diagnostics :wire-rpc-timeout] (fnil inc 0))
+                          (let [redial-box (volatile! false)]
+                            (swap! browser-runtime-atom
+                                   (fn [rt]
+                                     (let [res (browser/record-peer-rpc-timeout
+                                                (get-in rt [:pending-wire-rpcs :peer-timeouts])
+                                                peer-id)]
+                                       (vreset! redial-box (true? (:redial? res)))
+                                       (assoc-in rt [:pending-wire-rpcs :peer-timeouts] (:counts res)))))
+                            (when (and @redial-box
+                                       (not (:user-disconnected? @node-atom))
+                                       (= :open (get-in @node-atom [:mesh-conns :peers peer-id :phase])))
+                              (swap! node-atom update-in [:light-state :diagnostics :rpc-timeout-redial-triggered] (fnil inc 0))
+                              (let [cur-gen (long (or (get-in @node-atom [:mesh-conns :peers peer-id :generation]) 0))]
+                                (dispatch-mesh-peer-event!
+                                 node-atom
+                                 peer-id
+                                 {:type :close
+                                  :peer-id peer-id
+                                  :generation (inc cur-gen)
+                                  :cause "consecutive-wire-rpc-timeout"
+                                  :timestamp-ms (.now js/Date)}
+                                 (fn [eff]
+                                   (when (#{:close-node :close-transport} (:type eff))
+                                     (browser/close-webrtc-handles! (:channel eff) (:transport eff)))))))))
                         (resolve {:ok false :error :rpc-timeout})))
                     (long (or timeout-ms 4000)))]
-           (swap! browser-runtime-atom assoc-in [:pending-wire-rpcs :pending req-id] {:resolve resolve :timer tid})
+           (swap! browser-runtime-atom assoc-in [:pending-wire-rpcs :pending req-id] {:resolve resolve :timer tid :peer-id peer-id})
            (try
              (.send dc (fressian/encode-wire signed-env))
              (catch :default e
@@ -2327,7 +2359,12 @@
                  (= "open" (:state sess))
                  (= sender-pk expected-peer)
                  (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
-          (set-p2p-channel-state node-atom sid true nil)
+          (do
+            (apply-p2p-liveness-event! node-atom {:type :p2p-open
+                                                  :session-id sid
+                                                  :peer sender-pk
+                                                  :now-ms (.now js/Date)})
+            (set-p2p-channel-state node-atom sid true nil))
           (swap! node-atom update-in [:light-state :diagnostics :p2p-signaling-rejected] (fnil inc 0))))
 
       :else
@@ -2737,46 +2774,48 @@
              node1 (get default-bootstrap-nodes :node1)
              dial-validator!
              (fn dial-validator! [nid-str ncfg]
-               (let [sdp (browser/format-validator-sdp-answer ncfg)
-                     target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))]
-                 (browser/connect-webrtc!
-                  nil
-                  {:peer-id nid-str
-                   :target-url target-url
-                   :answer-sdp sdp
-                   :channel-label "bitecho"
-                   :dispatch! (fn [ev eff-handler]
-                                (dispatch-mesh-peer-event! node-atom nid-str ev eff-handler))
-                   :on-open (fn [open-info]
-                              (dispatch-redial-event!
-                               node-atom
-                               {:type :peer-open :peer-id nid-str :generation (:generation open-info) :now-ms (.now js/Date)}
-                               dial-validator!)
-                              (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
-                   :on-close (fn [close-info]
-                               (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid-str])]
-                                 (try (js/clearInterval tid) (catch :default _ nil))
-                                 (swap! browser-runtime-atom update :keepalive-timers dissoc nid-str))
-                               (dispatch-redial-event!
-                                node-atom
-                                (cond-> {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
-                                  (some? (:generation close-info)) (assoc :generation (:generation close-info)))
-                                dial-validator!)
-                               (notify-ui-listeners!))
-                   :on-diagnose (fn [diag-eff]
-                                  (when (contains? #{:ice-disconnected :ice-failed :ice-closed :connection-failed :connection-closed :dial-failed} (:kind diag-eff))
-                                    (dispatch-redial-event!
-                                     node-atom
-                                     {:type (if (contains? #{:dial-failed :ice-failed :connection-failed} (:kind diag-eff))
-                                              :dial-failed
-                                              :peer-down)
-                                      :peer-id nid-str
-                                      :generation (:generation diag-eff)
-                                      :now-ms (.now js/Date)}
-                                     dial-validator!))
-                                  (notify-ui-listeners!))
-                   :on-deliver-message (fn [env]
-                                         (handle-inbound-wire-envelope! node-atom env))})))
+               (if (browser-hardware-locked? @node-atom)
+                 (swap! node-atom update-in [:light-state :diagnostics :dtls-dial-deferred-hardware-locked] (fnil inc 0))
+                 (let [sdp (browser/format-validator-sdp-answer ncfg)
+                       target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))]
+                   (browser/connect-webrtc!
+                    nil
+                    {:peer-id nid-str
+                     :target-url target-url
+                     :answer-sdp sdp
+                     :channel-label "bitecho"
+                     :dispatch! (fn [ev eff-handler]
+                                  (dispatch-mesh-peer-event! node-atom nid-str ev eff-handler))
+                     :on-open (fn [open-info]
+                                (dispatch-redial-event!
+                                 node-atom
+                                 {:type :peer-open :peer-id nid-str :generation (:generation open-info) :now-ms (.now js/Date)}
+                                 dial-validator!)
+                                (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
+                     :on-close (fn [close-info]
+                                 (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid-str])]
+                                   (try (js/clearInterval tid) (catch :default _ nil))
+                                   (swap! browser-runtime-atom update :keepalive-timers dissoc nid-str))
+                                 (dispatch-redial-event!
+                                  node-atom
+                                  (cond-> {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
+                                    (some? (:generation close-info)) (assoc :generation (:generation close-info)))
+                                  dial-validator!)
+                                 (notify-ui-listeners!))
+                     :on-diagnose (fn [diag-eff]
+                                    (when (contains? #{:ice-disconnected :ice-failed :ice-closed :connection-failed :connection-closed :dial-failed} (:kind diag-eff))
+                                      (dispatch-redial-event!
+                                       node-atom
+                                       {:type (if (contains? #{:dial-failed :ice-failed :connection-failed} (:kind diag-eff))
+                                                :dial-failed
+                                                :peer-down)
+                                        :peer-id nid-str
+                                        :generation (:generation diag-eff)
+                                        :now-ms (.now js/Date)}
+                                       dial-validator!))
+                                    (notify-ui-listeners!))
+                     :on-deliver-message (fn [env]
+                                           (handle-inbound-wire-envelope! node-atom env))}))))
              relay-origin (default-relay-origin)]
        ;; Dial all 6 validators (node1..ns3) through single-authority redial & mesh-conns
        ;; so single-in-flight dial cap applies to initial dials as well as redials (Wave 13A)
@@ -2794,21 +2833,22 @@
          (swap! browser-runtime-atom assoc :redial-timer
                 (js/setInterval
                  (fn []
-                   (when-let [st @node-atom]
-                     (let [now-ms (.now js/Date)
-                           mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
-                           zero-open? (empty? (:open-peers mesh-summary))]
-                       (dispatch-redial-event! node-atom {:type :tick :timer-gen redial-timer-gen :now-ms now-ms} dial-validator!)
-                       (swap! node-atom assoc :relay-fallback-active? zero-open?)
-                       (when zero-open?
-                         (try
-                           (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
-                           (catch :default err
-                             (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
-                             (emit-browser-event! node-atom {:type "diagnose"
-                                                             :kind :relay-fallback-error
-                                                             :reason (str err)
-                                                             :timestamp-ms now-ms})))))))
+                   (when-let [st (and node-atom @node-atom)]
+                     (when-not (:user-disconnected? st)
+                       (let [now-ms (.now js/Date)
+                             mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
+                             zero-open? (empty? (:open-peers mesh-summary))]
+                         (dispatch-redial-event! node-atom {:type :tick :timer-gen redial-timer-gen :now-ms now-ms} dial-validator!)
+                         (swap! node-atom assoc :relay-fallback-active? zero-open?)
+                         (when zero-open?
+                           (try
+                             (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
+                             (catch :default err
+                               (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
+                               (emit-browser-event! node-atom {:type "diagnose"
+                                                               :kind :relay-fallback-error
+                                                               :reason (str err)
+                                                               :timestamp-ms now-ms}))))))))
                  2000))
          (notify-ui-listeners!)
          (clj->js {:ok true
@@ -4780,6 +4820,14 @@
    light-state so the user can cleanly toggle Disconnect Node <-> Connect Node (Wave 13A)."
   [& [node-atom]]
   (let [na (or node-atom @active-node-atom)]
+    (when (and na @na)
+      (swap! na (fn [curr]
+                  (-> curr
+                      (assoc :user-disconnected? true
+                             :relay-fallback-active? false)
+                      (assoc-in [:conn :phase] :closed)
+                      (update-in [:light-state :sessions] browser/disconnect-sessions-p2p)
+                      (update :sessions browser/disconnect-sessions-p2p)))))
     (teardown-all-mesh-and-p2p! na "user-disconnect")
     (when (and na @na)
       (swap! na (fn [curr]
@@ -4788,7 +4836,9 @@
                              :user-disconnected? true
                              :relay-poll-timer nil
                              :relay-fallback-active? false)
-                      (assoc-in [:conn :phase] :closed))))
+                      (assoc-in [:conn :phase] :closed)
+                      (update-in [:light-state :sessions] browser/disconnect-sessions-p2p)
+                      (update :sessions browser/disconnect-sessions-p2p))))
       (notify-ui-listeners!)
       #js {:ok true :disconnected true})))
 

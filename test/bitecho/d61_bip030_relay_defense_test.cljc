@@ -13,7 +13,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status]
             [clojure.test :refer [deftest is testing]]
@@ -314,7 +314,7 @@
                  :defense (defense/init-defense-state)
                  :diagnostics {}}
           hop2-msg (make-signed-hub-relay-msg sender-kp target-hex {:hop-count 2})
-          res (light-core/handle-wire-p2p-hub-relay-guarded ln-st hop2-msg (:private self-kp)
+          res (hub-dispatch/handle-wire-p2p-hub-relay-guarded ln-st hop2-msg (:private self-kp)
                                                             {:raw-bytes-len 256
                                                              :transport-ip "198.51.100.40"
                                                              :now-ms 9000})]
@@ -429,10 +429,10 @@
           ;; Large 20 KiB frame from open-session peer with nil opts -> MUST classify as authenticated (64 KiB cap) and forward with hop-count=1
           large-auth-msg (assoc (make-signed-hub-relay-msg auth-kp target-hex {:hop-count 0})
                                 :raw-bytes-len 20480)
-          res-auth (light-core/handle-wire-p2p-hub-relay-guarded ln-st large-auth-msg (:private hub-kp) nil)
+          res-auth (hub-dispatch/handle-wire-p2p-hub-relay-guarded ln-st large-auth-msg (:private hub-kp) nil)
           ;; Forwarded hop-count=1 frame addressed to ANOTHER peer -> MUST NOT forward a 2nd hop (F2)
           hop1-fwd-msg (make-signed-hub-relay-msg auth-kp target-hex {:hop-count 1})
-          res-hop1-fwd (light-core/handle-wire-p2p-hub-relay-guarded (:state res-auth) hop1-fwd-msg (:private hub-kp) nil)]
+          res-hop1-fwd (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state res-auth) hop1-fwd-msg (:private hub-kp) nil)]
       (is (= 1 (count (:net-envelopes res-auth))) "Open-session peer >16 KiB frame MUST be allowed & forwarded")
       (is (= 1 (:hop-count (first (:net-envelopes res-auth)))))
       (is (empty? (:net-envelopes res-hop1-fwd)) "hop-count=1 MUST NOT be forwarded a 2nd hop (Axiom F2)")
@@ -451,8 +451,8 @@
                   :sender (basalt/bytes->hex (:public bad-kp))
                   :signature "0000"
                   :source-ip "198.51.100.77"}
-          r1 (light-core/handle-wire-p2p-link-bind ln0 forged)
-          r2 (light-core/handle-wire-p2p-link-bind (:state r1) forged)]
+          r1 (hub-dispatch/handle-wire-p2p-link-bind ln0 forged)
+          r2 (hub-dispatch/handle-wire-p2p-link-bind (:state r1) forged)]
       (is (= 2 (get-in r2 [:state :diagnostics :p2p-link-bind-rejected])))
       (is (= :ban (get-in r2 [:defense-decision :action])))))
 
@@ -479,12 +479,12 @@
           legit-msg (make-signed-hub-relay-msg legit-kp target-hex {:hop-count 0})
           hop1-self-msg (make-signed-hub-relay-msg legit-kp hub-hex {:hop-count 1})
           ;; Attacker sends oversize frame from 203.0.113.99 (+3 strikes -> throttle threshold)
-          r-atk (light-core/handle-wire-p2p-hub-relay-guarded hub-st atk-msg (:private hub-kp)
+          r-atk (hub-dispatch/handle-wire-p2p-hub-relay-guarded hub-st atk-msg (:private hub-kp)
                                                               {:source-ip "203.0.113.99" :raw-bytes-len 32768 :now-ms 1000})
           ;; Unrelated legit peer via nil-opts wire dispatch MUST NOT share "unknown-transport" bucket!
-          r-legit (light-core/handle-wire-p2p-hub-relay-guarded (:state r-atk) legit-msg (:private hub-kp) nil)
+          r-legit (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-atk) legit-msg (:private hub-kp) nil)
           ;; Axiom N3: hop-count=1 addressed to self MUST be allowed for local delivery (not rejected!)
-          r-self (light-core/handle-wire-p2p-hub-relay-guarded (:state r-legit) hop1-self-msg (:private hub-kp) nil)]
+          r-self (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-legit) hop1-self-msg (:private hub-kp) nil)]
       (is (empty? (:net-envelopes r-atk)))
       (is (= 1 (count (:net-envelopes r-legit))) "Legit peer MUST NOT be throttled by attacker's oversize frame")
       (is (= :allow (get-in r-self [:defense-decision :action])) "hop-count=1 to self MUST be allowed for local delivery"))))

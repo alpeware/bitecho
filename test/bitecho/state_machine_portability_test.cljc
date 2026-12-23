@@ -10,7 +10,11 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rdv]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -143,7 +147,7 @@
           pub-hex (basalt/bytes->hex (:public kp))
           priv (:private kp)
           ;; 1. Deferred signing from light-node.core (no private key inside reducer)
-          deferred-env (light-core/build-chain-state-query-envelope pub-hex :defer-crypto {:epoch 7 :nonce "n-7"})
+          deferred-env (hub-sync/build-chain-state-query-envelope pub-hex :defer-crypto {:epoch 7 :nonce "n-7"})
           _ (is (= :sign-and-emit (get-in deferred-env [:crypto-effect :effect])))
           _ (is (nil? (:signature deferred-env)))
           ;; Fulfill :sign-and-emit at the shell boundary
@@ -181,53 +185,53 @@
           peer-pub-hex (basalt/bytes->hex (:public peer-kp))
 
           ;; 1. Directory PoP
-          pop-map (light-core/create-directory-pop priv {:domain "bitecho.org"
+          pop-map (hub-identity/create-directory-pop priv {:domain "bitecho.org"
                                                          :nickname "alice"
                                                          :pubkey pub-hex
                                                          :epoch 10})
           _ (is (some? pop-map))
-          _ (is (true? (light-core/verify-directory-pop pop-map)))
+          _ (is (true? (hub-identity/verify-directory-pop pop-map)))
 
           ;; 2. Directory Attestation Descriptor
-          desc (light-core/sign-directory-descriptor dir-priv dir-pub-hex pop-map
+          desc (hub-identity/sign-directory-descriptor dir-priv dir-pub-hex pop-map
                                                      {:issued-epoch 10
                                                       :expires-epoch 25
                                                       :mailbox "mb-alice"})
           _ (is (some? desc))
-          desc-res (light-core/verify-directory-descriptor desc dir-pub-hex 15)
+          desc-res (hub-identity/verify-directory-descriptor desc dir-pub-hex 15)
           _ (is (true? (:ok? desc-res)))
           _ (is (true? (:valid? desc-res)))
 
           ;; 3. DAC creation and verification
-          dac (light-core/create-dac anc-priv {:anchor-pubkey anc-pub-hex
+          dac (hub-econ/create-dac anc-priv {:anchor-pubkey anc-pub-hex
                                                :agent-pubkey pub-hex
                                                :issued-epoch 10
                                                :expires-epoch 30
                                                :max-spend-per-epoch 1000
                                                :scopes ["transfer" "lock-intent" "offer"]})
           _ (is (some? dac))
-          dac-res (light-core/verify-dac dac {:expected-agent-pubkey pub-hex
+          dac-res (hub-econ/verify-dac dac {:expected-agent-pubkey pub-hex
                                               :current-epoch 15
                                               :required-scope "transfer"})
           _ (is (true? (:ok? dac-res)))
           _ (is (true? (:valid? dac-res)))
 
-          ;; 4. light-core/handle-command execution
-          st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex
+          ;; 4. hub-dispatch/handle-command execution
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex
                                                 :fingerprint "fp-alice"
                                                 :ice-creds {:u "u" :p "p"}}
                                                {:epoch 10})
                   (assoc :account {:balance 5000 :spendable 5000 :seq 0}))
 
           ;; 4a. directory-register
-          reg-res (light-core/handle-command st0 {"cmd" "directory-register"
+          reg-res (hub-dispatch/handle-command st0 {"cmd" "directory-register"
                                                   "nickname" "alice"
                                                   "domain" "bitecho.org"} priv)
           _ (is (= true (get-in reg-res [:response "ok"])))
           _ (is (= "alice" (get-in reg-res [:response "nickname"])))
 
           ;; 4b. transfer
-          tf-res (light-core/handle-command st0 {"cmd" "transfer"
+          tf-res (hub-dispatch/handle-command st0 {"cmd" "transfer"
                                                  "receiver" peer-pub-hex
                                                  "amount" 250} priv)
           _ (is (= true (get-in tf-res [:response "ok"])))
@@ -235,7 +239,7 @@
 
           ;; 4c. lock-intent
           d-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "secret-deliverable")))
-          lock-res (light-core/handle-command st0 {"cmd" "lock-intent"
+          lock-res (hub-dispatch/handle-command st0 {"cmd" "lock-intent"
                                                    "receiver" peer-pub-hex
                                                    "amount" 300
                                                    "deliverable_hash" d-hash
@@ -246,19 +250,19 @@
           st-locked (:state lock-res)
 
           ;; 4d. release-intent
-          rel-res (light-core/handle-command st-locked {"cmd" "release-intent"
+          rel-res (hub-dispatch/handle-command st-locked {"cmd" "release-intent"
                                                         "escrow_id" eid} priv)
           _ (is (= true (get-in rel-res [:response "ok"])))
           _ (is (= "release-submitted" (get-in rel-res [:response "status"])))
 
           ;; 4e. refund-intent (after expires_epoch 25)
-          ref-res (light-core/handle-command (assoc st-locked :epoch 26) {"cmd" "refund-intent"
+          ref-res (hub-dispatch/handle-command (assoc st-locked :epoch 26) {"cmd" "refund-intent"
                                                                           "escrow_id" eid} priv)
           _ (is (= true (get-in ref-res [:response "ok"])))
           _ (is (= "refund-submitted" (get-in ref-res [:response "status"])))
 
           ;; 4f. rendezvous-offer
-          rdv-res (light-core/handle-command st0 {"cmd" "rendezvous-offer"
+          rdv-res (hub-dispatch/handle-command st0 {"cmd" "rendezvous-offer"
                                                   "callee" peer-pub-hex
                                                   "burn" 150
                                                   "topic" "chat"} priv)
@@ -277,11 +281,11 @@
                      :escrows {}
                      :nonce "quorum-nonce-1"}
           signed-snaps (mapv (fn [i]
-                               (light-core/sign-chain-state-snapshot
+                               (hub-sync/sign-chain-state-snapshot
                                 (assoc base-snap :validator-pubkey (nth val-pubs i))
                                 (:private (nth val-kps i))))
                              (range 3))
-          q-res (light-core/verify-chain-state-quorum signed-snaps
+          q-res (hub-sync/verify-chain-state-quorum signed-snaps
                                                       {:expected-pubkey pub-hex
                                                        :trusted-validators (set val-pubs)
                                                        :min-finalized-epoch 5})]
@@ -442,7 +446,7 @@
                  session-id (gen/fmap #(str "sess-" %) (gen/choose 1 9999))]
                 (let [kp (crypto/generate-keypair)
                       pub-hex (basalt/bytes->hex (:public kp))
-                      base-st (-> (light-core/init-light-state {:pubkey-hex pub-hex
+                      base-st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex
                                                                 :fingerprint "AA:BB:CC"}
                                                                {:epoch epoch
                                                                 :autonomous? autonomous?})
@@ -455,8 +459,8 @@
                                   (assoc :connected? true
                                          :connection-error "transient-err"
                                          :conn-diagnostics {:phase :live :generation 4}))
-                      encoded (light-core/encode-light-state base-st)
-                      decoded (light-core/decode-light-state encoded)]
+                      encoded (hub-pers/encode-light-state base-st)
+                      decoded (hub-pers/decode-light-state encoded)]
                   (and (= pub-hex (:pubkey decoded))
                        (= epoch (:epoch decoded))
                        (= autonomous? (:autonomous? decoded))

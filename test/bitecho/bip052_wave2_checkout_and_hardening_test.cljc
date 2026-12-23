@@ -8,8 +8,9 @@
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -280,7 +281,7 @@
                                      :mode "100644"}}}
         tree-bytes (fressian/utf8->bytes (pr-str tree))
         tree-cid (vcs-patch/blob-cid tree-bytes)
-        st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "bitecho.org/dev"})
+        st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "bitecho.org/dev"})
                 (assoc-in [:artifact-blobs tree-cid] {:blob/cid tree-cid :blob/bytes tree-bytes})
                 (assoc-in [:artifact-blobs blob-cid] {:blob/cid blob-cid :blob/bytes blob-bytes}))]
 
@@ -296,11 +297,11 @@
         (is (= "/tmp/vcs-out" (get cm "out_dir")))
         (is (= "4096" (str (get cm "max_checkout_bytes"))))))
 
-    (testing "light-core/handle-command dispatches `vcs checkout` and `vcs export-git` cleanly"
+    (testing "hub-dispatch/handle-command dispatches `vcs checkout` and `vcs export-git` cleanly"
       (let [cm-chk (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
-            r-chk (light-core/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
+            r-chk (hub-dispatch/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
             cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid "--out" "/tmp/vcs.fi"])
-            r-git (light-core/handle-command st0 cm-git priv-bytes "bitecho.org/dev")]
+            r-git (hub-dispatch/handle-command st0 cm-git priv-bytes "bitecho.org/dev")]
         (is (true? (get-in r-chk [:response "ok"])) (pr-str (:response r-chk)))
         (is (= "checkout" (get-in r-chk [:response "op"])))
         (is (= 1 (get-in r-chk [:response "files_count"])))
@@ -312,9 +313,9 @@
         (is (some #(= :vcs-export-git (:effect %)) (:effects r-git)))))
 
     (testing "Fail-closed error paths emit counted diagnostics (Rule 5)"
-      (let [r-bad-sub (light-core/handle-command
+      (let [r-bad-sub (hub-dispatch/handle-command
                        st0 (cli/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid]) priv-bytes "bitecho.org/dev")
-            r-missing (light-core/handle-command
+            r-missing (hub-dispatch/handle-command
                        (update st0 :artifact-blobs dissoc tree-cid)
                        (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
                        priv-bytes "bitecho.org/dev")]
@@ -329,12 +330,12 @@
       (let [written (atom {})
             sa (atom st0)
             cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid "--out" "/tmp/vcs.fi"])
-            r-git (light-core/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
+            r-git (hub-dispatch/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
             out-git (ln-shared/maybe-write-artifact-out-file!
                      "vcs" cm-git (:response r-git) sa
                      {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
             cm-chk (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
-            r-chk (light-core/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
+            r-chk (hub-dispatch/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
             out-chk (ln-shared/maybe-write-artifact-out-file!
                      "vcs" cm-chk (:response r-chk) sa
                      {:materialize-vcs-checkout! (fn [plan dest]

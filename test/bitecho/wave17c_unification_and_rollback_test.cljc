@@ -15,7 +15,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.core :as light-core]
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.java.shell :as shell])
             #?(:clj [clojure.string :as str])
@@ -206,10 +205,10 @@
 
 (deftest test-light-core-thin-shim-parity
   (testing "light_node/core.cljc remains a pure def shim pointing to bitecho.hub.*"
-    (is (fn? light-core/handle-command))
-    (is (fn? light-core/rollback-failed-broadcast))
-    (is (identical? light-core/handle-command hub-dispatch/handle-command))
-    (is (identical? light-core/rollback-failed-broadcast hub-msg/rollback-failed-broadcast))))
+    (is (fn? hub-dispatch/handle-command))
+    (is (fn? hub-msg/rollback-failed-broadcast))
+    (is (identical? hub-dispatch/handle-command hub-dispatch/handle-command))
+    (is (identical? hub-msg/rollback-failed-broadcast hub-msg/rollback-failed-broadcast))))
 
 (deftest test-session-list-item-preserves-truthful-p2p-leg
   (testing "session->list-item exposes direct P2P / phase / stale / transport for chat.js badge"

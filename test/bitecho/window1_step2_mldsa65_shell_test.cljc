@@ -9,8 +9,8 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.state-machine :as sm]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -123,7 +123,7 @@
                    :mldsa65-seed-bytes dsa-seed
                    :epoch 240700}
                   prov)
-          env (light-core/build-principal-rotate-envelope
+          env (hub-dispatch/build-principal-rotate-envelope
                ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle))
           unwrapped (core-mesh/unwrap-authenticated-agent-event env)
           relay-st (relay/init-relay-state {})

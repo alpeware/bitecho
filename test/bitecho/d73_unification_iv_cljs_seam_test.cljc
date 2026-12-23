@@ -10,8 +10,11 @@
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             #?(:cljs [bitecho.node-main :as node-main])
             #?(:cljs [bitecho.shell.light-node-shared :as ln-shared])
             [clojure.string :as str]
@@ -24,7 +27,7 @@
   [seed]
   (let [kp (crypto/generate-keypair seed)
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
-        st (light-core/init-light-state {:pubkey pub-hex}
+        st (hub-pers/init-light-state {:pubkey pub-hex}
                                         {:subnet-id "bitecho.org/lab-01"
                                          :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
                                          :epoch 10})]
@@ -104,7 +107,7 @@
           "F5: cli/build-cmd-map must preserve --text for storage-put")))
   (testing "storage-put without any payload fails closed (never silently encrypts nil)"
     (let [{:keys [state privkey]} (make-test-node "f5-missing-payload")
-          res (light-core/handle-command state
+          res (hub-dispatch/handle-command state
                                          {"cmd" "storage-put"
                                           "subnet_id" "bitecho.org/lab-01"
                                           "slot" "empty-slot"
@@ -120,7 +123,7 @@
 (deftest f4-directory-register-emits-outbound-effect-test
   (testing "directory-register emits an outbound network/HTTP effect rather than only a local PoP stub"
     (let [{:keys [state privkey]} (make-test-node "f4-dir-reg")
-          res (light-core/handle-command state
+          res (hub-dispatch/handle-command state
                                          {"cmd" "directory-register"
                                           "nickname" "unif4-nick"
                                           "domain" "bitecho.org"}
@@ -138,7 +141,7 @@
    (deftest f2-cljs-replicate-pointer-403-fail-closed-test
      (testing "replicate-published-pointer-async! reports explicit {:ok? false :status 403} to callback on HTTP 403"
        (let [{:keys [state privkey]} (make-test-node "f2-cap-pub")
-             pub-res (light-core/handle-command state
+             pub-res (hub-dispatch/handle-command state
                                                 {"cmd" "capability-publish"
                                                  "subnet_id" "bitecho.org/lab-01"
                                                  "capability_id" "cap-403-test"
@@ -167,7 +170,7 @@
    (deftest fix-capability-publish-storage-rpc-put-test
      (testing "FIX-CAPABILITY-PUBLISH-STORAGE-RPC: capability-publish uses signed storage-rpc-put-artifact! instead of raw HTTP /artifact/v1/blob"
        (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc")
-             pub-res (-> (light-core/handle-command state
+             pub-res (-> (hub-dispatch/handle-command state
                                                     {"cmd" "capability-publish"
                                                      "subnet_id" "bitecho.org/lab-01"
                                                      "capability_id" "cap-rpc-test"
@@ -196,7 +199,7 @@
          (is (true? (:ok? @cb-arg)))
          (is (true? (:storage-rpc? @cb-arg)))
          (is (= :http (:transport @cb-arg)))
-         (let [committed (light-core/commit-pointer-replication-outcome @st-atom pub-res @cb-arg)
+         (let [committed (hub-storage/commit-pointer-replication-outcome @st-atom pub-res @cb-arg)
                resp (:response committed)]
            (is (true? (get resp "ok")))
            (is (true? (get resp "replicated")))
@@ -205,7 +208,7 @@
 
      (testing "FIX-CAPABILITY-PUBLISH-STORAGE-RPC: HTTP 402 enforcement error fails closed loudly without legacy HTTP fallback"
        (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc-402")
-             pub-res (-> (light-core/handle-command state
+             pub-res (-> (hub-dispatch/handle-command state
                                                     {"cmd" "capability-publish"
                                                      "subnet_id" "bitecho.org/lab-01"
                                                      "capability_id" "cap-rpc-402"
@@ -234,7 +237,7 @@
 
      (testing "Rule 5 (Prism L1/L2): non-enforce Storage RPC transport error fallback emits counted :capability-publish-legacy-http-fallback diagnostic"
        (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc-fallback")
-             pub-res (-> (light-core/handle-command state
+             pub-res (-> (hub-dispatch/handle-command state
                                                     {"cmd" "capability-publish"
                                                      "subnet_id" "bitecho.org/lab-01"
                                                      "capability_id" "cap-rpc-fb"
@@ -278,7 +281,7 @@
                                                          :pending-transfer-seq pending-seq
                                                          :pending-transfer-epoch 10)
                                                   (assoc-in [:account :seq] pending-seq))
-                                   st-synced (light-core/apply-verified-chain-state-snapshot
+                                   st-synced (hub-sync/apply-verified-chain-state-snapshot
                                               st-pending
                                               {:balance 50000 :spendable 50000 :seq snap-seq :deps [] :finalized-epoch fin-ep})
                                    expected-seq (max pending-seq snap-seq)]
@@ -293,7 +296,7 @@
   (testing "commit-pointer-replication-outcome fails closed with typed :capability-denied on HTTP 403"
     (let [{:keys [state]} (make-test-node "w2-403")
           res {:response {"ok" true "cid" "abc"}}
-          committed (light-core/commit-pointer-replication-outcome
+          committed (hub-storage/commit-pointer-replication-outcome
                      state res {:ok? false :status 403 :stage :put-blob})]
       (is (false? (get-in committed [:response "ok"])))
       (is (= "capability-denied" (get-in committed [:response "error"])))
@@ -305,7 +308,7 @@
                                                 :owner-pubkey pubkey
                                                 :allowlist #{}})
           sub-st (core-subnet/init-subnet-instance pol)
-          pub-res (light-core/handle-command state
+          pub-res (hub-dispatch/handle-command state
                                              {"cmd" "capability-publish"
                                               "subnet_id" "bitecho.org/lab-01"
                                               "capability_id" "cap-acl-01"

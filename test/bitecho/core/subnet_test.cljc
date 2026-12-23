@@ -6,7 +6,10 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.identity :as hub-identity]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -165,7 +168,7 @@
                                        :pointer/proof q-proof})
           res-good (subnet/reduce-subnet s3 {:type :publish-pointer :sender ns1-pub :pointer good-ptr :now-ms 1350})
           ;; Instance #4: chat/simon-nexus-axiom with DAC admission & zero-burn eager-push
-          dac (light-core/create-dac (:private simon-anchor-kp)
+          dac (hub-econ/create-dac (:private simon-anchor-kp)
                                      {:anchor-pubkey simon-pub
                                       :agent-pubkey nexus-pub
                                       :scopes ["chat"]
@@ -221,7 +224,7 @@
           boot-pub (basalt/bytes->hex (:public boot-kp))
           anchor-pub (basalt/bytes->hex (:public anchor-kp))
           ;; 1. Directory descriptor -> Blob + Pointer roundtrip
-          pop (light-core/create-directory-pop (:private agent-kp)
+          pop (hub-identity/create-directory-pop (:private agent-kp)
                                                {:domain "bitecho.org"
                                                 :nickname "axiom"
                                                 :pubkey agent-pub
@@ -259,10 +262,10 @@
                        :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
                        :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           sub-inst (:instance (subnet/init-subnet-instance chat-policy {:now-ms 1000}))
-          mux0 (-> (light-core/init-multi-subnet-multiplexer {})
-                   (light-core/register-subnet-instance "chat/team" sub-inst))
+          mux0 (-> (hub-fed/init-multi-subnet-multiplexer {})
+                   (hub-fed/register-subnet-instance "chat/team" sub-inst))
           msg-blob (data/make-blob (fressian/utf8->bytes "mux-routed-blob") "application/octet-stream")
-          routed (light-core/route-multiplexed-envelope
+          routed (hub-dispatch/route-multiplexed-envelope
                   mux0
                   {:subnet-id "chat/team"
                    :type :subnet-event
@@ -372,7 +375,7 @@
           bad-adm-res (subnet/validate-subnet-policy (assoc-in base-policy [:subnet/gate :gate/admission] :magic-pass))
           perm-open-res (subnet/validate-subnet-policy (assoc-in base-policy [:subnet/gate :gate/admission] :open))
           ;; F3: DAC valid for epochs [5..10]
-          dac (light-core/create-dac (:private anchor-kp)
+          dac (hub-econ/create-dac (:private anchor-kp)
                                      {:anchor-pubkey anchor-pub
                                       :agent-pubkey agent-pub
                                       :scopes ["chat"]
@@ -429,7 +432,7 @@
           agent-pub (basalt/bytes->hex (:public agent-kp))
           leader-pub (basalt/bytes->hex (:public leader-kp))
           ;; 1. F-B1: valid DAC without :epoch (nil) MUST fail closed!
-          dac (light-core/create-dac (:private anchor-kp)
+          dac (hub-econ/create-dac (:private anchor-kp)
                                      {:anchor-pubkey anchor-pub
                                       :agent-pubkey agent-pub
                                       :scopes ["chat"]

@@ -6,7 +6,8 @@
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.shell.light-node-shared :as shared]
             #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -339,7 +340,7 @@
                :subnet-id "bitecho.org/dev"
                :economy-enabled? false
                :diagnostics {}}
-          prep (light-core/prepare-artifact-put
+          prep (hub-dispatch/prepare-artifact-put
                 st0
                 {"cmd" "artifact-put"
                  "subnet_id" "bitecho.org/dev"
@@ -359,13 +360,13 @@
        {:send-http-rpc! (:send-http-rpc! store)}
        #(reset! rpc-out %))
       (is (true? (:ok? @rpc-out)))
-      (let [committed (light-core/commit-artifact-put-outcome
+      (let [committed (hub-storage/commit-artifact-put-outcome
                        st0
                        (:publish-intent prep)
                        (merge {:ok? true :endpoints ["https://ns1.bitecho.org"] :transport (:transport @rpc-out)}
                               (select-keys @rpc-out [:chunked? :cid :manifest-cid :total-sha256 :chunks-count :pointer :manifest-blob])))
             st1 (:state committed)
-            get-res (light-core/handle-command
+            get-res (hub-dispatch/handle-command
                      st1
                      {"cmd" "artifact-get"
                       "subnet_id" "bitecho.org/dev"

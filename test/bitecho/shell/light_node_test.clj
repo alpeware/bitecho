@@ -4,8 +4,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
@@ -297,8 +300,8 @@
                                          :ice-pwd (:pwd (:ice-creds val-id))}}}
           alice-id (light-shell/load-or-create-light-identity! (str a-dir))
           bob-id (light-shell/load-or-create-light-identity! (str b-dir))
-          st-alice (atom (light-core/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
-          st-bob (atom (light-core/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
+          st-alice (atom (hub-pers/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
+          st-bob (atom (hub-pers/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
           alice-events (atom [])
           bob-events (atom [])
           alice-conn (light-shell/connect-validators! alice-id descriptor {:state-atom st-alice
@@ -313,7 +316,7 @@
         (is (= true (:ok? bob-conn)))
 
         ;; 1. Bob registers rendezvous home set over UDP DataChannel
-        (let [hs-res (light-core/handle-command @st-bob
+        (let [hs-res (hub-dispatch/handle-command @st-bob
                                                 {"cmd" "register-home-set" "price" 10}
                                                 (:privkey-bytes bob-id))]
           (reset! st-bob (:state hs-res))
@@ -322,7 +325,7 @@
             ((:send-fn bob-conn) env)))
 
         ;; 2. Alice creates channel offer to Bob
-        (let [offer-res (light-core/handle-command @st-alice
+        (let [offer-res (hub-dispatch/handle-command @st-alice
                                                    {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 10 "burn" 500}
                                                    (:privkey-bytes alice-id))
               session-id (get-in offer-res [:response "session_id"])]
@@ -346,7 +349,7 @@
 
           ;; 2. Alice sends a sealed message to Bob
           (let [secret-msg "Secret payload over WebRTC DataChannel"
-                send-res (light-core/handle-command @st-alice
+                send-res (hub-dispatch/handle-command @st-alice
                                                     {"cmd" "send" "session_id" session-id "text" secret-msg "burn" 500}
                                                     (:privkey-bytes alice-id))]
             (reset! st-alice (:state send-res))
@@ -361,7 +364,7 @@
                 (Thread/sleep 50)))
 
             ;; Bob reads inbox
-            (let [inbox-res (light-core/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
+            (let [inbox-res (hub-dispatch/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
                   messages (get-in inbox-res [:response "messages"])]
               (reset! st-bob (:state inbox-res))
               (is (= 1 (count messages)))
@@ -422,8 +425,8 @@
                                          :ice-pwd (:pwd (:ice-creds val-id))}}}
           alice-id (light-shell/load-or-create-light-identity! (str a-dir))
           bob-id (light-shell/load-or-create-light-identity! (str b-dir))
-          st-alice (atom (light-core/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
-          st-bob (atom (light-core/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
+          st-alice (atom (hub-pers/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
+          st-bob (atom (hub-pers/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
           alice-events (atom [])
           bob-events (atom [])
           alice-conn (light-shell/connect-validators! alice-id descriptor {:state-atom st-alice
@@ -440,7 +443,7 @@
         (is (= true (:ok? bob-conn)))
 
         ;; 1. Bob registers rendezvous home set over TCP DataChannel
-        (let [hs-res (light-core/handle-command @st-bob
+        (let [hs-res (hub-dispatch/handle-command @st-bob
                                                 {"cmd" "register-home-set" "price" 10}
                                                 (:privkey-bytes bob-id))]
           (reset! st-bob (:state hs-res))
@@ -449,7 +452,7 @@
             ((:send-fn bob-conn) env)))
 
         ;; 2. Alice creates channel offer to Bob
-        (let [offer-res (light-core/handle-command @st-alice
+        (let [offer-res (hub-dispatch/handle-command @st-alice
                                                    {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 10 "burn" 500}
                                                    (:privkey-bytes alice-id))
               session-id (get-in offer-res [:response "session_id"])]
@@ -473,7 +476,7 @@
 
           ;; 3. Alice sends a sealed message to Bob
           (let [secret-msg "Secret payload over TCP WebRTC DataChannel (RFC 4571)"
-                send-res (light-core/handle-command @st-alice
+                send-res (hub-dispatch/handle-command @st-alice
                                                     {"cmd" "send" "session_id" session-id "text" secret-msg "burn" 500}
                                                     (:privkey-bytes alice-id))]
             (reset! st-alice (:state send-res))
@@ -488,7 +491,7 @@
                 (Thread/sleep 50)))
 
             ;; Bob reads inbox
-            (let [inbox-res (light-core/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
+            (let [inbox-res (hub-dispatch/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
                   messages (get-in inbox-res [:response "messages"])]
               (reset! st-bob (:state inbox-res))
               (is (= 1 (count messages)))
@@ -611,7 +614,7 @@
   "Verifies rendezvous home set, channel offer/accept, and sealed message delivery
    between Alice and Bob light nodes over proxy connection."
   [{:keys [alice-conn bob-conn alice-id bob-id st-alice st-bob]}]
-  (let [hs-res (light-core/handle-command @st-bob
+  (let [hs-res (hub-dispatch/handle-command @st-bob
                                           {"cmd" "register-home-set" "price" 10}
                                           (:privkey-bytes bob-id))]
     (reset! st-bob (:state hs-res))
@@ -619,7 +622,7 @@
     (doseq [env (:net-envelopes hs-res)]
       ((:send-fn bob-conn) env)))
 
-  (let [offer-res (light-core/handle-command @st-alice
+  (let [offer-res (hub-dispatch/handle-command @st-alice
                                              {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 10 "burn" 500}
                                              (:privkey-bytes alice-id))
         session-id (get-in offer-res [:response "session_id"])]
@@ -637,7 +640,7 @@
     (is (= "open" (get-in @st-bob [:sessions session-id :state])))
 
     (let [secret-msg "Secret payload over HTTP CONNECT proxy WebRTC DataChannel (RFC 4571)"
-          send-res (light-core/handle-command @st-alice
+          send-res (hub-dispatch/handle-command @st-alice
                                               {"cmd" "send" "session_id" session-id "text" secret-msg "burn" 500}
                                               (:privkey-bytes alice-id))]
       (reset! st-alice (:state send-res))
@@ -650,7 +653,7 @@
                     (< (System/currentTimeMillis) deadline))
           (Thread/sleep 50)))
 
-      (let [inbox-res (light-core/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
+      (let [inbox-res (hub-dispatch/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
             messages (get-in inbox-res [:response "messages"])]
         (reset! st-bob (:state inbox-res))
         (is (= 1 (count messages)))
@@ -700,8 +703,8 @@
                                          :ice-pwd (:pwd (:ice-creds val-id))}}}
           alice-id (light-shell/load-or-create-light-identity! (str a-dir))
           bob-id (light-shell/load-or-create-light-identity! (str b-dir))
-          st-alice (atom (light-core/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
-          st-bob (atom (light-core/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
+          st-alice (atom (hub-pers/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
+          st-bob (atom (hub-pers/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
           alice-events (atom [])
           bob-events (atom [])
           alice-conn (light-shell/connect-validators! alice-id descriptor {:state-atom st-alice
@@ -743,7 +746,7 @@
   "Tests lazy reconnect on post-startup disconnect when command emits envelopes."
   [identity descriptor state-dir]
   (let [state-file (str (io/file state-dir "state.fressian"))
-        initial-st (light-core/init-light-state identity {:bootstrap descriptor :epoch 1})
+        initial-st (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 1})
         state-atom (atom initial-st)
         reconnect-count (atom 0)
         sent-envelopes (atom [])
@@ -801,7 +804,7 @@
   "Tests fail-closed handling on reconnect failure: command fails, state not saved."
   [identity descriptor state-dir]
   (let [state-file (str (io/file state-dir "state.fressian"))
-        initial-st (light-core/init-light-state identity {:bootstrap descriptor :epoch 1})
+        initial-st (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 1})
         _ (light-shell/save-light-state! state-file initial-st)
         state-atom (atom initial-st)
         reconnect-attempted (atom false)
@@ -837,7 +840,7 @@
   "Tests failed send detection: when send-fn returns false, triggers reconnect or fails closed."
   [identity descriptor state-dir]
   (let [state-file (str (io/file state-dir "state.nippy"))
-        initial-st (light-core/init-light-state identity {:bootstrap descriptor :epoch 1})
+        initial-st (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 1})
         state-atom (atom (assoc initial-st :connected? true))
         reconn-sent (atom [])
         dialer-mock (fn [_id _desc _opts]
@@ -931,7 +934,7 @@
                                       :pubkey (:pubkey-hex identity)
                                       :fingerprint (:fingerprint identity)
                                       :ice-ufrag "u1" :ice-pwd "p1"}}}
-          saved-st (assoc (light-core/init-light-state identity {:bootstrap descriptor :epoch 1 :autonomous? false})
+          saved-st (assoc (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 1 :autonomous? false})
                           :autonomous? false)
           bootstrap-file (str (io/file state-dir "bootstrap.edn"))
           _ (spit bootstrap-file (pr-str descriptor))]
@@ -1092,7 +1095,7 @@
                                       :pubkey (:pubkey-hex identity)
                                       :fingerprint (:fingerprint identity)
                                       :ice-ufrag "u1" :ice-pwd "p1"}}}
-          initial-st (assoc (light-core/init-light-state identity {:bootstrap descriptor :epoch 1})
+          initial-st (assoc (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 1})
                             :connected? true
                             :connection-error nil
                             :conn-diagnostics {:phase "open" :generation 1 :last_error nil :dropped 0 :ignored_stale 0})
@@ -1221,16 +1224,16 @@
                                 :agent-port 5010
                                 :fingerprint (:fingerprint id)
                                 :ice-ufrag "u1" :ice-pwd "p1"}}}
-          st (light-core/init-light-state id {:bootstrap desc :epoch 1})]
+          st (hub-pers/init-light-state id {:bootstrap desc :epoch 1})]
       (try
         ;; 1. Valid explicit node ID succeeds
-        (let [res-valid (light-core/handle-command st {"cmd" "register-home-set" "home_nodes" ["node1"]} (:privkey-bytes id))]
+        (let [res-valid (hub-dispatch/handle-command st {"cmd" "register-home-set" "home_nodes" ["node1"]} (:privkey-bytes id))]
           (is (= true (get-in res-valid [:response "ok"])))
           (is (= ["node1"] (get-in res-valid [:response "home_nodes"])))
           (is (seq (:net-envelopes res-valid))))
 
         ;; 2. Bogus node ID fails closed with "unknown-home-node" and [] envelopes
-        (let [res-bogus (light-core/handle-command st {"cmd" "register-home-set" "home_nodes" ["bogus-node-99"]} (:privkey-bytes id))]
+        (let [res-bogus (hub-dispatch/handle-command st {"cmd" "register-home-set" "home_nodes" ["bogus-node-99"]} (:privkey-bytes id))]
           (is (= false (get-in res-bogus [:response "ok"])))
           (is (= "unknown-home-node" (get-in res-bogus [:response "error"])))
           (is (= [] (:net-envelopes res-bogus))))
@@ -1546,7 +1549,7 @@
                    :outbox-order [seq-num]}
           descriptor {:network :devnet
                       :nodes {:node1 {:node-id :node1 :ip "127.0.0.1" :agent-port 5010}}}
-          init-st (-> (light-core/init-light-state identity {:bootstrap descriptor :epoch 0})
+          init-st (-> (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 0})
                       (assoc-in [:sessions sid] session))
           state-atom (atom init-st)
           sent-envelopes (atom [])
@@ -1835,11 +1838,11 @@
                      :escrows escrows
                      :nonce "test-nonce"}
           valid-snaps (mapv (fn [i]
-                              (light-core/sign-chain-state-snapshot
+                              (hub-sync/sign-chain-state-snapshot
                                (assoc base-snap :validator-pubkey (nth val-pubs i))
                                (:private (nth val-kps i))))
                             (range 3))
-          init-st (assoc (light-core/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
+          init-st (assoc (hub-pers/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
                          :epoch 1)
           st-atom (atom init-st)
           identity {:pubkey-hex user-pub :privkey-bytes user-priv}
@@ -1907,10 +1910,10 @@
           (is (= 4500 (get parsed "spendable"))))
 
         ;; (d) Fail-closed on bad sync in handle-serve-line!
-        (let [disagree-snap-1 (light-core/sign-chain-state-snapshot
+        (let [disagree-snap-1 (hub-sync/sign-chain-state-snapshot
                                (assoc base-snap :validator-pubkey (nth val-pubs 1) :balance 999999)
                                (:private (nth val-kps 1)))
-              disagree-snap-2 (light-core/sign-chain-state-snapshot
+              disagree-snap-2 (hub-sync/sign-chain-state-snapshot
                                (assoc base-snap :validator-pubkey (nth val-pubs 2) :balance 888888)
                                (:private (nth val-kps 2)))
               disagree-snaps [(nth valid-snaps 0) disagree-snap-1 disagree-snap-2]
@@ -1922,7 +1925,7 @@
             (is (= "validator-state-disagreement" (get parsed "error"))))))
 
       ;; 4. Authenticated :query-chain-state envelope wrap/unwrap and validator snapshot building
-      (let [query-env (light-core/build-chain-state-query-envelope user-pub user-priv "nonce-abc")
+      (let [query-env (hub-sync/build-chain-state-query-envelope user-pub user-priv "nonce-abc")
             unwrapped (mesh/unwrap-authenticated-agent-event query-env)]
         (is (some? unwrapped))
         (is (= :query-chain-state (:type unwrapped)))
@@ -1954,7 +1957,7 @@
           (is (= 5 (:seq val-snap)))
           (is (= "nonce-abc" (:nonce val-snap)))
           (is (= 1 (count (:escrows val-snap))))
-          (let [v-res (light-core/verify-chain-state-snapshot val-snap {:expected-pubkey user-pub :trusted-validators trusted-set})]
+          (let [v-res (hub-sync/verify-chain-state-snapshot val-snap {:expected-pubkey user-pub :trusted-validators trusted-set})]
             (is (true? (:ok? v-res)))))))))
 
 (deftest test-directory-verify-auto-fetch
@@ -1967,8 +1970,8 @@
           dir-kp (crypto/generate-keypair)
           dir-pub (basalt/bytes->hex (:public dir-kp))
           dir-priv (:private dir-kp)
-          pop (light-core/create-directory-pop user-priv {:domain "bitecho.org" :nickname "nexus" :pubkey user-pub})
-          desc (light-core/sign-directory-descriptor dir-priv dir-pub pop {:issued-epoch 1 :expires-epoch 50})
+          pop (hub-identity/create-directory-pop user-priv {:domain "bitecho.org" :nickname "nexus" :pubkey user-pub})
+          desc (hub-identity/sign-directory-descriptor dir-priv dir-pub pop {:issued-epoch 1 :expires-epoch 50})
           fetcher (fn [dom nick]
                     (when (and (= dom "bitecho.org") (= nick "nexus"))
                       desc))
@@ -1986,7 +1989,7 @@
               (is (true? (get one-shot-res "ok")))
               (is (= "nexus" (get one-shot-res "nickname"))))))
         ;; 2. Test handle-serve-line!
-        (let [state-atom (atom (light-core/init-light-state user-identity {:bootstrap bootstrap}))
+        (let [state-atom (atom (hub-pers/init-light-state user-identity {:bootstrap bootstrap}))
               conn-atom (atom {:phase :down :send-fn (constantly true)})
               sw (java.io.StringWriter.)
               pw (java.io.PrintWriter. sw true)
@@ -2029,7 +2032,7 @@
           bob-kp (crypto/generate-keypair)
           alice-pub (basalt/bytes->hex (:public alice-kp))
           bob-pub (basalt/bytes->hex (:public bob-kp))
-          st0 (light-core/init-light-state {:pubkey-hex alice-pub} {})
+          st0 (hub-pers/init-light-state {:pubkey-hex alice-pub} {})
           sess-id "91e4541f458367db92b629c77a07633d4110889590ea707f1c3f740d44eefb68"
           tx-key (byte-array 32 (byte 7))
           rx-key (byte-array 32 (byte 8))
@@ -2043,11 +2046,11 @@
                              :rx-high-seq 0
                              :suite "suite-v1-chacha20poly1305"})
           ;; 1. Missing text/payload_hex/message -> rejected as empty-payload
-          res-missing (light-core/handle-command st-open {"cmd" "send" "session_id" sess-id} (:private alice-kp))
+          res-missing (hub-dispatch/handle-command st-open {"cmd" "send" "session_id" sess-id} (:private alice-kp))
           ;; 2. Blank/empty text "" -> rejected as empty-payload
-          res-empty (light-core/handle-command st-open {"cmd" "send" "session_id" sess-id "text" ""} (:private alice-kp))
+          res-empty (hub-dispatch/handle-command st-open {"cmd" "send" "session_id" sess-id "text" ""} (:private alice-kp))
           ;; 3. Valid "message" alias + "session-id" hyphen alias -> succeeds
-          res-msg (light-core/handle-command st-open {"cmd" "send" "session-id" sess-id "message" "hello axiom"} (:private alice-kp))]
+          res-msg (hub-dispatch/handle-command st-open {"cmd" "send" "session-id" sess-id "message" "hello axiom"} (:private alice-kp))]
       (is (false? (get-in res-missing [:response "ok"])))
       (is (= "empty-payload" (get-in res-missing [:response "error"])))
       (is (empty? (:net-envelopes res-missing)))
@@ -2132,7 +2135,7 @@
                      :nodes {:node1 {:node-id "node1" :pubkey v1-pub :ip "127.0.0.1" :agent-port 5010}
                              :node2 {:node-id "node2" :pubkey v2-pub :ip "127.0.0.1" :agent-port 5011}
                              :node3 {:node-id "node3" :pubkey v3-pub :ip "127.0.0.1" :agent-port 5012}}}
-          st0 (light-core/init-light-state id {:bootstrap bootstrap :autonomous? true})
+          st0 (hub-pers/init-light-state id {:bootstrap bootstrap :autonomous? true})
           state-atom (atom st0)
           conn-atom (atom (light-shell/init-conn-state))
           sent-envs (atom [])
@@ -2144,7 +2147,7 @@
                                                       :validator-id :node1
                                                       :send-fn (fn [env] (swap! sent-envs conj env) true)})
           make-snap (fn [v-kp v-pub]
-                      (light-core/sign-chain-state-snapshot
+                      (hub-sync/sign-chain-state-snapshot
                        {:pubkey pubkey
                         :balance 85000
                         :spendable 84500
@@ -2263,7 +2266,7 @@
           fressian-file (str (io/file state-dir "state.fressian"))
           nippy-file (str (io/file state-dir "state.nippy"))
           identity (light-shell/load-or-create-light-identity! state-dir)
-          st0 (-> (light-core/init-light-state identity {:epoch 77 :autonomous? false})
+          st0 (-> (hub-pers/init-light-state identity {:epoch 77 :autonomous? false})
                   (assoc-in [:local-accounting :burned-ech] 1500)
                   (assoc :connected? true :connection-error "should-be-stripped"))]
       (try
@@ -2294,7 +2297,7 @@
           (is (= 88 (:epoch reloaded)))
           (is (= 1500 (get-in reloaded [:local-accounting :burned-ech])))
           (is (not (contains? reloaded :connected?)))
-          (is (= 88 (:epoch (light-core/decode-light-state raw-bytes)))))
+          (is (= 88 (:epoch (hub-pers/decode-light-state raw-bytes)))))
         (finally
           (doseq [f (reverse (file-seq (.toFile temp-dir)))]
             (.delete f)))))))
@@ -2333,7 +2336,7 @@
                            child-node
                            {:on-open (fn [_] nil)
                             :on-message (fn [evt]
-                                          (deliver udp-msg-p (light-core/thaw-payload (:payload evt))))}))})
+                                          (deliver udp-msg-p (hub-pers/thaw-payload (:payload evt))))}))})
               srv-tcp (api/listen-tcp!
                        {:port tcp-port :host "127.0.0.1"}
                        {:on-connection
@@ -2342,7 +2345,7 @@
                            child-node
                            {:on-open (fn [_] nil)
                             :on-message (fn [evt]
-                                          (deliver tcp-msg-p (light-core/thaw-payload (:payload evt))))}))})
+                                          (deliver tcp-msg-p (hub-pers/thaw-payload (:payload evt))))}))})
               udp-creds (:ice-creds srv-udp)
               udp-fp (get-in srv-udp [:cert-data :fingerprint])
               tcp-creds (:ice-creds srv-tcp)
@@ -2443,7 +2446,7 @@
                   hub-bootstrap-file (str (.resolve temp-dir "hub-bootstrap.edn"))
                   _ (spit hub-bootstrap-file (pr-str hub-desc))
                   hub-events (atom [])
-                  hub-state (atom (-> (light-core/init-light-state hub-id {:bootstrap hub-desc :autonomous? true})
+                  hub-state (atom (-> (hub-pers/init-light-state hub-id {:bootstrap hub-desc :autonomous? true})
                                       (assoc-in [:account :balance] 4200)
                                       (assoc-in [:account :spendable] 4200)
                                       (assoc-in [:account :finalized-epoch] 77)
@@ -2490,19 +2493,19 @@
           id-b (light-shell/load-or-create-light-identity! dir-b)
           port-a (let [ss (java.net.ServerSocket. 0)]
                    (try (.getLocalPort ss) (finally (.close ss))))
-          init-a (light-core/init-light-state id-a {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
-          init-b (light-core/init-light-state id-b {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
-          off-res (light-core/handle-command init-a
+          init-a (hub-pers/init-light-state id-a {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
+          init-b (hub-pers/init-light-state id-b {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
+          off-res (hub-dispatch/handle-command init-a
                                              {"cmd" "offer" "callee" (:pubkey-hex id-b) "price" 0 "burn" 0}
                                              (:privkey-bytes id-a))
           sid (get-in off-res [:response "session_id"])
           state-a-off (:state off-res)
-          b-off-res (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (:privkey-bytes id-b))))
+          b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             init-b
                             (:net-envelopes off-res))
-          b-acc-res (light-core/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
+          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
           state-b-open (:state b-acc-res)
-          a-acc-res (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (:privkey-bytes id-a))))
+          a-acc-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                             state-a-off
                             (:net-envelopes b-acc-res))
           state-a-open a-acc-res
@@ -2521,7 +2524,7 @@
                                                              :ingress-peers-atom ingress-peers-a
                                                              :event-out #(swap! events-a conj %)})]
       (try
-        (let [p2p-off (light-core/handle-command @state-atom-a
+        (let [p2p-off (hub-dispatch/handle-command @state-atom-a
                                                  {"cmd" "p2p-offer"
                                                   "session_id" sid
                                                   "candidates" [(str "tcp://127.0.0.1:" port-a)]}
@@ -2543,7 +2546,7 @@
           (is (some #(= "p2p-connected" (get % "event")) @events-b) "Node B emitted p2p-connected event")
           (is (some #(= "p2p-connected" (get % "event")) @events-a) "Node A emitted p2p-connected event")
 
-          (let [send-res (light-core/handle-command @state-atom-b
+          (let [send-res (hub-dispatch/handle-command @state-atom-b
                                                     {"cmd" "send" "session_id" sid "text" "direct zero burn payload"}
                                                     (:privkey-bytes id-b))]
             (is (= 0 (get-in send-res [:response "burn"])) "Send burned 0 ECH")
@@ -2558,7 +2561,7 @@
             (is (= 1 (count (:inbox @state-atom-a))) "Node A received 1:1 message")
             (is (= "direct zero burn payload" (:text (first (:inbox @state-atom-a)))) "Message content matches"))
 
-          (let [bcast-res (light-core/handle-command @state-atom-b
+          (let [bcast-res (hub-dispatch/handle-command @state-atom-b
                                                      {"cmd" "broadcast" "text" "mesh broadcast zero burn"}
                                                      (:privkey-bytes id-b))]
             (is (true? (get-in bcast-res [:response "zero_burn"])) "Broadcast flagged zero_burn")
@@ -2588,19 +2591,19 @@
           id-att (light-shell/load-or-create-light-identity! dir-att)
           port-a (let [ss (ServerSocket. 0)]
                    (try (.getLocalPort ss) (finally (.close ss))))
-          init-a (light-core/init-light-state id-a {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
-          init-b (light-core/init-light-state id-b {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
-          off-res (light-core/handle-command init-a
+          init-a (hub-pers/init-light-state id-a {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
+          init-b (hub-pers/init-light-state id-b {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
+          off-res (hub-dispatch/handle-command init-a
                                              {"cmd" "offer" "callee" (:pubkey-hex id-b) "price" 0 "burn" 0}
                                              (:privkey-bytes id-a))
           sid (get-in off-res [:response "session_id"])
           state-a-off (:state off-res)
-          b-off-res (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (:privkey-bytes id-b))))
+          b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             init-b
                             (:net-envelopes off-res))
-          b-acc-res (light-core/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
+          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
           state-b-open (:state b-acc-res)
-          a-acc-res (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (:privkey-bytes id-a))))
+          a-acc-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                             state-a-off
                             (:net-envelopes b-acc-res))
           state-a-open a-acc-res
@@ -2633,7 +2636,7 @@
                  :mdns-atom (atom (mdns/init-mdns-table))}]
       (try
         ;; 1. Node A offers P2P upgrade with TCP candidate
-        (let [p2p-off (light-core/handle-command @state-atom-a
+        (let [p2p-off (hub-dispatch/handle-command @state-atom-a
                                                  {"cmd" "p2p-offer"
                                                   "session_id" sid
                                                   "candidates" [(str "tcp://127.0.0.1:" port-a)]}
@@ -2641,7 +2644,7 @@
           (reset! state-atom-a (:state p2p-off))
           ;; Feed A's offer envelope to Node B
           (doseq [env (:net-envelopes p2p-off)]
-            (let [res (light-core/handle-wire-payload @state-atom-b env (:privkey-bytes id-b))]
+            (let [res (hub-dispatch/handle-wire-payload @state-atom-b env (:privkey-bytes id-b))]
               (reset! state-atom-b (:state res))))
           (is (= :offer-received (get-in @state-atom-b [:sessions sid :p2p :phase])) "Node B received P2P offer")
 

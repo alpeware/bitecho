@@ -3,15 +3,16 @@
    (follow-up to Patch 1 `20c783a`, wiring production CLI callers onto `query-statusz!`):
    - `statusz` verb parsing, desugaring to canonical `get` (preserving 13 canonical verbs),
      and `:statusz-verb?` execution classification
-   - Pure `light-core/prepare-statusz-query` & `light-core/format-statusz-response`
+   - Pure `hub-ops/prepare-statusz-query` & `hub-ops/format-statusz-response`
    - Live JVM `light-node/handle-jvm-statusz!` wire-first -> HTTP `/statusz` fallback with
      counted `:statusz-http-fallback` and explicit `--relay-only` support."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -58,7 +59,7 @@
                       cmd-map (:cmd-map parsed)
                       desugared (cli/desugar-cli-cmd-map cmd-map)
                       cls (light-rt/classify-command-execution "statusz" cmd-map {} relay-url)
-                      prep (light-core/prepare-statusz-query {} cmd-map {:relay-url relay-url})]
+                      prep (hub-ops/prepare-statusz-query {} cmd-map {:relay-url relay-url})]
                   (and (true? (:ok? parsed))
                        (= "statusz" (get cmd-map "cmd"))
                        (= "get" (get desugared "canonical_cmd"))
@@ -71,7 +72,7 @@
                        (= (long timeout-ms) (:timeout-ms prep))
                        (= peer (:node-id prep))))))
 
-(defspec ^{:doc "Pure `light-core/format-statusz-response` formats wire, HTTP fallback, explicit HTTP, and error outcomes cleanly."}
+(defspec ^{:doc "Pure `hub-ops/format-statusz-response` formats wire, HTTP fallback, explicit HTTP, and error outcomes cleanly."}
   prop-format-statusz-response-invariants 40
   (prop/for-all [ok? gen/boolean
                  transport (gen/elements [:wire :http])
@@ -82,7 +83,7 @@
                                  :statusz {"ok" true "epoch" epoch "role" "relay"}}
                                 {:ok? false :transport transport :fallback? fallback?
                                  :error :statusz-http-failed})
-                      resp (light-core/format-statusz-response outcome)]
+                      resp (hub-ops/format-statusz-response outcome)]
                   (and (= ok? (get resp "ok"))
                        (= "statusz" (get resp "cmd"))
                        (= (name transport) (get resp "transport"))
@@ -100,7 +101,7 @@
       (try
         (let [base-url (str "http://127.0.0.1:" (:port srv))
               ;; 1. Wire succeeds -> 0 HTTP calls
-              st1 (atom (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+              st1 (atom (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
               res1 (light-node/handle-jvm-statusz!
                     {"cmd" "statusz" "relay_url" base-url}
                     st1 ident base-url
@@ -109,13 +110,13 @@
                                    (is (= :statusz (:op req)))
                                    (cb {:ok? true :data {"ok" true "role" "relay" "epoch" 222901 "via" "wire"}}))})
               ;; 2. Wire fails -> live HTTP /statusz fallback + counted :statusz-http-fallback
-              st2 (atom (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+              st2 (atom (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
               res2 (light-node/handle-jvm-statusz!
                     {"cmd" "statusz" "relay_url" base-url}
                     st2 ident base-url
                     {:wire-send! (fn [_req cb] (cb {:ok? false :error :wire-timeout}))})
               ;; 3. Explicit --relay-only -> live HTTP /statusz directly, 0 fallback diagnostics
-              st3 (atom (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+              st3 (atom (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
               res3 (light-node/handle-jvm-statusz!
                     {"cmd" "statusz" "relay_url" base-url "relay_only" true}
                     st3 ident base-url
@@ -148,17 +149,17 @@
                                  :ns1   {:node-id "ns1" :ip "10.0.0.4" :port 5010}}}
           st {:bootstrap map-bootstrap}
           ;; 1. Explicit --peer ns2 resolves to map (even when :node-id omitted inside value)
-          n-peer (light-core/resolve-statusz-target-node
-                  st (light-core/prepare-statusz-query st {"cmd" "statusz" "peer" "ns2" "relay_url" "https://ns1.bitecho.org"} {}) {})
+          n-peer (hub-ops/resolve-statusz-target-node
+                  st (hub-ops/prepare-statusz-query st {"cmd" "statusz" "peer" "ns2" "relay_url" "https://ns1.bitecho.org"} {}) {})
           ;; 2. No --peer, --relay-url https://ns3.bitecho.org/relay/v1 -> resolves to ns3
-          n-url (light-core/resolve-statusz-target-node
-                 st (light-core/prepare-statusz-query st {"cmd" "statusz" "relay_url" "https://ns3.bitecho.org/relay/v1"} {}) {})
+          n-url (hub-ops/resolve-statusz-target-node
+                 st (hub-ops/prepare-statusz-query st {"cmd" "statusz" "relay_url" "https://ns3.bitecho.org/relay/v1"} {}) {})
           ;; 3. No --peer, apex URL https://bitecho.org -> prefers infra ns1 ahead of node1
-          n-apex (light-core/resolve-statusz-target-node
-                  st (light-core/prepare-statusz-query st {"cmd" "statusz" "relay_url" "https://bitecho.org"} {}) {})
+          n-apex (hub-ops/resolve-statusz-target-node
+                  st (hub-ops/prepare-statusz-query st {"cmd" "statusz" "relay_url" "https://bitecho.org"} {}) {})
           ;; 4. Explicit unknown --peer -> returns nil (never silently substitutes another peer)
-          n-unknown (light-core/resolve-statusz-target-node
-                     st (light-core/prepare-statusz-query st {"cmd" "statusz" "peer" "ns9" "relay_url" "https://ns1.bitecho.org"} {}) {})]
+          n-unknown (hub-ops/resolve-statusz-target-node
+                     st (hub-ops/prepare-statusz-query st {"cmd" "statusz" "peer" "ns9" "relay_url" "https://ns1.bitecho.org"} {}) {})]
       (is (map? n-peer))
       (is (not (map-entry? n-peer)))
       (is (= "ns2" (:node-id n-peer)))

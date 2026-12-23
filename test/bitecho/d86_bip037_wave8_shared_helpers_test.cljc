@@ -3,7 +3,7 @@
    shared shell helpers in `bitecho.shell.light-node-shared`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
@@ -39,7 +39,7 @@
     (let [kp (crypto/generate-keypair)
           pk-hex (fressian/bytes->hex (:public-key kp))
           sk (:private-key kp)
-          st (assoc (light-core/init-light-state {:pubkey pk-hex} {:subnet-id "devnet.bitecho.org"
+          st (assoc (hub-pers/init-light-state {:pubkey pk-hex} {:subnet-id "devnet.bitecho.org"
                                                                    :epoch 42})
                     :home-set [:v1 :v2]
                     :rendezvous-policy {:price 15}

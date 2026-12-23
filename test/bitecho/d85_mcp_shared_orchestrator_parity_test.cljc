@@ -6,7 +6,7 @@
    - Live JVM `run-mcp-http!` (`--mcp-port` loopback/CORS/Origin-guard/413/202/200) and `run-mcp!` stdio."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.light-node :as light-node]
@@ -29,7 +29,7 @@
      :privkey-bytes (:private-key kp)}))
 
 (defn- make-test-state [id]
-  (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"}))
+  (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
 
 (defn- call-mcp-sync
   [state-atom id cmd-map io & [opts]]

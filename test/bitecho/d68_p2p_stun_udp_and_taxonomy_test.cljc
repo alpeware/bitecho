@@ -4,7 +4,7 @@
    listener + STUN srflx candidate gathering)."
   (:require [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.stun :as stun]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.messaging :as hub-msg]
             #?(:clj [bitecho.shell.infra :as infra-shell])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -90,7 +90,7 @@
                               :tcp-port tcp-port
                               :https-relay-urls ["https://nexus.ingress.bitecho.org/relay/v1"
                                                  "https://nexus.ingress.bitecho.org/relay/v1"]})
-                      parsed (mapv #(light-core/parse-p2p-candidate % nil) cands)
+                      parsed (mapv #(hub-msg/parse-p2p-candidate % nil) cands)
                       udp-idxs (keep-indexed (fn [i c] (when (re-find #"^udp://" c) i)) cands)
                       tcp-idxs (keep-indexed (fn [i c] (when (re-find #"^tcp://" c) i)) cands)
                       https-idxs (keep-indexed (fn [i c] (when (re-find #"^https://" c) i)) cands)]

@@ -5,7 +5,9 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as light-node]
             [clojure.data.json :as json]
@@ -84,11 +86,11 @@
                       :privkey-bytes (:private-key alice-kp)}
             bob-id {:pubkey-hex (basalt/bytes->hex (:public-key bob-kp))
                     :privkey-bytes (:private-key bob-kp)}
-            init-a (light-core/init-light-state alice-id {:subnet-id "test/relay-e2e"
+            init-a (hub-pers/init-light-state alice-id {:subnet-id "test/relay-e2e"
                                                           :economy-enabled? false
                                                           :burn-floor 0
                                                           :epoch 1})
-            init-b (light-core/init-light-state bob-id {:subnet-id "test/relay-e2e"
+            init-b (hub-pers/init-light-state bob-id {:subnet-id "test/relay-e2e"
                                                         :economy-enabled? false
                                                         :burn-floor 0
                                                         :epoch 1})]
@@ -102,7 +104,7 @@
 
         (testing "End-to-end session offer -> poll -> accept -> ack -> sealed message"
           ;; 1. Alice creates offer
-          (let [off-res (light-core/handle-command init-a
+          (let [off-res (hub-dispatch/handle-command init-a
                                                    {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
                                                    (:privkey-bytes alice-id))
                 sid (get-in off-res [:response "session_id"])
@@ -126,13 +128,13 @@
               (let [b-off-res (reduce (fn [st item]
                                         (let [raw-hex (or (get item "envelope_hex") (get item "envelope"))
                                               env-bytes (basalt/hex->bytes raw-hex)]
-                                          (:state (light-core/handle-wire-payload st env-bytes (:privkey-bytes bob-id)))))
+                                          (:state (hub-dispatch/handle-wire-payload st env-bytes (:privkey-bytes bob-id)))))
                                       init-b
                                       all-b-items)]
                 (is (contains? (:pending-offers b-off-res) sid))
 
                 ;; 4. Bob accepts session
-                (let [acc-res (light-core/handle-command b-off-res
+                (let [acc-res (hub-dispatch/handle-command b-off-res
                                                          {"cmd" "accept" "session_id" sid}
                                                          (:privkey-bytes bob-id))
                       acc-envs (:net-envelopes acc-res)]
@@ -158,7 +160,7 @@
                     (let [state-a-open (reduce (fn [st item]
                                                  (let [raw-hex (or (get item "envelope_hex") (get item "envelope"))
                                                        env-bytes (basalt/hex->bytes raw-hex)]
-                                                   (:state (light-core/handle-wire-payload st env-bytes (:privkey-bytes alice-id)))))
+                                                   (:state (hub-dispatch/handle-wire-payload st env-bytes (:privkey-bytes alice-id)))))
                                                (:state off-res)
                                                a-messages)]
                       (is (= "open" (get-in state-a-open [:sessions sid :state])))
@@ -188,7 +190,7 @@
                         ;; Brief sleep to ensure Bob is in long-poll wait
                         (Thread/sleep 100)
                         ;; Alice sends sealed message
-                        (let [send-res (light-core/handle-command state-a-open
+                        (let [send-res (hub-dispatch/handle-command state-a-open
                                                                   {"cmd" "send" "session_id" sid "text" "relay works seamlessly!"}
                                                                   (:privkey-bytes alice-id))
                               msg-envs (:net-envelopes send-res)]
@@ -205,7 +207,7 @@
                           (is (pos? (count polled-msgs)))
                           (let [delivered-events (mapcat (fn [item]
                                                            (let [wire-env (basalt/hex->bytes (or (get item "envelope_hex") (get item "envelope")))
-                                                                 r (light-core/handle-wire-payload (:state acc-res) wire-env (:privkey-bytes bob-id))]
+                                                                 r (hub-dispatch/handle-wire-payload (:state acc-res) wire-env (:privkey-bytes bob-id))]
                                                              (:stdout-events r)))
                                                          polled-msgs)]
                             (is (some (fn [ev] (and (= "message-received" (get ev "event"))
@@ -263,7 +265,7 @@
             (is (= :http-relay (:transport conn-res)))))
 
         (testing "maybe-sync-account-state! fails closed when relay has snapshots: [] or unsigned snapshots"
-          (let [state-atom (atom (light-core/init-light-state alice-id {:subnet-id "test/relay-sync"
+          (let [state-atom (atom (hub-pers/init-light-state alice-id {:subnet-id "test/relay-sync"
                                                                         :economy-enabled? true
                                                                         :burn-floor 0
                                                                         :epoch 0}))
@@ -280,7 +282,7 @@
         (testing "maybe-sync-account-state! verifies 2f+1 quorum with signed snapshots and works with /relay/v1 suffix"
           (reset! chain-fetcher-atom
                   (fn [pk nonce]
-                    [(light-core/sign-chain-state-snapshot
+                    [(hub-sync/sign-chain-state-snapshot
                       {:validator-pubkey v1-pk
                        :pubkey pk
                        :finalized-epoch 15
@@ -289,7 +291,7 @@
                        :seq 2
                        :nonce nonce}
                       (:private-key v1-kp))
-                     (light-core/sign-chain-state-snapshot
+                     (hub-sync/sign-chain-state-snapshot
                       {:validator-pubkey v2-pk
                        :pubkey pk
                        :finalized-epoch 15
@@ -298,7 +300,7 @@
                        :seq 2
                        :nonce nonce}
                       (:private-key v2-kp))]))
-          (let [state-atom (atom (light-core/init-light-state alice-id {:subnet-id "test/relay-sync"
+          (let [state-atom (atom (hub-pers/init-light-state alice-id {:subnet-id "test/relay-sync"
                                                                         :economy-enabled? true
                                                                         :burn-floor 0
                                                                         :epoch 0}))
@@ -465,8 +467,8 @@
                       :privkey-bytes (:private-key alice-kp)}
             bob-id {:pubkey-hex (basalt/bytes->hex (:public-key bob-kp))
                     :privkey-bytes (:private-key bob-kp)}
-            init-a (light-core/init-light-state alice-id {:subnet-id "test/repl" :economy-enabled? false :burn-floor 0 :epoch 1})
-            off-res (light-core/handle-command init-a
+            init-a (hub-pers/init-light-state alice-id {:subnet-id "test/repl" :economy-enabled? false :burn-floor 0 :epoch 1})
+            off-res (hub-dispatch/handle-command init-a
                                                {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
                                                (:privkey-bytes alice-id))
             off-envs (:net-envelopes off-res)]

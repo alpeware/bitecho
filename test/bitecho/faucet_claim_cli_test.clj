@@ -3,14 +3,15 @@
    - Pure Sans-IO `faucet/build-spend-dac-claim-request` verified directly against `faucet/reduce-faucet-spend-dac-issue`
    - Fail-closed validation with counted `:diagnose` effects (Rule 5)
    - CLI parsing, desugaring (`ctl`), and flag inventory registration (`--faucet-url`, `--invite-code`) (Rule 6)
-   - Pure `light-core/prepare-faucet-claim` and `light-core/commit-faucet-claim-outcome`
+   - Pure `hub-sync/prepare-faucet-claim` and `hub-sync/commit-faucet-claim-outcome`
    - Live JVM HTTP E2E `light-node/handle-jvm-faucet-claim!` against `http-shell/handle-faucet-endpoint`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as config-flags]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as light-node]
@@ -133,12 +134,12 @@
   (testing "prepare-faucet-claim validates & defaults URL; commit-faucet-claim-outcome records success or counted failure"
     (let [kp (crypto/generate-keypair "fc-prep")
           pk (kp->pk-hex kp)
-          st0 (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
-          bad-missing (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
-          bad-url (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"
+          st0 (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
+          bad-missing (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
+          bad-url (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"
                                                         "invite_code" "INV-1"
                                                         "faucet_url" "ftp://evil.example"})
-          ok-prep (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"
+          ok-prep (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"
                                                         "invite_code" "INV-1"})]
       (is (false? (:ok? bad-missing)))
       (is (= 1 (get-in bad-missing [:state :diagnostics :faucet-claim-invalid-request])))
@@ -148,9 +149,9 @@
       (is (true? (:ok? ok-prep)))
       (is (= "https://faucet.ingress.bitecho.org/faucet/v1/challenge" (:challenge-url ok-prep)))
       (is (= "https://faucet.ingress.bitecho.org/faucet/v1/spend-dac" (:spend-dac-url ok-prep)))
-      (let [fail-commit (light-core/commit-faucet-claim-outcome
+      (let [fail-commit (hub-sync/commit-faucet-claim-outcome
                          st0 ok-prep {:ok? false :stage :spend-dac :status 403 :error "invalid-invite-code"})
-            ok-commit (light-core/commit-faucet-claim-outcome
+            ok-commit (hub-sync/commit-faucet-claim-outcome
                        st0 ok-prep {:ok? true
                                     :status 200
                                     :parsed {"ok" true
@@ -188,7 +189,7 @@
           srv (start-test-faucet-http-server f-atom {:network-uri "devnet.bitecho.org"})]
       (try
         (let [base-url (str "http://127.0.0.1:" (:port srv))
-              state-atom (atom (light-core/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
+              state-atom (atom (hub-pers/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
               identity {:pubkey-hex holder-pk :privkey-bytes (:private holder-kp)}
               cmd-map {"cmd" "faucet-claim"
                        "faucet_url" base-url

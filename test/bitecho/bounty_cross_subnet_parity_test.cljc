@@ -16,8 +16,9 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
-            [bitecho.light-node.core :as light-core]
             #?(:clj [bitecho.light-node.cli :as cli])
             #?(:clj [bitecho.light-node.mcp :as mcp])
             [clojure.string :as str]
@@ -197,14 +198,14 @@
 (deftest bounty-publish-replicate-list-and-settle-refresh-test
   (let [payer (make-actor "payer-parity")
         claimant (make-actor "claimant-parity")
-        st0 (-> (light-core/init-light-state {:pubkey (:pubkey payer)}
+        st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)}
                                              {:subnet-id "sub/dev"
                                               :epoch 20
                                               :subscribed-subnets #{"sub/dev"}})
                 (assoc-in [:account :balance] 20000)
                 (assoc-in [:account :spendable] 20000))]
     (testing "Unknown non-nil :scope fails closed with :invalid-bounty-scope + counted :diagnose"
-      (let [bad (light-core/handle-command
+      (let [bad (hub-dispatch/handle-command
                  st0
                  {"cmd" "bounty-publish"
                   "subnet_id" "sub/dev"
@@ -224,7 +225,7 @@
                   (:effects bad)))))
 
     (testing "bounty-publish defaults to :subnet-only, emits :http/replicate-pointer, and respects cross-subnet privacy in bounty-list"
-      (let [r-priv (light-core/handle-command
+      (let [r-priv (hub-dispatch/handle-command
                     st0
                     {"cmd" "bounty-publish"
                      "subnet_id" "sub/dev"
@@ -236,7 +237,7 @@
                      "amount" 1000
                      "capability_type" "compute/inference"}
                     (:priv payer))
-            r-glob (light-core/handle-command
+            r-glob (hub-dispatch/handle-command
                     (:state r-priv)
                     {"cmd" "bounty-publish"
                      "subnet_id" "sub/dev"
@@ -267,12 +268,12 @@
 
         ;; Cross-subnet caller on "sub/other" (not subscribed to "sub/dev") sees ONLY b-glob-1!
         (let [other-st (assoc st2 :subnet-id "sub/other" :subscribed-subnets #{"sub/other"})
-              list-cross (light-core/handle-command
+              list-cross (hub-dispatch/handle-command
                           other-st
                           {"cmd" "bounty-list"
                            "cross_subnet" true}
                           (:priv payer))
-              list-typed (light-core/handle-command
+              list-typed (hub-dispatch/handle-command
                           st2
                           {"cmd" "bounty-list"
                            "subnet_id" "sub/dev"
@@ -284,7 +285,7 @@
           (is (= ["b-priv-1"] (mapv #(get % "bounty_id") (get-in list-typed [:response "bounties"])))))
 
         ;; Settle b-glob-1: refreshes capability descriptor at seq 2 with :status :settled + :http/replicate-pointer!
-        (let [settle-res (light-core/handle-command
+        (let [settle-res (hub-dispatch/handle-command
                           st2
                           {"cmd" "bounty-settle"
                            "subnet_id" "sub/dev"

@@ -5,7 +5,8 @@
      sends a signed :p2p-link-bind Fressian envelope on open, and verifies the Node daemon
      emits {\"event\":\"p2p-connected\",\"session_id\":sid,\"peer\":...,\"transport\":\"udp\",\"zero_burn\":true}."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
             [clojure.data.json :as json]
@@ -26,16 +27,16 @@
           id-client (light-shell/load-or-create-light-identity! dir-client)
           events-file (str (.resolve temp-dir "events.jsonl"))
           port (let [ss (ServerSocket. 0)] (try (.getLocalPort ss) (finally (.close ss))))
-          st-node (light-core/init-light-state id-node {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
-          st-client (light-core/init-light-state id-client {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
-          off-res (light-core/handle-command st-client
+          st-node (hub-pers/init-light-state id-node {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
+          st-client (hub-pers/init-light-state id-client {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
+          off-res (hub-dispatch/handle-command st-client
                                              {"cmd" "offer" "callee" (:pubkey-hex id-node) "price" 0 "burn" 0}
                                              (:privkey-bytes id-client))
           sid (get-in off-res [:response "session_id"])
-          node-off (reduce (fn [s env] (:state (light-core/handle-wire-payload s env (:privkey-bytes id-node))))
+          node-off (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env (:privkey-bytes id-node))))
                            st-node
                            (:net-envelopes off-res))
-          acc-res (light-core/handle-command node-off {"cmd" "accept" "session_id" sid} (:privkey-bytes id-node))
+          acc-res (hub-dispatch/handle-command node-off {"cmd" "accept" "session_id" sid} (:privkey-bytes id-node))
           node-open (:state acc-res)
           _ (light-shell/save-light-state! (str (io/file dir-node "state.fressian")) node-open)
           node-bin (or (System/getenv "NODE_BIN")

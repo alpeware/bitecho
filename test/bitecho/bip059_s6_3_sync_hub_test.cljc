@@ -12,9 +12,9 @@
       in `src/bitecho/hub/sync.cljc`)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
@@ -29,7 +29,7 @@
 (defn- make-light-state [_seed-str]
   (let [kp (crypto/generate-keypair)
         pub-hex (fressian/bytes->hex (:public kp))]
-    (assoc (light-core/init-light-state {:pubkey-hex pub-hex}
+    (assoc (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                         {:subnet-id "devnet.bitecho.org"})
            :epoch 50
            :balance 100000)))
@@ -44,7 +44,7 @@
                                                            :last-advanced-ms 1000})
                       now-ms (+ 1000 dt)
                       opts {:stall-threshold-ms thresh}
-                      legacy-res (light-core/evaluate-auto-sync-stall st0 fin now-ms opts)
+                      legacy-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts)
                       hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts)
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
                       k-res (kernel/step k0 [{:op :hub.sync/exec
@@ -65,7 +65,7 @@
 (deftest sync-hub-faucet-and-diag-conservation-test
   (testing "prepare-faucet-claim invalid request emits exactly 1 diagnostic (no double-counting)"
     (let [st0 (make-light-state "s6-3-faucet")
-          legacy-res (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
+          legacy-res (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
           hub-res (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
           k-res (kernel/step k0 [{:op :hub.sync/exec

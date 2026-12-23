@@ -20,7 +20,8 @@
             #?(:cljs [bitecho.crypto.key-provider :as kp])
             #?(:cljs [bitecho.crypto.sealed :as sealed])
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -43,12 +44,12 @@
 
 (defn- make-signed-broadcast-gossip
   [sender-id subnet-id burn-amt text]
-  (let [st0 (-> (light-core/init-light-state (:identity sender-id)
+  (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
                                              {:subnet-id subnet-id
                                               :epoch 10
                                               :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (light-core/prepare-broadcast st0
+        res (hub-msg/prepare-broadcast st0
                                           {"subnet_id" subnet-id
                                            "text" text
                                            "burn" burn-amt}

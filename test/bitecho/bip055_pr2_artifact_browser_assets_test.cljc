@@ -10,8 +10,8 @@
      prevents `.md` + unsigned `text/html` blob hint escalation).
    - Verifies Lumen L1 (Markdown `*` inside URLs does not inject `<em>` into `title` attr).
    - Verifies Axiom M1 (`scripts/cluster.sh` publishes `web/app/browser` alias + assets)."
-  (:require [bitecho.index.artifact-browser :as ab]
-            [bitecho.light-node.core :as light-core]
+  (:require [bitecho.hub.storage :as hub-storage]
+            [bitecho.index.artifact-browser :as ab]
             [bitecho.storage.app-release :as app-release]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -53,11 +53,11 @@
 
   (testing "Axiom H1 / Lumen seq 277 #1/#2: signed path extension wins over unsigned blob media_type"
     (is (= "text/markdown"
-           (light-core/infer-artifact-media-type "plans/notes.md" "text/html")))
+           (hub-storage/infer-artifact-media-type "plans/notes.md" "text/html")))
     (is (= "text/markdown"
-           (light-core/infer-artifact-media-type "plans/notes.md" "application/octet-stream")))
+           (hub-storage/infer-artifact-media-type "plans/notes.md" "application/octet-stream")))
     (is (= "text/html"
-           (light-core/infer-artifact-media-type "plans/mealy-studio.html" "text/html")))
+           (hub-storage/infer-artifact-media-type "plans/mealy-studio.html" "text/html")))
     (let [pol (ab/evaluate-artifact-render-policy
                {:kind :pointer
                 :cid sample-cid

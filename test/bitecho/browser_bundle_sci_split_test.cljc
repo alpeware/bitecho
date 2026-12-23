@@ -17,7 +17,8 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -70,11 +71,11 @@
                             {:bounty-id "b1"
                              :claimant-pubkey test-pk
                              :expires-epoch 100})
-                st (light-core/init-light-state {:pubkey test-pk} {:subnet-id "devnet.bitecho.org"})
-                ph-res (light-core/handle-command st {"cmd" "puzzle-hash" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
-                pe-res (light-core/handle-command st {"cmd" "puzzle-eval" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
-                lk-res (light-core/handle-command st {"cmd" "lock-intent" "amount" 10 "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
-                rel-res (light-core/handle-command st {"cmd" "release-intent" "escrow_id" "e1" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)]
+                st (hub-pers/init-light-state {:pubkey test-pk} {:subnet-id "devnet.bitecho.org"})
+                ph-res (hub-dispatch/handle-command st {"cmd" "puzzle-hash" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
+                pe-res (hub-dispatch/handle-command st {"cmd" "puzzle-eval" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
+                lk-res (hub-dispatch/handle-command st {"cmd" "lock-intent" "amount" 10 "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
+                rel-res (hub-dispatch/handle-command st {"cmd" "release-intent" "escrow_id" "e1" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)]
             (is (false? (:valid? eval-out)))
             (is (= :sci-runtime-not-loaded (:error eval-out)))
             (is (false? (:ok? exec-out)))

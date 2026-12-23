@@ -10,7 +10,8 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.state-machine :as sm]
             [clojure.string :as str]
@@ -81,10 +82,10 @@
           dave-pk (basalt/bytes->hex (:public dave-kp))
           dave-sk (:private dave-kp)
           nexus-pk (basalt/bytes->hex (:public (crypto/generate-keypair)))
-          ln-st0 (-> (light-core/init-light-state {:pubkey dave-pk} {:subnet-id "bitecho.org/welcome-01"})
+          ln-st0 (-> (hub-pers/init-light-state {:pubkey dave-pk} {:subnet-id "bitecho.org/welcome-01"})
                      (assoc :account {:balance 1500 :spendable 1500 :seq 0 :deps [] :finalized-epoch 10}
                             :epoch 10))
-          offer-res (light-core/handle-command
+          offer-res (hub-dispatch/handle-command
                      ln-st0
                      {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
                      dave-sk)
@@ -107,10 +108,10 @@
           val-kp (crypto/generate-keypair)
           val-pk (basalt/bytes->hex (:public val-kp))
           ;; 1. Dave light-node issues offer with burn=100
-          ln-st0 (-> (light-core/init-light-state {:pubkey dave-pk} {:subnet-id "bitecho.org/welcome-01"})
+          ln-st0 (-> (hub-pers/init-light-state {:pubkey dave-pk} {:subnet-id "bitecho.org/welcome-01"})
                      (assoc :account {:balance 1500 :spendable 1500 :seq 0 :deps [] :finalized-epoch 10}
                             :epoch 10))
-          offer-res (light-core/handle-command
+          offer-res (hub-dispatch/handle-command
                      ln-st0
                      {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
                      dave-sk)

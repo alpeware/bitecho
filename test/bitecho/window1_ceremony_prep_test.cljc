@@ -13,9 +13,12 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
@@ -115,10 +118,10 @@
       (is (true? (:require-pqc-identity? parsed)))
       (is (true? (:require-pqc? parsed)))))
 
-  (testing "light-core/init-light-state stores Window 1 PQC policy flags"
+  (testing "hub-pers/init-light-state stores Window 1 PQC policy flags"
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public kp))
-          st (light-core/init-light-state
+          st (hub-pers/init-light-state
               {:pubkey-hex pub-hex}
               {:principal-id "echp1test"
                :sig-alg "mldsa65"
@@ -174,18 +177,18 @@
   (testing "check-directory-suite-compatibility rejects classical-only descriptor when :require-pqc? true"
     (let [desc {:nickname "alice"
                 :crypto-suites [sealed/suite-v1-chacha20poly1305]}
-          res (light-core/check-directory-suite-compatibility
+          res (hub-identity/check-directory-suite-compatibility
                desc sealed/default-crypto-suites {:require-pqc? true})]
       (is (false? (:ok? res)))
       (is (false? (:compatible? res)))
       (is (= "pqc-suite-required" (:error res)))))
 
-  (testing "light-core/handle-command :send rejects classical session when :require-pqc? true"
+  (testing "hub-dispatch/handle-command :send rejects classical session when :require-pqc? true"
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public kp))
           peer-kp (crypto/generate-keypair)
           peer-hex (fressian/bytes->hex (:public peer-kp))
-          st (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:require-pqc? true})
+          st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:require-pqc? true})
                  (assoc-in [:sessions "sess-classical"]
                            {:state "open"
                             :peer peer-hex
@@ -194,7 +197,7 @@
                             :rx-key (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")
                             :tx-seq 0
                             :outbox {}}))
-          res (light-core/handle-command st
+          res (hub-dispatch/handle-command st
                                          {"cmd" "send"
                                           "session_id" "sess-classical"
                                           "text" "must-not-seal-classical"}
@@ -209,7 +212,7 @@
           peer-kp (crypto/generate-keypair)
           peer-hex (fressian/bytes->hex (:public peer-kp))
           eph-kp (sealed/generate-x25519-keypair)
-          st (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:require-pqc? true})
+          st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:require-pqc? true})
                  (assoc-in [:pending-offers "sess-cls"]
                            {:session-id "sess-cls"
                             :caller peer-hex
@@ -218,7 +221,7 @@
                             :epoch 10
                             :burn 500
                             :price 10}))
-          res (light-core/handle-command st
+          res (hub-dispatch/handle-command st
                                          {"cmd" "accept"
                                           "session_id" "sess-cls"}
                                          (:private kp))]
@@ -242,7 +245,7 @@
           hyd-fresh (light-rt/hydrate-startup-state nil ident {} parsed)
           st-fresh (:state hyd-fresh)
           sf-fresh (get-in hyd-fresh [:security-flags-event "security_flags"])
-          prior-loaded (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          prior-loaded (hub-pers/init-light-state ident {:subnet-id "devnet.bitecho.org"})
           hyd-loaded (light-rt/hydrate-startup-state prior-loaded ident {} parsed)
           st-loaded (:state hyd-loaded)]
       (doseq [st [st-fresh st-loaded]]
@@ -279,7 +282,7 @@
           hyd-fresh (light-rt/hydrate-startup-state nil ident {} parsed)
           st-fresh (:state hyd-fresh)
           sf-fresh (get-in hyd-fresh [:security-flags-event "security_flags"])
-          prior-loaded (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          prior-loaded (hub-pers/init-light-state ident {:subnet-id "devnet.bitecho.org"})
           hyd-loaded (light-rt/hydrate-startup-state prior-loaded ident {} parsed)
           st-loaded (:state hyd-loaded)
           sf-loaded (get-in hyd-loaded [:security-flags-event "security_flags"])]
@@ -305,7 +308,7 @@
                                              nil])]
                 (let [kp (crypto/generate-keypair)
                       ident {:pubkey-hex (fressian/bytes->hex (:public kp))}
-                      prior (assoc (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+                      prior (assoc (hub-pers/init-light-state ident {:subnet-id "devnet.bitecho.org"})
                                    :crypto-suites stale-suites)
                       hyd (light-rt/hydrate-startup-state prior ident {} {:require-pqc? true})
                       suites (get-in hyd [:state :crypto-suites])]
@@ -318,21 +321,21 @@
           kp-b (crypto/generate-keypair)
           pub-a (fressian/bytes->hex (:public kp-a))
           pub-b (fressian/bytes->hex (:public kp-b))
-          stale-a (assoc (light-core/init-light-state {:pubkey-hex pub-a} {:subnet-id "devnet.bitecho.org"})
+          stale-a (assoc (hub-pers/init-light-state {:pubkey-hex pub-a} {:subnet-id "devnet.bitecho.org"})
                          :crypto-suites [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]
                          :epoch 240100 :epoch-initialized? true :balance 100000)
-          stale-b (assoc (light-core/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org"})
+          stale-b (assoc (hub-pers/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org"})
                          :crypto-suites [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]
                          :epoch 240100 :epoch-initialized? true :balance 100000)
           st-a (:state (light-rt/hydrate-startup-state stale-a {:pubkey-hex pub-a} {} {:require-pqc? true}))
           st-b (:state (light-rt/hydrate-startup-state stale-b {:pubkey-hex pub-b} {} {:require-pqc? true}))
-          offer-res (light-core/handle-command st-a {"cmd" "offer" "to" pub-b} (:private kp-a))
+          offer-res (hub-dispatch/handle-command st-a {"cmd" "offer" "to" pub-b} (:private kp-a))
           gossip-env (second (:net-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
           wire-bytes (fressian/encode-wire {:type :receive-gossip
                                             :subnet-id (get-in gossip-env [:event :subnet-id])
                                             :message (get-in gossip-env [:event :message])})
-          recv-res (light-core/handle-wire-payload st-b wire-bytes (:private kp-b))
+          recv-res (hub-dispatch/handle-wire-payload st-b wire-bytes (:private kp-b))
           sid (get-in offer-res [:response "session_id"])]
       (is (true? (get-in offer-res [:response "ok"])))
       (is (every? sealed/hybrid-suite? (:crypto-suites inner-msg)))
@@ -344,15 +347,15 @@
           kp-b (crypto/generate-keypair)
           pub-a (fressian/bytes->hex (:public kp-a))
           pub-b (fressian/bytes->hex (:public kp-b))
-          st-cls (assoc (light-core/init-light-state {:pubkey-hex pub-a} {:subnet-id "devnet.bitecho.org"})
+          st-cls (assoc (hub-pers/init-light-state {:pubkey-hex pub-a} {:subnet-id "devnet.bitecho.org"})
                         :crypto-suites [sealed/suite-v1-aes256gcm]
                         :epoch 240100 :epoch-initialized? true :balance 100000)
-          st-strict (assoc (light-core/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org" :require-pqc? true})
+          st-strict (assoc (hub-pers/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org" :require-pqc? true})
                            :epoch 240100 :epoch-initialized? true :balance 100000)
-          offer-res (light-core/handle-command st-cls {"cmd" "offer" "to" pub-b} (:private kp-a))
+          offer-res (hub-dispatch/handle-command st-cls {"cmd" "offer" "to" pub-b} (:private kp-a))
           gossip-env (second (:net-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
-          recv-res (light-core/handle-wire-offer st-strict inner-msg (:private kp-b))]
+          recv-res (hub-session/handle-wire-offer st-strict inner-msg (:private kp-b))]
       (is (empty? (get-in recv-res [:state :pending-offers])))
       (is (= 1 (get-in recv-res [:state :diagnostics :pqc-suite-required-rejected])))
       (is (some #(= :pqc-suite-required (:reason %)) (:effects recv-res))))))

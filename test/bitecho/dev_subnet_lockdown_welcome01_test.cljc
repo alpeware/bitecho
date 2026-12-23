@@ -18,7 +18,8 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -39,12 +40,12 @@
 
 (defn- make-broadcast-relay-envelope
   [actor subnet-id text seq-num burn-amt]
-  (let [st0 (-> (light-core/init-light-state {:pubkey (:spki-hex actor)}
+  (let [st0 (-> (hub-pers/init-light-state {:pubkey (:spki-hex actor)}
                                              {:subnet-id subnet-id
                                               :epoch (+ 10 (long seq-num))
                                               :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (light-core/prepare-broadcast st0
+        res (hub-msg/prepare-broadcast st0
                                           {"subnet_id" subnet-id
                                            "text" text
                                            "burn" burn-amt}

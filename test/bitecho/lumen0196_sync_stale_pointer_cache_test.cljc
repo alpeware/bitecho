@@ -1,7 +1,7 @@
 (ns bitecho.lumen0196-sync-stale-pointer-cache-test
   "Strict TDD (`AGENTS.md` Rule 1, 2, 5, 6) tests for `lumen-0196` (`FOLLOWUP-CTL-GET-SYNC-STALE-POINTER-CACHE`):
    1. CLI `--sync` flag parsing & validation parity across `get`, `list`, `query`, and direct read verbs.
-   2. `light-core/plan-pointer-readthrough` bypasses local pointer/blob cache when `--sync` is set
+   2. `hub-storage/plan-pointer-readthrough` bypasses local pointer/blob cache when `--sync` is set
       (and always plans remote refresh for list verbs unless explicitly `:local-only`).
    3. Monotonic `:pointer/seq` anti-downgrade guard across `hydrate-fetched-artifact-pointer`,
       `hydrate-fetched-artifact-list`, and `hydrate-fetched-pointer-and-blob` (including `:storage-path`),
@@ -15,10 +15,12 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -32,7 +34,7 @@
                  epoch 10}}]]
   (let [kp (crypto/generate-keypair seed)
         pub (str/lower-case (fressian/bytes->hex (:public kp)))
-        st (light-core/init-light-state {:pubkey pub}
+        st (hub-pers/init-light-state {:pubkey pub}
                                         {:subnet-id subnet-id
                                          :subscribed-subnets subscribed-subnets
                                          :epoch epoch})]
@@ -121,29 +123,29 @@
                          art (make-signed-artifact pub sub path seq-n (str "{:seq " seq-n "}"))
                          stor-path (str "storage/" (:pubkey warm-node) "/cfg")
                          stor (make-signed-artifact warm-node sub stor-path seq-n "secret-slot")
-                         cap-res (light-core/handle-command
+                         cap-res (hub-dispatch/handle-command
                                   (:state pub)
                                   {"cmd" "capability-publish" "subnet_id" sub "capability_id" "cap-sync" "seq" 1}
                                   (:privkey pub))
-                         cap-pub (light-core/extract-publishable-pointer-artifact (:state cap-res) "capability-publish" cap-res)
+                         cap-pub (hub-storage/extract-publishable-pointer-artifact (:state cap-res) "capability-publish" cap-res)
                          st1 (-> (:state warm-node)
-                                 (light-core/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer art) (:bytes art))
+                                 (hub-storage/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer art) (:bytes art))
                                  :state
-                                 (light-core/hydrate-fetched-pointer-and-blob :storage-path sub stor-path (:pointer stor) (:bytes stor))
+                                 (hub-storage/hydrate-fetched-pointer-and-blob :storage-path sub stor-path (:pointer stor) (:bytes stor))
                                  :state
-                                 (light-core/hydrate-fetched-pointer-and-blob :capability sub (:path cap-pub) (:pointer cap-pub) (:blob-bytes cap-pub))
+                                 (hub-storage/hydrate-fetched-pointer-and-blob :capability sub (:path cap-pub) (:pointer cap-pub) (:blob-bytes cap-pub))
                                  :state)
                          ;; Without sync: path, storage-get, capability-resolve hit warm cache; list verbs plan refresh unless local_only
-                         p-art-nosync (light-core/plan-pointer-readthrough st1 "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path})
-                         p-cid-sync (light-core/plan-pointer-readthrough st1 "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "cid" (:cid art) "sync" true})
-                         p-stor-nosync (light-core/plan-pointer-readthrough st1 "storage-get" {"cmd" "storage-get" "subnet_id" sub "slot" "cfg"})
-                         p-cap-nosync (light-core/plan-pointer-readthrough st1 "capability-resolve" {"cmd" "capability-resolve" "subnet_id" sub "capability_id" "cap-sync" "provider" (:pubkey pub)})
-                         p-list (light-core/plan-pointer-readthrough st1 "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "plans/"})
-                         p-list-local (light-core/plan-pointer-readthrough st1 "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "plans/" "local_only" true})
+                         p-art-nosync (hub-storage/plan-pointer-readthrough st1 "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path})
+                         p-cid-sync (hub-storage/plan-pointer-readthrough st1 "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "cid" (:cid art) "sync" true})
+                         p-stor-nosync (hub-storage/plan-pointer-readthrough st1 "storage-get" {"cmd" "storage-get" "subnet_id" sub "slot" "cfg"})
+                         p-cap-nosync (hub-storage/plan-pointer-readthrough st1 "capability-resolve" {"cmd" "capability-resolve" "subnet_id" sub "capability_id" "cap-sync" "provider" (:pubkey pub)})
+                         p-list (hub-storage/plan-pointer-readthrough st1 "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "plans/"})
+                         p-list-local (hub-storage/plan-pointer-readthrough st1 "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "plans/" "local_only" true})
                          ;; With sync: bypass warm cache
-                         p-art-sync (light-core/plan-pointer-readthrough st1 "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path "sync" true})
-                         p-stor-sync (light-core/plan-pointer-readthrough st1 "storage-get" {"cmd" "storage-get" "subnet_id" sub "slot" "cfg" "sync" true})
-                         p-cap-sync (light-core/plan-pointer-readthrough st1 "capability-resolve" {"cmd" "capability-resolve" "subnet_id" sub "capability_id" "cap-sync" "provider" (:pubkey pub) "sync" true})]
+                         p-art-sync (hub-storage/plan-pointer-readthrough st1 "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path "sync" true})
+                         p-stor-sync (hub-storage/plan-pointer-readthrough st1 "storage-get" {"cmd" "storage-get" "subnet_id" sub "slot" "cfg" "sync" true})
+                         p-cap-sync (hub-storage/plan-pointer-readthrough st1 "capability-resolve" {"cmd" "capability-resolve" "subnet_id" sub "capability_id" "cap-sync" "provider" (:pubkey pub) "sync" true})]
                      (and (false? (:needed? p-art-nosync))
                           (false? (:needed? p-cid-sync))
                           (false? (:needed? p-stor-nosync))
@@ -180,17 +182,17 @@
                          a-mid (make-signed-artifact pub sub path mid-seq (str "{:seq " mid-seq "}"))
                          a-high (make-signed-artifact pub sub path high-seq (str "{:seq " high-seq "}"))
                          ;; Start at mid-seq with hydrated read-index
-                         h-mid (light-core/hydrate-fetched-pointer-and-blob (:state reader) :artifact-path sub path (:pointer a-mid) (:bytes a-mid))
+                         h-mid (hub-storage/hydrate-fetched-pointer-and-blob (:state reader) :artifact-path sub path (:pointer a-mid) (:bytes a-mid))
                          ri0 (read-index/ensure-read-index (:state h-mid))
                          st-mid (assoc (:state h-mid) :read-index ri0)
                          ;; Lagging replica tries low-seq via both pointer-only & pointer+blob & artifact-list
-                         h-stale-ptr (light-core/hydrate-fetched-artifact-pointer st-mid sub path (:pointer a-low))
-                         h-stale-blob (light-core/hydrate-fetched-pointer-and-blob st-mid :artifact-path sub path (:pointer a-low) (:bytes a-low))
-                         h-stale-list (light-core/hydrate-fetched-artifact-list st-mid sub [(:pointer a-low)])
+                         h-stale-ptr (hub-storage/hydrate-fetched-artifact-pointer st-mid sub path (:pointer a-low))
+                         h-stale-blob (hub-storage/hydrate-fetched-pointer-and-blob st-mid :artifact-path sub path (:pointer a-low) (:bytes a-low))
+                         h-stale-list (hub-storage/hydrate-fetched-artifact-list st-mid sub [(:pointer a-low)])
                          ;; Advancing replica pushes high-seq
-                         h-adv (light-core/hydrate-fetched-pointer-and-blob (:state h-stale-list) :artifact-path sub path (:pointer a-high) (:bytes a-high))
-                         list-after (light-core/handle-command (:state h-adv) {"cmd" "artifact-list" "subnet_id" sub "prefix" "plans/"} (:privkey reader))
-                         get-after (light-core/handle-command (:state h-adv) {"cmd" "artifact-get" "subnet_id" sub "path" path} (:privkey reader))]
+                         h-adv (hub-storage/hydrate-fetched-pointer-and-blob (:state h-stale-list) :artifact-path sub path (:pointer a-high) (:bytes a-high))
+                         list-after (hub-dispatch/handle-command (:state h-adv) {"cmd" "artifact-list" "subnet_id" sub "prefix" "plans/"} (:privkey reader))
+                         get-after (hub-dispatch/handle-command (:state h-adv) {"cmd" "artifact-get" "subnet_id" sub "path" path} (:privkey reader))]
                      (and (true? (:ok? h-mid))
                           (false? (:ok? h-stale-ptr))
                           (= :stale-remote-pointer (:error h-stale-ptr))
@@ -227,7 +229,7 @@
           disk-cache (atom {(:cid a42) (:blob a42)})
           ;; Simulate live serve daemon state after Tier-2 blob eviction (pointer cached, hot :artifact-blobs empty, read-index warm)
           st-cached (-> (:state daemon)
-                        (light-core/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer a42) (:bytes a42))
+                        (hub-storage/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer a42) (:bytes a42))
                         :state)
           st-daemon (-> st-cached
                         (assoc :read-index (read-index/ensure-read-index st-cached))
@@ -254,7 +256,7 @@
                       remote @remote-ptr-atom]
                   (if (and (= verb "artifact-get") req-path (not explicit-cid)
                            (or sync? (nil? (get-in @sa [:artifact-pointers [sub req-path]]))))
-                    (let [hyd (light-core/hydrate-fetched-pointer-and-blob
+                    (let [hyd (hub-storage/hydrate-fetched-pointer-and-blob
                                @sa :artifact-path sub req-path (:pointer remote) (:bytes remote))]
                       (if (:ok? hyd)
                         (do
@@ -277,7 +279,7 @@
               :hydrate-pointer-readthrough!
               (fn [sa verb _cmd-m _urls on-done]
                 (if (= verb "artifact-list")
-                  (let [hyd (light-core/hydrate-fetched-artifact-list @sa sub [(:pointer @remote-ptr-atom)])]
+                  (let [hyd (hub-storage/hydrate-fetched-artifact-list @sa sub [(:pointer @remote-ptr-atom)])]
                     (reset! sa (:state hyd))
                     (on-done @sa))
                   (on-done @sa)))}
@@ -374,7 +376,7 @@
         (let [cm (cli/build-cmd-map verb toks)]
           (is (= expected-cmd (get cm "cmd")))
           (is (false? (get cm "sync")) (str "Expected sync false for " verb " " toks))
-          (is (false? (:needed? (light-core/plan-pointer-readthrough warm-art-st "artifact-get" cm))))))
+          (is (false? (:needed? (hub-storage/plan-pointer-readthrough warm-art-st "artifact-get" cm))))))
 
       (doseq [[verb toks expected-cmd]
               [["list" ["--local-only=false" "--subnet-id" sub "--prefix" "plans/"] "artifact-list"]
@@ -382,7 +384,7 @@
                ["storage-list" ["--local-only" "--local-only=false" "--subnet-id" sub] "storage-list"]
                ["capability-list" ["--local-only=false" "--subnet-id" sub] "capability-list"]]]
         (let [cm (cli/build-cmd-map verb toks)
-              plan (light-core/plan-pointer-readthrough base-st expected-cmd cm)]
+              plan (hub-storage/plan-pointer-readthrough base-st expected-cmd cm)]
           (is (= expected-cmd (get cm "cmd")))
           (is (false? (get cm "local_only")) (str "Expected local_only false for " verb " " toks))
           (is (true? (:needed? plan)) (str "--local-only=false must NOT suppress refresh for " expected-cmd))))
@@ -420,7 +422,7 @@
                               {:pointer/target (apply str (repeat 64 "a"))})
             st-blob (assoc-in st-warm [:artifact-blobs (apply str (repeat 64 "a"))]
                               {:blob/cid (apply str (repeat 64 "a")) :blob/bytes (fressian/utf8->bytes "v")})
-            blank-plan (light-core/plan-pointer-readthrough st-blob "artifact-get"
+            blank-plan (hub-storage/plan-pointer-readthrough st-blob "artifact-get"
                                                             {"path" path "cid" "  " "sync" true})]
         (is (true? (:needed? blank-plan)))
         (is (= :artifact-path (:kind blank-plan)))))))
@@ -436,18 +438,18 @@
           s-good (make-signed-artifact pub-node sub slot-path 55 "s-v1" {:leader-term 2})
           s-eqv (make-signed-artifact pub-node sub slot-path 55 "s-equivocated" {:leader-term 2})
           base-st (:state (make-node "l1-reader" {:subnet-id sub}))
-          st-art (:state (light-core/hydrate-fetched-pointer-and-blob
+          st-art (:state (hub-storage/hydrate-fetched-pointer-and-blob
                           base-st :artifact-path sub art-path (:pointer a-good) (:bytes a-good)))
-          st-sto (:state (light-core/hydrate-fetched-pointer-and-blob
+          st-sto (:state (hub-storage/hydrate-fetched-pointer-and-blob
                           st-art :storage-path sub slot-path (:pointer s-good) (:bytes s-good)))
-          res-blob (light-core/hydrate-fetched-pointer-and-blob
+          res-blob (hub-storage/hydrate-fetched-pointer-and-blob
                     st-sto :artifact-path sub art-path (:pointer a-eqv) (:bytes a-eqv))
-          res-ptr (light-core/hydrate-fetched-artifact-pointer
+          res-ptr (hub-storage/hydrate-fetched-artifact-pointer
                    st-sto sub art-path (:pointer a-eqv))
-          res-sto (light-core/hydrate-fetched-storage-pointer
+          res-sto (hub-storage/hydrate-fetched-storage-pointer
                    st-sto sub slot-path (:pointer s-eqv))
-          res-alist (light-core/hydrate-fetched-artifact-list st-sto sub [(:pointer a-eqv)])
-          res-slist (light-core/hydrate-fetched-storage-list st-sto sub [(:pointer s-eqv)])]
+          res-alist (hub-storage/hydrate-fetched-artifact-list st-sto sub [(:pointer a-eqv)])
+          res-slist (hub-storage/hydrate-fetched-storage-list st-sto sub [(:pointer s-eqv)])]
       (doseq [[label r expected-cid st-key path]
               [["blob+ptr" res-blob (:cid a-good) :artifact-pointers art-path]
                ["art-ptr" res-ptr (:cid a-good) :artifact-pointers art-path]

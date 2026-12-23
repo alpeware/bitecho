@@ -10,7 +10,9 @@
    - Item 6b (Vector #6): Dynamic host LAN IP + UDP/TCP candidate refresh across network roam."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.status.core :as status-core]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -27,7 +29,7 @@
         peer-pk (kp->pk-hex peer-kp)
         tx-key (basalt/hex->bytes (crypto/sha256-hex (str "tx-" sid)))
         rx-key (basalt/hex->bytes (crypto/sha256-hex (str "rx-" sid)))]
-    (-> (light-core/init-light-state {:pubkey-hex self-pk} {:subnet-id "devnet.bitecho.org"})
+    (-> (hub-pers/init-light-state {:pubkey-hex self-pk} {:subnet-id "devnet.bitecho.org"})
         (assoc :epoch 100
                :account {:balance 100000 :spendable 100000 :seq 1}
                :sessions {sid {:session-id sid
@@ -54,8 +56,8 @@
                       peer-kp (crypto/generate-keypair (str "d67-peer-" sid-num))
                       peer-pk (kp->pk-hex peer-kp)
                       st0 (make-open-session-state self-kp peer-kp sid)
-                      eff-tr (light-core/resolve-effective-p2p-transport {:transport tr-kw} (= :https tr-kw))
-                      res (light-core/handle-command st0
+                      eff-tr (hub-msg/resolve-effective-p2p-transport {:transport tr-kw} (= :https tr-kw))
+                      res (hub-dispatch/handle-command st0
                                                      {"cmd" "p2p-channel-state"
                                                       "session_id" sid
                                                       "connected" true
@@ -91,7 +93,7 @@
                       st0 (assoc-in (make-open-session-state self-kp peer-kp sid)
                                     [:sessions sid :p2p]
                                     {:connected? false :phase :offered :transport "udp"})
-                      res (light-core/handle-command st0
+                      res (hub-dispatch/handle-command st0
                                                      {"cmd" "send"
                                                       "session_id" sid
                                                       "text" (str "hello-" msg-num)
@@ -120,7 +122,7 @@
                                     [:sessions sid :p2p]
                                     {:connected? true :phase :open :transport "https"
                                      :local-candidates ["https://ns1.bitecho.org/relay/v1"]})
-                      offer-res (light-core/handle-command st0
+                      offer-res (hub-dispatch/handle-command st0
                                                            {"cmd" "p2p-offer"
                                                             "session_id" sid
                                                             "transport" "https"
@@ -129,14 +131,14 @@
                       st1 (:state offer-res)
                       ;; Peer sends signed p2p-answer with the new candidate
                       peer-st0 (make-open-session-state peer-kp self-kp sid)
-                      ans-cmd (light-core/handle-command peer-st0
+                      ans-cmd (hub-dispatch/handle-command peer-st0
                                                          {"cmd" "p2p-answer"
                                                           "session_id" sid
                                                           "transport" "https"
                                                           "candidates" [new-cand]}
                                                          (:private peer-kp))
                       ans-env (first (:net-envelopes ans-cmd))
-                      ans-res (light-core/handle-wire-payload st1 ans-env (:private self-kp))
+                      ans-res (hub-dispatch/handle-wire-payload st1 ans-env (:private self-kp))
                       dial-info (:p2p-dial ans-res)]
                   (and (true? (get-in offer-res [:response "ok"]))
                        (true? (get-in st1 [:sessions sid :p2p :force-redial?]))
@@ -161,7 +163,7 @@
                       st0 {:lan-ip "192.168.1.54"
                            :mdns-hostname mdns
                            :default-p2p-candidates ["tcp://abc123.local:5011" "tcp://192.168.1.54:5011"]}
-                      st1 (light-core/refresh-host-p2p-candidates st0
+                      st1 (hub-msg/refresh-host-p2p-candidates st0
                                                                   {:lan-ip new-ip
                                                                    :mdns-hostname mdns
                                                                    :ingress-tcp-port tcp-port

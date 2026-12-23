@@ -8,7 +8,9 @@
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as ln]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -23,7 +25,7 @@
                  balance 0}}]]
   (let [kp (crypto/generate-keypair seed)
         pub (str/lower-case (fressian/bytes->hex (:public kp)))
-        st (-> (ln/init-light-state {:pubkey pub}
+        st (-> (hub-pers/init-light-state {:pubkey pub}
                                     {:subnet-id subnet-id
                                      :subscribed-subnets subscribed-subnets
                                      :epoch 10})
@@ -47,7 +49,7 @@
                       ;; Exact Lumen-1 repro: :subscribed-subnets stored as a vector
                       st0 (assoc (:state n) :subscribed-subnets initial-vec)
                       final-st (reduce (fn [st [cmd sub]]
-                                         (let [res (ln/handle-command st {"cmd" cmd "subnet_id" sub} (:privkey n))]
+                                         (let [res (hub-dispatch/handle-command st {"cmd" cmd "subnet_id" sub} (:privkey n))]
                                            (:state res)))
                                        st0
                                        ops)]
@@ -57,8 +59,8 @@
   (testing "#16 exact Lumen-1 repro: connect --subnet tmp then --leave when :subscribed-subnets is a vector"
     (let [n (make-node "lumen1-repro")
           st-vec (assoc (:state n) :subscribed-subnets ["bitecho.org/dev" "global"])
-          r-join (ln/handle-command st-vec {"cmd" "subscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))
-          r-leave (ln/handle-command (:state r-join) {"cmd" "unsubscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))]
+          r-join (hub-dispatch/handle-command st-vec {"cmd" "subscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))
+          r-leave (hub-dispatch/handle-command (:state r-join) {"cmd" "unsubscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))]
       (is (true? (get-in r-join [:response "ok"])))
       (is (set? (:subscribed-subnets (:state r-join))))
       (is (true? (get-in r-leave [:response "ok"])))
@@ -76,9 +78,9 @@
                 (let [n (make-node (str "cold-" idx))
                       path (str "bip/BIP-0" idx ".md")
                       fake-cid (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes path))))
-                      p-list (ln/plan-pointer-readthrough (:state n) "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "bip/"})
-                      p-path (ln/plan-pointer-readthrough (:state n) "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path})
-                      p-cid (ln/plan-pointer-readthrough (:state n) "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "cid" fake-cid})]
+                      p-list (hub-storage/plan-pointer-readthrough (:state n) "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "bip/"})
+                      p-path (hub-storage/plan-pointer-readthrough (:state n) "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path})
+                      p-cid (hub-storage/plan-pointer-readthrough (:state n) "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "cid" fake-cid})]
                   (and (true? (:needed? p-list))
                        (= :artifact-list (:kind p-list))
                        (= sub (:subnet p-list))
@@ -107,15 +109,15 @@
                 :pointer/timestamp 1796600000000
                 :pointer/proof {:proof/type :self}})
           ;; 1. List hydration (metadata pointer only)
-          h-ptr (ln/hydrate-fetched-artifact-pointer (:state cold-node) "bitecho.org/dev" "bip/BIP-033.md" ptr)
-          list-res (ln/handle-command (:state h-ptr) {"cmd" "artifact-list" "subnet_id" "bitecho.org/dev" "prefix" "bip/"} (:privkey cold-node))
+          h-ptr (hub-storage/hydrate-fetched-artifact-pointer (:state cold-node) "bitecho.org/dev" "bip/BIP-033.md" ptr)
+          list-res (hub-dispatch/handle-command (:state h-ptr) {"cmd" "artifact-list" "subnet_id" "bitecho.org/dev" "prefix" "bip/"} (:privkey cold-node))
           ;; 2. Path hydration (pointer + blob)
-          h-path (ln/hydrate-fetched-pointer-and-blob (:state cold-node) :artifact-path "bitecho.org/dev" "bip/BIP-033.md" ptr bs)
-          get-path-res (ln/handle-command (:state h-path) {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "bip/BIP-033.md"} (:privkey cold-node))
+          h-path (hub-storage/hydrate-fetched-pointer-and-blob (:state cold-node) :artifact-path "bitecho.org/dev" "bip/BIP-033.md" ptr bs)
+          get-path-res (hub-dispatch/handle-command (:state h-path) {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "bip/BIP-033.md"} (:privkey cold-node))
           ;; 3. CID hydration (blob only) + tamper fail-closed
-          h-cid (ln/hydrate-fetched-artifact-blob (:state cold-node) cid bs)
-          get-cid-res (ln/handle-command (:state h-cid) {"cmd" "artifact-get" "cid" cid} (:privkey cold-node))
-          h-bad (ln/hydrate-fetched-artifact-blob (:state cold-node) cid (fressian/utf8->bytes "tampered"))]
+          h-cid (hub-storage/hydrate-fetched-artifact-blob (:state cold-node) cid bs)
+          get-cid-res (hub-dispatch/handle-command (:state h-cid) {"cmd" "artifact-get" "cid" cid} (:privkey cold-node))
+          h-bad (hub-storage/hydrate-fetched-artifact-blob (:state cold-node) cid (fressian/utf8->bytes "tampered"))]
       (is (true? (:ok? h-ptr)) (pr-str h-ptr))
       (is (= 1 (get-in list-res [:response "count"])))
       (is (true? (:ok? h-path)) (pr-str h-path))
@@ -131,7 +133,7 @@
   (testing "#16: hydrate-light-state-after-decode coerces legacy vector :subscribed-subnets to a set"
     (let [n (make-node "decode-sub-vec")
           st-vec (assoc (:state n) :subscribed-subnets ["bitecho.org/dev" "global" "bitecho.org/dev"])
-          hydrated (ln/hydrate-light-state-after-decode st-vec)]
+          hydrated (hub-pers/hydrate-light-state-after-decode st-vec)]
       (is (set? (:subscribed-subnets hydrated)))
       (is (= #{"bitecho.org/dev" "global"} (:subscribed-subnets hydrated))))))
 
@@ -156,7 +158,7 @@
             io (assoc base-io
                       :hydrate-pointer-readthrough!
                       (fn [sa verb cmd-m _rurls on-done]
-                        (let [plan (ln/plan-pointer-readthrough @sa verb cmd-m)]
+                        (let [plan (hub-storage/plan-pointer-readthrough @sa verb cmd-m)]
                           (swap! calls conj [(:kind plan) (:subnet plan) (:path plan) (:cid plan)]))
                         (on-done @sa)))
             ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
@@ -217,14 +219,14 @@
                                                  :pointer/sig "0000badsignature"))
                                         (range bad-n))
                       extra (if overflow?
-                              (vec (repeat (+ 10 ln/max-artifact-list-readthrough-entries)
+                              (vec (repeat (+ 10 hub-storage/max-artifact-list-readthrough-entries)
                                            (mk-ptr 999)))
                               [])
                       all-entries (vec (concat valid-entries bad-entries extra))
-                      res (ln/hydrate-fetched-artifact-list (:state cold-node) "bitecho.org/dev" all-entries)
+                      res (hub-storage/hydrate-fetched-artifact-list (:state cold-node) "bitecho.org/dev" all-entries)
                       diags (get-in res [:state :diagnostics])
                       expected-hydrated (if overflow?
-                                          (- ln/max-artifact-list-readthrough-entries bad-n)
+                                          (- hub-storage/max-artifact-list-readthrough-entries bad-n)
                                           valid-n)]
                   (and (= expected-hydrated (:hydrated-count res))
                        (= bad-n (:failed-count res))
@@ -262,9 +264,9 @@
           resp (ln-shared/handle-serve-line!
                 {"cmd" "register-home-set"}
                 ctx io)]
-      (is (true? (ln/permanent-relay-send-error? "not-found")))
-      (is (true? (ln/permanent-relay-send-error? "forbidden")))
-      (is (false? (ln/permanent-relay-send-error? "network-or-timeout")))
+      (is (true? (hub-storage/permanent-relay-send-error? "not-found")))
+      (is (true? (hub-storage/permanent-relay-send-error? "forbidden")))
+      (is (false? (hub-storage/permanent-relay-send-error? "network-or-timeout")))
       (is (= 1 @send-calls))
       (is (zero? @reconnect-calls) "permanent 4xx must NOT waste a validator reconnect retry")
       (is (false? (get resp "ok")) (pr-str resp))

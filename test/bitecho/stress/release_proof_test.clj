@@ -12,7 +12,8 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.stress.release-proof :as release-proof]
@@ -172,7 +173,7 @@
           alice-pub (basalt/bytes->hex (:public alice-kp))
           alice-priv (:private alice-kp)
           bob-pub (basalt/bytes->hex (:public bob-kp))
-          bob-st (light-core/init-light-state {:pubkey-hex bob-pub}
+          bob-st (hub-pers/init-light-state {:pubkey-hex bob-pub}
                                               {:network-uri "devnet.bitecho.org"
                                                :subnet-id "devnet.bitecho.org"})
           foreign-tx (account/create-transfer
@@ -183,7 +184,7 @@
                        :seq 1
                        :deps []
                        :network-uri "testnet.bitecho.org"})
-          res (light-core/handle-wire-payload bob-st {:type :transfer :transfer (into {} foreign-tx)} (:private bob-kp))]
+          res (hub-dispatch/handle-wire-payload bob-st {:type :transfer :transfer (into {} foreign-tx)} (:private bob-kp))]
       (is (= 1 (get-in (:state res) [:diagnostics :network-replay-rejected])))
       (is (zero? (long (or (get-in (:state res) [:account :balance]) 0)))))))
 

@@ -18,7 +18,8 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            #?(:clj [bitecho.hub.wire-ingress :as hub-wire])
             #?(:clj [bitecho.shell.browser :as shell-browser])
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             #?(:clj [clojure.java.io :as io])
@@ -50,7 +51,7 @@
                :sender (:pubkey-hex sender-id)
                :text text}
         payload-bytes (fressian/encode-wire inner)]
-    (light-core/build-gossip-envelope
+    (hub-common/build-gossip-envelope
      (:pubkey-hex sender-id)
      (:privkey-bytes sender-id)
      payload-bytes
@@ -71,7 +72,7 @@
        inner
        (:pubkey-hex sender-id)
        (:privkey-bytes sender-id))
-      (light-core/build-gossip-envelope
+      (hub-common/build-gossip-envelope
        (:pubkey-hex sender-id)
        (:privkey-bytes sender-id)
        (fressian/encode-wire inner)
@@ -211,7 +212,7 @@
          (shell-mesh/forward-relay-agent-effect! agent-conns d-eff)
          (is (= 2 (count @delivered-to-simon)))
          (is (zero? @bridge-hits))
-         (let [unwrapped (mapv #(light-core/unwrap-wire-message (fressian/decode-wire %)) @delivered-to-simon)]
+         (let [unwrapped (mapv #(hub-wire/unwrap-wire-message (fressian/decode-wire %)) @delivered-to-simon)]
            (is (= [:p2p-broadcast :sealed-message] (mapv :type unwrapped)))
            (is (= ["Hello #chat/simon-nexus-axiom" "Direct DM to Simon"] (mapv :text unwrapped))))))))
 

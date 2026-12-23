@@ -17,7 +17,11 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]
@@ -371,7 +375,7 @@
     (testing "B7-d: subnet/sign-directory-pointer passes BOTH data/verify-pointer AND subnet/verify-directory-pointer"
       (let [dir-kp (gen-kp)
             agent-kp (gen-kp)
-            pop-map (light-core/create-directory-pop (:private agent-kp)
+            pop-map (hub-identity/create-directory-pop (:private agent-kp)
                                                      {:domain "devnet.bitecho.org"
                                                       :nickname "alice"
                                                       :pubkey (:spki agent-kp)
@@ -973,13 +977,13 @@
                             (map-indexed (fn [i kp]
                                            [(keyword (str "v" i)) {:pubkey (:wire-pub kp)}])
                                          v0-kps))}
-        l0 (light-core/init-light-state (:spki agent-kp) {:bootstrap bs-v0})]
+        l0 (hub-pers/init-light-state (:spki agent-kp) {:bootstrap bs-v0})]
 
     (testing "Baseline sanity: V0 finalizes blocks cleanly and L0 verifies V0-signed snapshot"
       (is (>= v0-fin-ep 5) "V0 6-node cluster must finalize blocks cleanly before rotation")
       (let [v0-st (get warmed-cluster (first v0-pubs))
             snap (core-mesh/build-validator-chain-state-snapshot v0-st nil (:spki agent-kp) "n0")
-            v-res (light-core/verify-chain-state-snapshot snap {:expected-pubkey (:spki agent-kp)
+            v-res (hub-sync/verify-chain-state-snapshot snap {:expected-pubkey (:spki agent-kp)
                                                                 :expected-nonce "n0"
                                                                 :trusted-validators (set v0-pubs)})]
         (is (:ok? v-res) "L0 must verify V0-signed snapshot before rotation")))
@@ -1078,11 +1082,11 @@
               l0-with-hist (assoc l0 :validator-set-history (:validator-set-history v1-sample))
               ;; Test handle-wire-chain-state-snapshot across 4 V1 snapshots
               l0-synced (reduce (fn [st snap]
-                                  (:state (light-core/handle-wire-chain-state-snapshot st snap)))
+                                  (:state (hub-wire/handle-wire-chain-state-snapshot st snap)))
                                 l0-with-hist
                                 v1-snaps)
               ;; Also test exec-sync-account via handle-command
-              cmd-res (light-core/handle-command l0-with-hist
+              cmd-res (hub-dispatch/handle-command l0-with-hist
                                                  {"cmd" "sync-account" "snapshots" v1-snaps}
                                                  (:private agent-kp))]
           (is (seq (:validator-set-history snap0))
@@ -1243,14 +1247,14 @@
                       agent-kp (gen-kp)
                       bs-v0 {:network-uri net-uri
                              :nodes (into {} (map-indexed (fn [i kp] [(keyword (str "v" i)) {:pubkey (:wire-pub kp)}]) v0-kps))}
-                      l0 (-> (light-core/init-light-state (:spki agent-kp) {:bootstrap bs-v0})
+                      l0 (-> (hub-pers/init-light-state (:spki agent-kp) {:bootstrap bs-v0})
                              (assoc :validator-set-history (:validator-set-history v1-node)))
                       v1-snaps (mapv (fn [pk]
                                        (core-mesh/build-validator-chain-state-snapshot
                                         (get after-rot pk) nil (:spki agent-kp) "n-vopr"))
                                      (take 4 v1-pubs))
                       l0-synced (reduce (fn [st snap]
-                                          (:state (light-core/handle-wire-chain-state-snapshot st snap)))
+                                          (:state (hub-wire/handle-wire-chain-state-snapshot st snap)))
                                         l0
                                         v1-snaps)]
                   (and (>= v1-fin-ep (+ ep-eff 12))

@@ -32,7 +32,7 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fx :as fx]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.physics.receipt :as receipt]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -244,7 +244,7 @@
 (deftest prop-shadow-disabled-zero-footprint-and-5ledger-parity-test
   (testing "M1: :disabled adds 0 keys to init-state and init-light-state"
     (let [s0 (sm/init-state [] "pk1")
-          ls0 (light-core/init-light-state "pk1" {})]
+          ls0 (hub-pers/init-light-state "pk1" {})]
       (is (not (contains? s0 :cell-shadow)))
       (is (not (contains? s0 :cells)))
       (is (not (contains? ls0 :cell-shadow)))

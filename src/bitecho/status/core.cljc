@@ -432,35 +432,50 @@
                                       (map? p) (or (safe-map-get p :peer) (safe-map-get p "peer"))
                                       :else nil))
                                   (or (safe-map-get rctx :p2p-open-peers) [])))
-        p2p-sess-peers (vec (keep (fn [[_ s]]
-                                    (when (true? (safe-map-get (safe-map-get s :p2p) :connected?))
-                                      (safe-map-get s :peer)))
-                                  (or (safe-map-get st :sessions) {})))
-        open-peers (vec (distinct (concat mesh-open-peers p2p-rctx-peers p2p-sess-peers)))
-        dialing-peers (vec (or (safe-map-get mesh-summary :dialing-peers) []))
+        user-disconnected? (true? (or (safe-map-get rctx :user-disconnected?)
+                                      (safe-map-get mesh-summary :user-disconnected?)))
+        p2p-sess-peers (if user-disconnected?
+                         []
+                         (vec (keep (fn [[_ s]]
+                                      (when (true? (safe-map-get (safe-map-get s :p2p) :connected?))
+                                        (safe-map-get s :peer)))
+                                    (or (safe-map-get st :sessions) {}))))
+        open-peers (if user-disconnected?
+                     []
+                     (vec (distinct (concat mesh-open-peers p2p-rctx-peers p2p-sess-peers))))
+        dialing-peers (if user-disconnected?
+                        []
+                        (vec (or (safe-map-get mesh-summary :dialing-peers) [])))
         closed-peers (vec (or (safe-map-get mesh-summary :closed-peers) []))
-        open-count (if (or (some? mesh-summary) (seq open-peers))
-                     (count open-peers)
-                     (long (or (safe-map-get rctx :mesh-open-peers)
-                               (safe-map-get st :mesh-open-peers)
-                               0)))
-        relay-fallback? (if (some? mesh-summary)
-                          (boolean (safe-map-get mesh-summary :relay-fallback-active? false))
-                          (boolean (or (safe-map-get rctx :relay-fallback-active?)
-                                       (safe-map-get st :relay-fallback-active?)
-                                       false)))
+        open-count (if user-disconnected?
+                     0
+                     (if (or (some? mesh-summary) (seq open-peers))
+                       (count open-peers)
+                       (long (or (safe-map-get rctx :mesh-open-peers)
+                                 (safe-map-get st :mesh-open-peers)
+                                 0))))
+        relay-fallback? (if user-disconnected?
+                          false
+                          (if (some? mesh-summary)
+                            (boolean (safe-map-get mesh-summary :relay-fallback-active? false))
+                            (boolean (or (safe-map-get rctx :relay-fallback-active?)
+                                         (safe-map-get st :relay-fallback-active?)
+                                         false))))
         sessions-map (or (safe-map-get st :sessions) {})
-        session-open-count (count-open-sessions sessions-map)
-        degraded? (boolean (or (safe-map-get mesh-summary :degraded?)
-                               (= :degraded (safe-map-get conn :phase))
-                               false))
+        session-open-count (if user-disconnected? 0 (count-open-sessions sessions-map))
+        degraded? (and (not user-disconnected?)
+                       (boolean (or (safe-map-get mesh-summary :degraded?)
+                                    (= :degraded (safe-map-get conn :phase))
+                                    false)))
         raw-phase-base (cond
+                         user-disconnected? :closed
                          is-secondary? :standby
                          (some? (safe-map-get mesh-summary :phase)) (safe-map-get mesh-summary :phase)
                          (some? (safe-map-get conn :phase)) (safe-map-get conn :phase)
                          (and has-live-ctx? (pos? open-count)) :open
                          :else :idle)
-        raw-phase (if (and (not is-secondary?)
+        raw-phase (if (and (not user-disconnected?)
+                           (not is-secondary?)
                            has-live-ctx?
                            (= :idle raw-phase-base)
                            (or (pos? open-count) relay-fallback? (pos? session-open-count)))
@@ -478,6 +493,7 @@
                             (safe-map-get conn :last-error))
                         (safe-map-get st :connection-error))
         connected? (cond
+                     user-disconnected? false
                      is-secondary? false
                      (contains? rctx :connected?) (boolean (safe-map-get rctx :connected?))
                      has-live-ctx? (boolean (or (pos? open-count)

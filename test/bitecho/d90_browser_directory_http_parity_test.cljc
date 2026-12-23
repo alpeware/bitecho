@@ -5,10 +5,10 @@
         normalizes `/directory/v1/<domain>/<nick>`, and builds JSON `{\"pop\" ...}` payload; fails
         closed with counted `:diagnose` on untrusted origin or missing PoP.
      2. `build-directory-http-get-candidates`: parses flat & BIP-024 hierarchical directory names
-        via `light-core/split-qualified-directory-name`, validates nickname, and builds ordered
+        via `hub-identity/split-qualified-directory-name`, validates nickname, and builds ordered
         `/directory/v1/<domain>/<nick>` candidate URLs across trusted origins.
      3. `commit-directory-lookup-http-outcome`: parses fetched descriptor JSON/EDN and verifies
-        strictly via `light-core/handle-command` (`verify-directory-descriptor`), caching only
+        strictly via `hub-dispatch/handle-command` (`verify-directory-descriptor`), caching only
         verified descriptors and failing closed with counted `:directory-lookup-verify-failed` /
         `:directory-lookup-http-failed` diagnostics.
    - `browser/exec-browser-cli` & `browser-cli/dispatch-browser-cli` forward `:effects` (`:http/post-directory`)
@@ -22,7 +22,8 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -133,23 +134,23 @@
                               nick gen-label
                               epoch (gen/choose 10 50000)]
                              (let [subj-id (make-ed-id (str "d90-subj-" domain "-" nick "-" epoch))
-                                   st0 (assoc (light-core/init-light-state subj-id {:subnet-id "devnet.bitecho.org"})
+                                   st0 (assoc (hub-pers/init-light-state subj-id {:subnet-id "devnet.bitecho.org"})
                                               :current-epoch epoch
                                               :trusted-directory-pubkeys #{(:pubkey-hex auth-id)})
-                                   pop (light-core/create-directory-pop
+                                   pop (hub-identity/create-directory-pop
                                         (:privkey-bytes subj-id)
                                         {:domain domain
                                          :nickname nick
                                          :pubkey (:pubkey-hex subj-id)
                                          :home-set ["ns1" "ns2"]
                                          :epoch epoch})
-                                   desc (light-core/sign-directory-descriptor
+                                   desc (hub-identity/sign-directory-descriptor
                                          (:privkey-bytes auth-id)
                                          (:pubkey-hex auth-id)
                                          pop
                                          {:issued-epoch epoch
                                           :expires-epoch (+ epoch 1000)})
-                                   wire-desc (light-core/directory-descriptor->wire-map desc)
+                                   wire-desc (hub-identity/directory-descriptor->wire-map desc)
                                    cmd-map {"cmd" "directory-lookup" "domain" domain "nickname" nick}
                                    ok-res (browser/commit-directory-lookup-http-outcome
                                            st0 cmd-map
@@ -178,7 +179,7 @@
 
 (deftest test-browser-cli-exec-forwards-directory-http-post-effect
   (let [id (make-ed-id "d90-exec-forward")
-        st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+        st0 (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
         node-state {:light-state (assoc st0 :current-epoch 100)
                     :keypair {:public-key (:public-key id)
                               :private-key (:private-key id)}}]
@@ -210,7 +211,7 @@
             (let [auth-id (make-ed-id "d90-cljs-auth")
                   user-id (make-ed-id "d90-cljs-user")
                   bob-id (make-ed-id "d90-cljs-bob")
-                  st0 (assoc (light-core/init-light-state user-id {:subnet-id "devnet.bitecho.org"})
+                  st0 (assoc (hub-pers/init-light-state user-id {:subnet-id "devnet.bitecho.org"})
                              :current-epoch 500
                              :trusted-directory-pubkeys #{(:pubkey-hex auth-id)})
                   na (atom {:keypair {:public-key (:public-key user-id)
@@ -219,15 +220,15 @@
                             :active-channels {}
                             :mesh-conns {:peers {}}
                             :light-state st0})
-                  bob-pop (light-core/create-directory-pop
+                  bob-pop (hub-identity/create-directory-pop
                            (:privkey-bytes bob-id)
                            {:domain "bitecho.org"
                             :nickname "bob"
                             :pubkey (:pubkey-hex bob-id)
                             :home-set ["ns1"]
                             :epoch 500})
-                  bob-desc (light-core/directory-descriptor->wire-map
-                            (light-core/sign-directory-descriptor
+                  bob-desc (hub-identity/directory-descriptor->wire-map
+                            (hub-identity/sign-directory-descriptor
                              (:privkey-bytes auth-id)
                              (:pubkey-hex auth-id)
                              bob-pop
@@ -247,8 +248,8 @@
                               (and (= "POST" method) (str/ends-with? (str url) "/directory/v1/bitecho.org/alice"))
                               (let [parsed (js->clj (.parse js/JSON body-str))
                                     pop-map (get parsed "pop")
-                                    signed (light-core/directory-descriptor->wire-map
-                                            (light-core/sign-directory-descriptor
+                                    signed (hub-identity/directory-descriptor->wire-map
+                                            (hub-identity/sign-directory-descriptor
                                              (:privkey-bytes auth-id)
                                              (:pubkey-hex auth-id)
                                              pop-map
@@ -266,8 +267,8 @@
                                 (js/Promise.resolve #js {:ok false :status 429 :text (fn [] (js/Promise.resolve "{\"ok\":false,\"error\":\"rate-limited\"}"))})
                                 (let [parsed (js->clj (.parse js/JSON body-str))
                                       pop-map (get parsed "pop")
-                                      signed (light-core/directory-descriptor->wire-map
-                                              (light-core/sign-directory-descriptor
+                                      signed (hub-identity/directory-descriptor->wire-map
+                                              (hub-identity/sign-directory-descriptor
                                                (:privkey-bytes auth-id)
                                                (:pubkey-hex auth-id)
                                                pop-map
@@ -281,15 +282,15 @@
                                 (let [tampered (assoc bob-desc "nickname" "failoverbob" "pubkey" (str "302a300506032b6570032100" (apply str (repeat 64 "0"))))
                                       resp-text (.stringify js/JSON (clj->js tampered))]
                                   (js/Promise.resolve #js {:ok true :status 200 :text (fn [] (js/Promise.resolve resp-text))}))
-                                (let [fo-pop (light-core/create-directory-pop
+                                (let [fo-pop (hub-identity/create-directory-pop
                                               (:privkey-bytes bob-id)
                                               {:domain "bitecho.org"
                                                :nickname "failoverbob"
                                                :pubkey (:pubkey-hex bob-id)
                                                :home-set ["ns1"]
                                                :epoch 500})
-                                      fo-desc (light-core/directory-descriptor->wire-map
-                                               (light-core/sign-directory-descriptor
+                                      fo-desc (hub-identity/directory-descriptor->wire-map
+                                               (hub-identity/sign-directory-descriptor
                                                 (:privkey-bytes auth-id)
                                                 (:pubkey-hex auth-id)
                                                 fo-pop

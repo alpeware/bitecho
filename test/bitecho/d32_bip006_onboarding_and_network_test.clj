@@ -18,8 +18,13 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.http :as http]
@@ -64,25 +69,25 @@
   [alice-kp bob-kp subnet]
   (let [alice-pk (kp->pk-hex alice-kp)
         bob-pk (kp->pk-hex bob-kp)
-        st-a0 (-> (light-core/init-light-state {:pubkey-hex alice-pk}
+        st-a0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pk}
                                                {:subnet-id subnet :economy-enabled? true :burn-floor 100 :epoch 10})
                   (assoc :account {:balance 100000 :spendable 100000 :seq 0}))
-        st-b0 (-> (light-core/init-light-state {:pubkey-hex bob-pk}
+        st-b0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk}
                                                {:subnet-id subnet :economy-enabled? true :burn-floor 100 :epoch 10})
                   (assoc :account {:balance 100000 :spendable 100000 :seq 0}))
-        off-res (light-core/handle-command st-a0
+        off-res (hub-dispatch/handle-command st-a0
                                            {"cmd" "offer" "callee" bob-pk "peer" bob-pk "price" 10 "burn" 100}
                                            (kp->sk alice-kp))
         sid (get-in off-res [:response "session_id"])
         st-b1 (reduce (fn [st env]
-                        (:state (light-core/handle-wire-payload st env (kp->sk bob-kp))))
+                        (:state (hub-dispatch/handle-wire-payload st env (kp->sk bob-kp))))
                       st-b0
                       (:net-envelopes off-res))
-        acc-res (light-core/handle-command st-b1
+        acc-res (hub-dispatch/handle-command st-b1
                                            {"cmd" "accept" "session_id" sid}
                                            (kp->sk bob-kp))
         st-a1 (reduce (fn [st env]
-                        (:state (light-core/handle-wire-payload st env (kp->sk alice-kp))))
+                        (:state (hub-dispatch/handle-wire-payload st env (kp->sk alice-kp))))
                       (:state off-res)
                       (:net-envelopes acc-res))]
     {:session-id sid
@@ -118,7 +123,7 @@
                                  :local-candidates nil
                                  :remote-candidates [relay-host]}))
          ;; Alice sends a p2p-offer carrying relay-host
-         offer-res (light-core/handle-command
+         offer-res (hub-dispatch/handle-command
                     alice-state
                     {"cmd" "p2p-offer"
                      "session_id" session-id
@@ -128,9 +133,9 @@
                     (kp->sk alice-kp))
          offer-env (first (:net-envelopes offer-res))
          ;; Bob receives the p2p-offer while already-connected? is true
-         bob-rx (light-core/handle-wire-payload bob-open offer-env (kp->sk bob-kp))
+         bob-rx (hub-dispatch/handle-wire-payload bob-open offer-env (kp->sk bob-kp))
          auto-ans-env (first (:net-envelopes bob-rx))
-         unwrapped-ans (when auto-ans-env (light-core/unwrap-wire-message auto-ans-env))
+         unwrapped-ans (when auto-ans-env (hub-wire/unwrap-wire-message auto-ans-env))
          ans-cands (vec (:candidates unwrapped-ans))
          ;; Also test exec-p2p-answer when session is in :offer-received phase with connect:// in default candidates
          bob-offer-rx (-> bob-state
@@ -139,7 +144,7 @@
                                     {:phase :offer-received
                                      :connected? false
                                      :remote-candidates [relay-host]}))
-         manual-ans-res (light-core/handle-command
+         manual-ans-res (hub-dispatch/handle-command
                          bob-offer-rx
                          {"cmd" "p2p-answer" "session_id" session-id}
                          (kp->sk bob-kp))
@@ -149,18 +154,18 @@
          poll-json (json/write-str {"ok" true
                                     "messages" [{"relay_seq" 1 "envelope_hex" ans-wire-hex}]
                                     "broadcasts" []})
-         alice-import-poll (light-core/handle-command
+         alice-import-poll (hub-dispatch/handle-command
                             (:state offer-res)
                             {"cmd" "import-poll" "payload" poll-json}
                             (kp->sk alice-kp))
-         alice-import (light-core/handle-command
+         alice-import (hub-dispatch/handle-command
                        (:state offer-res)
                        {"cmd" "import" "hex" ans-wire-hex}
                        (kp->sk alice-kp))]
      (and (= "*" (:subnet-id offer-env))
           (= "*" (:subnet-id auto-ans-env))
           (some #(= % relay-host) ans-cands)
-          (not (some light-core/private-or-mdns-candidate? ans-cands))
+          (not (some hub-msg/private-or-mdns-candidate? ans-cands))
           (some #(= % relay-host) manual-cands)
           (not (some #(str/starts-with? (str %) "connect://") manual-cands))
           (map? (:p2p-dial alice-import-poll))
@@ -188,11 +193,11 @@
                                              :last-sent-ms 1000
                                              :msg-id (str "msg-" msg-seq)}})
                          (assoc-in [:sessions session-id :outbox-order] [msg-seq]))
-         rx-res (light-core/retransmit-unacked-outbox st-p2p-open session-id 50000 30000 (kp->sk alice-kp))
+         rx-res (hub-dispatch/retransmit-unacked-outbox st-p2p-open session-id 50000 30000 (kp->sk alice-kp))
          st-after (:state rx-res)
          evts (:stdout-events rx-res)
          ;; Also check build-session-ack-envelope when P2P is down (burned)
-         ack-env-burned (light-core/build-session-ack-envelope
+         ack-env-burned (hub-msg/build-session-ack-envelope
                          st-after session-id (kp->pk-hex bob-kp) msg-seq msg-seq [msg-seq] (kp->sk alice-kp))]
      (and (false? (get-in st-after [:sessions session-id :p2p :connected?]))
           (= :closed (get-in st-after [:sessions session-id :p2p :phase]))
@@ -215,14 +220,14 @@
    (let [author-kp (crypto/generate-keypair "d32-p3-author")
          author-pk (kp->pk-hex author-kp)
          author-sk (kp->sk author-kp)
-         st0 (-> (light-core/init-light-state {:pubkey-hex author-pk}
+         st0 (-> (hub-pers/init-light-state {:pubkey-hex author-pk}
                                               {:subnet-id "bitecho.org/infra"
                                                :economy-enabled? true
                                                :burn-floor 100
                                                :epoch 10})
                  (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
          ;; 1. Default burn on artifact-put when burn is omitted
-         put-res (light-core/handle-command
+         put-res (hub-dispatch/handle-command
                   st0
                   {"cmd" "artifact-put"
                    "subnet_id" "bitecho.org/infra"
@@ -234,7 +239,7 @@
          cid (get-in put-res [:response "cid"])
          rep-env (first (:net-envelopes put-res))
          ;; 2. Deliver the exact same artifact-replicate envelope again -> idempotent no-op!
-         dup-res (light-core/handle-wire-payload st1 rep-env author-sk)
+         dup-res (hub-dispatch/handle-wire-payload st1 rep-env author-sk)
          st2 (:state dup-res)
          ;; 3. Deliver a truly stale seq (seq-num - 1) -> must increment :replication-rejected
          stale-blob (data/make-blob (str payload-str "-old") "text/plain")
@@ -259,10 +264,10 @@
                     :pointer stale-ptr
                     :sender author-pk
                     :epoch 10}
-         stale-res (light-core/handle-wire-payload st2 stale-env author-sk)
+         stale-res (hub-dispatch/handle-wire-payload st2 stale-env author-sk)
          ;; 4. Resolve by --cid alone (no path)
          cid-get-cmd (cli/build-cmd-map "get" ["--cid" cid])
-         cid-get-res (light-core/handle-command st2 cid-get-cmd author-sk)]
+         cid-get-res (hub-dispatch/handle-command st2 cid-get-cmd author-sk)]
      (and (true? (get-in put-res [:response "ok"]))
           (= 100 (get-in put-res [:response "burn"]))
           (empty? (:stdout-events dup-res))
@@ -298,11 +303,11 @@
          kp (crypto/generate-keypair "d32-p4-mcp")
          pk (kp->pk-hex kp)
          sk (kp->sk kp)
-         st-atom (atom (-> (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "global" :epoch 5})
+         st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "global" :epoch 5})
                            (assoc :petnames {"axiom" pk})
                            (assoc :account {:balance 10000 :spendable 10000 :seq 0})))
          exec-fn (fn [cmd-map]
-                   (let [r (light-core/handle-command @st-atom cmd-map sk)]
+                   (let [r (hub-dispatch/handle-command @st-atom cmd-map sk)]
                      (reset! st-atom (:state r))
                      (:response r)))
          init-resp (mcp/handle-jsonrpc-request
@@ -417,10 +422,10 @@
                            "broadcast-received"
                            "transfer-received"}]
       (doseq [ev-t expected-types]
-        (is (contains? light-core/actionable-event-types ev-t)
+        (is (contains? hub-ops/actionable-event-types ev-t)
             (str "Missing actionable event type: " ev-t)))
       ;; 2. Lumen sends P2P offer with relay candidate; Axiom receives it -> enqueued in :event-queue
-      (let [off-res (light-core/handle-command
+      (let [off-res (hub-dispatch/handle-command
                      alice-state
                      {"cmd" "p2p-offer"
                       "session_id" session-id
@@ -428,8 +433,8 @@
                       "transport" "https"}
                      (kp->sk lumen-kp))
             off-env (first (:net-envelopes off-res))
-            ax-rx (light-core/handle-wire-payload bob-state off-env (kp->sk axiom-kp))
-            ax-wait (light-core/handle-command (:state ax-rx) {"cmd" "wait" "peek" true} (kp->sk axiom-kp))]
+            ax-rx (hub-dispatch/handle-wire-payload bob-state off-env (kp->sk axiom-kp))
+            ax-wait (hub-dispatch/handle-command (:state ax-rx) {"cmd" "wait" "peek" true} (kp->sk axiom-kp))]
         (is (= "*" (:subnet-id off-env)))
         (is (some #(= "p2p-offer-received" (get % "event"))
                   (get-in ax-wait [:response "events"])))))))
@@ -447,7 +452,7 @@
                           "Ed25519 Pubkey: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\n"
                           "DTLS Fingerprint: 95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B\n"
                           "ICE Credentials: ufrag=1ec0ae74 pwd=d928f1aac56a0d6e6fdda551\n")
-          parsed (light-core/parse-bootstrap-descriptor-pure sample-txt)]
+          parsed (hub-fed/parse-bootstrap-descriptor-pure sample-txt)]
       (is (= "https://ns1.bitecho.org" (:relay-url parsed))))
 
     ;; 2. Co-located validator in-memory snapshot in infra/fetch-validator-chain-state-snapshots!
@@ -523,12 +528,12 @@
                                         rt)]
       (try
         (let [port (:http-port srv)
-              st0 (-> (light-core/init-light-state {:pubkey-hex sender-pk}
+              st0 (-> (hub-pers/init-light-state {:pubkey-hex sender-pk}
                                                    {:subnet-id "chat/simon-nexus-axiom"
                                                     :subscribed-subnets #{"chat/simon-nexus-axiom"}
                                                     :epoch 5})
                       (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-              bcast-res (light-core/handle-command
+              bcast-res (hub-dispatch/handle-command
                          st0
                          {"cmd" "broadcast"
                           "subnet_id" "chat/simon-nexus-axiom"
@@ -567,13 +572,13 @@
     (let [kp (crypto/generate-keypair "d32-s3-mcp-agent")
           pk (kp->pk-hex kp)
           sk (kp->sk kp)
-          st-atom (atom (-> (light-core/init-light-state {:pubkey-hex pk}
+          st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex pk}
                                                          {:subnet-id "bitecho.org/infra"
                                                           :subscribed-subnets #{"chat/simon-nexus-axiom"}
                                                           :epoch 10})
                             (assoc :account {:balance 50000 :spendable 50000 :seq 0})))
           exec-fn (fn [cmd-map]
-                    (let [r (light-core/handle-command @st-atom cmd-map sk)]
+                    (let [r (hub-dispatch/handle-command @st-atom cmd-map sk)]
                       (reset! st-atom (:state r))
                       (:response r)))
           call-tool! (fn [id name args]
@@ -702,7 +707,7 @@
     (let [anchor-kp (crypto/generate-keypair "d32-s5-simon-anchor")
           anchor-pk (kp->pk-hex anchor-kp)
           anchor-sk (kp->sk anchor-kp)
-          b-node {:light-state (-> (light-core/init-light-state {:pubkey-hex anchor-pk}
+          b-node {:light-state (-> (hub-pers/init-light-state {:pubkey-hex anchor-pk}
                                                                 {:subnet-id "bitecho.org/dev"})
                                    (assoc :account {:balance 100000 :spendable 100000 :seq 0}))}
           ;; 1. Execute BIP governance consent via browser/exec-browser-cli

@@ -13,8 +13,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -38,7 +38,7 @@
 
 (defn- make-light-state
   [{:keys [pubkey-hex]} & [{:keys [subnet-id] :or {subnet-id "bitecho.org/welcome-01"}}]]
-  (-> (light-core/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id subnet-id})
+  (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id subnet-id})
       (assoc :subnet-id subnet-id
              :subscribed-subnets #{subnet-id "global"}
              :zero-burn-subnets #{subnet-id}
@@ -58,7 +58,7 @@
                            "subnet_id" sub
                            "text" text
                            "burn" 0}
-                      leg-prep (light-core/prepare-broadcast a-st cmd (:privkey alice))
+                      leg-prep (hub-msg/prepare-broadcast a-st cmd (:privkey alice))
                       hub-prep (hub-msg/prepare-broadcast a-st cmd (:privkey alice))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
                       k-prep (kernel/step k0 [{:op :hub.msg/exec
@@ -70,8 +70,8 @@
                       wire-msg (let [env (first (:net-envelopes leg-prep))
                                      pbytes (get-in env [:event :message :payload])]
                                  (assoc (fressian/decode-wire pbytes) :sender (:pubkey-hex alice)))
-                      leg-rx1 (light-core/handle-wire-broadcast b-st wire-msg)
-                      leg-rx2 (light-core/handle-wire-broadcast (:state leg-rx1) wire-msg)
+                      leg-rx1 (hub-msg/handle-wire-broadcast b-st wire-msg)
+                      leg-rx2 (hub-msg/handle-wire-broadcast (:state leg-rx1) wire-msg)
                       kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] b-st)
                       k-rx (kernel/step kb0 [{:op :hub.msg/exec
                                               :genesis-cid test-genesis-cid
@@ -100,10 +100,10 @@
                  sig-seq (gen/choose 1 50)]
                 (let [alice (make-test-identity (str "s6-2-p2p-a-" slug))
                       bob (make-test-identity (str "s6-2-p2p-b-" slug))
-                      sid-leg (light-core/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
+                      sid-leg (hub-msg/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
                       sid-hub (hub-msg/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
                       cand-str (str "udp://198.51.100.10:" port)
-                      parsed-leg (light-core/parse-p2p-candidate cand-str)
+                      parsed-leg (hub-msg/parse-p2p-candidate cand-str)
                       parsed-hub (hub-msg/parse-p2p-candidate cand-str)
                       st0 (-> (make-light-state alice)
                               (assoc-in [:sessions sid-hub]
@@ -117,9 +117,9 @@
                                          :p2p-meta {:connected? true
                                                     :direct-route? true
                                                     :transport :udp}}))
-                      inv-leg (light-core/invalidate-stale-p2p-sessions st0)
+                      inv-leg (hub-pers/invalidate-stale-p2p-sessions st0)
                       inv-hub (hub-msg/invalidate-stale-p2p-sessions st0)
-                      fail-leg (light-core/handle-p2p-connection-failure st0 sid-hub "ice-failed")
+                      fail-leg (hub-msg/handle-p2p-connection-failure st0 sid-hub "ice-failed")
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] st0)
                       k-inv (kernel/step k0 [{:op :hub.msg/exec
                                               :genesis-cid test-genesis-cid

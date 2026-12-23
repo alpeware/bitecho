@@ -8,7 +8,7 @@
    3. Axiom seq 1905 L1 negative test: `dtls13/sign-certificate-verify` returns `nil` fail-closed
       for unsupported Ed25519 keys instead of throwing."
   (:require [bitecho.core.mesh :as core-mesh]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             #?(:clj [bitecho.shell.light-node :as light-shell])
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [clojure.test :refer [deftest is testing]]
@@ -71,7 +71,7 @@
           s-eng (dtls/create-engine s-ctx false {:dtls-version :auto})
           ok? (drive-dtls-pair c-eng s-eng)
           expected-group (if (dtls13/default-kem-provider) "X25519MLKEM768" "x25519")
-          persisted-common (light-core/strip-sensitive-keys {:node-pubkey "aa"
+          persisted-common (hub-pers/strip-sensitive-keys {:node-pubkey "aa"
                                                              :connected? true
                                                              :conn-diagnostics {:dtls_version "1.3"
                                                                                 :dtls_group expected-group}})]

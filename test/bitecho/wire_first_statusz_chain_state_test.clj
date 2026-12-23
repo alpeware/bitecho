@@ -12,7 +12,7 @@
      falls back to HTTP `/statusz` with counted `:statusz-http-fallback`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
@@ -105,7 +105,7 @@
                                   (range 4) val-kps)
                      :relay-url "https://ns1.bitecho.org/relay/v1"}
           ;; 1. Wire succeeds -> ZERO HTTP calls even with :relay-url present!
-          st1 (atom (light-core/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
+          st1 (atom (hub-pers/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
           wire-calls-1 (atom 0)
           http-calls-1 (atom 0)
           res1 (promise)]
@@ -130,7 +130,7 @@
       (is (nil? (get-in @st1 [:diagnostics :chain-state-http-fallback])))
 
       ;; 2. Wire fails -> falls back to HTTP and increments :chain-state-http-fallback
-      (let [st2 (atom (light-core/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
+      (let [st2 (atom (hub-pers/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
             wire-calls-2 (atom 0)
             http-calls-2 (atom 0)
             res2 (promise)]
@@ -152,7 +152,7 @@
         (is (= 1 (get-in @st2 [:diagnostics :chain-state-http-fallback]))))
 
       ;; 3. Explicit :relay-only? true -> skips wire completely, 0 fallback diagnostics
-      (let [st3 (atom (light-core/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
+      (let [st3 (atom (hub-pers/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
             wire-calls-3 (atom 0)
             http-calls-3 (atom 0)
             res3 (promise)]

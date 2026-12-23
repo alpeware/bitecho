@@ -15,9 +15,11 @@
             [bitecho.cache.core :as cache]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
@@ -148,7 +150,7 @@
   (testing "Generative (Rule 1) + M1: HTTP 403 on own storage/<pubkey>/... surfaces actionable storage-put hint at top-level and diagnose.hint; 401 and cross-owner 403 do not"
     (let [id (make-id "d89-self-path-403")
           other-id (make-id "d89-other-owner")
-          st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st0 (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           res (tc/quick-check
                30
                (prop/for-all [fname (gen/elements ["hello.md" "notes/a.txt" "backup.json"])
@@ -159,7 +161,7 @@
                                           :self (str "storage/" (:pubkey-hex id) "/" fname)
                                           :other (str "storage/" (:pubkey-hex other-id) "/" fname)
                                           :plans (str "plans/" fname))
-                                   prep (light-core/prepare-artifact-put
+                                   prep (hub-dispatch/prepare-artifact-put
                                          st0
                                          {"cmd" "artifact-put"
                                           "subnet_id" "devnet.bitecho.org"
@@ -167,7 +169,7 @@
                                           "text" "plaintext-payload"}
                                          (:privkey-bytes id)
                                          "devnet.bitecho.org")
-                                   out (light-core/commit-artifact-put-outcome
+                                   out (hub-storage/commit-artifact-put-outcome
                                         st0
                                         (:publish-intent prep)
                                         {:ok? false
@@ -194,7 +196,7 @@
 (deftest prop-artifact-get-cid-path-mutual-exclusion-test
   (testing "Prism 5/5 DX: combining non-blank --cid and --path fails closed across core, cache, and planner; runtime routes get --cid to artifact-get"
     (let [id (make-id "d89-cid-path-conflict")
-          st0 (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
+          st0 (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
           cid-gen (gen/fmap (fn [c] (apply str (repeat 64 c)))
                             (gen/elements ["a" "b" "c" "d" "e" "f" "1" "2" "9"]))
           res (tc/quick-check
@@ -207,9 +209,9 @@
                                        "path" path
                                        "cid" cid
                                        "sync" sync?}
-                                   hres (light-core/handle-command st0 cm (:privkey-bytes id))
+                                   hres (hub-dispatch/handle-command st0 cm (:privkey-bytes id))
                                    resp (:response hres)
-                                   plan (light-core/plan-pointer-readthrough st0 "artifact-get" cm)
+                                   plan (hub-storage/plan-pointer-readthrough st0 "artifact-get" cm)
                                    rt-cid-verb (light-rt/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
                                (and (= "artifact-get" rt-cid-verb)
                                     (true? (cache/conflicting-artifact-targets? cm))
@@ -228,14 +230,14 @@
 (deftest get-bare-domain-unsupported-flag-test
   (testing "Prism 5/5 DX: bare `get --domain ...` without --name/--nickname fails closed with unsupported-cli-flag rather than dumping status"
     (let [id (make-id "d89-get-bare-domain")
-          st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st0 (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           cm-tok (cli/build-cmd-map "get" ["--domain" "bitecho.org"])
           parsed-map (cli/parse-cli-command {"cmd" "get" "domain" "bitecho.org"})
           cm-map (:cmd-map parsed-map)
           ok-dir (cli/build-cmd-map "get" ["--nickname" "nexus" "--domain" "bitecho.org"])
           ok-name (cli/build-cmd-map "get" ["--name" "bitecho.org/nexus"])
-          res-tok (light-core/handle-command st0 cm-tok (:privkey-bytes id))
-          res-map (light-core/handle-command st0 cm-map (:privkey-bytes id))]
+          res-tok (hub-dispatch/handle-command st0 cm-tok (:privkey-bytes id))
+          res-map (hub-dispatch/handle-command st0 cm-map (:privkey-bytes id))]
       (is (= "unsupported-cli-flag" (get cm-tok "cmd")))
       (is (= "unsupported-cli-flag" (get cm-map "cmd")))
       (is (= "directory-lookup" (get ok-dir "cmd")))

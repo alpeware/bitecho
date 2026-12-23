@@ -16,9 +16,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -43,7 +44,7 @@
 (defn- make-light-state
   [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
                             :or {balance 100000 epoch 50 network-uri "devnet.bitecho.org"}}]]
-  (-> (light-core/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id network-uri})
+  (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id network-uri})
       (assoc :epoch epoch
              :network-uri network-uri
              :account {:balance balance
@@ -56,7 +57,7 @@
   (prop/for-all [net-needed (gen/choose 0 500000)
                  slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
                  max-spend (gen/choose 100 50000)]
-                (let [g-leg (light-core/gross-up-vault-dac-draw net-needed)
+                (let [g-leg (hub-econ/gross-up-vault-dac-draw net-needed)
                       g-hub (hub-econ/gross-up-vault-dac-draw net-needed)
                       take-g (if (pos? g-hub) (escrow/calculate-escrow-settlement-take g-hub) 0)
                       prev-g (dec g-hub)
@@ -69,9 +70,9 @@
                                 :expires-epoch 200
                                 :max-spend-per-epoch max-spend
                                 :scopes ["transfer" "lock-intent"]}
-                      dac-leg (light-core/create-dac (:privkey anchor) dac-opts)
+                      dac-leg (hub-econ/create-dac (:privkey anchor) dac-opts)
                       dac-hub (hub-econ/create-dac (:privkey anchor) dac-opts)
-                      v-leg (light-core/verify-dac dac-leg {:expected-agent-pubkey (:pubkey-hex agent)
+                      v-leg (hub-econ/verify-dac dac-leg {:expected-agent-pubkey (:pubkey-hex agent)
                                                             :current-epoch 50
                                                             :required-scope "transfer"})
                       v-hub (hub-econ/verify-dac dac-hub {:expected-agent-pubkey (:pubkey-hex agent)
@@ -161,11 +162,11 @@
   (testing "exec-vault-status, exec-escrows, and exec-spend-dac-list match legacy shims bit-for-bit"
     (let [alice (make-test-identity "s6-5b-read-a")
           st0 (make-light-state alice)
-          vs-leg (light-core/handle-command st0 {"cmd" "vault-status"} (:privkey alice))
+          vs-leg (hub-dispatch/handle-command st0 {"cmd" "vault-status"} (:privkey alice))
           vs-hub (hub-econ/exec-vault-status st0 {"cmd" "vault-status"})
-          es-leg (light-core/handle-command st0 {"cmd" "escrows"} (:privkey alice))
+          es-leg (hub-dispatch/handle-command st0 {"cmd" "escrows"} (:privkey alice))
           es-hub (hub-econ/exec-escrows st0 {"cmd" "escrows"})
-          sd-leg (light-core/handle-command st0 {"cmd" "spend-dac-list"} (:privkey alice))
+          sd-leg (hub-dispatch/handle-command st0 {"cmd" "spend-dac-list"} (:privkey alice))
           sd-hub (hub-econ/exec-spend-dac-list st0 {"cmd" "spend-dac-list"})]
       (is (= (:response vs-leg) (:response vs-hub)))
       (is (= (:response es-leg) (:response es-hub)))

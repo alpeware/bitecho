@@ -8,7 +8,8 @@
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -68,18 +69,18 @@
                  extra-sub gen-subnet]
                 (let [kp (crypto/generate-keypair "v02322-subnet-override-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-                      st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex}
+                      st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                                            {:subnet-id persisted-sub})
                               (assoc :petnames {"nexus" "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
                                      :sessions {"sess-1" {:state "open" :peer-pubkey "aa"}}))
                       actual-persisted (:subnet-id st0)
-                      res (light-core/reconcile-startup-subnet-id st0 explicit-sub [extra-sub])
+                      res (hub-dispatch/reconcile-startup-subnet-id st0 explicit-sub [extra-sub])
                       st1 (:state res)
                       trimmed (when (and (string? explicit-sub) (not (str/blank? explicit-sub)))
                                 (str/trim explicit-sub))
                       explicit-global? (= "global" trimmed)
                       override? (and (some? trimmed) (not explicit-global?) (not= trimmed actual-persisted))
-                      status-res (light-core/handle-command st1 {"cmd" "status"} (:private kp))
+                      status-res (hub-dispatch/handle-command st1 {"cmd" "status"} (:private kp))
                       resp (:response status-res)]
                   (if explicit-global?
                     (and (false? (:ok? res))
@@ -128,7 +129,7 @@
                                 :primary primary-sub
                                 :subscribed subscribed-sub
                                 :unsubscribed unsubscribed-sub)
-                      bob-st (-> (light-core/init-light-state {:pubkey-hex bob-pub}
+                      bob-st (-> (hub-pers/init-light-state {:pubkey-hex bob-pub}
                                                               {:subnet-id primary-sub})
                                  (assoc :subscribed-subnets #{primary-sub subscribed-sub}))
                       wire-env (if directed?
@@ -148,7 +149,7 @@
                                           :msg-id "bcast-test-1"
                                           :subnet-id env-sub
                                           :text "hello"}})
-                      res (light-core/handle-wire-payload bob-st wire-env (:private bob-kp))
+                      res (hub-dispatch/handle-wire-payload bob-st wire-env (:private bob-kp))
                       dropped-mismatch? (= "subnet-mismatch" (get-in res [:response "error"]))]
                   (if (= target-case :unsubscribed)
                     (and dropped-mismatch?

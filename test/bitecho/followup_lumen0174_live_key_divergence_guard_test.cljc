@@ -14,7 +14,10 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [clojure.test.check.generators :as gen]
@@ -114,14 +117,14 @@
                       :current-key-epoch 2
                       :last-bundle-cid "63865c6302b59dc865cb14dbe62abe25c83a5459aa8c5d918ceeda02361dd543"
                       :keys {2 {:epoch-master-key ep-key :key-epoch 2}}})
-        st-rot-enc (-> (light-core/init-light-state {:pubkey ed-hex
+        st-rot-enc (-> (hub-pers/init-light-state {:pubkey ed-hex
                                                      :principal-id (:principal-id k1)
                                                      :sig-alg :mldsa65}
                                                     {:subnet-id sub :epoch 10 :require-pqc? false})
                        (assoc :keybox-keyring kr)
                        (assoc-in [:account :balance] 5000)
                        (assoc-in [:account :spendable] 5000))
-        st-rot-clear (-> (light-core/init-light-state {:pubkey ed-hex
+        st-rot-clear (-> (hub-pers/init-light-state {:pubkey ed-hex
                                                        :principal-id (:principal-id k1)
                                                        :sig-alg :mldsa65}
                                                       {:subnet-id "global" :epoch 10 :require-pqc? false})
@@ -130,15 +133,15 @@
         pqc-opts {:mldsa65-pk-hex (get-in k1 [:live :mldsa65-pk-hex])
                   :mldsa65-privkey-bytes (get-in k1 [:live :mldsa65-privkey-bytes])}]
     (testing "Rotated echp1 prepare-broadcast and handle-command reject nil PQC opts on encrypted subnet even when :require-pqc? false (no Ed25519 downgrade, zero burn deducted)"
-      (let [prep-fail (light-core/prepare-broadcast st-rot-enc
+      (let [prep-fail (hub-msg/prepare-broadcast st-rot-enc
                                                     {"subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
                                                     ed-priv
                                                     nil)
-            cmd-fail (light-core/handle-command st-rot-enc
+            cmd-fail (hub-dispatch/handle-command st-rot-enc
                                                 {"cmd" "broadcast" "subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
                                                 ed-priv
                                                 nil)
-            ed-downgrade (light-core/prepare-broadcast st-rot-enc
+            ed-downgrade (hub-msg/prepare-broadcast st-rot-enc
                                                        {"subnet_id" sub "text" "downgrade" "burn" 100 "now_ms" 1797567000000}
                                                        ed-priv
                                                        (assoc pqc-opts :sig-alg :ed25519))]
@@ -150,7 +153,7 @@
           (is (= 1 (get-in res [:state :diagnostics :broadcast-missing-mldsa65-keypair]))))))
 
     (testing "Rotated echp1 also refuses cleartext Ed25519 fallback when ML-DSA-65 credentials are nil"
-      (let [clear-fail (light-core/prepare-broadcast st-rot-clear
+      (let [clear-fail (hub-msg/prepare-broadcast st-rot-clear
                                                      {"subnet_id" "global" "text" "no-clear-downgrade" "burn" 100 "now_ms" 1797567000000}
                                                      ed-priv
                                                      nil)]
@@ -160,12 +163,12 @@
         (is (= 5000 (get-in clear-fail [:state :account :spendable])))))
 
     (testing "Rotated echp1 with valid ML-DSA-65 credentials seals Hybrid Ed25519+ML-DSA-65 cleanly"
-      (let [ok-prep (light-core/prepare-broadcast st-rot-enc
+      (let [ok-prep (hub-msg/prepare-broadcast st-rot-enc
                                                   {"subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
                                                   ed-priv
                                                   pqc-opts)
             wire-env (first (:net-envelopes ok-prep))
-            inner (when wire-env (light-core/unwrap-wire-message wire-env))]
+            inner (when wire-env (hub-wire/unwrap-wire-message wire-env))]
         (is (true? (:ok? ok-prep)))
         (is (= :p2p-encrypted-broadcast (:bitecho/type inner)))
         (is (= :hybrid-ed25519-mldsa65 (:sig-alg inner)))))))
@@ -242,7 +245,7 @@
            (is (zero? (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence] 0)))))
 
        (testing "broadcast-message on divergent rotated echp1 node with unlocked Ed25519 keypair fails closed without Ed25519 downgrade"
-         (let [st0 (assoc (light-core/init-light-state {:pubkey ed-spki-hex
+         (let [st0 (assoc (hub-pers/init-light-state {:pubkey ed-spki-hex
                                                         :principal-id prf-pid
                                                         :sig-alg :mldsa65}
                                                        {:subnet-id "devnet.bitecho.org" :require-pqc? false})
@@ -270,7 +273,7 @@
                   ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
                   prf-out (crypto/sha256 (fressian/utf8->bytes "lumen0174|cljs-v1-prf"))
                   prf-pid (:principal-id (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out}))
-                  st0 (assoc (light-core/init-light-state {:pubkey ed-spki-hex
+                  st0 (assoc (hub-pers/init-light-state {:pubkey ed-spki-hex
                                                            :principal-id prf-pid
                                                            :sig-alg :mldsa65}
                                                           {:subnet-id "devnet.bitecho.org" :require-pqc? false})

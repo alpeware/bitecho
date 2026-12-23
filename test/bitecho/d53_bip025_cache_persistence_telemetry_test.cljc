@@ -16,8 +16,9 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.browser :as browser]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
@@ -277,13 +278,13 @@
                                     :capability-blobs blobs-map
                                     :blob-index {:stale true}
                                     :governance {:blobs blobs-map :pointers {"g/1" {:pointer/path "g/1"}}}}
-                      ex1 (light-core/extract-legacy-inline-blobs legacy-state)
+                      ex1 (hub-pers/extract-legacy-inline-blobs legacy-state)
                       compacted (:compacted-state ex1)
                       ;; Second run on compacted state must be idempotent no-op
-                      ex2 (light-core/extract-legacy-inline-blobs compacted)
+                      ex2 (hub-pers/extract-legacy-inline-blobs compacted)
                       ;; encode-light-state must strip residual inline blobs & :blob-index
-                      encoded-legacy (light-core/encode-light-state legacy-state)
-                      decoded-legacy (light-core/decode-light-state encoded-legacy)
+                      encoded-legacy (hub-pers/encode-light-state legacy-state)
+                      decoded-legacy (hub-pers/decode-light-state encoded-legacy)
                       ;; BIP-022 backup boundary (L1): zero blobs, zero cache index
                       backup-payload (backup/extract-backup-payload legacy-state {:node-role :light :seq 1 :now-ms 1000})]
                   (and (true? (:had-inline-blobs? ex1))
@@ -975,14 +976,14 @@
 
 (deftest test-f3-ctl-latency-recording-and-live-status-telemetry
   (testing "record-ctl-latency! records :ctl-ms, fires :ctl-latency-high, and render-status surfaces live metrics"
-    (let [st-atom (atom (light-core/init-light-state {:pubkey-hex "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"} {}))
+    (let [st-atom (atom (hub-pers/init-light-state {:pubkey-hex "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"} {}))
           effs-ok #?(:clj (shell-light/record-ctl-latency! 15 st-atom)
                      :cljs (node-main/record-ctl-latency! 15 st-atom))
           effs-hi #?(:clj (shell-light/record-ctl-latency! 850 st-atom)
                      :cljs (node-main/record-ctl-latency! 850 st-atom))
           rctx #?(:clj (shell-light/build-light-runtime-ctx)
                   :cljs (node-main/build-light-runtime-ctx))
-          status-res (light-core/handle-command (assoc @st-atom :runtime-ctx rctx) {"cmd" "status"} nil)
+          status-res (hub-dispatch/handle-command (assoc @st-atom :runtime-ctx rctx) {"cmd" "status"} nil)
           resp (:response status-res)
           lat (get resp "latency")
           ctl-lat (get lat "ctl_latency_ms")]
@@ -1161,7 +1162,7 @@
     (let [kp (crypto/generate-keypair)
           pk-hex (fressian/bytes->hex (:public-key kp))
           priv (:private-key kp)
-          init-st {:light-state (light-core/init-light-state {:pubkey-hex pk-hex} {})}
+          init-st {:light-state (hub-pers/init-light-state {:pubkey-hex pk-hex} {})}
           put-res (browser/exec-browser-cli init-st {"cmd" "artifact-put" "path" "docs/hello.txt" "text" "hello-bip025-f7-browser"} priv)
           cid (get-in put-res [:response "cid"])
           node-atom (atom (:state put-res))]
@@ -1193,8 +1194,8 @@
              priv (:private-key kp)]
          (try
            (swap! shell-light/jvm-light-runtime-atom update :telemetry assoc :cache-index (cache/init-cache-index) :diagnostics {})
-           (let [st0 (light-core/init-light-state {:pubkey-hex pk-hex} {})
-                 put-res (light-core/handle-command st0 {"cmd" "artifact-put" "path" "docs/hello.txt" "text" "hello-bip025-f7-jvm"} priv)
+           (let [st0 (hub-pers/init-light-state {:pubkey-hex pk-hex} {})
+                 put-res (hub-dispatch/handle-command st0 {"cmd" "artifact-put" "path" "docs/hello.txt" "text" "hello-bip025-f7-jvm"} priv)
                  cid (get-in put-res [:response "cid"])
                  st-atom (atom (:state put-res))]
              (is (true? (get-in put-res [:response "ok"])))
@@ -1204,7 +1205,7 @@
              (is (nil? (get-in @st-atom [:artifact-blobs cid])) "Live :artifact-blobs pruned after spill")
              (let [get-cmd {"cmd" "artifact-get" "cid" cid}
                    st-for-read (shell-light/maybe-hydrate-state-for-read! (.getAbsolutePath tmp-dir) st-atom "artifact-get" get-cmd)
-                   get-res (light-core/handle-command st-for-read get-cmd priv)]
+                   get-res (hub-dispatch/handle-command st-for-read get-cmd priv)]
                (is (true? (get-in get-res [:response "ok"])))
                (is (= "hello-bip025-f7-jvm" (get-in get-res [:response "text"])))
                (is (= 2 (get-in @shell-light/jvm-light-runtime-atom [:telemetry :cache-index :entries cid :freq]))
@@ -1227,8 +1228,8 @@
              priv (:private-key kp)]
          (try
            (swap! node-main/light-runtime-telemetry-atom assoc :cache-index (cache/init-cache-index) :diagnostics {})
-           (let [st0 (light-core/init-light-state {:pubkey-hex pk-hex} {})
-                 put-res (light-core/handle-command st0 {"cmd" "artifact-put" "path" "docs/hello.txt" "text" "hello-bip025-f7-node"} priv)
+           (let [st0 (hub-pers/init-light-state {:pubkey-hex pk-hex} {})
+                 put-res (hub-dispatch/handle-command st0 {"cmd" "artifact-put" "path" "docs/hello.txt" "text" "hello-bip025-f7-node"} priv)
                  cid (get-in put-res [:response "cid"])
                  st-spilled (node-main/execute-cache-effects-sync! state-file (:state put-res) (:cache-effects put-res))
                  st-atom (atom st-spilled)]
@@ -1238,7 +1239,7 @@
              (is (nil? (get-in @st-atom [:artifact-blobs cid])) "Live :artifact-blobs pruned after spill")
              (let [get-cmd {"cmd" "artifact-get" "cid" cid}
                    st-for-read (node-main/maybe-hydrate-state-for-read! state-file @st-atom "artifact-get" get-cmd {:sync? true :state-atom st-atom})
-                   get-res (light-core/handle-command st-for-read get-cmd priv)]
+                   get-res (hub-dispatch/handle-command st-for-read get-cmd priv)]
                (is (true? (get-in get-res [:response "ok"])))
                (is (= "hello-bip025-f7-node" (get-in get-res [:response "text"])))
                (is (= 2 (get-in @node-main/light-runtime-telemetry-atom [:cache-index :entries cid :freq]))

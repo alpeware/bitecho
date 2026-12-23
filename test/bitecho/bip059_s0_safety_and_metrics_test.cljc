@@ -10,8 +10,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
@@ -434,7 +434,7 @@
                :peer-rpc-pending {"req-old" {:session-id "s1" :peer "aa" :op :status-summary :ts-ms 1000 :timeout-ms 5000 :deadline-ms 6000 :generation 2}
                                   "req-fresh" {:session-id "s1" :peer "aa" :op :status-summary :ts-ms 5000 :timeout-ms 5000 :deadline-ms 10000 :generation 2}}
                :diagnostics {}}
-          {:keys [state events expired-ids]} (light-core/sweep-expired-peer-rpc-pending st0 7000)]
+          {:keys [state events expired-ids]} (hub-dispatch/sweep-expired-peer-rpc-pending st0 7000)]
       (is (= ["req-old"] expired-ids))
       (is (not (contains? (:peer-rpc-pending state) "req-old")))
       (is (contains? (:peer-rpc-pending state) "req-fresh"))
@@ -446,8 +446,8 @@
                :peer-rpc-pending {"req-s1" {:session-id "s1" :peer "aa" :op :status-summary :ts-ms 1000 :timeout-ms 5000 :deadline-ms 6000 :generation 1 :session-generation 1}
                                   "req-s2" {:session-id "s2" :peer "bb" :op :status-summary :ts-ms 1000 :timeout-ms 5000 :deadline-ms 6000 :generation 1 :session-generation 1}}
                :diagnostics {}}
-          st-s1-closed (light-core/bump-peer-rpc-generation st0 "s1")
-          st-global (light-core/bump-peer-rpc-generation st-s1-closed)]
+          st-s1-closed (hub-dispatch/bump-peer-rpc-generation st0 "s1")
+          st-global (hub-dispatch/bump-peer-rpc-generation st-s1-closed)]
       (is (= 2 (get-in st-s1-closed [:peer-rpc-session-generation "s1"])))
       (is (= 1 (get-in st-s1-closed [:peer-rpc-session-generation "s2"])))
       (is (not (contains? (:peer-rpc-pending st-s1-closed) "req-s1")))

@@ -17,8 +17,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            #?(:clj [bitecho.hub.economy :as hub-econ])
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.transport.rpc :as rpc]
@@ -67,7 +70,7 @@
      (testing "#20: dac-attach parses inline JSON anchor DACs and rejects spend-dac schema with explicit error"
        (let [anchor (gen-kp)
              agent (gen-kp)
-             anchor-dac (light-core/create-dac (:privkey-bytes anchor)
+             anchor-dac (hub-econ/create-dac (:privkey-bytes anchor)
                                                {:anchor-pubkey (:pubkey-hex anchor)
                                                 :agent-pubkey (:pubkey-hex agent)
                                                 :issued-epoch 5
@@ -83,15 +86,15 @@
                         "max_spend_per_epoch" (:max-spend-per-epoch anchor-dac)
                         "scopes" (:scopes anchor-dac)
                         "signature" (:signature anchor-dac)})
-             st0 (light-core/init-light-state {:pubkey (:pubkey-hex agent)} {:epoch 10})
-             res-ok (light-core/handle-command st0 {"cmd" "dac-attach" "dac" json-dac} (:privkey-bytes agent))
+             st0 (hub-pers/init-light-state {:pubkey (:pubkey-hex agent)} {:epoch 10})
+             res-ok (hub-dispatch/handle-command st0 {"cmd" "dac-attach" "dac" json-dac} (:privkey-bytes agent))
              ;; 3-DAC-schema separation: passing a bitecho-spend-dac-v1 to dac-attach MUST fail closed
              sdac (spend-dac/issue-spend-dac (:pubkey-hex anchor) (:privkey-bytes anchor)
                                              {:dac-id "sd-wrong-schema" :holder (:pubkey-hex agent) :cap 500 :issued-epoch 5 :expiry-epoch 100})
-             res-wrong (light-core/handle-command st0 {"cmd" "dac-attach" "dac" sdac} (:privkey-bytes agent))
-             res-bad (light-core/handle-command st0 {"cmd" "dac-attach" "dac" "{not-valid-json"} (:privkey-bytes agent))
+             res-wrong (hub-dispatch/handle-command st0 {"cmd" "dac-attach" "dac" sdac} (:privkey-bytes agent))
+             res-bad (hub-dispatch/handle-command st0 {"cmd" "dac-attach" "dac" "{not-valid-json"} (:privkey-bytes agent))
              ;; Lumen M1: exec-dac-revoke parses inline JSON/EDN string revocation payloads
-             rev-map (light-core/create-dac-revocation (:privkey-bytes anchor)
+             rev-map (hub-econ/create-dac-revocation (:privkey-bytes anchor)
                                                        {:anchor-pubkey (:pubkey-hex anchor)
                                                         :agent-pubkey (:pubkey-hex agent)
                                                         :dac-id (:dac-id anchor-dac)
@@ -102,7 +105,7 @@
                         "agent_pubkey" (:agent-pubkey rev-map)
                         "revoked_epoch" (:revoked-epoch rev-map)
                         "signature" (:signature rev-map)})
-             res-rev-ok (light-core/handle-command (:state res-ok) {"cmd" "dac-revoke" "revocation" rev-json} (:privkey-bytes agent))
+             res-rev-ok (hub-dispatch/handle-command (:state res-ok) {"cmd" "dac-revoke" "revocation" rev-json} (:privkey-bytes agent))
              ;; Axiom L3: real temp-file --dac-file / --revocation-file roundtrip through enrich-artifact-cmd-map
              tmp-dac (java.io.File/createTempFile "bip038-dac" ".json")
              tmp-rev (java.io.File/createTempFile "bip038-rev" ".json")]
@@ -110,9 +113,9 @@
            (spit tmp-dac json-dac)
            (spit tmp-rev rev-json)
            (let [enriched-att (#'jvm-ln/enrich-artifact-cmd-map "dac-attach" {"cmd" "dac-attach" "dac_file" (.getAbsolutePath tmp-dac)})
-                 res-file-att (light-core/handle-command st0 enriched-att (:privkey-bytes agent))
+                 res-file-att (hub-dispatch/handle-command st0 enriched-att (:privkey-bytes agent))
                  enriched-rev (#'jvm-ln/enrich-artifact-cmd-map "dac-revoke" {"cmd" "dac-revoke" "revocation_file" (.getAbsolutePath tmp-rev)})
-                 res-file-rev (light-core/handle-command (:state res-file-att) enriched-rev (:privkey-bytes agent))]
+                 res-file-rev (hub-dispatch/handle-command (:state res-file-att) enriched-rev (:privkey-bytes agent))]
              (is (true? (get-in res-file-att [:response "ok"])) (pr-str (:response res-file-att)))
              (is (true? (get-in res-file-rev [:response "ok"])) (pr-str (:response res-file-rev)))
              (is (nil? (:dac (:state res-file-rev)))))
@@ -135,11 +138,11 @@
   (testing "without --vault-id, exec-spend-dac-* explicitly reports mode=local-only and emits 0 envelopes"
     (let [issuer (gen-kp)
           holder (gen-kp)
-          st0 (light-core/init-light-state {:pubkey (:pubkey-hex issuer)} {:epoch 10})
-          r-iss (light-core/handle-command st0
+          st0 (hub-pers/init-light-state {:pubkey (:pubkey-hex issuer)} {:epoch 10})
+          r-iss (hub-dispatch/handle-command st0
                                            {"cmd" "spend-dac-issue" "dac_id" "sd-loc-1" "holder" (:pubkey-hex holder) "cap" 500}
                                            (:privkey-bytes issuer))
-          r-rev (light-core/handle-command (:state r-iss)
+          r-rev (hub-dispatch/handle-command (:state r-iss)
                                            {"cmd" "spend-dac-revoke" "dac_id" "sd-loc-1"}
                                            (:privkey-bytes issuer))]
       (is (true? (get-in r-iss [:response "ok"])))
@@ -156,8 +159,8 @@
           holder (gen-kp)
           recv (gen-kp)
           vid "vault-faucet-1"
-          st-root (light-core/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
-          st-holder (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
+          st-root (hub-pers/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
+          st-holder (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
           ;; Build a real active custody vault in vault.cljc state matching st-root's network-uri
           v-st0 {:network-uri (str (or (:network-uri st-root) ""))
                  :network-genesis-cid (str (or (:network-genesis-cid st-root) ""))
@@ -169,7 +172,7 @@
                  :vault-spend-dacs {}
                  :ledger {}}
           ;; 1. Issue vault-spend-dac
-          r-iss (light-core/handle-command st-root
+          r-iss (hub-dispatch/handle-command st-root
                                            {"cmd" "spend-dac-issue"
                                             "dac_id" "vdac-1"
                                             "vault_id" vid
@@ -181,7 +184,7 @@
           iss-inner (core-mesh/unwrap-authenticated-agent-event iss-env)
           v-after-iss (vault/issue-vault-spend-dac v-st0 iss-inner)
           ;; 2. Holder spends via vault-spend-dac
-          r-spd (light-core/handle-command st-holder
+          r-spd (hub-dispatch/handle-command st-holder
                                            {"cmd" "spend-dac-spend"
                                             "dac_id" "vdac-1"
                                             "vault_id" vid
@@ -192,7 +195,7 @@
           spd-inner (core-mesh/unwrap-authenticated-agent-event spd-env)
           v-after-spd (vault/spend-via-vault-dac (:state v-after-iss) spd-inner)
           ;; 3. Root revokes vault-spend-dac
-          r-rev (light-core/handle-command st-root
+          r-rev (hub-dispatch/handle-command st-root
                                            {"cmd" "spend-dac-revoke"
                                             "dac_id" "vdac-1"
                                             "vault_id" vid}
@@ -234,8 +237,8 @@
         (is (true? (get-in sm3 [:vault-spend-dacs "vdac-1" :revoked?]))))
       ;; Lumen H3 + L1 + L2: [:bootstrap :network-uri] fallback + auto-incrementing default nonce avoids receipt-id collisions
       (let [st-bs (assoc st-holder :network-uri nil :bootstrap {:network-uri "devnet.bitecho.org"})
-            r-s1 (light-core/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder))
-            r-s2 (light-core/handle-command (:state r-s1) {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder))
+            r-s1 (hub-dispatch/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder))
+            r-s2 (hub-dispatch/handle-command (:state r-s1) {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder))
             id1 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s1))))
             id2 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s2))))]
         (is (not= id1 id2))))))
@@ -342,7 +345,7 @@
       (is (= "v-gate3" (get cli-res "vault_id")))
       (is (= 10000 (get cli-res "amount"))))
     (let [owner (gen-kp)
-          st0 (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+          st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                {:epoch 100
                                                 :network-uri "devnet.bitecho.org"
                                                 :network-genesis-cid "gen-gate3"})
@@ -350,7 +353,7 @@
                          :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}
                          :network-uri "devnet.bitecho.org"
                          :network-genesis-cid "gen-gate3"))
-          hres (light-core/handle-command st0 {"cmd" "vault-create"
+          hres (hub-dispatch/handle-command st0 {"cmd" "vault-create"
                                                "vault_id" "v-gate3"
                                                "amount" 10000}
                                           (:privkey-bytes owner))
@@ -403,7 +406,7 @@
                   :vault-spend-dacs {"vdac-sync-1" vdac}}
           ;; 0-DAC snapshot stays backwards-compatible (no |vdacs: suffix)
           snap-empty (core-mesh/build-validator-chain-state-snapshot (assoc val-st :vault-spend-dacs {}) val-id-1 (:pubkey-hex holder) "n0")
-          _ (is (not (str/includes? (light-core/canonical-chain-state-snapshot-str snap-empty) "|vdacs:")))
+          _ (is (not (str/includes? (hub-sync/canonical-chain-state-snapshot-str snap-empty) "|vdacs:")))
           ;; Signed snapshots from 2 validators carrying :vault-spend-dacs
           snap1 (core-mesh/build-validator-chain-state-snapshot val-st val-id-1 (:pubkey-hex holder) "n1")
           snap2 (core-mesh/build-validator-chain-state-snapshot (assoc val-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n1")
@@ -411,14 +414,14 @@
                 :expected-pubkey (:pubkey-hex holder)
                 :expected-nonce "n1"
                 :quorum-size 2}
-          v1 (light-core/verify-chain-state-snapshot snap1 opts)
+          v1 (hub-sync/verify-chain-state-snapshot snap1 opts)
           ;; Tampering with :vault-spend-dacs after signing MUST fail signature verification
           tampered (assoc-in snap1 [:vault-spend-dacs 0 :max-per-epoch-bps] 9999)
-          v-tampered (light-core/verify-chain-state-snapshot tampered opts)
-          q-res (light-core/verify-chain-state-quorum [snap1 snap2] opts)
-          holder-st0 (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {})
-          holder-st1 (light-core/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
-          list-res (:response (light-core/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
+          v-tampered (hub-sync/verify-chain-state-snapshot tampered opts)
+          q-res (hub-sync/verify-chain-state-quorum [snap1 snap2] opts)
+          holder-st0 (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {})
+          holder-st1 (hub-sync/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
+          list-res (:response (hub-dispatch/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
       (is (true? (:ok? v1)) (pr-str v1))
       (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
       (is (false? (:ok? v-tampered)))
@@ -432,9 +435,9 @@
                        (assoc :last-executed-finalized-epoch 43))
             snap1-r (core-mesh/build-validator-chain-state-snapshot rev-st val-id-1 (:pubkey-hex holder) "n2")
             snap2-r (core-mesh/build-validator-chain-state-snapshot (assoc rev-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n2")
-            q-rev (light-core/verify-chain-state-quorum [snap1-r snap2-r] (assoc opts :expected-nonce "n2"))
-            holder-st2 (light-core/apply-verified-chain-state-snapshot holder-st1 (:snapshot q-rev))
-            list-rev (:response (light-core/handle-command holder-st2 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
+            q-rev (hub-sync/verify-chain-state-quorum [snap1-r snap2-r] (assoc opts :expected-nonce "n2"))
+            holder-st2 (hub-sync/apply-verified-chain-state-snapshot holder-st1 (:snapshot q-rev))
+            list-rev (:response (hub-dispatch/handle-command holder-st2 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
         (is (true? (:ok? q-rev)))
         (is (true? (get-in list-rev ["vault_spend_dacs" 0 "revoked"])))))))
 
@@ -449,10 +452,10 @@
           v2p (basalt/bytes->hex (:public v2))
           fake-rng #?(:clj (java.util.Random. 42) :cljs #js {:nextInt (fn [] 1)})
           fake-pub-bytes (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")
-          owner-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+          owner-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                     {:subnet-id "devnet.bitecho.org"})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
-          holder-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex holder)}
+          holder-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)}
                                                      {:subnet-id "devnet.bitecho.org"})
                         (assoc :account {:balance 0 :spendable 0 :seq 0 :deps [] :finalized-epoch 100}))
           sm0 (-> (sm/init-state [v1p v2p] v1p
@@ -464,7 +467,7 @@
                                         :peers-map {v1p (:public v1) v2p (:public v2)}))
                   (assoc :epoch 101))
           ;; 1. :vault-create with injected :rng and :sender-pubkey-bytes
-          c-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-fres" "amount" 10000} (:privkey-bytes owner)))))
+          c-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-fres" "amount" 10000} (:privkey-bytes owner)))))
           r-c (sm/handle-event sm0 (assoc c-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-c (:state r-c)
           c-rcpt (first (:pending-receipts sm-c))
@@ -476,7 +479,7 @@
           bh-c (streamlet/hash-block blk-c)
           sm-after-c (-> sm-c (assoc-in [:blocks bh-c] blk-c) (assoc :latest-finalized-block-hash bh-c :finalized-blocks #{bh-c}) sm/execute-finalized-blocks)
           ;; 2. :vault-spend-dac-issue with injected :rng
-          i-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-fres" "vault_id" "v-fres" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
+          i-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-fres" "vault_id" "v-fres" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
           r-i (sm/handle-event sm-after-c (assoc i-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-i (:state r-i)
           i-rcpt (first (:pending-receipts sm-i))
@@ -487,7 +490,7 @@
           bh-i (streamlet/hash-block blk-i)
           sm-after-i (-> sm-i (assoc :epoch 102) (assoc-in [:blocks bh-i] blk-i) (assoc :latest-finalized-block-hash bh-i :finalized-blocks #{bh-c bh-i}) sm/execute-finalized-blocks)
           ;; 3. :vault-spend-dac-spend with injected :rng
-          s-env (:event (first (:net-envelopes (light-core/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-fres" "vault_id" "v-fres" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
+          s-env (:event (first (:net-envelopes (hub-dispatch/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-fres" "vault_id" "v-fres" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
           r-s (sm/handle-event sm-after-i (assoc s-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-s (:state r-s)
           s-rcpt (first (:pending-receipts sm-s))
@@ -498,7 +501,7 @@
           bh-s (streamlet/hash-block blk-s)
           sm-after-s (-> sm-s (assoc :epoch 103) (assoc-in [:blocks bh-s] blk-s) (assoc :latest-finalized-block-hash bh-s :finalized-blocks #{bh-c bh-i bh-s}) sm/execute-finalized-blocks)
           ;; 4. :vault-spend-dac-revoke with injected :rng
-          v-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-fres" "vault_id" "v-fres"} (:privkey-bytes owner)))))
+          v-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-fres" "vault_id" "v-fres"} (:privkey-bytes owner)))))
           r-v (sm/handle-event sm-after-s (assoc v-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-v (:state r-v)
           v-rcpt (first (:pending-receipts sm-v))
@@ -517,10 +520,10 @@
     (let [owner (gen-kp)
           holder (gen-kp)
           recip (gen-kp)
-          owner-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+          owner-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                     {:subnet-id "devnet.bitecho.org"})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
-          holder-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex holder)}
+          holder-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)}
                                                      {:subnet-id "devnet.bitecho.org"})
                         (assoc :account {:balance 0 :spendable 0 :seq 0 :deps [] :finalized-epoch 100}))
           ;; Persisted ns1..ns3 state: :network-uri nil, :config {:network :devnet}
@@ -529,13 +532,13 @@
                  :ledger {(:pubkey-hex owner) {:balance 50000 :seq 0 :deps []}}
                  :vaults {}
                  :vault-spend-dacs {}}
-          c-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-ns1" "amount" 10000} (:privkey-bytes owner)))))
+          c-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-ns1" "amount" 10000} (:privkey-bytes owner)))))
           r-c (vault/create-vault v-st0 c-env)
-          i-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-ns1" "vault_id" "v-ns1" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
+          i-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-ns1" "vault_id" "v-ns1" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
           r-i (when (:ok? r-c) (vault/issue-vault-spend-dac (:state r-c) i-env))
-          s-env (:event (first (:net-envelopes (light-core/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-ns1" "vault_id" "v-ns1" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
+          s-env (:event (first (:net-envelopes (hub-dispatch/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-ns1" "vault_id" "v-ns1" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
           r-s (when (:ok? r-i) (vault/spend-via-vault-dac (:state r-i) s-env))
-          v-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-ns1" "vault_id" "v-ns1"} (:privkey-bytes owner)))))
+          v-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-ns1" "vault_id" "v-ns1"} (:privkey-bytes owner)))))
           r-v (when (:ok? r-s) (vault/revoke-vault-spend-dac (:state r-s) v-env))]
       (is (true? (:ok? r-c)) (pr-str (dissoc r-c :state)))
       (is (true? (:ok? r-i)) (pr-str (dissoc r-i :state)))
@@ -545,10 +548,10 @@
 (deftest bip038-gate3-sm-passes-state-network-uri-on-legacy-snapshot-test
   (testing "Gate 3 live bugfix (Axiom L4): sm/handle-event aligns vault.cljc with state-network-uri ('devnet.bitecho.org') even when persisted snapshot has :subnet-id 'global' and no :network-uri/:config"
     (let [owner (gen-kp)
-          owner-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+          owner-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                     {:subnet-id "devnet.bitecho.org"})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
-          c-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-legacy-snap" "amount" 10000} (:privkey-bytes owner)))))
+          c-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-legacy-snap" "amount" 10000} (:privkey-bytes owner)))))
           ;; Exact persisted node1/ns1 snapshot shape: :subnet-id "global", :network-uri nil, :config nil
           legacy-sm {:epoch 100
                      :subnet-id "global"

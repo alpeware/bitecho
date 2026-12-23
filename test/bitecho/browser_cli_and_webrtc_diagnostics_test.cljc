@@ -6,8 +6,10 @@
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.browser :as browser]
             [clojure.set :as set]
             #?(:clj [clojure.string :as str])
@@ -265,7 +267,7 @@
           st0 {:peer-id "browser-cli-test"
                :subnet-id "global"
                :mesh-conns (browser/initial-mesh-conns-state)
-               :light-state (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "global"})}
+               :light-state (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "global"})}
           ;; status
           r-status (browser-cli/dispatch-browser-cli st0 "status" {} priv)
           ;; help
@@ -372,12 +374,12 @@
                  seq-num (gen/choose 0 10000)
                  ts-ms (gen/choose 1700000000000 1800000000000)
                  known-sender? gen/boolean]
-                (let [norm-pk (light-core/normalize-pubkey-hex raw-pk)
-                      norm-other (light-core/normalize-pubkey-hex other-pk)
+                (let [norm-pk (hub-common/normalize-pubkey-hex raw-pk)
+                      norm-other (hub-common/normalize-pubkey-hex other-pk)
                       st0 {:peer-id "browser-d40-test"
                            :petnames {}
                            :petname-meta {}
-                           :light-state (light-core/init-light-state {:pubkey-hex norm-pk} {:subnet-id "global"})}
+                           :light-state (hub-pers/init-light-state {:pubkey-hex norm-pk} {:subnet-id "global"})}
                       merged (browser-cli/merge-petname-entry st0 raw-pk {:petname pname
                                                                           :voice-id voice-id
                                                                           :color color})
@@ -420,11 +422,11 @@
                  voice-id gen-optional-voice-id
                  color gen-optional-color
                  new-color gen-optional-color]
-                (let [norm-pk (light-core/normalize-pubkey-hex raw-pk)
+                (let [norm-pk (hub-common/normalize-pubkey-hex raw-pk)
                       st0 {:peer-id "browser-d40-test"
                            :petnames {}
                            :petname-meta {}
-                           :light-state (light-core/init-light-state {:pubkey-hex norm-pk} {:subnet-id "global"})}
+                           :light-state (hub-pers/init-light-state {:pubkey-hex norm-pk} {:subnet-id "global"})}
                       r1 (browser-cli/merge-petname-entry st0 raw-pk {:petname pname
                                                                       :voiceId voice-id
                                                                       :color color})
@@ -622,9 +624,9 @@
   (testing "inbound :query-chain-state with epoch 0 does not emit spurious epoch-skew-dropped diagnostic"
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public-key kp))
-          st (-> (light-core/init-light-state pub-hex {})
+          st (-> (hub-pers/init-light-state pub-hex {})
                  (assoc :epoch 72278 :epoch-initialized? true))
-          res (light-core/handle-wire-payload
+          res (hub-dispatch/handle-wire-payload
                st
                {:type :query-chain-state :pubkey pub-hex :epoch 0 :nonce "n1"}
                (:private-key kp))]
@@ -632,7 +634,7 @@
       (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (:stdout-events res))))))
 
 (defspec ^{:doc "Rule 1 Property: rolodex-put, rolodex-status, and rolodex-restore roundtrip
-                 petnames and subscribed-subnets cleanly in light-core/handle-command with
+                 petnames and subscribed-subnets cleanly in hub-dispatch/handle-command with
                  monotonic seq, 64-hex cid, and zero secret-key leakage."}
   prop-rolodex-put-status-restore-roundtrip-and-no-secrets 30
   (prop/for-all [pn-name (gen/not-empty gen/string-alphanumeric)
@@ -640,20 +642,20 @@
                 (let [kp (crypto/generate-keypair)
                       pub-hex (fressian/bytes->hex (:public-key kp))
                       peer-pub (apply str (repeat 64 "a"))
-                      st (-> (light-core/init-light-state pub-hex {})
+                      st (-> (hub-pers/init-light-state pub-hex {})
                              (assoc-in [:petnames pn-name] peer-pub)
                              (assoc-in [:petname-meta peer-pub] {:petname pn-name :voice-id "af_heart" :color "#34d399"})
                              (assoc :subscribed-subnets [sub-name]))
-                      put1 (light-core/handle-command st {"cmd" "rolodex-put" "nodeRole" "light"} (:private-key kp))
+                      put1 (hub-dispatch/handle-command st {"cmd" "rolodex-put" "nodeRole" "light"} (:private-key kp))
                       r1 (:response put1)
                       st1 (:state put1)
-                      put2 (light-core/handle-command st1 {"cmd" "rolodex-put" "nodeRole" "light"} (:private-key kp))
+                      put2 (hub-dispatch/handle-command st1 {"cmd" "rolodex-put" "nodeRole" "light"} (:private-key kp))
                       r2 (:response put2)
                       st2 (:state put2)
-                      stat (light-core/handle-command st2 {"cmd" "rolodex-status"} (:private-key kp))
+                      stat (hub-dispatch/handle-command st2 {"cmd" "rolodex-status"} (:private-key kp))
                       rs (:response stat)
-                      fresh (light-core/init-light-state pub-hex {})
-                      restored (light-core/handle-command fresh {"cmd" "rolodex-restore" "snapshot" (get r2 "snapshot")} (:private-key kp))
+                      fresh (hub-pers/init-light-state pub-hex {})
+                      restored (hub-dispatch/handle-command fresh {"cmd" "rolodex-restore" "snapshot" (get r2 "snapshot")} (:private-key kp))
                       rr (:response restored)
                       st-restored (:state restored)]
                   (and (true? (get r1 "ok"))

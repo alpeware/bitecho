@@ -16,7 +16,8 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -36,12 +37,12 @@
                     :dac/subject pk
                     :dac/issuer pk
                     :dac/sig "deadbeef"}
-          st (-> (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
                  (assoc :dac mock-dac
                         :epoch 500
                         :balance 10000
                         :spendable 10000))
-          res ((var light-core/exec-artifact-revoke)
+          res ((var hub-dispatch/exec-artifact-revoke)
                st
                {"subnet_id" "bitecho.org/dev"
                 "path" "anchor/test-child"

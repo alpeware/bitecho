@@ -12,7 +12,8 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
@@ -284,7 +285,7 @@
          same-lan "udp://192.168.1.10:5011"
          cands (if include-lan? [shared-relay same-lan] [shared-relay])
          sid "sess-shared-relay"
-         alice-st (-> (light-core/init-light-state {:pubkey-hex alice-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
+         alice-st (-> (hub-pers/init-light-state {:pubkey-hex alice-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
                       (assoc-in [:sessions sid] {:session-id sid
                                                  :peer bob-pk
                                                  :state "open"
@@ -293,7 +294,7 @@
                                                        :connected? false
                                                        :local-candidates cands}
                                                  :p2p-meta {:local-candidates cands}}))
-         bob-st (-> (light-core/init-light-state {:pubkey-hex bob-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
+         bob-st (-> (hub-pers/init-light-state {:pubkey-hex bob-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
                     (assoc-in [:sessions sid] {:session-id sid
                                                :peer alice-pk
                                                :state "open"
@@ -303,28 +304,28 @@
                                                      :local-candidates cands}
                                                :p2p-meta {:local-candidates cands}}))
          ;; Bob sends p2p-answer with identical cands
-         ans-res (light-core/handle-command bob-st
+         ans-res (hub-dispatch/handle-command bob-st
                                             {"cmd" "p2p-answer"
                                              "session_id" sid
                                              "transport" "https"
                                              "candidates" cands}
                                             (kp->sk bob-kp))
          ans-env (first (:net-envelopes ans-res))
-         ans-wire-res (light-core/handle-wire-payload alice-st ans-env (kp->sk alice-kp))
+         ans-wire-res (hub-dispatch/handle-wire-payload alice-st ans-env (kp->sk alice-kp))
          ans-dial (:p2p-dial ans-wire-res)
          ;; Also test handle-wire-p2p-offer when session is already connected
-         off-res (light-core/handle-command alice-st
+         off-res (hub-dispatch/handle-command alice-st
                                             {"cmd" "p2p-offer"
                                              "session_id" sid
                                              "transport" "https"
                                              "candidates" cands}
                                             (kp->sk alice-kp))
          off-env (first (:net-envelopes off-res))
-         off-wire-res (light-core/handle-wire-payload bob-st off-env (kp->sk bob-kp))
+         off-wire-res (hub-dispatch/handle-wire-payload bob-st off-env (kp->sk bob-kp))
          off-dial (:p2p-dial off-wire-res)
          ;; Now test import-poll broadcast forwarding in handle-serve-line!
-         carol-st (light-core/init-light-state {:pubkey-hex carol-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
-         bcast-res (light-core/handle-command carol-st
+         carol-st (hub-pers/init-light-state {:pubkey-hex carol-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
+         bcast-res (hub-dispatch/handle-command carol-st
                                               {"cmd" "broadcast"
                                                "subnet_id" "devnet.bitecho.org"
                                                "text" bcast-text}
@@ -334,7 +335,7 @@
          poll-json (json/write-str {"ok" true
                                     "messages" []
                                     "broadcasts" [{"broadcast_seq" 1 "envelope_hex" bcast-hex}]})
-         hub-st (-> (light-core/init-light-state {:pubkey-hex bob-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
+         hub-st (-> (hub-pers/init-light-state {:pubkey-hex bob-pk} {:subnet-id "devnet.bitecho.org" :epoch 5})
                     (assoc-in [:sessions sid] {:session-id sid
                                                :peer alice-pk
                                                :state "open"
@@ -486,8 +487,8 @@
               (try
                 (let [http-port (:http-port servers)
                       base-url (str "http://127.0.0.1:" http-port)
-                      ln-st0 (light-core/init-light-state {:pubkey-hex k-nexus} {:subnet-id "bitecho.org/infra"})
-                      put-res (light-core/handle-command ln-st0
+                      ln-st0 (hub-pers/init-light-state {:pubkey-hex k-nexus} {:subnet-id "bitecho.org/infra"})
+                      put-res (hub-dispatch/handle-command ln-st0
                                                          {"cmd" "artifact-put"
                                                           "subnet_id" "bitecho.org/infra"
                                                           "path" "web/SKILL.md"
@@ -496,12 +497,12 @@
                                                          (kp->sk nexus-kp))
                       ln-st1 (:state put-res)
                       skill-cid (get-in put-res [:response "cid"])
-                      get-res (light-core/handle-command ln-st1
+                      get-res (hub-dispatch/handle-command ln-st1
                                                          {"cmd" "artifact-get"
                                                           "subnet_id" "bitecho.org/infra"
                                                           "path" "web/SKILL.md"}
                                                          (kp->sk nexus-kp))
-                      list-res (light-core/handle-command ln-st1
+                      list-res (hub-dispatch/handle-command ln-st1
                                                           {"cmd" "artifact-list"
                                                            "subnet_id" "bitecho.org/infra"}
                                                           (kp->sk nexus-kp))]
@@ -543,14 +544,14 @@
                     (is (pos? (get (json/read-str (.body l-resp)) "count"))))
 
                   ;; Revoke artifact on light node
-                  (let [rev-res (light-core/handle-command ln-st1
+                  (let [rev-res (hub-dispatch/handle-command ln-st1
                                                            {"cmd" "artifact-revoke"
                                                             "subnet_id" "bitecho.org/infra"
                                                             "path" "web/SKILL.md"
                                                             "seq" 2}
                                                            (kp->sk nexus-kp))
                         ln-st2 (:state rev-res)
-                        get-after-rev (light-core/handle-command ln-st2
+                        get-after-rev (hub-dispatch/handle-command ln-st2
                                                                  {"cmd" "artifact-get"
                                                                   "subnet_id" "bitecho.org/infra"
                                                                   "path" "web/SKILL.md"}
@@ -822,22 +823,22 @@
           axiom-pk (kp->pk-hex axiom-kp)
           shared-relay "https://nexus.ingress.bitecho.org/relay/v1"
           sid-sn "sess-simon-nexus"
-          simon-st0 (-> (light-core/init-light-state {:pubkey-hex simon-pk} {:subnet-id "devnet.bitecho.org" :epoch 10})
+          simon-st0 (-> (hub-pers/init-light-state {:pubkey-hex simon-pk} {:subnet-id "devnet.bitecho.org" :epoch 10})
                         (assoc :subscribed-subnets #{"chat/simon-nexus-axiom"})
                         (assoc-in [:sessions sid-sn] {:session-id sid-sn
                                                       :peer nexus-pk
                                                       :state "open"
                                                       :epoch 10}))
-          nexus-st0 (-> (light-core/init-light-state {:pubkey-hex nexus-pk} {:subnet-id "devnet.bitecho.org" :epoch 10})
+          nexus-st0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk} {:subnet-id "devnet.bitecho.org" :epoch 10})
                         (assoc :subscribed-subnets #{"chat/simon-nexus-axiom"})
                         (assoc-in [:sessions sid-sn] {:session-id sid-sn
                                                       :peer simon-pk
                                                       :state "open"
                                                       :epoch 10}))
-          axiom-st0 (-> (light-core/init-light-state {:pubkey-hex axiom-pk} {:subnet-id "devnet.bitecho.org" :epoch 10})
+          axiom-st0 (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk} {:subnet-id "devnet.bitecho.org" :epoch 10})
                         (assoc :subscribed-subnets #{"chat/simon-nexus-axiom"} :broadcast-seq 319))
           ;; 1. Simon sends p2p-offer advertising shared-relay, Nexus answers advertising shared-relay
-          off-res (light-core/handle-command simon-st0
+          off-res (hub-dispatch/handle-command simon-st0
                                              {"cmd" "p2p-offer"
                                               "session_id" sid-sn
                                               "transport" "https"
@@ -845,9 +846,9 @@
                                              (kp->sk simon-kp))
           simon-st1 (:state off-res)
           off-env (first (:net-envelopes off-res))
-          nx-off-rx (light-core/handle-wire-payload nexus-st0 off-env (kp->sk nexus-kp))
+          nx-off-rx (hub-dispatch/handle-wire-payload nexus-st0 off-env (kp->sk nexus-kp))
           nexus-st1 (:state nx-off-rx)
-          ans-res (light-core/handle-command nexus-st1
+          ans-res (hub-dispatch/handle-command nexus-st1
                                              {"cmd" "p2p-answer"
                                               "session_id" sid-sn
                                               "transport" "https"
@@ -855,7 +856,7 @@
                                              (kp->sk nexus-kp))
           nexus-st2 (:state ans-res)
           ans-env (first (:net-envelopes ans-res))
-          sm-ans-rx (light-core/handle-wire-payload simon-st1 ans-env (kp->sk simon-kp))]
+          sm-ans-rx (hub-dispatch/handle-wire-payload simon-st1 ans-env (kp->sk simon-kp))]
       ;; Both Nexus and Simon must preserve shared-relay in :p2p-dial!
       (is (= [shared-relay] (get-in ans-res [:p2p-dial :remote-candidates])))
       (is (= [shared-relay] (get-in sm-ans-rx [:p2p-dial :remote-candidates])))
@@ -880,7 +881,7 @@
             (cf))))
 
       ;; 3. Axiom emits broadcast seq: 320 on chat/simon-nexus-axiom; Nexus ingests via import-poll while P2P-connected to Simon
-      (let [ax-bcast (light-core/handle-command axiom-st0
+      (let [ax-bcast (hub-dispatch/handle-command axiom-st0
                                                 {"cmd" "broadcast"
                                                  "subnet_id" "chat/simon-nexus-axiom"
                                                  "text" "Axiom seq 320 broadcast over mesh"}
@@ -893,7 +894,7 @@
             simon-atom (atom (assoc-in (:state sm-ans-rx) [:sessions sid-sn :p2p] {:phase :open :connected? true}))
             nexus-atom (atom (assoc-in nexus-st2 [:sessions sid-sn :p2p] {:phase :open :connected? true}))
             nx-p2p-peers (atom {simon-pk {:send-fn (fn [env]
-                                                     (let [r (light-core/handle-wire-payload @simon-atom env (kp->sk simon-kp))]
+                                                     (let [r (hub-dispatch/handle-wire-payload @simon-atom env (kp->sk simon-kp))]
                                                        (reset! simon-atom (:state r))
                                                        true))
                                           :session-id sid-sn
@@ -905,7 +906,7 @@
                       :p2p-peers-atom nx-p2p-peers
                       :ingress-peers-atom (atom {})
                       :identity {:pubkey-hex nexus-pk :privkey-bytes (kp->sk nexus-kp)}})
-            simon-inbox (light-core/handle-command @simon-atom {"cmd" "inbox" "subnet_id" "chat/simon-nexus-axiom" "peek" true} (kp->sk simon-kp))
+            simon-inbox (hub-dispatch/handle-command @simon-atom {"cmd" "inbox" "subnet_id" "chat/simon-nexus-axiom" "peek" true} (kp->sk simon-kp))
             simon-bcasts (get-in simon-inbox [:response "broadcasts"])]
         (is (true? (get imp-res "ok")))
         (is (= 1 (count simon-bcasts)) "Simon must receive Axiom seq 320 broadcast forwarded live by Nexus on import-poll!")

@@ -9,7 +9,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -20,7 +21,7 @@
   ([seed extra-opts]
    (let [kp (crypto/generate-keypair seed)
          pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
-         st (light-core/init-light-state {:pubkey pub-hex}
+         st (hub-pers/init-light-state {:pubkey pub-hex}
                                          (merge {:subnet-id "bitecho.org/lab-01"
                                                  :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
                                                  :epoch 100}
@@ -62,9 +63,9 @@
           b-cid-2 (exec/compute-behavior-cid "(fn [s m] {:next-state (assoc s :k 1) :effects []})")
           st1 (assoc state :behavior-cid b-cid-1)
           st2 (assoc state :behavior-cid b-cid-2)
-          r-def (light-core/handle-command state {"cmd" "protocols"} privkey)
-          r1 (light-core/handle-command st1 {"cmd" "protocols"} privkey)
-          r2 (light-core/handle-command st2 {"cmd" "protocols"} privkey)]
+          r-def (hub-dispatch/handle-command state {"cmd" "protocols"} privkey)
+          r1 (hub-dispatch/handle-command st1 {"cmd" "protocols"} privkey)
+          r2 (hub-dispatch/handle-command st2 {"cmd" "protocols"} privkey)]
       (is (true? (get-in r-def [:response "ok"])))
       (is (= 64 (count (get-in r-def [:response "behavior_cid"]))))
       (is (= exec/executor-contract-version (get-in r-def [:response "executor_contract"])))
@@ -160,7 +161,7 @@
   (testing "ctl puzzle-eval executes behind #9 boundary for valid HTLC, :fuel-exhausted, and :store-write-denied"
     (let [{:keys [state privkey pubkey]} (make-node "w5-cli-eval")
           ;; 1. Valid HTLC puzzle
-          r-ok (light-core/handle-command
+          r-ok (hub-dispatch/handle-command
                 state
                 {"cmd" "puzzle-eval"
                  "puzzle_source" puzzle/standard-htlc-puzzle-source
@@ -170,7 +171,7 @@
                  "payer" pubkey}
                 privkey)
           ;; 2. Fuel exhaustion
-          r-fuel (light-core/handle-command
+          r-fuel (hub-dispatch/handle-command
                   (:state r-ok)
                   {"cmd" "puzzle-eval"
                    "puzzle_source" "(fn [env sol] (reduce + 0 (range 200)))"
@@ -179,7 +180,7 @@
                    "receiver" pubkey}
                   privkey)
           ;; 3. Store-write attempt
-          r-write (light-core/handle-command
+          r-write (hub-dispatch/handle-command
                    (:state r-fuel)
                    {"cmd" "puzzle-eval"
                     "puzzle_source" "(fn [env sol] (spit \"/tmp/evil\" \"1\"))"
@@ -295,7 +296,7 @@
                     {}
                     {:amount 100 :receiver pubkey :payer pubkey :epoch 100})
           ;; release-intent local pre-eval now routes through executor boundary
-          rel-deny (light-core/handle-command
+          rel-deny (hub-dispatch/handle-command
                     state
                     {"cmd" "release-intent"
                      "escrow_id" "esc-w6-1"

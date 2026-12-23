@@ -10,8 +10,8 @@
       and `kernel.cljc :light/command` `:hub.ops/exec-status` `now-ms` + `:runtime-ctx` parity."
   (:require [bitecho.core.mesh :as core-mesh]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.streamlet.core :as streamlet]
             #?(:clj [clojure.java.io :as io])
             [clojure.test :refer [deftest is testing]]
@@ -115,7 +115,7 @@
 
 (deftest wave6-l1-carryover-closure-test
   (testing "kernel :light/command :hub.ops/exec-status forwards now-ms and :runtime-ctx"
-    (let [st0 (-> (light-core/init-light-state {:pubkey-hex "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    (let [st0 (-> (hub-pers/init-light-state {:pubkey-hex "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
                                                {:subnet-id "devnet.bitecho.org"})
                   (assoc-in [:sessions "sid-aged"]
                             {:state "open"

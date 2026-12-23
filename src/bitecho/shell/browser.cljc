@@ -2628,20 +2628,66 @@
 
 (defn select-effective-browser-transport
   "Pure transport selector for browser status projection (Rule 2 / Rule 4).
-   Prefers WebRTC whenever at least one mesh DataChannel peer is open so WebRTC
-   recovery immediately switches reported transport back from `http-relay` to
-   `webrtc` without requiring a hard refresh."
-  [{:keys [open-peer-count relay-fallback-active? conn-transport relay-url]}]
+   Returns `disconnected` when `:user-disconnected?` is true, and otherwise prefers
+   WebRTC whenever at least one mesh DataChannel peer is open so WebRTC recovery
+   immediately switches reported transport back from `http-relay` to `webrtc`
+   without requiring a hard refresh."
+  [{:keys [open-peer-count relay-fallback-active? conn-transport relay-url user-disconnected?]}]
   (let [open-n (long (max 0 (long (or open-peer-count 0))))
         tr-name (when (or (keyword? conn-transport) (symbol? conn-transport) (string? conn-transport))
                   (let [s (name conn-transport)]
-                    (when-not (or (str/blank? s) (= s "http-relay")) s)))]
+                    (when-not (or (str/blank? s) (= s "http-relay") (= s "disconnected")) s)))]
     (cond
+      (true? user-disconnected?) "disconnected"
       (pos? open-n) (or tr-name "webrtc")
       (true? relay-fallback-active?) "http-relay"
       (some? tr-name) tr-name
       (and (string? relay-url) (not (str/blank? relay-url))) "http-relay"
       :else "webrtc")))
+
+(defn disconnect-sessions-p2p
+  "Pure helper (Wave 18C): marks every session carrying `:p2p` as disconnected (`:connected? false :phase :closed`)
+   so user-initiated `disconnect-mesh` never leaves stale direct-P2P liveness claims in `[:light-state :sessions]`."
+  [sessions]
+  (if-not (map? sessions)
+    {}
+    (reduce-kv
+     (fn [acc sid sess]
+       (if (and (map? sess) (map? (:p2p sess)))
+         (assoc acc sid (update sess :p2p assoc :connected? false :phase :closed))
+         (assoc acc sid sess)))
+     {}
+     sessions)))
+
+(def default-consecutive-rpc-timeout-threshold
+  "Number of consecutive `:rpc-req` timeouts on a single open peer before triggering close+redial (Wave 18C)."
+  3)
+
+(defn record-peer-rpc-timeout
+  "Pure helper (Wave 18C): increments consecutive RPC timeout count for `peer-id`.
+   When count reaches `threshold` (default 3), resets the streak to 0 and returns `:redial? true`
+   so the browser shell closes and cleanly redials the zombie peer."
+  ([counts-map peer-id]
+   (record-peer-rpc-timeout counts-map peer-id default-consecutive-rpc-timeout-threshold))
+  ([counts-map peer-id threshold]
+   (let [m (if (map? counts-map) counts-map {})
+         k (when (some? peer-id) (if (keyword? peer-id) (name peer-id) (str peer-id)))
+         lim (max 1 (long (or threshold default-consecutive-rpc-timeout-threshold)))]
+     (if-not (and k (not (str/blank? k)))
+       {:counts m :count 0 :redial? false}
+       (let [next-n (inc (long (or (get m k) 0)))]
+         (if (>= next-n lim)
+           {:counts (assoc m k 0) :count next-n :redial? true}
+           {:counts (assoc m k next-n) :count next-n :redial? false}))))))
+
+(defn reset-peer-rpc-timeouts
+  "Pure helper (Wave 18C): clears consecutive RPC timeout streak for `peer-id` on valid `:rpc-res`."
+  [counts-map peer-id]
+  (let [m (if (map? counts-map) counts-map {})
+        k (when (some? peer-id) (if (keyword? peer-id) (name peer-id) (str peer-id)))]
+    (if (and k (contains? m k))
+      (dissoc m k)
+      m)))
 
 (def auto-sync-visible-interval-ms
   "Active browser background auto-sync interval when tab is visible (30,000 ms, BIP-021 §2.5.2)."

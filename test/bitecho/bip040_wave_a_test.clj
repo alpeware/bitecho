@@ -13,7 +13,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as ln]
+            [bitecho.hub.economy :as hub-econ]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -32,7 +32,7 @@
 ;; A1: Unified Pure `data/verify-dac` Equivalence & Invariants
 ;; =============================================================================
 
-(defspec ^{:doc "BIP-040 Wave A1: data/verify-dac, ln/verify-dac, data/verify-anchor-dac, and subnet/verify-dac-pointer agree across valid, expired, never-expires (0), skew, self-signed, revoked, wrong-id, and bad-sig DACs."}
+(defspec ^{:doc "BIP-040 Wave A1: data/verify-dac, hub-econ/verify-dac, data/verify-anchor-dac, and subnet/verify-dac-pointer agree across valid, expired, never-expires (0), skew, self-signed, revoked, wrong-id, and bad-sig DACs."}
   prop-unified-verify-dac-equivalence 40
   (prop/for-all [iss (gen/choose 100 200)
                  mode (gen/elements [:valid :never-expires :expired :future-skew-ok :future-skew-bad
@@ -62,7 +62,7 @@
                                    :max-spend-per-epoch 0
                                    :scopes ["anchor"]
                                    :signature sig})
-                                (ln/create-dac (:priv anchor)
+                                (hub-econ/create-dac (:priv anchor)
                                                {:anchor-pubkey (:pub anchor)
                                                 :agent-pubkey (:pub agent)
                                                 :issued-epoch iss
@@ -81,7 +81,7 @@
                             :revoked-dac-ids revoked
                             :required-scope "anchor"}
                       r-data (data/verify-dac dac opts)
-                      r-ln (ln/verify-dac dac opts)
+                      r-ln (hub-econ/verify-dac dac opts)
                       r-anchor (data/verify-anchor-dac dac expected-agent #{(:pub anchor)} cur-ep revoked)
                       expected-ok? (contains? #{:valid :never-expires :future-skew-ok} mode)]
                   (and (= expected-ok? (boolean (:ok? r-data)))
@@ -98,7 +98,7 @@
   (testing "BIP-040 Wave A1: create-dac and sign-dac-pointer both emit canonical sha256 dac_id and pass unified data/verify-dac"
     (let [anchor (make-kp "minter-anchor")
           agent (make-kp "minter-agent")
-          d1 (ln/create-dac (:priv anchor)
+          d1 (hub-econ/create-dac (:priv anchor)
                             {:anchor-pubkey (:pub anchor)
                              :agent-pubkey (:pub agent)
                              :issued-epoch 10

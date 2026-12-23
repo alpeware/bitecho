@@ -3,8 +3,9 @@
    Verifies CLI and daemon protocol verbs: `ctl`, `export-poll`, `import-poll`, `import`,
    `export-offer`, `export-send`, `export-ack`, `wait`, `retransmit-outbox`, and flags:
    `--since-seq`, `--since-broadcast-seq`, `--control-port`, `--max-epoch-skew`, etc."
-  (:require [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
+  (:require [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node :as shell]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -78,7 +79,7 @@
           state-dir (.toFile temp-path)
           state-file (str (io/file state-dir "state.fressian"))
           identity (shell/load-or-create-light-identity! (str state-dir))
-          state-atom (atom (light-core/init-light-state identity {}))
+          state-atom (atom (hub-pers/init-light-state identity {}))
           conn-atom (atom {:phase :disconnected})
           cmd-lock (Object.)
           ctx {:state-atom state-atom
@@ -124,7 +125,7 @@
               waiter2 (future (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "wait" "--timeout-ms" "3000"]))]
           (Thread/sleep 100)
           (locking cmd-lock
-            (swap! state-atom light-core/enqueue-actionable-events [{"event" "message-received" "text" "ev1"}
+            (swap! state-atom hub-dispatch/enqueue-actionable-events [{"event" "message-received" "text" "ev1"}
                                                                     {"event" "message-received" "text" "ev2"}]))
           (let [res1 (deref waiter1 5000 {:error "timeout1"})
                 res2 (deref waiter2 5000 {:error "timeout2"})

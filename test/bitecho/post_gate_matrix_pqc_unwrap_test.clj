@@ -17,7 +17,10 @@
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
             [clojure.string :as str]
@@ -55,7 +58,7 @@
 
 (defn- make-light-state
   [id epoch balance]
-  (-> (light-core/init-light-state {:pubkey (:ed-pub-hex id)
+  (-> (hub-pers/init-light-state {:pubkey (:ed-pub-hex id)
                                     :principal-id (:principal-id id)
                                     :sig-alg :mldsa65}
                                    {:network-uri "devnet.bitecho.org"})
@@ -91,7 +94,7 @@
     (let [payer (make-rotated-identity 100)
           receiver (make-rotated-identity 100)
           ln-st (make-light-state payer 120 10000)
-          cmd-res (light-core/handle-command
+          cmd-res (hub-dispatch/handle-command
                    ln-st
                    {"cmd" "settle-intent"
                     "receiver" (:principal-id receiver)
@@ -115,12 +118,12 @@
       (is (> (get-in sm1 [:ledger (:principal-id receiver) :balance]) 1000))
       ;; Tampered amount after signing must be rejected by both core/mesh and shell/mesh unwrap
       (let [tampered-ev (assoc (:event env) :amount 999)
-            tampered-env (#'light-core/wrap-agent-event tampered-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))]
+            tampered-env (#'hub-common/wrap-agent-event tampered-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event tampered-env {:current-epoch 120 :dsa-provider dsa-prov})))
         (is (nil? (shell-mesh/unwrap-authenticated-agent-event tampered-env {:current-epoch 120 :dsa-provider dsa-prov}))))
       ;; Missing principal-proof on echp1 payer must be rejected fail-closed
       (let [unsigned-ev (dissoc (:event env) :principal-proof)
-            unsigned-env (#'light-core/wrap-agent-event unsigned-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))]
+            unsigned-env (#'hub-common/wrap-agent-event unsigned-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event unsigned-env {:current-epoch 120 :dsa-provider dsa-prov})))
         (is (nil? (shell-mesh/unwrap-authenticated-agent-event unsigned-env {:current-epoch 120 :dsa-provider dsa-prov})))))))
 
@@ -130,7 +133,7 @@
           receiver (make-rotated-identity 100)
           ln-st (make-light-state payer 120 10000)
           opts (make-mldsa-opts payer)
-          lock-res (light-core/handle-command
+          lock-res (hub-dispatch/handle-command
                     ln-st
                     {"cmd" "lock-intent"
                      "receiver" (:principal-id receiver)
@@ -147,7 +150,7 @@
           sm-locked (:state (sm/handle-event sm0 u-lock-core))
           sm-locked-shell (:state (sm/handle-event sm0 u-lock-shell))
           ;; Payer-authorized PQC release
-          rel-res (light-core/handle-command
+          rel-res (hub-dispatch/handle-command
                    (:state lock-res)
                    {"cmd" "release-intent"
                     "escrow_id" escrow-id}
@@ -159,7 +162,7 @@
           sm-released (:state (sm/handle-event (assoc sm-locked :epoch 125) u-rel-core))
           sm-released-shell (:state (sm/handle-event (assoc sm-locked-shell :epoch 125) u-rel-shell))
           ;; Timeout PQC refund after expires_epoch
-          ref-res (light-core/handle-command
+          ref-res (hub-dispatch/handle-command
                    (assoc (:state lock-res) :epoch 155)
                    {"cmd" "refund-intent"
                     "escrow_id" escrow-id}
@@ -186,15 +189,15 @@
 (deftest query-chain-state-accepts-valid-echp1-and-rejects-malformed
   (testing "core/mesh and shell/mesh :query-chain-state accept valid echp1... and reject malformed strings"
     (let [id (make-rotated-identity 100)
-          valid-env (#'light-core/wrap-agent-event
+          valid-env (#'hub-common/wrap-agent-event
                      {:type :query-chain-state :pubkey (:principal-id id)}
                      (:ed-pub-hex id)
                      (:private (:ed-kp id)))
-          bad-env (#'light-core/wrap-agent-event
+          bad-env (#'hub-common/wrap-agent-event
                    {:type :query-chain-state :pubkey "echp1invalidchecksum000000000"}
                    (:ed-pub-hex id)
                    (:private (:ed-kp id)))
-          ed-env (#'light-core/wrap-agent-event
+          ed-env (#'hub-common/wrap-agent-event
                   {:type :query-chain-state :pubkey (:ed-pub-hex id)}
                   (:ed-pub-hex id)
                   (:private (:ed-kp id)))
@@ -231,7 +234,7 @@
                             {"cmd" "settle-intent"
                              "receiver" (:principal-id receiver)
                              "amount" amt})
-                      cmd-res (light-core/handle-command ln-st cmd (:private (:ed-kp payer)) opts)
+                      cmd-res (hub-dispatch/handle-command ln-st cmd (:private (:ed-kp payer)) opts)
                       env (first (:net-envelopes cmd-res))
                       u-core (core-mesh/unwrap-authenticated-agent-event env {:current-epoch ep :dsa-provider dsa-prov})
                       u-shell (shell-mesh/unwrap-authenticated-agent-event env {:current-epoch ep :dsa-provider dsa-prov})
@@ -260,12 +263,12 @@
                             :known-receipt-ids #{})]
     (testing "HIGH-1: echp1 self-settle rejected at exec, both unwraps, state_machine (both modes), and validate-gossiped-receipt?"
       (let [ln-st (make-light-state payer 120 10000)
-            exec-res (light-core/handle-command
+            exec-res (hub-dispatch/handle-command
                       ln-st
                       {"cmd" "settle-intent" "receiver" (:principal-id payer) "amount" 500}
                       (:private (:ed-kp payer))
                       opts)
-            signed-ev (#'light-core/attach-event-principal-proof
+            signed-ev (#'hub-econ/attach-event-principal-proof
                        {:type :settle-intent
                         :payer (:principal-id payer)
                         :receiver (:principal-id payer)
@@ -273,7 +276,7 @@
                         :epoch 120
                         :receipt-id "self-echp1-1"}
                        opts)
-            env (#'light-core/wrap-agent-event signed-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
+            env (#'hub-common/wrap-agent-event signed-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
             sm-nc (:state (sm/handle-event sm-base (assoc signed-ev :sender (:ed-pub-hex payer))))
             sm-c (:state (sm/handle-event sm-consensus (assoc signed-ev :sender (:ed-pub-hex payer))))
             rcpt {:receipt-id "self-echp1-1"
@@ -294,14 +297,14 @@
                              [(:principal-id payer) :balance])))))
 
     (testing "HIGH-1: unrotated Ed25519 self-settle rejected at exec, both unwraps, state_machine, and validate-gossiped-receipt?"
-      (let [ln-ed (-> (light-core/init-light-state {:pubkey ed-only-hex} {:network-uri "devnet.bitecho.org"})
+      (let [ln-ed (-> (hub-pers/init-light-state {:pubkey ed-only-hex} {:network-uri "devnet.bitecho.org"})
                       (assoc :epoch 120 :chain-epoch 120 :account {:balance 10000 :spendable 10000 :seq 0 :deps []}))
-            exec-res (light-core/handle-command
+            exec-res (hub-dispatch/handle-command
                       ln-ed
                       {"cmd" "settle-intent" "receiver" ed-only-hex "amount" 500}
                       (:private ed-only-kp))
             ev {:type :settle-intent :payer ed-only-hex :receiver ed-only-hex :amount 500 :epoch 120 :receipt-id "self-ed-1"}
-            env (#'light-core/wrap-agent-event ev ed-only-hex (:private ed-only-kp))
+            env (#'hub-common/wrap-agent-event ev ed-only-hex (:private ed-only-kp))
             sm-nc (:state (sm/handle-event sm-base (assoc ev :sender ed-only-hex)))
             sm-c (:state (sm/handle-event sm-consensus (assoc ev :sender ed-only-hex)))
             rcpt {:receipt-id "self-ed-1" :type :settle-intent :payer ed-only-hex :receiver ed-only-hex :amount 500}]
@@ -314,7 +317,7 @@
         (is (false? (#'sm/validate-gossiped-receipt? sm-consensus rcpt)))))
 
     (testing "HIGH-1: retired-Ed-alias self-settle (payer=echp1, receiver=own retired Ed hex) rejected across all layers"
-      (let [signed-ev (#'light-core/attach-event-principal-proof
+      (let [signed-ev (#'hub-econ/attach-event-principal-proof
                        {:type :settle-intent
                         :payer (:principal-id payer)
                         :receiver (:ed-pub-hex payer)
@@ -322,7 +325,7 @@
                         :epoch 120
                         :receipt-id "self-alias-1"}
                        opts)
-            env (#'light-core/wrap-agent-event signed-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
+            env (#'hub-common/wrap-agent-event signed-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
             sm-nc (:state (sm/handle-event sm-base (assoc signed-ev :sender (:ed-pub-hex payer))))
             sm-c (:state (sm/handle-event sm-consensus (assoc signed-ev :sender (:ed-pub-hex payer))))
             rcpt {:receipt-id "self-alias-1"
@@ -349,7 +352,7 @@
                     :known-receipt-ids #{})]
     (testing "LOW-1: consensus-mode PQC settle-intent stages a receipt that peer validate-gossiped-receipt? accepts"
       (let [ln-st (make-light-state payer 120 10000)
-            cmd-res (light-core/handle-command
+            cmd-res (hub-dispatch/handle-command
                      ln-st
                      {"cmd" "settle-intent" "receiver" (:principal-id receiver) "amount" 300}
                      (:private (:ed-kp payer))
@@ -363,20 +366,20 @@
 
     (testing "LOW-1: cross-principal re-wrap (attacker wraps victim's valid PQC settle) rejected downstream"
       (let [ln-st (make-light-state payer 120 10000)
-            cmd-res (light-core/handle-command
+            cmd-res (hub-dispatch/handle-command
                      ln-st
                      {"cmd" "settle-intent" "receiver" (:principal-id receiver) "amount" 300}
                      (:private (:ed-kp payer))
                      opts)
             victim-ev (:event (first (:net-envelopes cmd-res)))
-            rewrapped (#'light-core/wrap-agent-event victim-ev (:ed-pub-hex attacker) (:private (:ed-kp attacker)))
+            rewrapped (#'hub-common/wrap-agent-event victim-ev (:ed-pub-hex attacker) (:private (:ed-kp attacker)))
             u-rewrapped (core-mesh/unwrap-authenticated-agent-event rewrapped {:current-epoch 120 :dsa-provider dsa-prov})
             res (sm/handle-event sm-c u-rewrapped)]
         (is (empty? (get-in res [:state :pending-receipts])))
         (is (= 10000 (get-in res [:state :ledger (:principal-id payer) :balance])))))
 
     (testing "MED-1: non-exec v1 :lock-intent without :created-epoch rejected at both unwraps"
-      (let [bad-lock (#'light-core/attach-event-principal-proof
+      (let [bad-lock (#'hub-econ/attach-event-principal-proof
                       {:type :lock-intent
                        :escrow-id "e-no-created"
                        :payer (:principal-id payer)
@@ -387,12 +390,12 @@
                        :epoch 120
                        :receipt-id "lock:e-no-created"}
                       opts)
-            env (#'light-core/wrap-agent-event bad-lock (:ed-pub-hex payer) (:private (:ed-kp payer)))]
+            env (#'hub-common/wrap-agent-event bad-lock (:ed-pub-hex payer) (:private (:ed-kp payer)))]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event env {:current-epoch 120 :dsa-provider dsa-prov})))
         (is (nil? (shell-mesh/unwrap-authenticated-agent-event env {:current-epoch 120 :dsa-provider dsa-prov})))))
 
     (testing "MED-1: non-exec v1 :settle-intent with extra signed :memo field rejected in consensus mode with counted diagnose"
-      (let [extra-ev (#'light-core/attach-event-principal-proof
+      (let [extra-ev (#'hub-econ/attach-event-principal-proof
                       {:type :settle-intent
                        :payer (:principal-id payer)
                        :receiver (:principal-id receiver)
@@ -401,7 +404,7 @@
                        :memo "unexpected-extra-field"
                        :receipt-id "intent:extra-memo-1"}
                       opts)
-            env (#'light-core/wrap-agent-event extra-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
+            env (#'hub-common/wrap-agent-event extra-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
             u-core (core-mesh/unwrap-authenticated-agent-event env {:current-epoch 120 :dsa-provider dsa-prov})
             res (sm/handle-event sm-c u-core)]
         (is (empty? (get-in res [:state :pending-receipts])))
@@ -426,24 +429,24 @@
                                      :created-epoch 110
                                      :expires-epoch 130
                                      :status :locked}})
-          extra-rel (#'light-core/attach-event-principal-proof
+          extra-rel (#'hub-econ/attach-event-principal-proof
                      {:type :release-intent
                       :escrow-id eid
                       :epoch 120
                       :memo "unexpected-release-memo"
                       :receipt-id (str "release:" eid)}
                      opts)
-          rel-env (#'light-core/wrap-agent-event extra-rel (:ed-pub-hex payer) (:private (:ed-kp payer)))
+          rel-env (#'hub-common/wrap-agent-event extra-rel (:ed-pub-hex payer) (:private (:ed-kp payer)))
           u-rel (core-mesh/unwrap-authenticated-agent-event rel-env {:current-epoch 120 :dsa-provider dsa-prov})
           res-rel (sm/handle-event sm-c u-rel)
-          extra-ref (#'light-core/attach-event-principal-proof
+          extra-ref (#'hub-econ/attach-event-principal-proof
                      {:type :refund-intent
                       :escrow-id eid
                       :epoch 120
                       :memo "unexpected-refund-memo"
                       :receipt-id (str "refund:" eid)}
                      recv-opts)
-          ref-env (#'light-core/wrap-agent-event extra-ref (:ed-pub-hex receiver) (:private (:ed-kp receiver)))
+          ref-env (#'hub-common/wrap-agent-event extra-ref (:ed-pub-hex receiver) (:private (:ed-kp receiver)))
           u-ref (core-mesh/unwrap-authenticated-agent-event ref-env {:current-epoch 120 :dsa-provider dsa-prov})
           res-ref (sm/handle-event sm-c u-ref)]
       (is (empty? (get-in res-rel [:state :pending-receipts])))
@@ -457,7 +460,7 @@
           auditor (make-rotated-identity 100)
           opts (make-mldsa-opts maint)
           ln-st (make-light-state maint 120 10000)
-          bc-res (light-core/handle-command
+          bc-res (hub-dispatch/handle-command
                   ln-st
                   {"cmd" "bounty-create"
                    "bounty_id" "b-fold39-1"
@@ -496,7 +499,7 @@
                                  :epoch 121
                                  :pending-receipts [])
                           (sm/execute-finalized-blocks))
-          bs-res (light-core/handle-command
+          bs-res (hub-dispatch/handle-command
                   (:state bc-res)
                   {"cmd" "bounty-settle"
                    "bounty_id" "b-fold39-1"
@@ -571,7 +574,7 @@
                    :last-executed-finalized-epoch 120
                    :latest-finalized-block-hash "blk-s"
                    :epoch-settlement-takes {}}
-          signed-sybil (#'light-core/attach-event-principal-proof
+          signed-sybil (#'hub-econ/attach-event-principal-proof
                         {:receipt-id "bs-alias-2"
                          :type :bounty-settle
                          :bounty-id "b-seq-1"
@@ -622,7 +625,7 @@
                                       :auditor-net 150
                                       :created-epoch 119
                                       :status :locked}}
-          attacker-ev (#'light-core/attach-event-principal-proof
+          attacker-ev (#'hub-econ/attach-event-principal-proof
                        {:type :bounty-settle
                         :receipt-id "bs-hijack-1"
                         :bounty-id "b-owned-1"
@@ -718,7 +721,7 @@
                             :epoch 120}
           ev-ech1-spki (assoc ev-ech1-spki-raw
                               :signature (basalt/bytes->hex (crypto/sign (:private ed-maint-kp) (fressian/encode-canonical ev-ech1-spki-raw))))
-          env-ech1-spki (#'light-core/wrap-agent-event ev-ech1-spki ed-maint-spki (:private ed-maint-kp))
+          env-ech1-spki (#'hub-common/wrap-agent-event ev-ech1-spki ed-maint-spki (:private ed-maint-kp))
           st-v0 {:epoch 120
                  :dsa-provider dsa-prov
                  :rotation-registry reg
@@ -736,7 +739,7 @@
           gov-res-v0 (gov/settle-bounty-escrow gov-v0 "devnet.bitecho.org" "b-alias-v0" (:claim ev-ech1-spki))
           ;; 2. Uppercase ECHP1 vs lowercase echp1 same key
           upper-pid (str/upper-case (:principal-id same-party))
-          ev-upper-v1 (#'light-core/attach-event-principal-proof
+          ev-upper-v1 (#'hub-econ/attach-event-principal-proof
                        {:type :bounty-settle
                         :receipt-id "bs-upper-v1"
                         :bounty-id "b-alias-v1"
@@ -746,7 +749,7 @@
                         :claim (mk-claim "b-alias-v1" upper-pid (:principal-id same-party) (:principal-id maint))
                         :epoch 120}
                        (make-mldsa-opts maint))
-          env-upper-v1 (#'light-core/wrap-agent-event ev-upper-v1 (:ed-pub-hex maint) (:private (:ed-kp maint)))
+          env-upper-v1 (#'hub-common/wrap-agent-event ev-upper-v1 (:ed-pub-hex maint) (:private (:ed-kp maint)))
           st-v1 {:epoch 120
                  :dsa-provider dsa-prov
                  :rotation-registry reg
@@ -899,7 +902,7 @@
                              :epoch 120}
           ev-spki-edpid (assoc ev-spki-edpid-raw
                                :signature (basalt/bytes->hex (crypto/sign (:private ed-maint-kp) (fressian/encode-canonical ev-spki-edpid-raw))))
-          env-spki-edpid (#'light-core/wrap-agent-event ev-spki-edpid ed-maint-spki (:private ed-maint-kp))
+          env-spki-edpid (#'hub-common/wrap-agent-event ev-spki-edpid ed-maint-spki (:private ed-maint-kp))
           st-v0 {:epoch 120
                  :dsa-provider dsa-prov
                  :rotation-registry reg
@@ -939,7 +942,7 @@
                              :epoch 120}
           ev-maint-self (assoc ev-maint-self-raw
                                :signature (basalt/bytes->hex (crypto/sign (:private ed-maint-kp) (fressian/encode-canonical ev-maint-self-raw))))
-          env-maint-self (#'light-core/wrap-agent-event ev-maint-self ed-maint-spki (:private ed-maint-kp))
+          env-maint-self (#'hub-common/wrap-agent-event ev-maint-self ed-maint-spki (:private ed-maint-kp))
           res-ms-noncons (sm/handle-event st-v0 ev-maint-self)
           res-ms-cons (sm/handle-event st-v0-cons ev-maint-self)
           res-ms-exec (-> st-v0
@@ -956,7 +959,7 @@
                           (sm/execute-finalized-blocks))
           gov-res-ms (gov/settle-bounty-escrow gov-v0 "devnet.bitecho.org" "b-edpid-v0" (:claim ev-maint-self))
           ;; 3. Reverse rotation closure: rotated v1 maintainer self-dealing with pre-rotation key's ed-derived echp1
-          ev-rot-self (#'light-core/attach-event-principal-proof
+          ev-rot-self (#'hub-econ/attach-event-principal-proof
                        {:type :bounty-settle
                         :receipt-id "bs-rot-self"
                         :bounty-id "b-edpid-v1"

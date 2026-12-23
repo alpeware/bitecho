@@ -7,8 +7,8 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.sync.core :as sync-core]
@@ -109,7 +109,7 @@
 (deftest wave6-shared-shell-orchestrators-and-stale-gen-test
   (testing "Rule 1 + Rule 4 + Rule 5: make-p2p-on-close-fn ignores stale generations with counted :ignored-stale diagnostic"
     (let [ident (make-id "w6-stale-p2p")
-          st0 (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          st0 (hub-pers/init-light-state ident {:subnet-id "devnet.bitecho.org"})
           state-atom (atom st0)
           peer-pk (:pubkey-hex (make-id "w6-peer"))
           p2p-peers-atom (atom {peer-pk {:generation 3 :session-id "s-1"}})
@@ -131,7 +131,7 @@
 
   (testing "Rule 1 + Failure Injection: run-auto-sync-tick! updates sync state and emits auto-sync-failed on failure"
     (let [ident (make-id "w6-sync")
-          st0 (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          st0 (hub-pers/init-light-state ident {:subnet-id "devnet.bitecho.org"})
           state-atom (atom st0)
           sync-atom (atom (sync-core/init-sync-state {:interval-ms 1000 :stall-threshold-ms 60000}))
           conn-atom (atom {:phase :connected :generation 1})
@@ -208,7 +208,7 @@
 
   (testing "Axiom L3: handle-serve-line! invokes :execute-planned-effects! even when art-relay is nil"
     (let [ident (make-id "w6-l3-serve")
-          st0 (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          st0 (hub-pers/init-light-state ident {:subnet-id "devnet.bitecho.org"})
           state-atom (atom st0)
           conn-atom (atom {:phase :disconnected :generation 0})
           planned-calls (atom [])

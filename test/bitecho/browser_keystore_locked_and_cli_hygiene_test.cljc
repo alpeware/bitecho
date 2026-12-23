@@ -15,7 +15,9 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -52,7 +54,7 @@
 
 (defn- make-funded-light-state
   [sender-id & {:keys [petnames balance] :or {petnames {} balance 500000}}]
-  (-> (light-core/init-light-state {:pubkey-hex (:spki-hex sender-id)} {})
+  (-> (hub-pers/init-light-state {:pubkey-hex (:spki-hex sender-id)} {})
       (assoc :account {:balance balance
                        :spendable balance
                        :seq 0
@@ -94,12 +96,12 @@
           bob (make-test-identity)
           st (make-funded-light-state alice :petnames {"bob" (:spki-hex bob)})]
       (testing "resolve-counterparty across all 5 valid formats"
-        (let [r-ech1 (light-core/resolve-counterparty st (:ech1 bob))
-              r-echp1 (light-core/resolve-counterparty st (:echp1 bob))
-              r-spki (light-core/resolve-counterparty st (:spki-hex bob))
-              r-raw (light-core/resolve-counterparty st (:raw-hex bob))
-              r-pet (light-core/resolve-counterparty st "bob")
-              r-at-pet (light-core/resolve-counterparty st "@bob")]
+        (let [r-ech1 (hub-common/resolve-counterparty st (:ech1 bob))
+              r-echp1 (hub-common/resolve-counterparty st (:echp1 bob))
+              r-spki (hub-common/resolve-counterparty st (:spki-hex bob))
+              r-raw (hub-common/resolve-counterparty st (:raw-hex bob))
+              r-pet (hub-common/resolve-counterparty st "bob")
+              r-at-pet (hub-common/resolve-counterparty st "@bob")]
           (is (true? (:ok? r-ech1)))
           (is (= (:spki-hex bob) (:pubkey r-ech1)))
           (is (= "bob" (:petname r-ech1)))
@@ -123,12 +125,12 @@
           (is (= (:spki-hex bob) (:pubkey r-at-pet)))))
 
       (testing "resolve-counterparty fails closed on blank/nil/invalid targets"
-        (is (= {:ok? false :error "missing-counterparty"} (light-core/resolve-counterparty st nil)))
-        (is (= {:ok? false :error "missing-counterparty"} (light-core/resolve-counterparty st "")))
-        (is (= {:ok? false :error "missing-counterparty"} (light-core/resolve-counterparty st "   ")))
-        (is (= {:ok? false :error "unknown-petname"} (light-core/resolve-counterparty st "nonexistent-peer")))
-        (is (= {:ok? false :error "unknown-petname"} (light-core/resolve-counterparty st "ech1invalidchecksum")))
-        (is (= {:ok? false :error "unknown-petname"} (light-core/resolve-counterparty st "echp1invalidchecksum"))))
+        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil)))
+        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "")))
+        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "   ")))
+        (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "nonexistent-peer")))
+        (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "ech1invalidchecksum")))
+        (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "echp1invalidchecksum"))))
 
       (testing "exec-transfer succeeds across all 5 valid target formats and fails closed on invalid targets"
         (doseq [[label target expected-recv]
@@ -137,7 +139,7 @@
                  ["88-hex-spki" (:spki-hex bob) (:spki-hex bob)]
                  ["64-hex-raw" (:raw-hex bob) (:spki-hex bob)]
                  ["petname" "bob" (:spki-hex bob)]]]
-          (let [res (light-core/handle-command st
+          (let [res (hub-dispatch/handle-command st
                                                {"cmd" "transfer"
                                                 "receiver" target
                                                 "amount" 1000}
@@ -145,7 +147,7 @@
             (is (true? (get-in res [:response "ok"])) (str "transfer should succeed for " label))
             (is (= expected-recv (get-in res [:response "receiver"])) (str "normalized receiver for " label))
             (is (= 2 (count (:net-envelopes res))) (str "gossip + deliver envelopes for " label))))
-        (let [bad-res (light-core/handle-command st
+        (let [bad-res (hub-dispatch/handle-command st
                                                  {"cmd" "transfer"
                                                   "receiver" "ech1badchecksum000"
                                                   "amount" 1000}
@@ -172,8 +174,8 @@
                                             :spki [spki-hex spki-hex]
                                             :raw [raw-hex spki-hex]
                                             :petname ["peer-x" spki-hex])
-                        resolved (light-core/resolve-counterparty st target)
-                        tx-res (light-core/handle-command st
+                        resolved (hub-common/resolve-counterparty st target)
+                        tx-res (hub-dispatch/handle-command st
                                                           {"cmd" "transfer"
                                                            "receiver" target
                                                            "amount" amount}
@@ -189,8 +191,8 @@
   (let [alice (make-test-identity)
         st (make-funded-light-state alice)]
     (prop/for-all [bad-target gen-invalid-target]
-                  (let [resolved (light-core/resolve-counterparty st bad-target)
-                        tx-res (light-core/handle-command st
+                  (let [resolved (hub-common/resolve-counterparty st bad-target)
+                        tx-res (hub-dispatch/handle-command st
                                                           {"cmd" "transfer"
                                                            "receiver" bad-target
                                                            "amount" 100}
@@ -237,7 +239,7 @@
              idx 1
              remaining cmds]
         (when-let [[verb cmd-map] (first remaining)]
-          (let [res (light-core/handle-command st cmd-map nil)]
+          (let [res (hub-dispatch/handle-command st cmd-map nil)]
             (is (false? (get-in res [:response "ok"])) (str verb " must return ok=false when privkey is nil"))
             (is (= "keystore-locked" (get-in res [:response "error"])) (str verb " must return error=keystore-locked"))
             (is (empty? (:net-envelopes res)) (str verb " must emit 0 net-envelopes when locked"))
@@ -260,7 +262,7 @@
             st0 (make-funded-light-state alice)
             dummy-hex (basalt/bytes->hex (fressian/utf8->bytes "dummy-poll-envelope"))
             poll-json (str "{\"messages\":[{\"relay_seq\":5,\"envelope_hex\":\"" dummy-hex "\"}]}")
-            res (light-core/handle-command st0 {"cmd" "import-poll" "json" poll-json} nil)]
+            res (hub-dispatch/handle-command st0 {"cmd" "import-poll" "json" poll-json} nil)]
         (is (true? (get-in res [:response "ok"])))
         (is (= 1 (get-in res [:response "imported_count"])))
         (is (= 5 (get-in res [:response "last_relay_seq"])))
@@ -293,7 +295,7 @@
                       {"cmd" "refund-intent" "escrow_id" "e1"}]]
     (prop/for-all [seq-cmds (gen/vector (gen/elements signing-cmds) 1 12)]
                   (let [final (reduce (fn [{:keys [st ok-all?]} cmd]
-                                        (let [res (light-core/handle-command st cmd nil)
+                                        (let [res (hub-dispatch/handle-command st cmd nil)
                                               prev-cnt (long (or (get-in st [:diagnostics :keystore-locked-write-rejected]) 0))
                                               next-cnt (long (or (get-in res [:state :diagnostics :keystore-locked-write-rejected]) 0))
                                               diag-ok? (boolean
@@ -366,7 +368,7 @@
       (testing "MED-2 residual (a): nested args {\"args\" {\"help\" true ...}} returns help via dispatch-browser-cli AND handle-command"
         (let [nested-params {"args" {"help" true "receiver" (:spki-hex bob) "amount" 100}}
               r-disp (browser-cli/dispatch-browser-cli st0 "transfer" nested-params (:priv alice))
-              r-core (light-core/handle-command (:light-state st0)
+              r-core (hub-dispatch/handle-command (:light-state st0)
                                                 {"cmd" "transfer"
                                                  "args" {"help" "true"
                                                          "receiver" (:spki-hex bob)

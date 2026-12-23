@@ -15,7 +15,10 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.state-machine :as sm]
@@ -53,7 +56,7 @@
                  :escrows []
                  :nonce (str "qcs-" fin-epoch)
                  :validator-pubkey val-pk}]
-    (light-core/sign-chain-state-snapshot raw-map val-sk)))
+    (hub-sync/sign-chain-state-snapshot raw-map val-sk)))
 
 ;; -----------------------------------------------------------------------------
 ;; 1. F-D27-7: Quorum 5-of-6 Supermajority & Same-Epoch Disagreement
@@ -76,7 +79,7 @@
                 :trusted-validators trusted-pks
                 :quorum-size 4
                 :max-epoch-skew 15}
-          res (light-core/verify-chain-state-quorum all-snaps opts)]
+          res (hub-sync/verify-chain-state-quorum all-snaps opts)]
       (is (true? (:ok? res)) (str "Expected quorum verification to succeed, got: " res))
       (is (= 5 (:quorum-count res)))
       (is (= 10000 (get-in res [:snapshot :balance])))))
@@ -93,7 +96,7 @@
                 :trusted-validators trusted-pks
                 :quorum-size 4
                 :max-epoch-skew 15}
-          res (light-core/verify-chain-state-quorum all-snaps opts)]
+          res (hub-sync/verify-chain-state-quorum all-snaps opts)]
       (is (false? (:ok? res)))
       (is (= "validator-state-disagreement" (:error res))))))
 
@@ -110,7 +113,7 @@
                       agree-snaps (mapv #(make-signed-snapshot % target-pk bal-a bal-a 1 [] 100) (take agree-count validators))
                       dissent-snaps (mapv #(make-signed-snapshot % target-pk bal-b bal-b 2 [] 100) (drop agree-count validators))
                       all-snaps (into agree-snaps dissent-snaps)
-                      res (light-core/verify-chain-state-quorum all-snaps {:expected-pubkey target-pk
+                      res (hub-sync/verify-chain-state-quorum all-snaps {:expected-pubkey target-pk
                                                                            :trusted-validators trusted-pks
                                                                            :quorum-size 4
                                                                            :max-epoch-skew 15})]
@@ -127,14 +130,14 @@
     (let [kp (test-keypair)
           pk (kp->pk-hex kp)
           sk (kp->sk kp)
-          initial-state (light-core/init-light-state {:pubkey pk :pubkey-hex pk :privkey sk} {})
+          initial-state (hub-pers/init-light-state {:pubkey pk :pubkey-hex pk :privkey sk} {})
           snapshot {:finalized-epoch 50
                     :balance 25000
                     :spendable 25000
                     :seq 3
                     :deps ["tx-hash-alpha" "tx-hash-beta"]
                     :escrows []}
-          st-applied (light-core/apply-verified-chain-state-snapshot initial-state snapshot)]
+          st-applied (hub-sync/apply-verified-chain-state-snapshot initial-state snapshot)]
       (is (contains? (:credited-tx-ids st-applied) "tx-hash-alpha"))
       (is (contains? (:credited-tx-ids st-applied) "tx-hash-beta"))
       (is (= 25000 (get-in st-applied [:account :balance])))))
@@ -145,14 +148,14 @@
           rcpt-kp (test-keypair)
           rcpt-pk (kp->pk-hex rcpt-kp)
           rcpt-sk (kp->sk rcpt-kp)
-          st0 (light-core/init-light-state {:pubkey rcpt-pk :pubkey-hex rcpt-pk :privkey rcpt-sk} {})
+          st0 (hub-pers/init-light-state {:pubkey rcpt-pk :pubkey-hex rcpt-pk :privkey rcpt-sk} {})
           snapshot {:finalized-epoch 10
                     :balance 5000
                     :spendable 5000
                     :seq 1
                     :deps ["finalized-transfer-1"]
                     :escrows []}
-          st-synced (light-core/apply-verified-chain-state-snapshot st0 snapshot)
+          st-synced (hub-sync/apply-verified-chain-state-snapshot st0 snapshot)
           wire-transfer-msg {:protocol-version 2
                              :wire-format "fressian-v1"
                              :subnet-id "devnet.bitecho.org"
@@ -164,7 +167,7 @@
                              :seq 1
                              :tx-id "finalized-transfer-1"
                              :epoch 10}
-          res (light-core/handle-wire-payload st-synced wire-transfer-msg rcpt-sk)]
+          res (hub-dispatch/handle-wire-payload st-synced wire-transfer-msg rcpt-sk)]
       ;; Balance must NOT increase from 5000 to 6000 because "finalized-transfer-1" is already credited
       (is (= 5000 (get-in (:state res) [:account :balance])) "Must not double-credit finalized transfer!"))))
 
@@ -201,7 +204,7 @@
           node-sk (kp->sk node-kp)
           other-kp (test-keypair)
           other-pk (kp->pk-hex other-kp)
-          st0 (assoc (light-core/init-light-state {:pubkey node-pk :pubkey-hex node-pk :privkey node-sk} {})
+          st0 (assoc (hub-pers/init-light-state {:pubkey node-pk :pubkey-hex node-pk :privkey node-sk} {})
                      :epoch 100 :epoch-initialized? true)
           ;; Unicast channel-offer addressed to other-pk with wildly skewed epoch 1
           foreign-offer {:protocol-version 2
@@ -212,7 +215,7 @@
                          :callee other-pk
                          :epoch 1
                          :offer-hash "offer-hash-1"}
-          res (light-core/handle-wire-payload st0 foreign-offer node-sk)]
+          res (hub-dispatch/handle-wire-payload st0 foreign-offer node-sk)]
       (is (empty? (:stdout-events res)))
       (is (zero? (get-in (:state res) [:diagnostics :epoch-skew-dropped] 0))
           "Must not record epoch-skew-dropped for foreign unicast message!"))))
@@ -256,7 +259,7 @@
           peer-pk (kp->pk-hex peer-kp)
           peer-sk (kp->sk peer-kp)
           sid "test-session-sid-1"
-          st0 (-> (light-core/init-light-state {:pubkey local-pk :pubkey-hex local-pk :privkey local-sk} {})
+          st0 (-> (hub-pers/init-light-state {:pubkey local-pk :pubkey-hex local-pk :privkey local-sk} {})
                   (assoc-in [:sessions sid] {:session-id sid
                                              :peer peer-pk
                                              :role :caller
@@ -268,7 +271,7 @@
                                                    :remote-offer-seq 0}
                                              :p2p-meta {:local-candidates ["127.0.0.1:5011"]}}))
           cands ["127.0.0.1:5099"]
-          sig-str (light-core/canonical-p2p-signal-str :offer sid peer-pk local-pk "udp" cands "ufrag2" "pwd2" "fp2" 10 2)
+          sig-str (hub-msg/canonical-p2p-signal-str :offer sid peer-pk local-pk "udp" cands "ufrag2" "pwd2" "fp2" 10 2)
           sig (basalt/bytes->hex (crypto/sign peer-sk (fressian/utf8->bytes sig-str)))
           offer-msg {:protocol-version 2
                      :wire-format "fressian-v1"
@@ -285,7 +288,7 @@
                      :epoch 10
                      :signal-seq 2
                      :signature sig}
-          res (light-core/handle-wire-p2p-offer st0 offer-msg local-sk)]
+          res (hub-msg/handle-wire-p2p-offer st0 offer-msg local-sk)]
       (is (some? (:p2p-dial res)) "Must emit :p2p-dial effect to redial fresh listener")
       (is (true? (get-in res [:p2p-dial :force-redial?])) "Must flag :force-redial? true")
       (is (= cands (get-in res [:p2p-dial :remote-candidates]))))))
@@ -299,11 +302,11 @@
     (let [kp (test-keypair)
           pk (kp->pk-hex kp)
           sk (kp->sk kp)
-          st0 (-> (light-core/init-light-state {:pubkey pk :pubkey-hex pk :privkey sk} {})
+          st0 (-> (hub-pers/init-light-state {:pubkey pk :pubkey-hex pk :privkey sk} {})
                   (assoc :connected? true
                          :connection-error nil
                          :auto-sync-last-error "transient-timeout"))
-          res (light-core/handle-command st0 {"cmd" "status"} sk)
+          res (hub-dispatch/handle-command st0 {"cmd" "status"} sk)
           resp (:response res)]
       (is (true? (get resp "ok")))
       (is (true? (get resp "connected")))

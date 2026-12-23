@@ -10,9 +10,10 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [clojure.test :refer [deftest is testing]]
@@ -29,7 +30,7 @@
   []
   (let [kp (crypto/generate-keypair)
         pub-hex (fressian/bytes->hex (:public kp))]
-    {:state (light-core/init-light-state pub-hex {:subnet-id "devnet.bitecho.org"})
+    {:state (hub-pers/init-light-state pub-hex {:subnet-id "devnet.bitecho.org"})
      :privkey (:private kp)
      :pubkey pub-hex}))
 
@@ -157,11 +158,11 @@
                     s-cmd {"cmd" "status"}
                     p-cmd {"cmd" "protocols"}
                     h-hub (hub-ops/exec-puzzle-hash st h-cmd)
-                    h-core (light-core/handle-command st h-cmd nil)
+                    h-core (hub-dispatch/handle-command st h-cmd nil)
                     s-hub (hub-ops/exec-status st)
-                    s-core (light-core/handle-command st s-cmd nil)
+                    s-core (hub-dispatch/handle-command st s-cmd nil)
                     p-hub (hub-ops/exec-protocols st p-cmd)
-                    p-core (light-core/handle-command st p-cmd nil)]
+                    p-core (hub-dispatch/handle-command st p-cmd nil)]
                 (and (= (:response h-hub) (:response h-core))
                      (= (strip-legacy-diag (:response s-hub)) (strip-legacy-diag (:response s-core)))
                      (= (:response p-hub) (:response p-core))))))]
@@ -197,7 +198,7 @@
                        :subnet-id "devnet.bitecho.org"
                        :dispatch-fn (fn [& _] (vswap! fallback-calls inc) {:state state :response {"ok" false}})})
               reply (first (filter #(= :light/command-result (:op %)) fx))
-              direct (light-core/handle-command state cmd privkey)]
+              direct (hub-dispatch/handle-command state cmd privkey)]
           (is (= 0 @fallback-calls) (str (get cmd "cmd") " MUST route directly in kernel without fallback"))
           (is (= (strip-legacy-diag (:response direct)) (strip-legacy-diag (get-in reply [:payload :response])))
               (str "Response parity mismatch on " (get cmd "cmd")))))

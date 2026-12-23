@@ -22,7 +22,9 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.telemetry-archive :as archive]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
@@ -513,11 +515,11 @@
           sd-st {:epoch 10 :spend-dacs {"dac-norm" norm-dac} :diagnostics {}}
           rev-nil (spend-dac/revoke-spend-dac sd-st (:spki-hex issuer) nil "dac-norm" 10)
           ;; C. light_node: exec-dac-revoke rejects mismatched revoker anchor against attached DAC
-          st-ln (-> (light-core/init-light-state {:pubkey (:spki-hex holder)} {:subnet-id "devnet.bitecho.org"})
+          st-ln (-> (hub-pers/init-light-state {:pubkey (:spki-hex holder)} {:subnet-id "devnet.bitecho.org"})
                     (assoc :dac {:dac-id "dac-target" :anchor-pubkey (:spki-hex issuer) :agent-pubkey (:spki-hex holder)}
                            :trusted-dac-anchors #{(:spki-hex issuer)}))
-          bad-rev (light-core/create-dac-revocation (:private attacker) {:anchor-pubkey (:spki-hex attacker) :agent-pubkey (:spki-hex holder) :dac-id "dac-target" :revoked-epoch 10})
-          rev-att (light-core/handle-command st-ln {"cmd" "dac-revoke" "revocation" bad-rev} (:private holder))
+          bad-rev (hub-econ/create-dac-revocation (:private attacker) {:anchor-pubkey (:spki-hex attacker) :agent-pubkey (:spki-hex holder) :dac-id "dac-target" :revoked-epoch 10})
+          rev-att (hub-dispatch/handle-command st-ln {"cmd" "dac-revoke" "revocation" bad-rev} (:private holder))
           ;; D. circles/vault: re-issuing existing or revoked dac-id fails closed (:vault-dac-already-exists)
           vst0 (assoc-in {:network-uri "devnet.bitecho.org" :vaults {} :vault-spend-dacs {} :ledger {(:spki-hex issuer) {:balance 500000 :seq 0 :deps []}} :diagnostics {}}
                          [:vaults "v1"]

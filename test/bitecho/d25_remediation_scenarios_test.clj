@@ -7,8 +7,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node :as shell]
             [bitecho.shell.upnp :as upnp]
             [clojure.java.io :as io]
@@ -43,7 +45,7 @@
   (testing "handle-serve-line! commits state via swap! before any downstream side-effect"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          state-atom (atom (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"}))
+          state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
           state-file (io/file tmp-dir "state.fressian")
           p2p-peers-atom (atom {})
           ingress-peers-atom (atom {})
@@ -69,7 +71,7 @@
           id (shell/load-or-create-light-identity! (str tmp-dir))
           sid "test-session-s9"
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
-          state-atom (atom (-> (light-core/init-light-state id {})
+          state-atom (atom (-> (hub-pers/init-light-state id {})
                                (assoc-in [:sessions sid] {:session-id sid
                                                           :peer peer-pk
                                                           :state "open"})))
@@ -92,13 +94,13 @@
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
           sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
-          state-atom (atom (light-core/init-light-state id {:subscribed-subnets #{"chat/simon-nexus-axiom"}}))
+          state-atom (atom (hub-pers/init-light-state id {:subscribed-subnets #{"chat/simon-nexus-axiom"}}))
           state-file (io/file tmp-dir "state.fressian")
           ack-called? (atom false)
           state-saved-before-ack? (atom false)
-          sender-st (light-core/init-light-state sender-id {:subscribed-subnets #{"chat/simon-nexus-axiom"}})
+          sender-st (hub-pers/init-light-state sender-id {:subscribed-subnets #{"chat/simon-nexus-axiom"}})
           b-cmd {"cmd" "broadcast" "text" "relay poll ingest test" "subnet_id" "chat/simon-nexus-axiom"}
-          b-res (light-core/handle-command sender-st b-cmd (:privkey-bytes sender-id))
+          b-res (hub-dispatch/handle-command sender-st b-cmd (:privkey-bytes sender-id))
           fake-envelope (first (filter gossip-env? (:net-envelopes b-res)))
           fake-wire-bytes (fressian/encode-wire fake-envelope)
           fake-envelope-hex (basalt/bytes->hex fake-wire-bytes)
@@ -130,7 +132,7 @@
   (testing "poll-and-ingest-relay-once! with peek? does not mutate or save state"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          state-atom (atom (light-core/init-light-state id {}))
+          state-atom (atom (hub-pers/init-light-state id {}))
           state-file (io/file tmp-dir "state.fressian")
           ack-called? (atom false)]
       (with-redefs [shell/poll-relay-envelopes! (fn [& _]
@@ -169,12 +171,12 @@
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
           bob-priv (:privkey-bytes bob-id)
-          st-alice (light-core/init-light-state alice-id {:subnet-id "devnet.bitecho.org"})
-          st-bob (light-core/init-light-state bob-id {:subnet-id "devnet.bitecho.org" :autonomous? true})
+          st-alice (hub-pers/init-light-state alice-id {:subnet-id "devnet.bitecho.org"})
+          st-bob (hub-pers/init-light-state bob-id {:subnet-id "devnet.bitecho.org" :autonomous? true})
 
           ;; 1. Alice creates offer via exec-offer
           offer-cmd {"cmd" "offer" "to" bob-pub "text" "Hello Bob via stateless handshake"}
-          offer-res (light-core/handle-command st-alice offer-cmd alice-priv)
+          offer-res (hub-dispatch/handle-command st-alice offer-cmd alice-priv)
           sid (get-in offer-res [:response "session_id"])
           _ (is (some? sid) "Session ID must be returned")
           alice-st1 (:state offer-res)
@@ -184,24 +186,24 @@
           offer-nonce (:offer-nonce alice-sess1)
 
           ;; 2. Simulate process exit & state persistence: strip-sensitive-keys + encode/decode
-          alice-sanitized (light-core/strip-sensitive-keys alice-st1)
+          alice-sanitized (hub-pers/strip-sensitive-keys alice-st1)
           alice-sess-sanitized (get-in alice-sanitized [:sessions sid])
           _ (is (nil? (:ephemeral-priv alice-sess-sanitized)) ":ephemeral-priv MUST be stripped per M2a-1")
           _ (is (= offer-nonce (:offer-nonce alice-sess-sanitized)) ":offer-nonce MUST be preserved when state is offered (A-CARB-D25-1)")
-          alice-fressian (light-core/encode-light-state alice-sanitized)
-          alice-restored (light-core/decode-light-state alice-fressian)
+          alice-fressian (hub-pers/encode-light-state alice-sanitized)
+          alice-restored (hub-pers/decode-light-state alice-fressian)
           _ (is (= offer-nonce (get-in alice-restored [:sessions sid :offer-nonce]))
                 "Restored state must retain :offer-nonce")
 
           ;; 3. Bob handles wire offer
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          bob-offer-res (light-core/handle-wire-payload st-bob offer-env bob-priv)
+          bob-offer-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv)
           bob-st1 (:state bob-offer-res)
           bob-accept-env (first (filter gossip-env? (:net-envelopes bob-offer-res)))
           _ (is (some? bob-accept-env) "Bob must emit accept envelope")
 
           ;; 4. Alice handles wire accept with restored state (recovering ephemeral key from :offer-nonce)
-          alice-accept-res (light-core/handle-wire-payload alice-restored bob-accept-env alice-priv)
+          alice-accept-res (hub-dispatch/handle-wire-payload alice-restored bob-accept-env alice-priv)
           alice-st2 (:state alice-accept-res)
           alice-sess2 (get-in alice-st2 [:sessions sid])]
 
@@ -223,10 +225,10 @@
 
       ;; 5. Alice sends a sealed message to Bob over open channel
       (let [send-cmd {"cmd" "send" "session_id" sid "text" "Secret stateless continuity payload"}
-            send-res (light-core/handle-command alice-st2 send-cmd alice-priv)
+            send-res (hub-dispatch/handle-command alice-st2 send-cmd alice-priv)
             msg-env (first (filter gossip-env? (:net-envelopes send-res)))
             _ (is (some? msg-env) "Alice must emit message envelope")
-            bob-rx-res (light-core/handle-wire-payload bob-st1 msg-env bob-priv)
+            bob-rx-res (hub-dispatch/handle-wire-payload bob-st1 msg-env bob-priv)
             bob-inbox (get-in bob-rx-res [:state :inbox])]
         (is (seq bob-inbox) "Bob must receive message in inbox")
         (is (= "Secret stateless continuity payload" (:text (first bob-inbox))))))))
@@ -239,10 +241,10 @@
   (testing "inbox --peek performs non-destructive read without draining messages"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          initial-st (-> (light-core/init-light-state id {})
+          initial-st (-> (hub-pers/init-light-state id {})
                          (assoc :inbox [{:session-id "s1" :sender "peer1" :text "msg1" :msg-seq 1}])
                          (assoc :broadcast-inbox [{:msg-id "b1" :sender "peer2" :text "bcast1" :subnet-id "devnet"}]))
-          peek-res (light-core/handle-command initial-st {"cmd" "inbox" "peek" true} (:privkey-bytes id))]
+          peek-res (hub-dispatch/handle-command initial-st {"cmd" "inbox" "peek" true} (:privkey-bytes id))]
       (is (true? (get-in peek-res [:response "ok"])))
       (is (= 1 (count (get-in peek-res [:response "messages"]))))
       (is (= 1 (count (get-in peek-res [:response "broadcasts"]))))
@@ -250,17 +252,17 @@
       (is (= 1 (count (get-in peek-res [:state :broadcast-inbox]))) "Broadcast inbox MUST NOT be drained when peek? is true")
 
       ;; When peek is false, messages are drained
-      (let [drain-res (light-core/handle-command initial-st {"cmd" "inbox" "peek" false} (:privkey-bytes id))]
+      (let [drain-res (hub-dispatch/handle-command initial-st {"cmd" "inbox" "peek" false} (:privkey-bytes id))]
         (is (= 0 (count (get-in drain-res [:state :inbox]))))
         (is (= 0 (count (get-in drain-res [:state :broadcast-inbox])))))))
 
   (testing "inbox selective subnet draining only drains specified subnet"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          st (-> (light-core/init-light-state id {})
+          st (-> (hub-pers/init-light-state id {})
                  (assoc :broadcast-inbox [{:msg-id "b1" :text "alpha" :subnet-id "chat/alpha" :subnet_id "chat/alpha"}
                                           {:msg-id "b2" :text "beta" :subnet-id "chat/beta" :subnet_id "chat/beta"}]))
-          res (light-core/handle-command st {"cmd" "inbox" "subnet_id" "chat/alpha"} (:privkey-bytes id))]
+          res (hub-dispatch/handle-command st {"cmd" "inbox" "subnet_id" "chat/alpha"} (:privkey-bytes id))]
       (is (= 1 (count (get-in res [:response "broadcasts"]))))
       (is (= "alpha" (:text (first (get-in res [:response "broadcasts"])))))
       (is (= 1 (count (get-in res [:state :broadcast-inbox]))) "Only chat/alpha should be drained")
@@ -274,8 +276,8 @@
           sub-id "chat/simon-nexus-axiom"
           seq-num 1
           text "wire-string-key-test"
-          msg-id (light-core/compute-broadcast-msg-id sub-id sender-pub seq-num text)
-          sig-str (light-core/canonical-broadcast-str sub-id sender-pub seq-num msg-id text 0 nil)
+          msg-id (hub-msg/compute-broadcast-msg-id sub-id sender-pub seq-num text)
+          sig-str (hub-msg/canonical-broadcast-str sub-id sender-pub seq-num msg-id text 0 nil)
           sig (basalt/bytes->hex (crypto/sign (:privkey-bytes sender-id) (fressian/utf8->bytes sig-str)))
           wire-map {"sender" sender-pub
                     "seq" seq-num
@@ -283,8 +285,8 @@
                     "msg_id" msg-id
                     "subnet_id" sub-id
                     "signature" sig}
-          st (light-core/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
-          res (light-core/handle-wire-broadcast st wire-map)
+          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
+          res (hub-msg/handle-wire-broadcast st wire-map)
           bcast (first (get-in res [:state :broadcast-inbox]))]
       (is (some? bcast))
       (is (= msg-id (:msg-id bcast)))
@@ -367,16 +369,16 @@
                        :subnet-id "unsubscribed-subnet"
                        :signature sig}
           wire-bytes (fressian/encode-wire bcast-unsub)
-          st (light-core/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
-          res (light-core/handle-wire-payload st wire-bytes (:privkey-bytes id))]
+          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
+          res (hub-dispatch/handle-wire-payload st wire-bytes (:privkey-bytes id))]
       (is (empty? (get-in res [:state :broadcast-inbox]))
           "Broadcast on unsubscribed subnet MUST NOT be accepted into broadcast inbox")))
 
   (testing "subscribe-subnets verb adds new subnets to subscription set"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir))
-          st (light-core/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
-          res (light-core/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/alpha" "chat/beta"]} (:privkey-bytes id))]
+          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
+          res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/alpha" "chat/beta"]} (:privkey-bytes id))]
       (is (true? (get-in res [:response "ok"])))
       (is (contains? (get-in res [:state :subscribed-subnets]) "chat/alpha"))
       (is (contains? (get-in res [:state :subscribed-subnets]) "chat/beta"))
@@ -453,10 +455,10 @@
                 (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
                       inbox-items (vec (map (fn [i] {:session-id (str "s" i) :sender "alice" :text (str "msg" i) :msg-seq i}) (range num-msgs)))
                       bcast-items (vec (map (fn [i] {:msg-id (str "b" i) :msg_id (str "b" i) :sender "bob" :text (str "bcast" i) :subnet-id "devnet"}) (range num-bcasts)))
-                      st (-> (light-core/init-light-state id {})
+                      st (-> (hub-pers/init-light-state id {})
                              (assoc :inbox inbox-items :broadcast-inbox bcast-items))
-                      peek-res (light-core/handle-command st {"cmd" "inbox" "peek" true} (:privkey-bytes id))
-                      drain-res (light-core/handle-command st {"cmd" "inbox" "peek" false} (:privkey-bytes id))]
+                      peek-res (hub-dispatch/handle-command st {"cmd" "inbox" "peek" true} (:privkey-bytes id))
+                      drain-res (hub-dispatch/handle-command st {"cmd" "inbox" "peek" false} (:privkey-bytes id))]
                   (and (= (count (get-in peek-res [:state :inbox])) num-msgs)
                        (= (count (get-in peek-res [:state :broadcast-inbox])) num-bcasts)
                        (= (count (get-in drain-res [:state :inbox])) 0)

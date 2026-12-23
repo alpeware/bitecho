@@ -11,7 +11,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.mesh :as mesh]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -259,7 +263,7 @@
                            :ledger {agent-pk (account/map->AccountState {:balance 777000 :seq 3 :deps ["tx-a"]})}}
           sent-payloads (atom [])
           fake-agent-node {:state-atom (atom {})}
-          query-env (light-core/build-chain-state-query-envelope agent-pk (kp->sk agent-kp) {"nonce" "nonce-fast-1"})
+          query-env (hub-sync/build-chain-state-query-envelope agent-pk (kp->sk agent-kp) {"nonce" "nonce-fast-1"})
           signed-wire (fressian/encode-wire query-env)]
       (with-redefs [api/set-callbacks! (fn [_node cbs] cbs)
                     api/send! (fn [_node payload _cid]
@@ -306,8 +310,8 @@
                                       :epoch 50
                                       :p2p {:connected? true :phase :open}}}}
           state-closed (assoc-in state-open [:sessions sid :p2p :connected?] false)
-          ack-open (light-core/build-session-ack-envelope state-open sid bob-pk 1 1 [1] (kp->sk alice-kp))
-          ack-closed (light-core/build-session-ack-envelope state-closed sid bob-pk 1 1 [1] (kp->sk alice-kp))]
+          ack-open (hub-msg/build-session-ack-envelope state-open sid bob-pk 1 1 [1] (kp->sk alice-kp))
+          ack-closed (hub-msg/build-session-ack-envelope state-closed sid bob-pk 1 1 [1] (kp->sk alice-kp))]
       (is (true? (:p2p-direct? ack-open)))
       (is (= bob-pk (:p2p-peer ack-open)))
       (is (= sid (:p2p-session-id ack-open)))
@@ -330,8 +334,8 @@
                        :recipient bob-pk
                        :seq 1
                        :epoch 50}
-          zero-burn-env (-> (#'light-core/build-gossip-envelope
-                             alice-pk (kp->sk alice-kp) (#'light-core/freeze-payload msg-payload) 0 "devnet.bitecho.org")
+          zero-burn-env (-> (#'hub-common/build-gossip-envelope
+                             alice-pk (kp->sk alice-kp) (#'hub-pers/freeze-payload msg-payload) 0 "devnet.bitecho.org")
                             (assoc :p2p-direct? true
                                    :p2p-peer bob-pk
                                    :p2p-session-id sid))
@@ -349,7 +353,7 @@
                                                           :msg-payload msg-payload
                                                           :gossip-env zero-burn-env}}
                                               :outbox-order [1]}}}
-          retrans (light-core/retransmit-unacked-outbox state-disconnected sid 1000 0 (kp->sk alice-kp))
+          retrans (hub-dispatch/retransmit-unacked-outbox state-disconnected sid 1000 0 (kp->sk alice-kp))
           env (first (:net-envelopes retrans))]
       (is (= 1 (:count retrans)))
       (is (map? env))

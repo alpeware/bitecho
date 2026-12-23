@@ -21,7 +21,7 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.rpc.correlate :as correlate]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.rpc.service-gateway :as gw]
@@ -355,9 +355,9 @@
                :peer-rpc-pending {}
                :diagnostics {}}
           ;; Close s1 -> ONLY ["s1" "shared-1"] is evicted; ["s2" "shared-1"] stays live!
-          st1 (light-core/bump-peer-rpc-generation st0 "s1")
+          st1 (hub-dispatch/bump-peer-rpc-generation st0 "s1")
           ;; Sweep at 7000ms -> ["s2" "shared-1"] times out via correlate!
-          swept (light-core/sweep-expired-peer-rpc-pending st1 7000)]
+          swept (hub-dispatch/sweep-expired-peer-rpc-pending st1 7000)]
       (is (not (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s1" "shared-1"])))
       (is (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s2" "shared-1"]))
       (is (= 1 (get-in st1 [:diagnostics :peer-rpc-session-closed])))
@@ -387,7 +387,7 @@
                :peer-rpc-pending {"dup-1" {:session-id "s1" :peer pk-b :op :status-summary :ts-ms 1000 :timeout-ms 5000 :deadline-ms 6000}}
                :diagnostics {}}
           ;; Duplicate req_id -> MUST fail closed BEFORE exec-send (ok:false, 0 :net-envelopes, tx-seq unchanged!)
-          res-dup (light-core/handle-command st0
+          res-dup (hub-dispatch/handle-command st0
                                              {"cmd" "rpc"
                                               "session_id" "s1"
                                               "op" "status"
@@ -395,7 +395,7 @@
                                               "now_ms" 1010}
                                              (:private kp-a))
           ;; Fresh req_id when max-pending=1 is full -> MUST fail closed BEFORE exec-send!
-          res-full (light-core/handle-command st0
+          res-full (hub-dispatch/handle-command st0
                                               {"cmd" "rpc"
                                                "session_id" "s1"
                                                "op" "status"
@@ -407,9 +407,9 @@
                   :peer-rpc-session-generation {}
                   :diagnostics {}}
           st-ev3 (-> st-ev0
-                     (light-core/bump-peer-rpc-generation "p1")
-                     (light-core/bump-peer-rpc-generation "p2")
-                     (light-core/bump-peer-rpc-generation "p3"))]
+                     (hub-dispatch/bump-peer-rpc-generation "p1")
+                     (hub-dispatch/bump-peer-rpc-generation "p2")
+                     (hub-dispatch/bump-peer-rpc-generation "p3"))]
       (is (false? (get-in res-dup [:response "ok"])))
       (is (= "rpc-duplicate-pending-req-id" (get-in res-dup [:response "error"])))
       (is (empty? (:net-envelopes res-dup)))

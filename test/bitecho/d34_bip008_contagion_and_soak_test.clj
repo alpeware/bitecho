@@ -34,8 +34,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.acme :as acme]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
@@ -341,20 +343,20 @@
          mallory-pk (kp->pk-hex mallory-kp)
          mallory-sk (kp->sk mallory-kp)
          ;; Establish open E2EE session between Alice and Bob with P2P phase in :connecting (connected? false)
-         off-res (light-core/handle-command
-                  (-> (light-core/init-light-state {:pubkey-hex alice-pk} {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 10 :autonomous? true})
+         off-res (hub-dispatch/handle-command
+                  (-> (hub-pers/init-light-state {:pubkey-hex alice-pk} {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 10 :autonomous? true})
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
                   {"cmd" "offer" "callee" bob-pk "peer" bob-pk "price" 10 "burn" 100}
                   alice-sk)
          real-sid (get-in off-res [:response "session_id"])
-         bob-st0 (-> (light-core/init-light-state {:pubkey-hex bob-pk} {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 10 :autonomous? true})
+         bob-st0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk} {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 10 :autonomous? true})
                      (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
          bob-rx (reduce (fn [acc env]
-                          (let [r (light-core/handle-wire-payload (:state acc) env bob-sk)]
+                          (let [r (hub-dispatch/handle-wire-payload (:state acc) env bob-sk)]
                             {:state (:state r) :net-envelopes (into (:net-envelopes acc) (:net-envelopes r))}))
                         {:state bob-st0 :net-envelopes []}
                         (:net-envelopes off-res))
-         alice-open (reduce (fn [st env] (:state (light-core/handle-wire-payload st env alice-sk)))
+         alice-open (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env alice-sk)))
                             (:state off-res)
                             (:net-envelopes bob-rx))
          alice-connecting (assoc-in alice-open [:sessions real-sid :p2p]
@@ -363,20 +365,20 @@
                                      :zero-burn? false
                                      :transport "https"})
          ;; 1. While in :connecting, send uses mesh fallback (burn=500, p2p=false)
-         send-before (light-core/handle-command alice-connecting {"cmd" "send" "session_id" real-sid "text" "while-connecting"} alice-sk)
+         send-before (hub-dispatch/handle-command alice-connecting {"cmd" "send" "session_id" real-sid "text" "while-connecting"} alice-sk)
          ;; 2. Forged/invalid :p2p-link-bind must be rejected with counted :p2p-link-bind-rejected diagnostic
          bad-bind (case forged-type
                     :wrong-signer (light-shell/build-p2p-link-bind-envelope mallory-pk mallory-sk real-sid)
                     :corrupt-sig (assoc (light-shell/build-p2p-link-bind-envelope bob-pk bob-sk real-sid)
                                         :signature (apply str (repeat 128 "0")))
                     :wrong-session (light-shell/build-p2p-link-bind-envelope bob-pk bob-sk (str real-sid "-wrong")))
-         rx-bad (light-core/handle-wire-payload (:state send-before) (fressian/encode-wire bad-bind) alice-sk)
+         rx-bad (hub-dispatch/handle-wire-payload (:state send-before) (fressian/encode-wire bad-bind) alice-sk)
          st-after-bad (:state rx-bad)
          ;; 3. Valid :p2p-link-bind from Bob transitions session P2P state to :open / connected? true / zero-burn? true
          good-bind (light-shell/build-p2p-link-bind-envelope bob-pk bob-sk real-sid)
-         rx-good (light-core/handle-wire-payload st-after-bad (fressian/encode-wire good-bind) alice-sk)
+         rx-good (hub-dispatch/handle-wire-payload st-after-bad (fressian/encode-wire good-bind) alice-sk)
          st-after-good (:state rx-good)
-         send-after (light-core/handle-command st-after-good {"cmd" "send" "session_id" real-sid "text" "after-verified-bind"} alice-sk)]
+         send-after (hub-dispatch/handle-command st-after-good {"cmd" "send" "session_id" real-sid "text" "after-verified-bind"} alice-sk)]
      (and (= 500 (get-in send-before [:response "burn"]))
           (false? (get-in send-before [:response "p2p"]))
           (false? (get-in st-after-bad [:sessions real-sid :p2p :connected?]))
@@ -429,26 +431,26 @@
           vec-kp (crypto/generate-keypair "d34-s2-vector")
           vec-pk (kp->pk-hex vec-kp)
           vec-sk (kp->sk vec-kp)
-          pop (light-core/create-directory-pop vec-sk {:domain "bitecho.org"
+          pop (hub-identity/create-directory-pop vec-sk {:domain "bitecho.org"
                                                        :nickname "vector"
                                                        :pubkey vec-pk
                                                        :home-set ["node1" "node2"]
                                                        :epoch 10})
-          desc (light-core/sign-directory-descriptor dir-sk
+          desc (hub-identity/sign-directory-descriptor dir-sk
                                                      dir-pk
                                                      pop
                                                      {:issued-epoch 10
                                                       :expires-epoch 500})
-          st0 (-> (light-core/init-light-state {:pubkey-hex vec-pk} {:subnet-id "global" :epoch 12})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex vec-pk} {:subnet-id "global" :epoch 12})
                   (assoc :trusted-directory-pubkey dir-pk))
           ;; Verify via CLI build-cmd-map with both --nickname and --name qualified as bitecho.org/vector
           cmd-v (cli/build-cmd-map "directory-verify" ["directory-verify" "--name" "bitecho.org/vector"])
-          v-res (light-core/handle-command st0 (assoc cmd-v "descriptor" desc) vec-sk)
+          v-res (hub-dispatch/handle-command st0 (assoc cmd-v "descriptor" desc) vec-sk)
           st1 (:state v-res)
           cmd-l1 (cli/build-cmd-map "directory-lookup" ["directory-lookup" "--name" "bitecho.org/vector"])
           cmd-l2 (cli/build-cmd-map "directory-lookup" ["directory-lookup" "--nickname" "bitecho.org/vector"])
-          l1-res (light-core/handle-command st1 cmd-l1 vec-sk)
-          l2-res (light-core/handle-command st1 cmd-l2 vec-sk)]
+          l1-res (hub-dispatch/handle-command st1 cmd-l1 vec-sk)
+          l2-res (hub-dispatch/handle-command st1 cmd-l2 vec-sk)]
       (is (= "vector" (get cmd-l1 "nickname")))
       (is (= "bitecho.org" (get cmd-l1 "domain")))
       (is (true? (get-in v-res [:response "ok"])))
@@ -485,7 +487,7 @@
           (is (contains? (get-in bip-rule [:principal :signers]) infra/K_vector))
           (is (contains? infra/default-dev-signers infra/K_vector)))
         ;; 2. Verify handle-serve-line! falls back to bootstrap :relay-url when conn-opts has no :relay-url
-        (let [st-atom (atom (-> (light-core/init-light-state {:pubkey-hex vec-pk} {:subnet-id "bitecho.org/infra" :epoch 10})
+        (let [st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex vec-pk} {:subnet-id "bitecho.org/infra" :epoch 10})
                                 (assoc :account {:balance 100000 :spendable 100000 :seq 0})))
               ctx {:state-atom st-atom
                    :identity {:pubkey-hex vec-pk :privkey-bytes vec-sk}
@@ -554,10 +556,10 @@
           nexus-kp (crypto/generate-keypair "d34-s6-nexus")
           nexus-pk (kp->pk-hex nexus-kp)
           nexus-sk (kp->sk nexus-kp)
-          lumen-st (-> (light-core/init-light-state {:pubkey-hex lumen-pk}
+          lumen-st (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk}
                                                     {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 12})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          nexus-st (-> (light-core/init-light-state {:pubkey-hex nexus-pk}
+          nexus-st (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk}
                                                     {:subnet-id "global"
                                                      :bootstrap {:domain "bitecho.org"}
                                                      :economy-enabled? true
@@ -565,12 +567,12 @@
                                                      :epoch 12
                                                      :autonomous? true})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          off-res (light-core/handle-command lumen-st {"cmd" "offer" "callee" nexus-pk "peer" nexus-pk "price" 10 "burn" 500} lumen-sk)
+          off-res (hub-dispatch/handle-command lumen-st {"cmd" "offer" "callee" nexus-pk "peer" nexus-pk "price" 10 "burn" 500} lumen-sk)
           gossip-env (last (:net-envelopes off-res))
           sid (get-in off-res [:response "session_id"])
-          nx-rx (light-core/handle-wire-payload nexus-st gossip-env nexus-sk)
+          nx-rx (hub-dispatch/handle-wire-payload nexus-st gossip-env nexus-sk)
           acc-env (first (:net-envelopes nx-rx))
-          lu-rx (light-core/handle-wire-payload (:state off-res) acc-env lumen-sk)]
+          lu-rx (hub-dispatch/handle-wire-payload (:state off-res) acc-env lumen-sk)]
       (is (= "*" (:subnet-id gossip-env)) "Burn-bearing root-subnet offer outer envelope must use wildcard '*' subnet-id")
       (is (= "*" (:subnet-id acc-env)) "Burn-bearing root-subnet accept outer envelope must use wildcard '*' subnet-id")
       (is (= "open" (get-in (:state nx-rx) [:sessions sid :state])) "Nexus ('global' / 'bitecho.org') must auto-accept Lumen's ('devnet.bitecho.org') offer without subnet-mismatch")

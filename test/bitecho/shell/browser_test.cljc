@@ -10,7 +10,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as state-machine]
             #?(:clj [clojure.java.io :as io])
@@ -639,7 +640,7 @@
             locked-escrow (assoc (get-in sm5 [:escrows esc-id-locked]) :finalized-epoch nil :subnet-id "global")
             released-escrow (get-in sm5 [:escrows esc-id-released])
             refunded-escrow (get-in sm5 [:escrows esc-id-refunded])
-            base-light (light-core/init-light-state {:pubkey-hex pub1}
+            base-light (hub-pers/init-light-state {:pubkey-hex pub1}
                                                     {:economy-enabled? true
                                                      :burn-floor 100
                                                      :autonomous? false})
@@ -696,7 +697,7 @@
                                                    :shared-secret "SECRET-SHARED"
                                                    :session-keys {:tx "SECRET-TX" :rx "SECRET-RX"}}})
             sanitized-light (browser/sanitize-state-for-persistence populated-light)
-            base-anchor (light-core/init-anchor-state {:pubkey pub1} {:privkey-bytes "SECRET-ANCHOR-PRIV"})
+            base-anchor (hub-dispatch/init-anchor-state {:pubkey pub1} {:privkey-bytes "SECRET-ANCHOR-PRIV"})
             sanitized-anchor (browser/sanitize-state-for-persistence base-anchor)
             base-conn (browser/initial-conn-state {:peer-id "node1" :subnet-id "global"})
             sanitized-conn (browser/sanitize-state-for-persistence base-conn)
@@ -723,7 +724,7 @@
                                  :close-count :dial-failures :event-seq :recent-events)
             loaded-light (atom nil)
             pqc-pid "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
-            pqc-light (-> (light-core/init-light-state {:pubkey-hex pub1 :principal-id pqc-pid :sig-alg :mldsa65}
+            pqc-light (-> (hub-pers/init-light-state {:pubkey-hex pub1 :principal-id pqc-pid :sig-alg :mldsa65}
                                                        {:economy-enabled? true
                                                         :require-pqc? true
                                                         :require-pqc-identity? true})
@@ -1026,10 +1027,10 @@
          (let [off1 (js->clj (browser-main/open-channel node "nexus" 10 500) :keywordize-keys true)
                sid-offered (:sessionId off1)
                ;; Peer sends an inbound offer at epoch + 10 (within max-epoch-skew 15, > default 2)
-               peer-st0 (-> (light-core/init-light-state {:pubkey-hex peer-pub}
+               peer-st0 (-> (hub-pers/init-light-state {:pubkey-hex peer-pub}
                                                          {:subnet-id "global" :economy-enabled? false})
                             (assoc :epoch 12 :epoch-initialized? true))
-               peer-off-cmd (light-core/handle-command peer-st0
+               peer-off-cmd (hub-dispatch/handle-command peer-st0
                                                        {"cmd" "offer" "callee" my-pub "price" 10 "burn" 500}
                                                        peer-priv)
                offer-env (last (:net-envelopes peer-off-cmd))
@@ -1059,8 +1060,8 @@
                (is (= 1 (:envelopesSent send-by-sid))))
              ;; 5. Incoming sealed message populates :peer in :chat-history from :from_petname / :from
              ;;    and duplicate gossip delivery across multiple validators is deduplicated in :chat-history
-             (let [peer-st1 (:state (light-core/handle-wire-payload (:state peer-off-cmd) accept-env peer-priv))
-                   peer-msg-cmd (light-core/handle-command peer-st1
+             (let [peer-st1 (:state (hub-dispatch/handle-wire-payload (:state peer-off-cmd) accept-env peer-priv))
+                   peer-msg-cmd (hub-dispatch/handle-command peer-st1
                                                            {"cmd" "send" "session_id" sid-open "text" "welcome from nexus"}
                                                            peer-priv)
                    msg-env (last (:net-envelopes peer-msg-cmd))]
@@ -1071,7 +1072,7 @@
                  (is (= "nexus" (:peer last-chat)))
                  (is (= sid-open (:sessionId last-chat)))
                  (is (= 1 (:seq last-chat))))
-               (let [peer-msg2-cmd (light-core/handle-command (:state peer-msg-cmd)
+               (let [peer-msg2-cmd (hub-dispatch/handle-command (:state peer-msg-cmd)
                                                               {"cmd" "send" "session_id" sid-open "text" "deduped-msg"}
                                                               peer-priv)
                      msg2-env (last (:net-envelopes peer-msg2-cmd))
@@ -1163,7 +1164,7 @@
           pub (fressian/bytes->hex (:public kp))
           priv (:private kp)
           identity {:public-key (:public kp) :private-key (:private kp) :pubkey-hex pub}
-          initial-st (light-core/init-light-state identity {})]
+          initial-st (hub-pers/init-light-state identity {})]
       (testing "exec-browser-cli status"
         (let [res (browser/exec-browser-cli initial-st "status" priv)]
           (is (true? (:ok? res)))

@@ -15,7 +15,7 @@
             #?(:cljs [bitecho.core.data :as data])
             #?(:cljs [bitecho.crypto :as crypto])
             #?(:cljs [bitecho.fressian :as fressian])
-            #?(:cljs [bitecho.light-node.core :as light-core])
+            #?(:cljs [bitecho.hub.persistence :as hub-pers])
             #?(:cljs [bitecho.storage.chunk-constants :as chunk-const])
             #?(:cljs [goog.object :as gobj])
             [bitecho.browser-cli :as browser-cli]
@@ -207,7 +207,7 @@
                     chunk1-mode (atom :ok)
                     na (atom {:relay-url base-url
                               :conn {:diagnostics {}}
-                              :light-state (light-core/init-light-state {:pubkey owner-pk} {:subnet-id subnet})})
+                              :light-state (hub-pers/init-light-state {:pubkey owner-pk} {:subnet-id subnet})})
                     orig-fetch (when (exists? js/fetch) js/fetch)
                     restore-fetch! (fn [] (set! js/globalThis.fetch orig-fetch))]
                 (set! js/globalThis.fetch

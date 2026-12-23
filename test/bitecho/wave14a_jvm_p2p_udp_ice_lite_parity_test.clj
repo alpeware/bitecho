@@ -9,7 +9,8 @@
    3. JVM `probe-stun-srflx!` succeeds against a real RFC 5389 UDP STUN responder and
       fails closed on timeout with counted `:stun-gather-failed` and ZERO raw IPs."
   (:require [bitecho.core.protocol.stun :as stun]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node :as light-shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -95,17 +96,17 @@
     (let [id-a (make-temp-identity)
           id-b (make-temp-identity)
           port-a (alloc-free-udp-port)
-          state-a0 (light-core/init-light-state id-a {:subnet-id "devnet.bitecho.org"})
-          state-b0 (light-core/init-light-state id-b {:subnet-id "devnet.bitecho.org"})
-          off-res (light-core/handle-command state-a0 {"cmd" "offer" "to" (:pubkey-hex id-b)} (:privkey-bytes id-a))
+          state-a0 (hub-pers/init-light-state id-a {:subnet-id "devnet.bitecho.org"})
+          state-b0 (hub-pers/init-light-state id-b {:subnet-id "devnet.bitecho.org"})
+          off-res (hub-dispatch/handle-command state-a0 {"cmd" "offer" "to" (:pubkey-hex id-b)} (:privkey-bytes id-a))
           sid (get-in off-res [:response "session_id"])
           state-a-off (:state off-res)
-          b-off-res (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (:privkey-bytes id-b))))
+          b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             state-b0
                             (:net-envelopes off-res))
-          b-acc-res (light-core/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
+          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
           state-b-open (:state b-acc-res)
-          state-a-open (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (:privkey-bytes id-a))))
+          state-a-open (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                                state-a-off
                                (:net-envelopes b-acc-res))
           state-atom-a (atom state-a-open)
@@ -132,7 +133,7 @@
         (is (= port-a (:udp-port listener)))
 
         ;; Register UDP offer candidate on A and dial from B over UDP ONLY
-        (let [p2p-off (light-core/handle-command @state-atom-a
+        (let [p2p-off (hub-dispatch/handle-command @state-atom-a
                                                  {"cmd" "p2p-offer"
                                                   "session_id" sid
                                                   "candidates" [(str "udp://127.0.0.1:" port-a)]}
@@ -157,7 +158,7 @@
           (is (some #(= "p2p-connected" (get % "event")) @events-a))
 
           ;; Send zero-burn direct encrypted DM over UDP DataChannel
-          (let [send-res (light-core/handle-command @state-atom-b
+          (let [send-res (hub-dispatch/handle-command @state-atom-b
                                                     {"cmd" "send" "session_id" sid "text" "wave14a direct udp zero burn"}
                                                     (:privkey-bytes id-b))]
             (is (= 0 (get-in send-res [:response "burn"])))
@@ -194,7 +195,7 @@
                             (let [^bytes resp-bytes (:response handled)
                                   resp-pkt (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) (.getPort pkt))]
                               (.send srv resp-pkt))))))
-            st-atom (atom (light-core/init-light-state (make-temp-identity) {}))
+            st-atom (atom (hub-pers/init-light-state (make-temp-identity) {}))
             res (light-shell/probe-stun-srflx! [{:host "127.0.0.1" :port stun-port}]
                                                {:state-atom st-atom :timeout-ms 1500})]
         @srv-fut
@@ -205,7 +206,7 @@
 
   (testing "probe-stun-srflx! fails closed with counted :stun-gather-failed and ZERO raw IPs on timeout"
     (let [dead-port (alloc-free-udp-port)
-          st-atom (atom (light-core/init-light-state (make-temp-identity) {}))
+          st-atom (atom (hub-pers/init-light-state (make-temp-identity) {}))
           res (light-shell/probe-stun-srflx! [{:host "127.0.0.1" :port dead-port}]
                                              {:state-atom st-atom :timeout-ms 150})
           diag-str (pr-str (:diagnostics @st-atom))]

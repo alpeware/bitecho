@@ -10,8 +10,9 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
-            [bitecho.light-node.core :as light-core]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -23,7 +24,7 @@
   (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
         kp (crypto/pure-ed25519-keypair seed)
         pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        st (-> (light-core/init-light-state {:pubkey-hex pub-hex}
+        st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                             {:subnet-id subnet-id
                                              :subscribed-subnets #{subnet-id}
                                              :epoch 100})
@@ -43,7 +44,7 @@
     subnet (gen/elements ["devnet.bitecho.org" "bitecho.org/marketplace" "bitecho.org/alpha"])]
    (let [pub-node (make-test-node (str "pub-" subnet "-" seq-n) subnet)
          peer-node (make-test-node (str "peer-" subnet "-" seq-n) "bitecho.org/beta")
-         res (light-core/handle-command
+         res (hub-dispatch/handle-command
               (:state pub-node)
               {"cmd" "capability-publish"
                "subnet_id" subnet
@@ -58,7 +59,7 @@
          rep-env (first (:net-envelopes res))
          wire-bytes (when rep-env (fressian/encode-wire rep-env))
          peer-st (if wire-bytes
-                   (:state (light-core/handle-wire-payload
+                   (:state (hub-dispatch/handle-wire-payload
                             (:state peer-node) wire-bytes (:priv peer-node)
                             {:now-ms 1000}))
                    (:state peer-node))
@@ -94,7 +95,7 @@
     revoke-cap? gen/boolean]
    (let [prov (make-test-node (str "prov-" pub-price "-" has-trace-consent? "-" revoke-cap?) "bitecho.org/alpha")
          ;; 1. Publish public service capability on bitecho.org/alpha
-         r1 (light-core/handle-command
+         r1 (hub-dispatch/handle-command
              (:state prov)
              {"cmd" "capability-publish"
               "subnet_id" "bitecho.org/alpha"
@@ -107,7 +108,7 @@
              (:priv prov))
          ;; 2. Optionally publish :capability/traces consent
          st2 (if has-trace-consent?
-               (:state (light-core/handle-command
+               (:state (hub-dispatch/handle-command
                         (:state r1)
                         {"cmd" "capability-publish"
                          "subnet_id" "bitecho.org/alpha"
@@ -119,7 +120,7 @@
                         (:priv prov)))
                (:state r1))
          ;; 3. Publish a scenario-only capability that must NEVER leak cross-subnet
-         st3 (:state (light-core/handle-command
+         st3 (:state (hub-dispatch/handle-command
                       st2
                       {"cmd" "capability-publish"
                        "subnet_id" "bitecho.org/alpha"
@@ -131,7 +132,7 @@
                       (:priv prov)))
          ;; 4. Optionally revoke the public capability at seq 2
          st4 (if revoke-cap?
-               (:state (light-core/handle-command
+               (:state (hub-dispatch/handle-command
                         st3
                         {"cmd" "capability-publish"
                          "subnet_id" "bitecho.org/alpha"
@@ -144,7 +145,7 @@
                         (:priv prov)))
                st3)
          ;; Query public code-review from caller-sub with trace consent required
-         q-res (light-core/handle-command
+         q-res (hub-dispatch/handle-command
                 st4
                 {"cmd" "capability-list"
                  "cross_subnet" true
@@ -157,7 +158,7 @@
                 (:priv prov))
          q-resp (:response q-res)
          ;; Query scenario-only research from caller-sub (must be denied!)
-         q-priv (light-core/handle-command
+         q-priv (hub-dispatch/handle-command
                  st4
                  {"cmd" "capability-list"
                   "cross_subnet" true
@@ -182,7 +183,7 @@
 (deftest capability-publish-fail-closed-and-legacy-list-compat-test
   (testing "capability-publish rejects invalid :scope fail-closed with counted diagnostic"
     (let [n (make-test-node "bad-scope-node" "devnet.bitecho.org")
-          res (light-core/handle-command
+          res (hub-dispatch/handle-command
                (:state n)
                {"cmd" "capability-publish"
                 "subnet_id" "devnet.bitecho.org"
@@ -196,7 +197,7 @@
 
   (testing "legacy capability-list without cross_subnet keeps exact backwards-compatible response shape"
     (let [n (make-test-node "legacy-list-node" "devnet.bitecho.org")
-          r1 (light-core/handle-command
+          r1 (hub-dispatch/handle-command
               (:state n)
               {"cmd" "capability-publish"
                "subnet_id" "devnet.bitecho.org"
@@ -205,7 +206,7 @@
                "price_echo" 25
                "seq" 1}
               (:priv n))
-          r2 (light-core/handle-command
+          r2 (hub-dispatch/handle-command
               (:state r1)
               {"cmd" "capability-list"
                "subnet_id" "devnet.bitecho.org"}
@@ -217,7 +218,7 @@
 
   (testing "expiring capability fails closed when now_ms is omitted in cross-subnet capability-list"
     (let [n (make-test-node "expiry-node" "bitecho.org/alpha")
-          r1 (light-core/handle-command
+          r1 (hub-dispatch/handle-command
               (:state n)
               {"cmd" "capability-publish"
                "subnet_id" "bitecho.org/alpha"
@@ -228,7 +229,7 @@
                "scope" "public"
                "expires_at_ms" 999999}
               (:priv n))
-          q-no-now (light-core/handle-command
+          q-no-now (hub-dispatch/handle-command
                     (:state r1)
                     {"cmd" "capability-list"
                      "cross_subnet" true
@@ -244,7 +245,7 @@
   (testing "Axiom M1 + L1 + L2 regressions: tombstone/revoke/verify-fail retract cross-subnet [:cap/key], cid preserved, bad expires_at_ms/revoked fail closed"
     (let [n (make-test-node "axiom-m1-l1-l2-node" "bitecho.org/alpha")
           ;; L2: invalid expires_at_ms and non-boolean revoked fail closed
-          r-bad-exp (light-core/handle-command
+          r-bad-exp (hub-dispatch/handle-command
                      (:state n)
                      {"cmd" "capability-publish"
                       "subnet_id" "bitecho.org/alpha"
@@ -253,7 +254,7 @@
                       "scope" "public"
                       "expires_at_ms" "not-a-timestamp"}
                      (:priv n))
-          r-bad-rev (light-core/handle-command
+          r-bad-rev (hub-dispatch/handle-command
                      (:state n)
                      {"cmd" "capability-publish"
                       "subnet_id" "bitecho.org/alpha"
@@ -263,7 +264,7 @@
                       "revoked" "yes"}
                      (:priv n))
           ;; Publish valid public capability and verify L1 cid preservation
-          r-pub (light-core/handle-command
+          r-pub (hub-dispatch/handle-command
                  (:state n)
                  {"cmd" "capability-publish"
                   "subnet_id" "bitecho.org/alpha"
@@ -276,7 +277,7 @@
           pub-cid (get-in r-pub [:response "cid"])
           pub-path (get-in r-pub [:response "path"])
           pub-ptr (get-in r-pub [:response "pointer"])
-          q-live (light-core/handle-command
+          q-live (hub-dispatch/handle-command
                   (:state r-pub)
                   {"cmd" "capability-list"
                    "cross_subnet" true

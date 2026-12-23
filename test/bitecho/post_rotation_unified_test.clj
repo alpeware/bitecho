@@ -14,7 +14,8 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -198,14 +199,14 @@
   (let [alice (make-rotated-identity "alice-ln" 10)
         bob-kp (crypto/generate-keypair)
         bob-pk (basalt/bytes->hex (:public bob-kp))
-        ln-state (-> (light-core/init-light-state
+        ln-state (-> (hub-pers/init-light-state
                       {:pubkey (:ed-pub-hex alice)
                        :principal-id (:principal-id alice)
                        :sig-alg :mldsa65}
                       {:network-uri "devnet.bitecho.org"})
                      (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps []}))]
     (testing "rotated light-node missing ML-DSA-65 keypair fails closed with counted diagnose"
-      (let [res (light-core/handle-command
+      (let [res (hub-dispatch/handle-command
                  ln-state
                  {"cmd" "transfer" "receiver" bob-pk "amount" 1000 "burn" 500}
                  (:private (:ed-kp alice)))]
@@ -215,7 +216,7 @@
         (is (= 1 (get-in res [:state :diagnostics :transfer-missing-mldsa65-keypair])))))
 
     (testing "rotated light-node with ML-DSA-65 keypair in opts produces valid PQC transfer and never stores secret in state"
-      (let [res (light-core/handle-command
+      (let [res (hub-dispatch/handle-command
                  ln-state
                  {"cmd" "transfer" "receiver" bob-pk "amount" 1000 "burn" 500}
                  (:private (:ed-kp alice))
@@ -323,7 +324,7 @@
                 :state
                 (sm/apply-principal-rotation (:rotation-record bob) stub-dsa)
                 :state)
-        ln-state (-> (light-core/init-light-state
+        ln-state (-> (hub-pers/init-light-state
                       {:pubkey (:ed-pub-hex alice)
                        :principal-id (:principal-id alice)
                        :sig-alg :mldsa65}
@@ -361,7 +362,7 @@
       (let [pqc-opts {:mldsa65-pk-hex (:mldsa-pk-hex alice)
                       :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))
                       :dsa-provider stub-dsa}
-            ln-settle (light-core/handle-command
+            ln-settle (hub-dispatch/handle-command
                        ln-state
                        {"cmd" "settle-intent" "receiver" (:ed-pub-hex bob) "amount" 1000}
                        (:private (:ed-kp alice))
@@ -369,7 +370,7 @@
             settle-ev (assoc (:event (first (:net-envelopes ln-settle)))
                              :sender (:ed-pub-hex alice))
             res-settle (sm/handle-event st0 settle-ev)
-            ln-lock (light-core/handle-command
+            ln-lock (hub-dispatch/handle-command
                      ln-state
                      {"cmd" "lock-intent"
                       "receiver" (:ed-pub-hex bob)
@@ -420,7 +421,7 @@
             pqc-opts {:mldsa65-pk-hex (:mldsa-pk-hex alice)
                       :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))
                       :dsa-provider stub-dsa}
-            ln-settle (light-core/handle-command
+            ln-settle (hub-dispatch/handle-command
                        ln-state
                        {"cmd" "settle-intent" "receiver" (:ed-pub-hex bob) "amount" 1000}
                        (:private (:ed-kp alice))
@@ -428,7 +429,7 @@
             settle-ev (assoc (:event (first (:net-envelopes ln-settle))) :sender (:ed-pub-hex alice))
             staged-settle (sm/handle-event cons-st settle-ev)
             rcpt-settle (first (:pending-receipts (:state staged-settle)))
-            ln-lock (light-core/handle-command
+            ln-lock (hub-dispatch/handle-command
                      ln-state
                      {"cmd" "lock-intent"
                       "receiver" (:ed-pub-hex bob)
@@ -469,7 +470,7 @@
                            sig (basalt/bytes->hex (crypto/sign (:private (:ed-kp alice)) (sm/receipt-signing-bytes base)))]
                        (assoc base :signature sig))
             ;; 2. lock-intent -> release-intent (payer-authorized ML-DSA-65 proof) in consensus mode
-            ln-lock1 (light-core/handle-command
+            ln-lock1 (hub-dispatch/handle-command
                       ln-state
                       {"cmd" "lock-intent"
                        "receiver" (:ed-pub-hex bob)
@@ -481,7 +482,7 @@
             eid1 (get-in ln-lock1 [:response "escrow_id"])
             st-locked1 (:state (sm/handle-event st0 (assoc (:event (first (:net-envelopes ln-lock1))) :sender (:ed-pub-hex alice))))
             cons-locked1 (assoc st-locked1 :peers-map {"p1" {:pubkey val-pk}})
-            ln-rel1 (light-core/handle-command
+            ln-rel1 (hub-dispatch/handle-command
                      (:state ln-lock1)
                      {"cmd" "release-intent" "escrow_id" eid1}
                      (:private (:ed-kp alice))
@@ -490,12 +491,12 @@
             staged-rel1 (sm/handle-event cons-locked1 rel-ev1)
             rcpt-rel1 (first (:pending-receipts (:state staged-rel1)))
             ;; 3. lock-intent -> refund-intent (receiver voluntary ML-DSA-65 proof) in consensus mode
-            bob-ln (light-core/init-light-state
+            bob-ln (hub-pers/init-light-state
                     {:pubkey (:ed-pub-hex bob)
                      :principal-id (:principal-id bob)
                      :sig-alg :mldsa65}
                     {:network-uri "devnet.bitecho.org"})
-            ln-ref1 (light-core/handle-command
+            ln-ref1 (hub-dispatch/handle-command
                      bob-ln
                      {"cmd" "refund-intent" "escrow_id" eid1}
                      (:private (:ed-kp bob))
@@ -504,7 +505,7 @@
             staged-ref1 (sm/handle-event cons-locked1 ref-ev1)
             rcpt-ref1 (first (:pending-receipts (:state staged-ref1)))
             ;; 4. bounty-create & bounty-settle with ML-DSA-65 :principal-proof
-            ln-bc (light-core/handle-command
+            ln-bc (hub-dispatch/handle-command
                    ln-state
                    {"cmd" "bounty-create"
                     "bounty_id" "b-pqc-1"
@@ -515,7 +516,7 @@
             bc-rcpt (some #(when (= :bounty-create (get-in % [:event :type])) (:event %)) (:net-envelopes ln-bc))
             auditor-kp (crypto/generate-keypair)
             auditor-pk (basalt/bytes->hex (:public auditor-kp))
-            ln-bs (light-core/handle-command
+            ln-bs (hub-dispatch/handle-command
                    (:state ln-bc)
                    {"cmd" "bounty-settle"
                     "bounty_id" "b-pqc-1"
@@ -589,13 +590,13 @@
         (is (= 1 (count (:pending-receipts (:state res-val-small)))) "valid validator small gossip-burn succeeds")))
 
     (testing "CLJS Transfer record serialization: exec-transfer :on-deliver payload round-trips via canonical Fressian with :principal-proof bytes intact"
-      (let [ln-st (-> (light-core/init-light-state
+      (let [ln-st (-> (hub-pers/init-light-state
                        {:pubkey (:ed-pub-hex alice)
                         :principal-id (:principal-id alice)
                         :sig-alg :mldsa65}
                        {:network-uri "devnet.bitecho.org"})
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps []}))
-            ln-res (light-core/handle-command
+            ln-res (hub-dispatch/handle-command
                     ln-st
                     {"cmd" "transfer" "receiver" (:ed-pub-hex bob) "amount" 10 "burn" 100}
                     (:private (:ed-kp alice))

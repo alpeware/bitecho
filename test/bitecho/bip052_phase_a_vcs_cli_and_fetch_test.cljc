@@ -11,8 +11,10 @@
             [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -64,7 +66,7 @@
           p-import (vcs-checkout/parse-vcs-ctl-command ["vcs" "import" "--in-dir" "/tmp/repo" "--subnet-id" "bitecho.org/dev" "--path" "/vcs/app/main" "--seq" "2" "--burn" "10"])
           p-apply (vcs-checkout/parse-vcs-ctl-command ["vcs" "apply" "--base-tree-cid" cid-a "--patch" diff-str "--expected-result-tree-cid" cid-b "--local-only"])
           cm-apply (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" cid-a "--patch" diff-str "--subnet-id" "bitecho.org/dev"])
-          p-from-cm (vcs-checkout/parse-vcs-ctl-command (light-core/vcs-cmd-tokens cm-apply))
+          p-from-cm (vcs-checkout/parse-vcs-ctl-command (hub-ops/vcs-cmd-tokens cm-apply))
           hp (cli/public-help-payload "vcs")]
       (is (true? (:ok? p-fetch)))
       (is (= :vcs/fetch (:op p-fetch)))
@@ -186,7 +188,7 @@
 
     (testing "1. import fail-closed on mid-upload error emits zero tree blob or dangling pointer"
       (reset! fail-on-cid (vcs-patch/blob-cid file-b))
-      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+      (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             out (atom nil)]
         (ln-shared/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"}
@@ -204,7 +206,7 @@
     (reset! upload-log [])
     (reset! disk-cache {})
 
-    (let [sa-pub (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+    (let [sa-pub (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
           imp-res (atom nil)]
       (ln-shared/execute-vcs-async!
        {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"}
@@ -229,7 +231,7 @@
           (reset! disk-cache {})
           (reset! fetch-log [])
           (reset! upload-log [])
-          (let [sa-dev (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+          (let [sa-dev (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                 app-res (atom nil)
                 diff-str "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-hello\n+hi\n world\n"]
             (ln-shared/execute-vcs-async!
@@ -251,7 +253,7 @@
                 (reset! disk-cache {})
                 (reset! fetch-log [])
                 (reset! tamper-cid (vcs-patch/blob-cid file-b))
-                (let [sa-fresh (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+                (let [sa-fresh (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                       bad-fetch (atom nil)
                       good-fetch (atom nil)
                       chk-res (atom nil)]
@@ -292,7 +294,7 @@
 
                   (reset! disk-cache {})
                   (reset! fetch-log [])
-                  (let [sa-fresh2 (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+                  (let [sa-fresh2 (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                         cold-fetch (atom nil)]
                     (ln-shared/execute-vcs-async!
                      {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"}
@@ -312,7 +314,7 @@
            src-dir (io/file tmp-root "repo-src")
            checkout-dir (io/file tmp-root "repo-out")
            patch-file (io/file tmp-root "change.patch")
-           sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))]
+           sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))]
        (try
          (let [git-dir (io/file src-dir ".git")
                sub-dir (io/file src-dir "bin")
@@ -385,7 +387,7 @@
            src-dir (.join npath tmp-root "repo-src")
            checkout-dir (.join npath tmp-root "repo-out")
            patch-file (.join npath tmp-root "change.patch")
-           sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))]
+           sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))]
        (try
          (.mkdirSync fs (.join npath src-dir ".git") #js {:recursive true})
          (.writeFileSync fs (.join npath src-dir ".git" "HEAD") "ref: refs/heads/main\n")
@@ -453,7 +455,7 @@
         blob-b-cid (vcs-patch/blob-cid file-b)]
 
     (testing "M1: remote pointer seq lookup error fails closed when --path set without --seq, while explicit --seq proceeds"
-      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+      (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             uploads (atom 0)
             out-fail (atom nil)
             out-ok (atom nil)
@@ -484,7 +486,7 @@
         (is (= 5 (get-in @out-ok [:response "seq"])))))
 
     (testing "L1 + Carried L2/M1: vcs fetch enforces max-checkout-bytes across tree-blob + entries BEFORE caching and passes per-blob fetch bound"
-      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+      (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             tree-bytes (:blob/bytes (:tree-blob built))
             tree-sz (fressian/count-bytes tree-bytes)
             cap-with-a (+ tree-sz (fressian/count-bytes file-a) 5)
@@ -533,7 +535,7 @@
         (is (= [blob-b-cid (- cap-with-a tree-sz (fressian/count-bytes file-a))] (last @seen-bounds)))))
 
     (testing "Carried M1: storage-rpc-get-blob! aborts multi-chunk stream fail-closed before fetching extra slices when :max-bytes exceeded"
-      (let [sa (atom (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
+      (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             slices-requested (atom 0)
             res (atom nil)
             chunk0 (fressian/utf8->bytes "0123456789abcdef")
@@ -563,8 +565,8 @@
         (is (= 1 @slices-requested) "Stream must abort on first chunk instead of downloading further slices")))
 
     (testing "L2: remote --path pointer write without signing privkey-bytes fails closed instead of deriving predictable keypair"
-      (let [st (light-core/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})
-            prep (light-core/prepare-vcs-write
+      (let [st (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})
+            prep (hub-dispatch/prepare-vcs-write
                   st
                   {:op :vcs/import
                    :parsed {:path "vcs/l2/main" :burn 0 :local-only? false}

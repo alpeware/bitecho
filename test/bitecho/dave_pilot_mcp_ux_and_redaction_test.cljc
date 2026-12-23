@@ -1,5 +1,5 @@
 (ns bitecho.dave-pilot-mcp-ux-and-redaction-test
-  (:require [bitecho.light-node.core :as light-core]
+  (:require [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers] [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.mcp :as mcp]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -8,7 +8,7 @@
             [clojure.test.check.properties :as prop]))
 
 (defn- make-test-state []
-  (let [st (light-core/init-light-state
+  (let [st (hub-pers/init-light-state
             {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
             {:subnet-id "devnet.bitecho.org"})]
     (assoc st
@@ -38,7 +38,7 @@
                                                        :text (str "m-" s)})
                                               mseqs)
                                    st (assoc (make-test-state) :broadcast-inbox bcasts :inbox msgs)
-                                   out (light-core/handle-command st {"cmd" "inbox" "since_seq" cutoff "peek" peek?} nil)
+                                   out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" cutoff "peek" peek?} nil)
                                    resp (:response out)
                                    ret-b (get resp "broadcasts")
                                    ret-m (get resp "messages")
@@ -65,7 +65,7 @@
   (testing "BUG-INBOX-SINCE-SEQ-FILTER: non-numeric or negative since_seq fails closed with counted :diagnose"
     (let [st (make-test-state)]
       (doseq [bad ["not-a-num" -5 ""]]
-        (let [out (light-core/handle-command st {"cmd" "inbox" "since_seq" bad} nil)]
+        (let [out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" bad} nil)]
           (is (false? (get-in out [:response "ok"])))
           (is (= "invalid-since-seq" (get-in out [:response "error"])))
           (is (= 1 (get-in out [:state :diagnostics :inbox-invalid-since-seq]))))))))
@@ -76,7 +76,7 @@
           prep {:holder-pubkey (:pubkey st0)
                 :network-uri "devnet.bitecho.org"
                 :faucet-url "https://faucet.ingress.bitecho.org"}
-          committed (light-core/commit-faucet-claim-outcome
+          committed (hub-sync/commit-faucet-claim-outcome
                      st0 prep
                      {:ok? true
                       :status 200
@@ -86,7 +86,7 @@
                                "spend_dac" {"dac_id" "vdac-faucet-8b45353e293f5668"
                                             "secret_proof" "must-not-leak"}}})
           st1 (:state committed)
-          status-out (light-core/handle-command st1 {"cmd" "status"} nil)
+          status-out (hub-dispatch/handle-command st1 {"cmd" "status"} nil)
           resp (:response status-out)
           dacs (get resp "faucet_spend_dacs")]
       (is (= 1 (get resp "faucet_spend_dac_count")))

@@ -8,7 +8,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.federation :as hub-fed]
             [bitecho.webauthn :as webauthn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -214,7 +214,7 @@
                       :treasury-pubkey config/devnet-w4-pqc-deploy-authority-principal
                       :custody-pubkey config/devnet-w4-pqc-deploy-authority-principal
                       :nodes {}}
-            res (light-core/verify-bootstrap-descriptor
+            res (hub-fed/verify-bootstrap-descriptor
                  config/default-devnet-bootstrap-authorities bad-desc 270000 {:require-pqc-identity? true})]
         (is (false? (:ok? res)))
         (is (= :authority-pubkey-mismatch (:error res)))))))

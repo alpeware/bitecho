@@ -1,5 +1,5 @@
 (ns bitecho.browser-webcrypto-restore-test
-  (:require [bitecho.light-node.core :as ln]
+  (:require [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer [deftest is testing async]])
@@ -23,8 +23,8 @@
                50
                (prop/for-all [verb (gen/elements verbs)
                               tier (gen/elements tiers)]
-                             (let [st (ln/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})
-                                   out (ln/handle-command st {"cmd" verb} nil)
+                             (let [st (hub-pers/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})
+                                   out (hub-dispatch/handle-command st {"cmd" verb} nil)
                                    resp (:response out)
                                    diag (first (:effects out))
                                    exp-tier-str (if (keyword? tier) (name tier) tier)]
@@ -108,16 +108,16 @@
                                       :keypair {:public-key (:public kp-ed) :private-key nil}
                                       :key-provider nil
                                       :keystore-security-tier :ephemeral-readonly-orphaned
-                                      :light-state (assoc (ln/init-light-state {:pubkey-hex spki-hex
-                                                                                :keystore-security-tier :ephemeral-readonly-orphaned}
-                                                                               {})
+                                      :light-state (assoc (hub-pers/init-light-state {:pubkey-hex spki-hex
+                                                                                      :keystore-security-tier :ephemeral-readonly-orphaned}
+                                                                                     {})
                                                           :account {:balance 10000 :spendable 10000})})
                     na-mismatch (atom {:pubkey other-spki
                                        :key-provider nil
                                        :keystore-security-tier :ephemeral-readonly-orphaned
-                                       :light-state (ln/init-light-state {:pubkey-hex other-spki
-                                                                          :keystore-security-tier :ephemeral-readonly-orphaned}
-                                                                         {})})]
+                                       :light-state (hub-pers/init-light-state {:pubkey-hex other-spki
+                                                                                :keystore-security-tier :ephemeral-readonly-orphaned}
+                                                                               {})})]
                 ;; M1: raw 64-hex normalizes to canonical 88-hex SPKI; malformed non-hex returns nil (L1)
                 (is (= spki-hex (browser-main/normalize-ed25519-spki-hex raw-hex)))
                 (is (= spki-hex (browser-main/normalize-ed25519-spki-hex spki-hex)))
@@ -127,7 +127,7 @@
                 (let [na-live (atom {:pubkey spki-hex
                                      :keypair {:public-key (:public kp-ed) :private-key (:private kp-ed)}
                                      :webcrypto-domain-secret dom-sec
-                                     :light-state (ln/init-light-state {:pubkey-hex spki-hex} {})})]
+                                     :light-state (hub-pers/init-light-state {:pubkey-hex spki-hex} {})})]
                   (-> (browser-main/save-identity-v11 {:node-atom na-live})
                       (.then (fn [save-res]
                                (is (true? (gobj/get save-res "ok"))
@@ -148,11 +148,11 @@
                                       (fressian/bytes->hex (:domain-secret res))))
                              ;; M2: spend-after-refresh synchronous transfer SUCCEEDS!
                                (let [restored-priv (get-in @na-refresh [:keypair :private-key])
-                                     tx-res (ln/handle-command (:light-state @na-refresh)
-                                                               {"cmd" "transfer"
-                                                                "receiver" other-spki
-                                                                "amount" 100}
-                                                               restored-priv)]
+                                     tx-res (hub-dispatch/handle-command (:light-state @na-refresh)
+                                                                         {"cmd" "transfer"
+                                                                          "receiver" other-spki
+                                                                          "amount" 100}
+                                                                         restored-priv)]
                                  (is (some? restored-priv))
                                  (is (true? (get-in tx-res [:response "ok"])) (pr-str (:response tx-res)))
                                  (is (pos? (count (:net-envelopes tx-res)))))

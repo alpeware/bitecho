@@ -5,7 +5,9 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.light-node.core :as ln]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -17,7 +19,7 @@
         pk-hex (basalt/bytes->hex (:public kp))
         peer-kp (crypto/generate-keypair)
         peer-hex (basalt/bytes->hex (:public peer-kp))
-        st0 (-> (ln/init-light-state {:pubkey-hex pk-hex} {})
+        st0 (-> (hub-pers/init-light-state {:pubkey-hex pk-hex} {})
                 (assoc :epoch 100
                        :account {:balance spendable :spendable spendable}
                        :faucet-spend-dacs
@@ -35,7 +37,7 @@
     (let [res (tc/quick-check
                100
                (prop/for-all [need (gen/choose 1 100000)]
-                             (let [gross (ln/gross-up-vault-dac-draw need)
+                             (let [gross (hub-econ/gross-up-vault-dac-draw need)
                                    take-amt (escrow/calculate-escrow-settlement-take gross)
                                    net (- gross take-amt)
                                    prev-gross (dec gross)
@@ -46,8 +48,8 @@
   (testing "Real vault/spend-via-vault-dac execution credits net-amount >= shortfall (H1)"
     (let [{:keys [state priv pub]} (make-test-node-with-faucet 400 50000)
           shortfall 100
-          gross (ln/gross-up-vault-dac-draw shortfall)
-          draw-res (ln/handle-command state
+          gross (hub-econ/gross-up-vault-dac-draw shortfall)
+          draw-res (hub-dispatch/handle-command state
                                       {"cmd" "spend-dac-spend"
                                        "dac_id" "vdac-faucet-test-1"
                                        "amount" gross}
@@ -74,7 +76,7 @@
 (deftest spend-dac-spend-resolves-faucet-vault-id-and-guards-mismatch-test
   (testing "spend-dac-spend resolves vault_id from :faucet-spend-dacs when omitted and updates drawn/remaining_cap"
     (let [{:keys [state priv pub]} (make-test-node-with-faucet 0 5000)
-          res (ln/handle-command state
+          res (hub-dispatch/handle-command state
                                  {"cmd" "spend-dac-spend"
                                   "dac_id" "vdac-faucet-test-1"
                                   "amount" 1200}
@@ -88,13 +90,13 @@
       (is (= 1200 (get resp "amount")))
       (is (= 1 (count (:net-envelopes res))))
       (is (= 1200 (get-in st' [:faucet-spend-dacs "vdac-faucet-test-1" :drawn])))
-      (let [st-resp (:response (ln/handle-command st' {"cmd" "status"} priv))
+      (let [st-resp (:response (hub-dispatch/handle-command st' {"cmd" "status"} priv))
             faucet-entry (first (get st-resp "faucet_spend_dacs"))]
         (is (= 1200 (get faucet-entry "drawn")))
         (is (= 3800 (get faucet-entry "remaining_cap"))))))
   (testing "Mismatched explicit vault_id on a tracked faucet dac_id fails closed (Prism L1)"
     (let [{:keys [state priv]} (make-test-node-with-faucet 0 5000)
-          res (ln/handle-command state
+          res (hub-dispatch/handle-command state
                                  {"cmd" "spend-dac-spend"
                                   "dac_id" "vdac-faucet-test-1"
                                   "vault_id" "vault-wrong-99"
@@ -111,7 +113,7 @@
           pk-pqc-hex (basalt/bytes->hex (:public-key kp-pqc))
           pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp-pqc)))
           st-rot (assoc state :principal-id pid)
-          res (ln/handle-command st-rot
+          res (hub-dispatch/handle-command st-rot
                                  {"cmd" "spend-dac-spend"
                                   "dac_id" "vdac-faucet-test-1"
                                   "amount" 500}
@@ -143,7 +145,7 @@
   (testing "offer with spendable < burn submits ONLY grossed-up shortfall draw (2-phase H2 + M1) and succeeds after sync"
     (let [{:keys [state priv peer]} (make-test-node-with-faucet 400 2000)
           ;; Phase 1: spendable=400, burn=500 -> shortfall=100, gross=101, net=100
-          res1 (ln/handle-command state
+          res1 (hub-dispatch/handle-command state
                                   {"cmd" "offer"
                                    "to" peer
                                    "burn" 500}
@@ -164,7 +166,7 @@
       (is (= 400 (get-in st1 [:account :spendable])) "Spendable unchanged until draw finalizes")
       ;; Phase 2: simulate sync finalizing net credit (+100 -> spendable 500) -> retry offer succeeds
       (let [st-synced (assoc-in st1 [:account :spendable] (+ 400 (get resp1 "estimated_net_credit")))
-            res2 (ln/handle-command st-synced
+            res2 (hub-dispatch/handle-command st-synced
                                     {"cmd" "offer"
                                      "to" peer
                                      "burn" 500}
@@ -175,7 +177,7 @@
   (testing "offer fails closed with insufficient-funds when spendable + remaining faucet cap cannot cover gross shortfall"
     (let [{:keys [state priv peer]} (make-test-node-with-faucet 0 500)
           ;; gross-up(500) = 502 > cap 500 -> must fail closed!
-          res (ln/handle-command state
+          res (hub-dispatch/handle-command state
                                  {"cmd" "offer"
                                   "to" peer
                                   "burn" 500}
@@ -210,7 +212,7 @@
                                                   {"cmd" "offer"
                                                    "to" peer
                                                    "burn" burn})]
-                                        (:state (ln/handle-command st cmd priv))))
+                                        (:state (hub-dispatch/handle-command st cmd priv))))
                                     state
                                     ops)
                                    drawn (long (get-in final-st [:faucet-spend-dacs "vdac-faucet-test-1" :drawn] 0))

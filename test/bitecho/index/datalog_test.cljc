@@ -12,8 +12,9 @@
   (:require [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as ridx]
-            [bitecho.light-node.core :as ln]
             [bitecho.state.root :as sroot]
             [clojure.set :as set]
             [clojure.string :as str]
@@ -146,8 +147,8 @@
       :roundtrip-encode-decode
       (let [saved-blobs (:blobs state)
             saved-cap-blobs (:capability-blobs state)
-            encoded (ln/encode-light-state (assoc state :read-index ri))
-            decoded (ln/decode-light-state encoded)
+            encoded (hub-pers/encode-light-state (assoc state :read-index ri))
+            decoded (hub-pers/decode-light-state encoded)
             ;; Re-attach disk blob cache (BIP-025 strips inline blobs from state.fressian)
             restored (-> (dissoc decoded :read-index)
                          (assoc :blobs saved-blobs
@@ -320,11 +321,11 @@
                            :core/defense {}
                            :shell/meta {:runtime :light-node}})
           ;; Belt-and-suspenders check #2: dedup-light-state-for-persistence strips :read-index
-          deduped (ln/dedup-light-state-for-persistence state-with-idx)
+          deduped (hub-pers/dedup-light-state-for-persistence state-with-idx)
           ;; Encode -> raw wire decode -> full decode-light-state
-          wire-bytes (ln/encode-light-state state-with-idx)
+          wire-bytes (hub-pers/encode-light-state state-with-idx)
           raw-decoded (fressian/decode-local-persistence-wire wire-bytes)
-          full-decoded (ln/decode-light-state wire-bytes)]
+          full-decoded (hub-pers/decode-light-state wire-bytes)]
       (is (contains? sroot/forbidden-persistence-keys :read-index))
       (is (nil? (get-in root-sanitized [:core/validator :read-index]))
           "state/root sanitizer MUST strip :read-index")
@@ -469,7 +470,7 @@
                                      (fn [& _]
                                        (swap! unpack-calls inc)
                                        (throw (ex-info "Must not re-verify already indexed capabilities!" {})))]
-                         (ln/handle-command st {"cmd" "capability-list"
+                         (hub-dispatch/handle-command st {"cmd" "capability-list"
                                                 "subnet_id" "bitecho.org/dev"
                                                 "capability_type" "storage/blob-pinning"
                                                 "max_price_echo" 50}
@@ -478,15 +479,15 @@
                                         (fn [& _]
                                           (swap! unpack-calls inc)
                                           (throw (ex-info "Must not re-verify already indexed capabilities!" {})))]
-                            (ln/handle-command st {"cmd" "capability-resolve"
+                            (hub-dispatch/handle-command st {"cmd" "capability-resolve"
                                                    "subnet_id" "bitecho.org/dev"
                                                    "capability_id" "pin-cheap"}
                                                nil))
-          art-list-res (ln/handle-command st {"cmd" "artifact-list"
+          art-list-res (hub-dispatch/handle-command st {"cmd" "artifact-list"
                                               "subnet_id" "bitecho.org/dev"
                                               "prefix" "plans/"}
                                           nil)
-          stor-list-res (ln/handle-command st {"cmd" "storage-list"
+          stor-list-res (hub-dispatch/handle-command st {"cmd" "storage-list"
                                                "subnet_id" "bitecho.org/dev"}
                                            nil)]
       (is (= 0 @unpack-calls)
@@ -534,8 +535,8 @@
                           (update :artifact-pointers dissoc ["global" "docs/a.md"])
                           (assoc-in [:artifact-tombstones ["global" "docs/a.md"]] tomb-ptr))
           ;; Now run an unrelated synced mutation (`subscribe-subnets`)
-          st-after-sub (:state (ln/handle-command st-unhooked {"cmd" "subscribe-subnets" "subnets" "chat/team"} nil))
-          art-res (ln/handle-command st-after-sub {"cmd" "artifact-list" "subnet_id" "global"} nil)]
+          st-after-sub (:state (hub-dispatch/handle-command st-unhooked {"cmd" "subscribe-subnets" "subnets" "chat/team"} nil))
+          art-res (hub-dispatch/handle-command st-after-sub {"cmd" "artifact-list" "subnet_id" "global"} nil)]
       (is (= 0 (get-in art-res [:response "count"]))
           "Stale pre-tombstone artifact MUST NOT survive unrelated synced mutation")
       (is (= 1 (count (get-in art-res [:response "tombstones"]))))))
@@ -553,7 +554,7 @@
                :capabilities {["bitecho.org/dev" (:path cap)] (:pointer cap)}
                :capability-blobs {(:cid cap) (:blob cap)}}
           st1 (assoc st0 :read-index (ridx/hydrate-read-index st0))
-          res (ln/handle-command st1 {"cmd" "capability-resolve"
+          res (hub-dispatch/handle-command st1 {"cmd" "capability-resolve"
                                       "subnet_id" "bitecho.org/dev"
                                       "capability_id" "cap-seq"
                                       "min_seq" 5}
@@ -562,7 +563,7 @@
       (is (= "stale-pointer-rollback" (get-in res [:response "error"])))))
 
   (testing "Twin A #4 & B #3 (HIGH): init-light-state populates :read-index immediately for fresh nodes"
-    (let [fresh (ln/init-light-state {:pubkey test-pub-hex} {:subnet-id "global"})]
+    (let [fresh (hub-pers/init-light-state {:pubkey test-pub-hex} {:subnet-id "global"})]
       (is (map? (:read-index fresh)))
       (is (true? (ridx/source-refs-fresh? (:read-index fresh) fresh)))))
 

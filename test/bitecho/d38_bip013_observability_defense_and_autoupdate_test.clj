@@ -13,7 +13,8 @@
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.core :as obs]
             [bitecho.streamlet.core :as streamlet]
             [clojure.edn :as edn]
@@ -443,15 +444,15 @@
 (deftest s-d38-5-broadcast-after-restart-fanout-test
   (testing "S-D38-5 (F-BCAST-1): Restart invalidates stale P2P metadata; broadcast never takes :p2p-direct? path and reports mesh fanout"
     (let [id-a (make-test-identity "bcast-node-a")
-          st0 (-> (light-core/init-light-state id-a {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+          st0 (-> (hub-pers/init-light-state id-a {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                   (assoc-in [:sessions "sess-old"]
                             {:state "open"
                              :peer (deploy/sha256-hex "peer-b")
                              :p2p {:connected? true :local-signal-seq 5}
                              :p2p-meta {:connected? true :preferred-candidates ["1.2.3.4:5000"]}}))
           ;; Simulate daemon restart persistence roundtrip + stale P2P invalidation
-          restarted (light-core/invalidate-stale-p2p-sessions (light-core/strip-sensitive-keys st0))
-          res (light-core/handle-command restarted
+          restarted (hub-pers/invalidate-stale-p2p-sessions (hub-pers/strip-sensitive-keys st0))
+          res (hub-dispatch/handle-command restarted
                                          {"cmd" "broadcast"
                                           "subnet_id" "bitecho.org/dev"
                                           "text" "post-restart mesh anchor"}
@@ -473,9 +474,9 @@
   (testing "S-D38-6 (F-ART-1): Artifact publish tracks replica quorum; artifact-get walks replicas and returns counted diagnose naming missing replicas"
     (let [id-pub (make-test-identity "art-pub")
           id-get (make-test-identity "art-get")
-          st-pub (light-core/init-light-state id-pub {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+          st-pub (hub-pers/init-light-state id-pub {:subnet-id "bitecho.org/dev" :economy-enabled? false})
           ;; 1. Publish failing quorum (only 1 of 2 required confirmed) -> fail closed
-          fail-pub (light-core/handle-command st-pub
+          fail-pub (hub-dispatch/handle-command st-pub
                                               {"cmd" "artifact-put"
                                                "subnet_id" "bitecho.org/dev"
                                                "path" "notes/round.edn"
@@ -485,7 +486,7 @@
                                                "replica_quorum" 2}
                                               (:privkey-bytes id-pub))
           ;; 2. Publish meeting quorum (2 of 3 confirmed) -> succeeds with replica set
-          ok-pub (light-core/handle-command st-pub
+          ok-pub (hub-dispatch/handle-command st-pub
                                             {"cmd" "artifact-put"
                                              "subnet_id" "bitecho.org/dev"
                                              "path" "notes/round.edn"
@@ -498,19 +499,19 @@
           ptr (get-in ok-pub [:response "pointer"])
           cid (get-in ok-pub [:response "cid"])
           ;; 3. Second light node has pointer + replica-blobs on ns2 only -> walks replicas and succeeds
-          st-get (-> (light-core/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+          st-get (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                      (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr)
                      (assoc-in [:replica-blobs "ns2" cid] blob))
-          ok-get (light-core/handle-command st-get
+          ok-get (hub-dispatch/handle-command st-get
                                             {"cmd" "artifact-get"
                                              "subnet_id" "bitecho.org/dev"
                                              "path" "notes/round.edn"
                                              "replicas" ["ns1" "ns2" "ns3"]}
                                             (:privkey-bytes id-get))
           ;; 4. Missing on all replicas -> counted diagnose naming missing replicas
-          st-miss (-> (light-core/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+          st-miss (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                       (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr))
-          miss-get (light-core/handle-command st-miss
+          miss-get (hub-dispatch/handle-command st-miss
                                               {"cmd" "artifact-get"
                                                "subnet_id" "bitecho.org/dev"
                                                "path" "notes/round.edn"

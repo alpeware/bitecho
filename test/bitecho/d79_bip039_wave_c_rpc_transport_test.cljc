@@ -18,7 +18,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
@@ -314,14 +315,14 @@
 (deftest bip039-wave-c-followup-l3-and-m4-test
   (testing "Wave A L3: exec-status surfaces :runtime-root summary when supplied in runtime-ctx"
     (let [id (make-id "d79-l3-status")
-          st0 (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
-          res (light-core/exec-status st0 1000 {:runtime-root {:atom-count 2 :phase :open :generation 3}})]
+          st0 (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
+          res (hub-ops/exec-status st0 1000 {:runtime-root {:atom-count 2 :phase :open :generation 3}})]
       (is (= {:atom-count 2 :phase :open :generation 3}
              (get-in res [:response "runtime_root"])))))
 
   (testing "Wave B M4: browser CLI counts and accumulates :legacy-verb-used across consecutive legacy calls while canonical get does not"
     (let [id (make-id "d79-m4-browser")
-          light-st (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
+          light-st (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
           b0 {:light-state light-st :mesh-conns {}}
           r1 (browser/exec-browser-cli b0 "status" (:privkey-bytes id))
           r2 (browser/exec-browser-cli (:state r1) "status" (:privkey-bytes id))

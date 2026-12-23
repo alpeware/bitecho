@@ -8,7 +8,15 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.airgap :as hub-airgap]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rdv]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.mesh :as mesh]
@@ -64,28 +72,28 @@
                                                   :fingerprint "95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B"
                                                   :ice-ufrag "ufrag123" :ice-pwd "pwd123456789012345678901"}}}
                       ;; Init states
-                      st-alice0 (light-core/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
-                      st-bob0 (light-core/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? autonomous?})
+                      st-alice0 (hub-pers/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
+                      st-bob0 (hub-pers/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? autonomous?})
                       ;; 1. Alice creates channel offer
                       offer-cmd {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10 "burn" 500}
-                      res-offer (light-core/handle-command st-alice0 offer-cmd (:privkey-bytes alice))
+                      res-offer (hub-dispatch/handle-command st-alice0 offer-cmd (:privkey-bytes alice))
                       st-alice1 (:state res-offer)
                       offer-resp (:response res-offer)
                       session-id (get offer-resp "session_id")
                       offer-envelopes (:net-envelopes res-offer)
                       offer-env (first (filter gossip-env? offer-envelopes))
                       ;; 2. Bob receives offer
-                      res-bob-offer (light-core/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
+                      res-bob-offer (hub-dispatch/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
                       st-bob1 (:state res-bob-offer)
                       ;; If not autonomous, Bob accepts manually
                       bob-acc-res (when-not autonomous?
-                                    (light-core/handle-command st-bob1 {"cmd" "accept" "session_id" session-id} (:privkey-bytes bob)))
+                                    (hub-dispatch/handle-command st-bob1 {"cmd" "accept" "session_id" session-id} (:privkey-bytes bob)))
                       st-bob2 (if autonomous? st-bob1 (:state bob-acc-res))
                       accept-env (first (filter gossip-env? (if autonomous?
                                                               (:net-envelopes res-bob-offer)
                                                               (:net-envelopes bob-acc-res))))
                       ;; 3. Alice receives accept
-                      res-alice-accept (light-core/handle-wire-payload st-alice1 accept-env (:privkey-bytes alice))
+                      res-alice-accept (hub-dispatch/handle-wire-payload st-alice1 accept-env (:privkey-bytes alice))
                       st-alice2 (:state res-alice-accept)
                       ;; Both sessions should now be open
                       alice-sess (get-in st-alice2 [:sessions session-id])
@@ -94,25 +102,25 @@
                                     (= "open" (:state bob-sess)))
                       ;; 4. Alice sends message to Bob
                       send-cmd1 {"cmd" "send" "session_id" session-id "text" msg1-text "burn" 500}
-                      res-send1 (light-core/handle-command st-alice2 send-cmd1 (:privkey-bytes alice))
+                      res-send1 (hub-dispatch/handle-command st-alice2 send-cmd1 (:privkey-bytes alice))
                       st-alice3 (:state res-send1)
                       msg1-env (first (filter gossip-env? (:net-envelopes res-send1)))
                       ;; Bob receives message 1
-                      res-bob-rx1 (light-core/handle-wire-payload st-bob2 msg1-env (:privkey-bytes bob))
+                      res-bob-rx1 (hub-dispatch/handle-wire-payload st-bob2 msg1-env (:privkey-bytes bob))
                       st-bob3 (:state res-bob-rx1)
-                      inbox-res1 (light-core/handle-command st-bob3 {"cmd" "inbox"} (:privkey-bytes bob))
+                      inbox-res1 (hub-dispatch/handle-command st-bob3 {"cmd" "inbox"} (:privkey-bytes bob))
                       st-bob4 (:state inbox-res1)
                       bob-inbox (get-in inbox-res1 [:response "messages"])
                       msg1-delivered? (= msg1-text (get (first bob-inbox) :text))
                       ;; 5. Bob sends reply to Alice
                       send-cmd2 {"cmd" "send" "session_id" session-id "text" msg2-text "burn" 500}
-                      res-send2 (light-core/handle-command st-bob4 send-cmd2 (:privkey-bytes bob))
+                      res-send2 (hub-dispatch/handle-command st-bob4 send-cmd2 (:privkey-bytes bob))
                       _st-bob5 (:state res-send2)
                       msg2-env (first (filter gossip-env? (:net-envelopes res-send2)))
                       ;; Alice receives message 2
-                      res-alice-rx2 (light-core/handle-wire-payload st-alice3 msg2-env (:privkey-bytes alice))
+                      res-alice-rx2 (hub-dispatch/handle-wire-payload st-alice3 msg2-env (:privkey-bytes alice))
                       st-alice4 (:state res-alice-rx2)
-                      inbox-res2 (light-core/handle-command st-alice4 {"cmd" "inbox"} (:privkey-bytes alice))
+                      inbox-res2 (hub-dispatch/handle-command st-alice4 {"cmd" "inbox"} (:privkey-bytes alice))
                       alice-inbox (get-in inbox-res2 [:response "messages"])
                       msg2-delivered? (= msg2-text (get (first alice-inbox) :text))]
                   (and open-ok?
@@ -128,15 +136,15 @@
                       callee (:pubkey-hex bob)
                       cmd {"cmd" "offer" "callee" callee "price" 10 "burn" 500}
                       msg-epoch (+ 200 skew)
-                      st-alice (light-core/init-light-state (:identity alice) {:epoch msg-epoch})
-                      res-offer (light-core/handle-command st-alice cmd (:privkey-bytes alice))
+                      st-alice (hub-pers/init-light-state (:identity alice) {:epoch msg-epoch})
+                      res-offer (hub-dispatch/handle-command st-alice cmd (:privkey-bytes alice))
                       offer-env (first (filter gossip-env? (:net-envelopes res-offer)))
-                      st-bob (light-core/init-light-state (:identity bob) {:epoch 200})
-                      res-bob (light-core/handle-wire-payload st-bob offer-env (:privkey-bytes bob))
-                      within-tolerance? (<= (Math/abs (long skew)) light-core/default-max-offer-epoch-skew)]
+                      st-bob (hub-pers/init-light-state (:identity bob) {:epoch 200})
+                      res-bob (hub-dispatch/handle-wire-payload st-bob offer-env (:privkey-bytes bob))
+                      within-tolerance? (<= (Math/abs (long skew)) hub-pers/default-max-offer-epoch-skew)]
                   (if within-tolerance?
                     (let [accepted? (= 1 (count (:pending-offers (:state res-bob))))
-                          res-replay (light-core/handle-wire-payload (:state res-bob) offer-env (:privkey-bytes bob))
+                          res-replay (hub-dispatch/handle-wire-payload (:state res-bob) offer-env (:privkey-bytes bob))
                           replay-dropped? (= 1 (count (:pending-offers (:state res-replay))))]
                       (and accepted? (if duplicate? replay-dropped? true)))
                     (and (empty? (:pending-offers (:state res-bob)))
@@ -150,10 +158,10 @@
                                         (gen/elements ["{}" "{\"cmd\":\"unknown\"}" "{\"cmd\":\"identity\"}" "not-json" "{\"cmd\":123}"])])
                  cmd (gen/elements ["identity" "status" "inbox" "discover" "malformed"])]
                 (let [alice (test-identity)
-                      state (light-core/init-light-state (:identity alice) {})
+                      state (hub-pers/init-light-state (:identity alice) {})
                       priv-hex (basalt/bytes->hex (:privkey-bytes alice))
                       line (if (= cmd "malformed") input-str (str "{\"cmd\":\"" cmd "\"}"))
-                      res (light-core/process-jsonl-line state line (:privkey-bytes alice))
+                      res (hub-dispatch/process-jsonl-line state line (:privkey-bytes alice))
                       json-resp-str (json/write-str (:response res))
                       events-str (json/write-str (:stdout-events res))]
                   (and (map? (:state res))
@@ -167,11 +175,11 @@
 (deftest test-handle-command-nested-and-flat-args
   (testing "handle-command produces identical results for flat maps and {\"cmd\": ..., \"args\": {...}}"
     (let [id (test-identity)
-          state (light-core/init-light-state (:identity id) {})
+          state (hub-pers/init-light-state (:identity id) {})
           cmd-flat {"cmd" "offer" "callee" (sample-pubkey-hex) "price" 15 "burn" 600}
           cmd-nested {"cmd" "offer" "args" {"callee" (get cmd-flat "callee") "price" 15 "burn" 600}}
-          res-flat (light-core/handle-command state cmd-flat (:privkey-bytes id))
-          res-nested (light-core/handle-command state cmd-nested (:privkey-bytes id))]
+          res-flat (hub-dispatch/handle-command state cmd-flat (:privkey-bytes id))
+          res-nested (hub-dispatch/handle-command state cmd-nested (:privkey-bytes id))]
       (is (= (dissoc (:response res-flat) "session_id")
              (dissoc (:response res-nested) "session_id")))
       (is (= 15 (get-in res-flat [:response "price"])))
@@ -186,18 +194,18 @@
                       bob (test-identity)
                       callee (:pubkey-hex bob)
                       cmd {"cmd" "offer" "callee" callee "price" price "burn" 500}
-                      st-alice (light-core/init-light-state (:identity alice) {:epoch epoch})
-                      res-offer (light-core/handle-command st-alice cmd (:privkey-bytes alice))
+                      st-alice (hub-pers/init-light-state (:identity alice) {:epoch epoch})
+                      res-offer (hub-dispatch/handle-command st-alice cmd (:privkey-bytes alice))
                       offer-env (first (filter gossip-env? (:net-envelopes res-offer)))
-                      raw-msg (try (light-core/thaw-payload (get-in offer-env [:event :message :payload])) (catch Exception _ nil))
+                      raw-msg (try (hub-pers/thaw-payload (get-in offer-env [:event :message :payload])) (catch Exception _ nil))
                       tampered-msg (case tamper-field
                                      :price (assoc raw-msg :price (inc price))
                                      :epoch (assoc raw-msg :epoch (+ epoch 150))
                                      :session-id (assoc raw-msg :session-id "sess-forged")
                                      :offer-hash (assoc raw-msg :offer-hash "hash-forged")
                                      :none raw-msg)
-                      st-bob (light-core/init-light-state (:identity bob) {:epoch epoch})
-                      res-bob (light-core/handle-wire-payload st-bob tampered-msg (:privkey-bytes bob))]
+                      st-bob (hub-pers/init-light-state (:identity bob) {:epoch epoch})
+                      res-bob (hub-dispatch/handle-wire-payload st-bob tampered-msg (:privkey-bytes bob))]
                   (if (= tamper-field :none)
                     (and (= 1 (count (:pending-offers (:state res-bob))))
                          (= 1 (count (:stdout-events res-bob))))
@@ -211,10 +219,10 @@
   (prop/for-all [n (gen/choose 2 5)]
                 (let [alice (test-identity)
                       recipient (sample-pubkey-hex)
-                      st0 (light-core/init-light-state (:identity alice) {})
+                      st0 (hub-pers/init-light-state (:identity alice) {})
                       steps (reduce (fn [{:keys [state txs]} _]
                                       (let [cmd {"cmd" "transfer" "recipient" recipient "amount" 100}
-                                            res (light-core/handle-command state cmd (:privkey-bytes alice))
+                                            res (hub-dispatch/handle-command state cmd (:privkey-bytes alice))
                                             resp (:response res)]
                                         {:state (:state res)
                                          :txs (conj txs resp)}))
@@ -237,17 +245,17 @@
           bob (test-identity)
           callee (:pubkey-hex bob)
           make-offer (fn [ep]
-                       (let [st-alice (light-core/init-light-state (:identity alice) {:epoch ep})
-                             res (light-core/handle-command st-alice {"cmd" "offer" "callee" callee "price" 10 "burn" 500} (:privkey-bytes alice))]
+                       (let [st-alice (hub-pers/init-light-state (:identity alice) {:epoch ep})
+                             res (hub-dispatch/handle-command st-alice {"cmd" "offer" "callee" callee "price" 10 "burn" 500} (:privkey-bytes alice))]
                          (first (filter gossip-env? (:net-envelopes res)))))
-          st0 (light-core/init-light-state (:identity bob) {})
+          st0 (hub-pers/init-light-state (:identity bob) {})
           ;; 1. First offer arrives with epoch 0 -> node adopts epoch 0
-          res1 (light-core/handle-wire-payload st0 (make-offer 0) (:privkey-bytes bob))
+          res1 (hub-dispatch/handle-wire-payload st0 (make-offer 0) (:privkey-bytes bob))
           st1 (:state res1)
           ;; 2. Offer arrives with epoch 121 (> 120 skew from 0) -> dropped!
-          res2 (light-core/handle-wire-payload st1 (make-offer 121) (:privkey-bytes bob))
+          res2 (hub-dispatch/handle-wire-payload st1 (make-offer 121) (:privkey-bytes bob))
           ;; 3. Offer arrives with epoch 120 (<= 120 skew from 0) -> accepted!
-          res3 (light-core/handle-wire-payload st1 (make-offer 120) (:privkey-bytes bob))]
+          res3 (hub-dispatch/handle-wire-payload st1 (make-offer 120) (:privkey-bytes bob))]
       (is (false? (:epoch-initialized? st0)))
       (is (= 0 (:epoch st1)))
       (is (true? (:epoch-initialized? st1)))
@@ -274,7 +282,7 @@
                                :seq seq-n
                                :nonce (basalt/bytes->hex (:nonce s))
                                :ciphertext (basalt/bytes->hex (:ciphertext s))}))
-          st-bob (-> (light-core/init-light-state (:identity bob) {:epoch 5000})
+          st-bob (-> (hub-pers/init-light-state (:identity bob) {:epoch 5000})
                      (assoc-in [:sessions session-id]
                                {:session-id session-id
                                 :peer (:pubkey-hex alice)
@@ -287,16 +295,16 @@
                                 :p2p {:phase :connecting
                                       :signal-seq 1}}))
           ;; 1. Sealed message with peer epoch 100 arriving at Bob (epoch 5000) -> ACCEPTED!
-          res1 (light-core/handle-wire-payload st-bob (make-sealed-msg 100 1) (:privkey-bytes bob))]
+          res1 (hub-dispatch/handle-wire-payload st-bob (make-sealed-msg 100 1) (:privkey-bytes bob))]
       (is (= 1 (count (:inbox (:state res1)))))
       (is (= 5000 (get-in (:state res1) [:sessions session-id :epoch])))
 
       ;; 2. Replay of seq 1 on the open session is REJECTED by replay window
-      (let [res-replay (light-core/handle-wire-payload (:state res1) (make-sealed-msg 100 1) (:privkey-bytes bob))]
+      (let [res-replay (hub-dispatch/handle-wire-payload (:state res1) (make-sealed-msg 100 1) (:privkey-bytes bob))]
         (is (= 1 (count (:inbox (:state res-replay))))))
 
       ;; 3. Sealed message with peer epoch 0 arriving at Bob (epoch 5000) -> ACCEPTED!
-      (let [res2 (light-core/handle-wire-payload (:state res1) (make-sealed-msg 0 2) (:privkey-bytes bob))]
+      (let [res2 (hub-dispatch/handle-wire-payload (:state res1) (make-sealed-msg 0 2) (:privkey-bytes bob))]
         (is (= 2 (count (:inbox (:state res2)))))
         (is (= 5000 (get-in (:state res2) [:sessions session-id :epoch]))))
 
@@ -308,11 +316,11 @@
                      :epoch 100
                      :acked-seq 1
                      :ack-seq 1}
-            res-ack (light-core/handle-wire-payload (:state res1) ack-msg (:privkey-bytes bob))]
+            res-ack (hub-dispatch/handle-wire-payload (:state res1) ack-msg (:privkey-bytes bob))]
         (is (some? (get-in (:state res-ack) [:sessions session-id]))))
 
       ;; 5. P2P-offer on open session with epoch 100 and signal-seq 2 -> ACCEPTED!
-      (let [st-alice (-> (light-core/init-light-state (:identity alice) {:epoch 100})
+      (let [st-alice (-> (hub-pers/init-light-state (:identity alice) {:epoch 100})
                          (assoc-in [:sessions session-id]
                                    {:session-id session-id
                                     :peer (:pubkey-hex bob)
@@ -320,15 +328,15 @@
                                     :state "open"
                                     :epoch 100
                                     :p2p {:local-signal-seq 1}}))
-            res-alice (light-core/handle-command st-alice
+            res-alice (hub-dispatch/handle-command st-alice
                                                  {"cmd" "p2p-offer"
                                                   "session_id" session-id
                                                   "candidates" ["udp://198.51.100.1:5010"]}
                                                  (:privkey-bytes alice))
             offer-env (first (:net-envelopes res-alice))
-            res-p2p (light-core/handle-wire-payload (:state res1) offer-env (:privkey-bytes bob))
+            res-p2p (hub-dispatch/handle-wire-payload (:state res1) offer-env (:privkey-bytes bob))
             ;; 6. Stale P2P-offer with signal-seq 1 (<= current 2) -> REJECTED
-            st-alice-stale (-> (light-core/init-light-state (:identity alice) {:epoch 5000})
+            st-alice-stale (-> (hub-pers/init-light-state (:identity alice) {:epoch 5000})
                                (assoc-in [:sessions session-id]
                                          {:session-id session-id
                                           :peer (:pubkey-hex bob)
@@ -336,13 +344,13 @@
                                           :state "open"
                                           :epoch 5000
                                           :p2p {:local-signal-seq 0}}))
-            res-alice-stale (light-core/handle-command st-alice-stale
+            res-alice-stale (hub-dispatch/handle-command st-alice-stale
                                                        {"cmd" "p2p-offer"
                                                         "session_id" session-id
                                                         "candidates" ["udp://198.51.100.1:5010"]}
                                                        (:privkey-bytes alice))
             stale-env (first (:net-envelopes res-alice-stale))
-            res-stale (light-core/handle-wire-payload (:state res-p2p) stale-env (:privkey-bytes bob))]
+            res-stale (hub-dispatch/handle-wire-payload (:state res-p2p) stale-env (:privkey-bytes bob))]
         (is (= :offer-received (get-in (:state res-p2p) [:sessions session-id :p2p :phase])))
         (is (pos? (get-in (:state res-stale) [:diagnostics :p2p-signal-deduped] 0)))
         (is (empty? (:stdout-events res-stale))))
@@ -356,19 +364,19 @@
                                  :state "closed"
                                  :epoch 100})
             closed-msg (assoc (make-sealed-msg 100 1) :session-id closed-sid)
-            res-closed (light-core/handle-wire-payload st-closed closed-msg (:privkey-bytes bob))]
+            res-closed (hub-dispatch/handle-wire-payload st-closed closed-msg (:privkey-bytes bob))]
         (is (pos? (get-in (:state res-closed) [:diagnostics :epoch-skew-dropped] 0)))))))
 
 (deftest test-p2p-connection-failure-auto-relay-fallback
   (testing "handle-p2p-connection-failure defaults auto-relay-fallback? to true unless explicitly false"
     (let [alice (test-identity)
           sid "sess-p2p-fail"
-          st (-> (light-core/init-light-state (:identity alice) {})
+          st (-> (hub-pers/init-light-state (:identity alice) {})
                  (assoc-in [:sessions sid] {:session-id sid
                                             :peer (sample-pubkey-hex)
                                             :state "open"
                                             :p2p {:phase :connecting}}))
-          st-failed (light-core/handle-p2p-connection-failure st sid "dial-timeout")]
+          st-failed (hub-msg/handle-p2p-connection-failure st sid "dial-timeout")]
       (is (= :closed (get-in st-failed [:sessions sid :p2p :phase])))
       (is (= true (get-in st-failed [:sessions sid :relay-fallback?])))
       (is (= true (get-in st-failed [:sessions sid :p2p :relay-fallback?]))))
@@ -376,12 +384,12 @@
     (testing "explicit :auto-relay-fallback? false suppresses relay-fallback?"
       (let [alice (test-identity)
             sid "sess-p2p-fail"
-            st (-> (light-core/init-light-state (:identity alice) {:auto-relay-fallback? false})
+            st (-> (hub-pers/init-light-state (:identity alice) {:auto-relay-fallback? false})
                    (assoc-in [:sessions sid] {:session-id sid
                                               :peer (sample-pubkey-hex)
                                               :state "open"
                                               :p2p {:phase :connecting}}))
-            st-failed (light-core/handle-p2p-connection-failure st sid "dial-timeout")]
+            st-failed (hub-msg/handle-p2p-connection-failure st sid "dial-timeout")]
         (is (= :closed (get-in st-failed [:sessions sid :p2p :phase])))
         (is (nil? (get-in st-failed [:sessions sid :relay-fallback?])))
         (is (nil? (get-in st-failed [:sessions sid :p2p :relay-fallback?])))))))
@@ -397,14 +405,14 @@
                                 :ingress-host "ingress.bitecho.org"
                                 :ingress-port 443
                                 :fingerprint "95:09:40:3B..."}}}
-          st (light-core/init-light-state (:identity alice) {:bootstrap desc})
-          disc-res (light-core/handle-command st {"cmd" "discover"} (:privkey-bytes alice))
+          st (hub-pers/init-light-state (:identity alice) {:bootstrap desc})
+          disc-res (hub-dispatch/handle-command st {"cmd" "discover"} (:privkey-bytes alice))
           val1 (first (get-in disc-res [:response "validators"]))
-          status-res (light-core/handle-command st {"cmd" "status"} (:privkey-bytes alice))
+          status-res (hub-dispatch/handle-command st {"cmd" "status"} (:privkey-bytes alice))
           st-with-inbox (assoc st :inbox [{:session-id "s1" :session_id "s1"
                                            :from "peer1" :seq 1 :text "hi"
                                            :payload-hex "aabb" :payload_hex "aabb"}])
-          inbox-res (light-core/handle-command st-with-inbox {"cmd" "inbox"} (:privkey-bytes alice))
+          inbox-res (hub-dispatch/handle-command st-with-inbox {"cmd" "inbox"} (:privkey-bytes alice))
           first-msg (first (get-in inbox-res [:response "messages"]))]
       ;; discover keys
       (is (= "ingress.bitecho.org" (get val1 "ingress_host")))
@@ -427,17 +435,17 @@
                                   :nodes {:node1 {:node-id :node1 :ip "127.0.0.1" :agent-port 5010
                                                   :fingerprint (:fingerprint (:identity alice))
                                                   :ice-ufrag "u1" :ice-pwd "p1"}}}
-                      st-alice0 (light-core/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
-                      st-bob0 (light-core/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
+                      st-alice0 (hub-pers/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
+                      st-bob0 (hub-pers/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
           ;; Alice creates offer
-                      offer-res (light-core/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
+                      offer-res (hub-dispatch/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
                       session-id (get-in offer-res [:response "session_id"])
                       offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
           ;; Bob accepts (autonomous)
-                      bob-accept-res (light-core/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
+                      bob-accept-res (hub-dispatch/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
                       accept-env (first (filter gossip-env? (:net-envelopes bob-accept-res)))
           ;; Alice opens session
-                      alice-accept-res (light-core/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
+                      alice-accept-res (hub-dispatch/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
                       st-a1 (:state alice-accept-res)
                       st-b1 (:state bob-accept-res)
                       a-sess0 (get-in st-a1 [:sessions session-id])
@@ -451,7 +459,7 @@
                        (vector? (:outbox-order a-sess0))
              ;; Now Alice sends each message
                        (let [send-res (reduce (fn [{:keys [state a-envelopes]} txt]
-                                                (let [res (light-core/handle-command state {"cmd" "send" "session_id" session-id "text" txt} (:privkey-bytes alice))
+                                                (let [res (hub-dispatch/handle-command state {"cmd" "send" "session_id" session-id "text" txt} (:privkey-bytes alice))
                                                       env (first (filter gossip-env? (:net-envelopes res)))]
                                                   {:state (:state res)
                                                    :a-envelopes (conj a-envelopes env)}))
@@ -466,7 +474,7 @@
                               (= (vec (range 1 (inc n))) (:outbox-order a-sess2))
                     ;; First delivery: deliver the envelopes to Bob
                               (let [rx1-res (reduce (fn [{:keys [state acks events]} env]
-                                                      (let [res (light-core/handle-wire-payload state env (:privkey-bytes bob))]
+                                                      (let [res (hub-dispatch/handle-wire-payload state env (:privkey-bytes bob))]
                                                         {:state (:state res)
                                                          :acks (into acks (filter gossip-env? (:net-envelopes res)))
                                                          :events (into events (:stdout-events res))}))
@@ -484,13 +492,13 @@
                            ;; Advance epoch across network (simulating epoch progression during failover)
                                      (let [st-a-advanced (update st-a2 :epoch + epoch-advance)
                                            st-b-advanced (update st-b2 :epoch + epoch-advance)
-                                           replay-envs (light-core/build-unacked-replay-envelopes st-a-advanced (:privkey-bytes alice))]
+                                           replay-envs (hub-session/build-unacked-replay-envelopes st-a-advanced (:privkey-bytes alice))]
                              ;; build-unacked-replay-envelopes returns N replay envelopes
                                        (and (= n (count replay-envs))
                                   ;; Second delivery (Replay/Duplicate after failover):
                                   ;; Deliver replay-envs to Bob again!
                                             (let [rx2-res (reduce (fn [{:keys [state acks events]} env]
-                                                                    (let [res (light-core/handle-wire-payload state env (:privkey-bytes bob))]
+                                                                    (let [res (hub-dispatch/handle-wire-payload state env (:privkey-bytes bob))]
                                                                       {:state (:state res)
                                                                        :acks (into acks (filter gossip-env? (:net-envelopes res)))
                                                                        :events (into events (:stdout-events res))}))
@@ -510,11 +518,11 @@
                                          ;; Now Alice receives Bob's acks (delivering all emitted acks to Alice)
                                                    (let [ack-envs (into (:acks rx1-res) (:acks rx2-res))
                                                          ack-res (reduce (fn [st a-env]
-                                                                           (:state (light-core/handle-wire-payload st a-env (:privkey-bytes alice))))
+                                                                           (:state (hub-dispatch/handle-wire-payload st a-env (:privkey-bytes alice))))
                                                                          st-a-advanced
                                                                          ack-envs)
                                                          a-sess-final (get-in ack-res [:sessions session-id])
-                                                         empty-replays (light-core/build-unacked-replay-envelopes ack-res (:privkey-bytes alice))]
+                                                         empty-replays (hub-session/build-unacked-replay-envelopes ack-res (:privkey-bytes alice))]
                                            ;; Alice's outbox is completely drained!
                                                      (and (= 0 (count (:outbox a-sess-final)))
                                                           (= 0 (count (:outbox-order a-sess-final)))
@@ -529,25 +537,25 @@
                       :nodes {:node1 {:node-id :node1 :ip "127.0.0.1" :agent-port 5010
                                       :fingerprint (:fingerprint (:identity alice))
                                       :ice-ufrag "u1" :ice-pwd "p1"}}}
-          st-alice0 (light-core/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
-          st-bob0 (light-core/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
-          offer-res (light-core/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
+          st-alice0 (hub-pers/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
+          st-bob0 (hub-pers/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
+          offer-res (hub-dispatch/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
           session-id (get-in offer-res [:response "session_id"])
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          bob-accept-res (light-core/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
+          bob-accept-res (hub-dispatch/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
           accept-env (first (filter gossip-env? (:net-envelopes bob-accept-res)))
-          alice-accept-res (light-core/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
+          alice-accept-res (hub-dispatch/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
           st-a0 (:state alice-accept-res)
           st-b0 (:state bob-accept-res)]
       (is (= "open" (get-in st-a0 [:sessions session-id :state])))
       (is (= "open" (get-in st-b0 [:sessions session-id :state])))
 
       ;; Alice sends seq 1, seq 2, seq 3
-      (let [res1 (light-core/handle-command st-a0 {"cmd" "send" "session_id" session-id "text" "msg1"} (:privkey-bytes alice))
+      (let [res1 (hub-dispatch/handle-command st-a0 {"cmd" "send" "session_id" session-id "text" "msg1"} (:privkey-bytes alice))
             env1 (first (filter gossip-env? (:net-envelopes res1)))
-            res2 (light-core/handle-command (:state res1) {"cmd" "send" "session_id" session-id "text" "msg2"} (:privkey-bytes alice))
+            res2 (hub-dispatch/handle-command (:state res1) {"cmd" "send" "session_id" session-id "text" "msg2"} (:privkey-bytes alice))
             env2 (first (filter gossip-env? (:net-envelopes res2)))
-            res3 (light-core/handle-command (:state res2) {"cmd" "send" "session_id" session-id "text" "msg3"} (:privkey-bytes alice))
+            res3 (hub-dispatch/handle-command (:state res2) {"cmd" "send" "session_id" session-id "text" "msg3"} (:privkey-bytes alice))
             env3 (first (filter gossip-env? (:net-envelopes res3)))
             st-a-sent (:state res3)
             a-sess-sent (get-in st-a-sent [:sessions session-id])]
@@ -555,7 +563,7 @@
         (is (= #{1 2 3} (set (keys (:outbox a-sess-sent)))))
 
         ;; Simulate packet loss: env1 and env2 are lost, only env3 reaches Bob!
-        (let [rx-res3 (light-core/handle-wire-payload st-b0 env3 (:privkey-bytes bob))
+        (let [rx-res3 (hub-dispatch/handle-wire-payload st-b0 env3 (:privkey-bytes bob))
               st-b-after-3 (:state rx-res3)
               b-sess-after-3 (get-in st-b-after-3 [:sessions session-id])
               ack-env3 (first (filter gossip-env? (:net-envelopes rx-res3)))]
@@ -566,7 +574,7 @@
           (is (some? ack-env3))
 
           ;; Alice receives Bob's SACK for seq 3
-          (let [ack-res3 (light-core/handle-wire-payload st-a-sent ack-env3 (:privkey-bytes alice))
+          (let [ack-res3 (hub-dispatch/handle-wire-payload st-a-sent ack-env3 (:privkey-bytes alice))
                 st-a-after-sack (:state ack-res3)
                 a-sess-after-sack (get-in st-a-after-sack [:sessions session-id])]
             ;; SACK purges ONLY seq 3 from Alice's outbox!
@@ -576,11 +584,11 @@
             (is (= 0 (:acked-seq a-sess-after-sack)))
 
             ;; Replaying unacked envelopes returns exactly seq 1 and seq 2 (NOT seq 3)!
-            (let [replays (light-core/build-unacked-replay-envelopes st-a-after-sack (:privkey-bytes alice))]
+            (let [replays (hub-session/build-unacked-replay-envelopes st-a-after-sack (:privkey-bytes alice))]
               (is (= 2 (count replays)))
 
               ;; Now deliver seq 1 to Bob
-              (let [rx-res1 (light-core/handle-wire-payload st-b-after-3 env1 (:privkey-bytes bob))
+              (let [rx-res1 (hub-dispatch/handle-wire-payload st-b-after-3 env1 (:privkey-bytes bob))
                     st-b-after-1 (:state rx-res1)
                     b-sess-after-1 (get-in st-b-after-1 [:sessions session-id])
                     ack-env1 (first (filter gossip-env? (:net-envelopes rx-res1)))]
@@ -588,7 +596,7 @@
                 (is (= 1 (:contiguous-rx-seq b-sess-after-1)))
 
                 ;; Alice processes ack for seq 1
-                (let [ack-res1 (light-core/handle-wire-payload st-a-after-sack ack-env1 (:privkey-bytes alice))
+                (let [ack-res1 (hub-dispatch/handle-wire-payload st-a-after-sack ack-env1 (:privkey-bytes alice))
                       st-a-after-ack1 (:state ack-res1)
                       a-sess-after-ack1 (get-in st-a-after-ack1 [:sessions session-id])]
                   (is (= #{2} (set (keys (:outbox a-sess-after-ack1)))))
@@ -596,7 +604,7 @@
                   (is (= 1 (:acked-seq a-sess-after-ack1)))
 
                   ;; Finally deliver seq 2 to Bob
-                  (let [rx-res2 (light-core/handle-wire-payload st-b-after-1 env2 (:privkey-bytes bob))
+                  (let [rx-res2 (hub-dispatch/handle-wire-payload st-b-after-1 env2 (:privkey-bytes bob))
                         st-b-after-2 (:state rx-res2)
                         b-sess-after-2 (get-in st-b-after-2 [:sessions session-id])
                         ack-env2 (first (filter gossip-env? (:net-envelopes rx-res2)))]
@@ -604,13 +612,13 @@
                     (is (= 3 (:contiguous-rx-seq b-sess-after-2)))
 
                     ;; Alice processes ack for seq 2: outbox is completely drained, acked-seq is 3!
-                    (let [ack-res2 (light-core/handle-wire-payload st-a-after-ack1 ack-env2 (:privkey-bytes alice))
+                    (let [ack-res2 (hub-dispatch/handle-wire-payload st-a-after-ack1 ack-env2 (:privkey-bytes alice))
                           st-a-final (:state ack-res2)
                           a-sess-final (get-in st-a-final [:sessions session-id])]
                       (is (= 0 (count (:outbox a-sess-final))))
                       (is (= [] (:outbox-order a-sess-final)))
                       (is (= 3 (:acked-seq a-sess-final)))
-                      (is (empty? (light-core/build-unacked-replay-envelopes st-a-final (:privkey-bytes alice)))))))))))))))
+                      (is (empty? (hub-session/build-unacked-replay-envelopes st-a-final (:privkey-bytes alice)))))))))))))))
 
 (deftest test-duplicate-offer-does-not-reset-open-session-or-rekey
   (testing "Duplicate offer arrives at autonomous responder with open session: no rekeying, outbox preserved, no envelopes, replays-deduped incremented"
@@ -620,21 +628,21 @@
                       :nodes {:node1 {:node-id :node1 :ip "127.0.0.1" :agent-port 5010
                                       :fingerprint (:fingerprint (:identity alice))
                                       :ice-ufrag "u1" :ice-pwd "p1"}}}
-          st-alice0 (light-core/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
-          st-bob0 (light-core/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
-          offer-res (light-core/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
+          st-alice0 (hub-pers/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
+          st-bob0 (hub-pers/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
+          offer-res (hub-dispatch/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
           session-id (get-in offer-res [:response "session_id"])
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          bob-accept-res (light-core/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
+          bob-accept-res (hub-dispatch/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
           accept-env (first (filter gossip-env? (:net-envelopes bob-accept-res)))
-          alice-accept-res (light-core/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
+          alice-accept-res (hub-dispatch/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
           st-a0 (:state alice-accept-res)
           st-b0 (:state bob-accept-res)]
       (is (= "open" (get-in st-a0 [:sessions session-id :state])))
       (is (= "open" (get-in st-b0 [:sessions session-id :state])))
 
       ;; Bob sends a message to Alice so Bob's session has tx-seq > 0 and non-empty outbox
-      (let [send-res (light-core/handle-command st-b0 {"cmd" "send" "session_id" session-id "text" "bob-msg1"} (:privkey-bytes bob))
+      (let [send-res (hub-dispatch/handle-command st-b0 {"cmd" "send" "session_id" session-id "text" "bob-msg1"} (:privkey-bytes bob))
             st-b-open (:state send-res)
             b-sess-before (get-in st-b-open [:sessions session-id])]
         (is (= 1 (:tx-seq b-sess-before)))
@@ -644,7 +652,7 @@
         (is (= 0 (:replays-deduped b-sess-before)))
 
         ;; Now deliver the SAME offer-env again to Bob (simulating gossip replay / duplicate offer)
-        (let [dup-res (light-core/handle-wire-payload st-b-open offer-env (:privkey-bytes bob))
+        (let [dup-res (hub-dispatch/handle-wire-payload st-b-open offer-env (:privkey-bytes bob))
               st-b-after (:state dup-res)
               b-sess-after (get-in st-b-after [:sessions session-id])]
           ;; Invariants:
@@ -663,7 +671,7 @@
           (is (= 1 (:replays-deduped b-sess-after)))
 
           ;; Also test manual exec-accept on existing session
-          (let [manual-accept-res (light-core/handle-command st-b-after {"cmd" "accept" "session_id" session-id} (:privkey-bytes bob))]
+          (let [manual-accept-res (hub-dispatch/handle-command st-b-after {"cmd" "accept" "session_id" session-id} (:privkey-bytes bob))]
             (is (= false (get-in manual-accept-res [:response "ok"])))
             (is (= "session-already-exists" (get-in manual-accept-res [:response "error"])))
             (is (empty? (:net-envelopes manual-accept-res)))))))))
@@ -676,25 +684,25 @@
                       :nodes {:node1 {:node-id :node1 :ip "127.0.0.1" :agent-port 5010
                                       :fingerprint (:fingerprint (:identity alice))
                                       :ice-ufrag "u1" :ice-pwd "p1"}}}
-          st-alice0 (assoc (light-core/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
+          st-alice0 (assoc (hub-pers/init-light-state (:identity alice) {:bootstrap descriptor :epoch 1})
                            :max-outbox-size 2)
-          st-bob0 (light-core/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
-          offer-res (light-core/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
+          st-bob0 (hub-pers/init-light-state (:identity bob) {:bootstrap descriptor :epoch 1 :autonomous? true})
+          offer-res (hub-dispatch/handle-command st-alice0 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10} (:privkey-bytes alice))
           session-id (get-in offer-res [:response "session_id"])
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          bob-accept-res (light-core/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
+          bob-accept-res (hub-dispatch/handle-wire-payload st-bob0 offer-env (:privkey-bytes bob))
           accept-env (first (filter gossip-env? (:net-envelopes bob-accept-res)))
-          alice-accept-res (light-core/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
+          alice-accept-res (hub-dispatch/handle-wire-payload (:state offer-res) accept-env (:privkey-bytes alice))
           st-a0 (:state alice-accept-res)]
       (is (= 0 (get-in st-a0 [:sessions session-id :outbox-evicted])))
 
       ;; Send 4 messages with max-outbox-size = 2 without acks:
-      (let [st1 (:state (light-core/handle-command st-a0 {"cmd" "send" "session_id" session-id "text" "m1"} (:privkey-bytes alice)))
-            st2 (:state (light-core/handle-command st1 {"cmd" "send" "session_id" session-id "text" "m2"} (:privkey-bytes alice)))
-            st3 (:state (light-core/handle-command st2 {"cmd" "send" "session_id" session-id "text" "m3"} (:privkey-bytes alice)))
-            st4 (:state (light-core/handle-command st3 {"cmd" "send" "session_id" session-id "text" "m4"} (:privkey-bytes alice)))
+      (let [st1 (:state (hub-dispatch/handle-command st-a0 {"cmd" "send" "session_id" session-id "text" "m1"} (:privkey-bytes alice)))
+            st2 (:state (hub-dispatch/handle-command st1 {"cmd" "send" "session_id" session-id "text" "m2"} (:privkey-bytes alice)))
+            st3 (:state (hub-dispatch/handle-command st2 {"cmd" "send" "session_id" session-id "text" "m3"} (:privkey-bytes alice)))
+            st4 (:state (hub-dispatch/handle-command st3 {"cmd" "send" "session_id" session-id "text" "m4"} (:privkey-bytes alice)))
             sess4 (get-in st4 [:sessions session-id])
-            status-res (light-core/handle-command st4 {"cmd" "status"} (:privkey-bytes alice))
+            status-res (hub-dispatch/handle-command st4 {"cmd" "status"} (:privkey-bytes alice))
             sess-summary (first (filter #(= session-id (:session-id %)) (get-in status-res [:response "sessions"])))]
         (is (= 4 (:tx-seq sess4)))
         (is (= [3 4] (:outbox-order sess4)))
@@ -736,19 +744,19 @@
                                          :price voucher-price})
 
                       ;; Light node: 1. sync-account
-                      st-a0 (light-core/init-light-state (:identity alice) {:epoch 1})
-                      sync-res (light-core/handle-command st-a0 {"cmd" "sync-account" "balance" init-balance "spendable" init-balance "seq" 0 "deps" [] "finalized_epoch" 1} alice-priv)
+                      st-a0 (hub-pers/init-light-state (:identity alice) {:epoch 1})
+                      sync-res (hub-dispatch/handle-command st-a0 {"cmd" "sync-account" "balance" init-balance "spendable" init-balance "seq" 0 "deps" [] "finalized_epoch" 1} alice-priv)
                       st-a1 (:state sync-res)
 
                       ;; 2. transfer
-                      tf-res (light-core/handle-command st-a1 {"cmd" "transfer" "receiver" bob-pub "amount" transfer-amt "burn" burn-amt} alice-priv)
+                      tf-res (hub-dispatch/handle-command st-a1 {"cmd" "transfer" "receiver" bob-pub "amount" transfer-amt "burn" burn-amt} alice-priv)
                       st-a2 (:state tf-res)
                       deliver-env (second (:net-envelopes tf-res))
                       deliver-ev (mesh/unwrap-authenticated-agent-event deliver-env)
                       val-st2 (:state (sm/handle-event val-st1 deliver-ev))
 
                       ;; 3. settle-intent
-                      intent-res (light-core/handle-command st-a2 {"cmd" "settle-intent" "receiver" bob-pub "amount" intent-amt} alice-priv)
+                      intent-res (hub-dispatch/handle-command st-a2 {"cmd" "settle-intent" "receiver" bob-pub "amount" intent-amt} alice-priv)
                       st-a3 (:state intent-res)
                       intent-env (first (:net-envelopes intent-res))
                       intent-ev (mesh/unwrap-authenticated-agent-event intent-env)
@@ -756,7 +764,7 @@
 
                       ;; 4. submit-vouchers
                       ack (rdv/create-delivery-ack alice-priv alice-pub :node1 1 "offer-hash" voucher-seq voucher-debit)
-                      vouchers-res (light-core/handle-command st-a3 {"cmd" "submit-vouchers" "vouchers" [ack]} alice-priv)
+                      vouchers-res (hub-dispatch/handle-command st-a3 {"cmd" "submit-vouchers" "vouchers" [ack]} alice-priv)
                       voucher-env (first (:net-envelopes vouchers-res))
                       voucher-ev (mesh/unwrap-authenticated-agent-event voucher-env)
                       val-st4 (:state (sm/handle-event val-st3 voucher-ev))
@@ -811,51 +819,51 @@
         bob-id (test-identity)
         pub-alice (:pubkey-hex alice-id)
         pub-bob (:pubkey-hex bob-id)
-        st0 (light-core/init-light-state (:identity alice-id) {})]
+        st0 (hub-pers/init-light-state (:identity alice-id) {})]
     (testing "valid-pubkey-hex? and normalize-pubkey-hex"
-      (is (true? (light-core/valid-pubkey-hex? pub-alice)))
-      (is (true? (light-core/valid-pubkey-hex? (str/upper-case pub-alice))))
-      (is (true? (light-core/valid-pubkey-hex? (str "  " pub-alice "  "))))
-      (is (false? (light-core/valid-pubkey-hex? (apply str (repeat 88 "a")))) "88-char hex without Ed25519 SPKI prefix must be rejected")
-      (is (false? (light-core/valid-pubkey-hex? (apply str (repeat 88 "0")))))
-      (is (false? (light-core/valid-pubkey-hex? "")))
-      (is (false? (light-core/valid-pubkey-hex? nil)))
-      (is (false? (light-core/valid-pubkey-hex? "not-a-hex")))
-      (is (false? (light-core/valid-pubkey-hex? (subs pub-alice 0 87))))
-      (is (= (str/lower-case pub-alice) (light-core/normalize-pubkey-hex pub-alice)))
-      (is (= (str/lower-case pub-alice) (light-core/normalize-pubkey-hex (str "  " (str/upper-case pub-alice) "  ")))))
+      (is (true? (hub-common/valid-pubkey-hex? pub-alice)))
+      (is (true? (hub-common/valid-pubkey-hex? (str/upper-case pub-alice))))
+      (is (true? (hub-common/valid-pubkey-hex? (str "  " pub-alice "  "))))
+      (is (false? (hub-common/valid-pubkey-hex? (apply str (repeat 88 "a")))) "88-char hex without Ed25519 SPKI prefix must be rejected")
+      (is (false? (hub-common/valid-pubkey-hex? (apply str (repeat 88 "0")))))
+      (is (false? (hub-common/valid-pubkey-hex? "")))
+      (is (false? (hub-common/valid-pubkey-hex? nil)))
+      (is (false? (hub-common/valid-pubkey-hex? "not-a-hex")))
+      (is (false? (hub-common/valid-pubkey-hex? (subs pub-alice 0 87))))
+      (is (= (str/lower-case pub-alice) (hub-common/normalize-pubkey-hex pub-alice)))
+      (is (= (str/lower-case pub-alice) (hub-common/normalize-pubkey-hex (str "  " (str/upper-case pub-alice) "  ")))))
 
     (testing "valid-petname? and normalize-petname"
-      (is (true? (light-core/valid-petname? "alice")))
-      (is (true? (light-core/valid-petname? "@alice")))
-      (is (true? (light-core/valid-petname? "bob-node.1_2")))
-      (is (false? (light-core/valid-petname? "")))
-      (is (false? (light-core/valid-petname? "@")))
-      (is (false? (light-core/valid-petname? nil)))
-      (is (false? (light-core/valid-petname? "has spaces")))
-      (is (false? (light-core/valid-petname? pub-alice)) "Raw pubkey hex must NOT be a valid petname")
-      (is (= "alice" (light-core/normalize-petname "alice")))
-      (is (= "alice" (light-core/normalize-petname "@Alice")))
-      (is (= "alice" (light-core/normalize-petname "  @ALICE  "))))
+      (is (true? (hub-common/valid-petname? "alice")))
+      (is (true? (hub-common/valid-petname? "@alice")))
+      (is (true? (hub-common/valid-petname? "bob-node.1_2")))
+      (is (false? (hub-common/valid-petname? "")))
+      (is (false? (hub-common/valid-petname? "@")))
+      (is (false? (hub-common/valid-petname? nil)))
+      (is (false? (hub-common/valid-petname? "has spaces")))
+      (is (false? (hub-common/valid-petname? pub-alice)) "Raw pubkey hex must NOT be a valid petname")
+      (is (= "alice" (hub-common/normalize-petname "alice")))
+      (is (= "alice" (hub-common/normalize-petname "@Alice")))
+      (is (= "alice" (hub-common/normalize-petname "  @ALICE  "))))
 
     (testing "pubkey->petname and petname->pubkey lookups"
       (let [st (assoc st0 :petnames {"bob" pub-bob})]
-        (is (= pub-bob (light-core/petname->pubkey st "bob")))
-        (is (= pub-bob (light-core/petname->pubkey st "@Bob")))
-        (is (nil? (light-core/petname->pubkey st "charlie")))
-        (is (= "bob" (light-core/pubkey->petname st pub-bob)))
-        (is (= "bob" (light-core/pubkey->petname st (str/upper-case pub-bob))))
-        (is (nil? (light-core/pubkey->petname st pub-alice)))))
+        (is (= pub-bob (hub-common/petname->pubkey st "bob")))
+        (is (= pub-bob (hub-common/petname->pubkey st "@Bob")))
+        (is (nil? (hub-common/petname->pubkey st "charlie")))
+        (is (= "bob" (hub-common/pubkey->petname st pub-bob)))
+        (is (= "bob" (hub-common/pubkey->petname st (str/upper-case pub-bob))))
+        (is (nil? (hub-common/pubkey->petname st pub-alice)))))
 
     (testing "resolve-counterparty"
       (let [st (assoc st0 :petnames {"bob" pub-bob})]
-        (is (= {:ok? false :error "missing-counterparty"} (light-core/resolve-counterparty st "")))
-        (is (= {:ok? false :error "missing-counterparty"} (light-core/resolve-counterparty st nil)))
-        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (light-core/resolve-counterparty st "bob")))
-        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (light-core/resolve-counterparty st "@BOB")))
-        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (light-core/resolve-counterparty st pub-bob)))
-        (is (= {:ok? true :pubkey pub-alice :petname nil} (light-core/resolve-counterparty st pub-alice)))
-        (is (= {:ok? false :error "unknown-petname"} (light-core/resolve-counterparty st "unknown-agent")))))))
+        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "")))
+        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil)))
+        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st "bob")))
+        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st "@BOB")))
+        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st pub-bob)))
+        (is (= {:ok? true :pubkey pub-alice :petname nil} (hub-common/resolve-counterparty st pub-alice)))
+        (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "unknown-agent")))))))
 
 (deftest test-petname-commands-and-bijection
   (let [alice-id (test-identity)
@@ -864,25 +872,25 @@
         pub-bob (:pubkey-hex bob-id)
         pub-charlie (:pubkey-hex charlie-id)
         priv-alice (:privkey-bytes alice-id)
-        st0 (light-core/init-light-state (:identity alice-id) {})]
+        st0 (hub-pers/init-light-state (:identity alice-id) {})]
 
     (testing "petname-set, petname-list, petname-resolve, and petname-remove"
       ;; 1. Initial list empty
-      (let [res (light-core/handle-command st0 {"cmd" "petname-list"} priv-alice)]
+      (let [res (hub-dispatch/handle-command st0 {"cmd" "petname-list"} priv-alice)]
         (is (= true (get-in res [:response "ok"])))
         (is (= 0 (get-in res [:response "count"])))
         (is (= {} (get-in res [:response "petnames"]))))
 
       ;; 2. Invalid petname or pubkey
-      (let [r1 (light-core/handle-command st0 {"cmd" "petname-set" "petname" "" "pubkey" pub-bob} priv-alice)
-            r2 (light-core/handle-command st0 {"cmd" "petname-set" "petname" "bob" "pubkey" "bad-key"} priv-alice)]
+      (let [r1 (hub-dispatch/handle-command st0 {"cmd" "petname-set" "petname" "" "pubkey" pub-bob} priv-alice)
+            r2 (hub-dispatch/handle-command st0 {"cmd" "petname-set" "petname" "bob" "pubkey" "bad-key"} priv-alice)]
         (is (= false (get-in r1 [:response "ok"])))
         (is (= "invalid-petname" (get-in r1 [:response "error"])))
         (is (= false (get-in r2 [:response "ok"])))
         (is (= "invalid-pubkey" (get-in r2 [:response "error"]))))
 
       ;; 3. Valid set
-      (let [res1 (light-core/handle-command st0 {"cmd" "petname-set" "petname" "@Bob" "pubkey" pub-bob} priv-alice)
+      (let [res1 (hub-dispatch/handle-command st0 {"cmd" "petname-set" "petname" "@Bob" "pubkey" pub-bob} priv-alice)
             st1 (:state res1)]
         (is (= true (get-in res1 [:response "ok"])))
         (is (= "bob" (get-in res1 [:response "petname"])))
@@ -890,43 +898,43 @@
         (is (= {"bob" pub-bob} (:petnames st1)))
 
         ;; 4. Idempotent set of identical binding
-        (let [res-idemp (light-core/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-bob} priv-alice)]
+        (let [res-idemp (hub-dispatch/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-bob} priv-alice)]
           (is (= true (get-in res-idemp [:response "ok"])))
           (is (= (:petnames st1) (:petnames (:state res-idemp)))))
 
         ;; 5. Conflict: same petname to different pubkey without overwrite fails
-        (let [res-conf1 (light-core/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-charlie} priv-alice)]
+        (let [res-conf1 (hub-dispatch/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-charlie} priv-alice)]
           (is (= false (get-in res-conf1 [:response "ok"])))
           (is (= "petname-conflict" (get-in res-conf1 [:response "error"])))
           (is (= pub-bob (get-in res-conf1 [:response "existing_pubkey"])))
           (is (= (:petnames st1) (:petnames (:state res-conf1)))))
 
         ;; 6. Conflict: different petname to same pubkey without overwrite fails
-        (let [res-conf2 (light-core/handle-command st1 {"cmd" "petname-set" "petname" "robert" "pubkey" pub-bob} priv-alice)]
+        (let [res-conf2 (hub-dispatch/handle-command st1 {"cmd" "petname-set" "petname" "robert" "pubkey" pub-bob} priv-alice)]
           (is (= false (get-in res-conf2 [:response "ok"])))
           (is (= "petname-conflict" (get-in res-conf2 [:response "error"])))
           (is (= "bob" (get-in res-conf2 [:response "existing_petname"])))
           (is (= (:petnames st1) (:petnames (:state res-conf2)))))
 
         ;; 6b. Explicit overwrite false or "false" also rejects conflict
-        (let [r-false-bool (light-core/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-charlie "overwrite" false} priv-alice)
-              r-false-str (light-core/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-charlie "overwrite" "false"} priv-alice)]
+        (let [r-false-bool (hub-dispatch/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-charlie "overwrite" false} priv-alice)
+              r-false-str (hub-dispatch/handle-command st1 {"cmd" "petname-set" "petname" "bob" "pubkey" pub-charlie "overwrite" "false"} priv-alice)]
           (is (= false (get-in r-false-bool [:response "ok"])))
           (is (= "petname-conflict" (get-in r-false-bool [:response "error"])))
           (is (= false (get-in r-false-str [:response "ok"])))
           (is (= "petname-conflict" (get-in r-false-str [:response "error"]))))
 
         ;; 7. Overwrite allows re-keying and preserves 1:1 bijection (tested with true and "true")
-        (let [res-over (light-core/handle-command st1 {"cmd" "petname-set" "petname" "robert" "pubkey" pub-bob "overwrite" true} priv-alice)
+        (let [res-over (hub-dispatch/handle-command st1 {"cmd" "petname-set" "petname" "robert" "pubkey" pub-bob "overwrite" true} priv-alice)
               st-over (:state res-over)]
           (is (= true (get-in res-over [:response "ok"])))
           (is (= {"robert" pub-bob} (:petnames st-over))))
 
         ;; 8. petname-resolve forward and reverse
-        (let [r-pname (light-core/handle-command st1 {"cmd" "petname-resolve" "petname" "bob"} priv-alice)
-              r-pub (light-core/handle-command st1 {"cmd" "petname-resolve" "pubkey" pub-bob} priv-alice)
-              r-tgt (light-core/handle-command st1 {"cmd" "petname-resolve" "target" "@bob"} priv-alice)
-              r-miss (light-core/handle-command st1 {"cmd" "petname-resolve" "petname" "ghost"} priv-alice)]
+        (let [r-pname (hub-dispatch/handle-command st1 {"cmd" "petname-resolve" "petname" "bob"} priv-alice)
+              r-pub (hub-dispatch/handle-command st1 {"cmd" "petname-resolve" "pubkey" pub-bob} priv-alice)
+              r-tgt (hub-dispatch/handle-command st1 {"cmd" "petname-resolve" "target" "@bob"} priv-alice)
+              r-miss (hub-dispatch/handle-command st1 {"cmd" "petname-resolve" "petname" "ghost"} priv-alice)]
           (is (= true (get-in r-pname [:response "ok"])))
           (is (= pub-bob (get-in r-pname [:response "pubkey"])))
           (is (= true (get-in r-pub [:response "ok"])))
@@ -936,14 +944,14 @@
           (is (= "petname-not-found" (get-in r-miss [:response "error"]))))
 
         ;; 9. petname-remove by petname and by pubkey
-        (let [r-rm (light-core/handle-command st1 {"cmd" "petname-remove" "petname" "bob"} priv-alice)
+        (let [r-rm (hub-dispatch/handle-command st1 {"cmd" "petname-remove" "petname" "bob"} priv-alice)
               st-empty (:state r-rm)]
           (is (= true (get-in r-rm [:response "ok"])))
           (is (= true (get-in r-rm [:response "removed"])))
           (is (= {} (:petnames st-empty))))
 
         (let [st2 (assoc st0 :petnames {"charlie" pub-charlie})
-              r-rm2 (light-core/handle-command st2 {"cmd" "petname-remove" "pubkey" pub-charlie} priv-alice)]
+              r-rm2 (hub-dispatch/handle-command st2 {"cmd" "petname-remove" "pubkey" pub-charlie} priv-alice)]
           (is (= true (get-in r-rm2 [:response "ok"])))
           (is (= {} (:petnames (:state r-rm2)))))))))
 
@@ -954,13 +962,13 @@
         pub-bob (:pubkey-hex bob-id)
         priv-alice (:privkey-bytes alice-id)
         priv-bob (:privkey-bytes bob-id)
-        st-a0 (assoc (light-core/init-light-state (:identity alice-id) {:epoch 1})
+        st-a0 (assoc (hub-pers/init-light-state (:identity alice-id) {:epoch 1})
                      :petnames {"bob" pub-bob})
-        st-b0 (assoc (light-core/init-light-state (:identity bob-id) {:epoch 1})
+        st-b0 (assoc (hub-pers/init-light-state (:identity bob-id) {:epoch 1})
                      :petnames {"alice" pub-alice})]
 
     (testing "1. offer addressed by petname @bob"
-      (let [res-offer (light-core/handle-command st-a0 {"cmd" "offer" "callee" "@bob" "price" 10} priv-alice)
+      (let [res-offer (hub-dispatch/handle-command st-a0 {"cmd" "offer" "callee" "@bob" "price" 10} priv-alice)
             st-a1 (:state res-offer)
             sid (get-in res-offer [:response "session_id"])]
         (is (= true (get-in res-offer [:response "ok"])))
@@ -970,10 +978,10 @@
 
         ;; Inbound wire offer at Bob: event enriched with caller_petname "alice", wire petname ignored
         (let [gossip-offer (second (:net-envelopes res-offer))
-              wire-payload (assoc (light-core/thaw-payload (get-in gossip-offer [:event :message :payload]))
+              wire-payload (assoc (hub-pers/thaw-payload (get-in gossip-offer [:event :message :payload]))
                                   :petname "spoofed-attacker-name"
                                   :nickname "spoofed-nick")
-              res-b-wire (light-core/handle-wire-payload st-b0 wire-payload priv-bob)
+              res-b-wire (hub-dispatch/handle-wire-payload st-b0 wire-payload priv-bob)
               st-b1 (:state res-b-wire)
               ev (first (:stdout-events res-b-wire))]
           (is (= "offer-received" (get ev "event")))
@@ -983,9 +991,9 @@
           (is (nil? (get-in st-b1 [:pending-offers sid :nickname])) "Wire offer in pending-offers must NOT store :nickname")
 
           ;; Dedicated check: When caller has NO local petname, wire offer must NOT surface spoofed petname/nickname in inbox pending_offers
-          (let [res-wire-anon (light-core/handle-wire-payload (assoc st-b0 :petnames {}) wire-payload priv-bob)
+          (let [res-wire-anon (hub-dispatch/handle-wire-payload (assoc st-b0 :petnames {}) wire-payload priv-bob)
                 st-anon (:state res-wire-anon)
-                inbox-anon (light-core/handle-command st-anon {"cmd" "inbox"} priv-bob)
+                inbox-anon (hub-dispatch/handle-command st-anon {"cmd" "inbox"} priv-bob)
                 anon-offers (get-in inbox-anon [:response "pending_offers"])]
             (is (= 1 (count anon-offers)))
             (is (nil? (:petname (first anon-offers))))
@@ -996,7 +1004,7 @@
             (is (nil? (get (first anon-offers) "caller_petname"))))
 
           ;; 2. Bob accepts offer
-          (let [res-accept (light-core/handle-command st-b1 {"cmd" "accept" "session_id" sid} priv-bob)
+          (let [res-accept (hub-dispatch/handle-command st-b1 {"cmd" "accept" "session_id" sid} priv-bob)
                 st-b2 (:state res-accept)
                 accept-ev (first (:stdout-events res-accept))]
             (is (= true (get-in res-accept [:response "ok"])))
@@ -1005,8 +1013,8 @@
 
             ;; Inbound wire accept at Alice: event enriched with peer_petname "bob"
             (let [accept-gossip (first (:net-envelopes res-accept))
-                  accept-wire (assoc (light-core/thaw-payload (get-in accept-gossip [:event :message :payload])) :nickname "fake-bob")
-                  res-a-wire (light-core/handle-wire-payload st-a1 accept-wire priv-alice)
+                  accept-wire (assoc (hub-pers/thaw-payload (get-in accept-gossip [:event :message :payload])) :nickname "fake-bob")
+                  res-a-wire (hub-dispatch/handle-wire-payload st-a1 accept-wire priv-alice)
                   st-a2 (:state res-a-wire)
                   a-ev (first (:stdout-events res-a-wire))]
               (is (= "channel-opened" (get a-ev "event")))
@@ -1014,7 +1022,7 @@
               (is (= {"bob" pub-bob} (:petnames st-a2)) "Wire-claimed nickname was NEVER imported")
 
               ;; 3. Alice sends message addressing session by petname "bob"
-              (let [res-send (light-core/handle-command st-a2 {"cmd" "send" "peer" "@bob" "text" "hello bob"} priv-alice)
+              (let [res-send (hub-dispatch/handle-command st-a2 {"cmd" "send" "peer" "@bob" "text" "hello bob"} priv-alice)
                     st-a3 (:state res-send)]
                 (is (= true (get-in res-send [:response "ok"])))
                 (is (= sid (get-in res-send [:response "session_id"])))
@@ -1022,7 +1030,7 @@
 
                 ;; Inbound sealed message at Bob: enriched with from_petname "alice"
                 (let [msg-gossip (first (:net-envelopes res-send))
-                      res-b-msg (light-core/handle-wire-payload st-b2 msg-gossip priv-bob)
+                      res-b-msg (hub-dispatch/handle-wire-payload st-b2 msg-gossip priv-bob)
                       st-b3 (:state res-b-msg)
                       b-msg-ev (first (:stdout-events res-b-msg))]
                   (is (= "message-received" (get b-msg-ev "event")))
@@ -1031,36 +1039,36 @@
 
                   ;; Note 1: If petname is removed before inbox is read, inbox does NOT show stale :from_petname
                   (let [st-b3-unnamed (update st-b3 :petnames dissoc "alice")
-                        res-inbox-unnamed (light-core/handle-command st-b3-unnamed {"cmd" "inbox"} priv-bob)
+                        res-inbox-unnamed (hub-dispatch/handle-command st-b3-unnamed {"cmd" "inbox"} priv-bob)
                         msgs-unnamed (get-in res-inbox-unnamed [:response "messages"])]
                     (is (= 1 (count msgs-unnamed)))
                     (is (nil? (:from_petname (first msgs-unnamed))))
                     (is (nil? (get (first msgs-unnamed) "from_petname"))))
 
                   ;; When petname is present, Bob's inbox is dynamically enriched with from_petname
-                  (let [res-inbox (light-core/handle-command st-b3 {"cmd" "inbox"} priv-bob)
+                  (let [res-inbox (hub-dispatch/handle-command st-b3 {"cmd" "inbox"} priv-bob)
                         inbox-msgs (get-in res-inbox [:response "messages"])]
                     (is (= 1 (count inbox-msgs)))
                     (is (= "alice" (:from_petname (first inbox-msgs)))))
 
                   ;; 4. Bob closes session addressing by petname "alice"
-                  (let [res-close (light-core/handle-command st-b3 {"cmd" "close" "peer" "alice"} priv-bob)
+                  (let [res-close (hub-dispatch/handle-command st-b3 {"cmd" "close" "peer" "alice"} priv-bob)
                         _st-b4 (:state res-close)]
                     (is (= true (get-in res-close [:response "ok"])))
                     (is (= "alice" (get-in res-close [:response "peer_petname"])))
 
                     ;; Alice handles wire close
                     (let [close-gossip (first (:net-envelopes res-close))
-                          res-a-close (light-core/handle-wire-payload st-a3 close-gossip priv-alice)
+                          res-a-close (hub-dispatch/handle-wire-payload st-a3 close-gossip priv-alice)
                           close-ev (first (:stdout-events res-a-close))]
                       (is (= "channel-closed" (get close-ev "event")))
                       (is (= "bob" (get close-ev "peer_petname"))))))))))))
 
     (testing "2. transfer and settle-intent addressed by petname"
       (let [st-funded (assoc st-a0 :account {:balance 50000 :spendable 50000 :seq 0 :deps []})
-            res-tf (light-core/handle-command st-funded {"cmd" "transfer" "receiver" "@bob" "amount" 1000} priv-alice)
-            res-si (light-core/handle-command st-funded {"cmd" "settle-intent" "receiver" "bob" "amount" 500} priv-alice)
-            res-tf-unknown (light-core/handle-command st-funded {"cmd" "transfer" "receiver" "nobody" "amount" 100} priv-alice)]
+            res-tf (hub-dispatch/handle-command st-funded {"cmd" "transfer" "receiver" "@bob" "amount" 1000} priv-alice)
+            res-si (hub-dispatch/handle-command st-funded {"cmd" "settle-intent" "receiver" "bob" "amount" 500} priv-alice)
+            res-tf-unknown (hub-dispatch/handle-command st-funded {"cmd" "transfer" "receiver" "nobody" "amount" 100} priv-alice)]
         (is (= true (get-in res-tf [:response "ok"])))
         (is (= pub-bob (get-in res-tf [:response "receiver"])))
         (is (= "bob" (get-in res-tf [:response "receiver_petname"])))
@@ -1073,7 +1081,7 @@
     (testing "3. status command surfaces petnames and enriches sessions"
       (let [dummy-sess {:session-id "s1" :peer pub-bob :role :initiator :state "open" :tx-seq 1 :epoch 1 :outbox {}}
             st (assoc st-a0 :sessions {"s1" dummy-sess})
-            res-status (light-core/handle-command st {"cmd" "status"} priv-alice)
+            res-status (hub-dispatch/handle-command st {"cmd" "status"} priv-alice)
             sess-summary (first (get-in res-status [:response "sessions"]))]
         (is (= {"bob" pub-bob} (get-in res-status [:response "petnames"])))
         (is (= 1 (get-in res-status [:response "petnames_count"])))
@@ -1085,23 +1093,23 @@
                          (assoc-in [:sessions "sess-1"] {:session-id "sess-1" :peer pub-bob :state "open" :tx-key tx-k :replay-window (sealed/init-replay-window)})
                          (assoc-in [:sessions "sess-2"] {:session-id "sess-2" :peer pub-bob :state "open" :tx-key tx-k :replay-window (sealed/init-replay-window)}))]
         ;; Multiple open sessions to bob -> send by petname resolves to most active (tie-break sess-2)
-        (let [res-ambig (light-core/handle-command st-multi {"cmd" "send" "peer" "@bob" "text" "hi"} priv-alice)]
+        (let [res-ambig (hub-dispatch/handle-command st-multi {"cmd" "send" "peer" "@bob" "text" "hi"} priv-alice)]
           (is (= true (get-in res-ambig [:response "ok"])))
           (is (= "sess-2" (get-in res-ambig [:response "session_id"]))))
 
         ;; Ambiguous: 2 active sessions to bob -> close by petname still fails closed
-        (let [res-ambig-close (light-core/handle-command st-multi {"cmd" "close" "peer" "bob"} priv-alice)]
+        (let [res-ambig-close (hub-dispatch/handle-command st-multi {"cmd" "close" "peer" "bob"} priv-alice)]
           (is (= false (get-in res-ambig-close [:response "ok"])))
           (is (= "session-not-found" (get-in res-ambig-close [:response "error"]))))
 
         ;; Explicit session ID succeeds
-        (let [res-exp (light-core/handle-command st-multi {"cmd" "close" "session_id" "sess-2"} priv-alice)
+        (let [res-exp (hub-dispatch/handle-command st-multi {"cmd" "close" "session_id" "sess-2"} priv-alice)
               st-after-close (:state res-exp)]
           (is (= true (get-in res-exp [:response "ok"])))
           (is (= "sess-2" (get-in res-exp [:response "session_id"])))
 
           ;; Now only 1 open session (sess-1) remains -> send by petname @bob resolves cleanly to sess-1
-          (let [res-one-open (light-core/handle-command st-after-close {"cmd" "send" "peer" "@bob" "text" "hi"} priv-alice)]
+          (let [res-one-open (hub-dispatch/handle-command st-after-close {"cmd" "send" "peer" "@bob" "text" "hi"} priv-alice)]
             (is (= true (get-in res-one-open [:response "ok"])))
             (is (= "sess-1" (get-in res-one-open [:response "session_id"])))))))))
 
@@ -1116,13 +1124,13 @@
                       priv-alice (:privkey-bytes alice-id)
                       kps (vec (repeatedly 4 test-identity))
                       pubs (mapv :pubkey-hex kps)
-                      init-st (assoc (light-core/init-light-state (:identity alice-id) {:epoch 1})
+                      init-st (assoc (hub-pers/init-light-state (:identity alice-id) {:epoch 1})
                                      :account {:balance 1000000 :spendable 1000000 :seq 0 :deps []})
                       final-st (reduce (fn [curr-st [action petname pub-idx overwrite?]]
                                          (let [pub (nth pubs pub-idx)]
                                            (case action
                                              :set
-                                             (:state (light-core/handle-command curr-st
+                                             (:state (hub-dispatch/handle-command curr-st
                                                                                 {"cmd" "petname-set"
                                                                                  "petname" petname
                                                                                  "pubkey" pub
@@ -1130,13 +1138,13 @@
                                                                                 priv-alice))
 
                                              :remove
-                                             (:state (light-core/handle-command curr-st
+                                             (:state (hub-dispatch/handle-command curr-st
                                                                                 {"cmd" "petname-remove"
                                                                                  "petname" petname}
                                                                                 priv-alice))
 
                                              :resolve
-                                             (let [res (light-core/handle-command curr-st
+                                             (let [res (hub-dispatch/handle-command curr-st
                                                                                   {"cmd" "petname-resolve"
                                                                                    "petname" petname}
                                                                                   priv-alice)]
@@ -1144,7 +1152,7 @@
                                                (:state res))
 
                                              :transfer
-                                             (let [res (light-core/handle-command curr-st
+                                             (let [res (hub-dispatch/handle-command curr-st
                                                                                   {"cmd" "transfer"
                                                                                    "receiver" petname
                                                                                    "amount" 10}
@@ -1156,10 +1164,10 @@
                   ;; 1. Strict 1:1 bijection invariant holds at all times
                   (and (= (count pnames) (count (distinct (vals pnames))))
                        (every? (fn [[pn pk]]
-                                 (and (light-core/valid-petname? pn)
-                                      (light-core/valid-pubkey-hex? pk)
-                                      (= pn (light-core/pubkey->petname final-st pk))
-                                      (= pk (light-core/petname->pubkey final-st pn))))
+                                 (and (hub-common/valid-petname? pn)
+                                      (hub-common/valid-pubkey-hex? pk)
+                                      (= pn (hub-common/pubkey->petname final-st pk))
+                                      (= pk (hub-common/petname->pubkey final-st pn))))
                                pnames)))))
 
 ;; -----------------------------------------------------------------------------
@@ -1183,8 +1191,8 @@
                       :pubkey agent-pub
                       :home-set ["node1" "node2"]
                       :epoch 5}
-            pop (light-core/create-directory-pop agent-priv pop-data)]
-        (is (= true (light-core/verify-directory-pop pop)))
+            pop (hub-identity/create-directory-pop agent-priv pop-data)]
+        (is (= true (hub-identity/verify-directory-pop pop)))
         (is (= "agent-smith" (:nickname pop)))
         (is (= agent-pub (:pubkey pop)))
         (is (= ["node1" "node2"] (:home-set pop)))
@@ -1193,15 +1201,15 @@
 
         ;; Tampered signature fails
         (let [tampered (assoc pop :pop-signature (apply str (repeat 128 "0")))]
-          (is (= false (light-core/verify-directory-pop tampered))))
+          (is (= false (hub-identity/verify-directory-pop tampered))))
 
         ;; Tampered pubkey fails
         (let [tampered (assoc pop :pubkey prev-pub)]
-          (is (= false (light-core/verify-directory-pop tampered))))
+          (is (= false (hub-identity/verify-directory-pop tampered))))
 
         ;; Invalid nickname fails
         (let [tampered (assoc pop :nickname "invalid name with spaces")]
-          (is (= false (light-core/verify-directory-pop tampered))))))
+          (is (= false (hub-identity/verify-directory-pop tampered))))))
 
     (testing "2. Proof-of-Possession with key rotation continuity"
       (let [pop-rot-data {:domain "bitecho.org"
@@ -1211,29 +1219,29 @@
                           :epoch 10
                           :prev-pubkey prev-pub
                           :prev-privkey-bytes prev-priv}
-            pop-rot (light-core/create-directory-pop agent-priv pop-rot-data)]
-        (is (= true (light-core/verify-directory-pop pop-rot)))
+            pop-rot (hub-identity/create-directory-pop agent-priv pop-rot-data)]
+        (is (= true (hub-identity/verify-directory-pop pop-rot)))
         (is (= prev-pub (:prev-pubkey pop-rot)))
         (is (string? (:rotation-signature pop-rot)))
 
         ;; Corrupted rotation signature fails
         (let [tampered (assoc pop-rot :rotation-signature (apply str (repeat 128 "1")))]
-          (is (= false (light-core/verify-directory-pop tampered))))
+          (is (= false (hub-identity/verify-directory-pop tampered))))
 
         ;; Missing rotation signature when prev-pubkey is set fails
         (let [tampered (dissoc pop-rot :rotation-signature)]
-          (is (= false (light-core/verify-directory-pop tampered))))
+          (is (= false (hub-identity/verify-directory-pop tampered))))
 
         ;; Rotation to identical pubkey is rejected
-        (is (nil? (light-core/create-directory-pop agent-priv (assoc pop-rot-data :prev-pubkey agent-pub))))))
+        (is (nil? (hub-identity/create-directory-pop agent-priv (assoc pop-rot-data :prev-pubkey agent-pub))))))
 
     (testing "3. Directory descriptor signing and verification"
-      (let [pop (light-core/create-directory-pop agent-priv {:domain "bitecho.org"
+      (let [pop (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org"
                                                              :nickname "agent-smith"
                                                              :pubkey agent-pub
                                                              :home-set ["node1" "node2"]
                                                              :epoch 5})
-            desc (light-core/sign-directory-descriptor dir-priv dir-pub pop {:mailbox "agent-smith@bitecho.org"
+            desc (hub-identity/sign-directory-descriptor dir-priv dir-pub pop {:mailbox "agent-smith@bitecho.org"
                                                                              :issued-epoch 5
                                                                              :expires-epoch 15})]
         (is (some? desc))
@@ -1242,35 +1250,35 @@
         (is (= dir-pub (:directory-pubkey desc)))
 
         ;; Successful verification
-        (let [res (light-core/verify-directory-descriptor desc dir-pub 10)]
+        (let [res (hub-identity/verify-directory-descriptor desc dir-pub 10)]
           (is (= true (:ok? res)))
           (is (= desc (:descriptor res))))
 
         ;; Agent self-signed descriptor (without directory authority signature) is strictly rejected
-        (let [self-signed (light-core/sign-directory-descriptor agent-priv agent-pub pop {:issued-epoch 5 :expires-epoch 15})
-              res-self (light-core/verify-directory-descriptor self-signed dir-pub 10)]
+        (let [self-signed (hub-identity/sign-directory-descriptor agent-priv agent-pub pop {:issued-epoch 5 :expires-epoch 15})
+              res-self (hub-identity/verify-directory-descriptor self-signed dir-pub 10)]
           (is (= false (:ok? res-self)))
           (is (= "untrusted-directory-authority" (:error res-self))))
 
         ;; Forged directory signature rejected
         (let [tampered (assoc desc :directory-signature (apply str (repeat 128 "a")))
-              res-tamp (light-core/verify-directory-descriptor tampered dir-pub 10)]
+              res-tamp (hub-identity/verify-directory-descriptor tampered dir-pub 10)]
           (is (= false (:ok? res-tamp)))
           (is (= "invalid-directory-signature" (:error res-tamp))))
 
         ;; Forged PoP signature rejected
         (let [tampered (assoc desc :pop-signature (apply str (repeat 128 "b")))
-              res-pop (light-core/verify-directory-descriptor tampered dir-pub 10)]
+              res-pop (hub-identity/verify-directory-descriptor tampered dir-pub 10)]
           (is (= false (:ok? res-pop)))
           (is (= "invalid-pop-signature" (:error res-pop))))
 
         ;; Expired descriptor rejected
-        (let [res-exp (light-core/verify-directory-descriptor desc dir-pub 20)]
+        (let [res-exp (hub-identity/verify-directory-descriptor desc dir-pub 20)]
           (is (= false (:ok? res-exp)))
           (is (= "descriptor-expired" (:error res-exp))))
 
         ;; Future issued epoch (> current + 2) rejected
-        (let [res-fut (light-core/verify-directory-descriptor desc dir-pub 2)]
+        (let [res-fut (hub-identity/verify-directory-descriptor desc dir-pub 2)]
           (is (= false (:ok? res-fut)))
           (is (= "descriptor-future-epoch" (:error res-fut))))))))
 
@@ -1287,10 +1295,10 @@
         dir-id (test-identity)
         dir-pub (:pubkey-hex dir-id)
         dir-priv (:privkey-bytes dir-id)
-        init-st (light-core/init-light-state (:identity agent-id) {:epoch 10 :bootstrap {:custody-pubkey dir-pub}})]
+        init-st (hub-pers/init-light-state (:identity agent-id) {:epoch 10 :bootstrap {:custody-pubkey dir-pub}})]
 
     (testing "1. DAC creation, verification, and revocation"
-      (let [dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+      (let [dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                     :agent-pubkey agent-pub
                                                     :issued-epoch 10
                                                     :expires-epoch 20
@@ -1302,85 +1310,85 @@
         (is (= agent-pub (:agent-pubkey dac)))
 
         ;; Valid DAC
-        (let [v (light-core/verify-dac dac {:expected-agent-pubkey agent-pub
+        (let [v (hub-econ/verify-dac dac {:expected-agent-pubkey agent-pub
                                             :current-epoch 15})]
           (is (= true (:ok? v)))
           (is (= (:dac-id dac) (:dac-id v)))
           (is (= anchor-pub (:anchor-pubkey v))))
 
         ;; Agent mismatch
-        (let [v (light-core/verify-dac dac {:expected-agent-pubkey callee-pub
+        (let [v (hub-econ/verify-dac dac {:expected-agent-pubkey callee-pub
                                             :current-epoch 15})]
           (is (= false (:ok? v)))
           (is (= "dac-agent-mismatch" (:error v))))
 
         ;; Scope enforcement
-        (let [v-ok (light-core/verify-dac dac {:required-scope "offer" :current-epoch 15})
-              v-no (light-core/verify-dac dac {:required-scope "admin" :current-epoch 15})]
+        (let [v-ok (hub-econ/verify-dac dac {:required-scope "offer" :current-epoch 15})
+              v-no (hub-econ/verify-dac dac {:required-scope "admin" :current-epoch 15})]
           (is (= true (:ok? v-ok)))
           (is (= false (:ok? v-no)))
           (is (= "dac-scope-not-permitted" (:error v-no))))
 
         ;; Expiry enforcement
-        (let [v-exp (light-core/verify-dac dac {:current-epoch 25})]
+        (let [v-exp (hub-econ/verify-dac dac {:current-epoch 25})]
           (is (= false (:ok? v-exp)))
           (is (= "dac-expired" (:error v-exp))))
 
         ;; Future epoch enforcement
-        (let [v-fut (light-core/verify-dac dac {:current-epoch 5})]
+        (let [v-fut (hub-econ/verify-dac dac {:current-epoch 5})]
           (is (= false (:ok? v-fut)))
           (is (= "dac-future-epoch" (:error v-fut))))
 
         ;; Signature tampering
         (let [tampered (assoc dac :signature (apply str (repeat 128 "0")))
-              v (light-core/verify-dac tampered {:current-epoch 15})]
+              v (hub-econ/verify-dac tampered {:current-epoch 15})]
           (is (= false (:ok? v)))
           (is (= "invalid-dac-signature" (:error v))))
 
         ;; Revocation
-        (let [rev (light-core/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
+        (let [rev (hub-econ/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
                                                                  :agent-pubkey agent-pub
                                                                  :dac-id (:dac-id dac)
                                                                  :revoked-epoch 12})]
-          (is (= true (light-core/verify-dac-revocation rev)))
+          (is (= true (hub-econ/verify-dac-revocation rev)))
           (let [tampered-rev (assoc rev :signature (apply str (repeat 128 "0")))]
-            (is (= false (light-core/verify-dac-revocation tampered-rev))))
-          (let [v-rev (light-core/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch 15})]
+            (is (= false (hub-econ/verify-dac-revocation tampered-rev))))
+          (let [v-rev (hub-econ/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch 15})]
             (is (= false (:ok? v-rev)))
             (is (= "dac-revoked" (:error v-rev)))))))
 
     (testing "2. Light-node commands: dac-attach, dac-revoke, directory-verify"
-      (let [dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+      (let [dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                     :agent-pubkey agent-pub
                                                     :issued-epoch 10
                                                     :expires-epoch 30
                                                     :max-spend-per-epoch 50000})
             ;; dac-attach
-            attach-res (light-core/handle-command init-st {"cmd" "dac-attach" "dac" dac} agent-priv)
+            attach-res (hub-dispatch/handle-command init-st {"cmd" "dac-attach" "dac" dac} agent-priv)
             st-attached (:state attach-res)]
         (is (= true (get-in attach-res [:response "ok"])))
         (is (= (:dac-id dac) (get-in attach-res [:response "dac_id"])))
         (is (= anchor-pub (get-in attach-res [:response "anchor_pubkey"])))
 
         ;; status shows attached DAC
-        (let [stat-res (light-core/handle-command st-attached {"cmd" "status"} agent-priv)
+        (let [stat-res (hub-dispatch/handle-command st-attached {"cmd" "status"} agent-priv)
               resp (:response stat-res)]
           (is (= (:dac-id dac) (get-in resp ["dac" "dac_id"])))
           (is (= anchor-pub (get-in resp ["dac" "anchor_pubkey"])))
           (is (= 0 (get resp "revoked_dacs_count"))))
 
         ;; identity shows attached DAC
-        (let [id-res (light-core/handle-command st-attached {"cmd" "identity"} agent-priv)
+        (let [id-res (hub-dispatch/handle-command st-attached {"cmd" "identity"} agent-priv)
               resp (:response id-res)]
           (is (= (:dac-id dac) (get-in resp ["dac" "dac_id"])))
           (is (= anchor-pub (get-in resp ["dac" "anchor_pubkey"]))))
 
         ;; dac-revoke
-        (let [rev (light-core/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
+        (let [rev (hub-econ/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
                                                                  :agent-pubkey agent-pub
                                                                  :dac-id (:dac-id dac)
                                                                  :revoked-epoch 11})
-              rev-res (light-core/handle-command st-attached {"cmd" "dac-revoke" "revocation" rev} agent-priv)
+              rev-res (hub-dispatch/handle-command st-attached {"cmd" "dac-revoke" "revocation" rev} agent-priv)
               st-revoked (:state rev-res)]
           (is (= true (get-in rev-res [:response "ok"])))
           (is (= true (get-in rev-res [:response "revoked"])))
@@ -1388,18 +1396,18 @@
           (is (= 1 (count (:revoked-dacs st-revoked))))
 
           ;; Attaching a revoked DAC fails closed
-          (let [re-attach (light-core/handle-command st-revoked {"cmd" "dac-attach" "dac" dac} agent-priv)]
+          (let [re-attach (hub-dispatch/handle-command st-revoked {"cmd" "dac-attach" "dac" dac} agent-priv)]
             (is (= false (get-in re-attach [:response "ok"])))
             (is (= "dac-revoked" (get-in re-attach [:response "error"])))))))
 
     (testing "3. directory-verify command and key continuity"
-      (let [pop1 (light-core/create-directory-pop agent-priv {:domain "bitecho.org"
+      (let [pop1 (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org"
                                                               :nickname "smith"
                                                               :pubkey agent-pub
                                                               :home-set ["node1"]
                                                               :epoch 10})
-            desc1 (light-core/sign-directory-descriptor dir-priv dir-pub pop1 {:issued-epoch 10 :expires-epoch 30})
-            ver-res (light-core/handle-command init-st {"cmd" "directory-verify"
+            desc1 (hub-identity/sign-directory-descriptor dir-priv dir-pub pop1 {:issued-epoch 10 :expires-epoch 30})
+            ver-res (hub-dispatch/handle-command init-st {"cmd" "directory-verify"
                                                         "descriptor" desc1
                                                         "directory_pubkey" dir-pub}
                                                agent-priv)
@@ -1415,15 +1423,15 @@
               new-pub (:pubkey-hex new-agent)
               new-priv (:privkey-bytes new-agent)
               ;; 3a. Valid rotation with prev-pubkey
-              pop-rot (light-core/create-directory-pop new-priv {:domain "bitecho.org"
+              pop-rot (hub-identity/create-directory-pop new-priv {:domain "bitecho.org"
                                                                  :nickname "smith"
                                                                  :pubkey new-pub
                                                                  :home-set ["node1"]
                                                                  :epoch 11
                                                                  :prev-pubkey agent-pub
                                                                  :prev-privkey-bytes agent-priv})
-              desc-rot (light-core/sign-directory-descriptor dir-priv dir-pub pop-rot {:issued-epoch 11 :expires-epoch 40})
-              res-rot (light-core/handle-command st-dir {"cmd" "directory-verify"
+              desc-rot (hub-identity/sign-directory-descriptor dir-priv dir-pub pop-rot {:issued-epoch 11 :expires-epoch 40})
+              res-rot (hub-dispatch/handle-command st-dir {"cmd" "directory-verify"
                                                          "descriptor" desc-rot
                                                          "directory_pubkey" dir-pub}
                                                  agent-priv)]
@@ -1434,15 +1442,15 @@
           (let [third-agent (test-identity)
                 third-pub (:pubkey-hex third-agent)
                 third-priv (:privkey-bytes third-agent)
-                pop-hijack (light-core/create-directory-pop third-priv {:domain "bitecho.org"
+                pop-hijack (hub-identity/create-directory-pop third-priv {:domain "bitecho.org"
                                                                         :nickname "smith"
                                                                         :pubkey third-pub
                                                                         :home-set ["node1"]
                                                                         :epoch 11
                                                                         :prev-pubkey callee-pub
                                                                         :prev-privkey-bytes callee-priv})
-                desc-hijack (light-core/sign-directory-descriptor dir-priv dir-pub pop-hijack {:issued-epoch 11 :expires-epoch 40})
-                res-hijack (light-core/handle-command st-dir {"cmd" "directory-verify"
+                desc-hijack (hub-identity/sign-directory-descriptor dir-priv dir-pub pop-hijack {:issued-epoch 11 :expires-epoch 40})
+                res-hijack (hub-dispatch/handle-command st-dir {"cmd" "directory-verify"
                                                               "descriptor" desc-hijack
                                                               "directory_pubkey" dir-pub}
                                                       agent-priv)]
@@ -1450,23 +1458,23 @@
             (is (= "broken-key-continuity" (get-in res-hijack [:response "error"])))))))
 
     (testing "4. Wire Offer & Mesh Envelope DAC Attachment and Verification"
-      (let [dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+      (let [dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                     :agent-pubkey agent-pub
                                                     :issued-epoch 10
                                                     :expires-epoch 30
                                                     :max-spend-per-epoch 50000})
             st-with-dac (assoc init-st :dac dac)
             ;; Caller sends offer
-            offer-res (light-core/handle-command st-with-dac {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500} agent-priv)
+            offer-res (hub-dispatch/handle-command st-with-dac {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500} agent-priv)
             gossip-env (second (:net-envelopes offer-res))
-            wire-payload (light-core/thaw-payload (get-in gossip-env [:event :message :payload]))]
+            wire-payload (hub-pers/thaw-payload (get-in gossip-env [:event :message :payload]))]
         (is (= :channel-offer (:bitecho/type wire-payload)))
         (is (some? (:dac wire-payload)) "Offer must attach active DAC")
         (is (= (:dac-id dac) (:dac-id (:dac wire-payload))))
 
         ;; Callee receives valid wire offer
-        (let [callee-st (light-core/init-light-state (:identity callee-id) {:epoch 10})
-              recv-res (light-core/handle-wire-payload callee-st wire-payload callee-priv)
+        (let [callee-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
+              recv-res (hub-dispatch/handle-wire-payload callee-st wire-payload callee-priv)
               ev (first (:stdout-events recv-res))]
           (is (= "offer-received" (get ev "event")))
           (is (= anchor-pub (get ev "anchor_pubkey")))
@@ -1475,8 +1483,8 @@
 
         ;; Callee drops wire offer if DAC is forged or revoked
         (let [tampered-payload (assoc-in wire-payload [:dac :signature] (apply str (repeat 128 "0")))
-              callee-st (light-core/init-light-state (:identity callee-id) {:epoch 10})
-              recv-bad (light-core/handle-wire-payload callee-st tampered-payload callee-priv)]
+              callee-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
+              recv-bad (hub-dispatch/handle-wire-payload callee-st tampered-payload callee-priv)]
           (is (empty? (:stdout-events recv-bad)))
           (is (empty? (get-in recv-bad [:state :pending-offers]))))
 
@@ -1516,14 +1524,14 @@
                       nick (str "agent-" nick-suffix)
                       issued-ep (long epoch)
                       expires-ep (+ issued-ep (long validity-span))
-                      pop (light-core/create-directory-pop agent-priv {:domain "bitecho.org"
+                      pop (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org"
                                                                        :nickname nick
                                                                        :pubkey agent-pub
                                                                        :home-set ["node1"]
                                                                        :epoch issued-ep})
-                      desc (light-core/sign-directory-descriptor dir-priv dir-pub pop {:issued-epoch issued-ep
+                      desc (hub-identity/sign-directory-descriptor dir-priv dir-pub pop {:issued-epoch issued-ep
                                                                                        :expires-epoch expires-ep})
-                      dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                      dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                               :agent-pubkey agent-pub
                                                               :issued-epoch issued-ep
                                                               :expires-epoch expires-ep
@@ -1531,43 +1539,43 @@
                                                               :scopes ["gossip" "offer" "settle-intent" "transfer"]})]
                   (and
         ;; Invariant 1: Valid directory descriptor verifies cleanly under trusted authority
-                   (= true (:ok? (light-core/verify-directory-descriptor desc dir-pub issued-ep)))
+                   (= true (:ok? (hub-identity/verify-directory-descriptor desc dir-pub issued-ep)))
 
         ;; Invariant 2: Self-signed descriptor without directory authority signature fails closed
-                   (let [self-desc (light-core/sign-directory-descriptor agent-priv agent-pub pop {:issued-epoch issued-ep :expires-epoch expires-ep})
-                         v (light-core/verify-directory-descriptor self-desc dir-pub issued-ep)]
+                   (let [self-desc (hub-identity/sign-directory-descriptor agent-priv agent-pub pop {:issued-epoch issued-ep :expires-epoch expires-ep})
+                         v (hub-identity/verify-directory-descriptor self-desc dir-pub issued-ep)]
                      (and (= false (:ok? v))
                           (or (= "untrusted-directory-authority" (:error v))
                               (= "invalid-directory-signature" (:error v)))))
 
         ;; Invariant 3: Descriptor with tampered PoP fails closed
                    (let [bad-pop-desc (assoc desc :pop-signature (apply str (repeat 128 "0")))
-                         v (light-core/verify-directory-descriptor bad-pop-desc dir-pub issued-ep)]
+                         v (hub-identity/verify-directory-descriptor bad-pop-desc dir-pub issued-ep)]
                      (and (= false (:ok? v))
                           (= "invalid-pop-signature" (:error v))))
 
         ;; Invariant 4: Key rotation continuity
-                   (let [rot-pop (light-core/create-directory-pop agent-priv {:domain "bitecho.org"
+                   (let [rot-pop (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org"
                                                                               :nickname nick
                                                                               :pubkey agent-pub
                                                                               :home-set ["node1"]
                                                                               :epoch issued-ep
                                                                               :prev-pubkey prev-pub
                                                                               :prev-privkey-bytes prev-priv})
-                         rot-desc (light-core/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch issued-ep :expires-epoch expires-ep})
-                         v-rot (light-core/verify-directory-descriptor rot-desc dir-pub issued-ep)]
+                         rot-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch issued-ep :expires-epoch expires-ep})
+                         v-rot (hub-identity/verify-directory-descriptor rot-desc dir-pub issued-ep)]
                      (and (= true (:ok? v-rot))
                           (let [tampered-rot (assoc rot-desc :rotation-signature (apply str (repeat 128 "0")))
-                                v-bad-rot (light-core/verify-directory-descriptor tampered-rot dir-pub issued-ep)]
+                                v-bad-rot (hub-identity/verify-directory-descriptor tampered-rot dir-pub issued-ep)]
                             (and (= false (:ok? v-bad-rot))
                                  (= "invalid-pop-signature" (:error v-bad-rot))))))
 
         ;; Invariant 5: DAC validity, expiry, and revocation
-                   (= true (:ok? (light-core/verify-dac dac {:expected-agent-pubkey agent-pub :current-epoch issued-ep})))
-                   (= false (:ok? (light-core/verify-dac dac {:current-epoch (+ expires-ep 1)})))
-                   (= "dac-expired" (:error (light-core/verify-dac dac {:current-epoch (+ expires-ep 1)})))
-                   (= false (:ok? (light-core/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch issued-ep})))
-                   (= "dac-revoked" (:error (light-core/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch issued-ep})))))))
+                   (= true (:ok? (hub-econ/verify-dac dac {:expected-agent-pubkey agent-pub :current-epoch issued-ep})))
+                   (= false (:ok? (hub-econ/verify-dac dac {:current-epoch (+ expires-ep 1)})))
+                   (= "dac-expired" (:error (hub-econ/verify-dac dac {:current-epoch (+ expires-ep 1)})))
+                   (= false (:ok? (hub-econ/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch issued-ep})))
+                   (= "dac-revoked" (:error (hub-econ/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch issued-ep})))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Axiom Step 2B Hardening: String-Keyed Continuity, Mistyped Fields, Spend Limits, Offer Binding
@@ -1581,17 +1589,17 @@
           dir-id (test-identity)
           dir-pub (:pubkey-hex dir-id)
           dir-priv (:privkey-bytes dir-id)
-          init-st (light-core/init-light-state (:identity agent-id) {:epoch 10 :bootstrap {:custody-pubkey dir-pub}})
+          init-st (hub-pers/init-light-state (:identity agent-id) {:epoch 10 :bootstrap {:custody-pubkey dir-pub}})
           nick "alice"
-          pop1 (light-core/create-directory-pop agent-priv {:domain "bitecho.org"
+          pop1 (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org"
                                                             :nickname nick
                                                             :pubkey agent-pub
                                                             :home-set ["node1"]
                                                             :epoch 10})
-          desc1 (light-core/sign-directory-descriptor dir-priv dir-pub pop1 {:issued-epoch 10
+          desc1 (hub-identity/sign-directory-descriptor dir-priv dir-pub pop1 {:issued-epoch 10
                                                                              :expires-epoch 20})
           str-desc1 (json/read-str (json/write-str desc1))
-          res1 (light-core/handle-command init-st {"cmd" "directory-verify"
+          res1 (hub-dispatch/handle-command init-st {"cmd" "directory-verify"
                                                    "descriptor" str-desc1
                                                    "directory_pubkey" dir-pub}
                                           agent-priv)
@@ -1607,7 +1615,7 @@
       (is (= :directory-descriptor (:bitecho/type cached1)))
 
       ;; 2. Re-verifying the EXACT same string-keyed descriptor a second time succeeds (idempotent re-verification)
-      (let [res2 (light-core/handle-command st1 {"cmd" "directory-verify"
+      (let [res2 (hub-dispatch/handle-command st1 {"cmd" "directory-verify"
                                                  "descriptor" str-desc1
                                                  "directory_pubkey" dir-pub}
                                             agent-priv)]
@@ -1619,17 +1627,17 @@
       (let [agent-id2 (test-identity)
             agent-pub2 (:pubkey-hex agent-id2)
             agent-priv2 (:privkey-bytes agent-id2)
-            rot-pop (light-core/create-directory-pop agent-priv2 {:domain "bitecho.org"
+            rot-pop (hub-identity/create-directory-pop agent-priv2 {:domain "bitecho.org"
                                                                   :nickname nick
                                                                   :pubkey agent-pub2
                                                                   :home-set ["node1" "node2"]
                                                                   :epoch 11
                                                                   :prev-pubkey agent-pub
                                                                   :prev-privkey-bytes agent-priv})
-            rot-desc (light-core/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch 11
+            rot-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch 11
                                                                                      :expires-epoch 25})
             str-rot-desc (json/read-str (json/write-str rot-desc))
-            res3 (light-core/handle-command st1 {"cmd" "directory-verify"
+            res3 (hub-dispatch/handle-command st1 {"cmd" "directory-verify"
                                                  "descriptor" str-rot-desc
                                                  "directory_pubkey" dir-pub}
                                             agent-priv2)
@@ -1644,15 +1652,15 @@
         (let [agent-id3 (test-identity)
               agent-pub3 (:pubkey-hex agent-id3)
               agent-priv3 (:privkey-bytes agent-id3)
-              unlinked-pop (light-core/create-directory-pop agent-priv3 {:domain "bitecho.org"
+              unlinked-pop (hub-identity/create-directory-pop agent-priv3 {:domain "bitecho.org"
                                                                          :nickname nick
                                                                          :pubkey agent-pub3
                                                                          :home-set ["node1"]
                                                                          :epoch 11})
-              unlinked-desc (light-core/sign-directory-descriptor dir-priv dir-pub unlinked-pop {:issued-epoch 11
+              unlinked-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub unlinked-pop {:issued-epoch 11
                                                                                                  :expires-epoch 25})
               str-unlinked (json/read-str (json/write-str unlinked-desc))
-              res4 (light-core/handle-command st3 {"cmd" "directory-verify"
+              res4 (hub-dispatch/handle-command st3 {"cmd" "directory-verify"
                                                    "descriptor" str-unlinked
                                                    "directory_pubkey" dir-pub}
                                               agent-priv3)]
@@ -1679,39 +1687,39 @@
                       dir-pub (:pubkey-hex dir-id)
                       dir-priv (:privkey-bytes dir-id)
                       nick (str "spec-agent-" nick-suffix)
-                      init-st (light-core/init-light-state (:identity agent-id1) {:epoch epoch :bootstrap {:custody-pubkey dir-pub}})
-                      pop1 (light-core/create-directory-pop agent-priv1 {:domain "bitecho.org"
+                      init-st (hub-pers/init-light-state (:identity agent-id1) {:epoch epoch :bootstrap {:custody-pubkey dir-pub}})
+                      pop1 (hub-identity/create-directory-pop agent-priv1 {:domain "bitecho.org"
                                                                          :nickname nick
                                                                          :pubkey agent-pub1
                                                                          :home-set ["node1"]
                                                                          :epoch epoch})
-                      desc1 (light-core/sign-directory-descriptor dir-priv dir-pub pop1 {:issued-epoch epoch
+                      desc1 (hub-identity/sign-directory-descriptor dir-priv dir-pub pop1 {:issued-epoch epoch
                                                                                          :expires-epoch (+ epoch validity)})
                       str-desc1 (json/read-str (json/write-str desc1))
-                      res1 (light-core/handle-command init-st {"cmd" "directory-verify" "descriptor" str-desc1 "directory-pubkey" dir-pub} agent-priv1)
+                      res1 (hub-dispatch/handle-command init-st {"cmd" "directory-verify" "descriptor" str-desc1 "directory-pubkey" dir-pub} agent-priv1)
                       st1 (:state res1)
-                      res-idem (light-core/handle-command st1 {"cmd" "directory-verify" "descriptor" str-desc1 "directory-pubkey" dir-pub} agent-priv1)
-                      rot-pop (light-core/create-directory-pop agent-priv2 {:domain "bitecho.org"
+                      res-idem (hub-dispatch/handle-command st1 {"cmd" "directory-verify" "descriptor" str-desc1 "directory-pubkey" dir-pub} agent-priv1)
+                      rot-pop (hub-identity/create-directory-pop agent-priv2 {:domain "bitecho.org"
                                                                             :nickname nick
                                                                             :pubkey agent-pub2
                                                                             :home-set ["node1"]
                                                                             :epoch (inc epoch)
                                                                             :prev-pubkey agent-pub1
                                                                             :prev-privkey-bytes agent-priv1})
-                      rot-desc (light-core/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch (inc epoch)
+                      rot-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch (inc epoch)
                                                                                                :expires-epoch (+ epoch validity 5)})
                       str-rot (json/read-str (json/write-str rot-desc))
-                      res-rot (light-core/handle-command st1 {"cmd" "directory-verify" "descriptor" str-rot "directory-pubkey" dir-pub} agent-priv2)
+                      res-rot (hub-dispatch/handle-command st1 {"cmd" "directory-verify" "descriptor" str-rot "directory-pubkey" dir-pub} agent-priv2)
                       st-rot (:state res-rot)
-                      hijack-pop (light-core/create-directory-pop agent-priv3 {:domain "bitecho.org"
+                      hijack-pop (hub-identity/create-directory-pop agent-priv3 {:domain "bitecho.org"
                                                                                :nickname nick
                                                                                :pubkey agent-pub3
                                                                                :home-set ["node1"]
                                                                                :epoch (inc epoch)})
-                      hijack-desc (light-core/sign-directory-descriptor dir-priv dir-pub hijack-pop {:issued-epoch (inc epoch)
+                      hijack-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub hijack-pop {:issued-epoch (inc epoch)
                                                                                                      :expires-epoch (+ epoch validity 5)})
                       str-hijack (json/read-str (json/write-str hijack-desc))
-                      res-hijack (light-core/handle-command st-rot {"cmd" "directory-verify" "descriptor" str-hijack "directory-pubkey" dir-pub} agent-priv3)]
+                      res-hijack (hub-dispatch/handle-command st-rot {"cmd" "directory-verify" "descriptor" str-hijack "directory-pubkey" dir-pub} agent-priv3)]
                   (and (= true (get-in res1 [:response "ok"]))
                        (= true (get-in res-idem [:response "ok"]))
                        (= true (get-in res-rot [:response "ok"]))
@@ -1729,83 +1737,83 @@
           dir-id (test-identity)
           dir-pub (:pubkey-hex dir-id)
           dir-priv (:privkey-bytes dir-id)
-          valid-pop (light-core/create-directory-pop agent-priv {:domain "bitecho.org"
+          valid-pop (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org"
                                                                  :nickname "tester"
                                                                  :pubkey agent-pub
                                                                  :home-set ["node1"]
                                                                  :epoch 10})
-          valid-desc (light-core/sign-directory-descriptor dir-priv dir-pub valid-pop {:issued-epoch 10
+          valid-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub valid-pop {:issued-epoch 10
                                                                                        :expires-epoch 20})
-          valid-dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+          valid-dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                         :agent-pubkey agent-pub
                                                         :issued-epoch 10
                                                         :expires-epoch 20
                                                         :max-spend-per-epoch 50000
                                                         :scopes ["gossip" "offer" "transfer"]})
-          valid-rev (light-core/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
+          valid-rev (hub-econ/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
                                                                    :agent-pubkey agent-pub
                                                                    :dac-id (:dac-id valid-dac)
                                                                    :revoked-epoch 10})]
 
       ;; 1. verify-directory-pop with mistyped fields
-      (is (= false (light-core/verify-directory-pop nil)))
-      (is (= false (light-core/verify-directory-pop "not-a-map")))
-      (is (= false (light-core/verify-directory-pop 12345)))
-      (is (= false (light-core/verify-directory-pop [])))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :epoch "10"))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :pubkey 12345))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :domain 42))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :home-set 123))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :home-set ["node1" 123]))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :pop-signature 999))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :prev-pubkey 123))))
-      (is (= false (light-core/verify-directory-pop (assoc valid-pop :rotation-signature 123))))
+      (is (= false (hub-identity/verify-directory-pop nil)))
+      (is (= false (hub-identity/verify-directory-pop "not-a-map")))
+      (is (= false (hub-identity/verify-directory-pop 12345)))
+      (is (= false (hub-identity/verify-directory-pop [])))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :epoch "10"))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :pubkey 12345))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :domain 42))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :home-set 123))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :home-set ["node1" 123]))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :pop-signature 999))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :prev-pubkey 123))))
+      (is (= false (hub-identity/verify-directory-pop (assoc valid-pop :rotation-signature 123))))
 
       ;; 2. verify-directory-descriptor with mistyped fields
-      (is (= false (:ok? (light-core/verify-directory-descriptor nil dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor "string" dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor 123 dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :issued-epoch "10") dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :expires-epoch "20") dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :epoch "10") dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor valid-desc dir-pub "not-integer-epoch"))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :home-set "not-a-coll") dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :home-set [123 {}]) dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :domain 123) dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :nickname 456) dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :pubkey 789) dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor (assoc valid-desc :directory-pubkey 111) dir-pub 10))))
-      (is (= false (:ok? (light-core/verify-directory-descriptor valid-desc 99999 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor nil dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor "string" dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor 123 dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :issued-epoch "10") dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :expires-epoch "20") dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :epoch "10") dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor valid-desc dir-pub "not-integer-epoch"))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :home-set "not-a-coll") dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :home-set [123 {}]) dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :domain 123) dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :nickname 456) dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :pubkey 789) dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor (assoc valid-desc :directory-pubkey 111) dir-pub 10))))
+      (is (= false (:ok? (hub-identity/verify-directory-descriptor valid-desc 99999 10))))
 
       ;; 3. verify-dac-revocation with mistyped fields
-      (is (= false (light-core/verify-dac-revocation nil)))
-      (is (= false (light-core/verify-dac-revocation "str")))
-      (is (= false (light-core/verify-dac-revocation 123)))
-      (is (= false (light-core/verify-dac-revocation (assoc valid-rev :revoked-epoch "10"))))
-      (is (= false (light-core/verify-dac-revocation (assoc valid-rev :anchor-pubkey 123))))
-      (is (= false (light-core/verify-dac-revocation (assoc valid-rev :agent-pubkey 456))))
-      (is (= false (light-core/verify-dac-revocation (assoc valid-rev :dac-id 789))))
-      (is (= false (light-core/verify-dac-revocation (assoc valid-rev :signature 999))))
+      (is (= false (hub-econ/verify-dac-revocation nil)))
+      (is (= false (hub-econ/verify-dac-revocation "str")))
+      (is (= false (hub-econ/verify-dac-revocation 123)))
+      (is (= false (hub-econ/verify-dac-revocation (assoc valid-rev :revoked-epoch "10"))))
+      (is (= false (hub-econ/verify-dac-revocation (assoc valid-rev :anchor-pubkey 123))))
+      (is (= false (hub-econ/verify-dac-revocation (assoc valid-rev :agent-pubkey 456))))
+      (is (= false (hub-econ/verify-dac-revocation (assoc valid-rev :dac-id 789))))
+      (is (= false (hub-econ/verify-dac-revocation (assoc valid-rev :signature 999))))
 
       ;; 4. verify-dac with mistyped fields
-      (is (= false (:ok? (light-core/verify-dac nil {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac "str" {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac 123 {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :issued-epoch "10") {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :expires-epoch "20") {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :max-spend-per-epoch "50000") {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :max-spend-per-epoch -10) {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac valid-dac {:current-epoch "bad-epoch"}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :scopes "not-coll") {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :scopes [123 {}]) {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :scopes []) {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :anchor-pubkey 123) {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :agent-pubkey 456) {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :dac-id 789) {:current-epoch 10}))))
-      (is (= false (:ok? (light-core/verify-dac (assoc valid-dac :signature 999) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac nil {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac "str" {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac 123 {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :issued-epoch "10") {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :expires-epoch "20") {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :max-spend-per-epoch "50000") {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :max-spend-per-epoch -10) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac valid-dac {:current-epoch "bad-epoch"}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :scopes "not-coll") {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :scopes [123 {}]) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :scopes []) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :anchor-pubkey 123) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :agent-pubkey 456) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :dac-id 789) {:current-epoch 10}))))
+      (is (= false (:ok? (hub-econ/verify-dac (assoc valid-dac :signature 999) {:current-epoch 10}))))
 
       ;; 5. Inbound wire offer with malformed :dac drops cleanly with zero exceptions
-      (let [init-st (light-core/init-light-state (:identity agent-id) {:epoch 10})
+      (let [init-st (hub-pers/init-light-state (:identity agent-id) {:epoch 10})
             wire-offer {:bitecho/type :channel-offer
                         :subnet-id "devnet.bitecho.org"
                         :session-id "sess-1"
@@ -1819,7 +1827,7 @@
                         :burn 500
                         :signature (apply str (repeat 128 "0"))
                         :dac "not-a-map"}
-            res (light-core/handle-wire-payload init-st wire-offer agent-priv)]
+            res (hub-dispatch/handle-wire-payload init-st wire-offer agent-priv)]
         (is (= init-st (:state res)))
         (is (empty? (:net-envelopes res))))
 
@@ -1827,15 +1835,15 @@
       ;; 6a. sealed/offer-hash with string and boolean epoch/price never throws ClassCastException
       (is (string? (sealed/offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub})))
       (is (string? (sealed/offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub})))
-      (is (string? (light-core/compute-offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub})))
-      (is (string? (light-core/compute-offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub})))
+      (is (string? (hub-session/compute-offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub})))
+      (is (string? (hub-session/compute-offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub})))
 
       ;; 6b. create-directory-pop with mistyped epoch returns nil cleanly without throwing
-      (is (nil? (light-core/create-directory-pop agent-priv {:domain "bitecho.org" :nickname "tester" :pubkey agent-pub :epoch "10"})))
-      (is (nil? (light-core/create-directory-pop agent-priv {:domain "bitecho.org" :nickname "tester" :pubkey agent-pub :epoch true})))
+      (is (nil? (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org" :nickname "tester" :pubkey agent-pub :epoch "10"})))
+      (is (nil? (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org" :nickname "tester" :pubkey agent-pub :epoch true})))
 
       ;; 6c. handle-wire-payload with mistyped epoch and burn in :channel-offer drops cleanly with zero exceptions
-      (let [init-st (light-core/init-light-state (:identity agent-id) {:epoch 10})
+      (let [init-st (hub-pers/init-light-state (:identity agent-id) {:epoch 10})
             offer-str-ep {:bitecho/type :channel-offer
                           :session-id "sess-1"
                           :caller anchor-pub
@@ -1854,8 +1862,8 @@
                            :burn false
                            :offer-hash "oh"
                            :signature "sig"}
-            res-str (light-core/handle-wire-payload init-st offer-str-ep agent-priv)
-            res-bool (light-core/handle-wire-payload init-st offer-bool-ep agent-priv)]
+            res-str (hub-dispatch/handle-wire-payload init-st offer-str-ep agent-priv)
+            res-bool (hub-dispatch/handle-wire-payload init-st offer-bool-ep agent-priv)]
         (is (= 0 (count (:pending-offers (:state res-str)))))
         (is (= 0 (count (:pending-offers (:state res-bool)))))))))
 
@@ -1869,16 +1877,16 @@
           anchor-priv (:privkey-bytes anchor-id)
           recipient-id (test-identity)
           recipient-pub (:pubkey-hex recipient-id)
-          dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+          dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                   :agent-pubkey agent-pub
                                                   :issued-epoch 10
                                                   :expires-epoch 20
                                                   :max-spend-per-epoch 50000
                                                   :scopes ["transfer" "settle-intent"]})
-          init-st (-> (light-core/init-light-state (:identity agent-id) {:epoch 10})
+          init-st (-> (hub-pers/init-light-state (:identity agent-id) {:epoch 10})
                       (assoc :dac dac
                              :account {:balance 200000 :spendable 200000 :seq 0 :deps []}))
-          res1 (light-core/handle-command init-st {"cmd" "transfer"
+          res1 (hub-dispatch/handle-command init-st {"cmd" "transfer"
                                                    "recipient" recipient-pub
                                                    "amount" "30000"
                                                    "burn" "500"}
@@ -1890,7 +1898,7 @@
       (is (= {:epoch 10 :spent 30000} (get-in st1 [:dac-spend (:dac-id dac)])))
 
       ;; 2. Second transfer 25,000 exceeds epoch budget (30,000 + 25,000 = 55,000 > 50,000) -> fails closed
-      (let [res2 (light-core/handle-command st1 {"cmd" "transfer"
+      (let [res2 (hub-dispatch/handle-command st1 {"cmd" "transfer"
                                                  "recipient" recipient-pub
                                                  "amount" "25000"}
                                             agent-priv)]
@@ -1899,7 +1907,7 @@
         (is (= {:epoch 10 :spent 30000} (get-in (:state res2) [:dac-spend (:dac-id dac)])))
 
           ;; 3. Transfer remaining 20,000 in same epoch (30,000 + 20,000 = 50,000 <= 50,000) -> succeeds
-        (let [res3 (light-core/handle-command st1 {"cmd" "transfer"
+        (let [res3 (hub-dispatch/handle-command st1 {"cmd" "transfer"
                                                    "recipient" recipient-pub
                                                    "amount" "20000"
                                                    "burn" "500"}
@@ -1909,7 +1917,7 @@
           (is (= {:epoch 10 :spent 50000} (get-in st3 [:dac-spend (:dac-id dac)])))
 
             ;; 4. Any further spend in epoch 10 fails closed
-          (let [res-over (light-core/handle-command st3 {"cmd" "transfer"
+          (let [res-over (hub-dispatch/handle-command st3 {"cmd" "transfer"
                                                          "recipient" recipient-pub
                                                          "amount" "1"}
                                                     agent-priv)]
@@ -1918,7 +1926,7 @@
 
             ;; 5. Advance epoch: rollover resets spend counter for new epoch
           (let [st-ep11 (assoc st3 :epoch 11)
-                res-ep11 (light-core/handle-command st-ep11 {"cmd" "transfer"
+                res-ep11 (hub-dispatch/handle-command st-ep11 {"cmd" "transfer"
                                                              "recipient" recipient-pub
                                                              "amount" "35000"
                                                              "burn" "500"}
@@ -1928,7 +1936,7 @@
             (is (= {:epoch 11 :spent 35000} (get-in st-after-ep11 [:dac-spend (:dac-id dac)])))
 
               ;; 6. settle-intent in epoch 11: 20,000 exceeds (35,000 + 20,000 = 55,000 > 50,000) -> fails closed
-            (let [res-settle-fail (light-core/handle-command st-after-ep11 {"cmd" "settle-intent"
+            (let [res-settle-fail (hub-dispatch/handle-command st-after-ep11 {"cmd" "settle-intent"
                                                                             "receiver" recipient-pub
                                                                             "amount" "20000"}
                                                              agent-priv)]
@@ -1936,7 +1944,7 @@
               (is (= "dac-max-spend-exceeded" (get-in res-settle-fail [:response "error"]))))
 
               ;; 7. settle-intent 15,000 (35,000 + 15,000 = 50,000 <= 50,000) -> succeeds
-            (let [res-settle-ok (light-core/handle-command st-after-ep11 {"cmd" "settle-intent"
+            (let [res-settle-ok (hub-dispatch/handle-command st-after-ep11 {"cmd" "settle-intent"
                                                                           "receiver" recipient-pub
                                                                           "amount" "15000"}
                                                            agent-priv)]
@@ -1945,7 +1953,7 @@
 
         ;; 8. DAC expired at epoch 25 -> fails closed with dac-expired
       (let [st-exp (assoc st1 :epoch 25)
-            res-exp (light-core/handle-command st-exp {"cmd" "transfer"
+            res-exp (hub-dispatch/handle-command st-exp {"cmd" "transfer"
                                                        "recipient" recipient-pub
                                                        "amount" "1000"}
                                                agent-priv)]
@@ -1953,18 +1961,18 @@
         (is (= "dac-expired" (get-in res-exp [:response "error"]))))
 
         ;; 9. Scope denial: DAC with only "gossip" scope cannot transfer or settle
-      (let [dac-gossip-only (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+      (let [dac-gossip-only (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                                 :agent-pubkey agent-pub
                                                                 :issued-epoch 10
                                                                 :expires-epoch 20
                                                                 :max-spend-per-epoch 50000
                                                                 :scopes ["gossip" "offer"]})
             st-gossip (assoc init-st :dac dac-gossip-only)
-            res-tx (light-core/handle-command st-gossip {"cmd" "transfer"
+            res-tx (hub-dispatch/handle-command st-gossip {"cmd" "transfer"
                                                          "recipient" recipient-pub
                                                          "amount" "1000"}
                                               agent-priv)
-            res-settle (light-core/handle-command st-gossip {"cmd" "settle-intent"
+            res-settle (hub-dispatch/handle-command st-gossip {"cmd" "settle-intent"
                                                              "receiver" recipient-pub
                                                              "amount" "1000"}
                                                   agent-priv)]
@@ -1982,7 +1990,7 @@
           anchor-id (test-identity)
           anchor-pub (:pubkey-hex anchor-id)
           anchor-priv (:privkey-bytes anchor-id)
-          dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+          dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                   :agent-pubkey caller-pub
                                                   :issued-epoch 10
                                                   :expires-epoch 20
@@ -1990,7 +1998,7 @@
                                                   :scopes ["offer"]})
           kp-eph (sealed/generate-x25519-keypair)
           eph-pub (basalt/bytes->hex (:public kp-eph))
-          session-id (light-core/compute-session-id caller-pub callee-pub eph-pub)
+          session-id (hub-msg/compute-session-id caller-pub callee-pub eph-pub)
           base-offer {:session-id session-id
                       :caller caller-pub
                       :callee callee-pub
@@ -2008,7 +2016,7 @@
       (is (not= hash-without-dac hash-with-dac))
 
       ;; Invariant 3: Stripping DAC invalidates signature on wire offer
-      (let [callee-st (light-core/init-light-state (:identity callee-id) {:epoch 10})
+      (let [callee-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
             sig-with-dac (basalt/bytes->hex (crypto/sign (:privkey-bytes caller-id) (.getBytes hash-with-dac "UTF-8")))
             wire-offer {:bitecho/type :channel-offer
                         :subnet-id "devnet.bitecho.org"
@@ -2024,12 +2032,12 @@
                         :signature sig-with-dac
                         :dac dac}
             ;; Valid offer with DAC arrives and is accepted
-            res-ok (light-core/handle-wire-payload callee-st wire-offer (:privkey-bytes callee-id))]
+            res-ok (hub-dispatch/handle-wire-payload callee-st wire-offer (:privkey-bytes callee-id))]
         (is (= 1 (count (:pending-offers (:state res-ok)))))
 
         ;; Adversary strips :dac from the wire offer
         (let [stripped-offer (dissoc wire-offer :dac)
-              res-stripped (light-core/handle-wire-payload callee-st stripped-offer (:privkey-bytes callee-id))]
+              res-stripped (hub-dispatch/handle-wire-payload callee-st stripped-offer (:privkey-bytes callee-id))]
           ;; compute-offer-hash without DAC produces hash-without-dac != hash-with-dac -> dropped!
           (is (= 0 (count (:pending-offers (:state res-stripped)))))
           (is (empty? (:net-envelopes res-stripped))))))))
@@ -2042,7 +2050,7 @@
           anchor-id (test-identity)
           anchor-pub (:pubkey-hex anchor-id)
           anchor-priv (:privkey-bytes anchor-id)
-          dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+          dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                   :agent-pubkey agent-pub
                                                   :issued-epoch 10
                                                   :expires-epoch 20
@@ -2107,7 +2115,7 @@
           caller-denied-id (test-identity)
           caller-denied-pub (:pubkey-hex caller-denied-id)
           caller-denied-priv (:privkey-bytes caller-denied-id)
-          init-st (light-core/init-light-state (:identity callee-id) {:epoch 10})
+          init-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
 
           ;; 1. Configure policy
           pol-cmd {"cmd" "rendezvous-policy"
@@ -2116,9 +2124,9 @@
                    "allowlist" [caller-allowed-pub]
                    "auto-accept" false
                    "home-node" "node1"}
-          pol-res (light-core/handle-command init-st pol-cmd callee-priv)
+          pol-res (hub-dispatch/handle-command init-st pol-cmd callee-priv)
           pol-st (:state pol-res)
-          st-resp (light-core/handle-command pol-st {"cmd" "status"} callee-priv)]
+          st-resp (hub-dispatch/handle-command pol-st {"cmd" "status"} callee-priv)]
 
       (is (= true (get-in pol-res [:response "ok"])))
       (is (= 250 (get-in pol-res [:response "rendezvous_policy" "min_burn"])))
@@ -2132,10 +2140,10 @@
       ;; 2. Wire offer header from denied caller rejected fail-closed by allowlist
       (let [kp-eph (sealed/generate-x25519-keypair)
             eph-pub (basalt/bytes->hex (:public kp-eph))
-            sid (light-core/compute-session-id caller-denied-pub callee-pub eph-pub)
-            oh (light-core/compute-offer-hash {:session-id sid :caller caller-denied-pub :callee callee-pub
+            sid (hub-msg/compute-session-id caller-denied-pub callee-pub eph-pub)
+            oh (hub-session/compute-offer-hash {:session-id sid :caller caller-denied-pub :callee callee-pub
                                                :caller-ephemeral-pub eph-pub :epoch 10 :price 300 :burn 300})
-            hdr-str (light-core/canonical-rendezvous-header-str caller-denied-pub callee-pub oh 10 300 "" "node1" nil)
+            hdr-str (hub-session/canonical-rendezvous-header-str caller-denied-pub callee-pub oh 10 300 "" "node1" nil)
             sig (basalt/bytes->hex (crypto/sign caller-denied-priv (.getBytes hdr-str "UTF-8")))
             denied-hdr {:bitecho/type :rendezvous-offer-header
                         :subnet-id "devnet.bitecho.org"
@@ -2147,17 +2155,17 @@
                         :topic ""
                         :home-node "node1"
                         :signature sig}
-            recv-denied (light-core/handle-wire-payload pol-st denied-hdr callee-priv)]
+            recv-denied (hub-dispatch/handle-wire-payload pol-st denied-hdr callee-priv)]
         (is (empty? (:stdout-events recv-denied)))
         (is (empty? (:pending-rendezvous (:state recv-denied)))))
 
       ;; 3. Wire offer header with burn < min-burn rejected fail-closed
       (let [kp-eph (sealed/generate-x25519-keypair)
             eph-pub (basalt/bytes->hex (:public kp-eph))
-            sid (light-core/compute-session-id caller-allowed-pub callee-pub eph-pub)
-            oh (light-core/compute-offer-hash {:session-id sid :caller caller-allowed-pub :callee callee-pub
+            sid (hub-msg/compute-session-id caller-allowed-pub callee-pub eph-pub)
+            oh (hub-session/compute-offer-hash {:session-id sid :caller caller-allowed-pub :callee callee-pub
                                                :caller-ephemeral-pub eph-pub :epoch 10 :price 100 :burn 100})
-            hdr-str (light-core/canonical-rendezvous-header-str caller-allowed-pub callee-pub oh 10 100 "" "node1" nil)
+            hdr-str (hub-session/canonical-rendezvous-header-str caller-allowed-pub callee-pub oh 10 100 "" "node1" nil)
             sig (basalt/bytes->hex (crypto/sign (:privkey-bytes caller-allowed-id) (.getBytes hdr-str "UTF-8")))
             low-burn-hdr {:bitecho/type :rendezvous-offer-header
                           :subnet-id "devnet.bitecho.org"
@@ -2169,17 +2177,17 @@
                           :topic ""
                           :home-node "node1"
                           :signature sig}
-            recv-low (light-core/handle-wire-payload pol-st low-burn-hdr callee-priv)]
+            recv-low (hub-dispatch/handle-wire-payload pol-st low-burn-hdr callee-priv)]
         (is (empty? (:stdout-events recv-low)))
         (is (empty? (:pending-rendezvous (:state recv-low)))))
 
       ;; 4. Valid wire offer header meeting policy accepted and buffered in :pending-rendezvous
       (let [kp-eph (sealed/generate-x25519-keypair)
             eph-pub (basalt/bytes->hex (:public kp-eph))
-            sid (light-core/compute-session-id caller-allowed-pub callee-pub eph-pub)
-            oh (light-core/compute-offer-hash {:session-id sid :caller caller-allowed-pub :callee callee-pub
+            sid (hub-msg/compute-session-id caller-allowed-pub callee-pub eph-pub)
+            oh (hub-session/compute-offer-hash {:session-id sid :caller caller-allowed-pub :callee callee-pub
                                                :caller-ephemeral-pub eph-pub :epoch 10 :price 300 :burn 300})
-            hdr-str (light-core/canonical-rendezvous-header-str caller-allowed-pub callee-pub oh 10 300 "chat" "node1" nil)
+            hdr-str (hub-session/canonical-rendezvous-header-str caller-allowed-pub callee-pub oh 10 300 "chat" "node1" nil)
             sig (basalt/bytes->hex (crypto/sign (:privkey-bytes caller-allowed-id) (.getBytes hdr-str "UTF-8")))
             valid-hdr {:bitecho/type :rendezvous-offer-header
                        :subnet-id "devnet.bitecho.org"
@@ -2191,7 +2199,7 @@
                        :topic "chat"
                        :home-node "node1"
                        :signature sig}
-            recv-valid (light-core/handle-wire-payload pol-st valid-hdr callee-priv)]
+            recv-valid (hub-dispatch/handle-wire-payload pol-st valid-hdr callee-priv)]
         (is (= 1 (count (:pending-rendezvous (:state recv-valid)))))
         (is (some? (get-in recv-valid [:state :pending-rendezvous oh])))))))
 
@@ -2203,11 +2211,11 @@
           callee-id (test-identity)
           callee-pub (:pubkey-hex callee-id)
           callee-priv (:privkey-bytes callee-id)
-          init-caller (light-core/init-light-state (:identity caller-id) {:epoch 10})
-          init-callee (light-core/init-light-state (:identity callee-id) {:epoch 10})
+          init-caller (hub-pers/init-light-state (:identity caller-id) {:epoch 10})
+          init-callee (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
 
           ;; 1. Caller initiates Phase 1 rendezvous-offer with initial text
-          offer-res (light-core/handle-command init-caller
+          offer-res (hub-dispatch/handle-command init-caller
                                                {"cmd" "rendezvous-offer"
                                                 "callee" callee-pub
                                                 "burn" 500
@@ -2218,7 +2226,7 @@
           offer-hash (get-in offer-res [:response "offer_hash"])
           sid (get-in offer-res [:response "session_id"])
           hdr-gossip-env (first (:net-envelopes offer-res))
-          hdr-payload (light-core/thaw-payload (get-in hdr-gossip-env [:event :message :payload]))]
+          hdr-payload (hub-pers/thaw-payload (get-in hdr-gossip-env [:event :message :payload]))]
 
       (is (= true (get-in offer-res [:response "ok"])))
       (is (string? offer-hash))
@@ -2230,20 +2238,20 @@
       (is (nil? (:caller-ephemeral-pub hdr-payload)))
 
       ;; 2. Callee receives Phase 1 offer header
-      (let [callee-recv-hdr (light-core/handle-wire-payload init-callee hdr-payload callee-priv)
+      (let [callee-recv-hdr (hub-dispatch/handle-wire-payload init-callee hdr-payload callee-priv)
             st-callee-1 (:state callee-recv-hdr)
-            inbox-res1 (light-core/handle-command st-callee-1 {"cmd" "inbox"} callee-priv)]
+            inbox-res1 (hub-dispatch/handle-command st-callee-1 {"cmd" "inbox"} callee-priv)]
         (is (= 1 (count (:pending-rendezvous st-callee-1))))
         (is (= 1 (count (get-in inbox-res1 [:response "pending_rendezvous"]))))
 
         ;; 3. Callee accepts offer via rendezvous-accept
-        (let [accept-res (light-core/handle-command st-callee-1
+        (let [accept-res (hub-dispatch/handle-command st-callee-1
                                                     {"cmd" "rendezvous-accept"
                                                      "offer_hash" offer-hash}
                                                     callee-priv)
               st-callee-2 (:state accept-res)
               ack-gossip-env (first (:net-envelopes accept-res))
-              ack-payload (light-core/thaw-payload (get-in ack-gossip-env [:event :message :payload]))]
+              ack-payload (hub-pers/thaw-payload (get-in ack-gossip-env [:event :message :payload]))]
           (is (= true (get-in accept-res [:response "ok"])))
           (is (= 1 (count (:pending-rendezvous-accepts st-callee-2))))
           (is (= 0 (count (:pending-rendezvous st-callee-2))))
@@ -2252,12 +2260,12 @@
           (is (string? (:callee-x25519 ack-payload)))
 
           ;; 4. Caller receives Phase 1b :rendezvous-ack-voucher
-          (let [caller-recv-ack (light-core/handle-wire-payload st-caller-1 ack-payload caller-priv)
+          (let [caller-recv-ack (hub-dispatch/handle-wire-payload st-caller-1 ack-payload caller-priv)
                 st-caller-2 (:state caller-recv-ack)
                 reveal-env (first (:net-envelopes caller-recv-ack))
                 msg-env (second (:net-envelopes caller-recv-ack))
-                reveal-payload (light-core/thaw-payload (get-in reveal-env [:event :message :payload]))
-                sealed-payload (light-core/thaw-payload (get-in msg-env [:event :message :payload]))]
+                reveal-payload (hub-pers/thaw-payload (get-in reveal-env [:event :message :payload]))
+                sealed-payload (hub-pers/thaw-payload (get-in msg-env [:event :message :payload]))]
             (is (= 0 (count (:outbound-rendezvous st-caller-2))))
             (is (= 1 (count (:vouchers st-caller-2))))
             (is (= "open" (get-in st-caller-2 [:sessions sid :state])))
@@ -2266,30 +2274,30 @@
             (is (= :sealed-message (:bitecho/type sealed-payload)))
 
             ;; 5. Callee receives Phase 2 :rendezvous-reveal
-            (let [callee-recv-reveal (light-core/handle-wire-payload st-callee-2 reveal-payload callee-priv)
+            (let [callee-recv-reveal (hub-dispatch/handle-wire-payload st-callee-2 reveal-payload callee-priv)
                   st-callee-3 (:state callee-recv-reveal)]
               (is (= 0 (count (:pending-rendezvous-accepts st-callee-3))))
               (is (= "open" (get-in st-callee-3 [:sessions sid :state])))
 
               ;; 6. Callee receives initial :sealed-message
-              (let [callee-recv-msg (light-core/handle-wire-payload st-callee-3 sealed-payload callee-priv)
+              (let [callee-recv-msg (hub-dispatch/handle-wire-payload st-callee-3 sealed-payload callee-priv)
                     st-callee-4 (:state callee-recv-msg)
-                    inbox-res2 (light-core/handle-command st-callee-4 {"cmd" "inbox"} callee-priv)]
+                    inbox-res2 (hub-dispatch/handle-command st-callee-4 {"cmd" "inbox"} callee-priv)]
                 (is (= 1 (count (get-in inbox-res2 [:response "messages"]))))
                 (is (= "Hello Callee via sealed rendezvous!" (:text (first (get-in inbox-res2 [:response "messages"])))))
 
                 ;; 7. Bidirectional encrypted conversation: Callee replies to Caller
-                (let [reply-res (light-core/handle-command st-callee-4
+                (let [reply-res (hub-dispatch/handle-command st-callee-4
                                                            {"cmd" "send"
                                                             "session_id" sid
                                                             "text" "Welcome to the encrypted channel!"}
                                                            callee-priv)
                       _st-callee-5 (:state reply-res)
                       reply-env (first (:net-envelopes reply-res))
-                      reply-payload (light-core/thaw-payload (get-in reply-env [:event :message :payload]))
-                      caller-recv-reply (light-core/handle-wire-payload st-caller-2 reply-payload caller-priv)
+                      reply-payload (hub-pers/thaw-payload (get-in reply-env [:event :message :payload]))
+                      caller-recv-reply (hub-dispatch/handle-wire-payload st-caller-2 reply-payload caller-priv)
                       st-caller-3 (:state caller-recv-reply)
-                      caller-inbox (light-core/handle-command st-caller-3 {"cmd" "inbox"} caller-priv)]
+                      caller-inbox (hub-dispatch/handle-command st-caller-3 {"cmd" "inbox"} caller-priv)]
                   (is (= true (get-in reply-res [:response "ok"])))
                   (is (= 1 (count (get-in caller-inbox [:response "messages"]))))
                   (is (= "Welcome to the encrypted channel!" (:text (first (get-in caller-inbox [:response "messages"]))))))))))))))
@@ -2302,10 +2310,10 @@
           callee-id (test-identity)
           callee-pub (:pubkey-hex callee-id)
           callee-priv (:privkey-bytes callee-id)
-          init-caller (light-core/init-light-state (:identity caller-id) {:epoch 10})
-          init-callee (light-core/init-light-state (:identity callee-id) {:epoch 10})
+          init-caller (hub-pers/init-light-state (:identity caller-id) {:epoch 10})
+          init-callee (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
 
-          offer-res (light-core/handle-command init-caller
+          offer-res (hub-dispatch/handle-command init-caller
                                                {"cmd" "rendezvous-offer"
                                                 "callee" callee-pub
                                                 "burn" 500}
@@ -2313,46 +2321,46 @@
           st-caller (:state offer-res)
           offer-hash (get-in offer-res [:response "offer_hash"])
           _sid (get-in offer-res [:response "session_id"])
-          hdr-payload (light-core/thaw-payload (get-in (first (:net-envelopes offer-res)) [:event :message :payload]))
-          st-callee-1 (:state (light-core/handle-wire-payload init-callee hdr-payload callee-priv))
-          accept-res (light-core/handle-command st-callee-1 {"cmd" "rendezvous-accept" "offer_hash" offer-hash} callee-priv)
+          hdr-payload (hub-pers/thaw-payload (get-in (first (:net-envelopes offer-res)) [:event :message :payload]))
+          st-callee-1 (:state (hub-dispatch/handle-wire-payload init-callee hdr-payload callee-priv))
+          accept-res (hub-dispatch/handle-command st-callee-1 {"cmd" "rendezvous-accept" "offer_hash" offer-hash} callee-priv)
           st-callee-2 (:state accept-res)
-          ack-payload (light-core/thaw-payload (get-in (first (:net-envelopes accept-res)) [:event :message :payload]))
-          caller-res (light-core/handle-wire-payload st-caller ack-payload caller-priv)
-          reveal-payload (light-core/thaw-payload (get-in (first (:net-envelopes caller-res)) [:event :message :payload]))]
+          ack-payload (hub-pers/thaw-payload (get-in (first (:net-envelopes accept-res)) [:event :message :payload]))
+          caller-res (hub-dispatch/handle-wire-payload st-caller ack-payload caller-priv)
+          reveal-payload (hub-pers/thaw-payload (get-in (first (:net-envelopes caller-res)) [:event :message :payload]))]
 
       ;; 1. Reveal with swapped :caller-x25519 fails offer-hash commitment verification -> drops cleanly
       (let [swapped-eph (basalt/bytes->hex (:public (sealed/generate-x25519-keypair)))
             tampered-reveal (assoc reveal-payload :caller-x25519 swapped-eph)
-            res (light-core/handle-wire-payload st-callee-2 tampered-reveal callee-priv)]
+            res (hub-dispatch/handle-wire-payload st-callee-2 tampered-reveal callee-priv)]
         (is (= 0 (count (:sessions (:state res)))))
         (is (empty? (:stdout-events res))))
 
       ;; 2. Reveal with forged signature -> drops cleanly
       (let [forged-sig (apply str (repeat 128 "0"))
             tampered-reveal (assoc reveal-payload :signature forged-sig)
-            res (light-core/handle-wire-payload st-callee-2 tampered-reveal callee-priv)]
+            res (hub-dispatch/handle-wire-payload st-callee-2 tampered-reveal callee-priv)]
         (is (= 0 (count (:sessions (:state res)))))
         (is (empty? (:stdout-events res))))
 
       ;; 3. Ack voucher with forged DeliveryAck -> caller drops cleanly
       (let [tampered-ack (assoc-in ack-payload [:delivery-ack :signature] (apply str (repeat 128 "0")))
-            res (light-core/handle-wire-payload st-caller tampered-ack caller-priv)]
+            res (hub-dispatch/handle-wire-payload st-caller tampered-ack caller-priv)]
         (is (= 0 (count (:vouchers (:state res)))))
         (is (= 0 (count (:sessions (:state res))))))
 
       ;; 4. Phase 1 header with forged caller signature -> callee drops cleanly
       (let [tampered-hdr (assoc hdr-payload :signature (apply str (repeat 128 "0")))
-            res (light-core/handle-wire-payload init-callee tampered-hdr callee-priv)]
+            res (hub-dispatch/handle-wire-payload init-callee tampered-hdr callee-priv)]
         (is (= 0 (count (:pending-rendezvous (:state res))))))
 
       ;; 5. Mistyped wire fields fail closed with zero exceptions
       (let [mistyped-hdr (assoc hdr-payload :epoch "10" :burn true)
             mistyped-ack (assoc ack-payload :epoch true)
             mistyped-rev (assoc reveal-payload :epoch "bad-epoch")
-            res-h (light-core/handle-wire-payload init-callee mistyped-hdr callee-priv)
-            res-a (light-core/handle-wire-payload st-caller mistyped-ack caller-priv)
-            res-r (light-core/handle-wire-payload st-callee-2 mistyped-rev callee-priv)]
+            res-h (hub-dispatch/handle-wire-payload init-callee mistyped-hdr callee-priv)
+            res-a (hub-dispatch/handle-wire-payload st-caller mistyped-ack caller-priv)
+            res-r (hub-dispatch/handle-wire-payload st-callee-2 mistyped-rev callee-priv)]
         (is (= init-callee (:state res-h)))
         (is (= st-caller (:state res-a)))
         (is (= st-callee-2 (:state res-r)))))))
@@ -2369,11 +2377,11 @@
                       callee-id (test-identity)
                       callee-pub (:pubkey-hex callee-id)
                       callee-priv (:privkey-bytes callee-id)
-                      init-caller (light-core/init-light-state (:identity caller-id) {:epoch epoch})
-                      init-callee (light-core/init-light-state (:identity callee-id) {:epoch epoch})
+                      init-caller (hub-pers/init-light-state (:identity caller-id) {:epoch epoch})
+                      init-callee (hub-pers/init-light-state (:identity callee-id) {:epoch epoch})
 
           ;; 1. Caller creates offer
-                      offer-res (light-core/handle-command init-caller
+                      offer-res (hub-dispatch/handle-command init-caller
                                                            {"cmd" "rendezvous-offer"
                                                             "callee" callee-pub
                                                             "burn" burn
@@ -2383,29 +2391,29 @@
                       st-caller-1 (:state offer-res)
                       offer-hash (get-in offer-res [:response "offer_hash"])
                       sid (get-in offer-res [:response "session_id"])
-                      hdr-payload (light-core/thaw-payload (get-in (first (:net-envelopes offer-res)) [:event :message :payload]))
+                      hdr-payload (hub-pers/thaw-payload (get-in (first (:net-envelopes offer-res)) [:event :message :payload]))
 
           ;; 2. Callee receives header
-                      callee-recv-hdr (light-core/handle-wire-payload init-callee hdr-payload callee-priv)
+                      callee-recv-hdr (hub-dispatch/handle-wire-payload init-callee hdr-payload callee-priv)
                       st-callee-1 (:state callee-recv-hdr)
 
           ;; 3. Callee accepts
-                      accept-res (light-core/handle-command st-callee-1 {"cmd" "rendezvous-accept" "offer_hash" offer-hash} callee-priv)
+                      accept-res (hub-dispatch/handle-command st-callee-1 {"cmd" "rendezvous-accept" "offer_hash" offer-hash} callee-priv)
                       st-callee-2 (:state accept-res)
-                      ack-payload (light-core/thaw-payload (get-in (first (:net-envelopes accept-res)) [:event :message :payload]))
+                      ack-payload (hub-pers/thaw-payload (get-in (first (:net-envelopes accept-res)) [:event :message :payload]))
 
           ;; 4. Caller receives ack
-                      caller-recv-ack (light-core/handle-wire-payload st-caller-1 ack-payload caller-priv)
+                      caller-recv-ack (hub-dispatch/handle-wire-payload st-caller-1 ack-payload caller-priv)
                       st-caller-2 (:state caller-recv-ack)
-                      reveal-payload (light-core/thaw-payload (get-in (first (:net-envelopes caller-recv-ack)) [:event :message :payload]))
-                      msg-payload (light-core/thaw-payload (get-in (second (:net-envelopes caller-recv-ack)) [:event :message :payload]))
+                      reveal-payload (hub-pers/thaw-payload (get-in (first (:net-envelopes caller-recv-ack)) [:event :message :payload]))
+                      msg-payload (hub-pers/thaw-payload (get-in (second (:net-envelopes caller-recv-ack)) [:event :message :payload]))
 
           ;; 5. Callee receives reveal
-                      callee-recv-reveal (light-core/handle-wire-payload st-callee-2 reveal-payload callee-priv)
+                      callee-recv-reveal (hub-dispatch/handle-wire-payload st-callee-2 reveal-payload callee-priv)
                       st-callee-3 (:state callee-recv-reveal)
 
           ;; 6. Callee receives sealed message
-                      callee-recv-msg (light-core/handle-wire-payload st-callee-3 msg-payload callee-priv)
+                      callee-recv-msg (hub-dispatch/handle-wire-payload st-callee-3 msg-payload callee-priv)
                       st-callee-4 (:state callee-recv-msg)
 
                       caller-sess (get-in st-caller-2 [:sessions sid])
@@ -2434,8 +2442,8 @@
           with-dac (assoc no-dac :dac {:dac-id "d1"})
           expected-no-dac (basalt/bytes->hex (crypto/sha256 (.getBytes "s1-c1-c2-eph1-5-10-node1" "UTF-8")))
           expected-with-dac (basalt/bytes->hex (crypto/sha256 (.getBytes "s1-c1-c2-eph1-5-10-node1|d1" "UTF-8")))]
-      (is (= expected-no-dac (light-core/compute-offer-hash no-dac)))
-      (is (= expected-with-dac (light-core/compute-offer-hash with-dac))))))
+      (is (= expected-no-dac (hub-session/compute-offer-hash no-dac)))
+      (is (= expected-with-dac (hub-session/compute-offer-hash with-dac))))))
 
 (deftest test-flag-d-string-typed-numerics-and-rejection
   (testing "Flag D: string-typed numbers succeed, and unparseable/negative strings fail closed without ClassCastException"
@@ -2444,10 +2452,10 @@
           agent-priv (:privkey-bytes agent-id)
           peer-id (test-identity)
           peer-pub (:pubkey-hex peer-id)
-          st (light-core/init-light-state (:identity agent-id) {:epoch 10})]
+          st (hub-pers/init-light-state (:identity agent-id) {:epoch 10})]
 
       ;; 1. rendezvous-policy with string integers succeeds
-      (let [res (light-core/handle-command st {"cmd" "rendezvous-policy"
+      (let [res (hub-dispatch/handle-command st {"cmd" "rendezvous-policy"
                                                "min_burn" "100"
                                                "price" "20"}
                                            agent-priv)]
@@ -2456,9 +2464,9 @@
         (is (= 20 (get-in res [:response "rendezvous_policy" "price"]))))
 
       ;; 2. rendezvous-policy with invalid non-numeric strings returns error cleanly
-      (let [res-bad-burn (light-core/handle-command st {"cmd" "rendezvous-policy" "min_burn" "not-a-number"} agent-priv)
-            res-bad-price (light-core/handle-command st {"cmd" "rendezvous-policy" "price" "invalid"} agent-priv)
-            res-neg-burn (light-core/handle-command st {"cmd" "rendezvous-policy" "min_burn" -5} agent-priv)]
+      (let [res-bad-burn (hub-dispatch/handle-command st {"cmd" "rendezvous-policy" "min_burn" "not-a-number"} agent-priv)
+            res-bad-price (hub-dispatch/handle-command st {"cmd" "rendezvous-policy" "price" "invalid"} agent-priv)
+            res-neg-burn (hub-dispatch/handle-command st {"cmd" "rendezvous-policy" "min_burn" -5} agent-priv)]
         (is (= false (get-in res-bad-burn [:response "ok"])))
         (is (= "invalid-policy-numeric" (get-in res-bad-burn [:response "error"])))
         (is (= false (get-in res-bad-price [:response "ok"])))
@@ -2467,7 +2475,7 @@
         (is (= "invalid-policy-numeric" (get-in res-neg-burn [:response "error"]))))
 
       ;; 3. rendezvous-offer with string burn succeeds
-      (let [res-ok (light-core/handle-command st {"cmd" "rendezvous-offer"
+      (let [res-ok (hub-dispatch/handle-command st {"cmd" "rendezvous-offer"
                                                   "callee" peer-pub
                                                   "burn" "500"}
                                               agent-priv)]
@@ -2475,11 +2483,11 @@
         (is (= 500 (get-in res-ok [:response "burn"]))))
 
       ;; 4. rendezvous-offer with invalid non-numeric burn returns error cleanly
-      (let [res-bad (light-core/handle-command st {"cmd" "rendezvous-offer"
+      (let [res-bad (hub-dispatch/handle-command st {"cmd" "rendezvous-offer"
                                                    "callee" peer-pub
                                                    "burn" "bad-burn"}
                                                agent-priv)
-            res-neg (light-core/handle-command st {"cmd" "rendezvous-offer"
+            res-neg (hub-dispatch/handle-command st {"cmd" "rendezvous-offer"
                                                    "callee" peer-pub
                                                    "burn" -10}
                                                agent-priv)]
@@ -2489,7 +2497,7 @@
         (is (= "invalid-burn" (get-in res-neg [:response "error"]))))
 
       ;; 5. offer with string price and burn succeeds
-      (let [res-offer-ok (light-core/handle-command st {"cmd" "offer"
+      (let [res-offer-ok (hub-dispatch/handle-command st {"cmd" "offer"
                                                         "callee" peer-pub
                                                         "price" "10"
                                                         "burn" "500"}
@@ -2499,11 +2507,11 @@
         (is (= 500 (get-in res-offer-ok [:response "burn"]))))
 
       ;; 6. offer with invalid non-numeric price or burn returns error cleanly
-      (let [res-offer-bad (light-core/handle-command st {"cmd" "offer"
+      (let [res-offer-bad (hub-dispatch/handle-command st {"cmd" "offer"
                                                          "callee" peer-pub
                                                          "price" "bad-price"}
                                                      agent-priv)
-            res-offer-neg (light-core/handle-command st {"cmd" "offer"
+            res-offer-neg (hub-dispatch/handle-command st {"cmd" "offer"
                                                          "callee" peer-pub
                                                          "price" -50}
                                                      agent-priv)]
@@ -2520,12 +2528,12 @@
           peer-id (test-identity)
           peer-pub (:pubkey-hex peer-id)
           d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-          s0 (-> (light-core/init-light-state (:identity agent-id) {:epoch 10})
+          s0 (-> (hub-pers/init-light-state (:identity agent-id) {:epoch 10})
                  (assoc :petnames {"bob" peer-pub})
                  (assoc :account {:balance 5000 :spendable 5000 :seq 0}))]
 
       ;; 1. lock-intent by petname succeeds and creates local escrow
-      (let [res1 (light-core/handle-command s0 {"cmd" "lock-intent"
+      (let [res1 (hub-dispatch/handle-command s0 {"cmd" "lock-intent"
                                                 "receiver" "bob"
                                                 "amount" "1000"
                                                 "deliverable_hash" d-hash
@@ -2545,14 +2553,14 @@
           (is (= peer-pub (:receiver unwrapped))))
 
         ;; 2. escrows lists the active escrow enriched with petname
-        (let [res-list (light-core/handle-command s1 {"cmd" "escrows"} agent-priv)
+        (let [res-list (hub-dispatch/handle-command s1 {"cmd" "escrows"} agent-priv)
               escrow-list (get-in res-list [:response "escrows"])]
           (is (= true (get-in res-list [:response "ok"])))
           (is (= 1 (count escrow-list)))
           (is (= "bob" (:receiver_petname (first escrow-list)))))
 
         ;; 3. release-intent auto-signs when local node is payer
-        (let [res-rel (light-core/handle-command s1 {"cmd" "release-intent" "escrow_id" eid} agent-priv)]
+        (let [res-rel (hub-dispatch/handle-command s1 {"cmd" "release-intent" "escrow_id" eid} agent-priv)]
           (is (= true (get-in res-rel [:response "ok"])))
           (is (= "release-submitted" (get-in res-rel [:response "status"])))
           (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-rel)))]
@@ -2563,14 +2571,14 @@
         ;; 4. release-intent with preimage
         (let [secret "my-deliverable-secret"
               secret-hash (basalt/bytes->hex (crypto/sha256 (.getBytes secret "UTF-8")))
-              res-pre-lock (light-core/handle-command s0 {"cmd" "lock-intent"
+              res-pre-lock (hub-dispatch/handle-command s0 {"cmd" "lock-intent"
                                                           "receiver" peer-pub
                                                           "amount" 500
                                                           "deliverable_hash" secret-hash
                                                           "expires_epoch" 25}
                                                       agent-priv)
               eid-pre (get-in res-pre-lock [:response "escrow_id"])
-              res-pre-rel (light-core/handle-command (:state res-pre-lock)
+              res-pre-rel (hub-dispatch/handle-command (:state res-pre-lock)
                                                      {"cmd" "release-intent"
                                                       "escrow_id" eid-pre
                                                       "preimage" secret}
@@ -2580,7 +2588,7 @@
             (is (= secret (:preimage unwrapped)))))
 
         ;; 5. refund-intent emits refund envelope (after expires_epoch 20)
-        (let [res-ref (light-core/handle-command (assoc s1 :epoch 21) {"cmd" "refund-intent" "escrow_id" eid} agent-priv)]
+        (let [res-ref (hub-dispatch/handle-command (assoc s1 :epoch 21) {"cmd" "refund-intent" "escrow_id" eid} agent-priv)]
           (is (= true (get-in res-ref [:response "ok"])))
           (is (= "refund-submitted" (get-in res-ref [:response "status"])))
           (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-ref)))]
@@ -2591,7 +2599,7 @@
       (let [anchor-id (test-identity)
             anchor-pub (:pubkey-hex anchor-id)
             anchor-priv (:privkey-bytes anchor-id)
-            dac (light-core/create-dac anchor-priv {:anchor-pubkey anchor-pub
+            dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
                                                     :agent-pubkey agent-pub
                                                     :issued-epoch 5
                                                     :expires-epoch 50
@@ -2599,14 +2607,14 @@
                                                     :scopes ["lock-intent"]})
             s-dac (assoc s0 :dac dac)
             ;; First lock with amount 400 succeeds (spent = 400 <= 500)
-            res-dac-ok (light-core/handle-command s-dac {"cmd" "lock-intent"
+            res-dac-ok (hub-dispatch/handle-command s-dac {"cmd" "lock-intent"
                                                          "receiver" peer-pub
                                                          "amount" "400"
                                                          "deliverable_hash" d-hash
                                                          "expires_epoch" "20"}
                                                   agent-priv)
             ;; Second lock with amount 200 exceeds max-spend (400 + 200 = 600 > 500)
-            res-dac-exceeded (light-core/handle-command (:state res-dac-ok)
+            res-dac-exceeded (hub-dispatch/handle-command (:state res-dac-ok)
                                                         {"cmd" "lock-intent"
                                                          "receiver" peer-pub
                                                          "amount" "200"
@@ -2618,10 +2626,10 @@
         (is (= "dac-max-spend-exceeded" (get-in res-dac-exceeded [:response "error"]))))
 
       ;; 7. Validation: invalid amount, expires-epoch <= current-epoch, invalid deliverable-hash fail closed
-      (let [res-bad-amt (light-core/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" "not-a-number" "deliverable_hash" d-hash "expires_epoch" 20} agent-priv)
-            res-neg-amt (light-core/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" -10 "deliverable_hash" d-hash "expires_epoch" 20} agent-priv)
-            res-bad-ep (light-core/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" 100 "deliverable_hash" d-hash "expires_epoch" 5} agent-priv)
-            res-bad-dh (light-core/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" 100 "deliverable_hash" "bad-hash" "expires_epoch" 20} agent-priv)]
+      (let [res-bad-amt (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" "not-a-number" "deliverable_hash" d-hash "expires_epoch" 20} agent-priv)
+            res-neg-amt (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" -10 "deliverable_hash" d-hash "expires_epoch" 20} agent-priv)
+            res-bad-ep (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" 100 "deliverable_hash" d-hash "expires_epoch" 5} agent-priv)
+            res-bad-dh (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" 100 "deliverable_hash" "bad-hash" "expires_epoch" 20} agent-priv)]
         (is (= "invalid-amount" (get-in res-bad-amt [:response "error"])))
         (is (= "invalid-amount" (get-in res-neg-amt [:response "error"])))
         (is (= "invalid-expires-epoch" (get-in res-bad-ep [:response "error"])))
@@ -2639,16 +2647,16 @@
                       priv-b (:privkey-bytes bob)
                       d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                       ;; Both Alice and Bob initialize at wire epoch 0 and open a sealed session
-                      st-a0 (light-core/init-light-state (:identity alice) {})
-                      st-b0 (light-core/init-light-state (:identity bob) {:autonomous? true})
-                      offer-res (light-core/handle-command st-a0 {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500} priv-a)
+                      st-a0 (hub-pers/init-light-state (:identity alice) {})
+                      st-b0 (hub-pers/init-light-state (:identity bob) {:autonomous? true})
+                      offer-res (hub-dispatch/handle-command st-a0 {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500} priv-a)
                       sid (get-in offer-res [:response "session_id"])
                       offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-                      b-after-offer (light-core/handle-wire-payload st-b0 offer-env priv-b)
+                      b-after-offer (hub-dispatch/handle-wire-payload st-b0 offer-env priv-b)
                       accept-env (first (filter gossip-env? (:net-envelopes b-after-offer)))
-                      a-after-accept (light-core/handle-wire-payload (:state offer-res) accept-env priv-a)
+                      a-after-accept (hub-dispatch/handle-wire-payload (:state offer-res) accept-env priv-a)
                       ;; Now Alice runs sync-account with on-chain finalized_epoch = fin-epoch (>= 10), while Bob stays unsynced at epoch 0
-                      sync-res (light-core/handle-command (:state a-after-accept)
+                      sync-res (hub-dispatch/handle-command (:state a-after-accept)
                                                           {"cmd" "sync-account"
                                                            "balance" 100000
                                                            "spendable" 100000
@@ -2658,25 +2666,25 @@
                                                           priv-a)
                       st-a-synced (:state sync-res)
                       ;; 1. Alice sends a sealed message to Bob; Bob (still at wire epoch 0) must accept it
-                      send-ab (light-core/handle-command st-a-synced {"cmd" "send" "session_id" sid "text" msg-a->b} priv-a)
+                      send-ab (hub-dispatch/handle-command st-a-synced {"cmd" "send" "session_id" sid "text" msg-a->b} priv-a)
                       ab-env (first (:net-envelopes send-ab))
-                      b-after-rx (light-core/handle-wire-payload (:state b-after-offer) ab-env priv-b)
+                      b-after-rx (hub-dispatch/handle-wire-payload (:state b-after-offer) ab-env priv-b)
                       ack-env (first (:net-envelopes b-after-rx))
                       ;; 2. Alice must accept Bob's session-ack and purge her outbox
-                      a-after-ack (light-core/handle-wire-payload (:state send-ab) ack-env priv-a)
+                      a-after-ack (hub-dispatch/handle-wire-payload (:state send-ab) ack-env priv-a)
                       ;; 3. Bob (at wire epoch 0) sends a sealed message to Alice; Alice must accept it
-                      send-ba (light-core/handle-command (:state b-after-rx) {"cmd" "send" "session_id" sid "text" msg-b->a} priv-b)
+                      send-ba (hub-dispatch/handle-command (:state b-after-rx) {"cmd" "send" "session_id" sid "text" msg-b->a} priv-b)
                       ba-env (first (:net-envelopes send-ba))
-                      a-after-rx (light-core/handle-wire-payload (:state a-after-ack) ba-env priv-a)
+                      a-after-rx (hub-dispatch/handle-wire-payload (:state a-after-ack) ba-env priv-a)
                       ;; 4. Alice's lock-intent must enforce expires_epoch > fin-epoch using synced finalized_epoch
-                      bad-lock (light-core/handle-command (:state a-after-rx)
+                      bad-lock (hub-dispatch/handle-command (:state a-after-rx)
                                                           {"cmd" "lock-intent"
                                                            "receiver" pub-b
                                                            "amount" 1000
                                                            "deliverable_hash" d-hash
                                                            "expires_epoch" (dec fin-epoch)}
                                                           priv-a)
-                      good-lock (light-core/handle-command (:state a-after-rx)
+                      good-lock (hub-dispatch/handle-command (:state a-after-rx)
                                                            {"cmd" "lock-intent"
                                                             "receiver" pub-b
                                                             "amount" 1000
@@ -2700,25 +2708,25 @@
           pub-b (:pubkey-hex bob)
           priv-b (:privkey-bytes bob)
           ;; Alice and Bob open a session at wire epoch 0
-          st-a0 (light-core/init-light-state (:identity alice) {})
-          st-b0 (light-core/init-light-state (:identity bob) {:autonomous? true})
-          offer-res (light-core/handle-command st-a0 {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500} priv-a)
+          st-a0 (hub-pers/init-light-state (:identity alice) {})
+          st-b0 (hub-pers/init-light-state (:identity bob) {:autonomous? true})
+          offer-res (hub-dispatch/handle-command st-a0 {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500} priv-a)
           sid (get-in offer-res [:response "session_id"])
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          b-after-offer (light-core/handle-wire-payload st-b0 offer-env priv-b)
+          b-after-offer (hub-dispatch/handle-wire-payload st-b0 offer-env priv-b)
           accept-env (first (filter gossip-env? (:net-envelopes b-after-offer)))
-          a-after-accept (light-core/handle-wire-payload (:state offer-res) accept-env priv-a)
+          a-after-accept (hub-dispatch/handle-wire-payload (:state offer-res) accept-env priv-a)
           st-a-open (:state a-after-accept)
           st-b-open (:state b-after-offer)
           ;; Alice sends a message at epoch 0
-          send-res (light-core/handle-command st-a-open {"cmd" "send" "session_id" sid "text" "hello from epoch 0"} priv-a)
+          send-res (hub-dispatch/handle-command st-a-open {"cmd" "send" "session_id" sid "text" "hello from epoch 0"} priv-a)
           orig-env (first (:net-envelopes send-res))
           orig-msg-id (get-in orig-env [:event :message :message-id])
           orig-payload (get-in orig-env [:event :message :payload])
           st-a-sent (:state send-res)
           ;; Now Alice's local state epoch advances to 971 (e.g. from validator sync or time)
           st-a-advanced (assoc st-a-sent :epoch 971)
-          replayed-envs (light-core/build-unacked-replay-envelopes st-a-advanced priv-a)
+          replayed-envs (hub-session/build-unacked-replay-envelopes st-a-advanced priv-a)
           replayed-env (first replayed-envs)]
       ;; (a) Exact message-id and payload bytes preserved (no epoch bump, no new message-id)
       (is (some? orig-msg-id))
@@ -2729,15 +2737,15 @@
 
       ;; (b) Bob is at local epoch 0 with session opened at epoch 0.
       ;; When Alice replays the unacked message from epoch 971 state, Bob must accept it!
-      (let [b-rx-replayed (light-core/handle-wire-payload st-b-open replayed-env priv-b)]
+      (let [b-rx-replayed (hub-dispatch/handle-wire-payload st-b-open replayed-env priv-b)]
         (is (= 1 (count (:inbox (:state b-rx-replayed)))))
         (is (= "hello from epoch 0" (:text (first (:inbox (:state b-rx-replayed)))))))
 
       ;; Also when Alice (now at epoch 971) sends a brand-new message on the epoch-0 session:
-      (let [send-new (light-core/handle-command st-a-advanced {"cmd" "send" "session_id" sid "text" "message while alice is at 971"} priv-a)
+      (let [send-new (hub-dispatch/handle-command st-a-advanced {"cmd" "send" "session_id" sid "text" "message while alice is at 971"} priv-a)
             new-env (first (:net-envelopes send-new))
             ;; Bob at epoch 0 accepts it because session-epoch is authoritative (epoch 0)
-            b-rx-new (light-core/handle-wire-payload st-b-open new-env priv-b)]
+            b-rx-new (hub-dispatch/handle-wire-payload st-b-open new-env priv-b)]
         (is (= 1 (count (:inbox (:state b-rx-new)))))
         (is (= "message while alice is at 971" (:text (first (:inbox (:state b-rx-new))))))))))
 
@@ -2762,7 +2770,7 @@
                       bootstrap {:nodes {"v1" {:pubkey (nth val-pubs 0) :ip "127.0.0.1" :port 5001 :fingerprint "FP1"}
                                          "v2" {:pubkey (nth val-pubs 1) :ip "127.0.0.1" :port 5002 :fingerprint "FP2"}
                                          "v3" {:pubkey (nth val-pubs 2) :ip "127.0.0.1" :port 5003 :fingerprint "FP3"}}}
-                      init-st (assoc (light-core/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
+                      init-st (assoc (hub-pers/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
                                      :epoch 1)
                       statuses [:locked :released :refunded]
                       escrows (vec (for [i (range num-escrows)]
@@ -2787,7 +2795,7 @@
                                  :escrows escrows
                                  :nonce "test-nonce"}
                       signed-snaps (mapv (fn [i]
-                                           (light-core/sign-chain-state-snapshot
+                                           (hub-sync/sign-chain-state-snapshot
                                             (assoc base-snap :validator-pubkey (nth val-pubs i))
                                             (:private (nth val-kps i))))
                                          (range 3))
@@ -2795,8 +2803,8 @@
                             :trusted-validators trusted
                             :min-finalized-epoch 5}
           ;; 1. Valid 3/3 quorum succeeds and updates state correctly
-                      q-res (light-core/verify-chain-state-quorum signed-snaps opts)
-                      applied (when (:ok? q-res) (light-core/apply-verified-chain-state-snapshot init-st (:snapshot q-res)))]
+                      q-res (hub-sync/verify-chain-state-quorum signed-snaps opts)
+                      applied (when (:ok? q-res) (hub-sync/apply-verified-chain-state-snapshot init-st (:snapshot q-res)))]
                   (and (:ok? q-res)
                        (= 3 (:quorum-count q-res))
                        (= bal (get-in applied [:account :balance]))
@@ -2806,60 +2814,60 @@
                        (= (count escrows) (count (:escrows applied)))
 
            ;; 2. Valid 2/3 agreement succeeds
-                       (let [q2-res (light-core/verify-chain-state-quorum [(nth signed-snaps 0) (nth signed-snaps 1)] opts)]
+                       (let [q2-res (hub-sync/verify-chain-state-quorum [(nth signed-snaps 0) (nth signed-snaps 1)] opts)]
                          (and (:ok? q2-res) (= 2 (:quorum-count q2-res))))
 
              ;; 3. Tampered balance or signature fails closed ("invalid-snapshot-signature")
                        (let [tampered (assoc (nth signed-snaps 0) :balance (inc bal))
-                             t-res (light-core/verify-chain-state-quorum [tampered (nth signed-snaps 1) (nth signed-snaps 2)] opts)]
+                             t-res (hub-sync/verify-chain-state-quorum [tampered (nth signed-snaps 1) (nth signed-snaps 2)] opts)]
                          (and (false? (:ok? t-res))
                               (= "invalid-snapshot-signature" (:error t-res))))
 
              ;; 4. Untrusted validator fails closed ("untrusted-validator")
                        (let [rogue-kp (crypto/generate-keypair)
                              rogue-pub (basalt/bytes->hex (:public rogue-kp))
-                             rogue-snap (light-core/sign-chain-state-snapshot
+                             rogue-snap (hub-sync/sign-chain-state-snapshot
                                          (assoc base-snap :validator-pubkey rogue-pub)
                                          (:private rogue-kp))
-                             u-res (light-core/verify-chain-state-quorum [rogue-snap (nth signed-snaps 1) (nth signed-snaps 2)] opts)]
+                             u-res (hub-sync/verify-chain-state-quorum [rogue-snap (nth signed-snaps 1) (nth signed-snaps 2)] opts)]
                          (and (false? (:ok? u-res))
                               (= "untrusted-validator" (:error u-res))))
 
              ;; 5. Stale finalized epoch fails closed ("stale-finalized-epoch")
                        (let [stale-opts (assoc opts :min-finalized-epoch (+ fin-ep 100))
-                             stale-res (light-core/verify-chain-state-quorum signed-snaps stale-opts)]
+                             stale-res (hub-sync/verify-chain-state-quorum signed-snaps stale-opts)]
                          (and (false? (:ok? stale-res))
                               (= "stale-finalized-epoch" (:error stale-res))))
 
              ;; 6. Disagreement among validators (no quorum at same epoch) fails closed ("validator-state-disagreement")
-                       (let [disagree-snap-1 (light-core/sign-chain-state-snapshot
+                       (let [disagree-snap-1 (hub-sync/sign-chain-state-snapshot
                                               (assoc base-snap :validator-pubkey (nth val-pubs 1) :balance (+ bal 1000))
                                               (:private (nth val-kps 1)))
-                             disagree-snap-2 (light-core/sign-chain-state-snapshot
+                             disagree-snap-2 (hub-sync/sign-chain-state-snapshot
                                               (assoc base-snap :validator-pubkey (nth val-pubs 2) :balance (+ bal 2000))
                                               (:private (nth val-kps 2)))
-                             d-res (light-core/verify-chain-state-quorum [(nth signed-snaps 0) disagree-snap-1 disagree-snap-2] opts)]
+                             d-res (hub-sync/verify-chain-state-quorum [(nth signed-snaps 0) disagree-snap-1 disagree-snap-2] opts)]
                          (and (false? (:ok? d-res))
                               (= "validator-state-disagreement" (:error d-res))))
 
              ;; 7. Excessive epoch skew (> 15) fails closed ("validator-epoch-skew-exceeded")
-                       (let [skewed-snap (light-core/sign-chain-state-snapshot
+                       (let [skewed-snap (hub-sync/sign-chain-state-snapshot
                                           (assoc base-snap :validator-pubkey (nth val-pubs 2) :finalized-epoch (+ fin-ep 20))
                                           (:private (nth val-kps 2)))
-                             sk-res (light-core/verify-chain-state-quorum [(nth signed-snaps 0) (nth signed-snaps 1) skewed-snap] opts)]
+                             sk-res (hub-sync/verify-chain-state-quorum [(nth signed-snaps 0) (nth signed-snaps 1) skewed-snap] opts)]
                          (and (false? (:ok? sk-res))
                               (= "validator-epoch-skew-exceeded" (:error sk-res))))
 
              ;; 8. Inbound :chain-state-snapshot via handle-wire-payload buffers and applies on 2/3 BFT quorum
-                       (let [advance-snap-0 (light-core/sign-chain-state-snapshot
+                       (let [advance-snap-0 (hub-sync/sign-chain-state-snapshot
                                              (assoc base-snap :validator-pubkey (nth val-pubs 0) :finalized-epoch 6600)
                                              (:private (nth val-kps 0)))
-                             advance-snap-1 (light-core/sign-chain-state-snapshot
+                             advance-snap-1 (hub-sync/sign-chain-state-snapshot
                                              (assoc base-snap :validator-pubkey (nth val-pubs 1) :finalized-epoch 6600)
                                              (:private (nth val-kps 1)))
-                             wire-res1 (light-core/handle-wire-payload init-st advance-snap-0 user-priv)
+                             wire-res1 (hub-dispatch/handle-wire-payload init-st advance-snap-0 user-priv)
                              st1 (:state wire-res1)
-                             wire-res2 (light-core/handle-wire-payload st1 advance-snap-1 user-priv)
+                             wire-res2 (hub-dispatch/handle-wire-payload st1 advance-snap-1 user-priv)
                              st2 (:state wire-res2)
                              stdout (first (:stdout-events wire-res2))]
                          (and (= 1 (count (:chain-state-snapshots st1)))
@@ -2881,7 +2889,7 @@
         bootstrap {:nodes {"v1" {:pubkey (nth val-pubs 0) :ip "127.0.0.1" :port 5001}
                            "v2" {:pubkey (nth val-pubs 1) :ip "127.0.0.1" :port 5002}
                            "v3" {:pubkey (nth val-pubs 2) :ip "127.0.0.1" :port 5003}}}
-        init-st (assoc (light-core/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
+        init-st (assoc (hub-pers/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
                        :epoch 1)
         base-snap {:pubkey user-pub
                    :finalized-epoch 100
@@ -2900,22 +2908,22 @@
                    :nonce "test-nonce"}]
 
     ;; MEDIUM 1: verify-chain-state-snapshot fails closed when trusted-validators is nil or empty
-    (let [signed-snap (light-core/sign-chain-state-snapshot
+    (let [signed-snap (hub-sync/sign-chain-state-snapshot
                        (assoc base-snap :validator-pubkey (nth val-pubs 0))
                        (:private (nth val-kps 0)))
           opts-nil {:expected-pubkey user-pub :trusted-validators nil :min-finalized-epoch 0}
           opts-empty {:expected-pubkey user-pub :trusted-validators #{} :min-finalized-epoch 0}]
-      (is (= {:ok? false :error "untrusted-validator"} (light-core/verify-chain-state-snapshot signed-snap opts-nil)))
-      (is (= {:ok? false :error "untrusted-validator"} (light-core/verify-chain-state-snapshot signed-snap opts-empty))))
+      (is (= {:ok? false :error "untrusted-validator"} (hub-sync/verify-chain-state-snapshot signed-snap opts-nil)))
+      (is (= {:ok? false :error "untrusted-validator"} (hub-sync/verify-chain-state-snapshot signed-snap opts-empty))))
 
     ;; HIGH 1: handle-wire-payload buffers snapshot until 2/3 BFT quorum reached
-    (let [snap-0 (light-core/sign-chain-state-snapshot
+    (let [snap-0 (hub-sync/sign-chain-state-snapshot
                   (assoc base-snap :validator-pubkey (nth val-pubs 0))
                   (:private (nth val-kps 0)))
-          snap-1 (light-core/sign-chain-state-snapshot
+          snap-1 (hub-sync/sign-chain-state-snapshot
                   (assoc base-snap :validator-pubkey (nth val-pubs 1))
                   (:private (nth val-kps 1)))
-          res-1 (light-core/handle-wire-payload init-st snap-0 user-priv)
+          res-1 (hub-dispatch/handle-wire-payload init-st snap-0 user-priv)
           st-1 (:state res-1)]
       ;; First snapshot buffered, no state mutation
       (is (= 1 (count (:chain-state-snapshots st-1))))
@@ -2924,7 +2932,7 @@
       (is (empty? (:stdout-events res-1)))
 
       ;; Second matching snapshot from different validator completes 2/3 quorum
-      (let [res-2 (light-core/handle-wire-payload st-1 snap-1 user-priv)
+      (let [res-2 (hub-dispatch/handle-wire-payload st-1 snap-1 user-priv)
             st-2 (:state res-2)
             sync-event (first (:stdout-events res-2))]
         (is (= 100 (get-in st-2 [:account :finalized-epoch])))
@@ -2939,7 +2947,7 @@
     ;; LOW 1: Monotonicity guard in apply-verified-chain-state-snapshot
     (let [current-st (assoc-in init-st [:account :finalized-epoch] 200)
           stale-snap {:pubkey user-pub :finalized-epoch 150 :balance 99999}
-          applied (light-core/apply-verified-chain-state-snapshot current-st stale-snap)]
+          applied (hub-sync/apply-verified-chain-state-snapshot current-st stale-snap)]
       (is (= current-st applied) "Must return unchanged state when incoming finalized-epoch < current finalized-epoch"))
 
     ;; LOW 2: Stale status-dependent fields cleared when merging escrows
@@ -2971,7 +2979,7 @@
                                   :created-epoch 90
                                   :expires-epoch 110
                                   :status :locked}]}
-          applied-locked (light-core/apply-verified-chain-state-snapshot state-with-escrow locked-snap)
+          applied-locked (hub-sync/apply-verified-chain-state-snapshot state-with-escrow locked-snap)
           merged-locked (get-in applied-locked [:escrows "esc-1"])]
       (is (= :locked (:status merged-locked)))
       (is (nil? (:settled-epoch merged-locked)))
@@ -2990,7 +2998,7 @@
                                                         :status :refunded
                                                         :settled-epoch 100
                                                         :refund-reason "timeout"}])
-            applied-refunded (light-core/apply-verified-chain-state-snapshot state-with-escrow refunded-snap)
+            applied-refunded (hub-sync/apply-verified-chain-state-snapshot state-with-escrow refunded-snap)
             merged-refunded (get-in applied-refunded [:escrows "esc-1"])]
         (is (= :refunded (:status merged-refunded)))
         (is (= 100 (:settled-epoch merged-refunded)))
@@ -3021,7 +3029,7 @@
                        :escrows [{:escrow-id "esc-new"
                                   :status :locked
                                   :created-epoch 98}]}
-          applied (light-core/apply-verified-chain-state-snapshot st-with-escrows snap-at-100)]
+          applied (hub-sync/apply-verified-chain-state-snapshot st-with-escrows snap-at-100)]
       ;; "esc-old" is (< 80 (- 100 5)), non-terminal, and absent -> pruned!
       (is (nil? (get-in applied [:escrows "esc-old"])))
       ;; "esc-recent" is (>= 96 (- 100 5)) -> preserved!
@@ -3041,7 +3049,7 @@
           bootstrap {:nodes {"v1" {:pubkey (nth val-pubs 0) :ip "127.0.0.1" :port 5001}
                              "v2" {:pubkey (nth val-pubs 1) :ip "127.0.0.1" :port 5002}
                              "v3" {:pubkey (nth val-pubs 2) :ip "127.0.0.1" :port 5003}}}
-          fresh-st (light-core/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
+          fresh-st (hub-pers/init-light-state {:identity {:pubkey-hex user-pub}} {:bootstrap bootstrap})
           base-snap {:pubkey user-pub
                      :finalized-epoch 6600
                      :balance 50000
@@ -3061,26 +3069,26 @@
                                :epoch 99999
                                :finalized-epoch 99999
                                :signature "deadbeef")
-            res-forged (light-core/handle-wire-payload fresh-st forged-snap user-priv)
+            res-forged (hub-dispatch/handle-wire-payload fresh-st forged-snap user-priv)
             st-forged (:state res-forged)]
         (is (= 0 (:epoch st-forged)))
         (is (false? (:epoch-initialized? st-forged))))
 
       ;; 2. Single 1-of-3 pre-quorum signed snapshot with epoch 6600
-      (let [snap-0 (light-core/sign-chain-state-snapshot
+      (let [snap-0 (hub-sync/sign-chain-state-snapshot
                     (assoc base-snap :validator-pubkey (nth val-pubs 0))
                     (:private (nth val-kps 0)))
-            res-1 (light-core/handle-wire-payload fresh-st snap-0 user-priv)
+            res-1 (hub-dispatch/handle-wire-payload fresh-st snap-0 user-priv)
             st-1 (:state res-1)]
         (is (= 0 (:epoch st-1)))
         (is (false? (:epoch-initialized? st-1)))
         (is (= 1 (count (:chain-state-snapshots st-1))))
 
         ;; 3. Second matching snapshot reaches 2/3 BFT quorum -> now epoch advances
-        (let [snap-1 (light-core/sign-chain-state-snapshot
+        (let [snap-1 (hub-sync/sign-chain-state-snapshot
                       (assoc base-snap :validator-pubkey (nth val-pubs 1))
                       (:private (nth val-kps 1)))
-              res-2 (light-core/handle-wire-payload st-1 snap-1 user-priv)
+              res-2 (hub-dispatch/handle-wire-payload st-1 snap-1 user-priv)
               st-2 (:state res-2)]
           (is (= 6600 (:epoch st-2)))
           (is (true? (:epoch-initialized? st-2)))
@@ -3099,23 +3107,23 @@
                       user-pub (:pubkey-hex id)
                       user-priv (:privkey-bytes id)
                       bootstrap {:network :devnet :nodes {}}
-                      base-st (light-core/init-light-state id {:bootstrap bootstrap})
+                      base-st (hub-pers/init-light-state id {:bootstrap bootstrap})
           ;; 1. Check check-wire-version-compatibility helper
                       unsupported-msg (if use-string-key?
                                         {"cmd" "offer" "protocol_version" v-unsupported}
                                         {:bitecho/type :channel-offer :protocol-version v-unsupported})
-                      unsupported-chk (light-core/check-wire-version-compatibility unsupported-msg)
+                      unsupported-chk (hub-pers/check-wire-version-compatibility unsupported-msg)
                       supported-msg (cond
                                       (nil? supported-v) {:bitecho/type :channel-offer}
                                       use-string-key? {"protocol_version" supported-v}
                                       :else {:protocol-version supported-v})
-                      supported-chk (light-core/check-wire-version-compatibility supported-msg)
+                      supported-chk (hub-pers/check-wire-version-compatibility supported-msg)
 
           ;; 2. handle-wire-payload fail-closed on unsupported version
                       bogus-wire (if use-string-key?
                                    {"protocol_version" v-unsupported "type" "channel-offer"}
                                    {:protocol-version v-unsupported :bitecho/type :channel-offer})
-                      rej-res (light-core/handle-wire-payload base-st bogus-wire user-priv)
+                      rej-res (hub-dispatch/handle-wire-payload base-st bogus-wire user-priv)
                       st-rej (:state rej-res)
 
           ;; 3. mesh envelope helpers
@@ -3153,8 +3161,8 @@
 (deftest test-sync-account-updates-top-level-epoch
   (testing "sync-account with finalized_epoch updates top-level :epoch and :epoch-initialized?"
     (let [node (test-identity)
-          st0 (light-core/init-light-state (:identity node) {})
-          res (light-core/handle-command st0
+          st0 (hub-pers/init-light-state (:identity node) {})
+          res (hub-dispatch/handle-command st0
                                          {"cmd" "sync-account"
                                           "balance" 95000
                                           "spendable" 95000
@@ -3172,18 +3180,18 @@
   (testing "Incoming offer with epoch skew > default-max-offer-epoch-skew (120) emits diagnostic event and counts in diagnostics; skew 50 is accepted (BUG-DM-EPOCH-SKEW)"
     (let [alice (test-identity)
           bob (test-identity)
-          st-bob (light-core/init-light-state (:identity bob) {:epoch 200})
+          st-bob (hub-pers/init-light-state (:identity bob) {:epoch 200})
           ;; Alice creates offer at epoch 150 (|150 - 200| = 50 <= 120 -> accepted!)
-          ok-offer-res (light-core/handle-command (light-core/init-light-state (:identity alice) {:epoch 150})
+          ok-offer-res (hub-dispatch/handle-command (hub-pers/init-light-state (:identity alice) {:epoch 150})
                                                   {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10 "burn" 500}
                                                   (:privkey-bytes alice))
-          ok-recv (light-core/handle-wire-payload st-bob (first (filter gossip-env? (:net-envelopes ok-offer-res))) (:privkey-bytes bob))
+          ok-recv (hub-dispatch/handle-wire-payload st-bob (first (filter gossip-env? (:net-envelopes ok-offer-res))) (:privkey-bytes bob))
           ;; Alice creates stale offer at epoch 50 (|50 - 200| = 150 > 120 -> dropped!)
-          offer-res (light-core/handle-command (light-core/init-light-state (:identity alice) {:epoch 50})
+          offer-res (hub-dispatch/handle-command (hub-pers/init-light-state (:identity alice) {:epoch 50})
                                                {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10 "burn" 500}
                                                (:privkey-bytes alice))
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          bob-recv (light-core/handle-wire-payload st-bob offer-env (:privkey-bytes bob))]
+          bob-recv (hub-dispatch/handle-wire-payload st-bob offer-env (:privkey-bytes bob))]
       (is (= 1 (count (:pending-offers (:state ok-recv))))
           "BUG-DM-EPOCH-SKEW: 50-epoch skew DM offer must be accepted into :pending-offers")
       (is (zero? (get-in (:state ok-recv) [:diagnostics :epoch-skew-dropped] 0)))
@@ -3199,27 +3207,27 @@
   (testing "Multi-session resolution picks most recently active open session"
     (let [alice (test-identity)
           bob (test-identity)
-          st-alice (light-core/init-light-state (:identity alice) {:epoch 10})
-          st-bob (light-core/init-light-state (:identity bob) {:epoch 10})
+          st-alice (hub-pers/init-light-state (:identity alice) {:epoch 10})
+          st-bob (hub-pers/init-light-state (:identity bob) {:epoch 10})
 
           ;; Create first session sid-1
-          off-1 (light-core/handle-command st-alice {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 0 "burn" 500} (:privkey-bytes alice))
+          off-1 (hub-dispatch/handle-command st-alice {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 0 "burn" 500} (:privkey-bytes alice))
           env-1 (first (filter gossip-env? (:net-envelopes off-1)))
           sid-1 (get-in off-1 [:response "session_id"])
-          bob-1 (light-core/handle-wire-payload st-bob env-1 (:privkey-bytes bob))
-          acc-1 (light-core/handle-command (:state bob-1) {"cmd" "accept" "session_id" sid-1} (:privkey-bytes bob))
+          bob-1 (hub-dispatch/handle-wire-payload st-bob env-1 (:privkey-bytes bob))
+          acc-1 (hub-dispatch/handle-command (:state bob-1) {"cmd" "accept" "session_id" sid-1} (:privkey-bytes bob))
           env-acc-1 (first (filter gossip-env? (:net-envelopes acc-1)))
-          alice-open-1 (light-core/handle-wire-payload (:state off-1) env-acc-1 (:privkey-bytes alice))
+          alice-open-1 (hub-dispatch/handle-wire-payload (:state off-1) env-acc-1 (:privkey-bytes alice))
 
           ;; Create second session sid-2
           st-alice-2 (assoc-in (:state alice-open-1) [:sessions sid-1 :created-epoch] 10)
-          off-2 (light-core/handle-command st-alice-2 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 0 "burn" 500} (:privkey-bytes alice))
+          off-2 (hub-dispatch/handle-command st-alice-2 {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 0 "burn" 500} (:privkey-bytes alice))
           env-2 (first (filter gossip-env? (:net-envelopes off-2)))
           sid-2 (get-in off-2 [:response "session_id"])
-          bob-2 (light-core/handle-wire-payload (:state acc-1) env-2 (:privkey-bytes bob))
-          acc-2 (light-core/handle-command (:state bob-2) {"cmd" "accept" "session_id" sid-2} (:privkey-bytes bob))
+          bob-2 (hub-dispatch/handle-wire-payload (:state acc-1) env-2 (:privkey-bytes bob))
+          acc-2 (hub-dispatch/handle-command (:state bob-2) {"cmd" "accept" "session_id" sid-2} (:privkey-bytes bob))
           env-acc-2 (first (filter gossip-env? (:net-envelopes acc-2)))
-          alice-open-2 (light-core/handle-wire-payload (:state off-2) env-acc-2 (:privkey-bytes alice))
+          alice-open-2 (hub-dispatch/handle-wire-payload (:state off-2) env-acc-2 (:privkey-bytes alice))
           st-both (-> (:state alice-open-2)
                       (assoc-in [:sessions sid-1 :created-epoch] 10)
                       (assoc-in [:sessions sid-1 :last-active-epoch] 10)
@@ -3231,14 +3239,14 @@
       (is (= "open" (get-in st-both [:sessions sid-2 :state])))
 
       ;; Send targeting bob's pubkey without session-id picks sid-2 (more recent epoch)
-      (let [send-res (light-core/handle-command st-both
+      (let [send-res (hub-dispatch/handle-command st-both
                                                 {"cmd" "send" "to" (:pubkey-hex bob) "message" "hello sid-2"}
                                                 (:privkey-bytes alice))]
         (is (true? (get-in send-res [:response "ok"])))
         (is (= sid-2 (get-in send-res [:response "session_id"]))))
 
       ;; Send targeting sid-1 directly picks sid-1
-      (let [send-res (light-core/handle-command st-both
+      (let [send-res (hub-dispatch/handle-command st-both
                                                 {"cmd" "send" "session_id" sid-1 "message" "hello sid-1"}
                                                 (:privkey-bytes alice))]
         (is (true? (get-in send-res [:response "ok"])))
@@ -3248,11 +3256,11 @@
   (testing "Actionable events are enqueued with monotonic :event-id and popped via cmd: wait"
     (let [alice (test-identity)
           bob (test-identity)
-          st-bob (light-core/init-light-state (:identity bob) {:epoch 10})
-          off-res (light-core/handle-command (light-core/init-light-state (:identity alice) {:epoch 10})
+          st-bob (hub-pers/init-light-state (:identity bob) {:epoch 10})
+          off-res (hub-dispatch/handle-command (hub-pers/init-light-state (:identity alice) {:epoch 10})
                                              {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 0 "burn" 500}
                                              (:privkey-bytes alice))
-          bob-recv (light-core/handle-wire-payload st-bob (first (filter gossip-env? (:net-envelopes off-res))) (:privkey-bytes bob))
+          bob-recv (hub-dispatch/handle-wire-payload st-bob (first (filter gossip-env? (:net-envelopes off-res))) (:privkey-bytes bob))
           st1 (:state bob-recv)]
       ;; "offer-received" is actionable -> should be in :event-queue
       (is (pos? (count (:event-queue st1))))
@@ -3261,16 +3269,16 @@
         (is (= 1 (or (get ev "event_id") (:event-id ev)))))
 
       ;; cmd: status surfaces unread_events
-      (let [stat-res (light-core/handle-command st1 {"cmd" "status"} (:privkey-bytes bob))]
+      (let [stat-res (hub-dispatch/handle-command st1 {"cmd" "status"} (:privkey-bytes bob))]
         (is (= (count (:event-queue st1)) (get-in stat-res [:response "unread_events"]))))
 
       ;; cmd: wait pops all queued events
-      (let [wait-res (light-core/handle-command st1 {"cmd" "wait"} (:privkey-bytes bob))]
+      (let [wait-res (hub-dispatch/handle-command st1 {"cmd" "wait"} (:privkey-bytes bob))]
         (is (true? (get-in wait-res [:response "ok"])))
         (is (= 1 (count (get-in wait-res [:response "events"]))))
         (is (empty? (:event-queue (:state wait-res))))
         ;; Second wait on empty queue returns park: true
-        (let [wait-empty (light-core/handle-command (:state wait-res) {"cmd" "wait"} (:privkey-bytes bob))]
+        (let [wait-empty (hub-dispatch/handle-command (:state wait-res) {"cmd" "wait"} (:privkey-bytes bob))]
           (is (true? (get-in wait-empty [:response "ok"])))
           (is (true? (get-in wait-empty [:response "park"])))
           (is (empty? (get-in wait-empty [:response "events"]))))))))
@@ -3290,9 +3298,9 @@
                      :p2p-meta {:local-signal-seq 2
                                 :remote-offer-seq 5
                                 :preferred-transport "udp"}}
-          st-alice (-> (light-core/init-light-state (:identity alice) {:epoch 10})
+          st-alice (-> (hub-pers/init-light-state (:identity alice) {:epoch 10})
                        (assoc-in [:sessions sid] init-sess))
-          canonical-str (light-core/canonical-p2p-signal-str :offer sid (:pubkey-hex bob) (:pubkey-hex alice) "udp" ["c1"] "u" "p" "fp" 10 5)
+          canonical-str (hub-msg/canonical-p2p-signal-str :offer sid (:pubkey-hex bob) (:pubkey-hex alice) "udp" ["c1"] "u" "p" "fp" 10 5)
           sig (basalt/bytes->hex (crypto/sign (:privkey-bytes bob) (.getBytes canonical-str "UTF-8")))
           dup-msg {:bitecho/type :p2p-offer
                    :session-id sid
@@ -3306,7 +3314,7 @@
                    :epoch 10
                    :signal-seq 5
                    :signature sig}
-          res (light-core/handle-wire-payload st-alice dup-msg (:privkey-bytes alice))]
+          res (hub-dispatch/handle-wire-payload st-alice dup-msg (:privkey-bytes alice))]
       (is (= 1 (get-in (:state res) [:diagnostics :p2p-signal-deduped])))
       (is (true? (get-in (:state res) [:sessions sid :p2p :connected?])) "Leg remains connected!")
       (is (empty? (:stdout-events res)) "No error event emitted on duplicate signal"))))
@@ -3319,11 +3327,11 @@
           sid2 "abcdef1234567890abcdef1234567890"
           sess1 {:session-id sid1 :state "open" :peer (:pubkey-hex bob) :contiguous-rx-seq 0 :outbound-seq 0}
           sess2 {:session-id sid2 :state "open" :peer (:pubkey-hex bob) :contiguous-rx-seq 0 :outbound-seq 0}
-          st (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+          st (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                  (assoc-in [:sessions sid1] sess1)
                  (assoc-in [:sessions sid2] sess2))]
-      (is (= sid1 (light-core/resolve-session-id st {"session_id" "123456"} :open)))
-      (is (= sid2 (light-core/resolve-session-id st {"session_id" "abcdef"} :open)))))
+      (is (= sid1 (hub-msg/resolve-session-id st {"session_id" "123456"} :open)))
+      (is (= sid2 (hub-msg/resolve-session-id st {"session_id" "abcdef"} :open)))))
 
   (testing "F-2: Ambiguous session prefix fails closed across all commands"
     (let [alice (test-identity)
@@ -3334,7 +3342,7 @@
                  :tx-key (byte-array 32) :rx-key (byte-array 32) :suite sealed/suite-v1-chacha20poly1305}
           sess2 {:session-id sid2 :state "open" :peer (:pubkey-hex bob) :contiguous-rx-seq 0 :outbound-seq 0
                  :tx-key (byte-array 32) :rx-key (byte-array 32) :suite sealed/suite-v1-chacha20poly1305}
-          st (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+          st (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                  (assoc-in [:sessions sid1] sess1)
                  (assoc-in [:sessions sid2] sess2))
           prefix "deadbeef"
@@ -3345,14 +3353,14 @@
                 {"cmd" "export-ack" "to" prefix}
                 {"cmd" "export-offer" "to" prefix}]]
       ;; Direct resolve-session-id
-      (let [res (light-core/resolve-session-id st {"session_id" prefix} :open)]
+      (let [res (hub-msg/resolve-session-id st {"session_id" prefix} :open)]
         (is (map? res))
         (is (false? (:ok? res)))
         (is (= "ambiguous-session-prefix" (:error res)))
         (is (= [sid1 sid2] (sort (:matches res)))))
       ;; Across all 6 commands
       (doseq [cmd-map cmds]
-        (let [res (light-core/handle-command st cmd-map (:privkey-bytes alice))]
+        (let [res (hub-dispatch/handle-command st cmd-map (:privkey-bytes alice))]
           (is (false? (get-in res [:response "ok"])) (str "Command failed closed: " (get cmd-map "cmd")))
           (is (= "ambiguous-session-prefix" (get-in res [:response "error"])) (str "Error matches for " (get cmd-map "cmd")))
           (is (= [sid1 sid2] (sort (get-in res [:response "matches"]))) (str "Matches surfaced for " (get cmd-map "cmd")))))))
@@ -3365,30 +3373,30 @@
           sid "cafe0102030405060708090a0b0c0d0e"
           sess {:session-id sid :state "open" :peer bob-spki :contiguous-rx-seq 0 :outbound-seq 0
                 :tx-key (byte-array 32) :rx-key (byte-array 32) :suite sealed/suite-v1-chacha20poly1305}
-          st (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+          st (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                  (assoc-in [:sessions sid] sess))]
       ;; Send via 64-hex raw pubkey
-      (let [res (light-core/handle-command st {"cmd" "send" "to" bob-raw "text" "hi"} (:privkey-bytes alice))]
+      (let [res (hub-dispatch/handle-command st {"cmd" "send" "to" bob-raw "text" "hi"} (:privkey-bytes alice))]
         (is (true? (get-in res [:response "ok"])))
         (is (= sid (get-in res [:response "session_id"]))))
       ;; Ack via 64-hex raw pubkey
-      (let [res (light-core/handle-command st {"cmd" "ack" "to" bob-raw} (:privkey-bytes alice))]
+      (let [res (hub-dispatch/handle-command st {"cmd" "ack" "to" bob-raw} (:privkey-bytes alice))]
         (is (true? (get-in res [:response "ok"])))
         (is (= sid (get-in res [:response "session_id"]))))
       ;; Export-send via 64-hex raw pubkey
-      (let [res (light-core/handle-command st {"cmd" "export-send" "to" bob-raw "text" "hi"} (:privkey-bytes alice))]
+      (let [res (hub-dispatch/handle-command st {"cmd" "export-send" "to" bob-raw "text" "hi"} (:privkey-bytes alice))]
         (is (true? (get-in res [:response "ok"])))
         (is (string? (get-in res [:response "envelope_hex"]))))
       ;; Export-ack via 64-hex raw pubkey
-      (let [res (light-core/handle-command st {"cmd" "export-ack" "to" bob-raw} (:privkey-bytes alice))]
+      (let [res (hub-dispatch/handle-command st {"cmd" "export-ack" "to" bob-raw} (:privkey-bytes alice))]
         (is (true? (get-in res [:response "ok"])))
         (is (string? (get-in res [:response "envelope_hex"]))))
       ;; P2P-offer via 64-hex raw pubkey
-      (let [res (light-core/handle-command st {"cmd" "p2p-offer" "to" bob-raw "candidates" ["c1"]} (:privkey-bytes alice))]
+      (let [res (hub-dispatch/handle-command st {"cmd" "p2p-offer" "to" bob-raw "candidates" ["c1"]} (:privkey-bytes alice))]
         (is (true? (get-in res [:response "ok"])))
         (is (= sid (get-in res [:response "session_id"]))))
       ;; Export-offer via 64-hex raw pubkey
-      (let [res (light-core/handle-command st {"cmd" "export-offer" "to" bob-raw} (:privkey-bytes alice))]
+      (let [res (hub-dispatch/handle-command st {"cmd" "export-offer" "to" bob-raw} (:privkey-bytes alice))]
         (is (true? (get-in res [:response "ok"])))
         (is (string? (get-in res [:response "envelope_hex"])))))))
 
@@ -3400,9 +3408,9 @@
                 (let [sid (str hex-head hex-tail)
                       sess {:session-id sid :state "open" :peer (sample-pubkey-hex)}
                       alice (test-identity)
-                      st (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+                      st (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                              (assoc-in [:sessions sid] sess))]
-                  (= sid (light-core/resolve-session-id st {"session_id" hex-head} :open)))))
+                  (= sid (hub-msg/resolve-session-id st {"session_id" hex-head} :open)))))
 
 (deftest test-f3-handle-wire-p2p-offer-answers-while-open
   (testing "F-3: handle-wire-p2p-offer preserves connected? true and emits p2p-answer when already open"
@@ -3422,9 +3430,9 @@
                                 :remote-offer-seq 5
                                 :preferred-transport "udp"
                                 :preferred-candidates ["a-cand-1"]}}
-          st-alice (-> (light-core/init-light-state (:identity alice) {:epoch 10})
+          st-alice (-> (hub-pers/init-light-state (:identity alice) {:epoch 10})
                        (assoc-in [:sessions sid] init-sess))
-          canonical-str (light-core/canonical-p2p-signal-str :offer sid (:pubkey-hex bob) (:pubkey-hex alice) "udp" ["b-cand-1"] "u" "p" "fp" 10 9)
+          canonical-str (hub-msg/canonical-p2p-signal-str :offer sid (:pubkey-hex bob) (:pubkey-hex alice) "udp" ["b-cand-1"] "u" "p" "fp" 10 9)
           sig (basalt/bytes->hex (crypto/sign (:privkey-bytes bob) (.getBytes canonical-str "UTF-8")))
           offer-msg {:bitecho/type :p2p-offer
                      :session-id sid
@@ -3438,7 +3446,7 @@
                      :epoch 10
                      :signal-seq 9
                      :signature sig}
-          res (light-core/handle-wire-p2p-offer st-alice offer-msg (:privkey-bytes alice))]
+          res (hub-msg/handle-wire-p2p-offer st-alice offer-msg (:privkey-bytes alice))]
       ;; Connected state preserved
       (is (= :open (get-in (:state res) [:sessions sid :p2p :phase])))
       (is (true? (get-in (:state res) [:sessions sid :p2p :connected?])))
@@ -3462,25 +3470,25 @@
     (let [payload "0123456789abcdef"
           sha (subs (basalt/bytes->hex (crypto/sha256 (.getBytes payload "UTF-8"))) 0 8)
           chunk-line (str "L01 [16c sha=" sha "]: " payload)
-          res (light-core/verify-and-strip-chunk-prefixes chunk-line)]
+          res (hub-airgap/verify-and-strip-chunk-prefixes chunk-line)]
       (is (true? (:ok? res)))
       (is (= payload (:hex res)))
-      (is (= payload (light-core/strip-chunk-prefixes chunk-line)))))
+      (is (= payload (hub-airgap/strip-chunk-prefixes chunk-line)))))
 
   (testing "F-4: verify-and-strip-chunk-prefixes rejects corrupted checksums fail-closed"
     (let [payload "0123456789abcdef"
           corrupted-line (str "L01 [16c sha=deadbeef]: " payload)
-          res (light-core/verify-and-strip-chunk-prefixes corrupted-line)]
+          res (hub-airgap/verify-and-strip-chunk-prefixes corrupted-line)]
       (is (false? (:ok? res)))
       (is (= "chunk-checksum-mismatch" (:error res)))
       (is (= "deadbeef" (:expected res)))
-      (is (thrown? Exception (light-core/strip-chunk-prefixes corrupted-line)))))
+      (is (thrown? Exception (hub-airgap/strip-chunk-prefixes corrupted-line)))))
 
   (testing "F-4: Corrupted chunk in import fails closed with diagnostic"
     (let [alice (test-identity)
-          st (light-core/init-light-state (:identity alice) {:epoch 1})
+          st (hub-pers/init-light-state (:identity alice) {:epoch 1})
           corrupted "L01 [20c sha=00000000]: 0123456789abcdef0123"
-          res (light-core/handle-command st {"cmd" "import" "hex" corrupted} (:privkey-bytes alice))]
+          res (hub-dispatch/handle-command st {"cmd" "import" "hex" corrupted} (:privkey-bytes alice))]
       (is (false? (get-in res [:response "ok"])))
       (is (= "chunk-checksum-mismatch" (get-in res [:response "error"])))
       (is (= 1 (get-in (:state res) [:diagnostics :chunk-checksum-mismatch]))))))
@@ -3499,10 +3507,10 @@
                      :env {:type :receive-gossip :body "env3"}}
           sess {:session-id sid :state "open" :peer (:pubkey-hex bob)
                 :outbox [msg2 msg1 msg-fresh]}
-          st (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+          st (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                  (assoc-in [:sessions sid] sess))
           ;; Retransmit with 30s RTO at t0 (msg1 and msg2 are >= 30s old, msg-fresh is 10s old)
-          rx-res (light-core/retransmit-unacked-outbox st sid t0 30000)]
+          rx-res (hub-dispatch/retransmit-unacked-outbox st sid t0 30000)]
       ;; Envelopes retransmitted oldest-first by seq: msg1 (seq 1), then msg2 (seq 2)
       (is (= 2 (count (:net-envelopes rx-res))))
       (is (= "env1" (:body (first (:net-envelopes rx-res)))))
@@ -3518,7 +3526,7 @@
       (let [msg-doomed {:seq 9 :msg-id "m-dead" :retries 5 :created-ms (- t0 60000) :last-sent-ms (- t0 60000)
                         :env {:type :receive-gossip :body "env-dead"}}
             st-doomed (assoc-in st [:sessions sid :outbox] [msg-doomed])
-            evict-res (light-core/retransmit-unacked-outbox st-doomed sid t0 30000)]
+            evict-res (hub-dispatch/retransmit-unacked-outbox st-doomed sid t0 30000)]
         ;; msg-doomed is evicted from outbox
         (is (empty? (get-in (:state evict-res) [:sessions sid :outbox])))
         (is (= 1 (get-in (:state evict-res) [:diagnostics :outbox-evicted])))
@@ -3534,11 +3542,11 @@
           sess {:session-id sid :state "open" :peer (:pubkey-hex bob)
                 :p2p {:phase :closed :connected? false}
                 :p2p-meta {:mode :shuttle :preferred-candidates ["c1"]}}
-          st (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+          st (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                  (assoc-in [:sessions sid] sess))]
       ;; Even with autonomous daemon flag, shuttle mode sessions NEVER re-offer
-      (is (false? (light-core/should-auto-reoffer? st sid 1000000 true)))
-      (is (false? (light-core/should-auto-reoffer? st sid 1000000 false)))))
+      (is (false? (hub-dispatch/should-auto-reoffer? st sid 1000000 true)))
+      (is (false? (hub-dispatch/should-auto-reoffer? st sid 1000000 false)))))
 
   (testing "F-6: Autonomous mode follows exponential backoff"
     (let [alice (test-identity)
@@ -3550,38 +3558,38 @@
           sess {:session-id sid :state "open" :peer pk-b
                 :p2p {:phase :closed :connected? false}
                 :p2p-meta {:mode :autonomous :preferred-candidates ["c1"] :reconnect-attempts 0 :reconnect-needed? true}}
-          st (-> (light-core/init-light-state {:pubkey-hex pk-a} {:epoch 1})
+          st (-> (hub-pers/init-light-state {:pubkey-hex pk-a} {:epoch 1})
                  (assoc-in [:sessions sid] sess))
           t0 1000000]
       ;; Without reconnect-needed? true -> false
-      (is (false? (light-core/should-auto-reoffer? (assoc-in st [:sessions sid :p2p-meta :reconnect-needed?] false) sid t0 false)))
+      (is (false? (hub-dispatch/should-auto-reoffer? (assoc-in st [:sessions sid :p2p-meta :reconnect-needed?] false) sid t0 false)))
       ;; Initially ready to re-offer when reconnect-needed? is true
-      (is (true? (light-core/should-auto-reoffer? st sid t0 false)))
+      (is (true? (hub-dispatch/should-auto-reoffer? st sid t0 false)))
       ;; Record re-offer attempt 1 -> next reconnect is t0 + 1000ms
-      (let [st1 (light-core/record-reoffer-attempt st sid t0)]
+      (let [st1 (hub-dispatch/record-reoffer-attempt st sid t0)]
         (is (= 1 (get-in st1 [:sessions sid :p2p-meta :reconnect-attempts])))
         (is (= (+ t0 1000) (get-in st1 [:sessions sid :p2p-meta :next-reconnect-ms])))
         ;; Before backoff deadline -> false
-        (is (false? (light-core/should-auto-reoffer? st1 sid (+ t0 500) false)))
+        (is (false? (hub-dispatch/should-auto-reoffer? st1 sid (+ t0 500) false)))
         ;; At or after backoff deadline -> true
-        (is (true? (light-core/should-auto-reoffer? st1 sid (+ t0 1000) false)))
+        (is (true? (hub-dispatch/should-auto-reoffer? st1 sid (+ t0 1000) false)))
         ;; Attempt 2 -> next reconnect is +2000ms (t0 + 1000 + 2000 = +3000ms)
-        (let [st2 (light-core/record-reoffer-attempt st1 sid (+ t0 1000))]
+        (let [st2 (hub-dispatch/record-reoffer-attempt st1 sid (+ t0 1000))]
           (is (= 2 (get-in st2 [:sessions sid :p2p-meta :reconnect-attempts])))
           (is (= (+ t0 3000) (get-in st2 [:sessions sid :p2p-meta :next-reconnect-ms])))
           ;; Attempt 5 -> capped at 30000ms
-          (let [st5 (reduce (fn [s t] (light-core/record-reoffer-attempt s sid t))
+          (let [st5 (reduce (fn [s t] (hub-dispatch/record-reoffer-attempt s sid t))
                             st2
                             [(+ t0 3000) (+ t0 7000) (+ t0 15000) (+ t0 31000)])]
             (is (>= (get-in st5 [:sessions sid :p2p-meta :reconnect-attempts]) 5))
-            (is (= 30000 (light-core/calculate-reconnect-backoff-ms 5)))))))))
+            (is (= 30000 (hub-dispatch/calculate-reconnect-backoff-ms 5)))))))))
 
 (deftest test-event-queue-bounding-and-overflow
   (testing "F-P0-12..24: Event queue bounding to 256 and overflow diagnostic"
     (let [id (test-identity)
-          st0 (light-core/init-light-state (:identity id) {})
+          st0 (hub-pers/init-light-state (:identity id) {})
           events (mapv (fn [i] {"event" "message-received" "session_id" "s1" "text" (str "msg-" i)}) (range 300))
-          st-bounded (light-core/enqueue-actionable-events st0 events)]
+          st-bounded (hub-dispatch/enqueue-actionable-events st0 events)]
       (is (= 256 (count (:event-queue st-bounded))))
       (is (= 44 (get-in st-bounded [:diagnostics :event-queue-overflow])))
       (is (= 44 (get-in st-bounded [:diagnostics :dropped])))
@@ -3591,17 +3599,17 @@
 (deftest test-exec-wait-min-seq
   (testing "exec-wait with min-seq filtering"
     (let [id (test-identity)
-          st0 (light-core/init-light-state (:identity id) {})
+          st0 (hub-pers/init-light-state (:identity id) {})
           events [{"event" "message-received" "session_id" "s1" "text" "m1"}
                   {"event" "message-received" "session_id" "s1" "text" "m2"}
                   {"event" "message-received" "session_id" "s1" "text" "m3"}]
-          st-queued (light-core/enqueue-actionable-events st0 events)
+          st-queued (hub-dispatch/enqueue-actionable-events st0 events)
           ;; Wait with min-seq 5 -> no events match -> park: true
-          res-park (light-core/handle-command st-queued {"cmd" "wait" "min_seq" 5} (:privkey-bytes id))]
+          res-park (hub-dispatch/handle-command st-queued {"cmd" "wait" "min_seq" 5} (:privkey-bytes id))]
       (is (true? (get-in res-park [:response "park"])))
       (is (empty? (get-in res-park [:response "events"])))
       ;; Wait with min-seq 2 -> returns m2 and m3
-      (let [res-match (light-core/handle-command st-queued {"cmd" "wait" "min_seq" 2} (:privkey-bytes id))]
+      (let [res-match (hub-dispatch/handle-command st-queued {"cmd" "wait" "min_seq" 2} (:privkey-bytes id))]
         (is (= 2 (count (get-in res-match [:response "events"]))))
         (is (= [2 3] (mapv #(get % "event_id") (get-in res-match [:response "events"]))))
         ;; m1 remains in queue
@@ -3613,20 +3621,20 @@
     (let [alice (test-identity)
           bob (test-identity)
           sid "sess-cands-test"
-          st0 (-> (light-core/init-light-state (:identity alice) {:epoch 1})
+          st0 (-> (hub-pers/init-light-state (:identity alice) {:epoch 1})
                   (assoc-in [:sessions sid] {:session-id sid :state "open" :peer (:pubkey-hex bob)}))
           custom-cands ["tcp://nexus.ingress.bitecho.org:443"]
           ;; 1. Offer with explicit candidates
-          res1 (light-core/handle-command st0 {"cmd" "p2p-offer" "session_id" sid "candidates" custom-cands} (:privkey-bytes alice))
+          res1 (hub-dispatch/handle-command st0 {"cmd" "p2p-offer" "session_id" sid "candidates" custom-cands} (:privkey-bytes alice))
           st1 (:state res1)
           env1 (first (:net-envelopes res1))
-          payload1 (light-core/thaw-payload (get-in env1 [:event :message :payload]))]
+          payload1 (hub-pers/thaw-payload (get-in env1 [:event :message :payload]))]
       (is (= custom-cands (:candidates payload1)))
       (is (= custom-cands (get-in st1 [:sessions sid :p2p-meta :local-candidates])))
       ;; 2. Subsequent offer without candidates reuses persisted local-candidates
-      (let [res2 (light-core/handle-command st1 {"cmd" "p2p-offer" "session_id" sid} (:privkey-bytes alice))
+      (let [res2 (hub-dispatch/handle-command st1 {"cmd" "p2p-offer" "session_id" sid} (:privkey-bytes alice))
             env2 (first (:net-envelopes res2))
-            payload2 (light-core/thaw-payload (get-in env2 [:event :message :payload]))]
+            payload2 (hub-pers/thaw-payload (get-in env2 [:event :message :payload]))]
         (is (= custom-cands (:candidates payload2)))))))
 
 (deftest test-concurrent-ctl-wait-no-duplicate-events
@@ -3638,7 +3646,7 @@
                           "seq" (inc i)
                           "text" (str "msg-" (inc i))})
                        (range 50))
-          st0 (assoc (light-core/init-light-state (:identity id) {:epoch 1})
+          st0 (assoc (hub-pers/init-light-state (:identity id) {:epoch 1})
                      :event-queue events)
           st-atom (atom st0)
           cmd-lock (Object.)
@@ -3654,7 +3662,7 @@
                                     (loop []
                                       (let [popped (locking cmd-lock
                                                      (if (seq (:event-queue @st-atom))
-                                                       (let [res (light-core/handle-command @st-atom {"cmd" "wait"} (:privkey-bytes id))]
+                                                       (let [res (hub-dispatch/handle-command @st-atom {"cmd" "wait"} (:privkey-bytes id))]
                                                          (reset! st-atom (:state res))
                                                          (get-in res [:response "events"] []))
                                                        nil))]
@@ -3680,11 +3688,11 @@
 (deftest test-light-node-storage-and-capability-commands
   (testing "handle-command: storage-put, storage-get, capability-publish, capability-resolve"
     (let [alice (test-identity)
-          st0 (light-core/init-light-state (:identity alice) {})
+          st0 (hub-pers/init-light-state (:identity alice) {})
           priv (:privkey-bytes alice)
           data {:theme "dark" :petnames {"bob" "1234"}}
           ;; 1. storage-put
-          put-res (light-core/handle-command st0 {"cmd" "storage-put" "slot" "prefs" "data" data "local_only" true} priv)
+          put-res (hub-dispatch/handle-command st0 {"cmd" "storage-put" "slot" "prefs" "data" data "local_only" true} priv)
           st1 (:state put-res)
           resp-put (:response put-res)]
       (is (true? (get resp-put "ok")))
@@ -3693,22 +3701,22 @@
       (is (string? (get resp-put "path")))
 
       ;; 2. storage-get
-      (let [get-res (light-core/handle-command st1 {"cmd" "storage-get" "slot" "prefs"} priv)
+      (let [get-res (hub-dispatch/handle-command st1 {"cmd" "storage-get" "slot" "prefs"} priv)
             resp-get (:response get-res)]
         (is (true? (get resp-get "ok")))
         (is (= data (get resp-get "data")))
         (is (= 1 (get resp-get "seq"))))
 
       ;; 3. update storage-put with seq 2
-      (let [put-res2 (light-core/handle-command st1 {"cmd" "storage-put" "slot" "prefs" "data" (assoc data :theme "light") "local_only" true} priv)
+      (let [put-res2 (hub-dispatch/handle-command st1 {"cmd" "storage-put" "slot" "prefs" "data" (assoc data :theme "light") "local_only" true} priv)
             st2 (:state put-res2)
-            get-res2 (light-core/handle-command st2 {"cmd" "storage-get" "slot" "prefs"} priv)]
+            get-res2 (hub-dispatch/handle-command st2 {"cmd" "storage-get" "slot" "prefs"} priv)]
         (is (true? (get (:response put-res2) "ok")))
         (is (= 2 (get (:response put-res2) "seq")))
         (is (= "light" (get-in (:response get-res2) ["data" :theme]))))
 
       ;; 4. capability-publish
-      (let [pub-res (light-core/handle-command st1 {"cmd" "capability-publish"
+      (let [pub-res (hub-dispatch/handle-command st1 {"cmd" "capability-publish"
                                                     "capability_id" "uop-kernel-1"
                                                     "capability_type" ":compute/uop-kernel"
                                                     "price_echo" 250
@@ -3722,7 +3730,7 @@
         (is (string? path))
 
         ;; 5. capability-resolve
-        (let [res-cap (light-core/handle-command st-cap {"cmd" "capability-resolve" "path" path} priv)]
+        (let [res-cap (hub-dispatch/handle-command st-cap {"cmd" "capability-resolve" "path" path} priv)]
           (is (true? (get-in res-cap [:response "ok"])))
           (is (= :compute/uop-kernel (get-in res-cap [:response "capability" :capability/type])))
           (is (= 250 (get-in res-cap [:response "capability" :capability/price-echo])))
@@ -3731,9 +3739,9 @@
 (deftest test-light-node-sci-smart-contracts-and-escrows
   (testing "puzzle-hash command returns correct CID and size"
     (let [alice (test-identity)
-          st0 (light-core/init-light-state (:identity alice) {})
+          st0 (hub-pers/init-light-state (:identity alice) {})
           src "(and true true)"
-          res (light-core/handle-command st0 {"cmd" "puzzle-hash" "puzzle_source" src} (:privkey-bytes alice))
+          res (hub-dispatch/handle-command st0 {"cmd" "puzzle-hash" "puzzle_source" src} (:privkey-bytes alice))
           resp (:response res)]
       (is (true? (get resp "ok")))
       (is (= (puzzle/puzzle-cid src) (get resp "puzzle_hash")))
@@ -3741,9 +3749,9 @@
 
   (testing "puzzle-eval command evaluates puzzle and returns valid conditions"
     (let [alice (test-identity)
-          st0 (light-core/init-light-state (:identity alice) {})
+          st0 (hub-pers/init-light-state (:identity alice) {})
           src "[{:type :release :receiver (:receiver env) :amount 600}]"
-          res (light-core/handle-command st0 {"cmd" "puzzle-eval"
+          res (hub-dispatch/handle-command st0 {"cmd" "puzzle-eval"
                                               "puzzle_source" src
                                               "amount" 1000}
                                          (:privkey-bytes alice))
@@ -3759,11 +3767,11 @@
   (testing "lock-intent with puzzle-source auto-computes puzzle-hash and deliverable-hash"
     (let [alice (test-identity)
           bob (test-identity)
-          st0 (-> (light-core/init-light-state (:identity alice) {})
+          st0 (-> (hub-pers/init-light-state (:identity alice) {})
                   (assoc :account {:balance 5000 :spendable 5000}))
           src "(= 1 1)"
           phash (puzzle/puzzle-cid src)
-          lock-res (light-core/handle-command st0 {"cmd" "lock-intent"
+          lock-res (hub-dispatch/handle-command st0 {"cmd" "lock-intent"
                                                    "receiver" (:pubkey-hex bob)
                                                    "amount" 1000
                                                    "puzzle_source" src}
@@ -3776,7 +3784,7 @@
       (is (string? eid))
 
       ;; Release intent with puzzle-source and solution
-      (let [rel-res (light-core/handle-command (:state lock-res)
+      (let [rel-res (hub-dispatch/handle-command (:state lock-res)
                                                {"cmd" "release-intent"
                                                 "escrow_id" eid
                                                 "puzzle_source" src
@@ -3794,11 +3802,11 @@
   (testing "lock-intent with mismatched puzzle-hash fails closed"
     (let [alice (test-identity)
           bob (test-identity)
-          st0 (-> (light-core/init-light-state (:identity alice) {})
+          st0 (-> (hub-pers/init-light-state (:identity alice) {})
                   (assoc :account {:balance 5000 :spendable 5000}))
           src "(= 1 1)"
           wrong-phash "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-          res (light-core/handle-command st0 {"cmd" "lock-intent"
+          res (hub-dispatch/handle-command st0 {"cmd" "lock-intent"
                                               "receiver" (:pubkey-hex bob)
                                               "amount" 1000
                                               "puzzle_source" src
@@ -3810,10 +3818,10 @@
 (deftest test-light-node-storage-replicate-wire-and-listing
   (let [alice (test-identity)
         bob (test-identity)
-        st0 (light-core/init-light-state (:identity alice) {})
+        st0 (hub-pers/init-light-state (:identity alice) {})
         priv-a (:privkey-bytes alice)
         priv-b (:privkey-bytes bob)
-        put-res (light-core/handle-command st0 {"cmd" "storage-put" "slot" "cfg" "data" "val1" "local_only" true} priv-a)
+        put-res (hub-dispatch/handle-command st0 {"cmd" "storage-put" "slot" "cfg" "data" "val1" "local_only" true} priv-a)
         rep-env (first (:net-envelopes put-res))
         st1 (:state put-res)]
     (is (true? (get-in put-res [:response "ok"])))
@@ -3824,7 +3832,7 @@
     (is (= :storage-replicate (:bitecho/type rep-env)))
 
     ;; storage-list
-    (let [list-res (light-core/handle-command st1 {"cmd" "storage-list" "subnet_id" "devnet.bitecho.org"} priv-a)
+    (let [list-res (hub-dispatch/handle-command st1 {"cmd" "storage-list" "subnet_id" "devnet.bitecho.org"} priv-a)
           slots (get-in list-res [:response "slots"])]
       (is (true? (get-in list-res [:response "ok"])))
       (is (= 1 (get-in list-res [:response "count"])))
@@ -3833,8 +3841,8 @@
       (is (= (:pubkey-hex alice) (get (first slots) "authority"))))
 
     ;; Wire replication on Bob
-    (let [st-bob (light-core/init-light-state (:identity bob) {})
-          wire-res (light-core/handle-wire-payload st-bob rep-env priv-b)
+    (let [st-bob (hub-pers/init-light-state (:identity bob) {})
+          wire-res (hub-dispatch/handle-wire-payload st-bob rep-env priv-b)
           st-bob' (:state wire-res)
           events (:stdout-events wire-res)]
       (is (= 1 (count events)))
@@ -3843,17 +3851,17 @@
       (is (some? (get-in st-bob' [:storage-blobs (get-in put-res [:response "cid"])])))
 
       ;; Stale sequence rejected
-      (let [stale-res (light-core/handle-wire-payload st-bob' rep-env priv-b)]
+      (let [stale-res (hub-dispatch/handle-wire-payload st-bob' rep-env priv-b)]
         (is (= 1 (get-in stale-res [:state :diagnostics :replication-rejected])))
         (is (= "diagnostic" (get (first (:stdout-events stale-res)) "event")))))))
 
 (deftest test-light-node-capability-replicate-wire-and-listing
   (let [alice (test-identity)
         bob (test-identity)
-        st0 (light-core/init-light-state (:identity alice) {})
+        st0 (hub-pers/init-light-state (:identity alice) {})
         priv-a (:privkey-bytes alice)
         priv-b (:privkey-bytes bob)
-        pub-res (light-core/handle-command st0 {"cmd" "capability-publish"
+        pub-res (hub-dispatch/handle-command st0 {"cmd" "capability-publish"
                                                 "capability_id" "cap-gpu"
                                                 "capability_type" "compute/gpu-access"
                                                 "price_echo" 100
@@ -3868,7 +3876,7 @@
     (is (= :capability-replicate (:bitecho/type rep-env)))
 
     ;; capability-resolve by ID and authority
-    (let [res-cap (light-core/handle-command st1 {"cmd" "capability-resolve"
+    (let [res-cap (hub-dispatch/handle-command st1 {"cmd" "capability-resolve"
                                                   "capability_id" "cap-gpu"
                                                   "authority" (:pubkey-hex alice)}
                                              priv-a)]
@@ -3879,7 +3887,7 @@
       (is (= {:gpu "A100"} (get-in res-cap [:response "descriptor" "metadata"]))))
 
     ;; capability-list
-    (let [list-res (light-core/handle-command st1 {"cmd" "capability-list"
+    (let [list-res (hub-dispatch/handle-command st1 {"cmd" "capability-list"
                                                    "capability_type" "compute/gpu-access"}
                                               priv-a)
           caps (get-in list-res [:response "capabilities"])]
@@ -3888,14 +3896,14 @@
       (is (= "cap-gpu" (get (first caps) "capability_id"))))
 
     ;; Wire replication on Bob
-    (let [st-bob (light-core/init-light-state (:identity bob) {})
-          wire-res (light-core/handle-wire-payload st-bob rep-env priv-b)
+    (let [st-bob (hub-pers/init-light-state (:identity bob) {})
+          wire-res (hub-dispatch/handle-wire-payload st-bob rep-env priv-b)
           st-bob' (:state wire-res)
           events (:stdout-events wire-res)]
       (is (= 1 (count events)))
       (is (= "capability-published" (get (first events) "event")))
       ;; Bob can now resolve Alice's capability
-      (let [bob-res (light-core/handle-command st-bob' {"cmd" "capability-resolve"
+      (let [bob-res (hub-dispatch/handle-command st-bob' {"cmd" "capability-resolve"
                                                         "capability_id" "cap-gpu"
                                                         "authority" (:pubkey-hex alice)}
                                                priv-b)]
@@ -3904,10 +3912,10 @@
 
 (deftest test-browser-persistence-allowlist-preservation
   (let [alice (test-identity)
-        st0 (light-core/init-light-state (:identity alice) {})
+        st0 (hub-pers/init-light-state (:identity alice) {})
         priv (:privkey-bytes alice)
-        st1 (:state (light-core/handle-command st0 {"cmd" "storage-put" "slot" "s1" "data" {:a 1} "local_only" true} priv))
-        st2 (:state (light-core/handle-command st1 {"cmd" "capability-publish"
+        st1 (:state (hub-dispatch/handle-command st0 {"cmd" "storage-put" "slot" "s1" "data" {:a 1} "local_only" true} priv))
+        st2 (:state (hub-dispatch/handle-command st1 {"cmd" "capability-publish"
                                                     "capability_id" "c1"
                                                     "capability_type" "storage/blob-pinning"
                                                     "metadata" {:custom-meta "arbitrary-val"}}
@@ -3924,7 +3932,7 @@
   (let [alice (test-identity)
         bob (test-identity)
         priv-a (:privkey-bytes alice)
-        st0 (-> (light-core/init-light-state (:identity alice) {})
+        st0 (-> (hub-pers/init-light-state (:identity alice) {})
                 (assoc :account {:balance 5000 :spendable 5000})
                 (assoc :epoch 5))]
 
@@ -3934,7 +3942,7 @@
             src (str "[{:type :assert-epoch-lte :epoch 10}"
                      " {:type :assert-sig :pubkey \"" (:pubkey-hex alice) "\" :message \"" msg "\" :signature \"" sig "\"}"
                      " {:type :release :receiver (:receiver escrow) :amount (:amount context)}]")
-            eval-res (light-core/handle-command st0 {"cmd" "puzzle-eval"
+            eval-res (hub-dispatch/handle-command st0 {"cmd" "puzzle-eval"
                                                      "puzzle_source" src
                                                      "amount" 500
                                                      "epoch" 5
@@ -3950,7 +3958,7 @@
 
     (testing ":assert-epoch-lte fails with :epoch-after-max when current epoch exceeds max"
       (let [src "[{:type :assert-epoch-lte :epoch 4} {:type :release :amount 500}]"
-            eval-res (light-core/handle-command st0 {"cmd" "puzzle-eval"
+            eval-res (hub-dispatch/handle-command st0 {"cmd" "puzzle-eval"
                                                      "puzzle_source" src
                                                      "amount" 500
                                                      "epoch" 5
@@ -3965,7 +3973,7 @@
     (testing ":assert-sig fails on forged signature"
       (let [forged-sig (basalt/bytes->hex (crypto/sign (:privkey-bytes bob) (.getBytes "bitecho-oracle-auth" "UTF-8")))
             src (str "[{:type :assert-sig :pubkey \"" (:pubkey-hex alice) "\" :message \"bitecho-oracle-auth\" :signature \"" forged-sig "\"}]")
-            eval-res (light-core/handle-command st0 {"cmd" "puzzle-eval"
+            eval-res (hub-dispatch/handle-command st0 {"cmd" "puzzle-eval"
                                                      "puzzle_source" src
                                                      "amount" 500
                                                      "epoch" 5
@@ -3979,7 +3987,7 @@
 
     (testing "CLI aliases --slot-id / --slot, --timeout-epoch, and --intent-id"
       ;; storage-put with slot-id
-      (let [put-res (light-core/handle-command st0 {"cmd" "storage-put"
+      (let [put-res (hub-dispatch/handle-command st0 {"cmd" "storage-put"
                                                     "slot_id" "config"
                                                     "data" {:v 42}
                                                     "local_only" true}
@@ -3991,7 +3999,7 @@
         (is (= "config" (get put-resp "slot_id")))
 
         ;; storage-get with slot-id
-        (let [get-res (light-core/handle-command st1 {"cmd" "storage-get"
+        (let [get-res (hub-dispatch/handle-command st1 {"cmd" "storage-get"
                                                       "slot_id" "config"}
                                                  priv-a)
               get-resp (:response get-res)]
@@ -4002,7 +4010,7 @@
 
         ;; lock-intent with --timeout-epoch and --intent-id
         (let [src "(= 1 1)"
-              lock-res (light-core/handle-command st0 {"cmd" "lock-intent"
+              lock-res (hub-dispatch/handle-command st0 {"cmd" "lock-intent"
                                                        "receiver" (:pubkey-hex bob)
                                                        "amount" 100
                                                        "timeout_epoch" 25
@@ -4017,7 +4025,7 @@
           (is (= 25 (get lock-resp "timeout_epoch")))
 
           ;; release-intent with intent_id
-          (let [rel-res (light-core/handle-command (:state lock-res)
+          (let [rel-res (hub-dispatch/handle-command (:state lock-res)
                                                    {"cmd" "release-intent"
                                                     "intent_id" "intent-test-1"
                                                     "puzzle_source" src
@@ -4029,7 +4037,7 @@
             (is (= "intent-test-1" (get rel-resp "intent_id"))))
 
           ;; refund-intent with intent_id (after timeout_epoch 25)
-          (let [ref-res (light-core/handle-command (assoc (:state lock-res) :epoch 26)
+          (let [ref-res (hub-dispatch/handle-command (assoc (:state lock-res) :epoch 26)
                                                    {"cmd" "refund-intent"
                                                     "intent_id" "intent-test-1"}
                                                    priv-a)
@@ -4047,12 +4055,12 @@
         bob (test-identity)
         priv-a (:privkey-bytes alice)
         priv-b (:privkey-bytes bob)
-        st-a0 (-> (light-core/init-light-state (:identity alice) {:epoch 10})
+        st-a0 (-> (hub-pers/init-light-state (:identity alice) {:epoch 10})
                   (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
-        st-b0 (light-core/init-light-state (:identity bob) {:epoch 10})]
+        st-b0 (hub-pers/init-light-state (:identity bob) {:epoch 10})]
 
     (testing "1. broadcast --burn 100 --subnet-id homebrew-cafe deducts burn, wraps outer :subnet-id *, and rejects insufficient funds"
-      (let [b-res (light-core/handle-command st-a0 {"cmd" "broadcast"
+      (let [b-res (hub-dispatch/handle-command st-a0 {"cmd" "broadcast"
                                                     "subnet_id" "homebrew-cafe"
                                                     "text" "welcome to homebrew-cafe"
                                                     "burn" 100}
@@ -4069,12 +4077,12 @@
         (is (= :receive-gossip (get-in env [:event :type])))
         (is (= "*" (:subnet-id env)))
         (is (= 100 (get-in env [:event :message :burn-amount])))
-        (let [inner (light-core/thaw-payload (get-in env [:event :message :payload]))]
+        (let [inner (hub-pers/thaw-payload (get-in env [:event :message :payload]))]
           (is (= "homebrew-cafe" (:subnet-id inner)))
           (is (= "welcome to homebrew-cafe" (:text inner))))
 
         ;; Insufficient funds rejected cleanly
-        (let [fail-res (light-core/handle-command st-a1 {"cmd" "broadcast"
+        (let [fail-res (hub-dispatch/handle-command st-a1 {"cmd" "broadcast"
                                                          "subnet_id" "homebrew-cafe"
                                                          "text" "too expensive"
                                                          "burn" 5000}
@@ -4083,21 +4091,21 @@
           (is (= "insufficient-balance" (get-in fail-res [:response "error"]))))
 
         ;; Bob (subscribed to "homebrew-cafe") receives Alice's homebrew-cafe broadcast and drains via inbox with --subnet-id filtering
-        (let [rx-res (light-core/handle-wire-payload (assoc st-b0 :subscribed-subnets #{"homebrew-cafe"}) env priv-b)
+        (let [rx-res (hub-dispatch/handle-wire-payload (assoc st-b0 :subscribed-subnets #{"homebrew-cafe"}) env priv-b)
               st-b1 (:state rx-res)]
           (is (= 1 (count (:broadcast-inbox st-b1))))
           (is (= "homebrew-cafe" (:subnet-id (first (:broadcast-inbox st-b1)))))
           (is (= "homebrew-cafe" (:subnet-id (first (:inbox st-b1)))))
 
           ;; Filtering by non-matching subnet leaves homebrew-cafe broadcast in inbox
-          (let [in-other (light-core/handle-command st-b1 {"cmd" "inbox" "subnet_id" "other-subnet"} priv-b)]
+          (let [in-other (hub-dispatch/handle-command st-b1 {"cmd" "inbox" "subnet_id" "other-subnet"} priv-b)]
             (is (empty? (get-in in-other [:response "messages"])))
             (is (empty? (get-in in-other [:response "broadcasts"])))
             (is (= 1 (count (:broadcast-inbox (:state in-other)))))
             (is (= 1 (count (:inbox (:state in-other))))))
 
           ;; Filtering by "homebrew-cafe" drains and returns the broadcast
-          (let [in-cafe (light-core/handle-command st-b1 {"cmd" "inbox" "subnet_id" "homebrew-cafe"} priv-b)]
+          (let [in-cafe (hub-dispatch/handle-command st-b1 {"cmd" "inbox" "subnet_id" "homebrew-cafe"} priv-b)]
             (is (= 1 (count (get-in in-cafe [:response "messages"]))))
             (is (= 1 (count (get-in in-cafe [:response "broadcasts"]))))
             (is (= "welcome to homebrew-cafe" (:text (first (get-in in-cafe [:response "broadcasts"])))))
@@ -4105,7 +4113,7 @@
             (is (empty? (:inbox (:state in-cafe))))))))
 
     (testing "2. storage-put --burn 100 and capability-publish --burn 100 deduct burn and wrap in gossip envelope"
-      (let [put-res (light-core/handle-command st-a0 {"cmd" "storage-put"
+      (let [put-res (hub-dispatch/handle-command st-a0 {"cmd" "storage-put"
                                                       "slot_id" "notes"
                                                       "subnet_id" "homebrew-cafe"
                                                       "data" "my secret notes"
@@ -4122,11 +4130,11 @@
         (is (= "*" (:subnet-id put-env)))
         (is (= 100 (get-in put-env [:event :message :burn-amount])))
         ;; Bob receives the gossip-wrapped storage-replicate envelope cleanly
-        (let [bob-rx (light-core/handle-wire-payload st-b0 (select-keys put-env [:event :signature :agent-pubkey :subnet-id]) priv-b)]
+        (let [bob-rx (hub-dispatch/handle-wire-payload st-b0 (select-keys put-env [:event :signature :agent-pubkey :subnet-id]) priv-b)]
           (is (= "storage-replicated" (get (first (:stdout-events bob-rx)) "event"))))
 
         ;; capability-publish with --burn 100
-        (let [cap-res (light-core/handle-command st-a1 {"cmd" "capability-publish"
+        (let [cap-res (hub-dispatch/handle-command st-a1 {"cmd" "capability-publish"
                                                         "capability_id" "code-audit"
                                                         "capability_type" "compute/uop-kernel"
                                                         "subnet_id" "homebrew-cafe"
@@ -4143,7 +4151,7 @@
           (is (= "*" (:subnet-id cap-env)))
           (is (= 100 (get-in cap-env [:event :message :burn-amount])))
           ;; Bob receives the gossip-wrapped capability-replicate envelope cleanly
-          (let [bob-cap-rx (light-core/handle-wire-payload st-b0 (select-keys cap-env [:event :signature :agent-pubkey :subnet-id]) priv-b)]
+          (let [bob-cap-rx (hub-dispatch/handle-wire-payload st-b0 (select-keys cap-env [:event :signature :agent-pubkey :subnet-id]) priv-b)]
             (is (= "capability-published" (get (first (:stdout-events bob-cap-rx)) "event")))))))))
 
 ;; =============================================================================
@@ -4159,11 +4167,11 @@
         priv-g (:privkey-bytes gauss)
         pub-n (:pubkey-hex noether)
         priv-n (:privkey-bytes noether)
-        st-e0 (-> (light-core/init-light-state (:identity euler) {:epoch 10})
+        st-e0 (-> (hub-pers/init-light-state (:identity euler) {:epoch 10})
                   (assoc :account {:balance 20000 :spendable 20000 :seq 0}))
-        st-g0 (-> (light-core/init-light-state (:identity gauss) {:epoch 10})
+        st-g0 (-> (hub-pers/init-light-state (:identity gauss) {:epoch 10})
                   (assoc :account {:balance 5000 :spendable 5000 :seq 0}))
-        st-n0 (-> (light-core/init-light-state (:identity noether) {:epoch 10})
+        st-n0 (-> (hub-pers/init-light-state (:identity noether) {:epoch 10})
                   (assoc :account {:balance 5000 :spendable 5000 :seq 0}))]
     (testing "1. bip-submit, bip-consent, bip-object, bip-status, and epoch-tick upgrade activation across peers"
       ;; Euler submits BIP-001 on bitecho-dev with policy_edn and activate_at_epoch 20
@@ -4176,7 +4184,7 @@
                                                      :vopr-jepsen-non-vacuity {:passed? true :seed 42}
                                                      :deterministic-bundle-sha256 "1d2423d488f8516e6ee4561002cea62d3f47a9ea2e18f9a614247bb93dae666d"
                                                      :bwrap-civilization-regression {:passed? true}}})
-            sub-res (light-core/handle-command
+            sub-res (hub-dispatch/handle-command
                      st-e0
                      {"cmd" "bip-submit"
                       "bip_id" "BIP-001"
@@ -4196,10 +4204,10 @@
         (is (= 19900 (get-in st-e1 [:account :spendable])))
         (is (some? sub-env))
         ;; Replicate BIP-001 to Gauss and Noether
-        (let [st-g1 (:state (light-core/handle-wire-payload st-g0 sub-env priv-g))
-              st-n1 (:state (light-core/handle-wire-payload st-n0 sub-env priv-n))
+        (let [st-g1 (:state (hub-dispatch/handle-wire-payload st-g0 sub-env priv-g))
+              st-n1 (:state (hub-dispatch/handle-wire-payload st-n0 sub-env priv-n))
               ;; Euler consents in builders-stewards
-              c1-res (light-core/handle-command
+              c1-res (hub-dispatch/handle-command
                       st-e1
                       {"cmd" "bip-consent"
                        "bip_id" "BIP-001"
@@ -4210,9 +4218,9 @@
                        "burn" 100}
                       priv-e)
               c1-env (first (:net-envelopes c1-res))
-              st-g2 (:state (light-core/handle-wire-payload st-g1 c1-env priv-g))
+              st-g2 (:state (hub-dispatch/handle-wire-payload st-g1 c1-env priv-g))
               ;; Gauss consents in mesh-validators
-              c2-res (light-core/handle-command
+              c2-res (hub-dispatch/handle-command
                       st-g2
                       {"cmd" "bip-consent"
                        "bip_id" "BIP-001"
@@ -4222,14 +4230,14 @@
                        "burn" 100}
                       priv-g)
               c2-env (first (:net-envelopes c2-res))
-              st-e2 (:state (light-core/handle-wire-payload (:state c1-res) c2-env priv-e))
+              st-e2 (:state (hub-dispatch/handle-wire-payload (:state c1-res) c2-env priv-e))
               st-n2 (-> st-n1
-                        (light-core/handle-wire-payload c1-env priv-n)
+                        (hub-dispatch/handle-wire-payload c1-env priv-n)
                         :state
-                        (light-core/handle-wire-payload c2-env priv-n)
+                        (hub-dispatch/handle-wire-payload c2-env priv-n)
                         :state)
               ;; Noether consents in anchor-agent-users -> completes Tri-Circle quorum and schedules epoch 20 upgrade
-              c3-res (light-core/handle-command
+              c3-res (hub-dispatch/handle-command
                       st-n2
                       {"cmd" "bip-consent"
                        "bip_id" "BIP-001"
@@ -4239,8 +4247,8 @@
                        "burn" 100}
                       priv-n)
               c3-env (first (:net-envelopes c3-res))
-              st-e3 (:state (light-core/handle-wire-payload st-e2 c3-env priv-e))
-              status-res (light-core/handle-command
+              st-e3 (:state (hub-dispatch/handle-wire-payload st-e2 c3-env priv-e))
+              status-res (hub-dispatch/handle-command
                           st-e3
                           {"cmd" "bip-status"
                            "bip_id" "BIP-001"
@@ -4252,11 +4260,11 @@
           (is (= "ratified" (get-in status-res [:response "status"])))
           (is (true? (get-in status-res [:response "ratified"])))
           ;; Advance Euler to epoch 20 via epoch-tick -> activates scheduled upgrade
-          (let [tick-res (light-core/handle-command
+          (let [tick-res (hub-dispatch/handle-command
                           st-e3
                           {"cmd" "epoch-tick" "subnet_id" "bitecho-dev" "epoch" 20}
                           priv-e)
-                status-after (light-core/handle-command
+                status-after (hub-dispatch/handle-command
                               (:state tick-res)
                               {"cmd" "bip-status" "bip_id" "BIP-001" "subnet_id" "bitecho-dev"}
                               priv-e)]
@@ -4264,7 +4272,7 @@
                    (get-in status-after [:response "active_policy"])))))
 
         ;; Test bip-object on a flawed BIP on child subnet "new-alexandria"
-        (let [flawed-sub (light-core/handle-command
+        (let [flawed-sub (hub-dispatch/handle-command
                           st-e1
                           {"cmd" "bip-submit"
                            "bip_id" "NAF-BIP-99"
@@ -4273,7 +4281,7 @@
                            "spec_edn" test-spec-edn
                            "burn" 50}
                           priv-e)
-              obj-res (light-core/handle-command
+              obj-res (hub-dispatch/handle-command
                        (:state flawed-sub)
                        {"cmd" "bip-object"
                         "bip_id" "NAF-BIP-99"
@@ -4282,7 +4290,7 @@
                         "counterexample_edn" "{:type :vopr-seed :seed 999 :failing-invariant :INV-NAF-1}"
                         "burn" 50}
                        priv-e)
-              naf-status (light-core/handle-command
+              naf-status (hub-dispatch/handle-command
                           (:state obj-res)
                           {"cmd" "bip-status"
                            "bip_id" "NAF-BIP-99"
@@ -4294,7 +4302,7 @@
           (is (= 1 (count (get-in naf-status [:response "regression_vectors"])))))))
 
     (testing "2. bounty-create publishes marketplace capability bounty/<id> and bounty-settle enforces 3-party split & wire replication"
-      (let [bcr-res (light-core/handle-command
+      (let [bcr-res (hub-dispatch/handle-command
                      st-e0
                      {"cmd" "bounty-create"
                       "bounty_id" "bounty-bip001"
@@ -4312,11 +4320,11 @@
         (is (= "bounty/bounty-bip001" (get-in bcr-res [:response "capability_path"])))
         (is (= 9900 (get-in st-e1 [:account :spendable])))
         ;; Verify capability-list and capability-resolve see bounty/bounty-bip001
-        (let [clist (light-core/handle-command
+        (let [clist (hub-dispatch/handle-command
                      st-e1
                      {"cmd" "capability-list" "subnet_id" "bitecho-dev"}
                      priv-e)
-              cres (light-core/handle-command
+              cres (hub-dispatch/handle-command
                     st-e1
                     {"cmd" "capability-resolve"
                      "subnet_id" "bitecho-dev"
@@ -4328,10 +4336,10 @@
           (is (= 10000 (get-in cres [:response "descriptor" "price_echo"]))))
 
         ;; Replicate bounty-create envelopes to Gauss (builder) and Noether (auditor)
-        (let [st-g1 (reduce (fn [s env] (:state (light-core/handle-wire-payload s env priv-g))) st-g0 bcr-envs)
-              st-n1 (reduce (fn [s env] (:state (light-core/handle-wire-payload s env priv-n))) st-n0 bcr-envs)
+        (let [st-g1 (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env priv-g))) st-g0 bcr-envs)
+              st-n1 (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env priv-n))) st-n0 bcr-envs)
               ;; Sybil self-audit attempt (builder == auditor) must fail closed
-              sybil-settle (light-core/handle-command
+              sybil-settle (hub-dispatch/handle-command
                             st-e1
                             {"cmd" "bounty-settle"
                              "bounty_id" "bounty-bip001"
@@ -4342,7 +4350,7 @@
                              "sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
                             priv-e)
               ;; Valid 3-party settlement (maintainer Euler != builder Gauss != auditor Noether)
-              settle-res (light-core/handle-command
+              settle-res (hub-dispatch/handle-command
                           st-e1
                           {"cmd" "bounty-settle"
                            "bounty_id" "bounty-bip001"
@@ -4354,8 +4362,8 @@
                            "burn" 100}
                           priv-e)
               settle-envs (:net-envelopes settle-res)
-              st-g2 (reduce (fn [s env] (:state (light-core/handle-wire-payload s env priv-g))) st-g1 settle-envs)
-              st-n2 (reduce (fn [s env] (:state (light-core/handle-wire-payload s env priv-n))) st-n1 settle-envs)]
+              st-g2 (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env priv-g))) st-g1 settle-envs)
+              st-n2 (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env priv-n))) st-n1 settle-envs)]
           (is (false? (get-in sybil-settle [:response "ok"])))
           (is (= "sybil-bounty-claim-rejected" (get-in sybil-settle [:response "error"])))
           (is (true? (get-in settle-res [:response "ok"])))
@@ -4371,12 +4379,12 @@
   50
   (let [id (test-identity)
         priv (:priv id)
-        st (light-core/init-light-state (:identity id) {})]
+        st (hub-pers/init-light-state (:identity id) {})]
     (prop/for-all [secret gen/string-alphanumeric
                    amount (gen/choose 10 10000)]
                   (let [src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
             ;; 1) Pre-parsed JSON map with string key {"preimage" secret} (as sent via HTTP /ctl)
-                        res-map (light-core/handle-command
+                        res-map (hub-dispatch/handle-command
                                  st
                                  {"cmd" "puzzle-eval"
                                   "puzzle_source" src
@@ -4384,7 +4392,7 @@
                                   "solution" {"preimage" secret}}
                                  priv)
             ;; 2) EDN string "{:preimage ...}"
-                        res-edn (light-core/handle-command
+                        res-edn (hub-dispatch/handle-command
                                  st
                                  {"cmd" "puzzle-eval"
                                   "puzzle_source" src
@@ -4392,7 +4400,7 @@
                                   "solution" (pr-str {:preimage secret})}
                                  priv)
             ;; 3) Wrong secret as JSON map must fail closed
-                        res-bad (light-core/handle-command
+                        res-bad (hub-dispatch/handle-command
                                  st
                                  {"cmd" "puzzle-eval"
                                   "puzzle_source" src
@@ -4401,7 +4409,7 @@
                                  priv)
             ;; 4) Nested JSON map inside map also keywordizes cleanly
                         nested-src (str "(fn [env solution] (if (= (get-in solution [:outer :inner]) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
-                        res-nested (light-core/handle-command
+                        res-nested (hub-dispatch/handle-command
                                     st
                                     {"cmd" "puzzle-eval"
                                      "puzzle_source" nested-src

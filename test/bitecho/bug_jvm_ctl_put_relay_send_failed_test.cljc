@@ -10,8 +10,9 @@
       masking as `send-failed` and keeps daemon connection `:open` / `:connected? true`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -66,20 +67,20 @@
                  tr-err gen-transport-error-str
                  retry-ms (gen/choose 0 60000)
                  non-2xx-err-status (gen/elements [400 401 403 404 408 409 422 429 500 502 503 504])]
-                (let [ok-r (light-core/classify-relay-send-result {"ok" true "status" 200})
-                      sem-by-err (light-core/classify-relay-send-result {"ok" false "error" sem-err})
-                      sem-by-4xx (light-core/classify-relay-send-result {"ok" false "error" custom-err "status" st-4xx})
-                      tr-r (light-core/classify-relay-send-result (cond-> {"ok" false "error" tr-err}
+                (let [ok-r (hub-storage/classify-relay-send-result {"ok" true "status" 200})
+                      sem-by-err (hub-storage/classify-relay-send-result {"ok" false "error" sem-err})
+                      sem-by-4xx (hub-storage/classify-relay-send-result {"ok" false "error" custom-err "status" st-4xx})
+                      tr-r (hub-storage/classify-relay-send-result (cond-> {"ok" false "error" tr-err}
                                                                     st-tr (assoc "status" st-tr)))
-                      r-429 (light-core/classify-relay-send-result {"ok" false
+                      r-429 (hub-storage/classify-relay-send-result {"ok" false
                                                                     "status" 429
                                                                     "error" "server-busy-backpressure"
                                                                     "retry_after_ms" retry-ms})
-                      r-429-kw (light-core/classify-relay-send-result {:ok false
+                      r-429-kw (hub-storage/classify-relay-send-result {:ok false
                                                                        :status 429
                                                                        :error "rate-limited"
                                                                        :retry-after-ms retry-ms})
-                      ok-override-r (light-core/classify-relay-send-result {"ok" true "status" non-2xx-err-status})]
+                      ok-override-r (hub-storage/classify-relay-send-result {"ok" true "status" non-2xx-err-status})]
                   (and (true? (:ok? ok-r))
                        (= :ok (:kind ok-r))
 
@@ -118,8 +119,8 @@
 
 (deftest test-classify-relay-send-result-m1-429-and-l1-non-2xx-fail-closed
   (testing "M1: HTTP 429 Too Many Requests / server-busy-backpressure is transient and preserves :retry-after-ms"
-    (let [r1 (light-core/classify-relay-send-result {"ok" false "status" 429 "error" "server-busy-backpressure" "retry_after_ms" 1500})
-          r2 (light-core/classify-relay-send-result {:ok false :status 429 :error "rate-limited" :retry-after-ms 3000})]
+    (let [r1 (hub-storage/classify-relay-send-result {"ok" false "status" 429 "error" "server-busy-backpressure" "retry_after_ms" 1500})
+          r2 (hub-storage/classify-relay-send-result {:ok false :status 429 :error "rate-limited" :retry-after-ms 3000})]
       (is (false? (:ok? r1)))
       (is (= :transport-failure (:kind r1)))
       (is (false? (:permanent? r1)))
@@ -134,9 +135,9 @@
       (is (= 3000 (:retry-after-ms r2)))))
 
   (testing "L1: {:ok true} never overrides non-2xx HTTP error status (4xx/5xx fails closed)"
-    (let [r400 (light-core/classify-relay-send-result {"ok" true "status" 400})
-          r429 (light-core/classify-relay-send-result {"ok" true "status" 429 "retry_after_ms" 500})
-          r503 (light-core/classify-relay-send-result {:ok true :status 503})]
+    (let [r400 (hub-storage/classify-relay-send-result {"ok" true "status" 400})
+          r429 (hub-storage/classify-relay-send-result {"ok" true "status" 429 "retry_after_ms" 500})
+          r503 (hub-storage/classify-relay-send-result {:ok true :status 503})]
       (is (false? (:ok? r400)))
       (is (= :semantic-rejection (:kind r400)))
       (is (true? (:permanent? r400)))
@@ -245,7 +246,7 @@
     (let [kp (crypto/generate-keypair)
           pk-hex (basalt/bytes->hex (:public kp))
           ident {:pubkey pk-hex :pubkey-hex pk-hex :privkey-bytes (:private kp)}
-          state-atom (atom (assoc (light-core/init-light-state pk-hex {:subnet-id "bitecho.org/dev"})
+          state-atom (atom (assoc (hub-pers/init-light-state pk-hex {:subnet-id "bitecho.org/dev"})
                                   :connected? true
                                   :connection-error nil))
           [c1 _] (conn-core/transition-conn (conn-core/init-conn-state) {:type :dial-started :generation 1})
@@ -358,7 +359,7 @@
            (let [kp (crypto/generate-keypair)
                  pk-hex (basalt/bytes->hex (:public kp))
                  ident {:pubkey pk-hex :pubkey-hex pk-hex :privkey-bytes (:private kp)}
-                 state-atom (atom (assoc (light-core/init-light-state pk-hex {:subnet-id "bitecho.org/dev"})
+                 state-atom (atom (assoc (hub-pers/init-light-state pk-hex {:subnet-id "bitecho.org/dev"})
                                          :connected? true
                                          :connection-error nil
                                          :account {:balance 1000 :spendable 1000}))

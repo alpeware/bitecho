@@ -26,9 +26,10 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.hub.dispatch :as hub-dispatch]
+            #?(:clj [bitecho.hub.persistence :as hub-pers])
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
@@ -548,11 +549,11 @@
                   "skip_witness_verify" true
                   "key_epoch" 1
                   "max_snapshots" 10}
-          res-ok (light-core/handle-command base-st cmd-ok nil)
-          res-missing-head (light-core/handle-command base-st (dissoc cmd-ok "head_cid") nil)
-          res-bad-head (light-core/handle-command base-st (assoc cmd-ok "head_cid" "not-a-valid-64-hex-cid") nil)
-          res-unauth (light-core/handle-command base-st (dissoc cmd-ok "reader_entitlement") nil)
-          res-ephem (light-core/handle-command (assoc base-st :ephemeral-node? true :archival-keyboxes {})
+          res-ok (hub-dispatch/handle-command base-st cmd-ok nil)
+          res-missing-head (hub-dispatch/handle-command base-st (dissoc cmd-ok "head_cid") nil)
+          res-bad-head (hub-dispatch/handle-command base-st (assoc cmd-ok "head_cid" "not-a-valid-64-hex-cid") nil)
+          res-unauth (hub-dispatch/handle-command base-st (dissoc cmd-ok "reader_entitlement") nil)
+          res-ephem (hub-dispatch/handle-command (assoc base-st :ephemeral-node? true :archival-keyboxes {})
                                                cmd-ok nil)
           cli-argv ["telemetry-reconstruct" "--subnet-id" subnet-id "--head-cid" (:snapshot-cid s1) "--max-snapshots" "32" "--reader-pubkey" (:pub-hex (:ed reader))]
           cmd-cli (cli/build-cmd-map "telemetry-reconstruct" (rest cli-argv))
@@ -596,7 +597,7 @@
                          :on-keystore-saved! #(swap! op-log conj :keystore-enc-edn)
                          :on-receipt-saved! (fn [rcpt]
                                               (swap! op-log conj :state-fressian)
-                                              (let [st0 (-> (light-core/init-light-state id0 {:epoch 100})
+                                              (let [st0 (-> (hub-pers/init-light-state id0 {:epoch 100})
                                                             (assoc-in [:archival-entitlement-receipts subnet-id 1] rcpt))]
                                                 (jvm-ln/save-light-state! state-file st0)))})
              reloaded-id (jvm-id/load-key-provider-identity! (.getAbsolutePath tmp-dir) :node-w2c {:keystore-passphrase-file (.getAbsolutePath pw-file)})

@@ -16,9 +16,9 @@
    - `cli/known-command-flags` includes `--req-id` (flat CLI `ctl rpc-responses --req-id`).
    - `exec-artifact-get` propagates `media_type` and `signature_verified`."
   (:require [bitecho.core.data :as data]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.index.artifact-browser :as ab]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -194,7 +194,7 @@
           cid (:blob/cid blob)
           st {:subnet-id "bitecho.org/dev"
               :artifact-blobs {cid blob}}
-          res (light-core/handle-command st {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "cid" cid} nil)]
+          res (hub-dispatch/handle-command st {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "cid" cid} nil)]
       (is (true? (get-in res [:response "ok"])))
       (is (= "text/html" (get-in res [:response "media_type"])))
       (is (false? (get-in res [:response "signature_verified"]))))))

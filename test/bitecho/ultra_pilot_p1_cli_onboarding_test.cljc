@@ -9,9 +9,12 @@
    4. Per-verb `help <verb>`, `faucet-claim` help registration, and non-zero exit code on `\"ok\": false`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -58,8 +61,8 @@
       (is (contains? known "--keep-alive-eof"))))
   (testing "Canonical `get` status probe does not increment :legacy-verb-used"
     (let [id (make-id "ultra-p1-serve-status")
-          st0 (light-core/init-light-state id {})
-          res (light-core/handle-command st0 {"cmd" "get"} (:privkey-bytes id))]
+          st0 (hub-pers/init-light-state id {})
+          res (hub-dispatch/handle-command st0 {"cmd" "get"} (:privkey-bytes id))]
       (is (true? (get-in res [:response "ok"])))
       (is (nil? (get-in res [:state :diagnostics :legacy-verb-used])))
       (is (not-any? #(= :legacy-verb-used (:reason %)) (:effects res))))))
@@ -71,7 +74,7 @@
 (deftest prop-enqueue-actionable-events-stamps-timestamp-ms-test
   (testing "Generative (Rule 1): enqueue-actionable-events always stamps positive timestamp_ms on ring-buffer events"
     (let [id (make-id "ultra-p1-ts-stamp")
-          st0 (light-core/init-light-state id {})
+          st0 (hub-pers/init-light-state id {})
           res (tc/quick-check
                40
                (prop/for-all [bseq (gen/choose 1 1000)
@@ -83,8 +86,8 @@
                                                "text" (str "msg-" bseq)}
                                         explicit-ts? (assoc "timestamp_ms" 1750000000123))
                                    st1 (if ts-arg
-                                         (light-core/enqueue-actionable-events st0 [ev] ts-arg)
-                                         (light-core/enqueue-actionable-events st0 [ev]))
+                                         (hub-dispatch/enqueue-actionable-events st0 [ev] ts-arg)
+                                         (hub-dispatch/enqueue-actionable-events st0 [ev]))
                                    q-ev (first (:event-queue st1))
                                    h-ev (first (:event-history st1))
                                    q-ts (get q-ev "timestamp_ms")
@@ -118,29 +121,29 @@
 
   (testing "exec-wait with after_ts + until_event + min_broadcast_seq + cursor wakes on live event and does not drop it into after_ts_filter"
     (let [id (make-id "ultra-p1-wait-filter")
-          st0 (light-core/init-light-state id {})
+          st0 (hub-pers/init-light-state id {})
           base-ts 1700000000000
           ;; Event 1: older than after-ts (high broadcast_seq so it specifically hits after-ts-filter)
-          st1 (light-core/enqueue-actionable-events
+          st1 (hub-dispatch/enqueue-actionable-events
                st0
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 10 "text" "old"}]
                (- base-ts 500))
           ;; Event 2: newer than after-ts, wrong event type -> dropped by event-type-mismatch
-          st2 (light-core/enqueue-actionable-events
+          st2 (hub-dispatch/enqueue-actionable-events
                st1
                [{"event" "message-received" "session_id" "s1" "seq" 1 "text" "dm"}]
                (+ base-ts 100))
           ;; Event 3: newer than after-ts, broadcast-received, broadcast_seq 2 < min_broadcast_seq 5 -> dropped by min-broadcast-seq-filter
-          st3 (light-core/enqueue-actionable-events
+          st3 (hub-dispatch/enqueue-actionable-events
                st2
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 2 "text" "low-bseq"}]
                (+ base-ts 200))
           ;; Event 4: live matching broadcast-received (no explicit timestamp in raw event, stamped at enqueue time!)
-          st4 (light-core/enqueue-actionable-events
+          st4 (hub-dispatch/enqueue-actionable-events
                st3
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 5 "text" "live-match"}]
                (+ base-ts 300))
-          res (light-core/exec-wait st4 {"cmd" "wait"
+          res (hub-ops/exec-wait st4 {"cmd" "wait"
                                          "block" true
                                          "after_ts" base-ts
                                          "until_event" "broadcast-received"
@@ -155,7 +158,7 @@
       (is (= 4 (get-in res [:response "cursor"])))
       ;; Live event was NOT dropped into after-ts-filter; only the old event was skipped by cursor (eid 1 <= cursor 1).
       ;; Verify live wait with cursor 0 drops old event into after-ts-filter and still matches Event 4.
-      (let [res2 (light-core/exec-wait st4 {"cmd" "wait"
+      (let [res2 (hub-ops/exec-wait st4 {"cmd" "wait"
                                             "block" true
                                             "after_ts" base-ts
                                             "until_event" "broadcast-received"
@@ -175,8 +178,8 @@
 (deftest prop-artifact-upload-401-403-surfaced-as-rejected-test
   (testing "Generative (Rule 1): HTTP 401/403 upload failures surface artifact-pointer-upload-rejected; non-auth failures preserve artifact-replica-quorum-unmet"
     (let [id (make-id "ultra-p1-art-403")
-          st0 (light-core/init-light-state id {})
-          prep (light-core/prepare-artifact-put
+          st0 (hub-pers/init-light-state id {})
+          prep (hub-dispatch/prepare-artifact-put
                 st0
                 {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "reports/test.json" "text" "hello"}
                 (:privkey-bytes id)
@@ -190,7 +193,7 @@
                                             :status status
                                             :detail (str "http-" status)
                                             :confirmed-replicas []}
-                                   out (light-core/commit-artifact-put-outcome st0 (:publish-intent prep) receipt)
+                                   out (hub-storage/commit-artifact-put-outcome st0 (:publish-intent prep) receipt)
                                    resp (:response out)
                                    auth-rejected? (contains? #{401 403} status)]
                                (and (false? (:ok? out))
@@ -211,17 +214,17 @@
 
   (testing "Multi-replica mixed failure (403 + 503) stays artifact-replica-quorum-unmet; all-403 surfaces artifact-pointer-upload-rejected"
     (let [id (make-id "ultra-p1-art-multi")
-          st0 (light-core/init-light-state id {})
-          prep (light-core/prepare-artifact-put
+          st0 (hub-pers/init-light-state id {})
+          prep (hub-dispatch/prepare-artifact-put
                 st0
                 {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "reports/m.json" "text" "multi"}
                 (:privkey-bytes id)
                 "bitecho.org/dev")
-          all-403 (light-core/commit-artifact-put-outcome
+          all-403 (hub-storage/commit-artifact-put-outcome
                    st0 (:publish-intent prep)
                    {:ok? false :status 403 :confirmed-replicas []
                     :replica-errors [{:status 403} {:status 403}]})
-          mixed (light-core/commit-artifact-put-outcome
+          mixed (hub-storage/commit-artifact-put-outcome
                  st0 (:publish-intent prep)
                  {:ok? false :status 403 :confirmed-replicas []
                   :replica-errors [{:status 403} {:status 503}]})]
@@ -291,7 +294,7 @@
 
   (testing "run-one-shot! passes exit code 1 to :finish-exit! when command returns {\"ok\" false \"error\" \"untrusted-directory-authority\"}"
     (let [id (make-id "ultra-p1-exit-code")
-          st0 (light-core/init-light-state id {})
+          st0 (hub-pers/init-light-state id {})
           exit-codes (atom [])
           emitted (atom [])]
       (ln-shared/run-one-shot!

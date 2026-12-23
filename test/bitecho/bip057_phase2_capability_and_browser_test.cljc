@@ -10,9 +10,9 @@
   (:require [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [clojure.test :refer [deftest is testing]]
@@ -356,10 +356,10 @@
                    :capabilities {["bitecho.org/dev" (:path packed)] (:pointer packed)}
                    :capability-blobs {(:cid packed) (:blob packed)}}
           ;; Pure light-core handle-command "service" list & quote (Lumen M2)
-          ls-res (light-core/handle-command core-st {"cmd" "service" "subcommand" "list" "peer" bob-pk} nil)
-          qt-res (light-core/handle-command core-st {"cmd" "service" "subcommand" "quote"
+          ls-res (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "list" "peer" bob-pk} nil)
+          qt-res (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "quote"
                                                      "peer" bob-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
-          qt-wrong-peer (light-core/handle-command core-st {"cmd" "service" "subcommand" "quote"
+          qt-wrong-peer (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "quote"
                                                             "peer" charlie-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
           no-adv-cmd (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--no-advertise"])]
       (is (empty? (gw/list-registered-services gw-priv)))

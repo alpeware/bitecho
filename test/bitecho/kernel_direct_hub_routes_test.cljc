@@ -1,7 +1,7 @@
 (ns bitecho.kernel-direct-hub-routes-test
   "Wave 8C (`BIP-059-S6-7`) Strict-TDD Tests:
    1. Direct `bitecho.kernel` `:light/command` routing for `hub/session`, `hub/messaging` (`broadcast`),
-      and `hub/airgap` verbs with ZERO `:dispatch-fn` fallback and 100% parity with `light-core/handle-command`.
+      and `hub/airgap` verbs with ZERO `:dispatch-fn` fallback and 100% parity with `hub-dispatch/handle-command`.
    2. `Axiom 2912 M1` reachability & security invariants:
       - `:light/command` untrusted ingress fence (`#{:wire :rpc :mcp}`) fails closed BEFORE route lookup.
       - Gated verbs / generation fencing / unknown-verb fail-closed / zero `:dispatch-fn` fallback ONLY for routed verbs.
@@ -13,9 +13,10 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -28,7 +29,7 @@
   []
   (let [kp (crypto/generate-keypair)
         pub-hex (basalt/bytes->hex (:public kp))
-        st (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
+        st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
                (assoc :epoch 500 :finalized-epoch 500)
                (assoc-in [:account :balance] 100000)
                (assoc-in [:account :spendable] 100000))]
@@ -101,10 +102,10 @@
             :cmd-map cmd
             :privkey-bytes privkey
             :subnet-id "devnet.bitecho.org"
-            :opts (merge {:handle-wire-payload light-core/handle-wire-payload
-                          :effective-subscribed-subnets light-core/effective-subscribed-subnets
-                          :enqueue-actionable-events-fn light-core/enqueue-actionable-events
-                          :dispatch-multiplexed-command light-core/dispatch-multiplexed-command}
+            :opts (merge {:handle-wire-payload hub-dispatch/handle-wire-payload
+                          :effective-subscribed-subnets hub-dispatch/effective-subscribed-subnets
+                          :enqueue-actionable-events-fn hub-dispatch/enqueue-actionable-events
+                          :dispatch-multiplexed-command hub-dispatch/dispatch-multiplexed-command}
                          opts)}
      (some? dispatch-fn) (assoc :dispatch-fn dispatch-fn))))
 
@@ -180,7 +181,7 @@
     (let [{:keys [state privkey]} (fresh-light-state)
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
           cmd {"cmd" "offer" "action" "invalid-xyz"}
-          direct (light-core/handle-command state cmd privkey)
+          direct (hub-dispatch/handle-command state cmd privkey)
           [k1 fx] (kernel-light-cmd k0 state cmd privkey {} nil)
           reply (first (filter #(= :light/command-result (:op %)) fx))]
       (is (= (:response direct) (get-in reply [:payload :response])))

@@ -16,7 +16,11 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
             [bitecho.shell.browser :as browser]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -49,7 +53,7 @@
         sid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str seed-prefix "-sid"))))
         tx-key (crypto/sha256 (fressian/utf8->bytes (str seed-prefix "-tx")))
         rx-key (crypto/sha256 (fressian/utf8->bytes (str seed-prefix "-rx")))
-        st-a (-> (light-core/init-light-state (:identity alice)
+        st-a (-> (hub-pers/init-light-state (:identity alice)
                                               {:epoch 85690
                                                :subnet-id "bitecho.org/dev"
                                                :subscribed-subnets #{"bitecho.org/dev"}})
@@ -67,7 +71,7 @@
                             :rx-key rx-key
                             :outbox {}
                             :outbox-order []}))
-        st-b (-> (light-core/init-light-state (:identity bob)
+        st-b (-> (hub-pers/init-light-state (:identity bob)
                                               {:epoch 85690
                                                :subnet-id "bitecho.org/dev"
                                                :subscribed-subnets #{"bitecho.org/dev"}})
@@ -136,13 +140,13 @@
           (fn [{:keys [state idx ok-acc]} op]
             (let [now-ms (+ base-now (* idx 1000))
                   prep (if (= :broadcast (:kind op))
-                         (light-core/prepare-broadcast
+                         (hub-msg/prepare-broadcast
                           state
                           {"subnet_id" "bitecho.org/dev"
                            "text" (:text op)
                            "now_ms" now-ms}
                           (:privkey-bytes alice-id))
-                         (light-core/prepare-send
+                         (hub-session/prepare-send
                           state
                           {"session_id" session-id
                            "text" (:text op)
@@ -160,7 +164,7 @@
                            :p2p-peers-targeted (if (:p2p-ok? op) (max 1 (:p2p-peers op)) 0)
                            :now-ms (+ now-ms 50)
                            :error (when-not (or (:mesh-ok? op) (:p2p-ok? op)) "all-transports-down")}
-                  committed (light-core/commit-delivery-outcome (:state prep) (:fanout-intent prep) outcome)
+                  committed (hub-dispatch/commit-delivery-outcome (:state prep) (:fanout-intent prep) outcome)
                   expected-ok? (or (:mesh-ok? op) (:p2p-ok? op))
                   expected-peers (+ (:mesh-peers-targeted outcome) (:p2p-peers-targeted outcome))
                   commit-honest? (and (= expected-ok? (get-in committed [:response "ok"]))
@@ -189,7 +193,7 @@
     delta-ms (gen/choose 1000 59000)
     disconnect-steps (gen/choose 1 10)]
    (let [{:keys [alice-state alice-id session-id]} (make-open-session-state "bip020-wall-clock")
-         prep (light-core/prepare-send
+         prep (hub-session/prepare-send
                alice-state
                {"session_id" session-id "text" "hello-wall-clock" "now_ms" base-now}
                (:privkey-bytes alice-id))
@@ -199,14 +203,14 @@
          stamped-wall-clock? (and (= base-now (:created-ms entry))
                                   (= base-now (:last-sent-ms entry)))
          ;; 2. Within < 60s threshold, unacked_aged MUST be 0
-         aged-before (light-core/compute-unacked-aged-count st1 (+ base-now delta-ms))
+         aged-before (hub-ops/compute-unacked-aged-count st1 (+ base-now delta-ms))
          ;; 3. At >= 60s threshold, unacked_aged MUST be 1
-         aged-after (light-core/compute-unacked-aged-count st1 (+ base-now 60000))
+         aged-after (hub-ops/compute-unacked-aged-count st1 (+ base-now 60000))
          ;; 4. When disconnected (:connected? false and P2P closed), retransmit pauses retry burns
          st-disc (assoc st1 :connected? false)
          st-after-disc (reduce
                         (fn [st step]
-                          (:state (light-core/retransmit-unacked-outbox
+                          (:state (hub-dispatch/retransmit-unacked-outbox
                                    st session-id (+ base-now (* (inc step) 60000)) 30000 (:privkey-bytes alice-id))))
                         st-disc
                         (range disconnect-steps))
@@ -222,7 +226,7 @@
           huge-str (apply str (repeat 2000 "X"))
           st-filled (reduce
                      (fn [st i]
-                       (light-core/append-delivery-ring-entry
+                       (hub-msg/append-delivery-ring-entry
                         st
                         {:msg-id (str "m-" i)
                          :kind :broadcast
@@ -243,13 +247,13 @@
           reasons [:retries-exhausted :epoch-skew :session-not-open
                    :mesh-disconnected :capacity-overflow :expired]
           st-evicted (reduce (fn [st r]
-                               (light-core/record-eviction st r {:msg-id (name r) :ts-ms 1795000000000}))
+                               (hub-session/record-eviction st r {:msg-id (name r) :ts-ms 1795000000000}))
                              alice-state
                              reasons)
           st-with-conn (assoc st-evicted
                               :conn-diagnostics {:phase :open :generation 3 :dropped 1}
                               :diagnostics (assoc (:diagnostics st-evicted) :subnet-mismatch-dropped 2))
-          status (light-core/exec-status st-with-conn)
+          status (hub-ops/exec-status st-with-conn)
           resp (:response status)
           ev-map (get-in resp ["delivery_telemetry" "evicted_by_reason"])]
       (is (= 1 (get ev-map "retries_exhausted")))
@@ -311,7 +315,7 @@
    [text (gen/not-empty gen/string-alphanumeric)
     burn (gen/elements [0 50 100])]
    (let [{:keys [alice-state bob-state alice-id bob-id]} (make-open-session-state "bip020-n1-wire")
-         prep (light-core/prepare-broadcast
+         prep (hub-msg/prepare-broadcast
                alice-state
                {"subnet_id" "bitecho.org/dev"
                 "text" text
@@ -320,14 +324,14 @@
                (:privkey-bytes alice-id))
          env (first (:net-envelopes prep))
          wire-bytes (fressian/encode-wire env)
-         inner (light-core/thaw-payload (get-in env [:event :message :payload]))
+         inner (hub-pers/thaw-payload (get-in env [:event :message :payload]))
          ;; Route metadata MUST NEVER appear inside signed wire payload
          no-route-meta? (and (not (contains? inner :mesh-submitted))
                              (not (contains? inner :p2p-direct))
                              (not (contains? inner :peers-targeted))
                              (not (contains? inner :fanout)))
          ;; N-1 canonical-broadcast-str verification
-         sig-str (light-core/canonical-broadcast-str
+         sig-str (hub-msg/canonical-broadcast-str
                   (:subnet-id inner) (:sender inner) (:seq inner)
                   (:msg-id inner) (:text inner) (:epoch inner) nil)
          sig-ok? (crypto/verify (basalt/hex->bytes (:sender inner))
@@ -340,7 +344,7 @@
          sub1 (relay/reduce-relay r0 {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001000})
          sub2 (relay/reduce-relay (:state sub1) {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001100})
          ;; Bob receives broadcast in :broadcast-inbox and emits broadcast_seq
-         rx-bob (light-core/handle-wire-payload bob-state env (:privkey-bytes bob-id))
+         rx-bob (hub-dispatch/handle-wire-payload bob-state env (:privkey-bytes bob-id))
          bob-evt (first (:stdout-events rx-bob))
          bob-inbox-item (first (:broadcast-inbox (:state rx-bob)))]
      (and no-route-meta?
@@ -358,11 +362,11 @@
 (deftest test-relay-poll-filters-inner-subnet-when-burn-positive
   (testing "burn > 0 wraps outer subnet-id as '*', relay poll still filters on inner :subnet-id"
     (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-burn-sub")
-          prep-dev (light-core/prepare-broadcast
+          prep-dev (hub-msg/prepare-broadcast
                     alice-state
                     {"subnet_id" "bitecho.org/dev" "text" "dev-msg" "burn" 100 "now_ms" 1795000000000}
                     (:privkey-bytes alice-id))
-          prep-cafe (light-core/prepare-broadcast
+          prep-cafe (hub-msg/prepare-broadcast
                      (:state prep-dev)
                      {"subnet_id" "homebrew-cafe" "text" "cafe-msg" "burn" 100 "now_ms" 1795000001000}
                      (:privkey-bytes alice-id))
@@ -389,7 +393,7 @@
   (testing ":broadcast-seen is capped at 1024 entries (e2-micro bound)"
     (let [{:keys [alice-state]} (make-open-session-state "bip020-bseen")
           st-final (reduce (fn [st i]
-                             (light-core/record-broadcast-seen st ["sender-a" i (str "mid-" i)]))
+                             (hub-msg/record-broadcast-seen st ["sender-a" i (str "mid-" i)]))
                            alice-state
                            (range 1150))]
       (is (= 1024 (count (:broadcast-seen st-final))))
@@ -479,8 +483,8 @@
     probe-str (gen/not-empty gen/string-alphanumeric)]
    (let [sm (sorted-map "alice" "aa01" "bob" "bb02" k-str "cc03")
          kw-probe (keyword probe-str)
-         str-res (light-core/safe-map-get sm k-str)
-         kw-res (light-core/safe-map-get sm kw-probe)]
+         str-res (hub-pers/safe-map-get sm k-str)
+         kw-res (hub-pers/safe-map-get sm kw-probe)]
      (and (= "cc03" str-res)
           (nil? kw-res)))))
 
@@ -501,7 +505,7 @@
          [_ r-final]
          (reduce
           (fn [[st r] i]
-            (let [prep (light-core/prepare-broadcast
+            (let [prep (hub-msg/prepare-broadcast
                         st
                         {"subnet_id" "bitecho.org/dev" "text" (str "msg-" i) "now_ms" (+ 1795000000000 i)}
                         (:privkey-bytes alice-id))
@@ -514,7 +518,7 @@
          poll-res (relay/reduce-relay r-final (make-relay-poll-event bob-id {:since-broadcast-seq 1 :now-ms 1795000010000}))
          min-avail (get-in poll-res [:response "min_available_broadcast_seq"])
          relay-id (get-in poll-res [:response "relay_id"])
-         gap-res (light-core/detect-relay-broadcast-gap
+         gap-res (hub-dispatch/detect-relay-broadcast-gap
                   alice-state
                   {:relay-id relay-id
                    :local-cursor 1
@@ -533,28 +537,28 @@
                "seq" 42
                "broadcast_seq" 42
                "timestamp_ms" 1795000005000}]
-      (is (true? (light-core/event-matches-wait-filter?
+      (is (true? (hub-ops/event-matches-wait-filter?
                   evt {:subnet-id "devnet.bitecho.org"
                        :network-uri "devnet.bitecho.org"
                        :min-broadcast-seq 42})))
-      (is (false? (light-core/event-matches-wait-filter?
+      (is (false? (hub-ops/event-matches-wait-filter?
                    evt {:subnet-id "bitecho.org/dev"
                         :network-uri "devnet.bitecho.org"
                         :min-broadcast-seq 42})))
-      (is (false? (light-core/event-matches-wait-filter?
+      (is (false? (hub-ops/event-matches-wait-filter?
                    evt {:min-broadcast-seq 43})))))
 
   (testing "Non-destructive cursor exec-wait separates event_id from seq and counts received_but_not_emitted"
     (let [{:keys [alice-state]} (make-open-session-state "bip020-wait-cursor")
-          st1 (light-core/enqueue-actionable-events
+          st1 (hub-dispatch/enqueue-actionable-events
                alice-state
                [{"event" "broadcast-received" "subnet_id" "bitecho.org/dev" "seq" 10 "broadcast_seq" 10 "text" "b1"}
                 {"event" "broadcast-received" "subnet_id" "other-sub" "seq" 11 "broadcast_seq" 11 "text" "b2"}
                 {"event" "broadcast-received" "subnet_id" "bitecho.org/dev" "seq" 12 "broadcast_seq" 12 "text" "b3"}])
           ;; Watcher 1 reads with cursor 0 and subnet_id "bitecho.org/dev"
-          w1 (light-core/exec-wait st1 {"cursor" 0 "subnet_id" "bitecho.org/dev"})
+          w1 (hub-ops/exec-wait st1 {"cursor" 0 "subnet_id" "bitecho.org/dev"})
           ;; Watcher 2 reads concurrently from cursor 0 without losing events
-          w2 (light-core/exec-wait (:state w1) {"cursor" 0 "subnet_id" "other-sub"})]
+          w2 (hub-ops/exec-wait (:state w1) {"cursor" 0 "subnet_id" "other-sub"})]
       (is (= 2 (count (get-in w1 [:response "events"]))))
       (is (= [1 3] (mapv #(get % "event_id") (get-in w1 [:response "events"]))))
       (is (= 3 (get-in w1 [:response "cursor"])))
@@ -576,7 +580,7 @@
                        :recipient (:pubkey-hex carol)
                        :epoch 85690
                        :seq 1}
-          res (light-core/handle-wire-payload alice-state foreign-msg nil)]
+          res (hub-dispatch/handle-wire-payload alice-state foreign-msg nil)]
       (is (= 1 (get-in (:state res) [:delivery-telemetry :received-but-not-emitted :foreign-unicast])))
       (is (= 1 (get-in (:state res) [:diagnostics :foreign-unicast-dropped]))))))
 
@@ -588,7 +592,7 @@
   (testing "BIP-020-STAGE4-F1: subnet broadcasts replicate ns1 -> ns3 without loops and carol receives 100%"
     (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-f1-xrelay")
           carol (make-test-identity "bip020-f1-carol")
-          prep (light-core/prepare-broadcast
+          prep (hub-msg/prepare-broadcast
                 alice-state
                 {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
                 (:privkey-bytes alice-id))
@@ -622,14 +626,14 @@
   (testing "BIP-020-STAGE4-F2: http-relay direct send and broadcast commit delivery_telemetry.sent and fanout counters"
     (let [{:keys [alice-state alice-id session-id]} (make-open-session-state "bip020-f2-telemetry")
           ;; 1. Broadcast via handle-command -> has :fanout-intent -> shell commits http-relay + P2P outcome
-          b-res (light-core/handle-command alice-state
+          b-res (hub-dispatch/handle-command alice-state
                                            {"cmd" "broadcast"
                                             "subnet_id" "bip020.test/soak"
                                             "text" "hello-soak"
                                             "now_ms" 1795000000000}
                                            (:privkey-bytes alice-id))
           _ (is (map? (:fanout-intent b-res)))
-          b-committed (light-core/commit-delivery-outcome
+          b-committed (hub-dispatch/commit-delivery-outcome
                        (:state b-res)
                        (:fanout-intent b-res)
                        {:mesh-submitted? true
@@ -638,14 +642,14 @@
                         :p2p-peers-targeted 1
                         :now-ms 1795000000050})
           ;; 2. Direct DM via handle-command -> has :fanout-intent -> shell commits http-relay mesh outcome
-          s-res (light-core/handle-command (:state b-committed)
+          s-res (hub-dispatch/handle-command (:state b-committed)
                                            {"cmd" "send"
                                             "session_id" session-id
                                             "text" "hello-carol"
                                             "now_ms" 1795000001000}
                                            (:privkey-bytes alice-id))
           _ (is (map? (:fanout-intent s-res)))
-          s-committed (light-core/commit-delivery-outcome
+          s-committed (hub-dispatch/commit-delivery-outcome
                        (:state s-res)
                        (:fanout-intent s-res)
                        {:mesh-submitted? true
@@ -653,7 +657,7 @@
                         :mesh-peers-targeted 1
                         :p2p-peers-targeted 0
                         :now-ms 1795000001050})
-          status (light-core/exec-status (:state s-committed) 1795000002000)
+          status (hub-ops/exec-status (:state s-committed) 1795000002000)
           dt (get-in status [:response "delivery_telemetry"])]
       (is (true? (get-in b-committed [:response "ok"])))
       (is (true? (get-in b-committed [:response "mesh_submitted"])))

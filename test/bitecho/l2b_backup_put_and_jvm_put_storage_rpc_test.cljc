@@ -11,7 +11,8 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:clj [bitecho.core.data :as data])
-            #?(:clj [bitecho.light-node.core :as light-core])
+            #?(:clj [bitecho.hub.dispatch :as hub-dispatch])
+            #?(:clj [bitecho.hub.persistence :as hub-pers])
             #?(:clj [bitecho.shell.light-node :as shell-light])
             #?(:clj [bitecho.shell.repo-fetch :as repo-fetch])
             #?(:clj [clojure.edn :as edn])
@@ -295,19 +296,19 @@
      (let [seed (byte-array (map unchecked-byte (range 32)))
            provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
            pubkey (kp/public-key provider)
-           init-state (light-core/init-light-state {:pubkey pubkey}
-                                                   {:subnet-id "bitecho.org/lab-01"
-                                                    :subscribed-subnets #{"bitecho.org/lab-01"}
-                                                    :epoch 10})
-           pub-res (-> (light-core/handle-command init-state
-                                                  {"cmd" "capability-publish"
-                                                   "subnet_id" "bitecho.org/lab-01"
-                                                   "capability_id" "cap-jvm-rpc"
-                                                   "capability_type" "storage/blob-pinning"
-                                                   "price_echo" 10
-                                                   "burn_floor" 1
-                                                   "seq" 1}
-                                                  seed)
+           init-state (hub-pers/init-light-state {:pubkey pubkey}
+                                                 {:subnet-id "bitecho.org/lab-01"
+                                                  :subscribed-subnets #{"bitecho.org/lab-01"}
+                                                  :epoch 10})
+           pub-res (-> (hub-dispatch/handle-command init-state
+                                                    {"cmd" "capability-publish"
+                                                     "subnet_id" "bitecho.org/lab-01"
+                                                     "capability_id" "cap-jvm-rpc"
+                                                     "capability_type" "storage/blob-pinning"
+                                                     "price_echo" 10
+                                                     "burn_floor" 1
+                                                     "seq" 1}
+                                                    seed)
                        (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes seed}))]
        (testing "FIX-JVM-REPLICATE-PUBLISHED-POINTER-STORAGE-RPC: routes capability-publish through signed storage-rpc-put-artifact!"
          (let [st-atom (atom (:state pub-res))

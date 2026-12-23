@@ -8,8 +8,12 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as jvm-light]
@@ -212,9 +216,9 @@
                                                                 :privkey-bytes (:private val-kp)}
                                                                (:hex receiver)
                                                                "n-b8")
-          ver (light-core/verify-chain-state-snapshot snap {:trusted-validators #{(:hex val-kp)}
-                                                            :expected-pubkey (:hex receiver)
-                                                            :expected-nonce "n-b8"})
+          ver (hub-sync/verify-chain-state-snapshot snap {:trusted-validators #{(:hex val-kp)}
+                                                          :expected-pubkey (:hex receiver)
+                                                          :expected-nonce "n-b8"})
           synced-esc (first (:escrows (:snapshot ver)))]
       (is (:ok? ver) "Baseline sanity: validator chain-state snapshot verifies cleanly")
       (is (= htlc-cid (:puzzle-hash synced-esc))
@@ -223,13 +227,13 @@
           "B8-c: verify-chain-state-snapshot MUST preserve :puzzle-source")
 
       ;; Receiver-safe local eval-puzzle pre-check
-      (let [st-recv-nil (light-core/init-light-state {:pubkey-hex (:hex receiver)} {})
+      (let [st-recv-nil (hub-pers/init-light-state {:pubkey-hex (:hex receiver)} {})
             ;; (i) Receiver claim when local-escrow is nil MUST succeed (not falsely blocked!)
-            res-nil (light-core/handle-command st-recv-nil
-                                               {"cmd" "release-intent"
-                                                "escrow_id" eid
-                                                "preimage" preimage}
-                                               (:private receiver))
+            res-nil (hub-dispatch/handle-command st-recv-nil
+                                                 {"cmd" "release-intent"
+                                                  "escrow_id" eid
+                                                  "preimage" preimage}
+                                                 (:private receiver))
             ;; (ii) Receiver claim with JSON solution {"mode" "preimage" "preimage" preimage} normalizes :mode -> :preimage
             st-recv-synced (assoc-in st-recv-nil [:escrows eid]
                                      {:escrow-id eid
@@ -242,17 +246,17 @@
                                       :created-epoch 5
                                       :expires-epoch 25
                                       :status :locked})
-            res-json-ok (light-core/handle-command st-recv-synced
-                                                   {"cmd" "release-intent"
-                                                    "escrow_id" eid
-                                                    "solution" "{\"mode\":\"preimage\",\"preimage\":\"bip026-snap-secret\"}"}
-                                                   (:private receiver))
+            res-json-ok (hub-dispatch/handle-command st-recv-synced
+                                                     {"cmd" "release-intent"
+                                                      "escrow_id" eid
+                                                      "solution" "{\"mode\":\"preimage\",\"preimage\":\"bip026-snap-secret\"}"}
+                                                     (:private receiver))
             ;; (iii) Invalid preimage with complete escrow context MUST fail closed locally with :net-envelopes []
-            res-bad (light-core/handle-command st-recv-synced
-                                               {"cmd" "release-intent"
-                                                "escrow_id" eid
-                                                "solution" "{\"mode\":\"preimage\",\"preimage\":\"WRONG-SECRET\"}"}
-                                               (:private receiver))]
+            res-bad (hub-dispatch/handle-command st-recv-synced
+                                                 {"cmd" "release-intent"
+                                                  "escrow_id" eid
+                                                  "solution" "{\"mode\":\"preimage\",\"preimage\":\"WRONG-SECRET\"}"}
+                                                 (:private receiver))]
         (is (true? (get-in res-nil [:response "ok"]))
             "B8-c(i): receiver claim with local-escrow=nil MUST be permitted")
         (is (= 1 (count (:net-envelopes res-nil))))
@@ -273,8 +277,8 @@
 
 (deftest scen-b9-s5-1-directory-http-and-hierarchical-uri-test
   (testing "Baseline sanity: valid-petname? remains strict leaf-only"
-    (is (true? (light-core/valid-petname? "alice")))
-    (is (false? (light-core/valid-petname? "alice/bob"))))
+    (is (true? (hub-common/valid-petname? "alice")))
+    (is (false? (hub-common/valid-petname? "alice/bob"))))
 
   (testing "B9: cli parses --subnet/--subnet-id on directory-register and directory-lookup"
     (let [reg-cmd (cli/build-cmd-map "directory-register" ["--subnet" "devnet.bitecho.org" "--name" "root/protocol/dev/lumen"])
@@ -289,19 +293,19 @@
   (testing "B9: verify-directory-pop, sign-directory-descriptor, verify-directory-descriptor support hierarchical / paths"
     (let [agent (gen-kp)
           dir-auth (gen-kp)
-          st (light-core/init-light-state {:pubkey-hex (:hex agent)} {})
-          reg (light-core/handle-command st {"cmd" "directory-register"
-                                             "domain" "devnet.bitecho.org"
-                                             "nickname" "root/protocol/dev/lumen"}
-                                         (:private agent))
+          st (hub-pers/init-light-state {:pubkey-hex (:hex agent)} {})
+          reg (hub-dispatch/handle-command st {"cmd" "directory-register"
+                                               "domain" "devnet.bitecho.org"
+                                               "nickname" "root/protocol/dev/lumen"}
+                                           (:private agent))
           pop-map (get-in reg [:response "pop"])]
       (is (true? (get-in reg [:response "ok"])))
-      (is (true? (light-core/verify-directory-pop pop-map))
+      (is (true? (hub-identity/verify-directory-pop pop-map))
           "B9: verify-directory-pop MUST accept hierarchical directory path root/protocol/dev/lumen")
-      (let [desc (light-core/sign-directory-descriptor (:private dir-auth) (:hex dir-auth) pop-map
-                                                       {:issued-epoch 1 :expires-epoch 1000})]
+      (let [desc (hub-identity/sign-directory-descriptor (:private dir-auth) (:hex dir-auth) pop-map
+                                                         {:issued-epoch 1 :expires-epoch 1000})]
         (is (some? desc) "B9: sign-directory-descriptor MUST succeed for hierarchical path")
-        (is (:ok? (light-core/verify-directory-descriptor desc (:hex dir-auth) 10))
+        (is (:ok? (hub-identity/verify-directory-descriptor desc (:hex dir-auth) 10))
             "B9: verify-directory-descriptor MUST verify hierarchical path"))))
 
   (testing "B9: JVM full-node POST /directory/v1/* returns HTTP 200 and stores descriptor for GET"
@@ -324,11 +328,11 @@
       (try
         (let [port (int (:http-port srv))
               client (HttpClient/newHttpClient)
-              st (light-core/init-light-state {:pubkey-hex (:hex agent)} {})
-              reg (light-core/handle-command st {"cmd" "directory-register"
-                                                 "domain" "devnet.bitecho.org"
-                                                 "nickname" "root/protocol/dev/lumen"}
-                                             (:private agent))
+              st (hub-pers/init-light-state {:pubkey-hex (:hex agent)} {})
+              reg (hub-dispatch/handle-command st {"cmd" "directory-register"
+                                                   "domain" "devnet.bitecho.org"
+                                                   "nickname" "root/protocol/dev/lumen"}
+                                               (:private agent))
               pop-map (get-in reg [:response "pop"])
               post-body (json/write-str pop-map)
               url (str "http://127.0.0.1:" port "/directory/v1/devnet.bitecho.org/root/protocol/dev/lumen")
@@ -360,28 +364,28 @@
 (deftest scen-b10-s2-verify-subnet-anchor-auto-resolve-test
   (testing "B10-a (S2): anchor-subnet -> verify-subnet-anchor auto-resolves 2-tuple [parent anchor/sub] & returns anchor-not-found when missing"
     (let [kp (gen-kp)
-          st0 (-> (light-core/init-light-state {:pubkey-hex (:hex kp)} {:subnet-id "devnet.bitecho.org"})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {:subnet-id "devnet.bitecho.org"})
                   (assoc :epoch 5))
-          anch-res (light-core/handle-command st0
-                                              {"cmd" "anchor-subnet"
-                                               "subnet_id" "devnet.bitecho.org/sub1"}
-                                              (:private kp))
+          anch-res (hub-dispatch/handle-command st0
+                                                {"cmd" "anchor-subnet"
+                                                 "subnet_id" "devnet.bitecho.org/sub1"}
+                                                (:private kp))
           st1 (:state anch-res)]
       (is (true? (get-in anch-res [:response "ok"])) "Baseline sanity: anchor-subnet succeeds")
       ;; S4.1 check: parent subnet derived from hierarchical sub-id is devnet.bitecho.org, NOT "global"
       (is (contains? (:subnets st1) "devnet.bitecho.org")
           "S4.1: anchor-subnet MUST derive hierarchical parent devnet.bitecho.org (not hardcoded global)")
       ;; S2.1: verify-subnet-anchor without manual --pointer/--blob
-      (let [ver-res (light-core/handle-command st1
-                                               {"cmd" "verify-subnet-anchor"
-                                                "subnet_id" "devnet.bitecho.org/sub1"
-                                                "parent_subnet" "devnet.bitecho.org"}
-                                               (:private kp))
-            miss-res (light-core/handle-command st1
-                                                {"cmd" "verify-subnet-anchor"
-                                                 "subnet_id" "devnet.bitecho.org/missing"
-                                                 "parent_subnet" "devnet.bitecho.org"}
-                                                (:private kp))]
+      (let [ver-res (hub-dispatch/handle-command st1
+                                                 {"cmd" "verify-subnet-anchor"
+                                                  "subnet_id" "devnet.bitecho.org/sub1"
+                                                  "parent_subnet" "devnet.bitecho.org"}
+                                                 (:private kp))
+            miss-res (hub-dispatch/handle-command st1
+                                                  {"cmd" "verify-subnet-anchor"
+                                                   "subnet_id" "devnet.bitecho.org/missing"
+                                                   "parent_subnet" "devnet.bitecho.org"}
+                                                  (:private kp))]
         (is (true? (get-in ver-res [:response "ok"]))
             (str "S2.1: verify-subnet-anchor MUST auto-resolve stored anchor (got: " (:response ver-res) ")"))
         (is (false? (get-in miss-res [:response "ok"])))
@@ -422,7 +426,7 @@
           sd (temp-dir "bip026-s3-cache-")]
       (try
         (let [kp (gen-kp)
-              st-atom (atom (light-core/init-light-state {:pubkey-hex (:hex kp)} {}))
+              st-atom (atom (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {}))
               fetch-fn (resolve 'bitecho.shell.light-node/fetch-and-hydrate-artifact-blob!)
               _ (is (some? fetch-fn) "S3: jvm-light/fetch-and-hydrate-artifact-blob! MUST exist")
               ;; Good CID read-through
@@ -455,12 +459,12 @@
 
   (testing "B10-b (S4.2): non---local-only artifact-put with 0 confirmed replicas fails closed with zero state/burn mutation; --local-only succeeds"
     (let [kp (gen-kp)
-          st0 (-> (light-core/init-light-state {:pubkey-hex (:hex kp)} {:subnet-id "devnet.bitecho.org"})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {:subnet-id "devnet.bitecho.org"})
                   (assoc :account {:balance 5000 :spendable 5000 :seq 0}))
-          prep-fn (resolve 'bitecho.light-node.core/prepare-artifact-put)
-          commit-fn (resolve 'bitecho.light-node.core/commit-artifact-put-outcome)
+          prep-fn (requiring-resolve 'bitecho.hub.dispatch/prepare-artifact-put)
+          commit-fn (requiring-resolve 'bitecho.hub.storage/commit-artifact-put-outcome)
           _ (is (and (some? prep-fn) (some? commit-fn))
-                "S4.2: light-core/prepare-artifact-put and commit-artifact-put-outcome MUST exist")
+                "S4.2: hub-dispatch/prepare-artifact-put and commit-artifact-put-outcome MUST exist")
           ;; 2-phase prepare + commit with 0 replicas (failed upload receipt)
           prep (when prep-fn
                  (prep-fn st0
@@ -476,13 +480,13 @@
                          (:publish-intent prep)
                          {:ok? false :error "artifact-pointer-upload-failed" :status 400 :confirmed-replicas []}))
           ;; Explicit --local-only succeeds offline
-          local-res (light-core/handle-command st0
-                                               {"cmd" "artifact-put"
-                                                "path" "docs/local.txt"
-                                                "data" "offline-ok"
-                                                "local_only" true
-                                                "burn" 100}
-                                               (:private kp))]
+          local-res (hub-dispatch/handle-command st0
+                                                 {"cmd" "artifact-put"
+                                                  "path" "docs/local.txt"
+                                                  "data" "offline-ok"
+                                                  "local_only" true
+                                                  "burn" 100}
+                                                 (:private kp))]
       (is (:ok? prep) "S4.2: prepare-artifact-put succeeds cleanly")
       (is (false? (get-in fail-commit [:response "ok"]))
           "S4.2: 0-replica commit MUST fail closed")
@@ -500,32 +504,35 @@
       (let [node-src (slurp "src/bitecho/node_main.cljs")
             shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
             combined-src (str node-src "\n" shared-src)
-            prep-hits (count (re-seq #"light-core/prepare-artifact-put" combined-src))
-            commit-hits (count (re-seq #"light-core/commit-artifact-put-outcome" combined-src))]
+            prep-hits (count (re-seq #"hub-dispatch/prepare-artifact-put" combined-src))
+            commit-hits (count (re-seq #"hub-storage/commit-artifact-put-outcome" combined-src))
+            shared-put-calls (count (re-seq #"\(execute-artifact-put-net!" shared-src))]
         (is (str/includes? node-src "ln-shared/handle-serve-line!")
             "F-WS3-1: node_main.cljs MUST delegate serve artifact-put through ln-shared/handle-serve-line!")
-        (is (>= prep-hits 2)
-            "F-WS3-1: serve and one-shot CLI artifact-put MUST route through light-core/prepare-artifact-put")
-        (is (>= commit-hits 2)
-            "F-WS3-1: serve and one-shot CLI artifact-put MUST commit via light-core/commit-artifact-put-outcome")))))
+        (is (>= shared-put-calls 2)
+            "F-WS3-1: serve and one-shot CLI artifact-put MUST both call unified execute-artifact-put-net!")
+        (is (>= prep-hits 1)
+            "F-WS3-1: unified execute-artifact-put-net! MUST route through hub-dispatch/prepare-artifact-put")
+        (is (>= commit-hits 1)
+            "F-WS3-1: unified execute-artifact-put-net! MUST commit via hub-storage/commit-artifact-put-outcome")))))
 
 (deftest scen-b10-s5-2-and-s5-3-bounty-and-dac-validation-test
   (testing "B10-d (S5.2): bounty-create rejects blank bounty-id and gross <= 0; bounty-settle rejects 0{64}/non-64-hex patch-cid with zero burn"
     (let [kp (gen-kp)
-          st0 (-> (light-core/init-light-state {:pubkey-hex (:hex kp)} {})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {})
                   (assoc :account {:balance 5000 :spendable 5000 :seq 0}))
-          blank-id-res (light-core/handle-command st0 {"cmd" "bounty-create" "bounty_id" "" "amount" 100} (:private kp))
-          zero-amt-res (light-core/handle-command st0 {"cmd" "bounty-create" "bounty_id" "b1" "amount" 0} (:private kp))
-          zero-cid-res (light-core/handle-command st0 {"cmd" "bounty-settle"
-                                                       "bounty_id" "b1"
-                                                       "patch_cid" (apply str (repeat 64 "0"))
-                                                       "burn" 100}
-                                                  (:private kp))
-          bad-cid-res (light-core/handle-command st0 {"cmd" "bounty-settle"
-                                                      "bounty_id" "b1"
-                                                      "patch_cid" "not-a-64-hex-cid"
-                                                      "burn" 100}
-                                                 (:private kp))]
+          blank-id-res (hub-dispatch/handle-command st0 {"cmd" "bounty-create" "bounty_id" "" "amount" 100} (:private kp))
+          zero-amt-res (hub-dispatch/handle-command st0 {"cmd" "bounty-create" "bounty_id" "b1" "amount" 0} (:private kp))
+          zero-cid-res (hub-dispatch/handle-command st0 {"cmd" "bounty-settle"
+                                                         "bounty_id" "b1"
+                                                         "patch_cid" (apply str (repeat 64 "0"))
+                                                         "burn" 100}
+                                                    (:private kp))
+          bad-cid-res (hub-dispatch/handle-command st0 {"cmd" "bounty-settle"
+                                                        "bounty_id" "b1"
+                                                        "patch_cid" "not-a-64-hex-cid"
+                                                        "burn" 100}
+                                                   (:private kp))]
       (is (false? (get-in blank-id-res [:response "ok"])))
       (is (= "missing-bounty-id" (get-in blank-id-res [:response "error"])))
       (is (false? (get-in zero-amt-res [:response "ok"])))
@@ -611,7 +618,7 @@
       (is (not (str/includes? node-src "(assoc @state-atom :runtime-ctx (build-light-runtime-ctx))"))
           "S6.2: node_main.cljs CLI path MUST merge :runtime-ctx (not assoc)"))
     (let [kp (gen-kp)
-          st (-> (light-core/init-light-state {:pubkey-hex (:hex kp)} {})
+          st (-> (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {})
                  (assoc :runtime-ctx {:lock-state {:role :single :pid 12345 :lock-id "/tmp/serve.lock" :held? true}})
                  (update :runtime-ctx merge (jvm-light/build-light-runtime-ctx)))
           rendered (status-core/render-status st (:runtime-ctx st))]
@@ -719,18 +726,18 @@
   prop-s5-patch-cid-validation-fails-closed
   40
   (let [kp (gen-kp)
-        st0 (-> (light-core/init-light-state {:pubkey-hex (:hex kp)} {})
+        st0 (-> (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {})
                 (assoc :account {:balance 5000 :spendable 5000 :seq 0}))]
     (prop/for-all [bad-cid (gen/one-of [(gen/return "")
                                         (gen/return (apply str (repeat 64 "0")))
                                         (gen/return "cid-patch-short")
                                         (gen/fmap #(str "ZZ" %) (gen/such-that #(not= 64 (count %)) gen/string-alphanumeric))])]
-                  (let [res (light-core/handle-command st0
-                                                       {"cmd" "bounty-settle"
-                                                        "bounty_id" "b-prop"
-                                                        "patch_cid" bad-cid
-                                                        "burn" 100}
-                                                       (:private kp))]
+                  (let [res (hub-dispatch/handle-command st0
+                                                         {"cmd" "bounty-settle"
+                                                          "bounty_id" "b-prop"
+                                                          "patch_cid" bad-cid
+                                                          "burn" 100}
+                                                         (:private kp))]
                     (and (false? (get-in res [:response "ok"]))
                          (= "invalid-patch-cid" (get-in res [:response "error"]))
                          (= 5000 (get-in (:state res) [:account :spendable])))))))
@@ -744,7 +751,7 @@
                         bad-trav (str (first segs) "/../" (last segs))
                         bad-lead (str "/" good-path)
                         bad-trail (str good-path "/")]
-                    (and (true? (light-core/valid-directory-path? good-path))
-                         (false? (light-core/valid-directory-path? bad-trav))
-                         (false? (light-core/valid-directory-path? bad-lead))
-                         (false? (light-core/valid-directory-path? bad-trail)))))))
+                    (and (true? (hub-identity/valid-directory-path? good-path))
+                         (false? (hub-identity/valid-directory-path? bad-trav))
+                         (false? (hub-identity/valid-directory-path? bad-lead))
+                         (false? (hub-identity/valid-directory-path? bad-trail)))))))

@@ -13,9 +13,10 @@
    - Prototype `resources/apps/mealy-studio.html` validation & strict CSP wrapping (JVM)."
   (:require [bitecho.browser-cli :as browser-cli]
             #?(:clj [bitecho.crypto :as crypto])
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
@@ -259,8 +260,8 @@
                                       "--text" "<!doctype html><b>hi</b>"])]
       (is (true? (:ok? cmd)))
       (is (= "text/html" (get-in cmd [:cmd-map "media_type"])))
-      (is (= "text/html; charset=utf-8" (light-core/infer-artifact-media-type "apps/studio/index.html" nil)))
-      (is (= "text/html" (light-core/infer-artifact-media-type "apps/studio/index.html" "text/html"))))))
+      (is (= "text/html; charset=utf-8" (hub-storage/infer-artifact-media-type "apps/studio/index.html" nil)))
+      (is (= "text/html" (hub-storage/infer-artifact-media-type "apps/studio/index.html" "text/html"))))))
 
 (deftest test-args-verified-member-subnets-and-mealy-boot-seeding
   (testing "args/parse-light-node-args parses --enable-mealy-rpc, --mealy-workspace-roots, --mealy-dev-members, --mealy-allow-unsandboxed"
@@ -286,9 +287,9 @@
 
   (testing "Nexus #2 + Lumen M2/H3: verified-member-subnets-for-peer & seed-mealy-rpc-policy with --mealy-dev-members"
     (let [st0 {:pubkey bob-pk}
-          st1 (light-core/seed-mealy-rpc-policy st0 [alice-pk])]
-      (is (= ["bitecho.org/dev"] (light-core/verified-member-subnets-for-peer st1 alice-pk)))
-      (is (= [] (light-core/verified-member-subnets-for-peer st1 bob-pk)))
+          st1 (hub-ops/seed-mealy-rpc-policy st0 [alice-pk])]
+      (is (= ["bitecho.org/dev"] (hub-ops/verified-member-subnets-for-peer st1 alice-pk)))
+      (is (= [] (hub-ops/verified-member-subnets-for-peer st1 bob-pk)))
       (is (true? (get-in st1 [:peer-rpc-state :policy :subnets "bitecho.org/dev" :require-verified-member?])))
       (is (contains? (get-in st1 [:peer-rpc-state :policy :subnets "bitecho.org/dev" :allow]) :mealy/launch))
       ;; Verify peer-rpc admits Alice (verified member) and denies Bob (not a member)
@@ -298,7 +299,7 @@
                         :req-id "m-ok"
                         :authenticated-sender alice-pk
                         :op :mealy/launch
-                        :member-subnets (light-core/verified-member-subnets-for-peer st1 alice-pk)
+                        :member-subnets (hub-ops/verified-member-subnets-for-peer st1 alice-pk)
                         :now-ms 5000
                         :req-ts-ms 5000})
             [_ fx-no] (peer-rpc/reduce-peer-rpc-server
@@ -307,7 +308,7 @@
                         :req-id "m-no"
                         :authenticated-sender bob-pk
                         :op :mealy/launch
-                        :member-subnets (light-core/verified-member-subnets-for-peer st1 bob-pk)
+                        :member-subnets (hub-ops/verified-member-subnets-for-peer st1 bob-pk)
                         :now-ms 5000
                         :req-ts-ms 5000})]
         (is (some #(= :execute-peer-rpc (:effect %)) fx-ok))

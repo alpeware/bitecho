@@ -5,12 +5,12 @@
      via `bitecho.fressian/decode-local-persistence-wire` (32 MiB local cap; network `decode-wire`
      remains strictly capped at 1 MiB).
    - Item 4: Pure `state-root/mirror-to-events-log?` suppressing bulky `ctl` response mirroring.
-   - Item 10: Pure `light-core/should-attempt-inband-chain-state-fallback?` + `--relay-only` flag.
+   - Item 10: Pure `hub-pers/should-attempt-inband-chain-state-fallback?` + `--relay-only` flag.
    - Item 11 (Gate 5a): Pure `core-mesh/should-serve-agent-rpc?` anonymous ephemeral RPC late-reply guard."
   (:require [bitecho.core.mesh :as core-mesh]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state.root :as state-root]
             [clojure.test :refer [deftest is testing]]
@@ -102,12 +102,12 @@
           _ (is (> legacy-size (* 1536 1024))
                 (str "Expected legacy state > 1.5 MiB, got " legacy-size))
           ;; 2. Legacy decode strips broadcast duplicates from :inbox while keeping DMs
-          decoded-legacy (light-core/decode-light-state legacy-uncompressed)
+          decoded-legacy (hub-pers/decode-light-state legacy-uncompressed)
           _ (is (= 512 (count (:broadcast-inbox decoded-legacy))))
           _ (is (= [dm-entry] (:inbox decoded-legacy)))
           _ (is (= (set seen-ids) (:broadcast-seen decoded-legacy)))
           ;; 3. Re-encode with BIP-033 dedup + BTEC+LZ4 compression
-          encoded-new (light-core/encode-light-state decoded-legacy)
+          encoded-new (hub-pers/encode-light-state decoded-legacy)
           new-size (fressian/count-bytes encoded-new)
           _ (is (fressian/btec-compressed-frame? encoded-new))
           _ (is (<= new-size 1280000)
@@ -115,7 +115,7 @@
           _ (is (<= new-size (long (* 0.30 legacy-size)))
                 (str "Expected >= 70% size reduction: legacy=" legacy-size " new=" new-size))
           ;; 4. Local persistence decode succeeds even when uncompressed payload > 1 MiB
-          roundtripped (light-core/decode-light-state encoded-new)]
+          roundtripped (hub-pers/decode-light-state encoded-new)]
       (is (map? roundtripped))
       (is (= 512 (count (:broadcast-inbox roundtripped))))
       (is (= [dm-entry] (:inbox roundtripped)))
@@ -124,7 +124,7 @@
       (is (= seen-ids (:broadcast-seen-order roundtripped)))
       (is (= "cid2" (get-in roundtripped [:pointers "p/2" :target])))
       ;; M1: :artifact-pointers omitted on disk by dedup, but hydrated back on decode so all runtime readers work
-      (is (not (contains? (light-core/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers)))
+      (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers)))
       (is (= "cid1" (get-in roundtripped [:artifact-pointers "p/1" :target])))
       (is (= "cid2" (get-in roundtripped [:artifact-pointers "p/2" :target])))
       (is (= (:pointers roundtripped) (:artifact-pointers roundtripped)))
@@ -155,24 +155,24 @@
 
 (deftest item10-relay-only-sync-fallback-and-flag-inventory-test
   (testing "Relay-only / proxy-only (`--transport connect` / `http-relay`) skips in-band UDP/TCP fallback, retries backup relays, and registers `--relay-only`"
-    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
-    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only true})))
-    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport "http-relay"})))
-    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport :http-relay})))
-    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport "connect"})))
-    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport :connect})))
-    (is (true? (light-core/should-attempt-inband-chain-state-fallback? {})))
-    (is (true? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"})))
+    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
+    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only true})))
+    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "http-relay"})))
+    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :http-relay})))
+    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"})))
+    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :connect})))
+    (is (true? (hub-pers/should-attempt-inband-chain-state-fallback? {})))
+    (is (true? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"})))
     (is (some #{"--relay-only"} cli/known-command-flags))
     ;; Backup relay fallback chain: primary + backup ns1->ns2->ns3 deduplicated in order
     (let [devnet-boot {:nodes {:n1 {:ip "35.212.172.159"}}}
-          urls (light-core/bootstrap-relay-urls devnet-boot {})]
+          urls (hub-pers/bootstrap-relay-urls devnet-boot {})]
       (is (= ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"] urls)))
     (let [custom-boot {:relay-url "https://ns2.bitecho.org"
                        :https-relay-urls ["https://ns2.bitecho.org" "https://ns3.bitecho.org" "https://ns1.bitecho.org"]}
-          urls (light-core/bootstrap-relay-urls custom-boot {})]
+          urls (hub-pers/bootstrap-relay-urls custom-boot {})]
       (is (= ["https://ns2.bitecho.org" "https://ns3.bitecho.org" "https://ns1.bitecho.org"] urls)))
-    (is (empty? (light-core/bootstrap-relay-urls {:relay-url "https://ns1.bitecho.org"}
+    (is (empty? (hub-pers/bootstrap-relay-urls {:relay-url "https://ns1.bitecho.org"}
                                                  {:use-relay-fast-path? false})))))
 
 ;; =============================================================================

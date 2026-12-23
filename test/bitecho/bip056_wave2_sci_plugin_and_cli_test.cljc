@@ -12,9 +12,9 @@
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.ops :as hub-ops]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
             [bitecho.transport.sci-plugin :as sci-plugin]
@@ -286,8 +286,8 @@
           cmd-inst (light-cli/build-cmd-map "plugin" ["install" "--name" "echo-calc" "--file" "/tmp/m.edn"
                                                       "--in" "/tmp/s.cljc" "--cid" "abc" "--authority" pk-auth
                                                       "--subnet" "bitecho.org/dev" "--mode" "cap/kv-scoped"])
-          st-off (light-core/enable-plugin-rpc-policy {} false)
-          st-on (light-core/enable-plugin-rpc-policy {} true)
+          st-off (hub-ops/enable-plugin-rpc-policy {} false)
+          st-on (hub-ops/enable-plugin-rpc-policy {} true)
           [st-deny fx-deny] (peer-rpc/reduce-peer-rpc-server
                              (:peer-rpc-state st-off)
                              {:type :admit-req
@@ -314,7 +314,7 @@
 
 (deftest lumen-wave2-r1-regressions-test
   (testing "M1: peer-rpc lets plugin-op? bypass global [sender req-id] replay so plugin_rpc scoped idempotency is authoritative"
-    (let [st0 (:peer-rpc-state (light-core/enable-plugin-rpc-policy {} true))
+    (let [st0 (:peer-rpc-state (hub-ops/enable-plugin-rpc-policy {} true))
           [st1 fx1] (peer-rpc/reduce-peer-rpc-server
                      st0 {:type :admit-req
                           :req-id "r-1"

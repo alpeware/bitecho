@@ -15,7 +15,8 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -133,10 +134,10 @@
                     :pointer/timestamp 1796880000000
                     :pointer/proof {:proof/type :self}}
           hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider alice))
-          st0 (light/init-light-state (:spki-pub alice)
+          st0 (hub-pers/init-light-state (:spki-pub alice)
                                       {:subnet-id "devnet.bitecho.org"
                                        :subscribed-subnets #{"bitecho.org/dev"}})
-          res (light/handle-wire-payload st0
+          res (hub-dispatch/handle-wire-payload st0
                                          {:type :storage-replicate
                                           :subnet-id "bitecho.org/dev"
                                           :path "plans/repl-test.edn"

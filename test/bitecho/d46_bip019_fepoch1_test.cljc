@@ -13,7 +13,8 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.observability.core :as obs]
             [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]
@@ -356,18 +357,18 @@
                 (let [t0 1795200000000
                       st0 {:pubkey "abc" :epoch frozen-epoch :account {:finalized-epoch frozen-epoch :balance 1000 :spendable 1000}}
                       ;; First observation at t0 establishes baseline -> ok, synced, not stalled
-                      r1 (light-core/evaluate-auto-sync-stall st0 frozen-epoch t0 {:stall-threshold-ms threshold-ms})
+                      r1 (hub-sync/evaluate-auto-sync-stall st0 frozen-epoch t0 {:stall-threshold-ms threshold-ms})
                       ;; Observation before threshold -> still ok, synced, not stalled
                       t-mid (+ t0 (quot threshold-ms 2))
-                      r2 (light-core/evaluate-auto-sync-stall (:state r1) frozen-epoch t-mid {:stall-threshold-ms threshold-ms})
+                      r2 (hub-sync/evaluate-auto-sync-stall (:state r1) frozen-epoch t-mid {:stall-threshold-ms threshold-ms})
                       ;; Observation at/beyond threshold with same frozen-epoch -> STALLED!
                       t-stalled (+ t0 threshold-ms extra-stall-ms)
-                      r3 (light-core/evaluate-auto-sync-stall (:state r2) frozen-epoch t-stalled {:stall-threshold-ms threshold-ms})
-                      status-stalled (light-core/exec-status (:state r3))
+                      r3 (hub-sync/evaluate-auto-sync-stall (:state r2) frozen-epoch t-stalled {:stall-threshold-ms threshold-ms})
+                      status-stalled (hub-ops/exec-status (:state r3))
                       ;; Finalized epoch advances -> stall clears!
                       t-rec (+ t-stalled 6000)
-                      r4 (light-core/evaluate-auto-sync-stall (:state r3) (inc frozen-epoch) t-rec {:stall-threshold-ms threshold-ms})
-                      status-recovered (light-core/exec-status (:state r4))]
+                      r4 (hub-sync/evaluate-auto-sync-stall (:state r3) (inc frozen-epoch) t-rec {:stall-threshold-ms threshold-ms})
+                      status-recovered (hub-ops/exec-status (:state r4))]
                   (and (true? (:ok? r1)) (true? (:synced? r1)) (false? (:stalled? r1)) (nil? (:diagnose r1))
                        (true? (:ok? r2)) (true? (:synced? r2)) (false? (:stalled? r2)) (nil? (:diagnose r2))
                        (false? (:ok? r3))

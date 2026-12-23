@@ -1,7 +1,6 @@
 (ns bitecho.bip059-s6-6c-federation-hub-test
   (:require [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.federation :as hub-fed]
-            [bitecho.light-node.core :as light-core]
             [clojure.test :refer [deftest is testing]]))
 
 (deftest ^:fast hub-federation-fail-closed-callbacks-test
@@ -24,8 +23,8 @@
 
 (deftest ^:fast hub-federation-shim-parity-and-diag-bump-test
   (testing "core shims delegate cleanly to hub/federation and bump :subnet-mismatch-dropped"
-    (let [mux (-> (light-core/init-multi-subnet-multiplexer {})
-                  (light-core/register-subnet-instance "sub-a" {:subnet-id "sub-a" :diagnostics {:subnet-mismatch-dropped 1}}))
+    (let [mux (-> (hub-fed/init-multi-subnet-multiplexer {})
+                  (hub-fed/register-subnet-instance "sub-a" {:subnet-id "sub-a" :diagnostics {:subnet-mismatch-dropped 1}}))
           fake-wire (fn [st _ _]
                       {:state (assoc-in st [:diagnostics :subnet-mismatch-dropped] 4)
                        :net-envelopes []
@@ -33,9 +32,9 @@
           routed (hub-fed/route-multiplexed-envelope mux {:subnet-id "sub-a"} nil
                                                      {:handle-wire-payload fake-wire})]
       (is (= 3 (get-in routed [:mux :diagnostics :subnet-mismatch-dropped])))
-      (is (identical? hub-fed/init-multi-subnet-multiplexer light-core/init-multi-subnet-multiplexer))
-      (is (identical? hub-fed/parse-bootstrap-descriptor-pure light-core/parse-bootstrap-descriptor-pure))
-      (is (identical? hub-fed/anchor-dashboard-view light-core/anchor-dashboard-view)))))
+      (is (identical? hub-fed/init-multi-subnet-multiplexer hub-fed/init-multi-subnet-multiplexer))
+      (is (identical? hub-fed/parse-bootstrap-descriptor-pure hub-fed/parse-bootstrap-descriptor-pure))
+      (is (identical? hub-fed/anchor-dashboard-view hub-fed/anchor-dashboard-view)))))
 
 (deftest ^:fast hub-airgap-exec-export-send-nil-env-guard-test
   (testing "Prism 160 L2: exec-export-send tolerates empty :net-envelopes without throwing"

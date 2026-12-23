@@ -21,7 +21,8 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.status.core :as status-core]
             [clojure.string :as str]
             #?(:clj [bitecho.shell.http :as shell-http])
@@ -491,7 +492,7 @@
   (testing "Attempting to send on a :quarantined? true session fails closed with canonical :session-quarantined"
     (let [kp-map (crypto/generate-keypair 42)
           pub-hex (fressian/bytes->hex (:public kp-map))
-          state (-> (light-core/init-light-state {:pubkey-hex pub-hex :keypair kp-map} {})
+          state (-> (hub-pers/init-light-state {:pubkey-hex pub-hex :keypair kp-map} {})
                     (assoc-in [:sessions "sess-q"] {:peer "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                                     :state "open"
                                                     :epoch 3
@@ -501,7 +502,7 @@
                                                     :rekey-required? true
                                                     :reoffer-recommended? true
                                                     :quarantine-reason :stale-backup-tx-seq-rollback}))
-          res (light-core/handle-command state {"cmd" "send" "session_id" "sess-q" "text" "hello"} (:private kp-map))]
+          res (hub-dispatch/handle-command state {"cmd" "send" "session_id" "sess-q" "text" "hello"} (:private kp-map))]
       (is (false? (get-in res [:response "ok"])))
       (is (= "session-quarantined" (get-in res [:response "error"])))
       (is (= "session" (get-in res [:response "category"])))

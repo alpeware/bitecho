@@ -15,8 +15,10 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as args]
-            [bitecho.light-node.core :as core]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
@@ -36,7 +38,7 @@
         kp (crypto/pure-ed25519-keypair seed)
         pk (basalt/bytes->hex (:public kp))
         sk (:private kp)
-        st (assoc (core/init-light-state {:pubkey-hex pk} {:epoch epoch :economy-enabled? false})
+        st (assoc (hub-pers/init-light-state {:pubkey-hex pk} {:epoch epoch :economy-enabled? false})
                   :finalized-epoch epoch
                   :epoch epoch)]
     {:state st :pk pk :sk sk}))
@@ -46,7 +48,7 @@
    (deliver-envelopes recv-state recv-sk envs {:now-ms 1000050}))
   ([recv-state recv-sk envs transport-opts]
    (reduce (fn [{:keys [state net-envelopes stdout-events]} env]
-             (let [res (core/handle-wire-payload state (fressian/encode-wire env) recv-sk transport-opts)]
+             (let [res (hub-dispatch/handle-wire-payload state (fressian/encode-wire env) recv-sk transport-opts)]
                {:state (:state res)
                 :net-envelopes (into net-envelopes (:net-envelopes res))
                 :stdout-events (into stdout-events (:stdout-events res))}))
@@ -55,12 +57,12 @@
 
 (defn- establish-e2ee-session
   [alice bob]
-  (let [r-offer (core/handle-command (:state alice) {"cmd" "offer" "to" (:pk bob) "now_ms" 1000000} (:sk alice))
+  (let [r-offer (hub-dispatch/handle-command (:state alice) {"cmd" "offer" "to" (:pk bob) "now_ms" 1000000} (:sk alice))
         a1 (:state r-offer)
         sid (get-in r-offer [:response "session_id"])
         d1 (deliver-envelopes (:state bob) (:sk bob) (:net-envelopes r-offer))
         b1 (:state d1)
-        r-acc (core/handle-command b1 {"cmd" "accept" "session_id" sid "now_ms" 1000001} (:sk bob))
+        r-acc (hub-dispatch/handle-command b1 {"cmd" "accept" "session_id" sid "now_ms" 1000001} (:sk bob))
         b2 (:state r-acc)
         d2 (deliver-envelopes a1 (:sk alice) (:net-envelopes r-acc))
         a2 (:state d2)]
@@ -323,8 +325,8 @@
           bob0 (make-node 52 200)
           {:keys [session-id alice bob]} (establish-e2ee-session alice0 bob0)
           ;; Enable --enable-peer-devops-admin on bob and grant alice :devops/service-restart
-          bob-enabled (core/enable-peer-devops-admin-policy (:state bob))
-          b-grant (core/handle-command bob-enabled
+          bob-enabled (hub-ops/enable-peer-devops-admin-policy (:state bob))
+          b-grant (hub-dispatch/handle-command bob-enabled
                                        {"cmd" "rpc-policy"
                                         "peer" (:pk alice)
                                         "allow" "devops/service-restart,devops/disk-free"
@@ -334,7 +336,7 @@
           exec-count (atom 0)
           run-host-exec! (fn [bob-st exec-evt]
                            (swap! exec-count inc)
-                           (core/handle-command
+                           (hub-dispatch/handle-command
                             bob-st
                             {"cmd" "rpc-respond"
                              "session_id" (get exec-evt "session_id")
@@ -347,7 +349,7 @@
                              "now_ms" 1000025}
                             (:sk bob)))
           ;; 1st request: fresh execution
-          r1 (core/handle-command (:state alice)
+          r1 (hub-dispatch/handle-command (:state alice)
                                   {"cmd" "rpc"
                                    "session_id" session-id
                                    "op" "devops/service-restart"
@@ -368,7 +370,7 @@
           _ (is (not (str/includes? (str (get-in res-evt1 ["result" :output])) "TOPSECRET123")))
 
           ;; 2nd request (LIVE REPLAY with same req-id): MUST return cached redacted response & 0 host executions!
-          r2 (core/handle-command (:state a1)
+          r2 (hub-dispatch/handle-command (:state a1)
                                   {"cmd" "rpc"
                                    "session_id" session-id
                                    "op" "devops/service-restart"

@@ -14,7 +14,9 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -42,7 +44,7 @@
 
 (defn- make-pinned-light-state
   [subnet auth-spki pinned-dsa-pk]
-  (-> (light-core/init-light-state {:pubkey auth-spki} {:subnet-id subnet :epoch 500})
+  (-> (hub-pers/init-light-state {:pubkey auth-spki} {:subnet-id subnet :epoch 500})
       (assoc-in [:subnets subnet :policy :subnet/gate :gate/trusted-mldsa65-pubkeys]
                 {auth-spki pinned-dsa-pk})))
 
@@ -71,12 +73,12 @@
 (deftest replication-pointer-verify-ctx-extracts-subnet-and-state-pins-test
   (let [actor (make-hybrid-actor "ctx")
         subnet "bitecho.org/dev"
-        st-unpinned (light-core/init-light-state {:pubkey (:ed-spki actor)} {:subnet-id subnet})
+        st-unpinned (hub-pers/init-light-state {:pubkey (:ed-spki actor)} {:subnet-id subnet})
         st-subnet-pinned (make-pinned-light-state subnet (:ed-spki actor) (:honest-dsa-pk actor))
         st-state-pinned (assoc st-unpinned :trusted-mldsa65-pubkeys {(:ed-spki actor) (:honest-dsa-pk actor)})]
-    (is (nil? (light-core/replication-pointer-verify-ctx st-unpinned subnet)))
-    (let [ctx-sub (light-core/replication-pointer-verify-ctx st-subnet-pinned subnet)
-          ctx-st (light-core/replication-pointer-verify-ctx st-state-pinned subnet)]
+    (is (nil? (hub-wire/replication-pointer-verify-ctx st-unpinned subnet)))
+    (let [ctx-sub (hub-wire/replication-pointer-verify-ctx st-subnet-pinned subnet)
+          ctx-st (hub-wire/replication-pointer-verify-ctx st-state-pinned subnet)]
       (is (true? (:replication-pin-only? ctx-sub)))
       (is (= {(:ed-spki actor) (:honest-dsa-pk actor)} (:trusted-mldsa65-pubkeys ctx-sub)))
       (is (= {(:ed-spki actor) (:honest-dsa-pk actor)} (:trusted-mldsa65-pubkeys ctx-st))))))
@@ -100,7 +102,7 @@
             crqc-ptr (data/sign-pointer-hybrid base-ptr (:crqc-prov actor))
             ed-downgrade-ptr (data/sign-pointer (:ed-priv actor) base-ptr)]
         (testing (str (name msg-type) ": CRQC-substituted ML-DSA-65 pointer is REJECTED fail-closed")
-          (let [res (light-core/handle-wire-payload st0 {:bitecho/type msg-type
+          (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                          :subnet-id subnet
                                                          :path path
                                                          :blob blob
@@ -112,7 +114,7 @@
             (is (= "pqc-mldsa65-pk-mismatch" (get (first (:stdout-events res)) "cause")))))
 
         (testing (str (name msg-type) ": classical Ed25519 downgrade for pinned authority is REJECTED fail-closed")
-          (let [res (light-core/handle-wire-payload st0 {:bitecho/type msg-type
+          (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                          :subnet-id subnet
                                                          :path path
                                                          :blob blob
@@ -124,7 +126,7 @@
             (is (= "pqc-downgrade-rejected" (get (first (:stdout-events res)) "cause")))))
 
         (testing (str (name msg-type) ": honest pinned ML-DSA-65 hybrid pointer is ACCEPTED and cached")
-          (let [res (light-core/handle-wire-payload st0 {:bitecho/type msg-type
+          (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                          :subnet-id subnet
                                                          :path path
                                                          :blob blob
@@ -157,7 +159,7 @@
                                            :cid (:blob/cid blob)
                                            :blob blob
                                            :pointer crqc-bip-ptr})
-            res (light-core/handle-wire-payload st0 env (:ed-priv actor))]
+            res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (nil? (get-in (:state res) [:governance :bips [subnet "BIP-999"]])))
         (is (nil? (get-in (:state res) [:governance :pointers [subnet "bip/BIP-999"]])))
         (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
@@ -171,7 +173,7 @@
                                            :cid (:blob/cid blob)
                                            :blob blob
                                            :pointer honest-bip-ptr})
-            res (light-core/handle-wire-payload st0 env (:ed-priv actor))]
+            res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (some? (get-in (:state res) [:governance :bips [subnet "BIP-999"]])))
         (is (some? (get-in (:state res) [:governance :pointers [subnet "bip/BIP-999"]])))
         (is (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0)))))
@@ -183,7 +185,7 @@
                                            :capability-cid (:blob/cid blob)
                                            :capability-blob blob
                                            :capability-pointer crqc-bounty-ptr})
-            res (light-core/handle-wire-payload st0 env (:ed-priv actor))]
+            res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (nil? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]])))
         (is (nil? (get-in (:state res) [:capabilities [subnet "bounty/BNT-999"]])))
         (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
@@ -197,7 +199,7 @@
                                            :capability-cid (:blob/cid blob)
                                            :capability-blob blob
                                            :capability-pointer honest-bounty-ptr})
-            res (light-core/handle-wire-payload st0 env (:ed-priv actor))]
+            res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (some? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]])))
         (is (some? (get-in (:state res) [:capabilities [subnet "bounty/BNT-999"]])))
         (is (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0)))))))
@@ -217,7 +219,7 @@
         crqc-ptr (data/sign-pointer-hybrid base-ptr (:crqc-prov actor))]
     (testing "Mixed-case / whitespace outer :subnet-id cannot bypass subnet ML-DSA-65 pin"
       (doseq [msg-type [:storage-replicate :artifact-replicate :capability-replicate]]
-        (let [res (light-core/handle-wire-payload st0 {:bitecho/type msg-type
+        (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                        :subnet-id "  BITECHO.ORG/DEV  "
                                                        :path path
                                                        :blob blob
@@ -230,7 +232,7 @@
 
     (testing "Spoofed unpinned outer :subnet-id carrying pinned inner :pointer/subnet fails closed (pointer-subnet-mismatch)"
       (doseq [msg-type [:storage-replicate :artifact-replicate :capability-replicate]]
-        (let [res (light-core/handle-wire-payload st0 {:bitecho/type msg-type
+        (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                        :subnet-id "unpinned-spoof"
                                                        :path path
                                                        :blob blob
@@ -264,7 +266,7 @@
                       bad-ptr (if downgrade?
                                 (data/sign-pointer (:ed-priv actor) base-ptr)
                                 (data/sign-pointer-hybrid base-ptr (:crqc-prov actor)))
-                      res (light-core/handle-wire-payload st0 {:bitecho/type msg-type
+                      res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                                :subnet-id subnet
                                                                :path path
                                                                :blob blob

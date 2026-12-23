@@ -8,8 +8,11 @@
             [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.errors.core :as errors]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             #?(:clj [bitecho.core.data :as data])
             #?(:clj [bitecho.shell.light-node :as jvm-shell])
             #?(:clj [clojure.java.io :as io])
@@ -63,7 +66,7 @@
                 (let [kp (crypto/generate-keypair "bip022-row3-dac-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
                       persisted-set (set persisted-anchors)
-                      st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex}
+                      st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                                            {:subnet-id "devnet.bitecho.org"})
                               (assoc :trusted-dac-anchors persisted-set))
                       argv (case cli-mode
@@ -121,13 +124,13 @@
                  ptr-url (gen/elements [nil "https://ns1.bitecho.org/config/devnet/active.edn"])]
                 (let [kp (crypto/generate-keypair "bip022-row3-status-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-                      st (-> (light-core/init-light-state {:pubkey-hex pub-hex}
+                      st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                                           {:subnet-id sub})
                              (assoc :subnet-id-overridden? overridden?
                                     :trusted-dac-anchors-provenance :default
                                     :pin-version pin-ver
                                     :auto-update-pointer ptr-url))
-                      resp (:response (light-core/exec-status st))
+                      resp (:response (hub-ops/exec-status st))
                       sf (get resp "security_flags")
                       expected-sub (if (= sub "global") "devnet.bitecho.org" sub)]
                   (and (map? sf)
@@ -178,7 +181,7 @@
              payload-bytes (.getBytes "BIP-022 Stage A raw artifact payload!" "UTF-8")
              blob (data/make-blob payload-bytes)
              cid (:blob/cid blob)
-             st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
+             st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
                      (assoc-in [:artifact-blobs cid] blob)
                      (assoc-in [:blobs cid] blob))
              state-atom (atom st0)
@@ -220,8 +223,8 @@
                  payload (gen/not-empty gen/string-alphanumeric)]
                 (let [kp (crypto/generate-keypair "bip022-row7-fail-closed-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-                      st0 (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
-                      res (light-core/handle-command st0
+                      st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
+                      res (hub-dispatch/handle-command st0
                                                      {"cmd" "storage-put"
                                                       "subnet_id" sub
                                                       "slot" slot
@@ -249,8 +252,8 @@
                  net-ok? gen/boolean]
                 (let [kp (crypto/generate-keypair "bip022-row7-commit-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-                      st0 (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
-                      prep (light-core/prepare-storage-put st0
+                      st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
+                      prep (hub-dispatch/prepare-storage-put st0
                                                            {"cmd" "storage-put"
                                                             "subnet_id" sub
                                                             "slot" slot
@@ -265,7 +268,7 @@
                       outcome (if net-ok?
                                 {:ok? true :endpoints ["https://ns1.bitecho.org"]}
                                 {:ok? false :status 503 :error "relay-unavailable"})
-                      committed (light-core/commit-storage-put-outcome st0 (:publish-intent prep) outcome)
+                      committed (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep) outcome)
                       st1 (:state committed)
                       resp (:response committed)]
                   (and no-premature-commit?
@@ -290,9 +293,9 @@
                  payload (gen/not-empty gen/string-alphanumeric)]
                 (let [kp (crypto/generate-keypair "bip022-row7-local-only-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-                      st0 (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
+                      st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
                       cmd (cli/build-cmd-map "storage-put" ["--subnet-id" sub "--slot" slot "--data" payload "--local-only"])
-                      res (light-core/handle-command st0 cmd (:private kp))
+                      res (hub-dispatch/handle-command st0 cmd (:private kp))
                       st1 (:state res)
                       resp (:response res)]
                   (and (true? (get cmd "local_only"))
@@ -361,8 +364,8 @@
   (testing "exec-send on missing/closed session returns canonical error taxonomy with counted Rule 5 :diagnose"
     (let [kp (crypto/generate-keypair "bip022-row9-send-seed")
           pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-          st0 (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
-          res (light-core/handle-command st0 {"cmd" "send" "session_id" "missing-sess" "text" "hello"} (:private kp))
+          st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
+          res (hub-dispatch/handle-command st0 {"cmd" "send" "session_id" "missing-sess" "text" "hello"} (:private kp))
           resp (:response res)
           st1 (:state res)]
       (is (false? (get resp "ok")))
@@ -376,9 +379,9 @@
   (testing "exec-broadcast with insufficient balance returns canonical validation error with counted Rule 5 :diagnose"
     (let [kp (crypto/generate-keypair "bip022-row9-bcast-seed")
           pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-          st0 (assoc (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
+          st0 (assoc (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
                      :account {:balance 10 :spendable 10 :seq 0})
-          res (light-core/handle-command st0 {"cmd" "broadcast" "subnet_id" "devnet.bitecho.org" "text" "hi" "burn" 500} (:private kp))
+          res (hub-dispatch/handle-command st0 {"cmd" "broadcast" "subnet_id" "devnet.bitecho.org" "text" "hi" "burn" 500} (:private kp))
           resp (:response res)
           st1 (:state res)]
       (is (false? (get resp "ok")))

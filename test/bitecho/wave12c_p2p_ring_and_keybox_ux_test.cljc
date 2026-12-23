@@ -20,7 +20,6 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-persist]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -92,7 +91,7 @@
                                         :p2p {:connected? connected?
                                               :phase leg-phase
                                               :transport :https}}})
-                      st (-> (light-core/init-light-state {:pubkey-hex self-pk} {})
+                      st (-> (hub-persist/init-light-state {:pubkey-hex self-pk} {})
                              (assoc :petnames petnames
                                     :sessions (or sess {})))
                       ring-rt {peer-a-pk {:consecutive-failures prev-fails
@@ -146,7 +145,7 @@
                  rx-ep (gen/choose 0 500000)]
                 (let [raw-ip (str "10." ip-a "." ip-b ".42")
                       petnames (into (sorted-map) [["axiom" peer-a-pk]])
-                      st (-> (light-core/init-light-state {:pubkey-hex self-pk} {})
+                      st (-> (hub-persist/init-light-state {:pubkey-hex self-pk} {})
                              (assoc :petnames petnames
                                     :p2p-legs [{"should-be-stripped" true}]
                                     :p2p-ring-state {peer-a-pk {:consecutive-failures 2}}
@@ -212,7 +211,7 @@
                            :short-bytes {:subnets {sub {:current-key-epoch key-ep
                                                         :keys {key-ep key16}}}})
                       valid-key? (contains? #{:map-int :raw-int :raw-str} entry-shape)
-                      st (-> (light-core/init-light-state {:pubkey-hex self-pk} {})
+                      st (-> (hub-persist/init-light-state {:pubkey-hex self-pk} {})
                              (assoc :subscribed-subnets #{sub pub-sub}
                                     :keybox-keyring kr
                                     :kem-member-keys (if empty-kem-map? {} nil)
@@ -247,7 +246,7 @@
 (deftest exec-status-and-subscribe-keybox-rehydration-test
   (testing "exec-status surfaces p2p_legs and subnet_keybox_status; exec-subscribe-subnets emits rate-limited :http/fetch-keybox-bundle and respects cooldown on rapid re-subscribe"
     (let [sub "chat/simon-nexus-axiom"
-          st0 (-> (light-core/init-light-state {:pubkey-hex self-pk} {})
+          st0 (-> (hub-persist/init-light-state {:pubkey-hex self-pk} {})
                   (assoc :petnames (into (sorted-map) [["axiom" peer-a-pk]])
                          :keybox-known-epochs {sub {:key-epoch 2 :min-key-epoch 2}}
                          :subnet-policies {sub {:confidentiality/mode :encrypted-members
@@ -290,7 +289,7 @@
                :key-epoch 2
                :path "keys/test/2/bundle.edn"}
           seen (atom [])
-          st-atom (atom (light-core/init-light-state {:pubkey-hex self-pk} {}))]
+          st-atom (atom (hub-persist/init-light-state {:pubkey-hex self-pk} {}))]
       ;; 1. Present handler is invoked cleanly
       (ln-shared/dispatch-wire-effects!
        [eff]

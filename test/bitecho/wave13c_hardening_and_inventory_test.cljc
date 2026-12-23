@@ -9,7 +9,7 @@
   (:require [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.string :as str])
@@ -47,7 +47,7 @@
 (deftest test-exec-p2p-channel-state-bounds-generation-jump
   (testing "rejects ev-gen > cur-gen + 1024 and negative generation without pinning :generation"
     (let [sid "sess-w13c-gen"
-          st0 (-> (light-core/init-light-state {:pubkey-hex self-pk} {})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex self-pk} {})
                   (assoc-in [:sessions sid] {:session-id sid
                                              :state "open"
                                              :peer peer-pk
@@ -78,7 +78,7 @@
 (deftest test-close-p2p-peer-entry-atomic-non-clobber
   (testing "stale session-id or generation leaves live handle untouched and counts stale diagnostic"
     (let [closed (atom 0)
-          st-a (atom (light-core/init-light-state {:pubkey-hex self-pk} {}))
+          st-a (atom (hub-pers/init-light-state {:pubkey-hex self-pk} {}))
           peers-a (atom {peer-pk {:session-id "sess-new"
                                   :generation 4
                                   :close-fn #(swap! closed inc)}})
@@ -100,7 +100,7 @@
 
 (deftest test-dispatch-wire-effects-unknown-and-nil-state-atom
   (testing "counts genuinely unknown effects, skips passive diagnose, and reports missing state-atom"
-    (let [st-a (atom (light-core/init-light-state {:pubkey-hex self-pk} {}))
+    (let [st-a (atom (hub-pers/init-light-state {:pubkey-hex self-pk} {}))
           res1 (ln-shared/dispatch-wire-effects!
                 [{:effect :diagnose :reason :info-only}
                  {:fx/type :fx/diagnose :reason :passive}
@@ -120,7 +120,7 @@
 
 (deftest test-exec-subscribe-subnets-zero-silent-drops
   (testing "rejects legacy global, counts blank input, preserves cross-subnet subscribe with warning and keybox status"
-    (let [st0 (-> (light-core/init-light-state {:pubkey-hex self-pk :subnet-id "devnet.bitecho.org"} {})
+    (let [st0 (-> (hub-pers/init-light-state {:pubkey-hex self-pk :subnet-id "devnet.bitecho.org"} {})
                   (assoc :subnet-id "devnet.bitecho.org"
                          :subscribed-subnets #{"devnet.bitecho.org"}))
           r-blank (hub-identity/exec-subscribe-subnets st0 {"subnets" " , "})

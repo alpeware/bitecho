@@ -6,8 +6,12 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as shell]
@@ -65,8 +69,8 @@
                               :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
                               :ice-ufrag "testufrag"
                               :ice-pwd "testpwd"}}}
-        signed (light-core/sign-bootstrap-descriptor (:private kp) desc)
-        txt-content (light-core/format-bootstrap-txt-pure signed)
+        signed (hub-fed/sign-bootstrap-descriptor (:private kp) desc)
+        txt-content (hub-fed/format-bootstrap-txt-pure signed)
         edn-content (pr-str signed)]
     (spit fixture-edn edn-content)
     (spit fixture-txt txt-content)
@@ -128,10 +132,10 @@
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
           bob-priv (:privkey-bytes bob-id)
-          sid (light-core/compute-session-id alice-pub bob-pub (basalt/bytes->hex (crypto/random-bytes 32)))
+          sid (hub-msg/compute-session-id alice-pub bob-pub (basalt/bytes->hex (crypto/random-bytes 32)))
           cand "connect://nexus.ingress.bitecho.org:443"
           ;; Initial open channel state between Alice and Bob
-          st-bob (-> (light-core/init-light-state bob-id {:subnet-id "devnet.bitecho.org"})
+          st-bob (-> (hub-pers/init-light-state bob-id {:subnet-id "devnet.bitecho.org"})
                      (assoc-in [:sessions sid] {:session-id sid
                                                 :peer alice-pub
                                                 :role :responder
@@ -146,7 +150,7 @@
                                                 :tx-key (crypto/random-bytes 32)
                                                 :rx-key (crypto/random-bytes 32)}))
           ;; Alice creates p2p-offer
-          sig-str (light-core/canonical-p2p-signal-str :offer sid alice-pub bob-pub "connect" [cand] "alice-ufrag" "alice-pwd" "alice-fp" 0 1)
+          sig-str (hub-msg/canonical-p2p-signal-str :offer sid alice-pub bob-pub "connect" [cand] "alice-ufrag" "alice-pwd" "alice-fp" 0 1)
           alice-sig (basalt/bytes->hex (crypto/sign alice-priv (fressian/utf8->bytes sig-str)))
           offer-msg {:bitecho/type :p2p-offer
                      :type :p2p-offer
@@ -162,16 +166,16 @@
                      :signal-seq 1
                      :signature alice-sig}
           ;; Bob processes wire offer
-          bob-offer-res (light-core/handle-wire-payload st-bob offer-msg bob-priv)
+          bob-offer-res (hub-dispatch/handle-wire-payload st-bob offer-msg bob-priv)
           bob-st1 (:state bob-offer-res)
           ;; Verify :p2p-meta stored remote parameters
           _ (is (some? (get-in bob-st1 [:sessions sid :p2p-meta])))
           _ (is (= [cand] (get-in bob-st1 [:sessions sid :p2p-meta :remote-candidates])))
           _ (is (= "alice-ufrag" (get-in bob-st1 [:sessions sid :p2p-meta :remote-ice-ufrag])))
           ;; Simulate state persistence and restart: strip-sensitive-keys + encode/decode round-trip
-          sanitized (light-core/strip-sensitive-keys bob-st1)
-          persisted-bytes (light-core/encode-light-state sanitized)
-          bob-st2 (light-core/decode-light-state persisted-bytes)
+          sanitized (hub-pers/strip-sensitive-keys bob-st1)
+          persisted-bytes (hub-pers/encode-light-state sanitized)
+          bob-st2 (hub-pers/decode-light-state persisted-bytes)
           _ (is (nil? (get-in bob-st2 [:sessions sid :p2p :remote-candidates])) "Runtime :p2p candidates stripped per Rule 4")
           _ (is (= [cand] (get-in bob-st2 [:sessions sid :p2p-meta :remote-candidates])) ":p2p-meta preserved across persistence")
           ;; Bob executes exec-p2p-answer specifying candidates identical to Alice's candidate
@@ -179,7 +183,7 @@
                    "session_id" sid
                    "transport" "connect"
                    "candidates" [cand]}
-          ans-res (light-core/handle-command bob-st2 ans-cmd bob-priv)
+          ans-res (hub-dispatch/handle-command bob-st2 ans-cmd bob-priv)
           p2p-dial (:p2p-dial ans-res)]
       (is (true? (get-in ans-res [:response "ok"])))
       (is (some? p2p-dial) "P2P dial MUST be emitted via candidate fallback")
@@ -196,8 +200,8 @@
                                      "udp://35.212.129.138:5010"])]
                 (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
                       peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
-                      sid (light-core/compute-session-id (or (:pubkey-hex id) (:pubkey id)) peer-pk "test-eph")
-                      st (-> (light-core/init-light-state id {})
+                      sid (hub-msg/compute-session-id (or (:pubkey-hex id) (:pubkey id)) peer-pk "test-eph")
+                      st (-> (hub-pers/init-light-state id {})
                              (assoc-in [:sessions sid] {:session-id sid
                                                         :peer peer-pk
                                                         :state "open"
@@ -206,7 +210,7 @@
                                                                    :remote-ice-pwd "pwd-test"
                                                                    :remote-fingerprint "fp-test"
                                                                    :remote-transport "connect"}}))
-                      res (light-core/handle-command st {"cmd" "p2p-answer" "session_id" sid "candidates" [cand]} (:privkey-bytes id))
+                      res (hub-dispatch/handle-command st {"cmd" "p2p-answer" "session_id" sid "candidates" [cand]} (:privkey-bytes id))
                       p2p-dial (:p2p-dial res)]
                   (and (true? (get-in res [:response "ok"]))
                        (= [cand] (:remote-candidates p2p-dial))
@@ -229,12 +233,12 @@
                                                          :verify-signature? false})]
       (is (map? edn-desc))
       (is (map? txt-desc))
-      (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:authority-pubkey edn-desc) edn-desc 0))))
-      (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:authority-pubkey txt-desc) txt-desc 0))))
+      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey edn-desc) edn-desc 0))))
+      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey txt-desc) txt-desc 0))))
       (is (map? fix-edn))
       (is (map? fix-txt))
-      (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:authority-pubkey fix-edn) fix-edn 0))))
-      (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:authority-pubkey fix-txt) fix-txt 0))))))
+      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey fix-edn) fix-edn 0))))
+      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey fix-txt) fix-txt 0))))))
 
   (testing "dns/extract-stun-target-ufrag extracts target ufrag from RFC 4571 STUN packets"
     (let [pkt1 (make-rfc4571-stun-binding-req "1ec0ae74:localufrag123")
@@ -285,15 +289,15 @@
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
           bob-priv (:privkey-bytes bob-id)
           ;; Alice on "global", Bob on "devnet.bitecho.org"
-          st-alice (light-core/init-light-state alice-id {:subnet-id "global"})
-          st-bob (light-core/init-light-state bob-id {:subnet-id "devnet.bitecho.org"
+          st-alice (hub-pers/init-light-state alice-id {:subnet-id "global"})
+          st-bob (hub-pers/init-light-state bob-id {:subnet-id "devnet.bitecho.org"
                                                       :rendezvous-policy {:auto-accept? true
                                                                           :min-burn 0
                                                                           :price 10
                                                                           :home-node "ns1"}})
           relay-st (relay/init-relay-state {:min-signaling-burn 0})
           ;; 1. Alice creates offer to Bob with initial message
-          offer-res (light-core/handle-command st-alice {"cmd" "rendezvous-offer"
+          offer-res (hub-dispatch/handle-command st-alice {"cmd" "rendezvous-offer"
                                                          "to" bob-pub
                                                          "text" "Hello early message!"
                                                          "home_node" "ns1"}
@@ -306,12 +310,12 @@
           r-res1 (relay/reduce-relay relay-st {:type :submit :wire-bytes (fressian/encode-wire offer-env)})
           relay-st (:state r-res1)
           ;; 3. Bob receives offer header from relay
-          bob-hdr-res (light-core/handle-wire-payload st-bob offer-env bob-priv)
+          bob-hdr-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv)
           st-bob (:state bob-hdr-res)
           voucher-env (first (:net-envelopes bob-hdr-res))
           _ (is (some? voucher-env) "Bob auto-accepted and emitted voucher envelope")
           ;; Verify voucher epoch stamped at max(callee-epoch, header-epoch)
-          voucher-wire (light-core/unwrap-wire-message voucher-env)
+          voucher-wire (hub-wire/unwrap-wire-message voucher-env)
           _ (is (= :rendezvous-ack-voucher (:type voucher-wire)))
           ;; 4. Submit voucher into relay and verify it is routed to ALICE's mailbox (recipient is :caller)
           r-res2 (relay/reduce-relay relay-st {:type :submit :wire-bytes (fressian/encode-wire voucher-env)})
@@ -319,11 +323,11 @@
           alice-mailbox (or (get-in relay-st [:mailboxes alice-pub]) (get-in relay-st [:inboxes alice-pub]))
           bob-mailbox (or (get-in relay-st [:mailboxes bob-pub]) (get-in relay-st [:inboxes bob-pub]))
           _ (is (pos? (count alice-mailbox)) "Voucher MUST be delivered to Alice (caller) mailbox!")
-          _ (is (not-any? (fn [entry] (= :rendezvous-ack-voucher (:type (light-core/unwrap-wire-message (basalt/hex->bytes (:envelope entry)))))) bob-mailbox)
+          _ (is (not-any? (fn [entry] (= :rendezvous-ack-voucher (:type (hub-wire/unwrap-wire-message (basalt/hex->bytes (:envelope entry)))))) bob-mailbox)
                 "Voucher MUST NOT be delivered to Bob (callee)!")
           ;; 5. Simulate +50 epoch skew on Alice: Alice's clock advanced, but pending voucher is accepted
           st-alice-skewed (assoc st-alice :epoch 50 :epoch-initialized? true)
-          alice-ack-res (light-core/handle-wire-payload st-alice-skewed voucher-wire alice-priv)
+          alice-ack-res (hub-dispatch/handle-wire-payload st-alice-skewed voucher-wire alice-priv)
           st-alice (:state alice-ack-res)
           _ (is (zero? (get-in st-alice [:diagnostics :epoch-skew-dropped] 0))
                 "Pending outbound voucher MUST be exempt from epoch-skew drops!")
@@ -331,17 +335,17 @@
           _ (is (= 2 (count out-envs)) "Alice emits [reveal-env msg-env]")
           reveal-env (first out-envs)
           msg-env (second out-envs)
-          reveal-wire (light-core/unwrap-wire-message reveal-env)
+          reveal-wire (hub-wire/unwrap-wire-message reveal-env)
           sid (:session-id reveal-wire)
           ;; 6. OUT-OF-ORDER TEST: Deliver msg-env (seq 1) to Bob BEFORE reveal-env
-          bob-msg-early (light-core/handle-wire-payload st-bob msg-env bob-priv)
+          bob-msg-early (hub-dispatch/handle-wire-payload st-bob msg-env bob-priv)
           st-bob (:state bob-msg-early)
           _ (is (= 1 (get-in st-bob [:diagnostics :early-sealed-message-buffered]))
                 "Early sealed message MUST be buffered when session is not open yet")
           _ (is (= 1 (count (get-in st-bob [:early-sealed-messages sid])))
                 "Buffered message MUST reside in :early-sealed-messages")
           ;; 7. Now deliver reveal-env to Bob
-          bob-reveal-res (light-core/handle-wire-payload st-bob reveal-env bob-priv)
+          bob-reveal-res (hub-dispatch/handle-wire-payload st-bob reveal-env bob-priv)
           st-bob (:state bob-reveal-res)]
       ;; Bob should have established session, replayed seq 1, decrypted the text, and generated session-ack
       (is (= "open" (get-in st-bob [:sessions sid :state])))
@@ -352,7 +356,7 @@
           "message-received event MUST be emitted on replay")
       (let [ack-env (first (:net-envelopes bob-reveal-res))]
         (is (some? ack-env) "Session-ack envelope MUST be emitted for replayed message")
-        (let [ack-payload (light-core/unwrap-wire-message ack-env)]
+        (let [ack-payload (hub-wire/unwrap-wire-message ack-env)]
           (is (= :session-ack (:bitecho/type ack-payload)))
           (is (= 1 (:acked-seq ack-payload)))
           (is (= "devnet.bitecho.org" (:subnet-id ack-payload))))))))
@@ -364,13 +368,13 @@
 (deftest test-scenario-s4-now-ms-injection-and-offline-shuttle
   (testing "now_ms injection on export-poll passes relay verification"
     (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
-          st (light-core/init-light-state id {})
+          st (hub-pers/init-light-state id {})
           cli-map (shell/build-one-shot-cmd-map "export-poll" [])
           _ (is (pos? (get cli-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-poll")
           ack-map (shell/build-one-shot-cmd-map "export-ack" ["--seq" "5"])
           _ (is (pos? (get ack-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-ack")
           now (get cli-map "now_ms")
-          res (light-core/handle-command st cli-map (:privkey-bytes id))
+          res (hub-dispatch/handle-command st cli-map (:privkey-bytes id))
           poll-req (get-in res [:response "poll_request"])]
       (is (true? (get-in res [:response "ok"])))
       (is (some? poll-req))
@@ -417,8 +421,8 @@
               alice-kp (crypto/generate-keypair)
               alice-id {:pubkey-hex (basalt/bytes->hex (:public-key alice-kp))
                         :privkey-bytes (:private-key alice-kp)}
-              init-a (light-core/init-light-state alice-id {:subnet-id "test/d24-auth" :economy-enabled? false :burn-floor 0 :epoch 1})
-              off-res (light-core/handle-command init-a {"cmd" "offer" "callee" (:pubkey-hex alice-id) "price" 0 "burn" 0} (:privkey-bytes alice-id))
+              init-a (hub-pers/init-light-state alice-id {:subnet-id "test/d24-auth" :economy-enabled? false :burn-floor 0 :epoch 1})
+              off-res (hub-dispatch/handle-command init-a {"cmd" "offer" "callee" (:pubkey-hex alice-id) "price" 0 "burn" 0} (:privkey-bytes alice-id))
               raw-env (first (:net-envelopes off-res))
               wire-hex (basalt/bytes->hex (fressian/encode-canonical raw-env))
               env-bytes (.getBytes (json/write-str {"envelope_hex" wire-hex}) StandardCharsets/UTF_8)
@@ -455,7 +459,7 @@
     (let [tmp-dir (str (make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
           id (shell/load-or-create-light-identity! tmp-dir)
-          st-atom (atom (light-core/init-light-state id {}))
+          st-atom (atom (hub-pers/init-light-state id {}))
           conn-atom (atom {:phase :disconnected})
           cmd-lock (Object.)
           ctx {:state-atom st-atom
@@ -539,7 +543,7 @@
     (let [tmp-dir (str (make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
           id (shell/load-or-create-light-identity! tmp-dir)
-          st-atom (atom (-> (light-core/init-light-state id {})
+          st-atom (atom (-> (hub-pers/init-light-state id {})
                             (assoc :event-queue [{"event" "message-received" "seq" 1 "event_id" 1}])))
           cmd-lock (Object.)
           ctx {:state-atom st-atom

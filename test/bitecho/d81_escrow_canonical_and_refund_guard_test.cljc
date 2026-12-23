@@ -11,7 +11,9 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -78,8 +80,8 @@
                                  :nonce "n-1"}
                       relay-kw-str (relay/canonical-chain-state-snapshot-str base-snap)
                       relay-json-str (relay/canonical-chain-state-snapshot-str (assoc base-snap :escrows [str-escrow]))
-                      light-kw-str (light-core/canonical-chain-state-snapshot-str base-snap)
-                      light-json-str (light-core/canonical-chain-state-snapshot-str (assoc base-snap :escrows [str-escrow]))
+                      light-kw-str (hub-sync/canonical-chain-state-snapshot-str base-snap)
+                      light-json-str (hub-sync/canonical-chain-state-snapshot-str (assoc base-snap :escrows [str-escrow]))
                       sig (basalt/bytes->hex (crypto/sign (:privkey-bytes val-id)
                                                           (fressian/utf8->bytes relay-kw-str)))
                       signed-json-snap (assoc base-snap
@@ -91,7 +93,7 @@
                        (= (name reason-kw)
                           (last (str/split (relay/canonical-escrow-entry-str kw-escrow) #":" -1)))
                        (not (str/includes? relay-kw-str (str ":::" (name reason-kw))))
-                       (true? (:ok? (light-core/verify-chain-state-snapshot
+                       (true? (:ok? (hub-sync/verify-chain-state-snapshot
                                      signed-json-snap
                                      {:trusted-validators [(:pubkey-hex val-id)]})))))))]
       (is (:pass? res) (pr-str res)))))
@@ -117,16 +119,16 @@
                               :created-epoch created-ep
                               :expires-epoch expires-ep
                               :status :locked}
-                      payer-state (-> (light-core/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch current-ep})
+                      payer-state (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch current-ep})
                                       (assoc :finalized-epoch current-ep
                                              :escrows {eid escrow}))
-                      recv-state (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-id)} {:epoch current-ep})
+                      recv-state (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-id)} {:epoch current-ep})
                                      (assoc :finalized-epoch current-ep
                                             :escrows {eid escrow}))
-                      payer-res (light-core/handle-command payer-state
+                      payer-res (hub-dispatch/handle-command payer-state
                                                            {"cmd" "refund-intent" "escrow_id" eid}
                                                            (:privkey-bytes payer-id))
-                      recv-res (light-core/handle-command recv-state
+                      recv-res (hub-dispatch/handle-command recv-state
                                                           {"cmd" "refund-intent" "escrow_id" eid}
                                                           (:privkey-bytes recv-id))]
                   (and
@@ -150,8 +152,8 @@
 
   (testing "blind refund-intent for escrow not present in local :escrows still emits envelope"
     (let [payer-id (test-id)
-          st (light-core/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch 10})
-          res (light-core/handle-command st
+          st (hub-pers/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch 10})
+          res (hub-dispatch/handle-command st
                                          {"cmd" "refund-intent" "escrow_id" "esc-unknown-1"}
                                          (:privkey-bytes payer-id))]
       (is (true? (get-in res [:response "ok"])))

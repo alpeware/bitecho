@@ -7,7 +7,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.federation :as hub-fed]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.discovery :as discovery])
             #?(:cljs [bitecho.browser-main :as browser-main])
@@ -152,25 +152,25 @@
                      :issued-epoch 10
                      :expires-epoch 1000
                      :nodes nodes}
-            signed-03 (light-core/sign-bootstrap-descriptor
+            signed-03 (hub-fed/sign-bootstrap-descriptor
                        {:signer-alg :mldsa65 :signer-pk (:pk s1) :signer-sk (:sk s1)}
                        base-03)
             base-04 (assoc base-03
                            :authority-pubkey (:principal-id ms)
                            :directory-pubkey (:principal-id ms))
-            signed-04 (light-core/sign-bootstrap-descriptor
+            signed-04 (hub-fed/sign-bootstrap-descriptor
                        {:signer-alg :multisig-mldsa65
                         :multisig-descriptor (:descriptor ms)
                         :signers [{:signer-pk (:pk s1) :signer-sk (:sk s1)}
                                   {:signer-pk (:pk s2) :signer-sk (:sk s2)}]}
                        base-04)]
-        (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:principal-id s1) signed-03 50))))
-        (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:principal-id s1) signed-03 50 {:require-pqc-identity? true}))))
-        (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:principal-id ms) signed-04 50 {:require-pqc-identity? true}))))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor (str/upper-case (:principal-id s1)) signed-03 50))))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor (:principal-id s1) (assoc signed-03 :domain "evil.org") 50 {:require-pqc-identity? true}))))
+        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) signed-03 50))))
+        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) signed-03 50 {:require-pqc-identity? true}))))
+        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id ms) signed-04 50 {:require-pqc-identity? true}))))
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor (str/upper-case (:principal-id s1)) signed-03 50))))
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) (assoc signed-03 :domain "evil.org") 50 {:require-pqc-identity? true}))))
         (is (= :authority-pubkey-mismatch
-               (:error (light-core/verify-bootstrap-descriptor (:principal-id s2) signed-03 50 {:require-pqc-identity? true}))))))
+               (:error (hub-fed/verify-bootstrap-descriptor (:principal-id s2) signed-03 50 {:require-pqc-identity? true}))))))
 
     (testing "B1b: Classical Ed25519 descriptor passes when dormant and fails closed under require-pqc-identity?"
       (let [base-ed {:network :devnet
@@ -182,12 +182,12 @@
                      :issued-epoch 10
                      :expires-epoch 1000
                      :nodes nodes}
-            signed-ed (light-core/sign-bootstrap-descriptor (:priv ed-auth) base-ed)
+            signed-ed (hub-fed/sign-bootstrap-descriptor (:priv ed-auth) base-ed)
             dual-set #{(:pub-hex ed-auth) (:principal-id s1)}]
-        (is (true? (:ok? (light-core/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50))))
-        (is (true? (:ok? (light-core/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? false}))))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50 {:require-pqc-identity? true}))))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? true}))))))
+        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50))))
+        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? false}))))
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50 {:require-pqc-identity? true}))))
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? true}))))))
 
     (testing "B1c: format-bootstrap-txt-pure -> parse-bootstrap-descriptor-pure roundtrip + verify-federated-domain-bootstrap 5-arity"
       (let [base {:network :devnet
@@ -199,17 +199,17 @@
                   :issued-epoch 10
                   :expires-epoch 1000
                   :nodes nodes}
-            signed (light-core/sign-bootstrap-descriptor
+            signed (hub-fed/sign-bootstrap-descriptor
                     {:signer-alg :mldsa65 :signer-pk (:pk s1) :signer-sk (:sk s1)}
                     base)
-            txt (light-core/format-bootstrap-txt-pure signed)
-            parsed (light-core/parse-bootstrap-descriptor-pure txt)]
+            txt (hub-fed/format-bootstrap-txt-pure signed)
+            parsed (hub-fed/parse-bootstrap-descriptor-pure txt)]
         (is (= (:principal-id s1) (:authority-pubkey parsed)))
         (is (= (:principal-id cust-s) (:custody-pubkey parsed)))
         (is (map? (:principal-proof parsed)))
-        (is (true? (:ok? (light-core/verify-federated-domain-bootstrap
+        (is (true? (:ok? (hub-fed/verify-federated-domain-bootstrap
                           "bitecho.org" txt 50 (:principal-id s1) {:require-pqc-identity? true}))))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor
                            (:principal-id s1) signed 999999999999999999999999N {:require-pqc-identity? true}))))))
 
     #?(:clj
@@ -223,10 +223,10 @@
                      :issued-epoch 10
                      :expires-epoch 1000
                      :nodes nodes}
-               signed (light-core/sign-bootstrap-descriptor
+               signed (hub-fed/sign-bootstrap-descriptor
                        {:signer-alg :mldsa65 :signer-pk (:pk s1) :signer-sk (:sk s1)}
                        base)
-               txt (light-core/format-bootstrap-txt-pure signed)
+               txt (hub-fed/format-bootstrap-txt-pure signed)
                diag-res (discovery/parse-bootstrap-descriptor-with-diagnostics txt)
                parsed-edn (discovery/parse-bootstrap-edn signed)
                parsed-txt (discovery/parse-bootstrap-txt txt)]
@@ -246,7 +246,7 @@
                               :verify-signature? true
                               :require-pqc-identity? true
                               :current-epoch 50}))))
-           (let [signed-ed (light-core/sign-bootstrap-descriptor
+           (let [signed-ed (hub-fed/sign-bootstrap-descriptor
                             (:priv ed-auth)
                             (assoc base
                                    :authority-pubkey (:pub-hex ed-auth)
@@ -384,11 +384,11 @@
                                                    :custody-pubkey (:pub-hex ed1)
                                                    :treasury-pubkey (:pub-hex ed2)))
                       signed-desc (if use-pqc?
-                                    (light-core/sign-bootstrap-descriptor
+                                    (hub-fed/sign-bootstrap-descriptor
                                      {:signer-alg :mldsa65 :signer-pk (:pk s1) :signer-sk (:sk s1)}
                                      base)
-                                    (light-core/sign-bootstrap-descriptor (:priv ed1) base))
-                      v-desc (light-core/verify-bootstrap-descriptor
+                                    (hub-fed/sign-bootstrap-descriptor (:priv ed1) base))
+                      v-desc (hub-fed/verify-bootstrap-descriptor
                               (:authority-pubkey base) signed-desc 50 {:require-pqc-identity? enforce-pqc?})
                       genesis (crypto/sha256-hex "bitecho/genesis-policy/v1:prop-b2")
                       rel-fx (make-release-bundle-fixture
@@ -445,36 +445,36 @@
                                    :ice-ufrag "ufrag123"
                                    :ice-pwd "pwd123456789012345678901"}}}
         pqc-desc (assoc base-desc :authority-pubkey pqc-pid)
-        pqc-signed (light-core/sign-bootstrap-descriptor
+        pqc-signed (hub-fed/sign-bootstrap-descriptor
                     {:signer-alg :mldsa65 :signer-pk pqc-pub :signer-sk pqc-priv}
                     pqc-desc)
         ed-proof (:proof (principal/sign-principal-proof
                           {:signer-alg :ed25519 :signer-pk ed-pub :signer-sk ed-priv :context :pointer}
-                          (crypto/canonical-signing-bytes (light-core/canonical-bootstrap-payload base-desc))))
+                          (crypto/canonical-signing-bytes (hub-fed/canonical-bootstrap-payload base-desc))))
         ed-signed-desc (assoc base-desc :principal-proof ed-proof)
-        pqc-txt (light-core/format-bootstrap-txt-pure pqc-signed)
+        pqc-txt (hub-fed/format-bootstrap-txt-pure pqc-signed)
         crlf-txt (str (clojure.string/join "\r\n" (clojure.string/split (str pqc-txt) #"\n")) "\r\n")
         raw-pp-match (second (re-find #"Authority Principal Proof:\s*([^\r\n]+)" pqc-txt))
         oversized-hex (apply str (repeat 262146 "a"))
         oversized-txt (clojure.string/replace (str pqc-txt) raw-pp-match oversized-hex)
         malformed-txt (clojure.string/replace (str pqc-txt) raw-pp-match "not-valid-hex!!")]
     (testing "LOW-2a: 0x01 Ed25519 echp1... bootstrap descriptor rejected when :require-pqc-identity? true"
-      (let [v-req (light-core/verify-bootstrap-descriptor ed-pid ed-signed-desc 20 {:require-pqc-identity? true})]
+      (let [v-req (hub-fed/verify-bootstrap-descriptor ed-pid ed-signed-desc 20 {:require-pqc-identity? true})]
         (is (false? (:ok? v-req)))
         (is (= "invalid-authority-signature" (:error v-req)))))
     (testing "MED-1a: CRLF bootstrap.txt preserves :principal-proof and verifies cleanly"
-      (let [parsed (light-core/parse-bootstrap-descriptor-pure crlf-txt)]
+      (let [parsed (hub-fed/parse-bootstrap-descriptor-pure crlf-txt)]
         (is (map? (:principal-proof parsed)))
-        (is (true? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid parsed 20 {:require-pqc-identity? true}))))))
+        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor pqc-pid parsed 20 {:require-pqc-identity? true}))))))
     (testing "MED-1b: oversized (>262144 hex chars) or malformed Authority Principal Proof flags explicit error"
-      (let [ov-parsed (light-core/parse-bootstrap-descriptor-pure oversized-txt)
-            mf-parsed (light-core/parse-bootstrap-descriptor-pure malformed-txt)]
+      (let [ov-parsed (hub-fed/parse-bootstrap-descriptor-pure oversized-txt)
+            mf-parsed (hub-fed/parse-bootstrap-descriptor-pure malformed-txt)]
         (is (nil? (:principal-proof ov-parsed)))
         (is (= :invalid-principal-proof (:principal-proof-error ov-parsed)))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid ov-parsed 20))))
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor pqc-pid ov-parsed 20))))
         (is (nil? (:principal-proof mf-parsed)))
         (is (= :invalid-principal-proof (:principal-proof-error mf-parsed)))
-        (is (false? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid mf-parsed 20))))))
+        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor pqc-pid mf-parsed 20))))))
     #?(:clj
        (let [unsigned-file (java.io.File/createTempFile "w2-unsigned-" ".txt")
              crlf-file (java.io.File/createTempFile "w2-crlf-" ".txt")
@@ -485,7 +485,7 @@
                                                                         (clojure.string/split (str pqc-txt) #"\n")))
                                     "\r\n"))
            (spit crlf-file (clojure.string/replace crlf-txt (str raw-pp-match "\r\n") (str raw-pp-match "  \r\n")))
-           (spit ed-file (light-core/format-bootstrap-txt-pure ed-signed-desc))
+           (spit ed-file (hub-fed/format-bootstrap-txt-pure ed-signed-desc))
            (spit oversized-file oversized-txt)
            (testing "MED-1 JVM discovery parser preserves CRLF/trailing-space :principal-proof and rejects oversized proof with explicit error"
              (let [parsed-crlf (discovery/load-bootstrap-descriptor!
@@ -570,7 +570,7 @@
          (let [pqc-seed (.encode (js/TextEncoder.) "w2-r2-low3-expiry")
                pqc-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 pqc-seed))
                pqc-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key pqc-kp)))
-               exp-desc (light-core/sign-bootstrap-descriptor
+               exp-desc (hub-fed/sign-bootstrap-descriptor
                          {:signer-alg :mldsa65 :signer-pk (:public-key pqc-kp) :signer-sk (:private-key pqc-kp)}
                          {:network :devnet
                           :domain "devnet.bitecho.org"

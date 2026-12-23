@@ -11,7 +11,7 @@
      OS-atomic PID-file locking (acquire, live-holder rejection, bounded stale-PID reclaim,
      concurrent race handling) and Browser two-phase Web Locks + BroadcastChannel leader election
      and automatic handoff."
-  (:require #?(:clj [bitecho.light-node.core :as light-core])
+  (:require #?(:clj [bitecho.hub.ops :as hub-ops])
             #?(:clj [bitecho.shell.light-node :as jvm-shell])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -690,11 +690,11 @@
                          {:ok? true :head-epoch (+ @epoch-atom 3)})]
            ;; Tick 1: initial observation at t=10000, epoch=42
            (jvm-shell/run-auto-sync-tick! state-atom {} {:pubkey "abcd"} nil conn-opts)
-           (is (false? (get-in (light-core/exec-status @state-atom @clock-atom) ["sync" "stalled"])))
+           (is (false? (get-in (hub-ops/exec-status @state-atom @clock-atom) ["sync" "stalled"])))
            ;; Tick 2: t=80000 (70s >= 60s threshold), epoch still 42 -> STALLED!
            (reset! clock-atom 80000)
            (jvm-shell/run-auto-sync-tick! state-atom {} {:pubkey "abcd"} nil conn-opts)
-           (let [st-stalled (light-core/exec-status @state-atom @clock-atom)]
+           (let [st-stalled (hub-ops/exec-status @state-atom @clock-atom)]
              (is (true? (get-in st-stalled ["sync" "stalled"])))
              (is (true? (get st-stalled "stalled")))
              (is (= "auto-sync-stalled" (get-in st-stalled ["sync" "last_error"])))
@@ -705,7 +705,7 @@
            (reset! epoch-atom 43)
            (reset! clock-atom 95000)
            (jvm-shell/run-auto-sync-tick! state-atom {} {:pubkey "abcd"} nil conn-opts)
-           (let [st-rec (light-core/exec-status @state-atom @clock-atom)]
+           (let [st-rec (hub-ops/exec-status @state-atom @clock-atom)]
              (is (false? (get-in st-rec ["sync" "stalled"])))
              (is (false? (get st-rec "stalled")))
              (is (nil? (get-in st-rec ["sync" "last_error"])))))))))

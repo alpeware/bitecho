@@ -17,7 +17,8 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.main :as main]
             [bitecho.shell.acme :as acme-shell]
             [bitecho.shell.blob-fs :as blob-fs]
@@ -1054,7 +1055,7 @@
           anchor-pub (basalt/bytes->hex (:public anchor-kp))
           client-cert-bundle (http-shell/generate-ed25519-client-cert "dac-client.local" 7)
           client-spki-hex (:pubkey-hex client-cert-bundle)
-          dac (light-core/create-dac (:private anchor-kp)
+          dac (hub-econ/create-dac (:private anchor-kp)
                                      {:anchor-pubkey anchor-pub
                                       :agent-pubkey client-spki-hex
                                       :scopes ["web"]
@@ -1406,7 +1407,7 @@
                                  :node2 {:pubkey v2-pub :ip "35.206.120.143" :agent-port 5010}
                                  :node3 {:pubkey v3-pub :ip "35.211.71.139" :agent-port 5010}}}
               mk-snap (fn [val-pub val-priv pk nonce fin-ep]
-                        (light-core/sign-chain-state-snapshot
+                        (hub-sync/sign-chain-state-snapshot
                          {:validator-pubkey val-pub
                           :pubkey pk
                           :finalized-epoch fin-ep

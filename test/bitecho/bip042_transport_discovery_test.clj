@@ -12,8 +12,8 @@
             [bitecho.core.storage :as storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.light-node.conn :as conn]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -222,7 +222,7 @@
     ;; H1a: exec-capability-publish fails closed BEFORE burning ECHO or storing nil pointers/blobs
     (let [kp (make-kp "h1a-pub")
           st0 {:pubkey (:pubkey kp) :balance 1000 :spendable 1000 :epoch 10 :pointers {} :blobs {} :capabilities {}}
-          res (light-core/handle-command st0
+          res (hub-dispatch/handle-command st0
                                          {"cmd" "capability-publish"
                                           "subnet_id" "bitecho.org/infra"
                                           "capability_id" "bad"

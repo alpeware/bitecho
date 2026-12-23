@@ -14,9 +14,10 @@
       in `src/bitecho/hub/identity.cljc`)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -31,7 +32,7 @@
 (defn- make-light-state []
   (let [kp (crypto/generate-keypair)
         pub-hex (fressian/bytes->hex (:public kp))]
-    {:state (assoc (light-core/init-light-state {:pubkey-hex pub-hex}
+    {:state (assoc (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                                 {:subnet-id "devnet.bitecho.org"})
                    :epoch 50
                    :balance 100000)
@@ -51,7 +52,7 @@
                       peer-kp (crypto/generate-keypair)
                       peer-pub (fressian/bytes->hex (:public peer-kp))
                       cmd {"name" alias-name "pubkey" peer-pub}
-                      legacy-res (light-core/handle-command st0 (assoc cmd "cmd" "petname-set") priv)
+                      legacy-res (hub-dispatch/handle-command st0 (assoc cmd "cmd" "petname-set") priv)
                       hub-res (hub-identity/exec-petname-set st0 cmd)
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/identity] st0)
                       k-res (kernel/step k0 [{:op :hub.identity/exec
@@ -73,9 +74,9 @@
   prop-identity-hub-directory-path-parity 25
   (prop/for-all [segs (gen/vector gen-petname 1 4)]
                 (let [path (str/join "/" segs)]
-                  (and (= (light-core/valid-directory-path? path)
+                  (and (= (hub-identity/valid-directory-path? path)
                           (hub-identity/valid-directory-path? path))
-                       (= (light-core/normalize-directory-path path)
+                       (= (hub-identity/normalize-directory-path path)
                           (hub-identity/normalize-directory-path path))
                        (false? (hub-identity/valid-directory-path? (str "/" path)))
                        (false? (hub-identity/valid-directory-path? (str path "/../x")))))))

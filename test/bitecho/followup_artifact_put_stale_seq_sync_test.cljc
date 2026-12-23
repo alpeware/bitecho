@@ -1,9 +1,9 @@
 (ns bitecho.followup-artifact-put-stale-seq-sync-test
   "Strict TDD (`AGENTS.md` Rules 1-6) tests for `FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1`:
-   1. Pure Sans-IO `light-core/plan-artifact-get-pointer-sync` (`:cid-or-invalid`, `:no-relay`,
+   1. Pure Sans-IO `hub-storage/plan-artifact-get-pointer-sync` (`:cid-or-invalid`, `:no-relay`,
       `:local-only`, `:explicit-sync`, `:default-sync`).
-   2. Pure Sans-IO `light-core/extract-verified-remote-pointer-seq` (fail-closed Ed25519 + subnet + path + seq).
-   3. Pure Sans-IO `light-core/merge-artifact-put-remote-seq` (monotonic floor, clean 404 preservation,
+   2. Pure Sans-IO `hub-storage/extract-verified-remote-pointer-seq` (fail-closed Ed25519 + subnet + path + seq).
+   3. Pure Sans-IO `hub-storage/merge-artifact-put-remote-seq` (monotonic floor, clean 404 preservation,
       counted Rule 5 `:artifact-put-remote-seq-synced` & `:artifact-put-remote-seq-lookup-failed`).
    4. CLI `--no-sync` & `--local-only` parsing + Rule 6 inventory on `artifact-get` / `get`.
    5. Shared shell (`light_node_shared`) `enrich-artifact-cmd-map` subnet forwarding + daemon & one-shot
@@ -19,8 +19,10 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -38,7 +40,7 @@
                  epoch 10}}]]
   (let [kp (crypto/generate-keypair seed)
         pub (str/lower-case (fressian/bytes->hex (:public kp)))
-        st (light-core/init-light-state {:pubkey pub}
+        st (hub-pers/init-light-state {:pubkey pub}
                                         {:subnet-id subnet-id
                                          :subscribed-subnets #{subnet-id}
                                          :epoch epoch})]
@@ -107,7 +109,7 @@
                                [:local-only-and-sync :string-snake] (assoc base-cmd "local_only" true "sync" true)
                                [:local-only-and-sync :string-kebab] (assoc base-cmd "local-only" true "sync" true)
                                [:local-only-and-sync :keyword] (assoc base-cmd :local-only true :sync true))
-                         plan (light-core/plan-artifact-get-pointer-sync st cmd has-relay?)]
+                         plan (hub-storage/plan-artifact-get-pointer-sync st cmd has-relay?)]
                      (cond
                        (not= target-kind :path-only)
                        (= {:sync-pointer? false :fail-closed? false :mode :cid-or-invalid} plan)
@@ -140,14 +142,14 @@
                          path (str "plans/item-" idx ".edn")
                          art (make-signed-artifact pub sub path seq-n (str "payload-" seq-n))
                          ptr (:pointer art)
-                         ok-res (light-core/extract-verified-remote-pointer-seq ptr sub (str "/" path))
-                         seq0-res (light-core/extract-verified-remote-pointer-seq (:pointer (make-signed-artifact pub sub path 0 "payload-0")) sub path)
-                         unsigned-res (light-core/extract-verified-remote-pointer-seq {"path" path "subnet" sub "seq" 999} sub path)
-                         tampered-sig (light-core/extract-verified-remote-pointer-seq (assoc ptr :pointer/sig (apply str (repeat 128 "0"))) sub path)
-                         tampered-seq (light-core/extract-verified-remote-pointer-seq (assoc ptr :pointer/seq (inc seq-n)) sub path)
-                         wrong-sub (light-core/extract-verified-remote-pointer-seq ptr "bitecho.org/other" path)
-                         wrong-path (light-core/extract-verified-remote-pointer-seq ptr sub "plans/other.edn")
-                         nil-res (light-core/extract-verified-remote-pointer-seq nil sub path)]
+                         ok-res (hub-storage/extract-verified-remote-pointer-seq ptr sub (str "/" path))
+                         seq0-res (hub-storage/extract-verified-remote-pointer-seq (:pointer (make-signed-artifact pub sub path 0 "payload-0")) sub path)
+                         unsigned-res (hub-storage/extract-verified-remote-pointer-seq {"path" path "subnet" sub "seq" 999} sub path)
+                         tampered-sig (hub-storage/extract-verified-remote-pointer-seq (assoc ptr :pointer/sig (apply str (repeat 128 "0"))) sub path)
+                         tampered-seq (hub-storage/extract-verified-remote-pointer-seq (assoc ptr :pointer/seq (inc seq-n)) sub path)
+                         wrong-sub (hub-storage/extract-verified-remote-pointer-seq ptr "bitecho.org/other" path)
+                         wrong-path (hub-storage/extract-verified-remote-pointer-seq ptr sub "plans/other.edn")
+                         nil-res (hub-storage/extract-verified-remote-pointer-seq nil sub path)]
                      (and (true? (:ok? ok-res))
                           (true? (:found? ok-res))
                           (= (long seq-n) (:seq ok-res))
@@ -189,8 +191,8 @@
                                       :found {:ok? true :found? true :seq remote-seq}
                                       :not-found {:ok? true :found? false :seq 0}
                                       :failed {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :status 503})
-                         merged (light-core/merge-artifact-put-remote-seq st0 sub path cmd0 lookup-res)
-                         prep (light-core/prepare-artifact-put (:state merged) (:cmd-map merged) (:privkey pub) sub)
+                         merged (hub-storage/merge-artifact-put-remote-seq st0 sub path cmd0 lookup-res)
+                         prep (hub-dispatch/prepare-artifact-put (:state merged) (:cmd-map merged) (:privkey pub) sub)
                          expected-floor (case outcome
                                           :found (max local-prev existing-rem remote-seq)
                                           :not-found (max local-prev existing-rem)
@@ -243,9 +245,9 @@
         (is (= "artifact-get" (get m-no-sync "cmd")))
         (is (true? (get m-no-sync "no_sync")))
         (is (true? (get m-local "local_only")))
-        (is (= :local-only (:mode (light-core/plan-artifact-get-pointer-sync {} m-no-sync true))))
-        (is (= :local-only (:mode (light-core/plan-artifact-get-pointer-sync {} m-local true))))
-        (is (= :default-sync (:mode (light-core/plan-artifact-get-pointer-sync {} m-def true))))))))
+        (is (= :local-only (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-no-sync true))))
+        (is (= :local-only (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-local true))))
+        (is (= :default-sync (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-def true))))))))
 
 ;; =============================================================================
 ;; 5. Shared Shell (`enrich-artifact-cmd-map` + Daemon & One-Shot `:artifact-put-net?`)
@@ -445,7 +447,7 @@
 
            ;; Warm cache starts at seq 2
            (let [st0 (-> (:state pub)
-                         (light-core/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer a2) (:bytes a2))
+                         (hub-storage/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer a2) (:bytes a2))
                          :state)
                  sa (atom st0)
                  rpc-opts {:pubkey-hex (:pubkey pub) :privkey-bytes (:privkey pub)}]
@@ -568,7 +570,7 @@
              a5 (make-signed-artifact pub sub path 5 "node-v5")
              a1 (make-signed-artifact pub sub path 1 "node-v1")
              st0 (-> (:state pub)
-                     (light-core/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer a2) (:bytes a2))
+                     (hub-storage/hydrate-fetched-pointer-and-blob :artifact-path sub path (:pointer a2) (:bytes a2))
                      :state)
              sa (atom st0)
              opts {:pubkey-hex (:pubkey pub) :privkey-bytes (:privkey pub)}

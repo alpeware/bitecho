@@ -24,8 +24,14 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -233,7 +239,7 @@
                                {:kem/seq kseq :x25519-pub x-spki-hex :mlkem768-ek m-spki-hex :kem/alg sb/hybrid-kem-keys-alg}
                                (assoc base-kem :kem/seq kseq))
                       suites (when with-suites? ["suite-v2-x25519-mlkem768-chacha20poly1305"])
-                      pop-with-kem (light-core/create-directory-pop
+                      pop-with-kem (hub-identity/create-directory-pop
                                     (:privkey-bytes agent)
                                     (cond-> {:domain "bitecho.org"
                                              :nickname "kem-agent"
@@ -243,7 +249,7 @@
                                              :kem-keys kem-in}
                                       with-suites? (assoc :crypto-suites suites)))
                       ;; N+1 legacy PoP without :kem-keys must still work
-                      pop-no-kem (light-core/create-directory-pop
+                      pop-no-kem (hub-identity/create-directory-pop
                                   (:privkey-bytes agent)
                                   (cond-> {:domain "bitecho.org"
                                            :nickname "kem-agent"
@@ -251,29 +257,29 @@
                                            :home-set ["ns1"]
                                            :epoch ep}
                                     with-suites? (assoc :crypto-suites suites)))
-                      pop-ok? (true? (light-core/verify-directory-pop pop-with-kem))
-                      pop-legacy-ok? (true? (light-core/verify-directory-pop pop-no-kem))
+                      pop-ok? (true? (hub-identity/verify-directory-pop pop-with-kem))
+                      pop-legacy-ok? (true? (hub-identity/verify-directory-pop pop-no-kem))
                       ;; Tampering :kem/seq or stripping :kem-keys after signing MUST fail PoP
                       tampered-seq-pop (assoc-in pop-with-kem [:kem-keys :kem/seq] (inc kseq))
                       stripped-kem-pop (dissoc pop-with-kem :kem-keys)
                       malformed-kem-pop (assoc pop-with-kem :kem-keys {:kem/seq 0 :kem/alg "rsa"})
-                      tampered-pop-rejected? (and (false? (light-core/verify-directory-pop tampered-seq-pop))
-                                                  (false? (light-core/verify-directory-pop stripped-kem-pop))
-                                                  (false? (light-core/verify-directory-pop malformed-kem-pop)))
+                      tampered-pop-rejected? (and (false? (hub-identity/verify-directory-pop tampered-seq-pop))
+                                                  (false? (hub-identity/verify-directory-pop stripped-kem-pop))
+                                                  (false? (hub-identity/verify-directory-pop malformed-kem-pop)))
                       ;; Validate directory register request fails closed on malformed/tampered :kem-keys
-                      bad-reg (light-core/validate-directory-register-request
+                      bad-reg (hub-identity/validate-directory-register-request
                                {:net-uri "bitecho.org" :dir-path "kem-agent" :pop malformed-kem-pop :current-epoch ep})
-                      good-reg (light-core/validate-directory-register-request
+                      good-reg (hub-identity/validate-directory-register-request
                                 {:net-uri "bitecho.org" :dir-path "kem-agent" :pop pop-with-kem :current-epoch ep})
                       ;; Countersign & wire roundtrip
-                      cs (light-core/countersign-directory-pop (:privkey-bytes dir-auth) (:pubkey-hex dir-auth) pop-with-kem ep)
+                      cs (hub-identity/countersign-directory-pop (:privkey-bytes dir-auth) (:pubkey-hex dir-auth) pop-with-kem ep)
                       wmap (:wire-map cs)
-                      v-wire (light-core/verify-directory-descriptor wmap (:pubkey-hex dir-auth) ep)
+                      v-wire (hub-identity/verify-directory-descriptor wmap (:pubkey-hex dir-auth) ep)
                       ;; Tampered wire descriptor :kem-keys (both value flip and malformed shape) MUST fail verification
                       tampered-wire (assoc-in wmap ["kem_keys" "x25519_pub"] (apply str (repeat 64 "f")))
-                      v-tampered-wire (light-core/verify-directory-descriptor tampered-wire (:pubkey-hex dir-auth) ep)
+                      v-tampered-wire (hub-identity/verify-directory-descriptor tampered-wire (:pubkey-hex dir-auth) ep)
                       malformed-wire (assoc wmap "kem_keys" {"kem_seq" 0 "kem_alg" "rsa"})
-                      v-malformed-wire (light-core/verify-directory-descriptor malformed-wire (:pubkey-hex dir-auth) ep)
+                      v-malformed-wire (hub-identity/verify-directory-descriptor malformed-wire (:pubkey-hex dir-auth) ep)
                       ;; Verify normalized output fields
                       norm-kem (get-in v-wire [:descriptor :kem-keys])]
                   (and pop-ok?
@@ -296,12 +302,12 @@
     (testing "exec-directory-register embeds state :kem-keys into :http/post-directory pop"
       (let [agent (make-ed-id "dir-exec-agent")
             kem-meta (kp/generate-fresh-kem-keys-metadata)
-            st (-> (light-core/init-light-state {:pubkey (:pubkey-hex agent)
+            st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex agent)
                                                  :pubkey-hex (:pubkey-hex agent)
                                                  :kem-keys (:kem-keys kem-meta)}
                                                 {:subnet-id "bitecho.org/dev" :epoch 50})
                    (assoc :kem-keys (:kem-keys kem-meta)))
-            reg-res (light-core/handle-command
+            reg-res (hub-dispatch/handle-command
                      st
                      {"cmd" "directory-register"
                       "domain" "bitecho.org"
@@ -311,7 +317,7 @@
             pop-sent (get-in reg-res [:effects 0 :pop])]
         (is (= :http/post-directory (get-in reg-res [:effects 0 :effect])))
         (is (map? (get pop-sent "kem_keys")))
-        (is (true? (light-core/verify-directory-pop pop-sent)))))))
+        (is (true? (hub-identity/verify-directory-pop pop-sent)))))))
 
 ;; =============================================================================
 ;; 3. Non-Breaking Encrypted Broadcast Receive, Decrypt, Replay Dedup & Keybox Fetch Guard
@@ -363,37 +369,37 @@
                       enc-env (:envelope sealed-res)
                       wire-enc (fressian/encode-canonical enc-env)
                       ;; State A: Keyring already has epoch master key
-                      st-with-key (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                      st-with-key (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
                                                                    {:subnet-id sub :epoch 200})
                                       (assoc :subscribed-subnets #{sub}
                                              :keybox-keyring kr1
                                              :kem-member-keys member-keys))
-                      r-ok (light-core/handle-wire-payload st-with-key wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
+                      r-ok (hub-dispatch/handle-wire-payload st-with-key wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
                       ;; Replay duplicate must drop cleanly without double-delivering
-                      r-dup (light-core/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
+                      r-dup (hub-dispatch/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
                       ;; T-ENC-2: Forged outer signature rejects BEFORE keyring/dedup/fetch
                       forged-env (assoc enc-env :signature (apply str (repeat 128 "0")))
-                      r-forged (light-core/handle-wire-payload st-with-key (fressian/encode-canonical forged-env) (:privkey-bytes recv-ed) {:now-ms 10002})
+                      r-forged (hub-dispatch/handle-wire-payload st-with-key (fressian/encode-canonical forged-env) (:privkey-bytes recv-ed) {:now-ms 10002})
                       ;; State B: Missing epoch key triggers bounded :http/fetch-keybox-bundle & pending decrypt on bundle commit
-                      st-cold (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                      st-cold (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
                                                                {:subnet-id sub :epoch 200})
                                   (assoc :subscribed-subnets #{sub}
                                          :keybox-keyring kr0
                                          :kem-member-keys member-keys))
-                      r-miss (light-core/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
+                      r-miss (hub-dispatch/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
                       fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:effect %)) (:effects r-miss)))
-                      r-commit (light-core/commit-keybox-bundle-fetch-outcome
+                      r-commit (hub-dispatch/commit-keybox-bundle-fetch-outcome
                                 (:state r-miss)
                                 fetch-eff
                                 {:ok? true :bundle bundle :verify-opts verify-opts})
                       ;; Phase 1b guarantee: cleartext :p2p-broadcast remains accepted on default policy
-                      clear-prep (light-core/prepare-broadcast
-                                  (-> (light-core/init-light-state {:pubkey (:pubkey-hex sender)}
+                      clear-prep (hub-msg/prepare-broadcast
+                                  (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex sender)}
                                                                    {:subnet-id sub :epoch 200 :economy-enabled? false})
                                       (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
                                   {"subnet_id" sub "text" "cleartext-ok" "burn" 0}
                                   (:privkey-bytes sender))
-                      r-clear (light-core/handle-wire-payload (:state r-ok) (fressian/encode-canonical (first (:net-envelopes clear-prep))) (:privkey-bytes recv-ed) {:now-ms 10003})]
+                      r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (first (:net-envelopes clear-prep))) (:privkey-bytes recv-ed) {:now-ms 10003})]
                   (and (true? (get-in r-ok [:response "ok"]))
                        (= txt (get-in r-ok [:state :broadcast-inbox 0 :text]))
                        (true? (get-in r-ok [:state :broadcast-inbox 0 :encrypted?]))
@@ -430,13 +436,13 @@
           kem1 (kp/open-keystore-kem-keys open1)
           _ (is (true? (:ok? prov)))
           _ (is (true? (:ok? kem1)))
-          st0 (light-core/init-light-state {:pubkey ed-pub :kem-keys (:kem-keys kem1)}
+          st0 (hub-pers/init-light-state {:pubkey ed-pub :kem-keys (:kem-keys kem1)}
                                            {:subnet-id "bitecho.org/dev" :epoch 200})
           _ (is (= (:kem-keys kem1) (:kem-keys st0)))
           st-with-secrets (assoc st0
                                  :kem-member-keys (:member-keys kem1)
                                  :epoch-master-key (crypto/sha256 (fressian/utf8->bytes "dummy-emk")))
-          sanitized (first (light-core/sanitize-core-state-for-persistence st-with-secrets))
+          sanitized (first (hub-pers/sanitize-core-state-for-persistence st-with-secrets))
           _ (is (= (:kem-keys kem1) (:kem-keys sanitized)))
           _ (is (nil? (:kem-member-keys sanitized)))
           _ (is (nil? (:epoch-master-key sanitized)))
@@ -472,12 +478,12 @@
                        :burn-amount 0
                        :epoch-master-key mk})
           wire-enc (fressian/encode-canonical (:envelope sealed-res))
-          cold-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+          cold-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
                                                    {:subnet-id sub :epoch 200})
                       (assoc :subscribed-subnets #{sub}
                              :keybox-keyring (sb/init-keybox-keyring-state)
                              :kem-member-keys member-keys))
-          r-miss (light-core/handle-wire-payload cold-st wire-enc (:privkey-bytes recv-ed) {:now-ms 30000})
+          r-miss (hub-dispatch/handle-wire-payload cold-st wire-enc (:privkey-bytes recv-ed) {:now-ms 30000})
           st-atom (atom (:state r-miss))
           ev-atom (atom [])
           dispatched-atom (atom [])]
@@ -488,7 +494,7 @@
           (swap! dispatched-atom conj [eff id rurl])
           (let [res (atom nil)]
             (swap! sa (fn [s]
-                        (let [c (light-core/commit-keybox-bundle-fetch-outcome
+                        (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome
                                  s eff {:ok? true :bundle bundle :verify-opts verify-opts})]
                           (reset! res c)
                           (:state c))))
@@ -507,16 +513,16 @@
 (deftest test-followup-kem-status-and-cli-desugar
   (testing "status.kem_keys renders null when absent and canonical snake_case wire map when present without leaking secret keys"
     (let [ed (make-ed-id "kem-status-ed")
-          st-empty (light-core/init-light-state {:pubkey (:pubkey-hex ed)} {:subnet-id "devnet.bitecho.org"})
+          st-empty (hub-pers/init-light-state {:pubkey (:pubkey-hex ed)} {:subnet-id "devnet.bitecho.org"})
           r-empty (status-core/render-status st-empty {:runtime :nodejs})
-          e-empty (light-core/exec-status st-empty 1000)
+          e-empty (hub-ops/exec-status st-empty 1000)
           fresh (kp/generate-fresh-kem-keys-metadata)
           _ (is (true? (:ok? fresh)))
           st-with-kem (assoc st-empty
                              :kem-keys (:kem-keys fresh)
                              :kem-member-keys (:member-keys fresh))
           r-with-kem (status-core/render-status st-with-kem {:runtime :nodejs})
-          e-with-kem (light-core/exec-status st-with-kem 1000)
+          e-with-kem (hub-ops/exec-status st-with-kem 1000)
           b-with-kem (status-core/project-browser-status r-with-kem {})
           wire-kem (sb/kem-keys->wire-map (:kem-keys fresh))]
       (is (contains? r-empty "kem_keys"))
@@ -585,8 +591,8 @@
                  _ (is (nil? (:kem-keys loaded)) "existing Case 1 keystore starts with kem-keys absent")
                  _ (is (some? (:live-kem-keys-atom loaded)))
                  _ (is (nil? @(:live-kem-keys-atom loaded)))
-                 st0 (light-core/init-light-state loaded {:subnet-id "bitecho.org/dev" :epoch 500})
-                 _ (is (nil? (get-in (light-core/exec-status st0 1000) [:response "kem_keys"])))
+                 st0 (hub-pers/init-light-state loaded {:subnet-id "bitecho.org/dev" :epoch 500})
+                 _ (is (nil? (get-in (hub-ops/exec-status st0 1000) [:response "kem_keys"])))
                  sa (atom st0)
                  ;; Fail-closed negative guards
                  missing-pw (@#'jvm-ln/handle-jvm-stage-c-verb!
@@ -617,9 +623,9 @@
              (is (false? (get-in prov1 [:response "already_provisioned"])))
              (is (= 1 (get kem1-wire "kem_seq")))
              (is (= sb/hybrid-kem-keys-alg (get kem1-wire "kem_alg")))
-             (is (= kem1-wire (get-in (light-core/exec-status (:state prov1) 1000) [:response "kem_keys"])))
+             (is (= kem1-wire (get-in (hub-ops/exec-status (:state prov1) 1000) [:response "kem_keys"])))
              ;; directory-register picks up newly provisioned :kem-keys automatically
-             (let [dir-res (light-core/handle-command (:state prov1)
+             (let [dir-res (hub-dispatch/handle-command (:state prov1)
                                                       {"cmd" "directory-register" "nickname" "kemctl" "domain" "bitecho.org"}
                                                       (:privkey-bytes (assoc loaded :privkey-bytes (get-in loaded [:keypair :private]))))]
                (is (= kem1-wire (get-in dir-res [:response "pop" "kem_keys"]))))
@@ -713,7 +719,7 @@
       (is (true? (:ok? n2)) (pr-str n2))
       (is (= canon-kem (:kem-keys n2)))
       ;; Full end-to-end verify-directory-descriptor with JSON-keywordized {:kem_keys {:kem_seq ...}}
-      (let [pop (light-core/create-directory-pop
+      (let [pop (hub-identity/create-directory-pop
                  (:privkey-bytes owner)
                  {:domain "bitecho.org"
                   :nickname "prism"
@@ -721,7 +727,7 @@
                   :home-set ["ns1" "ns2"]
                   :epoch 296937
                   :kem-keys canon-kem})
-            cs (light-core/countersign-directory-pop
+            cs (hub-identity/countersign-directory-pop
                 (:privkey-bytes steward)
                 (:pubkey-hex steward)
                 pop
@@ -735,7 +741,7 @@
                                              (into {} (map (fn [[k2 v2]] [(keyword k2) v2]) v))
                                              v)]))
                                    wmap)
-            vres (light-core/verify-directory-descriptor
+            vres (hub-identity/verify-directory-descriptor
                   json-keywordized
                   (:pubkey-hex steward)
                   296940)]
@@ -906,7 +912,7 @@
                         :epoch-master-key mk
                         :stewards [s1]
                         :members [(assoc (:kem-keys kem-res) :member-id (:pubkey-hex member-ed))]}))
-          st-w4 (-> (light-core/init-light-state {:pubkey (:pubkey-hex member-ed)}
+          st-w4 (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex member-ed)}
                                                  {:subnet-id sub :epoch 297700})
                     (assoc :bootstrap {:principal-proof
                                        {:signer-alg :multisig-mldsa65
@@ -918,21 +924,21 @@
                                                    (:principal-id s3)]}}}
                            :kem-member-keys mkeys))
           eff {:effect :http/fetch-keybox-bundle :subnet-id sub :key-epoch 1}
-          resolved (light-core/resolve-keybox-trusted-stewards st-w4 sub)
-          res-2of3 (light-core/commit-keybox-bundle-fetch-outcome
+          resolved (hub-msg/resolve-keybox-trusted-stewards st-w4 sub)
+          res-2of3 (hub-dispatch/commit-keybox-bundle-fetch-outcome
                     st-w4 eff {:ok? true :bundle b2 :now-ms 50000})
-          res-1of3 (light-core/commit-keybox-bundle-fetch-outcome
+          res-1of3 (hub-dispatch/commit-keybox-bundle-fetch-outcome
                     st-w4 eff {:ok? true :bundle b1 :now-ms 50000})
           ;; Empty bootstrap still fails closed with :missing-steward-quorum
           st-empty (dissoc st-w4 :bootstrap)
-          res-empty (light-core/commit-keybox-bundle-fetch-outcome
+          res-empty (hub-dispatch/commit-keybox-bundle-fetch-outcome
                      st-empty eff {:ok? true :bundle b2 :now-ms 50000})
           ;; Lumen L1: explicit caller :trusted-stewards without :threshold must NOT inherit derived threshold=2
-          res-explicit-1 (light-core/commit-keybox-bundle-fetch-outcome
+          res-explicit-1 (hub-dispatch/commit-keybox-bundle-fetch-outcome
                           st-w4 eff {:ok? true :bundle b1 :now-ms 50000
                                      :verify-opts {:trusted-stewards [(:principal-id s1)]}})
           ;; FIX-KEYBOX-MEMBER-ID-FALLBACK: raw keystore :member-keys without :member-id falls back to (:pubkey state)
-          res-no-mid (light-core/commit-keybox-bundle-fetch-outcome
+          res-no-mid (hub-dispatch/commit-keybox-bundle-fetch-outcome
                       (dissoc st-w4 :kem-member-keys)
                       eff
                       {:ok? true :bundle b2 :member-keys (:member-keys kem-res) :now-ms 50000})]
@@ -957,7 +963,7 @@
                                    ex-stewards ["echp1explicit"]
                                    st {:bootstrap (cond-> {:principal-proof {:multisig-descriptor {:members ms-members :threshold thresh}}}
                                                     has-explicit? (assoc :stewards ex-stewards))}
-                                   out (light-core/resolve-keybox-trusted-stewards st "chat/simon-nexus-axiom")]
+                                   out (hub-msg/resolve-keybox-trusted-stewards st "chat/simon-nexus-axiom")]
                                (if has-explicit?
                                  (= ex-stewards (vec (:trusted-stewards out)))
                                  (and (= ms-members (vec (:trusted-stewards out)))
@@ -973,7 +979,7 @@
          (is (str/includes? bsrc "(hydrate-browser-kem-member-keys! node-atom)"))
          (is (str/includes? bsrc ":keybox-fetch-skipped-no-member-keys"))
          (is (str/includes? bsrc ":verify-opts {:subnet-id sub}"))
-         (is (str/includes? bsrc "(light-core/handle-wire-payload st env privkey"))
+         (is (str/includes? bsrc "(hub-dispatch/handle-wire-payload st env privkey"))
          (is (str/includes? bsrc ":now-ms (.now js/Date)"))
          (is (str/includes? bsrc ":chat-history")))))
   #?(:cljs
@@ -1041,7 +1047,7 @@
                                               :epoch 298280
                                               :burn-amount 0
                                               :epoch-master-key mk}))
-                    st0 (-> (light-core/init-light-state {:pubkey pub-spki}
+                    st0 (-> (hub-pers/init-light-state {:pubkey pub-spki}
                                                          {:subnet-id sub
                                                           :epoch 298280
                                                           :require-pqc? true})
@@ -1151,48 +1157,48 @@
                                            :current-key-epoch 2
                                            :last-bundle-cid "63865c6302b59dc865cb14dbe62abe25c83a5459aa8c5d918ceeda02361dd543"
                                            :keys {2 {:epoch-master-key ep-key :key-epoch 2}}}))
-          st-sender (-> (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+          st-sender (-> (hub-pers/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
                         (assoc :keybox-keyring kr))
-          st-peer (-> (light-core/init-light-state {:pubkey peer-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+          st-peer (-> (hub-pers/init-light-state {:pubkey peer-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
                       (assoc :keybox-keyring kr))
           pqc-opts {:mldsa65-pk-hex dsa-pk-hex :mldsa65-privkey-bytes dsa-sk}
-          prep (light-core/prepare-broadcast st-sender
+          prep (hub-msg/prepare-broadcast st-sender
                                              {"subnet_id" sub "text" "HELLO-PHASE2A-E2EE" "now_ms" 1797567000000}
                                              sender-priv
                                              pqc-opts)
           wire-env (first (:net-envelopes prep))
-          inner-payload (when wire-env (light-core/unwrap-wire-message wire-env))
+          inner-payload (when wire-env (hub-wire/unwrap-wire-message wire-env))
           ;; Peer decrypts with --require-pqc
-          peer-rx (light-core/handle-wire-payload st-peer wire-env peer-priv {:require-pqc? true :now-ms 1797567000100})
+          peer-rx (hub-dispatch/handle-wire-payload st-peer wire-env peer-priv {:require-pqc? true :now-ms 1797567000100})
           ;; Self-echo to sender is deduplicated (zero duplicate broadcast-received)
-          self-rx (light-core/handle-wire-payload (:state prep) wire-env sender-priv {:require-pqc? true :now-ms 1797567000200})
+          self-rx (hub-dispatch/handle-wire-payload (:state prep) wire-env sender-priv {:require-pqc? true :now-ms 1797567000200})
           ;; Commit delivery propagates encrypted + key_epoch + suite_id + msg_id
-          committed (light-core/commit-delivery-outcome (:state prep)
+          committed (hub-dispatch/commit-delivery-outcome (:state prep)
                                                         (:fanout-intent prep)
                                                         {:mesh-submitted? true :mesh-peers-targeted 1 :now-ms 1797567000300})
           ;; Fail-closed when :require-pqc? true and ML-DSA-65 keys are absent (NO cleartext downgrade!)
-          fail-pqc (light-core/prepare-broadcast st-sender
+          fail-pqc (hub-msg/prepare-broadcast st-sender
                                                  {"subnet_id" sub "text" "MUST-NOT-DOWNGRADE" "now_ms" 1797567000400}
                                                  sender-priv
                                                  nil)
           ;; Axiom M1 / Lumen M1: keyring-tracked subnet with missing or malformed key MUST fail closed (NO cleartext downgrade!)
           st-missing-key (assoc-in st-sender [:keybox-keyring :subnets sub :keys] {})
-          fail-missing (light-core/prepare-broadcast st-missing-key
+          fail-missing (hub-msg/prepare-broadcast st-missing-key
                                                      {"subnet_id" sub "text" "MUST-FAIL-CLOSED-NO-KEY" "now_ms" 1797567000450}
                                                      sender-priv
                                                      pqc-opts)
           st-malformed-key (assoc-in st-sender [:keybox-keyring :subnets sub :keys 2 :epoch-master-key] (fressian/utf8->bytes "too-short"))
-          fail-malformed (light-core/prepare-broadcast st-malformed-key
+          fail-malformed (hub-msg/prepare-broadcast st-malformed-key
                                                        {"subnet_id" sub "text" "MUST-FAIL-CLOSED-BAD-KEY" "now_ms" 1797567000460}
                                                        sender-priv
                                                        pqc-opts)
           ;; Explicit :cleartext? true escape hatch or subnet without keybox still emits :p2p-broadcast
-          prep-clear (light-core/prepare-broadcast st-sender
+          prep-clear (hub-msg/prepare-broadcast st-sender
                                                    {"subnet_id" "bitecho.org/welcome-01" "text" "PUBLIC-GREETING" "now_ms" 1797567000500}
                                                    sender-priv
                                                    pqc-opts)
           clear-payload (when-let [e (first (:net-envelopes prep-clear))]
-                          (light-core/unwrap-wire-message e))]
+                          (hub-wire/unwrap-wire-message e))]
       (is (true? (:ok? prep)) (pr-str prep))
       (is (= :p2p-encrypted-broadcast (:bitecho/type inner-payload)))
       (is (= 2 (:key-epoch inner-payload)))
@@ -1250,14 +1256,14 @@
                                           (assoc-in [:subnets sub] {:min-key-epoch 1
                                                                     :current-key-epoch ep-k
                                                                     :keys {ep-k {:epoch-master-key ep-key :key-epoch ep-k}}}))
-                                   st-s (assoc (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+                                   st-s (assoc (hub-pers/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
                                                :keybox-keyring kr)
-                                   st-p (assoc (light-core/init-light-state {:pubkey peer-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+                                   st-p (assoc (hub-pers/init-light-state {:pubkey peer-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
                                                :keybox-keyring kr)
-                                   prep (light-core/prepare-broadcast st-s {"subnet_id" sub "text" txt "now_ms" 1797567000000} sender-priv pqc-opts)
+                                   prep (hub-msg/prepare-broadcast st-s {"subnet_id" sub "text" txt "now_ms" 1797567000000} sender-priv pqc-opts)
                                    env (first (:net-envelopes prep))
-                                   inner (when env (light-core/unwrap-wire-message env))
-                                   rx (when env (light-core/handle-wire-payload st-p env peer-priv {:require-pqc? true :now-ms 1797567000100}))]
+                                   inner (when env (hub-wire/unwrap-wire-message env))
+                                   rx (when env (hub-dispatch/handle-wire-payload st-p env peer-priv {:require-pqc? true :now-ms 1797567000100}))]
                                (and (:ok? prep)
                                     (= :p2p-encrypted-broadcast (:bitecho/type inner))
                                     (= ep-k (:key-epoch inner))
@@ -1279,22 +1285,22 @@
                  (assoc-in [:subnets sub] {:min-key-epoch 1
                                            :current-key-epoch 2
                                            :keys {2 {:epoch-master-key ep-key :key-epoch 2}}}))
-          st-enforced (-> (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299700})
+          st-enforced (-> (hub-pers/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299700})
                           (assoc :keybox-keyring kr
                                  :subnet-policies {sub {:confidentiality/mode :encrypted-members
                                                         :confidentiality/reject-cleartext? true
                                                         :confidentiality/min-key-epoch 2}}))
           ;; 1. Explicit :cleartext? true MUST fail closed when :reject-cleartext? true
-          res-cmd-clear (light-core/prepare-broadcast st-enforced {"subnet_id" sub "text" "leak?" "cleartext" true} sender-priv)
-          res-opt-clear (light-core/prepare-broadcast st-enforced {"subnet_id" sub "text" "leak?"} sender-priv {:cleartext? true})
+          res-cmd-clear (hub-msg/prepare-broadcast st-enforced {"subnet_id" sub "text" "leak?" "cleartext" true} sender-priv)
+          res-opt-clear (hub-msg/prepare-broadcast st-enforced {"subnet_id" sub "text" "leak?"} sender-priv {:cleartext? true})
           ;; 2. Unhydrated keyring on :reject-cleartext? true MUST fail closed (never downgrade to cleartext)
           st-unhydrated (dissoc st-enforced :keybox-keyring)
-          res-unhydrated (light-core/prepare-broadcast st-unhydrated {"subnet_id" sub "text" "before-hydrate"} sender-priv)
+          res-unhydrated (hub-msg/prepare-broadcast st-unhydrated {"subnet_id" sub "text" "before-hydrate"} sender-priv)
           ;; 3. Rollout Phase 2a (:reject-cleartext? false) still permits explicit :cleartext? true
           st-phase2a (assoc-in st-enforced [:subnet-policies sub :confidentiality/reject-cleartext?] false)
-          res-phase2a (light-core/prepare-broadcast st-phase2a {"subnet_id" sub "text" "opt-clear" "cleartext" true} sender-priv)]
-      (is (true? (light-core/subnet-reject-cleartext? st-enforced sub)))
-      (is (false? (light-core/subnet-reject-cleartext? st-phase2a sub)))
+          res-phase2a (hub-msg/prepare-broadcast st-phase2a {"subnet_id" sub "text" "opt-clear" "cleartext" true} sender-priv)]
+      (is (true? (hub-msg/subnet-reject-cleartext? st-enforced sub)))
+      (is (false? (hub-msg/subnet-reject-cleartext? st-phase2a sub)))
       (is (false? (:ok? res-cmd-clear)))
       (is (= "cleartext-rejected-on-encrypted-subnet" (get-in res-cmd-clear [:response "error"])))
       (is (empty? (:net-envelopes res-cmd-clear)))
@@ -1324,15 +1330,15 @@
                         :epoch-master-key mk
                         :stewards [s1 s2]
                         :members [(assoc (:kem-keys kem-res) :member-id (:pubkey-hex member-ed))]}))
-          st0 (-> (light-core/init-light-state {:pubkey (:pubkey-hex member-ed)} {:subnet-id sub :epoch 299700})
+          st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex member-ed)} {:subnet-id sub :epoch 299700})
                   (assoc :bootstrap {:stewards [(:principal-id s1) (:principal-id s2)] :steward-threshold 2}
                          :kem-member-keys mkeys))
           eff {:effect :http/fetch-keybox-bundle :subnet-id sub :key-epoch 2}
-          committed (light-core/commit-keybox-bundle-fetch-outcome st0 eff {:ok? true :bundle b2 :now-ms 60000})
+          committed (hub-dispatch/commit-keybox-bundle-fetch-outcome st0 eff {:ok? true :bundle b2 :now-ms 60000})
           st-comm (:state committed)
           ;; Inject a bogus secret field inside :keybox-known-epochs to verify sanitizer strips it
           st-dirty (assoc-in st-comm [:keybox-known-epochs sub :epoch-master-key] mk)
-          [sanitized _] (light-core/sanitize-core-state-for-persistence st-dirty)]
+          [sanitized _] (hub-pers/sanitize-core-state-for-persistence st-dirty)]
       (is (true? (:ok? committed)) (pr-str committed))
       (is (= {:key-epoch 2 :min-key-epoch 1} (get-in st-comm [:keybox-known-epochs sub])))
       (is (nil? (:keybox-keyring sanitized)))
@@ -1342,7 +1348,7 @@
 
   (testing "Pure plan-keybox-boot-hydration schedules bounded fetches for known-epoch & :encrypted-members subnets, skips public & already-ready subnets, and enforces rate limits"
     (let [ep-key (crypto/sha256 (fressian/utf8->bytes "boot-ready-emk"))
-          st (-> (light-core/init-light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "a")))}
+          st (-> (hub-pers/init-light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "a")))}
                                               {:subnet-id "devnet.bitecho.org" :epoch 299700})
                  (assoc :subscribed-subnets #{"devnet.bitecho.org" "bitecho.org/welcome-01" "chat/simon-nexus-axiom" "chat/policy-only" "chat/already-ready"}
                         :keybox-known-epochs {"chat/simon-nexus-axiom" {:key-epoch 2 :min-key-epoch 1}
@@ -1353,13 +1359,13 @@
                                             (assoc-in [:subnets "chat/already-ready"]
                                                       {:min-key-epoch 1 :current-key-epoch 1
                                                        :keys {1 {:epoch-master-key ep-key :key-epoch 1}}}))))
-          plan1 (light-core/plan-keybox-boot-hydration st {:now-ms 100000})
+          plan1 (hub-msg/plan-keybox-boot-hydration st {:now-ms 100000})
           effs1 (:effects plan1)
           by-sub (into {} (map (juxt :subnet-id identity) effs1))
           ;; Calling again immediately within 60s window hits rate-limit cleanly
-          plan2 (light-core/plan-keybox-boot-hydration (:state plan1) {:now-ms 100500})
-          plan3 (light-core/plan-keybox-boot-hydration (:state plan2) {:now-ms 101000})
-          plan4 (light-core/plan-keybox-boot-hydration (:state plan3) {:now-ms 101500})]
+          plan2 (hub-msg/plan-keybox-boot-hydration (:state plan1) {:now-ms 100500})
+          plan3 (hub-msg/plan-keybox-boot-hydration (:state plan2) {:now-ms 101000})
+          plan4 (hub-msg/plan-keybox-boot-hydration (:state plan3) {:now-ms 101500})]
       (is (= #{"chat/simon-nexus-axiom" "chat/policy-only"} (set (keys by-sub))))
       (is (= 2 (get-in by-sub ["chat/simon-nexus-axiom" :key-epoch])))
       (is (= (sb/keybox-bundle-path "chat/simon-nexus-axiom" 2) (get-in by-sub ["chat/simon-nexus-axiom" :path])))
@@ -1376,7 +1382,7 @@
                               already-ready? gen/boolean]
                              (let [sub "chat/prop-boot"
                                    ep-key (crypto/sha256 (fressian/utf8->bytes (str "boot-prop-" known-ep)))
-                                   st (cond-> (assoc (light-core/init-light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "b")))}
+                                   st (cond-> (assoc (hub-pers/init-light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "b")))}
                                                                                   {:subnet-id "devnet.bitecho.org" :epoch 299700})
                                                      :subscribed-subnets #{"devnet.bitecho.org" sub}
                                                      :keybox-known-epochs {sub {:key-epoch known-ep :min-key-epoch 1}}
@@ -1386,7 +1392,7 @@
                                         (assoc-in [:keybox-keyring :subnets sub]
                                                   {:min-key-epoch min-ep :current-key-epoch (max known-ep min-ep)
                                                    :keys {(max known-ep min-ep) {:epoch-master-key ep-key :key-epoch (max known-ep min-ep)}}}))
-                                   plan (light-core/plan-keybox-boot-hydration st {:now-ms 200000})
+                                   plan (hub-msg/plan-keybox-boot-hydration st {:now-ms 200000})
                                    effs (:effects plan)]
                                (if already-ready?
                                  (empty? effs)
@@ -1397,9 +1403,9 @@
 
   #?(:clj
      (testing "JVM, Node.js, and Browser shells all invoke plan-keybox-boot-hydration on startup/connect"
-       (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") "light-core/plan-keybox-boot-hydration"))
-       (is (str/includes? (slurp "src/bitecho/node_main.cljs") "light-core/plan-keybox-boot-hydration"))
-       (is (str/includes? (slurp "src/bitecho/browser_main.cljs") "light-core/plan-keybox-boot-hydration")))))
+       (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") "hub-msg/plan-keybox-boot-hydration"))
+       (is (str/includes? (slurp "src/bitecho/node_main.cljs") "hub-msg/plan-keybox-boot-hydration"))
+       (is (str/includes? (slurp "src/bitecho/browser_main.cljs") "hub-msg/plan-keybox-boot-hydration")))))
 
 (deftest pre-flip3-2l-and-web-ui-e2ee-metadata-test
   (testing "Prism L2 / Axiom L1: subnet-reject-cleartext? and plan-keybox-boot-hydration fall back to [:governance :subnet-policies sub-id]"
@@ -1407,15 +1413,15 @@
           sender-pub (basalt/bytes->hex (:public-key sender-kp))
           sender-priv (:private-key sender-kp)
           sub "chat/simon-nexus-axiom"
-          st-gov (-> (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299800})
+          st-gov (-> (hub-pers/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299800})
                      (assoc-in [:governance :subnet-policies sub]
                                {:confidentiality/mode :encrypted-members
                                 :confidentiality/reject-cleartext? true
                                 :confidentiality/min-key-epoch 2}))
-          res-clear (light-core/prepare-broadcast st-gov {"subnet_id" sub "text" "blocked" "cleartext" true} sender-priv)
-          plan (light-core/plan-keybox-boot-hydration st-gov {:now-ms 300000})]
-      (is (true? (light-core/subnet-encrypted-members? st-gov sub)))
-      (is (true? (light-core/subnet-reject-cleartext? st-gov sub)))
+          res-clear (hub-msg/prepare-broadcast st-gov {"subnet_id" sub "text" "blocked" "cleartext" true} sender-priv)
+          plan (hub-msg/plan-keybox-boot-hydration st-gov {:now-ms 300000})]
+      (is (true? (hub-msg/subnet-encrypted-members? st-gov sub)))
+      (is (true? (hub-msg/subnet-reject-cleartext? st-gov sub)))
       (is (false? (:ok? res-clear)))
       (is (= "cleartext-rejected-on-encrypted-subnet" (get-in res-clear [:response "error"])))
       (is (= 1 (count (:effects plan))))
@@ -1474,20 +1480,20 @@
                                                      :burn-amount 0 :epoch-master-key emk2 :timestamp-ms (+ t0 100)}))
                                    wire1 (fressian/encode-canonical msg1)
                                    wire2 (fressian/encode-canonical msg2)
-                                   st0 (-> (light-core/init-light-state {:pubkey rx-pub} {:subnet-id sub :epoch 302700})
+                                   st0 (-> (hub-pers/init-light-state {:pubkey rx-pub} {:subnet-id sub :epoch 302700})
                                            (update :subscribed-subnets (fnil conj #{}) sub))
                                    ;; Locked pre-unlock ingress (:skip-keybox-fetch? true)
-                                   r1 (light-core/handle-wire-payload st0 wire1 rx-priv {:now-ms t0 :skip-keybox-fetch? true})
-                                   r2 (light-core/handle-wire-payload (:state r1) wire2 rx-priv {:now-ms (+ t0 100) :skip-keybox-fetch? true})
+                                   r1 (hub-dispatch/handle-wire-payload st0 wire1 rx-priv {:now-ms t0 :skip-keybox-fetch? true})
+                                   r2 (hub-dispatch/handle-wire-payload (:state r1) wire2 rx-priv {:now-ms (+ t0 100) :skip-keybox-fetch? true})
                                    st-locked (:state r2)
                                    max-ep (max ep1 ep2)
                                    known-ep (get-in st-locked [:keybox-known-epochs sub :key-epoch])
                                    ;; Normal unlock plan immediately emits fetch for max-ep with zero rate-limit
-                                   plan-normal (light-core/plan-keybox-boot-hydration st-locked {:now-ms (+ t0 500)})
+                                   plan-normal (hub-msg/plan-keybox-boot-hydration st-locked {:now-ms (+ t0 500)})
                                    ;; Even if rate-limit slot WAS already burned by an earlier unlocked/pre-unlock attempt,
                                    ;; :bypass-rate-limit? true on explicit unlock STILL emits fetch immediately!
-                                   r-burn (light-core/handle-wire-payload st0 wire2 rx-priv {:now-ms t0})
-                                   plan-bypass (light-core/plan-keybox-boot-hydration (:state r-burn)
+                                   r-burn (hub-dispatch/handle-wire-payload st0 wire2 rx-priv {:now-ms t0})
+                                   plan-bypass (hub-msg/plan-keybox-boot-hydration (:state r-burn)
                                                                                       {:now-ms (+ t0 500)
                                                                                        :bypass-rate-limit? true})]
                                (and (empty? (:effects r1))
@@ -1513,9 +1519,9 @@
                            :suite-id sb/mti-cipher-suite
                            :epoch 302700 :key-epoch 3 :seq 1 :text "pending-only"
                            :burn-amount 0 :epoch-master-key emk :timestamp-ms 100000}))
-          st (-> (light-core/init-light-state {:pubkey rx-pub} {:subnet-id "bitecho.org/dev" :epoch 302700})
+          st (-> (hub-pers/init-light-state {:pubkey rx-pub} {:subnet-id "bitecho.org/dev" :epoch 302700})
                  (assoc-in [:pending-encrypted-broadcasts sub] [msg]))
-          plan (light-core/plan-keybox-boot-hydration st {:now-ms 100500 :bypass-rate-limit? true})]
+          plan (hub-msg/plan-keybox-boot-hydration st {:now-ms 100500 :bypass-rate-limit? true})]
       (is (= 1 (count (:effects plan))))
       (is (= sub (:subnet-id (first (:effects plan)))))
       (is (= 3 (:key-epoch (first (:effects plan)))))))
@@ -1569,7 +1575,7 @@
                                          :zero-burn-subnets #{sub pub-sub}})
                                    ;; 1. Cleartext :p2p-broadcast on encrypted subnet -> REJECTED
                                    clear-inner {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "clear-blocked" :epoch 302900}
-                                   clear-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
+                                   clear-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
                                    r-clear (relay/submit-envelope rst {:envelope clear-env
                                                                        :from-validator? from-val?
                                                                        :now-ms 100000})
@@ -1580,7 +1586,7 @@
                                                           :suite-id sb/mti-cipher-suite :epoch 302900
                                                           :key-epoch revoked-ep :seq 2 :text "old-ep"
                                                           :burn-amount 0 :epoch-master-key emk-old :timestamp-ms 100100}))
-                                   old-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
+                                   old-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
                                    r-old (relay/submit-envelope rst {:envelope old-env
                                                                      :from-validator? from-val?
                                                                      :now-ms 100100})
@@ -1591,13 +1597,13 @@
                                                          :suite-id sb/mti-cipher-suite :epoch 302900
                                                          :key-epoch ok-ep :seq 3 :text "ok-ep"
                                                          :burn-amount 0 :epoch-master-key emk-ok :timestamp-ms 100200}))
-                                   ok-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)
+                                   ok-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)
                                    r-ok (relay/submit-envelope rst {:envelope ok-env
                                                                     :from-validator? from-val?
                                                                     :now-ms 100200})
                                    ;; 4. Public subnet cleartext broadcast -> ADMITTED
                                    pub-inner {:type :p2p-broadcast :subnet-id pub-sub :sender sender-pub :seq 4 :text "pub-ok" :epoch 302900}
-                                   pub-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical pub-inner) 0 pub-sub)
+                                   pub-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical pub-inner) 0 pub-sub)
                                    r-pub (relay/submit-envelope rst {:envelope pub-env
                                                                      :from-validator? from-val?
                                                                      :now-ms 100300})]
@@ -1637,15 +1643,15 @@
                 :zero-burn-subnets #{sub}})
           ;; H2a: {:bitecho/type :broadcast :subnet-id sub} must be rejected!
           h2a-inner {:bitecho/type :broadcast :subnet-id sub :sender member-pub :seq 1 :text "h2a-clear" :epoch 302900}
-          h2a-env (light-core/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2a-inner) 0 sub)
+          h2a-env (hub-common/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2a-inner) 0 sub)
           r-h2a (relay/submit-envelope rst {:envelope h2a-env :now-ms 100000})
           ;; H2b: stranger with inner {:type :p2p-broadcast :subnet-id "*"} inside outer sub must be rejected!
           h2b-stranger-inner {:type :p2p-broadcast :subnet-id "*" :sender stranger-pub :seq 1 :text "h2b-stranger" :epoch 302900}
-          h2b-stranger-env (light-core/build-gossip-envelope stranger-pub stranger-priv (fressian/encode-canonical h2b-stranger-inner) 100 sub)
+          h2b-stranger-env (hub-common/build-gossip-envelope stranger-pub stranger-priv (fressian/encode-canonical h2b-stranger-inner) 100 sub)
           r-h2b-stranger (relay/submit-envelope rst {:envelope h2b-stranger-env :now-ms 100100})
           ;; H2b: member with inner {:type :p2p-broadcast :subnet-id "*"} inside outer sub must ALSO be rejected!
           h2b-member-inner {:type :p2p-broadcast :subnet-id "*" :sender member-pub :seq 2 :text "h2b-member-clear" :epoch 302900}
-          h2b-member-env (light-core/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2b-member-inner) 0 sub)
+          h2b-member-env (hub-common/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2b-member-inner) 0 sub)
           r-h2b-member (relay/submit-envelope rst {:envelope h2b-member-env :now-ms 100200})]
       (is (false? (:ok? r-h2a)))
       (is (= :cleartext-rejected-on-encrypted-subnet (:error r-h2a)))
@@ -1676,7 +1682,7 @@
           apply-ev! (fn [_conns _pk ev] (swap! diags conj ev))
           ;; Cleartext DC broadcast -> must NOT be delivered
           clear-inner {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "dc-clear" :epoch 302900}
-          clear-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
+          clear-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
           ;; Revoked epoch-1 encrypted DC broadcast -> must NOT be delivered
           emk1 (crypto/sha256 (fressian/utf8->bytes "dc-emk-1"))
           old-inner (:envelope (sb/seal-subnet-broadcast
@@ -1684,7 +1690,7 @@
                                  :suite-id sb/mti-cipher-suite :epoch 302900
                                  :key-epoch 1 :seq 2 :text "dc-old"
                                  :burn-amount 0 :epoch-master-key emk1 :timestamp-ms 100100}))
-          old-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
+          old-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
           ;; Valid epoch-2 encrypted DC broadcast -> MUST be delivered
           emk2 (crypto/sha256 (fressian/utf8->bytes "dc-emk-2"))
           ok-inner (:envelope (sb/seal-subnet-broadcast
@@ -1692,7 +1698,7 @@
                                 :suite-id sb/mti-cipher-suite :epoch 302900
                                 :key-epoch 2 :seq 3 :text "dc-ok"
                                 :burn-amount 0 :epoch-master-key emk2 :timestamp-ms 100200}))
-          ok-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
+          ok-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
       (mesh-shared/forward-gossip-to-agents! agent-conns clear-env sender-pub {:apply-event! apply-ev! :subnet-policies pols})
       (mesh-shared/forward-gossip-to-agents! agent-conns old-env sender-pub {:apply-event! apply-ev! :subnet-policies pols})
       (is (= 0 (count @delivered)))
@@ -1725,7 +1731,7 @@
                                           :subscribed-subnets #{sub}
                                           :sent-msg-ids (atom #{})
                                           :on-message (fn [wb] (swap! delivered conj wb))}})
-             clear-env (light-core/build-gossip-envelope
+             clear-env (hub-common/build-gossip-envelope
                         sender-pub sender-priv
                         (fressian/encode-canonical {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "jvm-dc-clear" :epoch 303500})
                         0 sub)
@@ -1735,7 +1741,7 @@
                                    :suite-id sb/mti-cipher-suite :epoch 303500
                                    :key-epoch 2 :seq 2 :text "jvm-dc-ok"
                                    :burn-amount 0 :epoch-master-key emk2 :timestamp-ms 100200}))
-             ok-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
+             ok-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
          (is (some? set-pols!))
          (is (str/includes? fnm "(merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))"))
          (is (str/includes? mesh-clj "relay/check-gossip-wire-confidentiality"))

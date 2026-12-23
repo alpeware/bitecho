@@ -16,7 +16,11 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.sync :as hub-sync]
             [clojure.set :as set]
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -39,12 +43,12 @@
 
 (defn- make-signed-broadcast-gossip
   [sender-id subnet-id burn-amt text]
-  (let [st0 (-> (light-core/init-light-state (:identity sender-id)
+  (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
                                              {:subnet-id subnet-id
                                               :epoch 10
                                               :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (light-core/prepare-broadcast st0
+        res (hub-msg/prepare-broadcast st0
                                           {"subnet_id" subnet-id
                                            "text" text
                                            "burn" burn-amt}
@@ -283,8 +287,8 @@
                     (let [clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")
                           sig (crypto/sign sk (crypto/canonical-signing-bytes [pk (crypto/canonicalize-agent-event clean)]))]
                       {:agent-pubkey pk :sender pk :event clean :signature (if (string? sig) sig (basalt/bytes->hex sig))}))
-          validator-envs [(light-core/build-chain-state-query-envelope pk sk {:epoch 10 :nonce "qcs-1"})
-                          (light-core/build-home-set-envelope pk sk ["node1" "node2"] 10 10)
+          validator-envs [(hub-sync/build-chain-state-query-envelope pk sk {:epoch 10 :nonce "qcs-1"})
+                          (hub-session/build-home-set-envelope pk sk ["node1" "node2"] 10 10)
                           (sign-ev {:type :submit-vouchers :vouchers [] :epoch 10})
                           (sign-ev {:type :signaling-burn :sender pk :burn 100})
                           (sign-ev {:type :lock-intent :escrow-id "e1" :payer pk :receiver pk :amount 10 :epoch 10})
@@ -336,7 +340,7 @@
                                                                         :subnet-id "chat/simon-nexus-axiom"
                                                                         :sender (:pubkey-hex id)
                                                                         :key-epoch 1})]
-                            (light-core/build-gossip-envelope (:pubkey-hex id) (:privkey-bytes id) inner-bytes 0 "chat/simon-nexus-axiom")))
+                            (hub-common/build-gossip-envelope (:pubkey-hex id) (:privkey-bytes id) inner-bytes 0 "chat/simon-nexus-axiom")))
           r-stranger (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip stranger) :now-ms 12000})
           r-member (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip circle-member) :now-ms 12001})]
       (is (false? (:ok? r-stranger)))

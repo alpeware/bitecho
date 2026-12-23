@@ -13,8 +13,9 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.memento.constants :as mem-const]
             [bitecho.shell.browser :as browser]
             [bitecho.streamlet.core :as streamlet]
@@ -823,19 +824,19 @@
 (deftest test-v3-directory-register-preserves-hierarchical-paths-and-flat-nicknames
   (testing "V3: directory-register preserves hierarchical slash paths while keeping flat nicknames working"
     (let [kp (gen-kp)
-          st0 (light-core/init-light-state {:pubkey-hex (:spki-hex kp)} {})
-          r-hier (light-core/handle-command st0
+          st0 (hub-pers/init-light-state {:pubkey-hex (:spki-hex kp)} {})
+          r-hier (hub-dispatch/handle-command st0
                                             {"cmd" "directory-register"
                                              "name" "root/protocol/dev/nexus"
                                              "domain" "devnet.bitecho.org"
                                              "local_only" true}
                                             (:private kp))
-          r-qual (light-core/handle-command st0
+          r-qual (hub-dispatch/handle-command st0
                                             {"cmd" "directory-register"
                                              "name" "devnet.bitecho.org/root/inc/board"
                                              "local_only" true}
                                             (:private kp))
-          r-flat (light-core/handle-command st0
+          r-flat (hub-dispatch/handle-command st0
                                             {"cmd" "directory-register"
                                              "name" "alice"
                                              "domain" "devnet.bitecho.org"

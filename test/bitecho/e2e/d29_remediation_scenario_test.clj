@@ -6,8 +6,13 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.http :as http]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
@@ -202,7 +207,7 @@
         (is (= 9000 (get-in st2 [:ledger m-pk :balance])) "Maintainer remains at 9000")
 
         ;; Query via exec-bounties
-        (let [q-res (light-core/exec-bounties {:bounty-escrows (:bounty-escrows st2)}
+        (let [q-res (hub-sync/exec-bounties {:bounty-escrows (:bounty-escrows st2)}
                                               {"subnet_id" "devnet.bitecho.org"})]
           (is (true? (get q-res "ok")))
           (is (= 1 (get q-res "count")))
@@ -230,9 +235,9 @@
           trusted (set [v1-pk v2-pk (kp->pk-hex (test-keypair)) (kp->pk-hex (test-keypair))])
           opts {:expected-pubkey pk :trusted-validators trusted :quorum-size 3 :max-epoch-skew 15}
           base-snap {:pubkey pk :finalized-epoch 100 :balance 5000 :spendable 4000 :seq 1 :deps [] :escrows [] :nonce "n1"}
-          s1 (light-core/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v1-pk) (kp->sk v1-kp))
-          s2 (light-core/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v2-pk) (kp->sk v2-kp))
-          res (light-core/verify-chain-state-quorum [s1 s2] opts)]
+          s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v1-pk) (kp->sk v1-kp))
+          s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v2-pk) (kp->sk v2-kp))
+          res (hub-sync/verify-chain-state-quorum [s1 s2] opts)]
       (is (false? (:ok? res)))
       (is (= "insufficient-snapshots-returned" (:error res))))
 
@@ -245,11 +250,11 @@
           base-snap {:pubkey pk :finalized-epoch 100 :balance 5000 :spendable 5000 :seq 1 :deps [] :escrows [] :nonce "n1"}
           snaps (mapv (fn [i]
                         (let [ep (if (= i 0) 100 120)] ;; skew = 20 > 5
-                          (light-core/sign-chain-state-snapshot
+                          (hub-sync/sign-chain-state-snapshot
                            (assoc base-snap :validator-pubkey (nth pks i) :finalized-epoch ep)
                            (kp->sk (nth kps i)))))
                       (range 4))
-          res (light-core/verify-chain-state-quorum snaps opts)]
+          res (hub-sync/verify-chain-state-quorum snaps opts)]
       (is (false? (:ok? res)))
       (is (= "validator-epoch-skew-exceeded" (:error res))))
 
@@ -260,10 +265,10 @@
           trusted (set pks)
           opts {:expected-pubkey pk :trusted-validators trusted :quorum-size 3 :max-epoch-skew 15}
           base-snap {:pubkey pk :finalized-epoch 100 :balance 5000 :seq 1 :deps [] :escrows [] :nonce "n1"}
-          s0 (light-core/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 0) :spendable 5000) (kp->sk (nth kps 0)))
-          s1 (light-core/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 1) :spendable 4800) (kp->sk (nth kps 1)))
-          s2 (light-core/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 2) :spendable 4900) (kp->sk (nth kps 2)))
-          res (light-core/verify-chain-state-quorum [s0 s1 s2] opts)]
+          s0 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 0) :spendable 5000) (kp->sk (nth kps 0)))
+          s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 1) :spendable 4800) (kp->sk (nth kps 1)))
+          s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 2) :spendable 4900) (kp->sk (nth kps 2)))
+          res (hub-sync/verify-chain-state-quorum [s0 s1 s2] opts)]
       (is (true? (:ok? res)))
       (is (= 5000 (get-in res [:snapshot :balance])))
       (is (<= (get-in res [:snapshot :spendable]) 5000)))))
@@ -281,25 +286,25 @@
           sess-initiator {:session-id "sess-1" :peer peer-pk :role :initiator :reoffer-attempts 0}
           sess-responder {:session-id "sess-2" :peer peer-pk :role :responder :reoffer-attempts 0}]
       ;; Responder does NOT auto-reoffer
-      (is (false? (light-core/should-auto-reoffer? state sess-responder 1000)))
+      (is (false? (hub-dispatch/should-auto-reoffer? state sess-responder 1000)))
       ;; Initiator does auto-reoffer
-      (is (true? (light-core/should-auto-reoffer? state sess-initiator 1000)))
+      (is (true? (hub-dispatch/should-auto-reoffer? state sess-initiator 1000)))
 
       ;; Record 3 attempts
-      (let [s1 (light-core/record-reoffer-attempt state sess-initiator 1000)
+      (let [s1 (hub-dispatch/record-reoffer-attempt state sess-initiator 1000)
             sess1 (get-in s1 [:sessions "sess-1"])
-            s2 (light-core/record-reoffer-attempt s1 sess1 2000)
+            s2 (hub-dispatch/record-reoffer-attempt s1 sess1 2000)
             sess2 (get-in s2 [:sessions "sess-1"])
-            s3 (light-core/record-reoffer-attempt s2 sess2 3000)
+            s3 (hub-dispatch/record-reoffer-attempt s2 sess2 3000)
             sess3 (get-in s3 [:sessions "sess-1"])]
         (is (= 3 (:reoffer-attempts sess3)))
         (is (true? (:p2p-reoffer-exhausted sess3)))
         (is (pos? (long (get-in s3 [:diagnostics :p2p-reoffer-exhausted] 0))))
-        (is (false? (light-core/should-auto-reoffer? s3 sess3 4000))
+        (is (false? (hub-dispatch/should-auto-reoffer? s3 sess3 4000))
             "Auto-reoffer must return false when exhausted after 3 attempts")
 
         ;; Inbound peer activity resets attempts and exhausted state
-        (let [reset-state (light-core/reset-reoffer-attempts s3 "sess-1" 5000)
+        (let [reset-state (hub-dispatch/reset-reoffer-attempts s3 "sess-1" 5000)
               reset-sess (get-in reset-state [:sessions "sess-1"])]
           (is (= 0 (:reoffer-attempts reset-sess)))
           (is (false? (:p2p-reoffer-exhausted reset-sess)))
@@ -309,7 +314,7 @@
     (let [now-ms (System/currentTimeMillis)
           sess {:session-id "s-silent" :peer "peer-1" :phase :open :last-peer-activity-ms (- now-ms (* 65 60 1000))}
           state {:sessions {"s-silent" sess}}
-          checked (light-core/check-peer-silence-alerts state now-ms)]
+          checked (hub-dispatch/check-peer-silence-alerts state now-ms)]
       (is (pos? (long (get-in checked [:diagnostics :peer-silence-alert] 0))))
       (is (true? (get-in checked [:sessions "s-silent" :peer-silence-alerted?]))))))
 
@@ -323,7 +328,7 @@
     (let [kp (test-keypair) pk (kp->pk-hex kp)
           state {:pubkey pk :network-uri "devnet.bitecho.org" :sessions {"sid-1" {:session-id "sid-1" :phase :offered}}}
           mismatched-accept {:type :channel-accept :session-id "sid-1" :network-uri "other.network.org" :callee pk}
-          res (light-core/handle-wire-accept state mismatched-accept (kp->sk kp))]
+          res (hub-session/handle-wire-accept state mismatched-accept (kp->sk kp))]
       (is (pos? (long (get-in (:state res) [:diagnostics :cross-network-accept-rejected] 0))))))
 
   (testing "handle-wire-offer rejects unscoped global offer on devnet.bitecho.org by default"
@@ -331,21 +336,21 @@
           caller-kp (test-keypair) caller-pk (kp->pk-hex caller-kp)
           caller-id {:pubkey-hex caller-pk :fingerprint "fp" :ice-creds {:ufrag "u" :pwd "p"}}
           callee-id {:pubkey-hex pk :fingerprint "fp" :ice-creds {:ufrag "u" :pwd "p"}}
-          st-caller (-> (light-core/init-light-state caller-id {:epoch 1})
+          st-caller (-> (hub-pers/init-light-state caller-id {:epoch 1})
                         (assoc :network-uri "global"))
-          offer-res (light-core/handle-command st-caller {"cmd" "offer" "callee" pk "price" 10 "burn" 500} (kp->sk caller-kp))
+          offer-res (hub-dispatch/handle-command st-caller {"cmd" "offer" "callee" pk "price" 10 "burn" 500} (kp->sk caller-kp))
           wire-env (second (:net-envelopes offer-res))
-          global-offer (light-core/thaw-payload (get-in wire-env [:event :message :payload]))
-          state (-> (light-core/init-light-state callee-id {:epoch 1})
+          global-offer (hub-pers/thaw-payload (get-in wire-env [:event :message :payload]))
+          state (-> (hub-pers/init-light-state callee-id {:epoch 1})
                     (assoc :network-uri "devnet.bitecho.org"))
-          res (light-core/handle-wire-offer state global-offer (kp->sk kp))]
+          res (hub-session/handle-wire-offer state global-offer (kp->sk kp))]
       (is (empty? (get-in res [:state :pending-offers])) "Unscoped global offer rejected by default on devnet")
       (let [state-allow (assoc state :allow-legacy-global-offers? true)
-            res-allow (light-core/handle-wire-offer state-allow global-offer (kp->sk kp))]
+            res-allow (hub-session/handle-wire-offer state-allow global-offer (kp->sk kp))]
         (is (= 1 (count (get-in res-allow [:state :pending-offers]))) "Accepted when allow-legacy-global-offers? is true"))))
 
   (testing "parse-p2p-candidate parses HTTPS relay candidate as zero-burn transport and dial-p2p-peer! connects over HTTPS relay leg (F-D29-3)"
-    (let [cand (light-core/parse-p2p-candidate "https://nexus.ingress.bitecho.org/relay/v1")]
+    (let [cand (hub-msg/parse-p2p-candidate "https://nexus.ingress.bitecho.org/relay/v1")]
       (is (= "https" (:transport cand)))
       (is (= 443 (:port cand)))
       (is (true? (:zero-burn? cand)))
@@ -355,7 +360,7 @@
             peer-kp (test-keypair)
             peer-pk (kp->pk-hex peer-kp)
             sid "sid-https-leg-1"
-            st0 (-> (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
+            st0 (-> (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
                     (assoc-in [:sessions sid] {:session-id sid :peer peer-pk :state "open" :phase :open}))
             state-atom (atom st0)
             p2p-peers-atom (atom {})
@@ -418,39 +423,39 @@
   (testing "init-light-state and effective-subscribed-subnets do not subscribe to chat/simon-nexus-axiom by default (F-D29-21, F-V237-1)"
     (let [kp (crypto/generate-keypair)
           id {:pubkey-hex (basalt/bytes->hex (:public kp))}
-          st (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           sender-kp (crypto/generate-keypair)
-          sender-st (light-core/init-light-state {:pubkey-hex (basalt/bytes->hex (:public sender-kp))}
+          sender-st (hub-pers/init-light-state {:pubkey-hex (basalt/bytes->hex (:public sender-kp))}
                                                  {:subnet-id "chat/simon-nexus-axiom"})
-          bcast-res (light-core/handle-command sender-st
+          bcast-res (hub-dispatch/handle-command sender-st
                                                {"cmd" "broadcast" "text" "private chat msg" "subnet_id" "chat/simon-nexus-axiom"}
                                                (:private sender-kp))
           bcast-env (first (:net-envelopes bcast-res))
-          ingest-res (light-core/handle-wire-payload st bcast-env (:private kp))]
+          ingest-res (hub-dispatch/handle-wire-payload st bcast-env (:private kp))]
       (is (not (contains? (:subscribed-subnets st) "chat/simon-nexus-axiom")))
       (is (= #{} (:subscribed-subnets st)))
-      (is (not (contains? (light-core/effective-subscribed-subnets st) "chat/simon-nexus-axiom")))
-      (is (= #{"devnet.bitecho.org" "global"} (light-core/effective-subscribed-subnets st)))
+      (is (not (contains? (hub-dispatch/effective-subscribed-subnets st) "chat/simon-nexus-axiom")))
+      (is (= #{"devnet.bitecho.org" "global"} (hub-dispatch/effective-subscribed-subnets st)))
       (is (empty? (:broadcast-inbox (:state ingest-res))))
       (is (= 1 (get-in (:state ingest-res) [:diagnostics :subnet-mismatch-dropped])))
       ;; Also verify default "global" node drops unsubscribed :p2p-broadcast with :subnet-mismatch-dropped (F-D31-BUG-2)
-      (let [st-global (light-core/init-light-state id {:subnet-id "global"})
-            ingest-global (light-core/handle-wire-payload st-global bcast-env (:private kp))]
+      (let [st-global (hub-pers/init-light-state id {:subnet-id "global"})
+            ingest-global (hub-dispatch/handle-wire-payload st-global bcast-env (:private kp))]
         (is (empty? (:broadcast-inbox (:state ingest-global))))
         (is (= 1 (get-in (:state ingest-global) [:diagnostics :subnet-mismatch-dropped]))))
       ;; Explicit subscription enables chat/simon-nexus-axiom
-      (let [sub-res (light-core/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/simon-nexus-axiom"]} (:private kp))
+      (let [sub-res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/simon-nexus-axiom"]} (:private kp))
             st-sub (:state sub-res)
-            ingest-sub (light-core/handle-wire-payload st-sub bcast-env (:private kp))]
-        (is (contains? (light-core/effective-subscribed-subnets st-sub) "chat/simon-nexus-axiom"))
+            ingest-sub (hub-dispatch/handle-wire-payload st-sub bcast-env (:private kp))]
+        (is (contains? (hub-dispatch/effective-subscribed-subnets st-sub) "chat/simon-nexus-axiom"))
         (is (= 1 (count (:broadcast-inbox (:state ingest-sub))))))))
 
   (testing "export-poll and poll-and-ingest-relay-once! emit effective subnet filter without chat/simon-nexus-axiom (F-D29-20, F-V237-4)"
     (let [kp (crypto/generate-keypair)
           id {:pubkey-hex (basalt/bytes->hex (:public kp))
               :privkey-bytes (:private kp)}
-          st (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
-          poll-cmd-res (light-core/handle-command st {"cmd" "export-poll"} (:private kp))
+          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          poll-cmd-res (hub-dispatch/handle-command st {"cmd" "export-poll"} (:private kp))
           poll-req (get-in poll-cmd-res [:response "poll_request"])
           captured-opts (atom nil)
           state-atom (atom st)]
@@ -466,12 +471,12 @@
 
   (testing "exec-status reports inbox_direct_count, inbox_broadcast_count, and inbox_by_subnet"
     (let [id {:pubkey-hex "pk-1"}
-          st (-> (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc :inbox [{:type :direct :text "d1"}
                                 {:type :broadcast :subnet-id "sub-a" :text "b1"}
                                 {:type :broadcast :subnet-id "sub-a" :text "b2"}
                                 {:type :broadcast :subnet-id "sub-b" :text "b3"}]))
-          res (light-core/exec-status st)]
+          res (hub-ops/exec-status st)]
       (is (= 4 (get res "inbox_count")))
       (is (= 1 (get res "inbox_direct_count")))
       (is (= 3 (get res "inbox_broadcast_count")))
@@ -489,7 +494,7 @@
                   {:eid 3 :event "e3"}]
           st {:event-queue events}
           ;; Query with cursor = 1
-          res (light-core/exec-wait st {"cursor" 1})]
+          res (hub-ops/exec-wait st {"cursor" 1})]
       (is (true? (get res "ok")))
       (is (= [2 3] (mapv #(get % "eid") (get res "events"))))
       (is (= 3 (get res "cursor")))
@@ -498,7 +503,7 @@
 
   (testing "exec-wait on empty queue returns timeout true within deadline"
     (let [st {:event-queue []}
-          res (light-core/exec-wait st {"block" true "timeout_ms" 100})]
+          res (hub-ops/exec-wait st {"block" true "timeout_ms" 100})]
       (is (true? (get res "ok")))
       (is (empty? (get res "events")))
       (is (true? (get res "timeout"))))))
@@ -608,8 +613,8 @@
                       final-st (reduce (fn [st _idx]
                                          (let [cur-sess (get-in st [:sessions "s-gen"] sess0)
                                                now-ms (+ (long (or (get-in cur-sess [:p2p-meta :next-reconnect-ms]) 0)) 100)]
-                                           (if (light-core/should-auto-reoffer? st cur-sess now-ms)
-                                             (light-core/record-reoffer-attempt st cur-sess now-ms)
+                                           (if (hub-dispatch/should-auto-reoffer? st cur-sess now-ms)
+                                             (hub-dispatch/record-reoffer-attempt st cur-sess now-ms)
                                              st)))
                                        (assoc-in st-init [:sessions "s-gen"] sess0)
                                        (range 1 (inc attempts-count)))
@@ -618,5 +623,5 @@
                        (if (>= attempts-count 3)
                          (and (= 3 (:reoffer-attempts final-sess))
                               (true? (:p2p-reoffer-exhausted final-sess))
-                              (false? (light-core/should-auto-reoffer? final-st final-sess 999999999)))
+                              (false? (hub-dispatch/should-auto-reoffer? final-st final-sess 999999999)))
                          (false? (boolean (:p2p-reoffer-exhausted final-sess))))))))

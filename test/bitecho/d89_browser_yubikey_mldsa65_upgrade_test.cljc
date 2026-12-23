@@ -20,7 +20,8 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
             [bitecho.shell.browser :as browser]
             [bitecho.webauthn :as webauthn]
             [clojure.string :as str]
@@ -72,7 +73,7 @@
                                               (principal/init-rotation-registry)
                                               (:record b-raw)))
                                    env (when (:ok? b-raw)
-                                         (light-core/build-principal-rotate-envelope
+                                         (hub-dispatch/build-principal-rotate-envelope
                                           ed-spki-hex (:private ed-kp) "devnet.bitecho.org" (:record b-raw)))]
                                (and (true? (:ok? prf-derived))
                                     (true? (:ok? b-raw))
@@ -333,7 +334,7 @@
                                    expected-locked? (if (some? explicit-lock?)
                                                       (boolean explicit-lock?)
                                                       (not has-priv?))
-                                   view (light-core/anchor-dashboard-view st)]
+                                   view (hub-fed/anchor-dashboard-view st)]
                                (and (= expected-locked? (:hardware-locked? view))
                                     (= expected-locked? (:hardware-locked view))
                                     (= (not expected-locked?) (:unlocked? view))
@@ -370,7 +371,7 @@
          (let [live (browser-main/hydrate-browser-live-mldsa65! na-prf)
                st-js (browser-main/get-status na-prf)
                sanitized (browser/sanitize-state-for-persistence @na-prf)
-               tx-res (light-core/handle-command (:light-state @na-prf)
+               tx-res (hub-dispatch/handle-command (:light-state @na-prf)
                                                  {"cmd" "transfer"
                                                   "recipient" dest-spki-hex
                                                   "amount" 10

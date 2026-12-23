@@ -15,7 +15,8 @@
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.infra :as jvm-infra]
             [bitecho.shell.light-node :as light-node]
@@ -529,11 +530,11 @@
                     recip-kp (crypto/generate-keypair "e2e-relay-recip")
                     sender-id {:pubkey-hex (kp->pk-hex sender-kp) :privkey-bytes (kp->sk sender-kp)}
                     recip-id {:pubkey-hex (kp->pk-hex recip-kp) :privkey-bytes (kp->sk recip-kp)}
-                    init-s (light-core/init-light-state sender-id {:subnet-id "test/node-parity"
+                    init-s (hub-pers/init-light-state sender-id {:subnet-id "test/node-parity"
                                                                    :economy-enabled? false
                                                                    :burn-floor 0
                                                                    :epoch 1})
-                    off-res (light-core/handle-command init-s
+                    off-res (hub-dispatch/handle-command init-s
                                                        {"cmd" "offer" "callee" (:pubkey-hex recip-id) "price" 0 "burn" 0}
                                                        (:privkey-bytes sender-id))
                     off-envs (:net-envelopes off-res)]

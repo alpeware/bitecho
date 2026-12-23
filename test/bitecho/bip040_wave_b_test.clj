@@ -13,7 +13,10 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as ln]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -88,10 +91,17 @@
 
 (deftest test-b1-team-subnet-lifted-out-of-core
   (testing "BIP-040 Wave B1: simon-nexus-axiom-subnet-id is removed from core and browser_main"
-    (is (nil? (ns-resolve 'bitecho.light-node.core 'simon-nexus-axiom-subnet-id))
+    (is (nil? (when-let [n (find-ns 'bitecho.light-node.core)] (ns-resolve n 'simon-nexus-axiom-subnet-id)))
         "bitecho.light-node.core/simon-nexus-axiom-subnet-id must be removed")
-    (is (not (str/includes? (slurp "src/bitecho/light_node/core.cljc") "simon-nexus-axiom-subnet-id"))
-        "No simon-nexus-axiom-subnet-id symbol may remain in light_node/core.cljc")
+    (let [core-file (io/file "src/bitecho/light_node/core.cljc")]
+      (if (.exists core-file)
+        (is (not (str/includes? (slurp core-file) "simon-nexus-axiom-subnet-id"))
+            "No simon-nexus-axiom-subnet-id symbol may remain in light_node/core.cljc")
+        (doseq [f (filter #(and (.isFile ^java.io.File %)
+                                (re-find #"\.clj[cs]?$" (.getName ^java.io.File %)))
+                          (file-seq (io/file "src/bitecho/hub")))]
+          (is (not (str/includes? (slurp f) "simon-nexus-axiom-subnet-id"))
+              (str "No simon-nexus-axiom-subnet-id symbol may remain in " (.getPath f))))))
     (is (not (str/includes? (slurp "src/bitecho/browser_main.cljs") "chat/simon-nexus-axiom"))
         "No hardcoded chat/simon-nexus-axiom literal may remain in browser_main.cljs")))
 
@@ -107,9 +117,9 @@
                                 :explicit-root net-uri)
                       norm (config/normalize-subnet-id raw-sub net-uri)
                       kp (make-kp (str "b1-shim-" net-uri "-" (name input-mode)))
-                      st (ln/init-light-state {:pubkey-hex (:pub kp)}
-                                              {:subnet-id raw-sub
-                                               :network-uri net-uri})]
+                      st (hub-pers/init-light-state {:pubkey-hex (:pub kp)}
+                                                    {:subnet-id raw-sub
+                                                     :network-uri net-uri})]
                   (case input-mode
                     :legacy-global
                     (and (= "global" norm)
@@ -131,18 +141,18 @@
 (deftest test-b1-reconcile-startup-fails-closed-on-retired-global
   (testing "Legacy Removal Wave 1: reconcile-startup-subnet-id fails closed with counted :diagnose on persisted or explicit \"global\""
     (let [kp (make-kp "b1-reconcile-global")
-          legacy-state (-> (ln/init-light-state {:pubkey-hex (:pub kp)} {:network-uri "devnet.bitecho.org"})
+          legacy-state (-> (hub-pers/init-light-state {:pubkey-hex (:pub kp)} {:network-uri "devnet.bitecho.org"})
                            (assoc :subnet-id "global"))
-          {:keys [ok? blocked? error state effects]} (ln/reconcile-startup-subnet-id legacy-state nil nil)]
+          {:keys [ok? blocked? error state effects]} (hub-dispatch/reconcile-startup-subnet-id legacy-state nil nil)]
       (is (false? ok?))
       (is (true? blocked?))
       (is (= :legacy-global-subnet-retired error))
       (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-rejected] 0))))
       (is (some #(= :legacy-global-subnet-rejected (:reason %)) effects)))
     (let [kp (make-kp "b1-reconcile-explicit-global")
-          cur-state (ln/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id "bitecho.org/dev"
-                                                                  :network-uri "devnet.bitecho.org"})
-          {:keys [ok? blocked? error state effects]} (ln/reconcile-startup-subnet-id cur-state "global" nil)]
+          cur-state (hub-pers/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id "bitecho.org/dev"
+                                                                        :network-uri "devnet.bitecho.org"})
+          {:keys [ok? blocked? error state effects]} (hub-dispatch/reconcile-startup-subnet-id cur-state "global" nil)]
       (is (false? ok?))
       (is (true? blocked?))
       (is (= :legacy-global-subnet-retired error))
@@ -155,8 +165,8 @@
     (let [src (slurp "src/bitecho/browser_main.cljs")]
       (is (not (str/includes? src "\"global\""))
           "browser_main.cljs must contain zero \"global\" fallback literals")
-      (is (str/includes? src "light-core/resolve-offer-network-uri")
-          "browser_main.cljs create-offer must bind :network-uri via light-core/resolve-offer-network-uri"))))
+      (is (str/includes? src "hub-session/resolve-offer-network-uri")
+          "browser_main.cljs create-offer must bind :network-uri via hub-session/resolve-offer-network-uri"))))
 
 (deftest test-b1-compat-shim-removed-and-sunset-manifest-gate
   (testing "BIP-040 Legacy Removal Wave 1: global compat shim & duplicate sunset vars are removed; canonical offer-hash sunset is co-committed"
@@ -194,10 +204,10 @@
                             :price price
                             :home-node "node1"
                             :subnet-id (or subnet "devnet.bitecho.org")}
-                      h-dev (ln/compute-offer-hash (assoc base :network-uri "devnet.bitecho.org"))
-                      h-test (ln/compute-offer-hash (assoc base :network-uri "testnet.bitecho.org"))
-                      h-main (ln/compute-offer-hash (assoc base :network-uri "mainnet.bitecho.org"))
-                      resolved (ln/resolve-offer-network-uri {:subnet-id subnet})]
+                      h-dev (hub-session/compute-offer-hash (assoc base :network-uri "devnet.bitecho.org"))
+                      h-test (hub-session/compute-offer-hash (assoc base :network-uri "testnet.bitecho.org"))
+                      h-main (hub-session/compute-offer-hash (assoc base :network-uri "mainnet.bitecho.org"))
+                      resolved (hub-session/resolve-offer-network-uri {:subnet-id subnet})]
                   (and (= 3 (count #{h-dev h-test h-main}))
                        (string? resolved)
                        (not (str/blank? resolved))
@@ -219,13 +229,13 @@
                       agent-key (if raw-agent? (spki->raw-32-hex (:pub agent)) (:pub agent))
                       expected-agent (if raw-expected? (spki->raw-32-hex (:pub agent)) (:pub agent))
                       ;; Mint DAC using canonical SPKI keys, then verify under mixed raw/SPKI inputs
-                      dac (ln/create-dac (:priv anchor)
-                                         {:anchor-pubkey (:pub anchor)
-                                          :agent-pubkey (:pub agent)
-                                          :issued-epoch iss
-                                          :expires-epoch (+ iss 10)
-                                          :max-spend-per-epoch 1000
-                                          :scopes ["anchor" "offer"]})
+                      dac (hub-econ/create-dac (:priv anchor)
+                                               {:anchor-pubkey (:pub anchor)
+                                                :agent-pubkey (:pub agent)
+                                                :issued-epoch iss
+                                                :expires-epoch (+ iss 10)
+                                                :max-spend-per-epoch 1000
+                                                :scopes ["anchor" "offer"]})
                       r-spki (data/verify-dac dac {:expected-agent-pubkey (:pub agent)
                                                    :trust-anchors #{(:pub anchor)}
                                                    :current-epoch (+ iss 2)
@@ -235,13 +245,13 @@
                                                     :current-epoch (+ iss 2)
                                                     :required-scope "anchor"})
                       ;; Also test DAC carrying raw-32 keys inside the DAC map itself (re-signed)
-                      dac-raw-fields (ln/create-dac (:priv anchor)
-                                                    {:anchor-pubkey anchor-key
-                                                     :agent-pubkey agent-key
-                                                     :issued-epoch iss
-                                                     :expires-epoch (+ iss 10)
-                                                     :max-spend-per-epoch 1000
-                                                     :scopes ["anchor" "offer"]})
+                      dac-raw-fields (hub-econ/create-dac (:priv anchor)
+                                                          {:anchor-pubkey anchor-key
+                                                           :agent-pubkey agent-key
+                                                           :issued-epoch iss
+                                                           :expires-epoch (+ iss 10)
+                                                           :max-spend-per-epoch 1000
+                                                           :scopes ["anchor" "offer"]})
                       r-raw-dac (data/verify-dac dac-raw-fields {:expected-agent-pubkey expected-agent
                                                                  :trust-anchors #{(:pub anchor)}
                                                                  :current-epoch (+ iss 2)

@@ -8,7 +8,8 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.infra :as infra]
             [bitecho.storage.app-release :as app-release]
@@ -51,8 +52,8 @@
                       :privkey-bytes (:private-key alice-kp)}
             bob-id {:pubkey-hex (basalt/bytes->hex (:public-key bob-kp))
                     :privkey-bytes (:private-key bob-kp)}
-            init-a (light-core/init-light-state alice-id {:subnet-id "test/http-auth" :economy-enabled? false :burn-floor 0 :epoch 1})
-            off-res (light-core/handle-command init-a
+            init-a (hub-pers/init-light-state alice-id {:subnet-id "test/http-auth" :economy-enabled? false :burn-floor 0 :epoch 1})
+            off-res (hub-dispatch/handle-command init-a
                                                {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
                                                (:privkey-bytes alice-id))
             raw-env (first (:net-envelopes off-res))

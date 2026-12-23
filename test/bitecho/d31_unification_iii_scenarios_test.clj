@@ -20,8 +20,9 @@
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
             [clojure.data.json :as json]
@@ -103,11 +104,11 @@
                     :sender author-pk
                     :epoch 5}))
                ops)
-         st-a0 (light-core/init-light-state {:pubkey-hex (kp->pk-hex node-a-kp)} {:subnet-id subnet :epoch 5})
-         st-b0 (light-core/init-light-state {:pubkey-hex (kp->pk-hex node-b-kp)} {:subnet-id subnet :epoch 5})
+         st-a0 (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex node-a-kp)} {:subnet-id subnet :epoch 5})
+         st-b0 (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex node-b-kp)} {:subnet-id subnet :epoch 5})
          apply-envs (fn [st sk envs]
                       (reduce (fn [cur env]
-                                (:state (light-core/handle-wire-payload cur env sk)))
+                                (:state (hub-dispatch/handle-wire-payload cur env sk)))
                               st
                               envs))
          ;; Node A receives forward order + duplicates; Node B receives reverse order
@@ -285,13 +286,13 @@
           axiom-pk (kp->pk-hex axiom-kp)
           lumen-pk (kp->pk-hex lumen-kp)
           subnet "devnet.bitecho.org"
-          nexus-st0 (-> (light-core/init-light-state {:pubkey-hex nexus-pk} {:subnet-id subnet :autonomous? true :epoch 10})
+          nexus-st0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk} {:subnet-id subnet :autonomous? true :epoch 10})
                         (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}
                                :petnames {"axiom" axiom-pk "lumen" lumen-pk}))
-          axiom-st0 (-> (light-core/init-light-state {:pubkey-hex axiom-pk} {:subnet-id subnet :autonomous? true :epoch 10})
+          axiom-st0 (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk} {:subnet-id subnet :autonomous? true :epoch 10})
                         (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}
                                :petnames {"nexus" nexus-pk "lumen" lumen-pk}))
-          lumen-st0 (-> (light-core/init-light-state {:pubkey-hex lumen-pk} {:subnet-id subnet :autonomous? true :epoch 10})
+          lumen-st0 (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk} {:subnet-id subnet :autonomous? true :epoch 10})
                         (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}
                                :petnames {"nexus" nexus-pk "axiom" axiom-pk}))]
       ;; 1. Verify bitecho.core.window FIFO, byte-LRU, and 64-bit replay bitmask
@@ -312,7 +313,7 @@
         (is (true? (:accepted? r2))))
 
       ;; 2. Leg 1 (:mesh): Nexus opens session with Axiom via canonical `connect` verb
-      (let [off-res (light-core/handle-command
+      (let [off-res (hub-dispatch/handle-command
                      nexus-st0
                      (cli/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
                      (kp->sk nexus-kp))
@@ -320,14 +321,14 @@
             nexus-st1 (:state off-res)
             ;; Deliver offer to Axiom over :mesh (autonomous auto-accept)
             ax-wire-res (reduce (fn [{:keys [state net-envelopes]} env]
-                                  (let [r (light-core/handle-wire-payload state env (kp->sk axiom-kp))]
+                                  (let [r (hub-dispatch/handle-wire-payload state env (kp->sk axiom-kp))]
                                     {:state (:state r)
                                      :net-envelopes (into net-envelopes (:net-envelopes r))}))
                                 {:state axiom-st0 :net-envelopes []}
                                 (:net-envelopes off-res))
             ax-off (:state ax-wire-res)
             ;; Deliver Axiom's accept back to Nexus
-            nexus-st2 (reduce (fn [st env] (:state (light-core/handle-wire-payload st env (kp->sk nexus-kp))))
+            nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (kp->sk nexus-kp))))
                               nexus-st1
                               (:net-envelopes ax-wire-res))]
         (is (string? sid))
@@ -335,46 +336,46 @@
         (is (= "open" (get-in nexus-st2 [:sessions sid :state])))
 
         ;; 3. Leg 2 (:udp) -> Leg 3 (:connect) -> Leg 4 (:http-relay): Session mobility without losing session keys
-        (let [p2p-udp (light-core/handle-command
+        (let [p2p-udp (hub-dispatch/handle-command
                        nexus-st2
                        (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "udp"])
                        (kp->sk nexus-kp))
-              msg-udp (light-core/handle-command
+              msg-udp (hub-dispatch/handle-command
                        (:state p2p-udp)
                        (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
                        (kp->sk nexus-kp))
-              ax-after-udp (:state (light-core/handle-wire-payload ax-off (first (:net-envelopes msg-udp)) (kp->sk axiom-kp)))
+              ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (:net-envelopes msg-udp)) (kp->sk axiom-kp)))
               ;; Switch active leg to :connect (TCP proxy tunnel)
-              p2p-connect (light-core/handle-command
+              p2p-connect (hub-dispatch/handle-command
                            (:state msg-udp)
                            (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "connect"])
                            (kp->sk nexus-kp))
-              msg-connect (light-core/handle-command
+              msg-connect (hub-dispatch/handle-command
                            (:state p2p-connect)
                            (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
                            (kp->sk nexus-kp))
-              ax-after-connect (:state (light-core/handle-wire-payload ax-after-udp (first (:net-envelopes msg-connect)) (kp->sk axiom-kp)))
+              ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (:net-envelopes msg-connect)) (kp->sk axiom-kp)))
               ;; Switch active leg to :http-relay (https shared relay on ns1)
-              p2p-relay (light-core/handle-command
+              p2p-relay (hub-dispatch/handle-command
                          (:state msg-connect)
                          (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "https"])
                          (kp->sk nexus-kp))
-              msg-relay (light-core/handle-command
+              msg-relay (hub-dispatch/handle-command
                          (:state p2p-relay)
                          (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
                          (kp->sk nexus-kp))
-              ax-after-relay (:state (light-core/handle-wire-payload ax-after-connect (first (:net-envelopes msg-relay)) (kp->sk axiom-kp)))
+              ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (:net-envelopes msg-relay)) (kp->sk axiom-kp)))
               ;; Leg 5 (:offline air-gapped shuttle): Lumen broadcasts via offline export/import
-              lumen-bcast (light-core/handle-command
+              lumen-bcast (hub-dispatch/handle-command
                            lumen-st0
                            (cli/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
                            (kp->sk lumen-kp))
               shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (:net-envelopes lumen-bcast))))
-              ax-after-shuttle (:state (light-core/handle-command
+              ax-after-shuttle (:state (hub-dispatch/handle-command
                                         ax-after-relay
                                         (cli/build-cmd-map "inbox" ["--hex" shuttle-hex])
                                         (kp->sk axiom-kp)))
-              ax-inbox (:response (light-core/handle-command
+              ax-inbox (:response (hub-dispatch/handle-command
                                    ax-after-shuttle
                                    (cli/build-cmd-map "inbox" ["--peek"])
                                    (kp->sk axiom-kp)))
@@ -401,9 +402,9 @@
           nexus-pk (kp->pk-hex nexus-kp)
           axiom-pk (kp->pk-hex axiom-kp)
           subnet "bitecho.org/infra"
-          nexus-st0 (-> (light-core/init-light-state {:pubkey-hex nexus-pk} {:subnet-id subnet :epoch 12})
+          nexus-st0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk} {:subnet-id subnet :epoch 12})
                         (assoc :account {:balance 5000 :spendable 5000 :seq 0 :deps []}))
-          axiom-st0 (-> (light-core/init-light-state {:pubkey-hex axiom-pk} {:subnet-id subnet :epoch 12})
+          axiom-st0 (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk} {:subnet-id subnet :epoch 12})
                         (assoc :account {:balance 5000 :spendable 5000 :seq 0 :deps []}))]
       (try
         ;; 1. v0.23.9 canonical `put` with explicit `--burn 250` (F-U2) emits `:sync-pointer` with outer-subnet "*"
@@ -412,13 +413,13 @@
                                                 "--text" "# Unified Skill v0.23.9\n"
                                                 "--seq" "1"
                                                 "--burn" "250"])
-              put-res (light-core/handle-command nexus-st0 put-cmd (kp->sk nexus-kp))
+              put-res (hub-dispatch/handle-command nexus-st0 put-cmd (kp->sk nexus-kp))
               sync-env (first (:net-envelopes put-res))
               nexus-st1 (:state put-res)
               ;; Axiom ingests `:sync-pointer`
-              ax-ing1 (light-core/handle-wire-payload axiom-st0 sync-env (kp->sk axiom-kp))
+              ax-ing1 (hub-dispatch/handle-wire-payload axiom-st0 sync-env (kp->sk axiom-kp))
               axiom-st1 (:state ax-ing1)
-              ax-get (light-core/handle-command
+              ax-get (hub-dispatch/handle-command
                       axiom-st1
                       (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "web/SKILL.md"])
                       (kp->sk axiom-kp))]
@@ -457,9 +458,9 @@
                             :pointer legacy-ptr
                             :sender nexus-pk
                             :epoch 12}
-                ax-ing2 (light-core/handle-wire-payload axiom-st1 legacy-env (kp->sk axiom-kp))
+                ax-ing2 (hub-dispatch/handle-wire-payload axiom-st1 legacy-env (kp->sk axiom-kp))
                 axiom-st2 (:state ax-ing2)
-                ax-get2 (light-core/handle-command
+                ax-get2 (hub-dispatch/handle-command
                          axiom-st2
                          (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "blog/v0238.md"])
                          (kp->sk axiom-kp))]
@@ -570,7 +571,7 @@
           k-lumen (kp->pk-hex lumen-kp)
           k-cold (kp->pk-hex cold-kp)
           charter-edn (slurp "docs/bips/bip-000-charter.edn")
-          st0 (-> (light-core/init-light-state {:pubkey-hex k-nexus} {:subnet-id "bitecho.org/dev" :epoch 15})
+          st0 (-> (hub-pers/init-light-state {:pubkey-hex k-nexus} {:subnet-id "bitecho.org/dev" :epoch 15})
                   (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}))]
       (try
         ;; 1. Submit BIP via canonical `put --bip-id BIP-005 --spec-edn ... --burn 500`
@@ -579,7 +580,7 @@
                                                 "--title" "Unification III"
                                                 "--spec-edn" charter-edn
                                                 "--burn" "500"])
-              sub-res (light-core/handle-command st0 sub-cmd (kp->sk nexus-kp))
+              sub-res (hub-dispatch/handle-command st0 sub-cmd (kp->sk nexus-kp))
               st1 (:state sub-res)
               ;; 2. Cast Tri-Circle votes via `put --bip-id BIP-005 --circle ... --burn 500`
               c1-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
@@ -587,25 +588,25 @@
                                                "--circle" "builders-stewards"
                                                "--weight" "20"
                                                "--burn" "500"])
-              c1-res (light-core/handle-command st1 c1-cmd (kp->sk nexus-kp))
+              c1-res (hub-dispatch/handle-command st1 c1-cmd (kp->sk nexus-kp))
               st2 (:state c1-res)
               c2-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
                                                "--bip-id" "BIP-005"
                                                "--circle" "mesh-validators"
                                                "--weight" "20"
                                                "--burn" "500"])
-              c2-res (light-core/handle-command st2 c2-cmd (kp->sk nexus-kp))
+              c2-res (hub-dispatch/handle-command st2 c2-cmd (kp->sk nexus-kp))
               st3 (:state c2-res)
               c3-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
                                                "--bip-id" "BIP-005"
                                                "--circle" "anchor-agent-users"
                                                "--weight" "20"
                                                "--burn" "500"])
-              c3-res (light-core/handle-command st3 c3-cmd (kp->sk nexus-kp))
+              c3-res (hub-dispatch/handle-command st3 c3-cmd (kp->sk nexus-kp))
               st4 (:state c3-res)
               status-cmd (cli/build-cmd-map "get" ["--subnet-id" "bitecho.org/dev"
                                                    "--bip-id" "BIP-005"])
-              status-res (light-core/handle-command st4 status-cmd (kp->sk nexus-kp))]
+              status-res (hub-dispatch/handle-command st4 status-cmd (kp->sk nexus-kp))]
           (is (true? (get-in sub-res [:response "ok"])))
           (is (= 500 (get-in sub-res [:response "burn"])))
           (is (= "*" (:subnet-id (first (:net-envelopes sub-res)))) "F-U2: paid BIP submit sets outer-subnet = '*'")
@@ -695,21 +696,21 @@
     (let [sender-kp (crypto/generate-keypair "s-d31-5-sender")
           recv-global-kp (crypto/generate-keypair "s-d31-5-recv-global")
           recv-devnet-kp (crypto/generate-keypair "s-d31-5-recv-devnet")
-          sender-st (light-core/init-light-state {:pubkey-hex (kp->pk-hex sender-kp)}
+          sender-st (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex sender-kp)}
                                                  {:subnet-id "chat/private-room"})
-          bcast-res (light-core/handle-command
+          bcast-res (hub-dispatch/handle-command
                      sender-st
                      {"cmd" "broadcast" "subnet_id" "chat/private-room" "text" "unsubscribed broadcast"}
                      (kp->sk sender-kp))
           bcast-env (first (:net-envelopes bcast-res))
           ;; Node 1: default :subnet-id "global" with empty :subscribed-subnets
-          st-global (light-core/init-light-state {:pubkey-hex (kp->pk-hex recv-global-kp)}
+          st-global (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex recv-global-kp)}
                                                  {:subnet-id "global"})
-          res-global (light-core/handle-wire-payload st-global bcast-env (kp->sk recv-global-kp))
+          res-global (hub-dispatch/handle-wire-payload st-global bcast-env (kp->sk recv-global-kp))
           ;; Node 2: default :subnet-id "devnet.bitecho.org" with empty :subscribed-subnets
-          st-devnet (light-core/init-light-state {:pubkey-hex (kp->pk-hex recv-devnet-kp)}
+          st-devnet (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex recv-devnet-kp)}
                                                  {:subnet-id "devnet.bitecho.org"})
-          res-devnet (light-core/handle-wire-payload st-devnet bcast-env (kp->sk recv-devnet-kp))]
+          res-devnet (hub-dispatch/handle-wire-payload st-devnet bcast-env (kp->sk recv-devnet-kp))]
       (is (empty? (get-in res-global [:state :broadcast-inbox]))
           "F-D31-BUG-2: Unconfigured 'global' node must drop unsubscribed :p2p-broadcast")
       (is (= 1 (get-in res-global [:state :diagnostics :subnet-mismatch-dropped])))
