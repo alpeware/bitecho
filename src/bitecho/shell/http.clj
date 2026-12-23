@@ -21,7 +21,6 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
@@ -1511,6 +1510,43 @@
           (when relay-atom
             (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0))))))))
 
+(defn- send-http-json!
+  ([exchange status body]
+   (send-http-json! exchange status nil body))
+  ([exchange status extra-headers body]
+   (send-response exchange
+                  {:response/status status
+                   :response/headers (merge {"Content-Type" "application/json; charset=utf-8"} extra-headers)
+                   :response/body (json/write-str body)})))
+
+(defn- parse-http-json-bytes
+  [body-bytes]
+  (when (and body-bytes (pos? (alength ^bytes body-bytes)))
+    (try (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))
+         (catch Exception _ nil))))
+
+(defn- make-http-header-lookup
+  [req]
+  (let [headers (:request/headers req)]
+    (fn [hdr-name]
+      (first (get headers (keyword "header" hdr-name))))))
+
+(defn- persist-jvm-faucet-nullifier!
+  [target-rt r now-ms]
+  (when (and target-rt (:subnet-atom target-rt) (:nullifier-blob r))
+    (try
+      (swap! (:subnet-atom target-rt)
+             (fn [inst]
+               (let [nb (:nullifier-blob r)
+                     nptr (:nullifier-pointer r)
+                     bs (or (get-in inst [:data :blobs]) (:blob-store inst) (data/init-blob-store))
+                     bs' (-> (:store (data/put-blob bs nb now-ms))
+                             (data/pin-blob (:blob/cid nb)))]
+                 (cond-> (-> inst (assoc-in [:data :blobs] bs') (assoc :blob-store bs'))
+                   nptr (-> (assoc-in [:data :pointers [(:pointer/subnet nptr) (:pointer/path nptr)]] nptr)
+                            (assoc-in [:pointers [(:pointer/path nptr)]] nptr))))))
+      (catch Exception _ nil))))
+
 (defn- handle-relay-send
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
    (handle-relay-send exchange req relay-atom relay-waiters-atom config nil))
@@ -1519,25 +1555,17 @@
          [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                        (read-body-bounded is max-payload))]
      (if body-exceeded?
-       (send-response exchange
-                      {:response/status 413
-                       :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                       :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+       (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
        (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/send" (or body-bytes (byte-array 0)))]
          (if-not (:ok? rep-auth)
            (do
              (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
-             (send-response exchange
-                            {:response/status 403
-                             :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                             :response/body (json/write-str {"ok" false "error" "unauthorized-replication"})}))
+             (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
            (let [replicated? (:replicated? rep-auth)
                  ct (first (get (:request/headers req) :header/content-type ""))
-                 parsed-json (try
-                               (when (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
-                                         (and (pos? (alength ^bytes body-bytes)) (= 0x7B (aget ^bytes body-bytes 0))))
-                                 (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
-                               (catch Exception _ nil))
+                 parsed-json (when (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
+                                       (and body-bytes (pos? (alength ^bytes body-bytes)) (= 0x7B (aget ^bytes body-bytes 0))))
+                               (parse-http-json-bytes body-bytes))
                  env (if (map? parsed-json)
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
@@ -1546,35 +1574,22 @@
                              (assoc :trusted-socket-addr (or (:request/socket-remote-ip req)
                                                              (:request/remote-ip req)
                                                              "127.0.0.1")))
-                 rpc-opts (cond-> {:async? async-rpc?
-                                   :envelope-v2-read? (if (contains? config :envelope-v2-read?)
-                                                        (boolean (:envelope-v2-read? config))
-                                                        true)}
-                            (:network-uri config) (assoc :net-uri (:network-uri config)))
-                 rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx rpc-opts)]
+                 rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
+                          env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts config async-rpc?))]
              (if (:handled? rpc-out)
-               (let [rpc-res (:rpc-res rpc-out)
-                     now-ms (System/currentTimeMillis)]
-                 (if (:enqueue-poll? rpc-out)
-                   (let [norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
-                     (swap! relay-atom
-                            (fn [st]
-                              (:state (relay/enqueue-rpc-res-item
-                                       st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                     (when-let [waiters (get @relay-waiters-atom norm-sender)]
-                       (doseq [p waiters] (deliver p true)))
-                     (send-response exchange
-                                    {:response/status 200
-                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                     :response/body (json/write-str {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)})}))
-                   (send-response exchange
-                                  {:response/status (int (:status rpc-out))
-                                   :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                   :response/body (json/write-str
-                                                   (cond-> {"ok" (boolean (:ok? rpc-res))
-                                                            "req_id" (:req-id rpc-res)
-                                                            "rpc_res_hex" (:rpc-res-hex rpc-out)}
-                                                     (:error rpc-res) (assoc "error" (name (:error rpc-res)))))})))
+               (if (:enqueue-poll? rpc-out)
+                 (let [rpc-res (:rpc-res rpc-out)
+                       now-ms (System/currentTimeMillis)
+                       norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
+                   (swap! relay-atom
+                          (fn [st]
+                            (:state (relay/enqueue-rpc-res-item
+                                     st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                   (when-let [waiters (get @relay-waiters-atom norm-sender)]
+                     (doseq [p waiters] (deliver p true)))
+                   (send-http-json! exchange 200 {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)}))
+                 (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
+                   (send-http-json! exchange status body)))
                (let [now-ms (System/currentTimeMillis)
                      r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope env :now-ms now-ms}))]
                  (if (:ok? r)
@@ -1586,54 +1601,31 @@
                        ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
                        ;; reduce-relay envelope-id deduplication already prevents loops.
                        (let [forwarder (:on-relay-forward config)]
-                         (doseq [eff (:effects r)]
-                           (when (= :forward-to-validators (:effect eff))
-                             (if forwarder
-                               (try (forwarder eff) (catch Exception _ nil))
-                               (let [plan (relay/plan-upstream-validator-forwards
-                                           config
-                                           eff
-                                           {:local-validator? false
-                                            :upstream-forwarded? false})]
-                                 (case (:mode plan)
-                                   :upstream-http
-                                   (when-let [^bytes wb (:wire-bytes plan)]
-                                     (future
-                                       (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
-
-                                   (when-let [diag (:diagnose plan)]
-                                     (swap! relay-atom update-in [:diagnostics (:reason diag)] (fnil inc 0))))))))))
+                         (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
+                           (if forwarder
+                             (try (forwarder eff) (catch Exception _ nil))
+                             (let [plan (relay/plan-upstream-validator-forwards
+                                         config eff {:local-validator? false :upstream-forwarded? false})]
+                               (case (:mode plan)
+                                 :upstream-http
+                                 (when-let [^bytes wb (:wire-bytes plan)]
+                                   (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
+                                 (when-let [diag (:diagnose plan)]
+                                   (swap! relay-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))))))))
                      (when-let [agent-forwarder (:on-agent-forward config)]
-                       (doseq [eff (:effects r)]
-                         (when (= :forward-to-agents (:effect eff))
-                           (try (agent-forwarder eff) (catch Exception _ nil)))))
+                       (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
+                         (try (agent-forwarder eff) (catch Exception _ nil))))
                      (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
                        (replicate-relay-request! config "/relay/v1/send" body-bytes))
                      (let [recip (or (get-in r [:response "recipient"])
-                                     (when-let [eff (first (filter #(= :forward-to-validators (:effect %)) (:effects r)))]
-                                       (:recipient eff)))
+                                     (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
                            broadcast? (boolean (get-in r [:response "broadcast"]))]
                        (when (or recip broadcast?)
-                         (let [to-wake (concat
-                                        (when recip (get @relay-waiters-atom recip #{}))
-                                        (get @relay-waiters-atom :broadcast #{}))]
-                           (doseq [p to-wake]
-                             (deliver p :notified)))))
-                     (send-response exchange
-                                    {:response/status 200
-                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                     :response/body (json/write-str (:response r))}))
-                   (let [status (case (:error r)
-                                  :payload-too-large 413
-                                  (:invalid-signature
-                                   :subnet-speak-denied
-                                   :cleartext-rejected-on-encrypted-subnet
-                                   :encrypted-broadcast-epoch-revoked) 403
-                                  400)]
-                     (send-response exchange
-                                    {:response/status status
-                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                     :response/body (json/write-str (:response r))}))))))))))))
+                         (doseq [p (concat (when recip (get @relay-waiters-atom recip #{}))
+                                           (get @relay-waiters-atom :broadcast #{}))]
+                           (deliver p :notified))))
+                     (send-http-json! exchange 200 (:response r)))
+                   (send-http-json! exchange (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))
 
 (defn- handle-relay-poll
   [^HttpExchange exchange req relay-atom relay-waiters-atom config]
@@ -1643,118 +1635,39 @@
                                         (read-body-bounded is 65536))
                                       [nil false])]
     (if body-exceeded?
-      (send-response exchange
-                     {:response/status 413
-                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                      :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
       (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/poll" (or body-bytes (byte-array 0)))]
         (if-not (:ok? rep-auth)
           (do
             (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
-            (send-response exchange
-                           {:response/status 403
-                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "unauthorized-replication"})}))
-          (let [body-json (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                            (try (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                                 (catch Exception _ nil)))
-                query-params (parse-query-params (get-in req [:request/uri :query]))
-                headers (:request/headers req)
-                pubkey (or (get body-json "pubkey")
-                           (get query-params "pubkey")
-                           (first (get headers :header/x-bitecho-pubkey)))
-                since-seq (try (Long/parseLong (str (or (get body-json "since_seq")
-                                                        (get body-json "since-seq")
-                                                        (get query-params "since_seq")
-                                                        (get query-params "since-seq")
-                                                        (first (get headers :header/x-bitecho-since-seq))
-                                                        0)))
-                               (catch Exception _ 0))
-                since-bseq (try (Long/parseLong (str (or (get body-json "since_broadcast_seq")
-                                                         (get body-json "since-broadcast-seq")
-                                                         (get query-params "since_broadcast_seq")
-                                                         (get query-params "since-broadcast-seq")
-                                                         (first (get headers :header/x-bitecho-since-broadcast-seq))
-                                                         0)))
-                                (catch Exception _ 0))
-                raw-poll-epoch (cond
-                                 (contains? body-json "poll_epoch") (get body-json "poll_epoch")
-                                 (contains? body-json "poll-epoch") (get body-json "poll-epoch")
-                                 (contains? query-params "poll_epoch") (get query-params "poll_epoch")
-                                 (contains? query-params "poll-epoch") (get query-params "poll-epoch")
-                                 :else (first (get headers :header/x-bitecho-poll-epoch)))
-                query-pop? (boolean (some #(contains? query-params %) ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"]))
-                ts-ms (try (Long/parseLong (str (or (get body-json "timestamp_ms")
-                                                    (get body-json "timestamp-ms")
-                                                    (get body-json "ts")
-                                                    (first (get headers :header/x-bitecho-timestamp-ms))
-                                                    0)))
-                           (catch Exception _ 0))
-                nonce (or (get body-json "nonce")
-                          (first (get headers :header/x-bitecho-nonce)))
-                signature (or (get body-json "signature")
-                              (get body-json "sig")
-                              (first (get headers :header/x-bitecho-signature)))
-                raw-subs (or (get body-json "subnets")
-                             (get query-params "subnets")
-                             (first (get headers :header/x-bitecho-subnets)))
-                subnets (cond
-                          (coll? raw-subs) (mapv (comp str/trim str) raw-subs)
-                          (string? raw-subs) (mapv str/trim (str/split raw-subs #","))
-                          :else nil)
-                raw-wait-val (or (get body-json "wait_ms")
-                                 (get body-json "wait-ms")
-                                 (get body-json "timeout_ms")
-                                 (get body-json "timeout-ms")
-                                 (get query-params "wait_ms")
-                                 (get query-params "wait-ms")
-                                 (get query-params "timeout_ms")
-                                 (get query-params "timeout-ms")
-                                 (first (get headers :header/x-bitecho-wait-ms)))
-                parsed-wait (when (some? raw-wait-val)
-                              (try (Long/parseLong (str/trim (str raw-wait-val)))
-                                   (catch Exception _ :invalid)))
-                invalid-wait? (or (= parsed-wait :invalid)
-                                  (and (number? parsed-wait)
-                                       (or (neg? parsed-wait) (> parsed-wait 25000))))]
+            (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
+          (let [{:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature
+                        subnets sub-filter-set parsed-wait invalid-wait? missing-query-pop?]}
+                (server-shared/parse-relay-poll-inputs
+                 {:body-json (parse-http-json-bytes body-bytes)
+                  :query-params (parse-query-params (get-in req [:request/uri :query]))
+                  :header-fn (make-http-header-lookup req)})]
             (cond
-              (and query-pop? (or (str/blank? (str signature))
-                                  (str/blank? (str nonce))
-                                  (and (zero? ts-ms) (nil? raw-poll-epoch))))
-              (send-response exchange
-                             {:response/status 403
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "missing-pop-headers" "status" "rejected"})})
+              missing-query-pop?
+              (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
 
               invalid-wait?
-              (send-response exchange
-                             {:response/status 400
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "invalid-wait-ms"})})
+              (send-http-json! exchange 400 {"ok" false "error" "invalid-wait-ms"})
 
               :else
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
-                    cur-ep (when-let [f (:current-epoch-fn config)]
-                             (try (f) (catch Exception _ nil)))
+                    cur-ep (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
                     server-ep (or cur-ep (:current-epoch config))
-                    poll-event (cond-> {:type :relay-poll
-                                        :pubkey pubkey
-                                        :since-seq since-seq
-                                        :since-broadcast-seq since-bseq
-                                        :timestamp-ms ts-ms
-                                        :nonce nonce
-                                        :signature signature
-                                        :now-ms now-ms}
+                    poll-event (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
+                                        :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
+                                        :nonce nonce :signature signature :now-ms now-ms}
                                  (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
                                  (integer? server-ep) (assoc :current-epoch server-ep)
                                  subnets (assoc :subnets subnets))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % poll-event))]
                 (if-not (:ok? r)
-                  (send-response exchange
-                                 {:response/status (if (= :poll-epoch-unsynced (:error r)) 503 403)
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str (:response r))})
+                  (send-http-json! exchange (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
                   (let [msgs (get-in r [:response "messages"] [])
                         bcasts (get-in r [:response "broadcasts"] [])
                         norm-pk (get-in r [:response "pubkey"] pubkey)]
@@ -1771,184 +1684,67 @@
                                              @relay-waiters-atom)
                             [_ admitted? effs] (state-root/admit-bounded-waiter
                                                 by-pk norm-pk waiter-id p
-                                                {:max-waiters max-waiters
-                                                 :max-per-pubkey max-client-waiters})
+                                                {:max-waiters max-waiters :max-per-pubkey max-client-waiters})
                             reject-reason (:reason (first effs))]
                         (cond
                           (and (not admitted?) (= reject-reason :http-waiter-global-cap-exceeded))
-                          (send-response exchange
-                                         {:response/status 429
-                                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                          :response/body (json/write-str {"ok" false "error" "too-many-waiters" "status" "rejected"})})
+                          (send-http-json! exchange 429 {"ok" false "error" "too-many-waiters" "status" "rejected"})
 
                           (not admitted?)
-                          (send-response exchange
-                                         {:response/status 429
-                                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                          :response/body (json/write-str {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"})})
+                          (send-http-json! exchange 429 {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"})
 
                           :else
-                          (let [_ (swap! relay-waiters-atom (fn [m]
-                                                              (-> m
-                                                                  (update norm-pk (fnil conj #{}) p)
-                                                                  (update :broadcast (fnil conj #{}) p))))
-                                _ (deref p wait-ms :timeout)
-                                _ (swap! relay-waiters-atom (fn [m]
-                                                              (-> m
-                                                                  (update norm-pk disj p)
-                                                                  (update :broadcast disj p))))
-                                st @relay-atom
-                                ttl-ms (long (get st :ttl-ms 86400000))
-                                cutoff-ms (- (System/currentTimeMillis) ttl-ms)
-                                max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
-                                max-bcast-seq (long (get st :next-broadcast-seq 0))
-                                eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
-                                eff-since-bseq (if (> since-bseq max-bcast-seq) 0 since-bseq)
-                                fresh-msgs (filterv (fn [e] (and (> (long (:relay-seq e)) eff-since-seq)
-                                                                 (>= (long (:received-at e 0)) cutoff-ms)))
-                                                    (get-in st [:inboxes norm-pk] []))
-                                sub-filter-set (when (and subnets (seq (cond (coll? subnets) subnets
-                                                                             (string? subnets) (str/split subnets #",")
-                                                                             :else [])))
-                                                 (set (map (comp str/trim str)
-                                                           (if (coll? subnets) subnets (str/split subnets #",")))))
-                                retained-bcasts (filterv (fn [e] (>= (long (:received-at e 0)) cutoff-ms))
-                                                         (get st :broadcasts []))
-                                min-avail-bseq (if (seq retained-bcasts)
-                                                 (long (apply min (map :broadcast-seq retained-bcasts)))
-                                                 (if (pos? max-bcast-seq) (inc max-bcast-seq) 0))
-                                all-fresh-bcasts (filterv (fn [e] (> (long (:broadcast-seq e)) eff-since-bseq))
-                                                          retained-bcasts)
-                                last-bseq (if (seq all-fresh-bcasts)
-                                            (apply max (map :broadcast-seq all-fresh-bcasts))
-                                            eff-since-bseq)
-                                fresh-bcasts (if sub-filter-set
-                                               (filterv (fn [e]
-                                                          (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))]
-                                                            (or (contains? sub-filter-set esub)
-                                                                (contains? sub-filter-set "*"))))
-                                                        all-fresh-bcasts)
-                                               all-fresh-bcasts)
-                                resp {"ok" true
-                                      "pubkey" norm-pk
-                                      "relay_id" (str (or (:relay-id st) "relay-default"))
-                                      "messages" fresh-msgs
-                                      "broadcasts" fresh-bcasts
-                                      "last_broadcast_seq" last-bseq
-                                      "min_available_broadcast_seq" min-avail-bseq}]
-                            (send-response exchange
-                                           {:response/status 200
-                                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                            :response/body (json/write-str resp)}))))
-                      (send-response exchange
-                                     {:response/status 200
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                      :response/body (json/write-str (:response r))}))))))))))))
+                          (do
+                            (swap! relay-waiters-atom #(-> % (update norm-pk (fnil conj #{}) p) (update :broadcast (fnil conj #{}) p)))
+                            (deref p wait-ms :timeout)
+                            (swap! relay-waiters-atom #(-> % (update norm-pk disj p) (update :broadcast disj p)))
+                            (send-http-json! exchange 200
+                                             (server-shared/build-relay-poll-wakeup-response
+                                              @relay-atom
+                                              {:norm-pk norm-pk :since-seq since-seq :since-bseq since-broadcast-seq
+                                               :sub-filter-set sub-filter-set :now-ms (System/currentTimeMillis)})))))
+                      (send-http-json! exchange 200 (:response r)))))))))))))
 
 (defn- handle-relay-ack
   [^HttpExchange exchange req relay-atom config]
   (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                       (read-body-bounded is 65536))]
     (if body-exceeded?
-      (send-response exchange
-                     {:response/status 413
-                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                      :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
       (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/ack" (or body-bytes (byte-array 0)))]
         (if-not (:ok? rep-auth)
           (do
             (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
-            (send-response exchange
-                           {:response/status 403
-                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "unauthorized-replication"})}))
+            (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
           (let [replicated? (:replicated? rep-auth)
-                body-json (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                            (try (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                                 (catch Exception _ nil)))
-                query-params (parse-query-params (get-in req [:request/uri :query]))
-                headers (:request/headers req)
-                pubkey (or (get body-json "pubkey")
-                           (get query-params "pubkey")
-                           (first (get headers :header/x-bitecho-pubkey)))
-                ack-seq (try (Long/parseLong (str (or (get body-json "ack_seq")
-                                                      (get body-json "ack-seq")
-                                                      (get body-json "up_to_seq")
-                                                      (get body-json "up-to-seq")
-                                                      (get query-params "ack_seq")
-                                                      (get query-params "ack-seq")
-                                                      (get query-params "up_to_seq")
-                                                      (get query-params "up-to-seq")
-                                                      (first (get headers :header/x-bitecho-ack-seq))
-                                                      0)))
-                             (catch Exception _ 0))
-                ack-bseq (try (Long/parseLong (str (or (get body-json "ack_broadcast_seq")
-                                                       (get body-json "ack-broadcast-seq")
-                                                       (get query-params "ack_broadcast_seq")
-                                                       (get query-params "ack-broadcast-seq")
-                                                       (first (get headers :header/x-bitecho-ack-broadcast-seq))
-                                                       0)))
-                              (catch Exception _ 0))
-                query-pop? (boolean (some #(contains? query-params %) ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"]))
-                raw-poll-epoch (cond
-                                 (contains? body-json "poll_epoch") (get body-json "poll_epoch")
-                                 (contains? body-json "poll-epoch") (get body-json "poll-epoch")
-                                 (contains? query-params "poll_epoch") (get query-params "poll_epoch")
-                                 (contains? query-params "poll-epoch") (get query-params "poll-epoch")
-                                 :else (first (get headers :header/x-bitecho-poll-epoch)))
-                ts-ms (try (Long/parseLong (str (or (get body-json "timestamp_ms")
-                                                    (get body-json "timestamp-ms")
-                                                    (get body-json "ts")
-                                                    (first (get headers :header/x-bitecho-timestamp-ms))
-                                                    0)))
-                           (catch Exception _ 0))
-                nonce (or (get body-json "nonce")
-                          (first (get headers :header/x-bitecho-nonce)))
-                signature (or (get body-json "signature")
-                              (get body-json "sig")
-                              (first (get headers :header/x-bitecho-signature)))]
-            (if (and query-pop? (or (str/blank? (str signature))
-                                    (str/blank? (str nonce))
-                                    (and (zero? ts-ms) (nil? raw-poll-epoch))))
-              (send-response exchange
-                             {:response/status 403
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "missing-pop-headers" "status" "rejected"})})
+                {:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature missing-query-pop?]}
+                (server-shared/parse-relay-ack-inputs
+                 {:body-json (parse-http-json-bytes body-bytes)
+                  :query-params (parse-query-params (get-in req [:request/uri :query]))
+                  :header-fn (make-http-header-lookup req)})]
+            (if missing-query-pop?
+              (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
               (let [now-ms (System/currentTimeMillis)
-                    cur-ep (when-let [f (:current-epoch-fn config)]
-                             (try (f) (catch Exception _ nil)))
+                    cur-ep (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
                     server-ep (or cur-ep (:current-epoch config))
-                    ack-event (cond-> {:type :relay-ack
-                                       :pubkey pubkey
-                                       :ack-seq ack-seq
-                                       :timestamp-ms ts-ms
-                                       :nonce nonce
-                                       :signature signature
-                                       :now-ms now-ms}
+                    ack-event (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
+                                       :timestamp-ms timestamp-ms :nonce nonce :signature signature :now-ms now-ms}
                                 (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
                                 (integer? server-ep) (assoc :current-epoch server-ep)
-                                (pos? ack-bseq) (assoc :ack-broadcast-seq ack-bseq))
+                                (pos? ack-broadcast-seq) (assoc :ack-broadcast-seq ack-broadcast-seq))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % ack-event))]
                 (if-not (:ok? r)
-                  (send-response exchange
-                                 {:response/status (if (= :poll-epoch-unsynced (:error r)) 503 403)
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str (:response r))})
+                  (send-http-json! exchange (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
                   (do
                     (when-not replicated?
                       (replicate-relay-request! config "/relay/v1/ack" body-bytes))
-                    (send-response exchange
-                                   {:response/status 200
-                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                    :response/body (json/write-str (:response r))})))))))))))
+                    (send-http-json! exchange 200 (:response r))))))))))))
 
 (defn valid-pubkey-or-principal?
   "Returns true iff `s` is a valid legacy v0 64/88-hex Ed25519 key OR a checksum-verified
    v1 `echp1...` Principal ID (case-insensitive input normalized to lowercase before Bech32m check)."
   [s]
-  (boolean
-   (and (string? s)
-        (relay/valid-chain-state-pubkey? s))))
+  (boolean (and (string? s) (relay/valid-chain-state-pubkey? s))))
 
 (defn- handle-relay-chain-state
   [^HttpExchange exchange req config subnet-runtime]
@@ -1958,43 +1754,18 @@
                                         (read-body-bounded is 65536))
                                       [nil false])]
     (if body-exceeded?
-      (send-response exchange
-                     {:response/status 413
-                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                      :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-      (let [body-json (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                        (try (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                             (catch Exception _ nil)))
-            query-params (parse-query-params (get-in req [:request/uri :query]))
-            pubkey (or (get body-json "pubkey")
-                       (get query-params "pubkey")
-                       (first (get (:request/headers req) :header/x-bitecho-pubkey)))
-            nonce (or (get body-json "nonce")
-                      (get query-params "nonce"))
-            op (or (get body-json "op")
-                   (get query-params "op"))
-            signer (or (get body-json "signer")
-                       (get query-params "signer")
-                       (first (get (:request/headers req) :header/x-bitecho-signer)))
-            sig (or (get body-json "sig")
-                    (get body-json "signature")
-                    (get query-params "sig")
-                    (first (get (:request/headers req) :header/x-bitecho-signature)))
-            ep-raw (or (get body-json "epoch") (get query-params "epoch"))
-            ep-num (when (some? ep-raw)
-                     (try (Long/parseLong (str/trim (str ep-raw))) (catch Exception _ 0)))
-            local-only? (contains? #{"true" "1"}
-                                   (str/lower-case (str (or (get body-json "local_only")
-                                                            (get body-json "local-only")
-                                                            (get query-params "local_only")
-                                                            (get query-params "local-only")
-                                                            ""))))
+      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+      (let [{:keys [pubkey nonce op signer sig epoch local-only?]}
+            (server-shared/parse-relay-chain-state-inputs
+             {:body-json (parse-http-json-bytes body-bytes)
+              :query-params (parse-query-params (get-in req [:request/uri :query]))
+              :header-fn (make-http-header-lookup req)})
             socket-ip (:request/socket-remote-ip req)
             def-atom (or (:defense-atom config) (:defense-atom subnet-runtime))
             cur-def (or (when def-atom (:defense-state @def-atom)) (defense/init-defense-state))
             inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
             auth-ev (relay/evaluate-chain-state-request
-                     {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch ep-num}
+                     {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
                      cur-def
                      {:trusted-socket-addr socket-ip
                       :trusted-cosign-pubkeys (:trusted-cosign-pubkeys config)
@@ -2006,91 +1777,75 @@
             _ (when (and def-atom (:defense-state auth-ev))
                 (swap! def-atom assoc :defense-state (:defense-state auth-ev)))]
         (if-not (:ok? auth-ev)
-          (send-response exchange
-                         {:response/status (int (or (:status auth-ev) 403))
-                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false
-                                                          "error" (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})})
-          (let [valid-pk? (or (nil? pubkey)
-                              (valid-pubkey-or-principal? pubkey))]
-            (if-not valid-pk?
-              (send-response exchange
-                             {:response/status 400
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "invalid-pubkey"})})
-              (let [chain-cache (or (:relay-chain-state-cache config)
-                                    (when subnet-runtime (:chain-state-cache @(:subnet-atom subnet-runtime))))
-                    now-ms (System/currentTimeMillis)
-                    cached (when (and chain-cache pubkey)
-                             (get @chain-cache pubkey))
-                    snapshots (cond
-                                (and local-only? (:validator-state-fn config))
-                                (try
-                                  (let [r ((:validator-state-fn config) pubkey nonce)]
-                                    (if (sequential? r) (vec r) (if (map? r) [r] [])))
-                                  (catch Exception _ []))
+          (send-http-json! exchange (int (or (:status auth-ev) 403))
+                           {"ok" false "error" (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})
+          (if-not (or (nil? pubkey) (valid-pubkey-or-principal? pubkey))
+            (send-http-json! exchange 400 {"ok" false "error" "invalid-pubkey"})
+            (let [chain-cache (or (:relay-chain-state-cache config)
+                                  (when subnet-runtime (:chain-state-cache @(:subnet-atom subnet-runtime))))
+                  now-ms (System/currentTimeMillis)
+                  cached (when (and chain-cache pubkey) (get @chain-cache pubkey))
+                  snapshots (cond
+                              (and local-only? (:validator-state-fn config))
+                              (try
+                                (let [r ((:validator-state-fn config) pubkey nonce)]
+                                  (if (sequential? r) (vec r) (if (map? r) [r] [])))
+                                (catch Exception _ []))
 
-                                (and local-only? subnet-runtime (:validator-node subnet-runtime))
-                                (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                                  (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
-                                    (infra/fetch-validator-chain-state-snapshots!
-                                     subnet-runtime
-                                     nil
-                                     effective-pk
-                                     (or nonce (str now-ms))
-                                     {:local-only? true})
-                                    []))
+                              (and local-only? subnet-runtime (:validator-node subnet-runtime))
+                              (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
+                                (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
+                                  (infra/fetch-validator-chain-state-snapshots!
+                                   subnet-runtime nil effective-pk (or nonce (str now-ms)) {:local-only? true})
+                                  []))
 
-                                (:chain-state-fetcher config)
-                                (try ((:chain-state-fetcher config) pubkey nonce) (catch Exception _ []))
+                              (:chain-state-fetcher config)
+                              (try ((:chain-state-fetcher config) pubkey nonce) (catch Exception _ []))
 
-                                (and (nil? nonce) cached (< (- now-ms (long (or (:cached-at-ms cached) 0))) 25000))
-                                (:snapshots cached)
+                              (and (nil? nonce) cached (< (- now-ms (long (or (:cached-at-ms cached) 0))) 25000))
+                              (:snapshots cached)
 
-                                (and subnet-runtime (or (:validator-node subnet-runtime)
-                                                        (:validator-bootstrap config)
-                                                        (:validator-bootstrap subnet-runtime)))
-                                (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                                  (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
-                                    (let [v-snaps (try
-                                                    (infra/fetch-validator-chain-state-snapshots!
-                                                     subnet-runtime
-                                                     (or (:validator-bootstrap config) (:validator-bootstrap subnet-runtime))
-                                                     effective-pk
-                                                     (or nonce (str (System/currentTimeMillis))))
-                                                    (catch Exception _ []))
-                                          merged-snaps (if (and (< (count v-snaps) 4)
-                                                                cached
-                                                                (< (- now-ms (long (or (:cached-at-ms cached) 0))) 60000))
-                                                         (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
-                                                               cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
-                                                           (vec (vals (merge cached-by-val fresh-by-val))))
-                                                         v-snaps)]
-                                      (when (and chain-cache (seq v-snaps))
-                                        (swap! chain-cache (fn [c]
-                                                             (let [trimmed (if (>= (count c) 1024) (into {} (take-last 512 c)) c)]
-                                                               (assoc trimmed effective-pk {:snapshots merged-snaps :cached-at-ms now-ms})))))
-                                      (or (not-empty merged-snaps) []))
-                                    []))
+                              (and subnet-runtime (or (:validator-node subnet-runtime)
+                                                      (:validator-bootstrap config)
+                                                      (:validator-bootstrap subnet-runtime)))
+                              (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
+                                (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
+                                  (let [v-snaps (try
+                                                  (infra/fetch-validator-chain-state-snapshots!
+                                                   subnet-runtime
+                                                   (or (:validator-bootstrap config) (:validator-bootstrap subnet-runtime))
+                                                   effective-pk
+                                                   (or nonce (str (System/currentTimeMillis))))
+                                                  (catch Exception _ []))
+                                        merged-snaps (if (and (< (count v-snaps) 4)
+                                                              cached
+                                                              (< (- now-ms (long (or (:cached-at-ms cached) 0))) 60000))
+                                                       (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
+                                                             cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
+                                                         (vec (vals (merge cached-by-val fresh-by-val))))
+                                                       v-snaps)]
+                                    (when (and chain-cache (seq v-snaps))
+                                      (swap! chain-cache (fn [c]
+                                                           (let [trimmed (if (>= (count c) 1024) (into {} (take-last 512 c)) c)]
+                                                             (assoc trimmed effective-pk {:snapshots merged-snaps :cached-at-ms now-ms})))))
+                                    (or (not-empty merged-snaps) []))
+                                  []))
 
-                                (and subnet-runtime (seq (:chain-state-snapshots @(:subnet-atom subnet-runtime))))
-                                (vec (:chain-state-snapshots @(:subnet-atom subnet-runtime)))
+                              (and subnet-runtime (seq (:chain-state-snapshots @(:subnet-atom subnet-runtime))))
+                              (vec (:chain-state-snapshots @(:subnet-atom subnet-runtime)))
 
-                                :else [])
-                    burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
-                    st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
-                    resp (cond-> {"ok" true
-                                  "pubkey" (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
-                                  "snapshots" snapshots
-                                  "min_signaling_burn" burn-fl
-                                  "bootstrap" (or (:bootstrap config) (:domain config) "bitecho.org")}
-                           subnet-runtime (assoc "epoch" (or (infra/current-runtime-epoch subnet-runtime) 1)
-                                                 "tip_seq" (or (:last-applied-seq st) 0)
-                                                 "root" (or (:state-root st) "")))]
-                (send-response exchange
-                               {:response/status 200
-                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                :response/body (json/write-str resp)})))))))))
+                              :else [])
+                  burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
+                  st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
+                  resp (cond-> {"ok" true
+                                "pubkey" (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
+                                "snapshots" snapshots
+                                "min_signaling_burn" burn-fl
+                                "bootstrap" (or (:bootstrap config) (:domain config) "bitecho.org")}
+                         subnet-runtime (assoc "epoch" (or (infra/current-runtime-epoch subnet-runtime) 1)
+                                               "tip_seq" (or (:last-applied-seq st) 0)
+                                               "root" (or (:state-root st) "")))]
+              (send-http-json! exchange 200 resp))))))))
 
 (defn handle-relay-endpoint
   "Dispatches HTTP /relay/v1/* endpoints:
@@ -2110,10 +1865,7 @@
      (if (and limiter-atom
               (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                 (and rl-res (not (:allowed? rl-res)))))
-       (send-response exchange
-                      {:response/status 429
-                       :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                       :response/body (json/write-str {"ok" false "error" "rate-limited"})})
+       (send-http-json! exchange 429 {"ok" false "error" "rate-limited"})
        (cond
          (and (= method :POST) (= clean-path "/relay/v1/send"))
          (handle-relay-send exchange req relay-atom relay-waiters-atom config subnet-runtime)
@@ -2132,10 +1884,7 @@
           subnet-runtime)
 
          :else
-         (send-response exchange
-                        {:response/status 404
-                         :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                         :response/body (json/write-str {"ok" false "error" "not-found" "path" path})}))))))
+         (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path}))))))
 
 (defn handle-faucet-endpoint
   "Dispatches HTTP /faucet/v1/* endpoints:
@@ -2152,217 +1901,56 @@
     (if (and limiter-atom
              (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                (and rl-res (not (:allowed? rl-res)))))
-      (send-response exchange
-                     {:response/status 429
-                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                      :response/body (json/write-str {"ok" false "error" "rate-limited"})})
+      (send-http-json! exchange 429 {"ok" false "error" "rate-limited"})
       (cond
         (= clean-path "/faucet/v1/challenge")
         (let [query-params (parse-query-params (get-in req [:request/uri :query]))
               body-json (when (= method :POST)
                           (with-open [is (.getRequestBody exchange)]
-                            (let [[body-bytes _] (read-body-bounded is 16384)]
-                              (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                (try (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                                     (catch Exception _ nil))))))
-              net-uri (or (get body-json "network_uri")
-                          (get query-params "network_uri")
-                          (:network-uri config)
-                          "devnet.bitecho.org")
+                            (parse-http-json-bytes (first (read-body-bounded is 16384)))))
+              net-uri (or (get body-json "network_uri") (get query-params "network_uri")
+                          (:network-uri config) "devnet.bitecho.org")
               ch (:challenge (swap-state-result! faucet-atom #(faucet/issue-faucet-challenge % {:network-uri net-uri} now-ms)))]
-          (send-response exchange
-                         {:response/status 200
-                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" true "challenge" ch})}))
+          (send-http-json! exchange 200 {"ok" true "challenge" ch}))
 
         (= clean-path "/faucet/v1/claim")
         (if-not (= method :POST)
-          (send-response exchange
-                         {:response/status 405
-                          :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+          (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
           (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                               (read-body-bounded is 65536))]
             (if body-exceeded?
-              (send-response exchange
-                             {:response/status 413
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-              (let [body-json (try
-                                (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                  (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
-                                (catch Exception _ nil))
-                    nonce (get body-json "nonce")
-                    cred-hash (or (get body-json "credential_id_hash") (get body-json "credential_hash"))
-                    claimant-pk (or (get body-json "claimant_pubkey") (get body-json "pubkey"))
-                    voucher-comm (or (get body-json "voucher_commitment") (get body-json "voucher-commitment"))
-                    claim-net (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
-                    raw-att (get body-json "attestation")
-                    attestation (when (map? raw-att)
-                                  {:attestation-object-hex (or (get raw-att "attestation_object_hex")
-                                                               (get raw-att "attestation-object-hex")
-                                                               (get raw-att "attestationObject"))
-                                   :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
-                                                             (get raw-att "client-data-hash-hex")
-                                                             (get raw-att "clientDataHash"))
-                                   :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
-                                   :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
-                                   :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
-                                   :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
-                    cur-epoch (when (and target-rt (:subnet-atom target-rt))
+              (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+              (let [cur-epoch (when (and target-rt (:subnet-atom target-rt))
                                 (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
-                    ;; BIP-024 §2.9 (Blocker 5 / MUT-11 / F10): Fail closed; NEVER trust client-supplied authenticator_verified
-                    claim-req (cond-> {:nonce nonce
-                                       :credential-id-hash cred-hash
-                                       :claimant-pubkey claimant-pk
-                                       :network-uri claim-net
-                                       :authenticator-verified? false}
-                                (integer? cur-epoch) (assoc :epoch (long cur-epoch))
-                                voucher-comm (assoc :voucher-commitment voucher-comm)
-                                attestation (assoc :attestation attestation))
-                    claim-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-claim % claim-req now-ms))]
-                (if-not (:ok? claim-res)
-                  (send-response exchange
-                                 {:response/status 400
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str {"ok" false
-                                                                  "error" (name (or (:error claim-res) :faucet-claim-rejected))
-                                                                  "reason" (:reason claim-res)})})
-                  (do
-                    ;; BIP-024 §2.9 item 4 (F10): publish ONLY the unlinkable hardware-nullifier blob & pointer
-                    (when (and target-rt (:subnet-atom target-rt) (:nullifier-blob claim-res))
-                      (try
-                        (swap! (:subnet-atom target-rt)
-                               (fn [inst]
-                                 (let [nb (:nullifier-blob claim-res)
-                                       nptr (:nullifier-pointer claim-res)
-                                       bs (or (get-in inst [:data :blobs])
-                                              (:blob-store inst)
-                                              (data/init-blob-store))
-                                       bs' (-> (:store (data/put-blob bs nb now-ms))
-                                               (data/pin-blob (:blob/cid nb)))]
-                                   (cond-> (-> inst
-                                               (assoc-in [:data :blobs] bs')
-                                               (assoc :blob-store bs'))
-                                     nptr (-> (assoc-in [:data :pointers [(:pointer/subnet nptr) (:pointer/path nptr)]] nptr)
-                                              (assoc-in [:pointers [(:pointer/path nptr)]] nptr))))))
-                        (catch Exception _ nil)))
-                    (send-response exchange
-                                   {:response/status 200
-                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                    :response/body (json/write-str
-                                                    (cond-> {"ok" true
-                                                             "mode" (name (or (:mode claim-res) :direct))
-                                                             "nullifier_path" (:nullifier-path claim-res)
-                                                             "nullifier_cid" (:nullifier-cid claim-res)
-                                                             "hardware_nullifier" (:hardware-nullifier claim-res)}
-                                                      (:blinded-voucher claim-res)
-                                                      (assoc "blinded_voucher" (:blinded-voucher claim-res))
-                                                      (:transfer-intent claim-res)
-                                                      (assoc "transfer_intent" (:transfer-intent claim-res))
-                                                      (:receipt-path claim-res)
-                                                      (assoc "receipt_path" (:receipt-path claim-res))
-                                                      (:receipt-cid claim-res)
-                                                      (assoc "receipt_cid" (:receipt-cid claim-res))
-                                                      (:signed-transfer claim-res)
-                                                      (assoc "signed_transfer" (:signed-transfer claim-res))))})))))))
+                    claim-req (server-shared/build-faucet-claim-req
+                               (parse-http-json-bytes body-bytes)
+                               {:default-net-uri (:network-uri config) :epoch cur-epoch})
+                    claim-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-claim % claim-req now-ms))
+                    {:keys [status body]} (server-shared/build-faucet-claim-response claim-res)]
+                (when (:ok? claim-res) (persist-jvm-faucet-nullifier! target-rt claim-res now-ms))
+                (send-http-json! exchange status body)))))
 
         (= clean-path "/faucet/v1/spend-dac")
         (if-not (= method :POST)
-          (send-response exchange
-                         {:response/status 405
-                          :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+          (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
           (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                               (read-body-bounded is 65536))]
             (if body-exceeded?
-              (send-response exchange
-                             {:response/status 413
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-              (let [body-json (try
-                                (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                  (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
-                                (catch Exception _ nil))
-                    raw-att (get body-json "attestation")
-                    attestation (when (map? raw-att)
-                                  {:attestation-object-hex (or (get raw-att "attestation_object_hex")
-                                                               (get raw-att "attestation-object-hex")
-                                                               (get raw-att "attestationObject"))
-                                   :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
-                                                             (get raw-att "client-data-hash-hex")
-                                                             (get raw-att "clientDataHash"))
-                                   :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
-                                   :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
-                                   :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
-                                   :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
+              (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+              (let [body-json (parse-http-json-bytes body-bytes)
                     cur-epoch (long (or (when (and target-rt (:subnet-atom target-rt))
                                           (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
                                         (get body-json "epoch")
                                         0))
-                    sd-req (cond-> {:nonce (get body-json "nonce")
-                                    :network-uri (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
-                                    :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
-                                    :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
-                                    :epoch cur-epoch}
-                             (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
-                             (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
-                             (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
-                             (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
-                             (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
-                             attestation (assoc :attestation attestation))
-                    sd-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-spend-dac-issue % sd-req now-ms))]
-                (if-not (:ok? sd-res)
-                  (send-response exchange
-                                 {:response/status (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str {"ok" false
-                                                                  "error" (name (or (:error sd-res) :faucet-spend-dac-rejected))
-                                                                  "reason" (:reason sd-res)})})
-                  (do
-                    (when (and target-rt (:subnet-atom target-rt) (:nullifier-blob sd-res))
-                      (try
-                        (swap! (:subnet-atom target-rt)
-                               (fn [inst]
-                                 (let [nb (:nullifier-blob sd-res)
-                                       nptr (:nullifier-pointer sd-res)
-                                       bs (or (get-in inst [:data :blobs])
-                                              (:blob-store inst)
-                                              (data/init-blob-store))
-                                       bs' (-> (:store (data/put-blob bs nb now-ms))
-                                               (data/pin-blob (:blob/cid nb)))]
-                                   (cond-> (-> inst
-                                               (assoc-in [:data :blobs] bs')
-                                               (assoc :blob-store bs'))
-                                     nptr (-> (assoc-in [:data :pointers [(:pointer/subnet nptr) (:pointer/path nptr)]] nptr)
-                                              (assoc-in [:pointers [(:pointer/path nptr)]] nptr))))))
-                        (catch Exception _ nil)))
-                    (send-response exchange
-                                   {:response/status 200
-                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                    :response/body (json/write-str
-                                                    (cond-> {"ok" true
-                                                             "dac_id" (:dac-id sd-res)
-                                                             "vault_id" (:vault-id sd-res)
-                                                             "issuer" (:issuer sd-res)
-                                                             "holder" (:holder sd-res)
-                                                             "cap" (:cap sd-res)
-                                                             "max_per_epoch_bps" (:max-per-epoch-bps sd-res)
-                                                             "issued_epoch" (:issued-epoch sd-res)
-                                                             "expires_epoch" (:expires-epoch sd-res)
-                                                             "auth_mode" (name (or (:auth-mode sd-res) :invite))
-                                                             "vault_spend_dac_issue_payload" (:vault-spend-dac-issue-payload sd-res)
-                                                             "signed_spend_dac" (:signed-spend-dac sd-res)}
-                                                      (:nullifier-path sd-res)
-                                                      (assoc "nullifier_path" (:nullifier-path sd-res)
-                                                             "nullifier_cid" (:nullifier-cid sd-res)
-                                                             "hardware_nullifier" (:hardware-nullifier sd-res))))})))))))
+                    sd-req (server-shared/build-faucet-spend-dac-req
+                            body-json {:default-net-uri (:network-uri config) :epoch cur-epoch})
+                    sd-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-spend-dac-issue % sd-req now-ms))
+                    {:keys [status body]} (server-shared/build-faucet-spend-dac-response sd-res)]
+                (when (:ok? sd-res) (persist-jvm-faucet-nullifier! target-rt sd-res now-ms))
+                (send-http-json! exchange status body)))))
 
         :else
-        (send-response exchange
-                       {:response/status 404
-                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                        :response/body (json/write-str {"ok" false "error" "not-found" "path" path})})))))
+        (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path})))))
 
 (defn handle-directory-endpoint
   "Dispatches HTTP /directory/v1/* endpoints:
@@ -2374,29 +1962,19 @@
         method (:request/method req)
         clean-path (str/replace path #"/+$" "")
         now-ms (System/currentTimeMillis)
-        subpath (subs clean-path (count "/directory/v1/"))
-        segs (remove str/blank? (str/split subpath #"/"))
-        ;; BIP-024 §2.2 (Blocker 2): Multi-segment /directory/v1/<network-uri>/<path...> routing
-        [net-uri dir-path] (if (>= (count segs) 2)
-                             [(first segs) (str/join "/" (rest segs))]
-                             [(or (:network-uri config) "bitecho.org") (first segs)])]
+        {:keys [net-uri dir-path]} (server-shared/parse-directory-route clean-path (:network-uri config))]
     (cond
       (= method :POST)
       (if-not (and target-rt dir-path (hub-identity/valid-directory-path? dir-path))
-        (send-response exchange
-                       {:response/status 400
-                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                        :response/body (json/write-str {"ok" false "error" "invalid-directory-path" "path" dir-path})})
+        (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-path" "path" dir-path})
         (let [[body-bytes exceeded?] (with-open [is (.getRequestBody exchange)]
                                        (read-body-bounded is 65536))]
           (if exceeded?
-            (send-response exchange
-                           {:response/status 413
-                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+            (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
             (let [ct (str/lower-case (str (first (get (:request/headers req) :header/content-type ""))))
+                  fressian? (str/includes? ct "fressian")
                   parsed (try
-                           (if (str/includes? ct "fressian")
+                           (if fressian?
                              (fressian/decode-wire body-bytes)
                              (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
                            (catch Exception _ nil))
@@ -2404,89 +1982,32 @@
                             (or (get parsed "pop") (:pop parsed))
                             parsed)]
               (if-not (and (map? pop-map) (hub-identity/verify-directory-pop pop-map))
-                (send-response exchange
-                               {:response/status 400
-                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                :response/body (json/write-str {"ok" false "error" "invalid-directory-pop"})})
+                (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-pop"})
                 (let [ptr-path (str "dir/" net-uri "/" dir-path)
-                      inst @(:subnet-atom target-rt)
-                      sid (or (get-in inst [:policy :subnet/id]) net-uri)
-                      prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
-                      resolved-auth (core-infra/resolve-directory-authority target-rt)
-                      kp (when-not resolved-auth
-                           (crypto/generate-keypair (str "dir-authority-" sid)))
-                      auth-priv (or (:auth-priv resolved-auth) (:private kp))
-                      auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
                       node-ep (long (or (when-let [ea (:epoch-atom target-rt)] @ea) 0))
-                      cs (hub-identity/countersign-directory-pop auth-priv auth-pub pop-map node-ep)]
-                  (if-not (:ok? cs)
-                    (send-response exchange
-                                   {:response/status 400
-                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                    :response/body (json/write-str {"ok" false "error" "invalid-directory-pop"})})
-                    (let [desc-wire (:wire-map cs)
-                          out-bytes (if (str/includes? ct "fressian")
-                                      (fressian/encode-wire (:descriptor cs))
-                                      (.getBytes ^String (json/write-str desc-wire) StandardCharsets/UTF_8))
-                          media-type (if (str/includes? ct "fressian")
-                                       "application/fressian"
-                                       "application/json")
-                          blob (data/make-blob out-bytes media-type)
-                          pop-tuple ["bitecho-pointer-pop-v1"
-                                     (str/lower-case auth-pub)
-                                     (str sid)
-                                     ptr-path
-                                     (:blob/cid blob)
-                                     (str/lower-case auth-pub)
-                                     ""]
-                          pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-                          pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                          ptr-res (rc/sign-record-pointer
-                                   auth-priv
-                                   {:pointer/subnet sid
-                                    :pointer/path ptr-path
-                                    :pointer/authority auth-pub
-                                    :pointer/seq (inc prev-seq)
-                                    :pointer/leader-term 1
-                                    :pointer/target (:blob/cid blob)
-                                    :pointer/proof {:proof/type :pop
-                                                    :agent-pubkey auth-pub
-                                                    :pop-sig pop-sig}
-                                    :pointer/timestamp now-ms})
-                          ptr (when (:ok? ptr-res)
-                                (assoc (:pointer ptr-res) :pointer/timestamp now-ms))
-                          blob-res (when ptr
-                                     (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
+                      built (server-shared/build-directory-signed-blob-and-pointer
+                             {:rt target-rt :inst @(:subnet-atom target-rt) :net-uri net-uri :ptr-path ptr-path
+                              :pop-map pop-map :current-epoch node-ep :now-ms now-ms :fressian? fressian?
+                              :encode-json-bytes-fn #(.getBytes ^String (json/write-str %) StandardCharsets/UTF_8)})]
+                  (if-not (:ok? built)
+                    (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-pop"})
+                    (let [{:keys [auth-pub blob desc-wire pubkey ptr-res pointer]} built
+                          blob-res (when pointer (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
                           ptr-submit (when (:applied? blob-res)
-                                       (infra/submit-event! target-rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
-                          pk (or (get pop-map "pubkey") (:pubkey pop-map))]
-                      (if (and ptr (:applied? blob-res) (:applied? ptr-submit))
-                        (send-response exchange
-                                       {:response/status 200
-                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                        :response/body (json/write-str {"ok" true
-                                                                        "network_uri" net-uri
-                                                                        "path" dir-path
-                                                                        "uri" (str net-uri "/" dir-path)
-                                                                        "pubkey" pk
-                                                                        "cid" (:blob/cid blob)
-                                                                        "descriptor" desc-wire})})
+                                       (infra/submit-event! target-rt {:type :publish-pointer :pointer pointer :sender auth-pub :now-ms now-ms}))]
+                      (if (and pointer (:applied? blob-res) (:applied? ptr-submit))
+                        (send-http-json! exchange 200 {"ok" true "network_uri" net-uri "path" dir-path
+                                                       "uri" (str net-uri "/" dir-path) "pubkey" pubkey
+                                                       "cid" (:blob/cid blob) "descriptor" desc-wire})
                         (let [err-kw (or (:error ptr-submit) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
                           (when-let [da (:diagnostics-atom target-rt)]
                             (swap! da update :http-directory-rejected (fnil inc 0)))
-                          (send-response exchange
-                                         {:response/status 403
-                                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                          :response/body (json/write-str {"ok" false
-                                                                          "error" (name err-kw)
-                                                                          "path" dir-path})})))))))))))
+                          (send-http-json! exchange 403 {"ok" false "error" (name err-kw) "path" dir-path})))))))))))
 
       (or (= method :GET) (= method :HEAD))
       (let [resolved (when (and target-rt dir-path)
                        (let [r1 (infra/resolve-path-blob! target-rt (str "dir/" net-uri "/" dir-path) now-ms)]
-                         (if (:ok? r1)
-                           r1
-                           (infra/resolve-path-blob! target-rt (str "dir/" dir-path) now-ms))))]
+                         (if (:ok? r1) r1 (infra/resolve-path-blob! target-rt (str "dir/" dir-path) now-ms))))]
         (if (and resolved (:ok? resolved))
           (let [blob (:blob resolved)
                 bs (or (:blob/bytes blob)
@@ -2496,30 +2017,14 @@
                 ct (if (= "application/fressian" (:blob/media-type blob))
                      "application/fressian"
                      "application/json; charset=utf-8")]
-            (send-response exchange
-                           {:response/status 200
-                            :response/headers {"Content-Type" ct
-                                               "Cache-Control" "public, max-age=60"}
-                            :response/body (if (= method :HEAD) nil bs)}))
-          (send-response exchange
-                         {:response/status 404
-                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "nickname-not-found" "nickname" dir-path "path" dir-path "network_uri" net-uri})})))
+            (send-response exchange {:response/status 200
+                                     :response/headers {"Content-Type" ct "Cache-Control" "public, max-age=60"}
+                                     :response/body (if (= method :HEAD) nil bs)}))
+          (send-http-json! exchange 404 {"ok" false "error" "nickname-not-found" "nickname" dir-path
+                                         "path" dir-path "network_uri" net-uri})))
 
       :else
-      (send-response exchange
-                     {:response/status 405
-                      :response/headers {"Allow" "GET, HEAD, POST" "Content-Type" "application/json; charset=utf-8"}
-                      :response/body (json/write-str {"ok" false "error" "method-not-allowed"})}))))
-
-(defn- send-http-json!
-  ([exchange status body]
-   (send-http-json! exchange status nil body))
-  ([exchange status extra-headers body]
-   (send-response exchange
-                  {:response/status status
-                   :response/headers (merge {"Content-Type" "application/json; charset=utf-8"} extra-headers)
-                   :response/body (json/write-str body)})))
+      (send-http-json! exchange 405 {"Allow" "GET, HEAD, POST"} {"ok" false "error" "method-not-allowed"}))))
 
 (defn- send-http-artifact-gate-rejected!
   [exchange target-rt kind gate]

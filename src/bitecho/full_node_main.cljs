@@ -2915,12 +2915,8 @@
                            env remote-ip
                            {:verify-v2-fn
                             (fn [raw-v2]
-                              (let [u-opts (cond-> {:envelope-v2-read? (if (contains? rt-cfg :envelope-v2-read?)
-                                                                         (boolean (:envelope-v2-read? rt-cfg))
-                                                                         true)
-                                                    :channel :http}
-                                             (:network-uri rt-cfg) (assoc :net-uri (:network-uri rt-cfg)))
-                                    u (core-mesh/unwrap-authenticated-agent-event raw-v2 u-opts)]
+                              (let [u (core-mesh/unwrap-authenticated-agent-event
+                                       raw-v2 (assoc (server-shared/build-agent-unwrap-opts rt-cfg) :channel :http))]
                                 (when (and (map? u) (:ok? u) (= 2 (:wire-version u)))
                                   {:ok? true
                                    :wire-version 2
@@ -2943,30 +2939,22 @@
              (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                    rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
                                   :trusted-socket-addr remote-ip)
-                   rt-cfg (:config rt)
-                   rpc-opts (cond-> {:async? async-rpc?
-                                     :envelope-v2-read? (if (contains? rt-cfg :envelope-v2-read?)
-                                                          (boolean (:envelope-v2-read? rt-cfg))
-                                                          true)}
-                              (:network-uri rt-cfg) (assoc :net-uri (:network-uri rt-cfg)))
-                   rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx rpc-opts)]
+                   rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
+                            env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts rt-cfg async-rpc?))]
                (if (:handled? rpc-out)
                  ;; BIP-039 Wave E: strict inline XOR async /poll; NEVER replicate-relay-to-peers!
-                 (let [rpc-res (:rpc-res rpc-out)]
-                   (if (:enqueue-poll? rpc-out)
-                     (let [now-ms (.now js/Date)
-                           norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
-                       (swap! relay-atom
-                              (fn [st]
-                                (:state (relay/enqueue-rpc-res-item
-                                         st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                       (wake-relay-waiters! waiters-atom norm-sender false)
-                       (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
-                     (send-json! res (:status rpc-out)
-                                 (cond-> {:ok (boolean (:ok? rpc-res))
-                                          :req_id (:req-id rpc-res)
-                                          :rpc_res_hex (:rpc-res-hex rpc-out)}
-                                   (:error rpc-res) (assoc :error (name (:error rpc-res)))))))
+                 (if (:enqueue-poll? rpc-out)
+                   (let [now-ms (.now js/Date)
+                         rpc-res (:rpc-res rpc-out)
+                         norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
+                     (swap! relay-atom
+                            (fn [st]
+                              (:state (relay/enqueue-rpc-res-item
+                                       st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                     (wake-relay-waiters! waiters-atom norm-sender false)
+                     (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
+                   (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
+                     (send-json! res status body)))
                  (let [now-ms (.now js/Date)
                        r (reduce-relay-atom! relay-atom {:type :relay-submit
                                                          :envelope env
@@ -2980,12 +2968,10 @@
                          ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
                          ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
                          ;; reduce-relay envelope-id deduplication already prevents loops.
-                         (doseq [eff (:effects r)]
-                           (when (= :forward-to-validators (:effect eff))
-                             (forward-relay-to-validator-mesh! rt eff false))))
-                       (doseq [eff (:effects r)]
-                         (when (= :forward-to-agents (:effect eff))
-                           (forward-relay-agent-effect! rt eff)))
+                         (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
+                           (forward-relay-to-validator-mesh! rt eff false)))
+                       (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
+                         (forward-relay-agent-effect! rt eff))
                        (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
                          (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
                        (wake-relay-waiters! waiters-atom
@@ -2993,22 +2979,11 @@
                                                 (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
                                             (boolean (get-in r [:response "broadcast"])))
                        (send-json! res 200 (:response r)))
-                     (let [status (case (:error r)
-                                    (:payload-too-large :lobby-payload-too-large) 413
-                                    :insufficient-balance-at-relay 402
-                                    :unsolicited-p2p-rate-limited 429
-                                    (:invalid-signature
-                                     :subnet-speak-denied
-                                     :cleartext-rejected-on-encrypted-subnet
-                                     :encrypted-broadcast-epoch-revoked) 403
-                                    400)]
-                       (send-json! res status (:response r))))))))))))
+                     (send-json! res (server-shared/classify-relay-send-error-status (:error r)) (:response r)))))))))))
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
     (do
-      (swap! runtime-metrics-atom
-             status-core/transition-full-node-runtime-metrics
-             {:type :poll-inc})
+      (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :poll-inc})
       (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
       (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
             process-poll!
@@ -3017,50 +2992,19 @@
                 (send-json! res 413 {:ok false :error "payload-too-large"})
                 (let [body-json (when (and body-buf (pos? (.-length body-buf)))
                                   (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                      qparams (core-infra/parse-query-params query-str)
-                      pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
-                      parse-int (fn [v d] (let [n (js/parseInt (str (or v d)) 10)] (long (if (js/isNaN n) d n))))
-                      since-seq (parse-int (or (get body-json "since_seq") (get body-json "since-seq")
-                                               (get qparams "since_seq") (get qparams "since-seq")
-                                               (get-header req "x-bitecho-since-seq")) 0)
-                      since-bseq (parse-int (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
-                                                (get qparams "since_broadcast_seq") (get qparams "since-broadcast-seq")
-                                                (get-header req "x-bitecho-since-broadcast-seq")) 0)
-                      raw-poll-epoch (let [v (cond
-                                               (contains? body-json "poll_epoch") (get body-json "poll_epoch")
-                                               (contains? body-json "poll-epoch") (get body-json "poll-epoch")
-                                               (contains? qparams "poll_epoch") (get qparams "poll_epoch")
-                                               (contains? qparams "poll-epoch") (get qparams "poll-epoch")
-                                               :else (get-header req "x-bitecho-poll-epoch"))]
-                                       (when (some? v) v))
-                      ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
-                                           (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
-                      nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
-                      sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
-                      raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
-                                   (get body-json "timeout_ms") (get body-json "timeout-ms")
-                                   (get qparams "wait_ms") (get qparams "wait-ms")
-                                   (get qparams "timeout_ms") (get qparams "timeout-ms")
-                                   (get-header req "x-bitecho-wait-ms"))
-                      wait-ms (min 25000 (max 0 (parse-int raw-wait 0)))
-                      raw-subs (or (get body-json "subnets") (get qparams "subnets") (get-header req "x-bitecho-subnets"))
-                      subs (cond
-                             (coll? raw-subs) (mapv (comp str/trim str) raw-subs)
-                             (and (string? raw-subs) (not (str/blank? raw-subs))) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
-                             :else nil)
-                      sub-filter-set (when (seq subs) (set subs))
+                      {:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature
+                              subnets sub-filter-set wait-ms-clamped]}
+                      (server-shared/parse-relay-poll-inputs
+                       {:body-json body-json
+                        :query-params (core-infra/parse-query-params query-str)
+                        :header-fn #(get-header req %)})
                       now-ms (.now js/Date)
-                      poll-ev (cond-> {:type :relay-poll
-                                       :pubkey pubkey
-                                       :since-seq since-seq
-                                       :since-broadcast-seq since-bseq
-                                       :timestamp-ms ts-ms
-                                       :nonce nonce
-                                       :signature sig
-                                       :current-epoch (current-finalized-epoch rt)
-                                       :now-ms now-ms}
+                      poll-ev (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
+                                       :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
+                                       :nonce nonce :signature signature
+                                       :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
                                 (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                                (seq subs) (assoc :subnets subs))
+                                (seq subnets) (assoc :subnets subnets))
                       auth-src (relay/extract-authenticated-relay-poll-source @relay-atom poll-ev remote-ip)
                       def-action (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
                   (if (contains? #{:ban :drop} def-action)
@@ -3071,52 +3015,32 @@
                         (let [msgs (get-in r [:response "messages"] [])
                               bcasts (get-in r [:response "broadcasts"] [])
                               norm-pk (get-in r [:response "pubkey"])]
-                          (if (and (pos? wait-ms) (empty? msgs) (empty? bcasts) norm-pk)
+                          (if (and (pos? wait-ms-clamped) (empty? msgs) (empty? bcasts) norm-pk)
                             (let [poll-st (make-io-cell {:finished? false :timer-id nil})
                                   finish! (fn []
                                             (let [prev (swap-prev! poll-st assoc :finished? true)]
                                               (when-not (:finished? prev)
                                                 (when-let [t (:timer-id prev)] (js/clearTimeout t))
-                                                (let [st @relay-atom
-                                                      now-fin (.now js/Date)
-                                                      cutoff (- now-fin (long (get st :ttl-ms 86400000)))
-                                                      max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
-                                                      eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
-                                                      raw-inbox (get-in st [:inboxes norm-pk] [])
-                                                      fresh-m (if (empty? raw-inbox)
-                                                                []
-                                                                (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
-                                                                               (>= (long (:received-at % 0)) cutoff))
-                                                                         raw-inbox))
-                                                      bcast-sel (relay/select-poll-broadcasts st since-bseq now-fin sub-filter-set)
-                                                      min-avail-bseq (:min-available-broadcast-seq bcast-sel)
-                                                      max-bseq (:last-broadcast-seq bcast-sel)
-                                                      fresh-b (:filtered-bcasts bcast-sel)]
-                                                  (when-not (.-writableEnded res)
-                                                    (send-json! res 200 {"ok" true
-                                                                         "pubkey" norm-pk
-                                                                         "relay_id" (str (or (:relay-id st) "relay-default"))
-                                                                         "messages" fresh-m
-                                                                         "broadcasts" fresh-b
-                                                                         "last_broadcast_seq" max-bseq
-                                                                         "min_available_broadcast_seq" min-avail-bseq}))))))
+                                                (when-not (.-writableEnded res)
+                                                  (send-json! res 200
+                                                              (server-shared/build-relay-poll-wakeup-response
+                                                               @relay-atom
+                                                               {:norm-pk norm-pk :since-seq since-seq
+                                                                :since-bseq since-broadcast-seq
+                                                                :sub-filter-set sub-filter-set :now-ms (.now js/Date)}))))))
                                   wake-fn (letfn [(do-wake []
                                                     (swap! waiters-atom
                                                            (fn [m]
-                                                             (let [m1 (if-let [s (get m norm-pk)]
-                                                                        (let [s' (disj s do-wake)]
-                                                                          (if (empty? s') (dissoc m norm-pk) (assoc m norm-pk s')))
-                                                                        m)
-                                                                   m2 (if-let [s (get m1 :broadcast)]
-                                                                        (let [s' (disj s do-wake)]
-                                                                          (if (empty? s') (dissoc m1 :broadcast) (assoc m1 :broadcast s')))
-                                                                        m1)]
-                                                               m2)))
+                                                             (reduce (fn [acc k]
+                                                                       (if-let [s (get acc k)]
+                                                                         (let [s' (disj s do-wake)]
+                                                                           (if (empty? s') (dissoc acc k) (assoc acc k s')))
+                                                                         acc))
+                                                                     m [norm-pk :broadcast])))
                                                     (try (.removeListener req "close" do-wake) (catch :default _ nil))
                                                     (finish!))]
                                             do-wake)
-                                  [admitted? w-effs]
-                                  (check-bounded-waiter-admission waiters-atom norm-pk wake-fn)]
+                                  [admitted? w-effs] (check-bounded-waiter-admission waiters-atom norm-pk wake-fn)]
                               (if-not admitted?
                                 (do
                                   (when (:shell-atom rt)
@@ -3125,7 +3049,7 @@
                                   (send-json! res 503 {:ok false :error "http-waiter-cap-exceeded"}))
                                 (do
                                   (swap! waiters-atom #(-> % (update norm-pk (fnil conj #{}) wake-fn) (update :broadcast (fnil conj #{}) wake-fn)))
-                                  (swap! poll-st assoc :timer-id (js/setTimeout wake-fn wait-ms))
+                                  (swap! poll-st assoc :timer-id (js/setTimeout wake-fn wait-ms-clamped))
                                   (.on req "close" wake-fn))))
                             (send-json! res 200 (:response r))))))))))]
         (if (= method "POST")
@@ -3152,32 +3076,16 @@
                (send-json! res 403 {:ok false :error "unauthorized-replication"}))
              (let [body-json (when (and body-buf (pos? (.-length body-buf)))
                                (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                   qparams (core-infra/parse-query-params query-str)
-                   parse-int (fn [v d] (let [n (js/parseInt (str (or v d)) 10)] (if (js/isNaN n) d n)))
-                   pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
-                   ack-seq (parse-int (or (get body-json "ack_seq") (get body-json "ack-seq")
-                                          (get body-json "up_to_seq") (get qparams "ack_seq")) 0)
-                   ack-bseq (parse-int (or (get body-json "ack_broadcast_seq") (get body-json "ack-broadcast-seq")) 0)
-                   ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
-                   raw-poll-epoch (let [v (cond
-                                            (contains? body-json "poll_epoch") (get body-json "poll_epoch")
-                                            (contains? body-json "poll-epoch") (get body-json "poll-epoch")
-                                            (contains? qparams "poll_epoch") (get qparams "poll_epoch")
-                                            (contains? qparams "poll-epoch") (get qparams "poll-epoch")
-                                            :else (get-header req "x-bitecho-poll-epoch"))]
-                                    (when (some? v) v))
-                   nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
-                   sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
-                   ack-ev (cond-> {:type :relay-ack
-                                   :pubkey pubkey
-                                   :ack-seq ack-seq
-                                   :timestamp-ms ts-ms
-                                   :nonce nonce
-                                   :signature sig
-                                   :current-epoch (current-finalized-epoch rt)
-                                   :now-ms (.now js/Date)}
+                   {:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature]}
+                   (server-shared/parse-relay-ack-inputs
+                    {:body-json body-json
+                     :query-params (core-infra/parse-query-params query-str)
+                     :header-fn #(get-header req %)})
+                   ack-ev (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
+                                   :timestamp-ms timestamp-ms :nonce nonce :signature signature
+                                   :current-epoch (current-finalized-epoch rt) :now-ms (.now js/Date)}
                             (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                            (pos? ack-bseq) (assoc :ack-broadcast-seq ack-bseq))
+                            (pos? ack-broadcast-seq) (assoc :ack-broadcast-seq ack-broadcast-seq))
                    r (reduce-relay-atom! relay-atom ack-ev)]
                (if-not (:ok? r)
                  (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
@@ -3193,28 +3101,17 @@
               (send-json! res 413 {:ok false :error "payload-too-large"})
               (let [body-json (when (and body-buf (pos? (.-length body-buf)))
                                 (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                    qparams (core-infra/parse-query-params query-str)
-                    pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
-                    nonce (or (get body-json "nonce") (get qparams "nonce"))
-                    op (or (get body-json "op") (get qparams "op"))
-                    signer (or (get body-json "signer") (get qparams "signer") (get-header req "x-bitecho-signer"))
-                    sig (or (get body-json "sig") (get body-json "signature") (get qparams "sig") (get-header req "x-bitecho-signature"))
-                    ep-raw (or (get body-json "epoch") (get qparams "epoch"))
-                    ep-num (when (some? ep-raw)
-                             (let [n (js/parseInt (str/trim (str ep-raw)) 10)]
-                               (long (if (js/isNaN n) 0 n))))
-                    local-only? (contains? #{"true" "1"}
-                                           (str/lower-case (str (or (get body-json "local_only")
-                                                                    (get body-json "local-only")
-                                                                    (get qparams "local_only")
-                                                                    (get qparams "local-only")
-                                                                    ""))))
+                    {:keys [pubkey nonce op signer sig epoch local-only?]}
+                    (server-shared/parse-relay-chain-state-inputs
+                     {:body-json body-json
+                      :query-params (core-infra/parse-query-params query-str)
+                      :header-fn #(get-header req %)})
                     socket-ip (some-> req .-socket .-remoteAddress)
                     def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
                     cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
                     inst (when-let [sa (:subnet-atom rt)] @sa)
                     auth-ev (relay/evaluate-chain-state-request
-                             {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch ep-num}
+                             {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
                              cur-def
                              {:trusted-socket-addr socket-ip
                               :trusted-cosign-pubkeys (get-in rt [:config :trusted-cosign-pubkeys])
@@ -3228,36 +3125,28 @@
                 (if-not (:ok? auth-ev)
                   (send-json! res (int (or (:status auth-ev) 403))
                               {:ok false :error (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})
-                  (let [valid-pk? (relay/valid-chain-state-pubkey? pubkey)]
-                    (if-not valid-pk?
-                      (send-json! res 400 {:ok false :error "invalid-pubkey"})
-                      (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender rt))
-                            eff-nonce (or nonce (str (.now js/Date)))
-                            burn-fl (long (or (get-in (:config rt) [:burn-floor])
-                                              (get-in (:config rt) [:min-signaling-burn])
-                                              100))
-                            bootstrap-dom (or (:bootstrap (:config rt)) (:domain (:config rt)) "bitecho.org")
-                            vnode (:validator-node rt)]
-                        (if (and vnode effective-pk)
-                          (fetch-node-validator-chain-state-snapshots!
-                           rt effective-pk eff-nonce {:local-only? local-only?}
-                           (fn [snapshots]
-                             (let [fin-ep (long (or (:last-executed-finalized-epoch @(:state-atom vnode))
-                                                    @(:epoch-atom rt)
-                                                    1))]
-                               (reset! (:epoch-atom rt) fin-ep)
-                               (send-json! res 200 {:ok true
-                                                    :pubkey effective-pk
-                                                    :snapshots (vec (or snapshots []))
-                                                    :epoch fin-ep
-                                                    :min_signaling_burn burn-fl
-                                                    :bootstrap bootstrap-dom}))))
-                          (send-json! res 200 {:ok true
-                                               :pubkey effective-pk
-                                               :snapshots []
-                                               :epoch (long (or @(:epoch-atom rt) 1))
-                                               :min_signaling_burn burn-fl
-                                               :bootstrap bootstrap-dom})))))))))]
+                  (if-not (relay/valid-chain-state-pubkey? pubkey)
+                    (send-json! res 400 {:ok false :error "invalid-pubkey"})
+                    (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender rt))
+                          eff-nonce (or nonce (str (.now js/Date)))
+                          burn-fl (long (or (get-in (:config rt) [:burn-floor])
+                                            (get-in (:config rt) [:min-signaling-burn])
+                                            100))
+                          bootstrap-dom (or (:bootstrap (:config rt)) (:domain (:config rt)) "bitecho.org")
+                          vnode (:validator-node rt)]
+                      (if (and vnode effective-pk)
+                        (fetch-node-validator-chain-state-snapshots!
+                         rt effective-pk eff-nonce {:local-only? local-only?}
+                         (fn [snapshots]
+                           (let [fin-ep (long (or (:last-executed-finalized-epoch @(:state-atom vnode))
+                                                  @(:epoch-atom rt)
+                                                  1))]
+                             (reset! (:epoch-atom rt) fin-ep)
+                             (send-json! res 200 {:ok true :pubkey effective-pk :snapshots (vec (or snapshots []))
+                                                  :epoch fin-ep :min_signaling_burn burn-fl :bootstrap bootstrap-dom}))))
+                        (send-json! res 200 {:ok true :pubkey effective-pk :snapshots []
+                                             :epoch (long (or @(:epoch-atom rt) 1))
+                                             :min_signaling_burn burn-fl :bootstrap bootstrap-dom}))))))))]
       (if (= method "POST")
         (read-req-body-bounded! req 65536 process-chain-state!)
         (process-chain-state! nil false)))
@@ -3284,13 +3173,7 @@
 
 (defn- handle-directory-endpoint!
   [req res rt clean-path method]
-  (let [subpath (subs clean-path (count "/directory/v1/"))
-        segs (remove str/blank? (str/split subpath #"/"))
-        ;; BIP-024 §2.2 (Blocker 2): Multi-segment /directory/v1/<network-uri>/<path...> routing
-        [raw-net-uri dir-path] (if (>= (count segs) 2)
-                                 [(first segs) (str/join "/" (rest segs))]
-                                 [(or (:domain (:config rt)) "bitecho.org") (first segs)])
-        net-uri (str/lower-case (str/trim (str raw-net-uri)))
+  (let [{:keys [net-uri dir-path]} (server-shared/parse-directory-route clean-path (:domain (:config rt)))
         now-ms (.now js/Date)]
     (cond
       (= method "POST")
@@ -3310,8 +3193,9 @@
              (if exceeded?
                (send-json! res 413 {:ok false :error "payload-too-large"})
                (let [ct (str/lower-case (str (or (get-header req "content-type") "")))
+                     fressian? (str/includes? ct "fressian")
                      parsed (try
-                              (if (str/includes? ct "fressian")
+                              (if fressian?
                                 (fressian/decode-wire (buf->u8 body-buf))
                                 (js->clj (js/JSON.parse (.toString body-buf "utf8"))))
                               (catch :default _ nil))
@@ -3319,85 +3203,36 @@
                                (or (get parsed "pop") (:pop parsed))
                                parsed)
                      rot-rec (when (map? parsed)
-                               (or (get parsed "rotation_record")
-                                   (get parsed "rotation-record")
-                                   (:rotation-record parsed)))
+                               (or (get parsed "rotation_record") (get parsed "rotation-record") (:rotation-record parsed)))
                      norm-dir-path (hub-identity/normalize-directory-path dir-path)
                      ptr-path (str "dir/" net-uri "/" norm-dir-path)
                      existing-res (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
                                     (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms)))
-                     existing-desc (when (:ok? existing-res)
-                                     (decode-directory-blob (:blob existing-res)))
+                     existing-desc (when (:ok? existing-res) (decode-directory-blob (:blob existing-res)))
+                     cur-ep (current-finalized-epoch rt)
                      val-res (hub-identity/validate-directory-register-request
-                              {:net-uri net-uri
-                               :dir-path norm-dir-path
-                               :pop pop-map
-                               :existing-descriptor existing-desc
-                               :rotation-record rot-rec
-                               :current-epoch (current-finalized-epoch rt)})]
+                              {:net-uri net-uri :dir-path norm-dir-path :pop pop-map
+                               :existing-descriptor existing-desc :rotation-record rot-rec
+                               :current-epoch cur-ep})]
                  (if-not (:ok? val-res)
                    (send-json! res (or (:status val-res) 400)
-                               {:ok false
-                                :error (name (or (:error val-res) :invalid-directory-pop))
-                                :path norm-dir-path})
-                   (let [inst @(:subnet-atom rt)
-                         sid (or (get-in inst [:policy :subnet/id]) net-uri)
-                         prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
-                         resolved-auth (core-infra/resolve-directory-authority rt)
-                         kp (when-not resolved-auth
-                              (crypto/generate-keypair (str "dir-authority-" sid)))
-                         auth-priv (or (:auth-priv resolved-auth) (:private kp))
-                         auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
-                         cs (hub-identity/countersign-directory-pop
-                             auth-priv auth-pub pop-map (current-finalized-epoch rt))]
-                     (if-not (:ok? cs)
+                               {:ok false :error (name (or (:error val-res) :invalid-directory-pop)) :path norm-dir-path})
+                   (let [built (server-shared/build-directory-signed-blob-and-pointer
+                                {:rt rt :inst @(:subnet-atom rt) :net-uri net-uri :ptr-path ptr-path
+                                 :pop-map pop-map :current-epoch cur-ep :now-ms now-ms :fressian? fressian?
+                                 :encode-json-bytes-fn #(fressian/utf8->bytes (js/JSON.stringify (clj->js %)))})]
+                     (if-not (:ok? built)
                        (send-json! res 400 {:ok false :error "invalid-directory-pop"})
-                       (let [desc-wire (:wire-map cs)
-                             out-u8 (if (str/includes? ct "fressian")
-                                      (fressian/encode-wire (:descriptor cs))
-                                      (fressian/utf8->bytes (js/JSON.stringify (clj->js desc-wire))))
-                             media-type (if (str/includes? ct "fressian") "application/fressian" "application/json")
-                             blob (data/make-blob out-u8 media-type)
-                             pop-tuple ["bitecho-pointer-pop-v1"
-                                        (str/lower-case auth-pub)
-                                        (str sid)
-                                        ptr-path
-                                        (:blob/cid blob)
-                                        (str/lower-case auth-pub)
-                                        ""]
-                             pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-                             pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                             ptr-res (rc/sign-record-pointer
-                                      auth-priv
-                                      {:pointer/subnet sid
-                                       :pointer/path ptr-path
-                                       :pointer/authority auth-pub
-                                       :pointer/seq (inc prev-seq)
-                                       :pointer/leader-term 1
-                                       :pointer/target (:blob/cid blob)
-                                       :pointer/proof {:proof/type :pop
-                                                       :agent-pubkey auth-pub
-                                                       :pop-sig pop-sig}
-                                       :pointer/timestamp now-ms})
-                             ptr (when (:ok? ptr-res)
-                                   (assoc (:pointer ptr-res) :pointer/timestamp now-ms))
-                             blob-res (when ptr
-                                        (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
+                       (let [{:keys [auth-pub blob desc-wire pubkey ptr-res pointer]} built
+                             blob-res (when pointer (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
                              ptr-submit (when (:applied? blob-res)
-                                          (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
-                             pk (or (get pop-map "pubkey") (:pubkey pop-map))]
-                         (if (and ptr (:applied? blob-res) (:applied? ptr-submit))
-                           (send-json! res 200 {:ok true
-                                                :network_uri net-uri
-                                                :path norm-dir-path
-                                                :uri (str net-uri "/" norm-dir-path)
-                                                :pubkey pk
-                                                :cid (:blob/cid blob)
-                                                :descriptor desc-wire})
+                                          (submit-subnet-event! rt {:type :publish-pointer :pointer pointer :sender auth-pub :now-ms now-ms}))]
+                         (if (and pointer (:applied? blob-res) (:applied? ptr-submit))
+                           (send-json! res 200 {:ok true :network_uri net-uri :path norm-dir-path
+                                                :uri (str net-uri "/" norm-dir-path) :pubkey pubkey
+                                                :cid (:blob/cid blob) :descriptor desc-wire})
                            (let [err-kw (or (:error ptr-submit) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
-                             (send-json! res 403 {:ok false
-                                                  :error (name err-kw)
-                                                  :path norm-dir-path})))))))))))))
+                             (send-json! res 403 {:ok false :error (name err-kw) :path norm-dir-path})))))))))))))
 
       (contains? #{"GET" "HEAD"} method)
       (let [r (when dir-path
@@ -3409,9 +3244,7 @@
                 ct (if (= "application/fressian" (:blob/media-type blob))
                      "application/fressian"
                      "application/json; charset=utf-8")]
-            (.writeHead res 200 #js {"Content-Type" ct
-                                     "Cache-Control" "public, max-age=60"
-                                     "Content-Length" (.-length buf)})
+            (.writeHead res 200 #js {"Content-Type" ct "Cache-Control" "public, max-age=60" "Content-Length" (.-length buf)})
             (if (= method "HEAD") (.end res) (.end res buf)))
           (send-json! res 404 {:ok false :error "nickname-not-found" :nickname dir-path :path dir-path :network_uri net-uri})))
 
@@ -3880,24 +3713,29 @@
 (defn- handle-faucet-endpoint!
   [req res rt faucet-atom clean-path query-str method]
   (let [now-ms (.now js/Date)
-        config (:config rt)]
+        config (:config rt)
+        parse-json-buf (fn [body-buf]
+                         (when (and body-buf (pos? (.-length body-buf)))
+                           (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil))))
+        publish-nullifier! (fn [r]
+                             (when (and (:nullifier-blob r) (:nullifier-pointer r))
+                               (submit-subnet-event! rt {:type :put-blob :blob (:nullifier-blob r)
+                                                         :sender (:default-sender rt) :now-ms now-ms})
+                               (submit-subnet-event! rt {:type :publish-pointer :pointer (:nullifier-pointer r)
+                                                         :sender (:default-sender rt) :now-ms now-ms})))]
     (cond
       (= clean-path "/faucet/v1/challenge")
       (let [_ (poll-standalone-faucet-epoch! rt)
             qparams (core-infra/parse-query-params query-str)
             issue! (fn [body-buf _]
-                     (let [body-json (when (and body-buf (pos? (.-length body-buf)))
-                                       (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                           net-uri (or (get body-json "network_uri")
-                                       (get qparams "network_uri")
-                                       (:network-uri config)
-                                       "devnet.bitecho.org")
-                           ch (:challenge
-                               (state-root/swap-transition!
-                                faucet-atom
-                                (fn [st]
-                                  (let [r (faucet/issue-faucet-challenge st {:network-uri net-uri} now-ms)]
-                                    [(:state r) r]))))]
+                     (let [body-json (parse-json-buf body-buf)
+                           net-uri (or (get body-json "network_uri") (get qparams "network_uri")
+                                       (:network-uri config) "devnet.bitecho.org")
+                           ch (:challenge (state-root/swap-transition!
+                                           faucet-atom
+                                           (fn [st]
+                                             (let [r (faucet/issue-faucet-challenge st {:network-uri net-uri} now-ms)]
+                                               [(:state r) r]))))]
                        (send-json! res 200 {:ok true :challenge ch})))]
         (if (= method "POST")
           (read-req-body-bounded! req 16384 issue!)
@@ -3911,69 +3749,17 @@
          (fn [body-buf exceeded?]
            (if exceeded?
              (send-json! res 413 {:ok false :error "payload-too-large"})
-             (let [body-json (when (and body-buf (pos? (.-length body-buf)))
-                               (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                   nonce (get body-json "nonce")
-                   cred-hash (or (get body-json "credential_id_hash") (get body-json "credential_hash"))
-                   claimant-pk (or (get body-json "claimant_pubkey") (get body-json "pubkey"))
-                   voucher-comm (or (get body-json "voucher_commitment") (get body-json "voucher-commitment"))
-                   claim-net (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
-                   raw-att (get body-json "attestation")
-                   attestation (when (map? raw-att)
-                                 {:attestation-object-hex (or (get raw-att "attestation_object_hex")
-                                                              (get raw-att "attestation-object-hex")
-                                                              (get raw-att "attestationObject"))
-                                  :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
-                                                            (get raw-att "client-data-hash-hex")
-                                                            (get raw-att "clientDataHash"))
-                                  :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
-                                  :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
-                                  :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
-                                  :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
-                   ;; BIP-024 §2.9 (Blocker 5 / MUT-11 / F10): Fail closed; NEVER trust client-supplied authenticator_verified
-                   claim-req (cond-> {:nonce nonce
-                                      :credential-id-hash cred-hash
-                                      :claimant-pubkey claimant-pk
-                                      :network-uri claim-net
-                                      :epoch (current-finalized-epoch rt)
-                                      :authenticator-verified? false}
-                               voucher-comm (assoc :voucher-commitment voucher-comm)
-                               attestation (assoc :attestation attestation))
+             (let [claim-req (server-shared/build-faucet-claim-req
+                              (parse-json-buf body-buf)
+                              {:default-net-uri (:network-uri config) :epoch (current-finalized-epoch rt)})
                    claim-res (state-root/swap-transition!
                               faucet-atom
                               (fn [st]
                                 (let [r (faucet/reduce-faucet-claim st claim-req now-ms)]
-                                  [(:state r) r])))]
-               (if-not (:ok? claim-res)
-                 (send-json! res 400 {:ok false
-                                      :error (name (or (:error claim-res) :faucet-claim-rejected))
-                                      :reason (:reason claim-res)})
-                 (do
-                   ;; BIP-024 §2.9 item 4 (F10): publish ONLY the unlinkable hardware-nullifier blob & pointer
-                   (when (and (:nullifier-blob claim-res) (:nullifier-pointer claim-res))
-                     (submit-subnet-event! rt {:type :put-blob
-                                               :blob (:nullifier-blob claim-res)
-                                               :sender (:default-sender rt)
-                                               :now-ms now-ms})
-                     (submit-subnet-event! rt {:type :publish-pointer
-                                               :pointer (:nullifier-pointer claim-res)
-                                               :sender (:default-sender rt)
-                                               :now-ms now-ms}))
-                   (send-json! res 200 (cond-> {:ok true
-                                                :mode (name (or (:mode claim-res) :direct))
-                                                :nullifier_path (:nullifier-path claim-res)
-                                                :nullifier_cid (:nullifier-cid claim-res)
-                                                :hardware_nullifier (:hardware-nullifier claim-res)}
-                                         (:blinded-voucher claim-res)
-                                         (assoc :blinded_voucher (:blinded-voucher claim-res))
-                                         (:transfer-intent claim-res)
-                                         (assoc :transfer_intent (:transfer-intent claim-res))
-                                         (:receipt-path claim-res)
-                                         (assoc :receipt_path (:receipt-path claim-res))
-                                         (:receipt-cid claim-res)
-                                         (assoc :receipt_cid (:receipt-cid claim-res))
-                                         (:signed-transfer claim-res)
-                                         (assoc :signed_transfer (:signed-transfer claim-res)))))))))))
+                                  [(:state r) r])))
+                   {:keys [status body]} (server-shared/build-faucet-claim-response claim-res)]
+               (when (:ok? claim-res) (publish-nullifier! claim-res))
+               (send-json! res status body))))))
 
       (= clean-path "/faucet/v1/spend-dac")
       (if (not= method "POST")
@@ -3986,69 +3772,20 @@
            (fn [body-buf exceeded?]
              (if exceeded?
                (send-json! res 413 {:ok false :error "payload-too-large"})
-               (let [body-json (when (and body-buf (pos? (.-length body-buf)))
-                                 (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                     raw-att (get body-json "attestation")
-                     attestation (when (map? raw-att)
-                                   {:attestation-object-hex (or (get raw-att "attestation_object_hex")
-                                                                (get raw-att "attestation-object-hex")
-                                                                (get raw-att "attestationObject"))
-                                    :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
-                                                              (get raw-att "client-data-hash-hex")
-                                                              (get raw-att "clientDataHash"))
-                                    :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
-                                    :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
-                                    :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
-                                    :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
-                     sd-req (cond-> {:nonce (get body-json "nonce")
-                                     :network-uri (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
-                                     :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
-                                     :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
-                                     :epoch (current-finalized-epoch rt)}
-                              (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
-                              (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
-                              (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
-                              (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
-                              (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
-                              attestation (assoc :attestation attestation))
+               (let [sd-req (server-shared/build-faucet-spend-dac-req
+                             (parse-json-buf body-buf)
+                             {:default-net-uri (:network-uri config) :epoch (current-finalized-epoch rt)})
                      sd-res (state-root/swap-transition!
                              faucet-atom
                              (fn [st]
                                (let [r (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
-                                 [(:state r) r])))]
-                 (if-not (:ok? sd-res)
-                   (send-json! res (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
-                               {:ok false
-                                :error (name (or (:error sd-res) :faucet-spend-dac-rejected))
-                                :reason (:reason sd-res)})
-                   (let [fwd-targets (forward-faucet-spend-dac-issue! rt sd-res)]
-                     (when (and (:nullifier-blob sd-res) (:nullifier-pointer sd-res))
-                       (submit-subnet-event! rt {:type :put-blob
-                                                 :blob (:nullifier-blob sd-res)
-                                                 :sender (:default-sender rt)
-                                                 :now-ms now-ms})
-                       (submit-subnet-event! rt {:type :publish-pointer
-                                                 :pointer (:nullifier-pointer sd-res)
-                                                 :sender (:default-sender rt)
-                                                 :now-ms now-ms}))
-                     (send-json! res 200
-                                 (cond-> {:ok true
-                                          :dac_id (:dac-id sd-res)
-                                          :vault_id (:vault-id sd-res)
-                                          :issuer (:issuer sd-res)
-                                          :holder (:holder sd-res)
-                                          :cap (:cap sd-res)
-                                          :max_per_epoch_bps (:max-per-epoch-bps sd-res)
-                                          :issued_epoch (:issued-epoch sd-res)
-                                          :expires_epoch (:expires-epoch sd-res)
-                                          :auth_mode (name (or (:auth-mode sd-res) :invite))
-                                          :vault_spend_dac_issue_payload (:vault-spend-dac-issue-payload sd-res)
-                                          :signed_spend_dac (:signed-spend-dac sd-res)
-                                          :validator_forward_targets fwd-targets}
-                                   (:nullifier-path sd-res)
-                                   (assoc :nullifier_path (:nullifier-path sd-res)
-                                          :nullifier_cid (:nullifier-cid sd-res)
-                                          :hardware_nullifier (:hardware-nullifier sd-res))))))))))))
+                                 [(:state r) r])))
+                     fwd-targets (when (:ok? sd-res)
+                                   (let [ft (forward-faucet-spend-dac-issue! rt sd-res)]
+                                     (publish-nullifier! sd-res)
+                                     ft))
+                     {:keys [status body]} (server-shared/build-faucet-spend-dac-response sd-res {:fwd-targets fwd-targets})]
+                 (send-json! res status body)))))))
 
       :else
       (send-json! res 404 {:ok false :error "not-found" :path clean-path}))))

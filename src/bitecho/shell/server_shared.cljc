@@ -9,9 +9,11 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.observability.core :as obs]
             [bitecho.rpc.service-gateway :as service-gw]
@@ -1014,3 +1016,348 @@
                    sort
                    vec)]
     {:ok true :count (count ptrs) :pointers ptrs :tombstones tombs}))
+
+;; =============================================================================
+;; Wave 27A: Pure /relay/v1/*, /directory/v1/* & /faucet/v1/* Shared Helpers
+;; =============================================================================
+
+(defn- parse-long-safe
+  [v default-val]
+  (if (nil? v)
+    default-val
+    (let [s (str/trim (str v))]
+      (if (str/blank? s)
+        default-val
+        (try
+          #?(:clj (Long/parseLong s)
+             :cljs (let [n (js/parseInt s 10)]
+                     (if (js/isNaN n) default-val (long n))))
+          (catch #?(:clj Exception :cljs :default) _ default-val))))))
+
+(defn- parse-long-strict
+  [v]
+  (when (some? v)
+    (let [s (str/trim (str v))]
+      (if (re-matches #"-?\d+" s)
+        (parse-long-safe s :invalid)
+        :invalid))))
+
+(defn- first-present-key
+  [body-json query-params header-fn ks hdr-name]
+  (let [b-hit (some (fn [k] (when (and (map? body-json) (contains? body-json k))
+                              [:found (get body-json k)])) ks)]
+    (if b-hit
+      (second b-hit)
+      (let [q-hit (some (fn [k] (when (and (map? query-params) (contains? query-params k))
+                                  [:found (get query-params k)])) ks)]
+        (if q-hit
+          (second q-hit)
+          (when (and header-fn hdr-name) (header-fn hdr-name)))))))
+
+(defn classify-relay-send-error-status
+  "Maps `/relay/v1/send` reducer rejection keywords to canonical HTTP status codes."
+  [err-kw]
+  (case err-kw
+    (:payload-too-large :lobby-payload-too-large) 413
+    :insufficient-balance-at-relay 402
+    :unsolicited-p2p-rate-limited 429
+    (:invalid-signature
+     :subnet-speak-denied
+     :cleartext-rejected-on-encrypted-subnet
+     :encrypted-broadcast-epoch-revoked) 403
+    400))
+
+(defn build-relay-rpc-dispatch-opts
+  "Builds canonical options map for `transport-rpc/try-dispatch-relay-rpc-envelope`."
+  [cfg async?]
+  (cond-> {:async? (boolean async?)
+           :envelope-v2-read? (if (contains? cfg :envelope-v2-read?)
+                                (boolean (:envelope-v2-read? cfg))
+                                true)}
+    (:network-uri cfg) (assoc :net-uri (:network-uri cfg))))
+
+(defn build-relay-rpc-inline-response
+  "Builds canonical `{:status :body}` response descriptor for inline `/relay/v1/send` RPC responses."
+  [rpc-out]
+  (let [rpc-res (:rpc-res rpc-out)]
+    {:status (int (:status rpc-out))
+     :body (cond-> {"ok" (boolean (:ok? rpc-res))
+                    "req_id" (:req-id rpc-res)
+                    "rpc_res_hex" (:rpc-res-hex rpc-out)}
+             (:error rpc-res) (assoc "error" (name (:error rpc-res))))}))
+
+(defn parse-relay-poll-inputs
+  "Pure cross-platform parser for `/relay/v1/poll` body, query params, and HTTP headers."
+  [{:keys [body-json query-params header-fn]}]
+  (let [hdr (or header-fn (constantly nil))
+        pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
+        since-seq (parse-long-safe
+                   (or (get body-json "since_seq") (get body-json "since-seq")
+                       (get query-params "since_seq") (get query-params "since-seq")
+                       (hdr "x-bitecho-since-seq")) 0)
+        since-bseq (parse-long-safe
+                    (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
+                        (get query-params "since_broadcast_seq") (get query-params "since-broadcast-seq")
+                        (hdr "x-bitecho-since-broadcast-seq")) 0)
+        raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
+        ts-ms (parse-long-safe
+               (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
+                   (get body-json "ts") (hdr "x-bitecho-timestamp-ms")) 0)
+        nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
+        sig (or (get body-json "signature") (get body-json "sig") (hdr "x-bitecho-signature"))
+        raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
+                     (get body-json "timeout_ms") (get body-json "timeout-ms")
+                     (get query-params "wait_ms") (get query-params "wait-ms")
+                     (get query-params "timeout_ms") (get query-params "timeout-ms")
+                     (hdr "x-bitecho-wait-ms"))
+        parsed-wait (parse-long-strict raw-wait)
+        invalid-wait? (or (= parsed-wait :invalid)
+                          (and (number? parsed-wait) (or (neg? parsed-wait) (> parsed-wait 25000))))
+        wait-ms-clamped (min 25000 (max 0 (parse-long-safe raw-wait 0)))
+        raw-subs (or (get body-json "subnets") (get query-params "subnets") (hdr "x-bitecho-subnets"))
+        subs (let [v (cond
+                       (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
+                       (and (string? raw-subs) (not (str/blank? raw-subs)))
+                       (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
+                       :else nil)]
+               (when (seq v) v))
+        query-pop? (boolean (and (map? query-params)
+                                 (some #(contains? query-params %)
+                                       ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"])))
+        missing-query-pop? (boolean (and query-pop? (or (str/blank? (str sig))
+                                                        (str/blank? (str nonce))
+                                                        (and (zero? ts-ms) (nil? raw-poll-epoch)))))]
+    {:pubkey pubkey
+     :since-seq since-seq
+     :since-broadcast-seq since-bseq
+     :raw-poll-epoch raw-poll-epoch
+     :timestamp-ms ts-ms
+     :nonce nonce
+     :signature sig
+     :subnets subs
+     :sub-filter-set (when (seq subs) (set subs))
+     :parsed-wait parsed-wait
+     :invalid-wait? invalid-wait?
+     :wait-ms-clamped wait-ms-clamped
+     :missing-query-pop? missing-query-pop?}))
+
+(defn build-relay-poll-wakeup-response
+  "Builds canonical `/relay/v1/poll` JSON response map after a long-poll waiter wakes or times out."
+  [relay-st {:keys [norm-pk since-seq since-bseq sub-filter-set now-ms]}]
+  (let [cutoff (- (long now-ms) (long (get relay-st :ttl-ms 86400000)))
+        max-inbox-seq (long (get-in relay-st [:inbox-seqs norm-pk] 0))
+        eff-since-seq (if (> (long since-seq) max-inbox-seq) 0 (long since-seq))
+        raw-inbox (get-in relay-st [:inboxes norm-pk] [])
+        fresh-m (if (empty? raw-inbox)
+                  []
+                  (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
+                                 (>= (long (:received-at % 0)) cutoff))
+                           raw-inbox))
+        bcast-sel (relay/select-poll-broadcasts relay-st since-bseq now-ms sub-filter-set)]
+    {"ok" true
+     "pubkey" norm-pk
+     "relay_id" (str (or (:relay-id relay-st) "relay-default"))
+     "messages" fresh-m
+     "broadcasts" (:filtered-bcasts bcast-sel)
+     "last_broadcast_seq" (:last-broadcast-seq bcast-sel)
+     "min_available_broadcast_seq" (:min-available-broadcast-seq bcast-sel)}))
+
+(defn parse-relay-ack-inputs
+  "Pure cross-platform parser for `/relay/v1/ack` body, query params, and HTTP headers."
+  [{:keys [body-json query-params header-fn]}]
+  (let [hdr (or header-fn (constantly nil))
+        pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
+        ack-seq (parse-long-safe
+                 (or (get body-json "ack_seq") (get body-json "ack-seq")
+                     (get body-json "up_to_seq") (get body-json "up-to-seq")
+                     (get query-params "ack_seq") (get query-params "ack-seq")
+                     (get query-params "up_to_seq") (get query-params "up-to-seq")
+                     (hdr "x-bitecho-ack-seq")) 0)
+        ack-bseq (parse-long-safe
+                  (or (get body-json "ack_broadcast_seq") (get body-json "ack-broadcast-seq")
+                      (get query-params "ack_broadcast_seq") (get query-params "ack-broadcast-seq")
+                      (hdr "x-bitecho-ack-broadcast-seq")) 0)
+        raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
+        ts-ms (parse-long-safe
+               (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
+                   (get body-json "ts") (hdr "x-bitecho-timestamp-ms")) 0)
+        nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
+        sig (or (get body-json "signature") (get body-json "sig") (hdr "x-bitecho-signature"))
+        query-pop? (boolean (and (map? query-params)
+                                 (some #(contains? query-params %)
+                                       ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"])))
+        missing-query-pop? (boolean (and query-pop? (or (str/blank? (str sig))
+                                                        (str/blank? (str nonce))
+                                                        (and (zero? ts-ms) (nil? raw-poll-epoch)))))]
+    {:pubkey pubkey
+     :ack-seq ack-seq
+     :ack-broadcast-seq ack-bseq
+     :raw-poll-epoch raw-poll-epoch
+     :timestamp-ms ts-ms
+     :nonce nonce
+     :signature sig
+     :missing-query-pop? missing-query-pop?}))
+
+(defn parse-relay-chain-state-inputs
+  "Pure cross-platform parser for `/relay/v1/chain-state` body, query params, and HTTP headers."
+  [{:keys [body-json query-params header-fn]}]
+  (let [hdr (or header-fn (constantly nil))
+        ep-raw (or (get body-json "epoch") (get query-params "epoch"))]
+    {:pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
+     :nonce (or (get body-json "nonce") (get query-params "nonce"))
+     :op (or (get body-json "op") (get query-params "op"))
+     :signer (or (get body-json "signer") (get query-params "signer") (hdr "x-bitecho-signer"))
+     :sig (or (get body-json "sig") (get body-json "signature") (get query-params "sig") (hdr "x-bitecho-signature"))
+     :epoch (when (some? ep-raw) (parse-long-safe ep-raw 0))
+     :local-only? (contains? #{"true" "1"}
+                             (str/lower-case (str (or (get body-json "local_only")
+                                                      (get body-json "local-only")
+                                                      (get query-params "local_only")
+                                                      (get query-params "local-only")
+                                                      ""))))}))
+
+(defn parse-directory-route
+  "Parses `/directory/v1/<net-uri>/<path...>` or `/directory/v1/<nickname>` into `{:net-uri :dir-path}`."
+  [clean-path default-net-uri]
+  (let [subpath (subs clean-path (count "/directory/v1/"))
+        segs (remove str/blank? (str/split subpath #"/"))
+        [raw-net dir-path] (if (>= (count segs) 2)
+                             [(first segs) (str/join "/" (rest segs))]
+                             [(or default-net-uri "bitecho.org") (first segs)])]
+    {:net-uri (str/lower-case (str/trim (str raw-net)))
+     :dir-path dir-path}))
+
+(defn build-directory-signed-blob-and-pointer
+  "Countersigns a validated directory PoP, constructs its descriptor blob, and signs its record pointer."
+  [{:keys [rt inst net-uri ptr-path pop-map current-epoch now-ms fressian? encode-json-bytes-fn]}]
+  (let [sid (or (get-in inst [:policy :subnet/id]) net-uri)
+        prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
+        resolved-auth (core-infra/resolve-directory-authority rt)
+        kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid)))
+        auth-priv (or (:auth-priv resolved-auth) (:private kp))
+        auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
+        cs (hub-identity/countersign-directory-pop auth-priv auth-pub pop-map current-epoch)]
+    (if-not (:ok? cs)
+      {:ok? false :error :invalid-directory-pop}
+      (let [desc-wire (:wire-map cs)
+            out-bytes (if fressian?
+                        (fressian/encode-wire (:descriptor cs))
+                        (encode-json-bytes-fn desc-wire))
+            media-type (if fressian? "application/fressian" "application/json")
+            blob (data/make-blob out-bytes media-type)
+            pop-tuple ["bitecho-pointer-pop-v1"
+                       (str/lower-case auth-pub)
+                       (str sid)
+                       ptr-path
+                       (:blob/cid blob)
+                       (str/lower-case auth-pub)
+                       ""]
+            pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
+            pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+            ptr-res (rc/sign-record-pointer
+                     auth-priv
+                     {:pointer/subnet sid
+                      :pointer/path ptr-path
+                      :pointer/authority auth-pub
+                      :pointer/seq (inc prev-seq)
+                      :pointer/leader-term 1
+                      :pointer/target (:blob/cid blob)
+                      :pointer/proof {:proof/type :pop
+                                      :agent-pubkey auth-pub
+                                      :pop-sig pop-sig}
+                      :pointer/timestamp now-ms})]
+        {:ok? true
+         :auth-pub auth-pub
+         :blob blob
+         :desc-wire desc-wire
+         :pubkey (or (get pop-map "pubkey") (:pubkey pop-map))
+         :ptr-res ptr-res
+         :pointer (when (:ok? ptr-res) (assoc (:pointer ptr-res) :pointer/timestamp now-ms))}))))
+
+(defn normalize-faucet-attestation
+  "Normalizes WebAuthn/hardware attestation JSON map for `/faucet/v1/{claim,spend-dac}`."
+  [raw-att]
+  (when (map? raw-att)
+    {:attestation-object-hex (or (get raw-att "attestation_object_hex")
+                                 (get raw-att "attestation-object-hex")
+                                 (get raw-att "attestationObject"))
+     :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
+                               (get raw-att "client-data-hash-hex")
+                               (get raw-att "clientDataHash"))
+     :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
+     :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
+     :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
+     :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))}))
+
+(defn build-faucet-claim-req
+  "Builds fail-closed `/faucet/v1/claim` request map (always forces `:authenticator-verified? false`)."
+  [body-json {:keys [default-net-uri epoch]}]
+  (let [voucher-comm (or (get body-json "voucher_commitment") (get body-json "voucher-commitment"))
+        attestation (normalize-faucet-attestation (get body-json "attestation"))]
+    (cond-> {:nonce (get body-json "nonce")
+             :credential-id-hash (or (get body-json "credential_id_hash") (get body-json "credential_hash"))
+             :claimant-pubkey (or (get body-json "claimant_pubkey") (get body-json "pubkey"))
+             :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
+             :authenticator-verified? false}
+      (integer? epoch) (assoc :epoch (long epoch))
+      voucher-comm (assoc :voucher-commitment voucher-comm)
+      attestation (assoc :attestation attestation))))
+
+(defn build-faucet-claim-response
+  "Builds canonical `{:status :body}` response descriptor for `/faucet/v1/claim`."
+  [claim-res]
+  (if-not (:ok? claim-res)
+    {:status 400
+     :body {"ok" false "error" (name (or (:error claim-res) :faucet-claim-rejected)) "reason" (:reason claim-res)}}
+    {:status 200
+     :body (cond-> {"ok" true
+                    "mode" (name (or (:mode claim-res) :direct))
+                    "nullifier_path" (:nullifier-path claim-res)
+                    "nullifier_cid" (:nullifier-cid claim-res)
+                    "hardware_nullifier" (:hardware-nullifier claim-res)}
+             (:blinded-voucher claim-res) (assoc "blinded_voucher" (:blinded-voucher claim-res))
+             (:transfer-intent claim-res) (assoc "transfer_intent" (:transfer-intent claim-res))
+             (:receipt-path claim-res) (assoc "receipt_path" (:receipt-path claim-res))
+             (:receipt-cid claim-res) (assoc "receipt_cid" (:receipt-cid claim-res))
+             (:signed-transfer claim-res) (assoc "signed_transfer" (:signed-transfer claim-res)))}))
+
+(defn build-faucet-spend-dac-req
+  "Builds canonical `/faucet/v1/spend-dac` request map."
+  [body-json {:keys [default-net-uri epoch]}]
+  (let [attestation (normalize-faucet-attestation (get body-json "attestation"))]
+    (cond-> {:nonce (get body-json "nonce")
+             :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
+             :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
+             :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
+             :epoch (long (or epoch 0))}
+      (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
+      (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
+      (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
+      (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
+      (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
+      attestation (assoc :attestation attestation))))
+
+(defn build-faucet-spend-dac-response
+  "Builds canonical `{:status :body}` response descriptor for `/faucet/v1/spend-dac`."
+  ([sd-res] (build-faucet-spend-dac-response sd-res nil))
+  ([sd-res {:keys [fwd-targets]}]
+   (if-not (:ok? sd-res)
+     {:status (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
+      :body {"ok" false "error" (name (or (:error sd-res) :faucet-spend-dac-rejected)) "reason" (:reason sd-res)}}
+     {:status 200
+      :body (cond-> {"ok" true
+                     "dac_id" (:dac-id sd-res)
+                     "vault_id" (:vault-id sd-res)
+                     "issuer" (:issuer sd-res)
+                     "holder" (:holder sd-res)
+                     "cap" (:cap sd-res)
+                     "max_per_epoch_bps" (:max-per-epoch-bps sd-res)
+                     "issued_epoch" (:issued-epoch sd-res)
+                     "expires_epoch" (:expires-epoch sd-res)
+                     "auth_mode" (name (or (:auth-mode sd-res) :invite))
+                     "vault_spend_dac_issue_payload" (:vault-spend-dac-issue-payload sd-res)
+                     "signed_spend_dac" (:signed-spend-dac sd-res)}
+              (some? fwd-targets) (assoc "validator_forward_targets" fwd-targets)
+              (:nullifier-path sd-res) (assoc "nullifier_path" (:nullifier-path sd-res)
+                                              "nullifier_cid" (:nullifier-cid sd-res)
+                                              "hardware_nullifier" (:hardware-nullifier sd-res)))})))
