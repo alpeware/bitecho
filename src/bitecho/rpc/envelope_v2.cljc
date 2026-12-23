@@ -219,7 +219,7 @@
                      :wire-strip-keys #{}
                      :phase :b}
    :gossip/msg      {:required-keys [:subnet :msg-id :seq :body]
-                     :optional-keys [:key-epoch :suite-id :sender :sig :burn-amount :epoch]
+                     :optional-keys [:key-epoch :suite-id :sender :sig :burn-amount :epoch :kind]
                      :context :gossip
                      :wire-strip-keys #{}
                      :phase :b}
@@ -940,17 +940,24 @@
             (string? sender) (assoc :sender sender)))
 
         :gossip/msg
-        (cond-> {:type :broadcast
-                 :subnet-id (:subnet body)
-                 :msg-id (:msg-id body)
-                 :seq (:seq body)
-                 :body (:body body)
-                 :envelope-version 2}
-          (string? sender) (assoc :sender sender :from sender)
-          (some? (:key-epoch body)) (assoc :key-epoch (:key-epoch body))
-          (some? (:suite-id body)) (assoc :suite-id (:suite-id body))
-          (some? (:burn-amount body)) (assoc :burn-amount (:burn-amount body))
-          (some? (or (:epoch body) (:epoch env))) (assoc :epoch (or (:epoch body) (:epoch env))))
+        (if (= :receive-gossip (:kind body))
+          (cond-> {:type :receive-gossip
+                   :subnet-id (:subnet body)
+                   :message (:body body)
+                   :envelope-version 2}
+            (string? sender) (assoc :sender sender :from sender)
+            (some? (or (:epoch body) (:epoch env))) (assoc :epoch (or (:epoch body) (:epoch env))))
+          (cond-> {:type :broadcast
+                   :subnet-id (:subnet body)
+                   :msg-id (:msg-id body)
+                   :seq (:seq body)
+                   :body (:body body)
+                   :envelope-version 2}
+            (string? sender) (assoc :sender sender :from sender)
+            (some? (:key-epoch body)) (assoc :key-epoch (:key-epoch body))
+            (some? (:suite-id body)) (assoc :suite-id (:suite-id body))
+            (some? (:burn-amount body)) (assoc :burn-amount (:burn-amount body))
+            (some? (or (:epoch body) (:epoch env))) (assoc :epoch (or (:epoch body) (:epoch env)))))
 
         :record/put
         (cond-> {:type :record-put
@@ -1601,6 +1608,28 @@
                           (some? (:key-epoch event)) (assoc :key-epoch (:key-epoch event))
                           (some? (:suite-id event)) (assoc :suite-id (:suite-id event))
                           (some? (:burn-amount event)) (assoc :burn-amount (:burn-amount event))
+                          (schema/nat-int-val? (:epoch event)) (assoc :epoch (long (:epoch event))))
+                   outer (assoc (base-outer :gossip/msg msg-id
+                                            {:kind :subnet :id subnet}
+                                            subnet)
+                                :body body)]
+               {:ok? true :family :gossip/msg :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         (= :receive-gossip ev-type)
+         (let [subnet (or (:subnet-id event) (:subnet event))
+               msg (:message event)
+               msg-id (when (map? msg) (canonical-gossip-content-id msg))
+               bseq (long (or (:seq event) (:seq msg) 0))]
+           (if (and (string? subnet) (not (str/blank? subnet))
+                    (string? msg-id) (not (str/blank? msg-id))
+                    (map? msg))
+             (let [body (cond-> {:subnet subnet
+                                 :msg-id msg-id
+                                 :seq bseq
+                                 :body msg
+                                 :kind :receive-gossip}
+                          (some? (:burn-amount msg)) (assoc :burn-amount (:burn-amount msg))
                           (schema/nat-int-val? (:epoch event)) (assoc :epoch (long (:epoch event))))
                    outer (assoc (base-outer :gossip/msg msg-id
                                             {:kind :subnet :id subnet}

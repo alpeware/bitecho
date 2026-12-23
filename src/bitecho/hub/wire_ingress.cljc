@@ -218,10 +218,16 @@
                      (let [u (try (core-mesh/unwrap-authenticated-agent-event (or raw-orig candidate) eff-opts)
                                   (catch #?(:clj Exception :cljs :default) _ nil))]
                        (if (and (map? u) (= 2 (:envelope-version u)))
-                         {:ok? true
-                          :msg (fressian/strip-untrusted-crypto-tags u)
-                          :wire-version :v2
-                          :peer-id (:sender u)}
+                         (let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
+                           (if (map? unwrapped)
+                             {:ok? true
+                              :msg unwrapped
+                              :wire-version :v2
+                              :peer-id (:sender u)}
+                             {:ok? false
+                              :error :wire-ingress-decode-dropped
+                              :wire-version :v2
+                              :diagnose {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))
                          {:ok? false
                           :error :env2-invalid-signed-envelope
                           :wire-version :v2

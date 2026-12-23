@@ -471,12 +471,13 @@
         norm-sender (canonical-principal-str (:verified-sender opts))
         norm-holder (when (map? dac) (canonical-principal-str (:holder dac)))
         missing-sender? (and (true? (:require-verified-sender? opts)) (nil? norm-sender))
+        rot-reg (:rotation-registry opts)
         holder-ok? (if (true? (:require-verified-sender? opts))
                      (and (some? norm-sender) (some? norm-holder)
-                          (principal/principal-equal? norm-sender norm-holder))
+                          (principal/principal-equal? norm-sender norm-holder rot-reg))
                      (or (nil? norm-sender)
                          (and (some? norm-holder)
-                              (principal/principal-equal? norm-sender norm-holder))))]
+                              (principal/principal-equal? norm-sender norm-holder rot-reg))))]
     (cond
       invalid-charge?
       {:ok? false :diag-key :invalid-voucher :result (fail-diagnose :invalid-charge-amount {:op op :charge-amount charge-amount})}
@@ -1414,7 +1415,7 @@
    NEVER trusts raw `:cap` on unverified/forged maps — fails closed to `:balance 0`."
   ([voucher]
    (verify-storage-rpc-voucher-balance voucher {}))
-  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op ledger-spent voucher-ledger-state verified-sender require-verified-sender? req-id]}]
+  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op ledger-spent voucher-ledger-state verified-sender require-verified-sender? req-id rotation-registry]}]
    (if (nil? voucher)
      {:ok? false :present? false :balance 0 :reason :missing-voucher}
      (let [dac (normalize-spend-dac-voucher voucher)
@@ -1422,9 +1423,11 @@
            norm-holder (when (map? dac) (canonical-principal-str (:holder dac)))
            missing-sender? (and (true? require-verified-sender?) (nil? norm-sender))
            holder-ok? (if (true? require-verified-sender?)
-                        (and (some? norm-sender) (some? norm-holder) (= norm-holder norm-sender))
+                        (and (some? norm-sender) (some? norm-holder)
+                             (principal/principal-equal? norm-sender norm-holder rotation-registry))
                         (or (nil? norm-sender)
-                            (and (some? norm-holder) (= norm-holder norm-sender))))
+                            (and (some? norm-holder)
+                                 (principal/principal-equal? norm-sender norm-holder rotation-registry))))
            seq-info (parse-voucher-seq voucher {:req-id req-id})]
        (cond
          (not (and dac (valid-rpc-voucher? voucher {:current-epoch current-epoch
@@ -1499,7 +1502,7 @@
      a member of ACL-supplied `:quorum-signers` (never trusts unverified proof-claimed signers)."
   ([pointer verified-sender]
    (pointer-sender-authorized? pointer verified-sender {}))
-  ([pointer verified-sender {:keys [quorum-signers]}]
+  ([pointer verified-sender {:keys [quorum-signers rotation-registry]}]
    (let [sender (norm-identity-str verified-sender)
          authority (when (map? pointer) (norm-identity-str (:pointer/authority pointer)))
          proof (when (map? pointer) (:pointer/proof pointer))
@@ -1511,10 +1514,10 @@
      (boolean
       (and (map? pointer)
            sender
-           (or (and authority (= sender authority))
+           (or (and authority (principal/principal-equal? sender authority rotation-registry))
                (and multisig?
                     (seq acl-set)
-                    (contains? acl-set sender))))))))
+                    (boolean (some #(principal/principal-equal? sender % rotation-registry) acl-set)))))))))
 
 (defn compute-storage-rpc-cost
   "BIP-049 Wave 2B + BIP-UNIFIED-STORAGE-RPC-PHASE2: Pure byte/op cost calculation for

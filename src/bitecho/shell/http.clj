@@ -1148,6 +1148,10 @@
                    :relay)
       :trusted-socket-addr-default (:trusted-socket-addr config)
       :subnet-read-fn subnet-st-fn
+      :rotation-registry-fn (fn []
+                              (when-let [vn (:validator-node subnet-runtime)]
+                                (when-let [sa (:state-atom vn)]
+                                  (:rotation-registry @sa))))
       :current-epoch-fn cur-ep-fn
       :now-ms-fn #(System/currentTimeMillis)
       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
@@ -1365,7 +1369,13 @@
                  (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
                    (send-http-json! exchange status body)))
                (let [now-ms (System/currentTimeMillis)
-                     r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope env :now-ms now-ms}))]
+                     rot-reg (when-let [vn (:validator-node subnet-runtime)]
+                               (when-let [sa (:state-atom vn)]
+                                 (:rotation-registry @sa)))
+                     r (swap-state-result! relay-atom
+                                           #(relay/reduce-relay
+                                             % (cond-> {:type :relay-submit :envelope env :now-ms now-ms}
+                                                 (map? rot-reg) (assoc :rotation-registry rot-reg))))]
                  (if (:ok? r)
                    (do
                      (when subnet-runtime

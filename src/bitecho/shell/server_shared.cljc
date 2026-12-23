@@ -1443,7 +1443,7 @@
   "Pure RPC `pointer/get` lookup against subnet instance `inst`."
   [{:keys [subnet-id subnet_id path]} inst sid-default]
   (let [sid (or subnet-id subnet_id sid-default)]
-    (if-let [ptr (get-in inst [:data :pointers [sid path]])]
+    (if-let [ptr (core-infra/lookup-hosted-pointer inst sid path)]
       {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
       {:ok? false :error :not-found})))
 

@@ -18,6 +18,7 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]))
 
@@ -346,7 +347,8 @@
             trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
-            allowlisted? (boolean (and norm-sender (some #(principal/principal-equal? norm-sender %) allowlist)))
+            rot-reg (:rotation-registry state)
+            allowlisted? (boolean (and norm-sender (some #(principal/principal-equal? norm-sender % rot-reg) allowlist)))
             dac-ok? (boolean
                      (and (not allowlisted?)
                           norm-sender
@@ -1494,8 +1496,29 @@
             {:state new-st :ok? false :error :payload-too-large :response {"ok" false "error" "payload-too-large"} :effects [diag]})
 
           :else
-          (let [decoded (or (try (fressian/decode-wire wire-bytes) (catch #?(:clj Exception :cljs :default) _ nil))
-                            (when (map? raw-env) raw-env))]
+          (let [inbound (env2/decode-inbound-wire-v1-or-v2
+                         wire-bytes
+                         {:envelope-v2-read? (if (contains? state :envelope-v2-read?)
+                                               (boolean (:envelope-v2-read? state))
+                                               true)
+                          :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
+                          :channel :http
+                          :allow-v0? false})
+                v2-ok? (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:v1-message inbound)))
+                v2-failed? (and (not (:ok? inbound)) (= 2 (:wire-version inbound)))
+                decoded (cond
+                          v2-ok? (assoc (:v1-message inbound)
+                                        :sender (:verified-sender inbound)
+                                        :envelope-version 2)
+                          v2-failed? {:v 2}
+                          :else (or (when (:ok? inbound) (:v1-message inbound))
+                                    (try (fressian/decode-wire wire-bytes) (catch #?(:clj Exception :cljs :default) _ nil))
+                                    (when (map? raw-env) raw-env)))
+                sig-ok? (if v2-ok?
+                          true
+                          (and (not v2-failed?)
+                               (map? decoded)
+                               (verify-envelope-signature decoded)))]
             (cond
               (not (map? decoded))
               (let [diag {:effect :diagnose :reason :malformed-envelope :now-ms now-ms}
@@ -1504,7 +1527,7 @@
                                (update-in [:diagnostics :malformed] (fnil inc 0)))]
                 {:state new-st :ok? false :error :malformed-envelope :response {"ok" false "error" "malformed-envelope"} :effects [diag]})
 
-              (not (verify-envelope-signature decoded))
+              (not sig-ok?)
               (let [sender (or (:sender decoded) (:agent-pubkey decoded))
                     diag {:effect :diagnose :reason :invalid-signature :sender sender :now-ms now-ms}
                     new-st (-> state
@@ -1513,7 +1536,9 @@
                 {:state new-st :ok? false :error :invalid-signature :response {"ok" false "error" "invalid-signature"} :effects [diag]})
 
               :else
-              (let [ev-type (or (get-in decoded [:event :type]) (:type decoded))
+              (let [rot-reg (or (:rotation-registry event) (:rotation-registry state))
+                    state-with-rot (if (map? rot-reg) (assoc state :rotation-registry rot-reg) state)
+                    ev-type (or (get-in decoded [:event :type]) (:type decoded))
                     gossip-msg (when (= :receive-gossip ev-type)
                                  (or (get-in decoded [:event :message]) (:message decoded)))
                     burn-amt (when gossip-msg
@@ -1542,20 +1567,29 @@
                                                      (or (<= min-burn 0)
                                                          (:from-validator? event)
                                                          (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
+                    norm-id (fn [s] (or (normalize-pubkey-hex s)
+                                        (principal/canonical-principal-id s {:allow-v0? true})))
                     outer-verified-sender (when broadcast-frame?
-                                            (or (when-let [s (:sender decoded)] (normalize-pubkey-hex s))
-                                                (when-let [s (get-in decoded [:message :sender])] (normalize-pubkey-hex s))
-                                                (when-let [s (:agent-pubkey decoded)] (normalize-pubkey-hex s))))
+                                            (or (when-let [s (:sender decoded)] (norm-id s))
+                                                (when-let [s (get-in decoded [:message :sender])] (norm-id s))
+                                                (when-let [s (:agent-pubkey decoded)] (norm-id s))))
                     inner-claimed-sender (when (and broadcast-frame? (map? inner-msg))
-                                           (or (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
-                                               (when-let [s (:from inner-msg)] (normalize-pubkey-hex s))))
+                                           (or (when-let [s (:sender inner-msg)] (norm-id s))
+                                               (when-let [s (:from inner-msg)] (norm-id s))))
+                    sender-matches? (fn [a b]
+                                      (boolean
+                                       (and a b
+                                            (or (and (normalize-pubkey-hex a)
+                                                     (normalize-pubkey-hex b)
+                                                     (= (canonical-raw32-pubkey-hex a)
+                                                        (canonical-raw32-pubkey-hex b)))
+                                                (principal/principal-equal? a b rot-reg)))))
                     ;; Axiom 1a M1: Strictly bind broadcast-sender to verified outer envelope signer;
                     ;; reject outer/inner sender mismatch fail-closed (never fall back to unverified inner-msg).
                     broadcast-sender (when broadcast-frame?
                                        (when (and outer-verified-sender
                                                   (or (nil? inner-claimed-sender)
-                                                      (= (canonical-raw32-pubkey-hex outer-verified-sender)
-                                                         (canonical-raw32-pubkey-hex inner-claimed-sender))))
+                                                      (sender-matches? outer-verified-sender inner-claimed-sender)))
                                          outer-verified-sender))
                     broadcast-dac (when (and broadcast-frame? (map? inner-msg))
                                     (or (:dac inner-msg) (get inner-msg "dac")))
@@ -1570,11 +1604,10 @@
                     speak-admission (when broadcast-frame?
                                       (if (and inner-claimed-sender
                                                outer-verified-sender
-                                               (not= (canonical-raw32-pubkey-hex outer-verified-sender)
-                                                     (canonical-raw32-pubkey-hex inner-claimed-sender)))
+                                               (not (sender-matches? outer-verified-sender inner-claimed-sender)))
                                         {:admitted? false :policy :sender-mismatch :reason :subnet-speak-denied}
                                         (check-subnet-speak-admission
-                                         state inner-subnet broadcast-sender broadcast-dac broadcast-epoch)))
+                                         state-with-rot inner-subnet broadcast-sender broadcast-dac broadcast-epoch)))
                     conf-admission (when broadcast-frame?
                                      (check-subnet-confidentiality-admission
                                       state inner-subnet inner-type inner-msg))

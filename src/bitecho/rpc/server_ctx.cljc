@@ -387,7 +387,7 @@
    as thin shell adapters (`:subnet-read-fn`, `:submit-event-fn`, `:resolve-cid-blob-fn`,
    `:meter-step-fn`, `:voucher-step-fn`, `:gw-step-fn`, `:cross-stack-lock-fn`, `:relay-step-fn`,
    `:dl-run-fn`, etc.)."
-  [{:keys [runtime-name config subnet-read-fn current-epoch-fn now-ms-fn
+  [{:keys [runtime-name config subnet-read-fn rotation-registry-fn current-epoch-fn now-ms-fn
            meter-step-fn meter-read-fn voucher-step-fn voucher-read-fn
            gw-step-fn gw-read-fn gw-wal-fn gw-sign-fn cross-stack-lock-fn
            relay-step-fn chain-state-fn statusz-fn
@@ -400,6 +400,8 @@
            extra-ctx]}]
   (let [with-lock (or cross-stack-lock-fn (fn [f] (f)))
         subnet-st (when (fn? subnet-read-fn) (subnet-read-fn))
+        rot-reg (or (when (fn? rotation-registry-fn) (rotation-registry-fn))
+                    (when (map? subnet-st) (:rotation-registry subnet-st)))
         cur-ep (long (or (when (fn? current-epoch-fn) (current-epoch-fn))
                          (:epoch subnet-st)
                          0))
@@ -411,10 +413,11 @@
                               []))
         paid-reads? (boolean (:paid-reads-enabled? config))
         meter-policy (transport-rpc/resolve-storage-metering-policy config)
-        v-opts {:current-epoch cur-ep
-                :trusted-dac-anchors trusted-anchors
-                :revoked-dacs revoked-dacs
-                :require-verified-sender? paid-reads?}
+        v-opts (cond-> {:current-epoch cur-ep
+                        :trusted-dac-anchors trusted-anchors
+                        :revoked-dacs revoked-dacs
+                        :require-verified-sender? paid-reads?}
+                 (map? rot-reg) (assoc :rotation-registry rot-reg))
         read-v (fn [] (or (when (fn? voucher-read-fn) (voucher-read-fn))
                           (transport-rpc/init-voucher-ledger-state)))
         read-g (fn [] (when (fn? gw-read-fn) (gw-read-fn)))
@@ -696,7 +699,10 @@
                      signers-by-path (when (map? subnet-st) (subnet/resolve-circle-signers-map subnet-st))
                      quorum-signers (transport-rpc/extract-quorum-signers-for-pointer
                                      (:policy subnet-st) ptr {:signers-by-path signers-by-path})]
-                 (if-not (transport-rpc/pointer-sender-authorized? ptr verified-sender {:quorum-signers quorum-signers})
+                 (if-not (transport-rpc/pointer-sender-authorized?
+                          ptr verified-sender
+                          (cond-> {:quorum-signers quorum-signers}
+                            (map? rot-reg) (assoc :rotation-registry rot-reg)))
                    {:ok? false :error :unauthorized-pointer-sender}
                    (let [vchk (check-voucher :pointer-put auth-ctx)
                          dac-id (:dac-id vchk)
@@ -1023,14 +1029,15 @@
            (if (fn? capability-invoke-fn)
              (capability-invoke-fn p subnet-st sid-default)
              {:ok? false :error :capability-invoke-not-configured}))}]
-    (merge {:paid-reads-enabled? paid-reads?
-            :require-verified-sender? paid-reads?
-            :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
-            :gateway-paid-ops (when has-gw? #{:datalog-query})
-            :current-epoch cur-ep
-            :trusted-dac-anchors trusted-anchors
-            :revoked-dacs revoked-dacs
-            :voucher-ledger-read-fn read-v
-            :voucher-charge-fn (when (fn? voucher-step-fn) voucher-step-fn)
-            :handlers handlers}
+    (merge (cond-> {:paid-reads-enabled? paid-reads?
+                    :require-verified-sender? paid-reads?
+                    :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
+                    :gateway-paid-ops (when has-gw? #{:datalog-query})
+                    :current-epoch cur-ep
+                    :trusted-dac-anchors trusted-anchors
+                    :revoked-dacs revoked-dacs
+                    :voucher-ledger-read-fn read-v
+                    :voucher-charge-fn (when (fn? voucher-step-fn) voucher-step-fn)
+                    :handlers handlers}
+             (map? rot-reg) (assoc :rotation-registry rot-reg))
            extra-ctx)))

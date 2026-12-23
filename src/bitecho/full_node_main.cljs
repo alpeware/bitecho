@@ -2823,8 +2823,12 @@
                   (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
                     (send-json! res status body)))
                 (let [now-ms (.now js/Date)
-                      r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope env
-                                                        :current-epoch (current-finalized-epoch rt) :now-ms now-ms})]
+                      rot-reg (when-let [vn (:validator-node rt)]
+                                (when-let [sa (:state-atom vn)]
+                                  (:rotation-registry @sa)))
+                      r (reduce-relay-atom! relay-atom (cond-> {:type :relay-submit :envelope env
+                                                                :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
+                                                         (map? rot-reg) (assoc :rotation-registry rot-reg)))]
                   (if (:ok? r)
                     (do
                       (when rt
@@ -3111,6 +3115,10 @@
                    :relay)
       :trusted-socket-addr-default (:trusted-socket-addr base-cfg)
       :subnet-read-fn subnet-st-fn
+      :rotation-registry-fn (fn []
+                              (when-let [vn (:validator-node rt)]
+                                (when-let [sa (:state-atom vn)]
+                                  (:rotation-registry @sa))))
       :current-epoch-fn #(current-finalized-epoch rt)
       :now-ms-fn #(.now js/Date)
       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
