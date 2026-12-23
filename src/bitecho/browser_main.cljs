@@ -47,6 +47,7 @@
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -80,20 +81,8 @@
          :artifact-fetch-seq 0
          :mcp-bridge-stats {}}))
 
-(defn- path-cursor
-  "Returns an IDeref/IReset/ISwap lens focused on `ks` inside a single-authority root atom."
-  [root-atom ks]
-  (reify
-    IDeref (-deref [_] (get-in @root-atom ks))
-    IReset (-reset! [_ v] (swap! root-atom assoc-in ks v) v)
-    ISwap
-    (-swap! [_ f] (get-in (swap! root-atom update-in ks f) ks))
-    (-swap! [_ f a] (get-in (swap! root-atom update-in ks f a) ks))
-    (-swap! [_ f a b] (get-in (swap! root-atom update-in ks f a b) ks))
-    (-swap! [_ f a b xs] (get-in (swap! root-atom update-in ks #(apply f % a b xs)) ks))))
-
 (defn- runtime-cursor [k]
-  (path-cursor browser-runtime-atom [k]))
+  (server-shared/make-atom-cursor browser-runtime-atom [k]))
 
 (def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
 (def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
@@ -235,23 +224,6 @@
 
 (declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! stop-browser-auto-sync! browser-synced-epoch browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async browser-read-auth-fetch-async!)
 
-(defn- prune-ghost-sessions
-  "Removes restored sessions whose ephemeral/session keys (:tx-key, :ephemeral-priv)
-   were stripped during IndexedDB persistence sanitization, and strips transient :p2p liveness per Rule 4."
-  [sessions]
-  (if-not (map? sessions)
-    {}
-    (into {}
-          (keep (fn [[sid s]]
-                  (let [st (or (:state s) (when (:status s) (name (:status s))))
-                        survives? (cond
-                                    (= st "open") (or (some? (:tx-key s)) (some? (:session-keys s)))
-                                    (= st "offered") (some? (:ephemeral-priv s))
-                                    :else false)]
-                    (when survives?
-                      [sid (dissoc s :p2p)]))))
-          sessions)))
-
 (defn- apply-hardware-identity!
   "Applies a recovered hardware identity map to anchor-state-atom and active-node-atom,
    normalizing to canonical 88-char SPKI :public-hex and 44-byte SPKI :public-key (BIP-010 P-WEB-1),
@@ -339,8 +311,8 @@
               pub-bytes (basalt/hex->bytes saved-pub)
               clean-loaded (-> loaded
                                (dissoc :conn :mesh-conns :keypair :x25519 :active-channels)
-                               (update :sessions prune-ghost-sessions)
-                               (update-in [:light-state :sessions] prune-ghost-sessions)
+                               (update :sessions browser/prune-ghost-sessions)
+                               (update-in [:light-state :sessions] browser/prune-ghost-sessions)
                                (update :chat-history #(vec (or % [])))
                                (update-in [:light-state :inbox] #(vec (or % [])))
                                (assoc-in [:light-state :bootstrap] default-bootstrap-descriptor)
@@ -912,8 +884,7 @@
                                        :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
                                        :polling? false
                                        :poll-gate nil}]
-                        (swap! node-atom assoc :relay-poll init-poll)
-                        (path-cursor node-atom [:relay-poll]))
+                        (server-shared/init-atom-cursor! node-atom [:relay-poll] init-poll))
             current-relay-url (fn [] (nth relay-urls (mod (:active-relay-idx @poll-atom) (count relay-urls))))
             record-poll-failure!
             (fn [r-url err-msg]
@@ -1707,32 +1678,12 @@
                            "chatHistory" (or (:chat-history node) [])}]
        (clj->js (status-core/project-browser-status canonical-with-diags browser-extras))))))
 
-(defn build-p2p-link-bind-envelope
-  "Builds and signs a :p2p-link-bind envelope proving peer pubkey and session identity."
-  [sender-pub sender-priv sid]
-  (let [norm-sender (hub-common/normalize-pubkey-hex sender-pub)
-        sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
-        sig-bytes (crypto/sign sender-priv (fressian/utf8->bytes sig-str))]
-    {:bitecho/type :p2p-link-bind
-     :type :p2p-link-bind
-     :sender norm-sender
-     :session-id sid
-     :signature (fressian/bytes->hex sig-bytes)}))
-
-(defn verify-p2p-link-bind
-  "Verifies a :p2p-link-bind message signature."
-  [msg]
-  (when (and (map? msg) (= :p2p-link-bind (or (:type msg) (:bitecho/type msg))))
-    (let [sender (hub-common/normalize-pubkey-hex (:sender msg))
-          sid (:session-id msg)
-          sig-hex (:signature msg)]
-      (when (and sender sid sig-hex)
-        (let [pub-bytes (try (basalt/hex->bytes sender) (catch :default _ nil))
-              sig-bytes (try (basalt/hex->bytes sig-hex) (catch :default _ nil))
-              sig-str (str "bitecho-p2p-link-bind-v1|" sender "|" sid)]
-          (boolean
-           (and pub-bytes sig-bytes
-                (crypto/verify pub-bytes (fressian/utf8->bytes sig-str) sig-bytes))))))))
+(def build-p2p-link-bind-envelope
+  "Canonical alias for `hub-msg/build-p2p-link-bind-envelope` (Wave 21C)."
+  hub-msg/build-p2p-link-bind-envelope)
+(def verify-p2p-link-bind
+  "Canonical alias for `hub-msg/verify-p2p-link-bind` (Wave 21C)."
+  hub-msg/verify-p2p-link-bind)
 
 (defn- dispatch-mesh-peer-event!
   "Single-authority Rule 4/5 dispatcher updating `[:mesh-conns]` inside `node-atom` via pure
@@ -2019,7 +1970,7 @@
               cand (first udp-candidates)]
           (if-not cand
             (set-p2p-channel-state node-atom sid false {:error "no-valid-candidates"})
-            (let [p2p-conn-atom (path-cursor node-atom [:p2p-dial-conns peer-pk])
+            (let [p2p-conn-atom (server-shared/make-atom-cursor node-atom [:p2p-dial-conns peer-pk])
                   tr-name (name (or (:transport cand) :udp))
                   target-url (str tr-name "://" (:host cand) ":" (:port cand))
                   answer-sdp (browser/format-p2p-sdp-answer dial-info udp-candidates)
@@ -2038,7 +1989,8 @@
                                       {:subnet-id (:subnet-id @node-atom)
                                        :max-conns state-root/default-max-p2p-peers}))
                         :on-diagnose (fn [eff]
-                                       (when (= :ignored-stale (:kind eff))
+                                       (when (and (= :ignored-stale (:kind eff))
+                                                  (not (:counted? eff)))
                                          (swap! node-atom update :light-state hub-common/bump-diag :ignored-stale)))
                         :on-close (fn [{:keys [generation]}]
                                     (browser/cleanup-p2p-dial-conn! node-atom peer-pk generation))
@@ -7523,8 +7475,7 @@
                                            :staged-bytes {}
                                            :ordered-chunks []
                                            :done? false}
-                               _ (swap! browser-runtime-atom assoc-in [:artifact-fetches fetch-id] init-fetch)
-                               fetch-atom (path-cursor browser-runtime-atom [:artifact-fetches fetch-id])]
+                               fetch-atom (server-shared/init-atom-cursor! browser-runtime-atom [:artifact-fetches fetch-id] init-fetch)]
                            (letfn [(finish! [res-obj]
                                      (let [was-done? (volatile! true)]
                                        (swap! browser-runtime-atom
@@ -8571,9 +8522,8 @@
                                 (.getAttribute iframe-el "sandbox"))
                  sb-check (mcp-bridge/validate-sandbox-flags sandbox-attr pol)
                  confirm-fn (when opts (or (:confirmFn opts) (gobj/get opts "confirmFn")))
-                 stats-atom (do (swap! browser-runtime-atom assoc-in [:mcp-bridge-stats :post-message]
-                                       {:requests 0 :allowed 0 :denied 0 :diagnostics []})
-                                (path-cursor browser-runtime-atom [:mcp-bridge-stats :post-message]))]
+                 stats-atom (server-shared/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :post-message]
+                                                             {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
              (cond
                (nil? iframe-win)
                (clj->js {"ok" false "error" "missing-iframe-content-window"})
@@ -8870,9 +8820,8 @@
                                   (fn [ch] (js/BroadcastChannel. ch))))
                  confirm-fn (when opts (or (:confirmFn opts) (gobj/get opts "confirmFn")))
                  ignore-active? (boolean (when opts (or (:ignoreActiveNodeCheck opts) (gobj/get opts "ignoreActiveNodeCheck"))))
-                 stats-atom (do (swap! browser-runtime-atom assoc-in [:mcp-bridge-stats :broadcast-channel]
-                                       {:requests 0 :allowed 0 :denied 0 :diagnostics []})
-                                (path-cursor browser-runtime-atom [:mcp-bridge-stats :broadcast-channel]))]
+                 stats-atom (server-shared/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :broadcast-channel]
+                                                             {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
              (if-not (fn? bc-factory)
                (clj->js {"ok" false "error" "broadcast-channel-unavailable"})
                (let [bc (bc-factory mcp-bridge/mcp-bridge-channel)

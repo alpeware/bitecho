@@ -2225,6 +2225,7 @@
                                       (close-transport-effect (:transport event) (:channel event) "stale-closed-dial-handle"))
                         diag {:type :diagnose
                               :kind :ignored-stale
+                              :counted? true
                               :peer-id peer-pk
                               :event-gen (:generation event)
                               :reason "dial-conn-already-closed"}
