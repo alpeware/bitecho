@@ -12,6 +12,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
+            [bitecho.config.flags :as flags]
             #?(:cljs [bitecho.core.mesh :as core-mesh])
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
@@ -4149,3 +4150,150 @@
                    (dissoc :live-mldsa65)
                    (update-in [:light-state :diagnostics :live-mldsa65-principal-divergence] (fnil inc 0))
                    (assoc-in [:light-state :last-live-mldsa65-error] (name (:error chk))))}))))
+
+;; =============================================================================
+;; Wave 30C: Browser Envelope v2 Outbound Wiring Helpers (W1-W5, Default-OFF)
+;; =============================================================================
+
+(def ^:private default-browser-env2-policy
+  {:ok? true
+   :envelope-v2-read? true
+   :envelope-v2-emit? false
+   :envelope-v2-pin-enforce? false
+   :envelope-v2-pin-persist? false
+   :envelope-v2-unpin-epoch nil})
+
+(defn resolve-browser-env2-policy
+  "Resolves effective browser Envelope v2 policy uniting explicit local/CLI flags
+   with an optional verified 2-of-3 `:config-pointer-env2-override` (`:domains :envelope-v2`).
+   Strictly default-OFF (`:envelope-v2-emit? false`); explicit local `:envelope-v2-emit? false`
+   always wins for instant rollback. Invalid overrides fail closed to emit=false."
+  [node]
+  (let [light-st (when (map? node) (:light-state node))
+        explicit-keys (set (or (:explicit-env2-keys node)
+                               (:explicit-env2-keys light-st)))
+        cli-flags (cond-> {}
+                    (contains? light-st :envelope-v2-read?)
+                    (assoc :envelope-v2-read? (boolean (:envelope-v2-read? light-st)))
+                    (contains? light-st :envelope-v2-emit?)
+                    (assoc :envelope-v2-emit? (boolean (:envelope-v2-emit? light-st)))
+                    (contains? light-st :envelope-v2-pin-enforce?)
+                    (assoc :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? light-st)))
+                    (contains? light-st :envelope-v2-pin-persist?)
+                    (assoc :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? light-st)))
+                    (contains? light-st :envelope-v2-unpin-epoch)
+                    (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch light-st)))
+        ptr-ovr (or (when (map? node) (:config-pointer-env2-override node))
+                    (when (map? light-st) (:config-pointer-env2-override light-st)))
+        resolved (flags/resolve-effective-envelope-v2-policy
+                  cli-flags
+                  {:explicit-cli-keys explicit-keys
+                   :config-pointer-override ptr-ovr})]
+    (if (true? (:ok? resolved))
+      resolved
+      (assoc default-browser-env2-policy :policy-error (or (:error resolved) :invalid-env2-policy)))))
+
+(defn build-browser-mldsa65-signer
+  "Returns canonical unlocked ML-DSA-65 signer map (aligned with Vector seq 1786):
+   `{:signer-alg :mldsa65 :signer-pk <bytes> :signer-sk <bytes> :principal-id <str>}`
+   when `:live-mldsa65` is present and passes principal-binding verification.
+   Gracefully returns `nil` for legacy Ed25519-only/passkey identities (L1)."
+  [node]
+  (when-let [live (when (map? node) (:live-mldsa65 node))]
+    (let [exp-pid (get-in node [:light-state :principal-id])
+          ed-pk (or (get-in node [:light-state :pubkey])
+                    (when-let [pk (get-in node [:keypair :public-key])]
+                      (str/lower-case (basalt/bytes->hex pk))))
+          chk (verify-live-mldsa65-principal-binding exp-pid live ed-pk)
+          pk-bytes (or (:mldsa65-pubkey-bytes live)
+                       (:public-key live)
+                       (when-let [hex (:mldsa65-pk-hex live)]
+                         (try (basalt/hex->bytes hex)
+                              (catch #?(:clj Throwable :cljs :default) _ nil))))
+          sk-bytes (or (:mldsa65-privkey-bytes live)
+                       (:private-key live))]
+      (when (and (:ok? chk) pk-bytes sk-bytes)
+        {:signer-alg :mldsa65
+         :signer-pk pk-bytes
+         :signer-sk sk-bytes
+         :principal-id (or (:principal-id chk) (:principal-id live) exp-pid)}))))
+
+(defn build-browser-env2-opts
+  "Builds canonical Envelope v2 wrap opts for browser outbound paths.
+   When effective `:envelope-v2-emit?` is `false` (default), returns `{:envelope-v2-emit? false}`."
+  ([node] (build-browser-env2-opts node nil))
+  ([node extra-opts]
+   (let [policy (resolve-browser-env2-policy node)]
+     (if-not (true? (:envelope-v2-emit? policy))
+       {:envelope-v2-emit? false}
+       (cond-> {:envelope-v2-emit? true
+                :mldsa65-signer (build-browser-mldsa65-signer node)}
+         (map? (:env2-state node)) (assoc :env2-state (:env2-state node))
+         (some? (:peer-id extra-opts)) (assoc :peer-id (:peer-id extra-opts))
+         (contains? extra-opts :peer-supports-v2?) (assoc :peer-supports-v2? (:peer-supports-v2? extra-opts))
+         (some? (:net-uri extra-opts)) (assoc :net-uri (:net-uri extra-opts))
+         (some? (:epoch extra-opts)) (assoc :epoch (:epoch extra-opts)))))))
+
+(defn bump-browser-env2-counter
+  "Increments a counted Envelope v2 diagnostic counter in `[:light-state :diagnostics]`."
+  [node counter-k]
+  (update-in node [:light-state :diagnostics counter-k] (fnil inc 0)))
+
+(defn build-browser-env2-counters
+  "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (matching Vector seq 1786)."
+  [light-st]
+  (let [diag (or (:diagnostics light-st) {})]
+    {"env2_tx_count" (long (or (:env2-tx-count diag) 0))
+     "env2_rx_count" (long (or (:env2-rx-count diag) 0))
+     "env2_fallback_v1_count" (long (or (:env2-fallback-v1-count diag) 0))
+     "env2_rejected_count" (long (or (:env2-rejected-count diag) 0))
+     "env2_forbidden_wire_backref" (long (or (:env2-forbidden-wire-backref diag) 0))
+     "env2_sign_failed" (long (or (:env2-sign-failed diag) 0))
+     "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded diag) 0))}))
+
+(defn upgrade-browser-outbound-envelope
+  "Pure Wave 30C outbound Envelope v2 upgrade helper (fixes Vector seq 1788 M1).
+   Checks `:agent-pubkey` (canonical `core-mesh/wrap-agent-event-v1` field) with `:pubkey` fallback.
+   Returns `{:envelope eff-env :counter-k (:env2-tx-count|:env2-fallback-v1-count|nil)}`.
+   Zero-cost no-op when effective `:envelope-v2-emit?` is `false`."
+  [node env extra-opts wrap-fn]
+  (let [wrap-opts (build-browser-env2-opts node extra-opts)
+        emit-v2? (true? (:envelope-v2-emit? wrap-opts))
+        env-pk (when (map? env) (or (:agent-pubkey env) (:pubkey env)))]
+    (cond
+      (not emit-v2?)
+      {:envelope env :counter-k nil}
+
+      (and (map? env) (= 2 (or (:v env) (:wire-version env))))
+      {:envelope env :counter-k :env2-tx-count}
+
+      (and (map? env)
+           (map? (:event env))
+           (string? env-pk)
+           (some? (:private-key (:keypair node)))
+           (fn? wrap-fn))
+      (let [wrapped (wrap-fn (:event env) env-pk (:private-key (:keypair node)) (:dac env) wrap-opts)]
+        {:envelope (:envelope wrapped)
+         :counter-k (if (= :v2 (:wire-version wrapped))
+                      :env2-tx-count
+                      :env2-fallback-v1-count)})
+
+      :else
+      {:envelope env
+       :counter-k (when (map? env) :env2-fallback-v1-count)})))
+
+(defn classify-inbound-env2-event
+  "Classifies an inbound envelope/result for W5 RX/rejection counting (`:v2`, `:rejected`, or `nil`)."
+  [env]
+  (when (map? env)
+    (let [v (or (:v env) (:wire-version env) (:envelope-version env))
+          err (:error env)]
+      (cond
+        (or (true? (:env2-rejected? env))
+            (and (keyword? err) (str/starts-with? (name err) "env2-")))
+        :rejected
+
+        (= 2 v)
+        :v2
+
+        :else nil))))

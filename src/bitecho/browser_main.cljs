@@ -1661,6 +1661,8 @@
                       {:mesh-open-peers (count connected-nodes)
                        :relay-fallback-active? relay-fallback-active?
                        :connection-error eff-last-err})
+           env2-policy (browser/resolve-browser-env2-policy node)
+           env2-counters (browser/build-browser-env2-counters light-st)
            sec-flags-echo (flags/build-security-flags-echo
                            {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
                             :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
@@ -1672,12 +1674,10 @@
                             :keystore-security-tier (detect-browser-keystore-tier node)
                             :principal-id (:principal-id light-st)
                             :sig-alg (:sig-alg light-st)
-                            :envelope-v2-read? (if (contains? light-st :envelope-v2-read?)
-                                                 (boolean (:envelope-v2-read? light-st))
-                                                 true)
-                            :envelope-v2-emit? (boolean (:envelope-v2-emit? light-st false))
-                            :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? light-st false))
-                            :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? light-st false))})
+                            :envelope-v2-read? (boolean (:envelope-v2-read? env2-policy true))
+                            :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-policy false))
+                            :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-policy false))
+                            :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-policy false))})
            st-for-render (assoc (or light-st {})
                                 :pubkey pubkey-hex
                                 :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
@@ -1710,6 +1710,7 @@
            merged-diags (merge
                          core-diags
                          canon-diags
+                         env2-counters
                          {"lastError" eff-last-err
                           "ignoredStale" eff-stale
                           "unsupportedFormatDropped" eff-unsup
@@ -1742,6 +1743,7 @@
                                                             (:principal-id light-st)
                                                             live
                                                             pubkey-hex))))
+                           "envelope_v2" env2-counters
                            "hardwareLocked" (browser-hardware-locked? node)
                            "transport" tr-str
                            "visibilityState" (or (:visibility-state mesh-summary) (:visibility-state conn) "visible")
@@ -1802,6 +1804,21 @@
           (notify-ui-listeners!))
         effs))))
 
+(defn- encode-browser-wire-envelope!
+  "Single-authority browser outbound Envelope v2/v1 wire encoder (Wave 30C, W1-W5).
+   When `:envelope-v2-emit?` is false (default), encodes directly as `:v1` with zero overhead
+   and `env2_tx_count = 0`. When enabled, upgrades eligible `:v1` envelopes via
+   `core-mesh/wrap-agent-event-detailed` using unlocked `:mldsa65-signer` and peer v2 capability,
+   gracefully degrading to `:v1` on legacy Ed25519-only/passkey identities (L1) or v1-only peers."
+  ([node-atom env] (encode-browser-wire-envelope! node-atom env nil))
+  ([node-atom env peer-id]
+   (let [node (when node-atom @node-atom)
+         res (browser/upgrade-browser-outbound-envelope
+              node env (when peer-id {:peer-id peer-id}) core-mesh/wrap-agent-event-detailed)]
+     (when (and node-atom (:counter-k res))
+       (swap! node-atom browser/bump-browser-env2-counter (:counter-k res)))
+     (core-mesh/encode-agent-envelope-wire (:envelope res)))))
+
 (defn- send-to-all-channels!
   "Sends wire envelope to all healthy open validator DataChannels or falls back to HTTPS relay.
    For `:p2p-broadcast?` envelopes (BIP-020 Catch 2), ALSO unconditionally fans out to HTTPS
@@ -1815,7 +1832,7 @@
         dual-relay? (boolean (and (:p2p-broadcast? env)
                                   (string? relay-url)
                                   (not (str/blank? relay-url))))
-        wire-bytes (core-mesh/encode-agent-envelope-wire env)
+        wire-bytes (encode-browser-wire-envelope! node-atom env nil)
         open-dcs (filter (fn [[nid dc]]
                            (let [pid (if (or (keyword? nid) (symbol? nid)) (name nid) (str nid))
                                  p-phase (get-in mesh-peers [pid :phase])]
@@ -1891,7 +1908,7 @@
       (:p2p-broadcast? env)
       (let [open-chans (into [] (keep (fn [e] (when-let [dc (:channel e)] (when (= (.-readyState dc) "open") dc)))
                                       (vals (or (:p2p-channels @node-atom) {}))))
-            wire-bytes (core-mesh/encode-agent-envelope-wire env)
+            wire-bytes (encode-browser-wire-envelope! node-atom env nil)
             p2p-sent (reduce (fn [acc dc]
                                (try (.send dc wire-bytes) (inc acc)
                                     (catch :default err
@@ -1912,7 +1929,7 @@
             entry (get-in @node-atom [:p2p-channels peer-pk])
             dc (:channel entry)]
         (if (and dc (= (.-readyState dc) "open"))
-          (let [wire-bytes (core-mesh/encode-agent-envelope-wire env)
+          (let [wire-bytes (encode-browser-wire-envelope! node-atom env peer-pk)
                 p2p-ok? (try (.send dc wire-bytes) true
                              (catch :default err
                                (record-p2p-send-failed! (str "p2p-direct-send-failed:" err) peer-pk)
@@ -2099,7 +2116,7 @@
                             (let [local-pub (get-in @node-atom [:light-state :pubkey])
                                   local-priv (get-in @node-atom [:keypair :private-key])
                                   bind-env (build-p2p-link-bind-envelope local-pub local-priv sid)
-                                  wire-bytes (core-mesh/encode-agent-envelope-wire bind-env)]
+                                  wire-bytes (encode-browser-wire-envelope! node-atom bind-env peer-pk)]
                               (try (.send channel wire-bytes) (catch :default _ nil)))
                             (apply-p2p-liveness-event! node-atom {:type :p2p-open
                                                                   :peer-pk peer-pk
@@ -2211,7 +2228,7 @@
                     (long (or timeout-ms 4000)))]
            (swap! browser-runtime-atom assoc-in [:pending-wire-rpcs :pending req-id] {:resolve resolve :timer tid :peer-id peer-id})
            (try
-             (.send dc (core-mesh/encode-agent-envelope-wire signed-env))
+             (.send dc (encode-browser-wire-envelope! node-atom signed-env peer-id))
              (catch :default e
                (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                (try (js/clearTimeout tid) (catch :default _ nil))
@@ -2380,6 +2397,9 @@
    and replies over the WebRTC mesh DataChannel."
   [node-atom env]
   (when (and node-atom env)
+    (when-let [env2-kind (browser/classify-inbound-env2-event env)]
+      (swap! node-atom browser/bump-browser-env2-counter
+             (if (= :v2 env2-kind) :env2-rx-count :env2-rejected-count)))
     (cond
       (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
       (resolve-wire-rpc! node-atom env)
@@ -2547,7 +2567,7 @@
       (when (and pubkey privkey)
         (let [nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))
               q-env (hub-sync/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
-          (try (.send dc (core-mesh/encode-agent-envelope-wire q-env)) (catch :default _ nil)))))))
+          (try (.send dc (encode-browser-wire-envelope! node-atom q-env nil)) (catch :default _ nil)))))))
 
 (defn- default-relay-origin
   []
@@ -2672,7 +2692,7 @@
                                                privkey)]
       (swap! node-atom assoc :light-state (:state reg-res))
       (doseq [env (:net-envelopes reg-res)]
-        (try (.send dc (core-mesh/encode-agent-envelope-wire env)) (catch :default _ nil)))))
+        (try (.send dc (encode-browser-wire-envelope! node-atom env nid)) (catch :default _ nil)))))
   ;; Fast-path 4-of-6 HTTPS/wire chain-state quorum sync (BIP-007 / FOLLOWUP-BROWSER-WEBRTC-RPC-TIMEOUT-FALLBACK):
   ;; Trigger on infra aggregator open (ns1..ns3) rather than standalone validator node1 so wire :chain-state
   ;; hits a peer hosting snapshot aggregation (while send-chain-state-query! below still queries every peer).
