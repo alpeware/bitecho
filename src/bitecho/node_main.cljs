@@ -12,7 +12,6 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.p2p-ring :as p2p-ring]
-            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
@@ -27,12 +26,10 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
-            [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.hub.sync :as hub-sync]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
@@ -2066,239 +2063,23 @@
 
 (defn hydrate-artifact-get-async!
   "P0 Pointer-Layer Read-Through + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b (Node.js):
-   For `artifact-get`, checks local hot/disk cache first. On local miss with `relay-url`:
-   1. When signing credentials are present in `opts`, prefers signed `:pointer-get` and
-      `:blob-get-chunk` storage RPCs (wire-first with `/relay/v1/send` fallback).
-   2. Falls back to legacy HTTP `GET <base>/artifact/v1/{pointer,blob}` during the shadow
-      soak window. Always verifies pointer signatures and `data/compute-cid == cid` fail-closed."
+   Delegates to `ln-shared/hydrate-artifact-get!`."
   [state-file state-atom cmd-map relay-url opts cb]
-  (let [base (when (and (string? relay-url) (not (str/blank? relay-url)))
-               (or (relay/normalize-relay-base-url relay-url)
-                   (str/replace (str/trim relay-url) #"/+$" "")))
-        state-dir (when (and state-file (not (str/blank? (str state-file))))
-                    (.dirname node-path (str state-file)))
-        rpc-pk (or (:pubkey-hex opts) (:pubkey opts))
-        rpc-sk (:privkey-bytes opts)
-        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
-        sync-plan (hub-storage/plan-artifact-get-pointer-sync @state-atom cmd-map (boolean base))
-        local-only? (boolean (or (true? (get cmd-map "local_only"))
-                                 (true? (get cmd-map "local-only"))
-                                 (true? (:local-only cmd-map))
-                                 (true? (:local-only? cmd-map))))
-        raw-cid (or (get cmd-map "cid") (:cid cmd-map))
-        explicit-cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
-                       (str/lower-case (str/trim raw-cid)))
-        req-path (or (get cmd-map "path") (:path cmd-map))
-        norm-path (when (and (string? req-path) (not (str/blank? (str req-path))))
-                    (str/replace (str/trim (str req-path)) #"^/+" ""))
-        req-sub (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
-                    (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)
-        cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
-                         (get-in @state-atom [:artifact-pointers [(str req-sub) norm-path] :pointer/target]))
-        local-cid (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map)
-        fallback-cid (or local-cid cached-ptr-cid)
-        hot-blob? (boolean (and fallback-cid
-                                (or (get-in @state-atom [:artifact-blobs fallback-cid])
-                                    (get-in @state-atom [:blobs fallback-cid]))))
-        fetch-blob!
-        (fn [target-cid sync-mark?]
-          (if-not (and target-cid (string? target-cid) (not (str/blank? target-cid)))
-            (cb @state-atom)
-            (let [done-cb (if sync-mark?
-                            (fn [st]
-                              (if (or (get-in st [:artifact-blobs target-cid])
-                                      (get-in st [:blobs target-cid]))
-                                (cb (vary-meta st assoc :bitecho/sync-completed? true))
-                                (cb st)))
-                            cb)
-                  sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
-                  fetch-remote-bytes!
-                  (fn [req-cid on-bytes]
-                    (let [legacy-get!
-                          (fn []
-                            (let [blob-path (str "/artifact/v1/blob/" req-cid)]
-                              (node-http-get-bytes-signed!
-                               state-atom
-                               (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
-                                                     (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
-                               nil 15000 nil
-                               (when has-rpc-creds?
-                                 {:pk rpc-pk :sk rpc-sk :method "GET" :path blob-path :subnet sub-for-auth})
-                               (fn [res]
-                                 (if (:ok? res)
-                                   (on-bytes {:ok? true :bytes (:bytes res)})
-                                   (on-bytes {:ok? false :error (or (:error res) :blob-fetch-failed)}))))))]
-                      (if has-rpc-creds?
-                        (ln-shared/storage-rpc-get-blob!
-                         state-atom
-                         {:cid req-cid
-                          :subnet sub-for-auth
-                          :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                          :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-                         {:pubkey-hex rpc-pk
-                          :privkey-bytes rpc-sk
-                          :relay-url base
-                          :relay-only? true
-                          :wire-available? false}
-                         {:send-http-rpc! node-http-rpc-sender!}
-                         (fn [rpc-res]
-                           (if (:ok? rpc-res)
-                             (on-bytes rpc-res)
-                             (legacy-get!))))
-                        (legacy-get!))))
-                  maybe-hydrate-manifest!
-                  (fn [st-with-blob raw-blob-bytes]
-                    (let [u8 (when raw-blob-bytes
-                               (try (crypto/compact-u8 raw-blob-bytes) (catch :default _ nil)))
-                          mval (when u8 (chunk-const/try-parse-chunk-manifest-bytes u8))]
-                      (if-not mval
-                        (done-cb st-with-blob)
-                        (let [total-sha (get-in mval [:manifest "total_sha256"])
-                              hot-a (or (get-in st-with-blob [:artifact-blobs total-sha])
-                                        (get-in st-with-blob [:blobs total-sha]))]
-                          (if hot-a
-                            (done-cb st-with-blob)
-                            (let [hyd-a (if state-file
-                                          (hydrate-cache-blob! state-file st-with-blob total-sha opts)
-                                          {:hit? false :state st-with-blob})]
-                              (if (:hit? hyd-a)
-                                (done-cb (cache/inject-hydrated-blob (:state hyd-a) total-sha (:bytes hyd-a)))
-                                (if-not base
-                                  (done-cb st-with-blob)
-                                  (ln-shared/storage-rpc-reassemble-chunk-manifest!
-                                   state-atom
-                                   mval
-                                   {:subnet sub-for-auth
-                                    :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                                    :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-                                   {:pubkey-hex rpc-pk
-                                    :privkey-bytes rpc-sk
-                                    :relay-url base
-                                    :relay-only? true
-                                    :wire-available? false}
-                                   {:fetch-chunk! fetch-remote-bytes!}
-                                   (fn [rres]
-                                     (if-not (:ok? rres)
-                                       (done-cb st-with-blob)
-                                       (let [assembled (crypto/compact-u8 (:bytes rres))]
-                                         (when state-dir
-                                           (try (write-cache-blob! state-dir total-sha assembled) (catch :default _ nil)))
-                                         (done-cb (cache/inject-hydrated-blob st-with-blob total-sha assembled))))))))))))))
-                  commit-blob! (fn [raw-bytes]
-                                 (let [u8 (when raw-bytes
-                                            (try (crypto/compact-u8 raw-bytes) (catch :default _ nil)))
-                                       actual-cid (when u8
-                                                    (try (data/compute-cid u8) (catch :default _ nil)))
-                                       norm-target (str/lower-case (str/trim target-cid))]
-                                   (if (not (and u8 actual-cid (= actual-cid norm-target)))
-                                     (do
-                                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                                       (cb @state-atom))
-                                     (do
-                                       (when state-dir
-                                         (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
-                                       (maybe-hydrate-manifest!
-                                        (cache/inject-hydrated-blob @state-atom target-cid u8)
-                                        u8)))))
-                  hot (when sync-mark?
-                        (or (get-in @state-atom [:artifact-blobs target-cid])
-                            (get-in @state-atom [:blobs target-cid])))]
-              (if hot
-                (maybe-hydrate-manifest!
-                 (cache/inject-hydrated-blob @state-atom target-cid hot)
-                 (if (map? hot) (:blob/bytes hot) hot))
-                (let [hyd (if state-file
-                            (hydrate-cache-blob! state-file @state-atom target-cid opts)
-                            {:hit? false :state @state-atom})]
-                  (if (:hit? hyd)
-                    (maybe-hydrate-manifest!
-                     (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd))
-                     (:bytes hyd))
-                    (if (or (not base) local-only?)
-                      (cb (:state hyd))
-                      (fetch-remote-bytes!
-                       target-cid
-                       (fn [res]
-                         (if (:ok? res)
-                           (commit-blob! (:bytes res))
-                           (cb @state-atom)))))))))))]
-    (cond
-      (and explicit-cid norm-path)
-      (cb @state-atom)
-
-      explicit-cid
-      (if-let [hot (or (get-in @state-atom [:artifact-blobs explicit-cid])
-                       (get-in @state-atom [:blobs explicit-cid]))]
-        (cb (cache/inject-hydrated-blob @state-atom explicit-cid hot))
-        (fetch-blob! explicit-cid false))
-
-      (not (:sync-pointer? sync-plan))
-      (if fallback-cid
-        (if hot-blob? (cb @state-atom) (fetch-blob! fallback-cid false))
-        (cb @state-atom))
-
-      :else
-      (let [on-sync-failed!
-            (fn []
-              (if (and (not (:fail-closed? sync-plan)) fallback-cid)
-                (do
-                  (swap! state-atom update-in [:diagnostics :artifact-get-pointer-sync-fallback] (fnil inc 0))
-                  (fetch-blob! fallback-cid true))
-                (if fallback-cid
-                  (if hot-blob? (cb @state-atom) (fetch-blob! fallback-cid false))
-                  (cb @state-atom))))
-            apply-remote-pointer!
-            (fn [raw-ptr on-invalid]
-              (let [hb (volatile! nil)
-                    _ (swap! state-atom
-                             (fn [st]
-                               (let [h (hub-storage/hydrate-fetched-artifact-pointer st req-sub norm-path raw-ptr)]
-                                 (vreset! hb h)
-                                 (:state h))))
-                    hyd @hb]
-                (cond
-                  (:ok? hyd)
-                  (fetch-blob! (:cid hyd) true)
-
-                  (= :stale-remote-pointer (:error hyd))
-                  (fetch-blob! fallback-cid true)
-
-                  :else
-                  (on-invalid))))
-            legacy-ptr-get!
-            (fn []
-              (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))
-                             "&path=" (js/encodeURIComponent norm-path))]
-                (node-http-get-string-signed!
-                 state-atom url 10000
-                 (when has-rpc-creds?
-                   {:pk rpc-pk :sk rpc-sk :method "GET" :path "/artifact/v1/pointer" :subnet (str req-sub)})
-                 (fn [body]
-                   (if-not (and (string? body) (not (str/blank? body)))
-                     (on-sync-failed!)
-                     (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
-                                      (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                           raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))]
-                       (apply-remote-pointer! raw-ptr on-sync-failed!)))))))]
-        (if has-rpc-creds?
-          (ln-shared/storage-rpc-pointer-get!
-           state-atom
-           {:subnet (str req-sub)
-            :path norm-path
-            :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-            :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-           {:pubkey-hex rpc-pk
-            :privkey-bytes rpc-sk
-            :relay-url base
-            :relay-only? true
-            :wire-available? false}
-           {:send-http-rpc! node-http-rpc-sender!}
-           (fn [rpc-res]
-             (if-not (:ok? rpc-res)
-               (legacy-ptr-get!)
-               (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))]
-                 (apply-remote-pointer! raw-ptr legacy-ptr-get!)))))
-          (legacy-ptr-get!))))))
+  (ln-shared/hydrate-artifact-get!
+   state-file state-atom cmd-map relay-url opts
+   {:state-dir (when (and state-file (not (str/blank? (str state-file))))
+                 (.dirname node-path (str state-file)))
+    :url-encode js/encodeURIComponent
+    :compact-bytes crypto/compact-u8
+    :parse-json #(js->clj (js/JSON.parse %))
+    :hydrate-cache-blob! hydrate-cache-blob!
+    :write-cache-blob! write-cache-blob!
+    :send-http-rpc! node-http-rpc-sender!
+    :legacy-get-blob-bytes! (fn [url auth-ctx done]
+                              (node-http-get-bytes-signed! state-atom url nil 15000 nil auth-ctx done))
+    :legacy-get-pointer-str! (fn [url auth-ctx done]
+                               (node-http-get-string-signed! state-atom url 10000 auth-ctx done))}
+   cb))
 
 (defn hydrate-pointer-readthrough-async!
   "D2 / BIP-037 Wave 4 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss
@@ -2341,132 +2122,36 @@
    cb))
 
 (defn handle-node-faucet-claim!
-  "BIP-038 onboarding DX (Node.js): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->
-   sign canonical v2 Fressian holder PoP -> `POST /faucet/v1/spend-dac`) and commits the outcome
-   through pure `hub-sync/commit-faucet-claim-outcome`."
+  "BIP-038 onboarding DX (Node.js): Delegates to `ln-shared/handle-faucet-claim!`."
   [cmd-map state-atom identity on-done]
-  (let [prep (hub-sync/prepare-faucet-claim @state-atom cmd-map)]
-    (if-not (:ok? prep)
-      (do
-        (reset! state-atom (:state prep))
-        (on-done (dissoc prep :ok?)))
-      (let [commit-and-done! (fn [outcome]
-                               (let [committed (hub-sync/commit-faucet-claim-outcome @state-atom prep outcome)]
-                                 (when (:state committed) (reset! state-atom (:state committed)))
-                                 (on-done committed)))
-            ch-body (.stringify js/JSON (clj->js {"network_uri" (:network-uri prep)}))]
-        (http-post-bytes-detailed!
-         (:challenge-url prep)
-         ch-body
-         {"Content-Type" "application/json"}
-         15000
-         (fn [ch-resp]
-           (let [ch-status (:status ch-resp)
-                 ch-parsed (when (string? (:body ch-resp))
-                             (try (parse-json-safe (:body ch-resp)) (catch :default _ nil)))
-                 nonce (when (and ch-status (<= 200 ch-status 299))
-                         (faucet/extract-challenge-nonce ch-parsed))]
-             (if-not nonce
-               (commit-and-done!
-                {:ok? false
-                 :stage :challenge
-                 :status ch-status
-                 :parsed ch-parsed
-                 :error (or (when (map? ch-parsed) (get ch-parsed "error"))
-                            (:error ch-resp)
-                            "faucet-challenge-failed")})
-               (let [req-res (faucet/build-spend-dac-claim-request
-                              {:holder-privkey (:privkey-bytes identity)
-                               :holder-pubkey (:holder-pubkey prep)
-                               :network-uri (:network-uri prep)
-                               :nonce nonce
-                               :invite-code (:invite-code prep)})]
-                 (if-not (:ok? req-res)
-                   (commit-and-done!
-                    {:ok? false
-                     :stage :sign-pop
-                     :error (name (or (:error req-res) :faucet-pop-sign-failed))})
-                   (let [sd-body (.stringify js/JSON (clj->js (:body req-res)))]
-                     (http-post-bytes-detailed!
-                      (:spend-dac-url prep)
-                      sd-body
-                      {"Content-Type" "application/json"}
-                      15000
-                      (fn [sd-resp]
-                        (let [sd-status (:status sd-resp)
-                              sd-parsed (when (string? (:body sd-resp))
-                                          (try (parse-json-safe (:body sd-resp)) (catch :default _ nil)))]
-                          (if (and sd-status (<= 200 sd-status 299)
-                                   (map? sd-parsed)
-                                   (true? (get sd-parsed "ok")))
-                            (commit-and-done! {:ok? true :status sd-status :parsed sd-parsed})
-                            (commit-and-done!
-                             {:ok? false
-                              :stage :spend-dac
-                              :status sd-status
-                              :parsed sd-parsed
-                              :error (or (when (map? sd-parsed) (get sd-parsed "error"))
-                                         (:error sd-resp)
-                                         "faucet-spend-dac-failed")}))))))))))))))))
+  (ln-shared/handle-faucet-claim!
+   cmd-map state-atom identity
+   {:post-json! (fn [url body-map done]
+                  (http-post-bytes-detailed! url (.stringify js/JSON (clj->js body-map))
+                                             {"Content-Type" "application/json"} 15000 done))
+    :parse-json parse-json-safe}
+   on-done))
 
 (defn post-directory-register-async!
-  "BIP-037 Wave 3 F4 (Node.js): Executes `:http/post-directory` effect against the full-node
-   authority-signing endpoint `POST /directory/v1/<domain>/<nickname>` (Axiom M1: never weakens
-   `verify-directory-descriptor`). Invokes `(cb outcome-map)`."
+  "BIP-037 Wave 3 F4 (Node.js): Delegates to `ln-shared/post-directory-register!`."
   [eff relay-url cb]
-  (let [base (relay/normalize-relay-base-url relay-url)
-        path (or (:path eff) (str "/directory/v1/" (:domain eff) "/" (:nickname eff)))
-        pop-map (:pop eff)]
-    (if-not (and base pop-map)
-      (cb {:ok? false :error "missing-relay-url-or-pop"})
-      (let [url (str base path)
-            body (.stringify js/JSON (clj->js {"pop" pop-map}))]
-        (http-post-bytes-detailed!
-         url body
-         {"Content-Type" "application/json"}
-         15000
-         (fn [resp]
-           (let [status (:status resp)
-                 parsed (when (string? (:body resp))
-                          (try (parse-json-safe (:body resp)) (catch :default _ nil)))]
-             (if (and status (<= 200 status 299))
-               (cb {:ok? true
-                    :status status
-                    :descriptor (when (map? parsed) (or (get parsed "descriptor") (:descriptor parsed)))})
-               (cb {:ok? false
-                    :status status
-                    :error (or (when (map? parsed) (get parsed "error")) "directory-register-failed")
-                    :body (:body resp)})))))))))
+  (ln-shared/post-directory-register!
+   eff relay-url
+   {:post-json! (fn [url body-map done]
+                  (http-post-bytes-detailed! url (.stringify js/JSON (clj->js body-map))
+                                             {"Content-Type" "application/json"} 15000 done))
+    :parse-json parse-json-safe}
+   cb))
 
 (defn execute-planned-effects-async!
-  "BIP-037 Wave 2 #1/#2 (Node.js): Single mechanical effect runner over pure
-   `hub-ops/plan-command-effects`. Unconditionally forwards `:net/send-envelopes`
-   (when `send-envs-fn` is supplied), executes `:http/replicate-pointer` and
-   `:http/post-directory`, and commits outcomes via pure `commit-*-outcome` reducers."
+  "BIP-037 Wave 2 #1/#2 (Node.js): Delegates to `ln-shared/execute-planned-effects!`."
   [state-atom eff-domain-verb cmd-map res relay-url send-envs-fn done-cb]
-  (let [effects (hub-ops/plan-command-effects @state-atom eff-domain-verb cmd-map res)
-        net-eff (first (filter #(= :net/send-envelopes (:effect %)) effects))
-        rep-eff (first (filter #(= :http/replicate-pointer (:effect %)) effects))
-        dir-eff (first (filter #(= :http/post-directory (:effect %)) effects))]
-    (when (and send-envs-fn net-eff (seq (:envelopes net-eff)))
-      (send-envs-fn (:envelopes net-eff)))
-    (cond
-      rep-eff
-      (replicate-published-pointer-async!
-       state-atom eff-domain-verb res relay-url
-       (fn [outcome]
-         (done-cb (if (:skipped? outcome)
-                    res
-                    (hub-storage/commit-pointer-replication-outcome @state-atom res outcome)))))
-
-      dir-eff
-      (post-directory-register-async!
-       dir-eff relay-url
-       (fn [outcome]
-         (done-cb (hub-identity/commit-directory-register-outcome @state-atom res outcome))))
-
-      :else
-      (done-cb res))))
+  (ln-shared/execute-planned-effects!
+   state-atom eff-domain-verb cmd-map res relay-url
+   {:send-envs-fn send-envs-fn
+    :replicate-pointer! replicate-published-pointer-async!
+    :post-directory! post-directory-register-async!}
+   done-cb))
 
 (def migrate-legacy-state-file!
   "BIP-025 §2.4: Crash-safe, idempotent extract-before-compact migration of legacy bloated `state.fressian`,
@@ -2832,151 +2517,71 @@
           provider (:key-provider identity)
           sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) "bitecho.org/infra"))
           slot (or (get cmd-map "slot") (:slot cmd-map) (:slot opts) backup/default-backup-slot)
-          next-seq (inc (long (or (:backup-seq st) 0)))
-          packed (pack-node-encrypted-backup {:key-provider provider
-                                              :state st
-                                              :subnet-id sub-id
-                                              :slot slot
-                                              :seq next-seq
-                                              :now-ms (.now js/Date)})]
-      (if-not (:ok? packed)
-        (let [err (errors/canonical-error (:error packed) {:stage "backup-pack"})
-              st' (errors/record-error-diagnostic st err)]
-          (reset! state-atom st')
-          (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
-        (let [base-url (node-artifact-base-url (or (get cmd-map "relay_url") (get cmd-map "relay-url")
-                                                   (:relay-url cmd-map) relay-url (:relay-url opts)))
-              own-pk (kp/public-key provider)
-              rpc-sk (:privkey-bytes identity)
-              blob (:blob packed)
-              ptr (:pointer packed)
-              raw-bytes (:blob/bytes blob)
-              can-rpc? (and (string? base-url)
-                            (string? own-pk)
-                            (not (str/blank? own-pk))
-                            (some? rpc-sk)
-                            (some? raw-bytes))
-              finish-ok! (fn [transport]
-                           (let [st' (assoc @state-atom
-                                            :backup-seq next-seq
-                                            :backup-last-cid (:cid packed)
-                                            :backup-path (:path packed))]
-                             (reset! state-atom st')
-                             (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                             (cb {:ok? true
-                                  :state st'
-                                  :response (cond-> {"ok" true
-                                                     "seq" next-seq
-                                                     "cid" (:cid packed)
-                                                     "path" (:path packed)
-                                                     "subnet_id" sub-id}
-                                              transport (assoc "transport" (name transport)))})))
-              legacy-backup!
-              (fn []
-                (let [blob-buf (.from js/Buffer raw-bytes)
-                      ep (node-synced-epoch state-atom)
-                      post-blob!
-                      (fn post-blob! [force-v1?]
+          art-relay (or (get cmd-map "relay_url") (get cmd-map "relay-url")
+                        (:relay-url cmd-map) relay-url (:relay-url opts))
+          base-url (node-artifact-base-url art-relay)
+          own-pk (kp/public-key provider)]
+      (ln-shared/publish-encrypted-backup!
+       {:key-provider provider :identity identity :state st :subnet-id sub-id :slot slot
+        :node-role :nodejs :now-ms (.now js/Date) :relay-url art-relay
+        :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+        :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
+        :send-http-rpc! node-http-rpc-sender!
+        :http-post-blob-fn
+        (fn [blob done]
+          (let [blob-buf (.from js/Buffer (:blob/bytes blob))
+                ep (node-synced-epoch state-atom)
+                post! (fn post! [force-v1?]
                         (let [auth-hdrs (core-infra/sign-http-blob-auth
                                          #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date)
                                          (cond-> {:epoch ep} force-v1? (assoc :force-v1? true)))]
                           (node-http-request!
-                           (str base-url "/artifact/v1/blob")
-                           "POST"
+                           (str base-url "/artifact/v1/blob") "POST"
                            (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
-                                   "X-Bitecho-Blob-Cid" (:blob/cid blob)
-                                   "X-Bitecho-Pubkey" own-pk
-                                   "Content-Length" (.-length blob-buf)}
-                                  auth-hdrs)
-                           blob-buf
-                           10000
+                                   "X-Bitecho-Blob-Cid" (:blob/cid blob) "X-Bitecho-Pubkey" own-pk
+                                   "Content-Length" (.-length blob-buf)} auth-hdrs)
+                           blob-buf 10000
                            (fn [b-res]
-                             (cond
-                               (and (not force-v1?) ep
-                                    (not (:ok? b-res))
-                                    (core-infra/should-fallback-http-auth-v1?
-                                     {:kind :blob :status (:status b-res) :body-str (bytes->utf8-safe (:body-buf b-res))}))
-                               (do
-                                 (record-node-http-auth-v1-fallback! state-atom :blob "/artifact/v1/blob")
-                                 (post-blob! true))
-
-                               (not (:ok? b-res))
-                               (let [err (errors/canonical-error :storage-publish-failed {:stage "blob" :status (:status b-res)})
-                                     st' (-> (errors/record-error-diagnostic @state-atom err)
-                                             (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
-                                 (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "blob-http-" (:status b-res))})
-                                 (reset! state-atom st')
-                                 (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                                 (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
-
-                               :else
-                               (let [ptr-json (.stringify js/JSON
-                                                          (clj->js {"subnet" (:pointer/subnet ptr)
-                                                                    "path" (:pointer/path ptr)
-                                                                    "authority" (:pointer/authority ptr)
-                                                                    "seq" (:pointer/seq ptr)
-                                                                    "leader_term" (:pointer/leader-term ptr)
-                                                                    "target" (:pointer/target ptr)
-                                                                    "proof" {"type" "self"}
-                                                                    "sig" (:pointer/sig ptr)}))
-                                     ptr-buf (.from js/Buffer ptr-json "utf8")]
-                                 (node-http-request!
-                                  (str base-url "/artifact/v1/pointer")
-                                  "POST"
-                                  {"Content-Type" "application/json; charset=utf-8"
-                                   "X-Bitecho-Pubkey" own-pk
-                                   "Content-Length" (.-length ptr-buf)}
-                                  ptr-buf
-                                  10000
-                                  (fn [p-res]
-                                    (if-not (:ok? p-res)
-                                      (let [err (errors/canonical-error :storage-publish-failed {:stage "pointer" :status (:status p-res)})
-                                            st' (-> (errors/record-error-diagnostic @state-atom err)
-                                                    (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
-                                        (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "pointer-http-" (:status p-res))})
-                                        (reset! state-atom st')
-                                        (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                                        (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
-                                      (finish-ok! nil))))))))))]
-                  (post-blob! false)))]
-          (if can-rpc?
-            (ln-shared/storage-rpc-put-artifact!
-             nil
-             {:blob blob
-              :pointer ptr
-              :subnet (or (:pointer/subnet ptr) sub-id)
-              :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-              :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-             {:pubkey-hex own-pk
-              :privkey-bytes rpc-sk
-              :relay-url base-url
-              :relay-only? true
-              :wire-available? false
-              :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
-             {:send-http-rpc! node-http-rpc-sender!}
-             (fn [rpc-res]
-               (cond
-                 (:ok? rpc-res)
-                 (finish-ok! (:transport rpc-res))
-
-                 (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                 (let [stage (or (:stage rpc-res) :storage-rpc)
-                       status (or (:status rpc-res) 402)
-                       eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
-                       err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
-                       st' (-> (errors/record-error-diagnostic @state-atom err)
-                               (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
-                   (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "rpc-" (name (or eff-rpc-err :failed)) "-" status)})
-                   (reset! state-atom st')
-                   (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                   (cb {:ok? false
-                        :state st'
-                        :response (cond-> (errors/canonical-error->wire err)
-                                    eff-rpc-err (assoc "rpc_error" (name eff-rpc-err)))}))
-
-                 :else
-                 (legacy-backup!))))
-            (legacy-backup!)))))
+                             (if (and (not force-v1?) ep (not (:ok? b-res))
+                                      (core-infra/should-fallback-http-auth-v1?
+                                       {:kind :blob :status (:status b-res) :body-str (bytes->utf8-safe (:body-buf b-res))}))
+                               (do (record-node-http-auth-v1-fallback! state-atom :blob "/artifact/v1/blob")
+                                   (post! true))
+                               (done b-res))))))]
+            (post! false)))
+        :http-post-pointer-fn
+        (fn [ptr done]
+          (let [ptr-buf (.from js/Buffer
+                               (.stringify js/JSON
+                                           (clj->js {"subnet" (:pointer/subnet ptr) "path" (:pointer/path ptr)
+                                                     "authority" (:pointer/authority ptr) "seq" (:pointer/seq ptr)
+                                                     "leader_term" (:pointer/leader-term ptr) "target" (:pointer/target ptr)
+                                                     "proof" {"type" "self"} "sig" (:pointer/sig ptr)}))
+                               "utf8")]
+            (node-http-request!
+             (str base-url "/artifact/v1/pointer") "POST"
+             {"Content-Type" "application/json; charset=utf-8" "X-Bitecho-Pubkey" own-pk
+              "Content-Length" (.-length ptr-buf)}
+             ptr-buf 10000 done)))}
+       (fn [res]
+         (let [st' (:state res)]
+           (reset! state-atom st')
+           (when (and state-file (or (:ok? res) (:stage res)))
+             (try (save-light-state-async! state-file st') (catch :default _ nil)))
+           (if (:ok? res)
+             (cb {:ok? true :state st'
+                  :response (cond-> {"ok" true "seq" (:seq res) "cid" (:cid res)
+                                     "path" (:path res) "subnet_id" sub-id}
+                              (:transport res) (assoc "transport" (name (:transport res))))})
+             (do
+               (when-let [stage (:stage res)]
+                 (emit-stderr-diagnose! {:reason :backup-publish-failed
+                                         :detail (if (:rpc-error res)
+                                                   (str "rpc-" (name (:rpc-error res)) "-" (:status res))
+                                                   (str (name stage) "-http-" (:status res)))}))
+               (cb {:ok? false :state st'
+                    :response (cond-> (errors/canonical-error->wire (:canonical-error res))
+                                (:rpc-error res) (assoc "rpc_error" (name (:rpc-error res))))})))))))
 
     "backup-restore"
     (let [st @state-atom
@@ -2986,62 +2591,46 @@
           sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) "bitecho.org/infra"))
           path (backup/backup-pointer-path own-pk slot)
           base-url (node-artifact-base-url (or (get cmd-map "relay_url") (get cmd-map "relay-url")
-                                               (:relay-url cmd-map) relay-url (:relay-url opts)))
-          list-url (str base-url "/artifact/v1/list?subnet=" (js/encodeURIComponent sub-id)
-                        "&prefix=" (js/encodeURIComponent path))]
-      (node-http-get-bytes-signed!
-       state-atom list-url nil 10000 nil
-       {:pk own-pk :sk provider :method "GET" :path "/artifact/v1/list" :subnet sub-id}
-       (fn [l-res]
-         (if-not (:ok? l-res)
-           (cb {:ok? false :state st :response {"ok" false "error" "backup-pointer-fetch-failed" "status" (:status l-res)}})
-           (let [parsed (try (parse-json-safe (bytes->utf8-safe (:bytes l-res))) (catch :default _ nil))
-                 ptrs (or (get parsed "pointers") [])
-                 matched (first (filter #(= (get % "path") path) ptrs))]
-             (if-not matched
-               (cb {:ok? false :state st :response {"ok" false "error" "backup-not-found" "path" path}})
-               (let [cid (get matched "cid")
-                     ptr-map {:pointer/subnet (or (get matched "subnet") sub-id)
-                              :pointer/path (get matched "path")
-                              :pointer/authority (get matched "authority")
-                              :pointer/seq (long (or (get matched "seq") 1))
-                              :pointer/leader-term (long (or (get matched "leader_term") 1))
-                              :pointer/target cid
-                              :pointer/proof {:proof/type :self}
-                              :pointer/sig (get matched "sig")}
-                     blob-path (str "/artifact/v1/blob/" cid)]
-                 (node-http-get-bytes-signed!
-                  state-atom (str base-url blob-path "?subnet=" (js/encodeURIComponent sub-id)) nil 10000 nil
-                  {:pk own-pk :sk provider :method "GET" :path blob-path :subnet sub-id}
-                  (fn [b-res]
-                    (if-not (:ok? b-res)
-                      (cb {:ok? false :state st :response {"ok" false "error" "backup-blob-fetch-failed" "status" (:status b-res)}})
-                      (let [blob-map {:blob/cid cid
-                                      :blob/media-type "application/x-bitecho-e2ee-fressian"
-                                      :blob/bytes (crypto/compact-u8 (:bytes b-res))}
-                            res (restore-node-encrypted-backup {:key-provider provider
-                                                                :local-state @state-atom
-                                                                :blob blob-map
-                                                                :pointer ptr-map
-                                                                :slot slot
-                                                                :min-expected-seq (or (get cmd-map "min_expected_seq") (:min-expected-seq cmd-map))
-                                                                :observed-hwm (or (get cmd-map "observed_hwm") (:observed-hwm cmd-map))})]
-                        (if-not (:ok? res)
-                          (cb {:ok? false :state @state-atom :response {"ok" false "error" (name (or (:error res) :backup-restore-failed))}})
-                          (let [st' (assoc (:state res) :keystore-security-tier (:keystore-security-tier identity))]
-                            (doseq [e (:effects res)]
-                              (when (= :diagnose (:effect e))
-                                (emit-stderr-diagnose! e)))
-                            (reset! state-atom st')
-                            (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                            (cb {:ok? true
-                                 :state st'
-                                 :response {"ok" true
-                                            "restored" true
-                                            "seq" (:seq res)
-                                            "cid" (:cid res)
-                                            "path" (:path res)
-                                            "summary" (:summary res)}}))))))))))))))
+                                               (:relay-url cmd-map) relay-url (:relay-url opts)))]
+      (ln-shared/fetch-backup-pointer-and-blob!
+       {:relay-base base-url :subnet-id sub-id :backup-path path :default-seq 1
+        :url-encode js/encodeURIComponent :compact-bytes crypto/compact-u8
+        :get-list! (fn [list-url done]
+                     (node-http-get-bytes-signed!
+                      state-atom list-url nil 10000 nil
+                      {:pk own-pk :sk provider :method "GET" :path "/artifact/v1/list" :subnet sub-id}
+                      (fn [l-res]
+                        (done (if (:ok? l-res)
+                                (assoc l-res :parsed (try (parse-json-safe (bytes->utf8-safe (:bytes l-res))) (catch :default _ nil)))
+                                l-res)))))
+        :get-blob! (fn [cid blob-url done]
+                     (node-http-get-bytes-signed!
+                      state-atom (str blob-url "?subnet=" (js/encodeURIComponent sub-id)) nil 10000 nil
+                      {:pk own-pk :sk provider :method "GET" :path (str "/artifact/v1/blob/" cid) :subnet sub-id}
+                      done))}
+       (fn [fetched]
+         (if-not (:ok? fetched)
+           (cb {:ok? false :state st
+                :response (case (:error fetched)
+                            :backup-not-found {"ok" false "error" "backup-not-found" "path" path}
+                            (if (= :blob (:stage fetched))
+                              {"ok" false "error" "backup-blob-fetch-failed" "status" (:status fetched)}
+                              {"ok" false "error" "backup-pointer-fetch-failed" "status" (:status fetched)}))})
+           (let [res (restore-node-encrypted-backup
+                      {:key-provider provider :local-state @state-atom
+                       :blob (:blob fetched) :pointer (:pointer fetched) :slot slot
+                       :min-expected-seq (or (get cmd-map "min_expected_seq") (:min-expected-seq cmd-map))
+                       :observed-hwm (or (get cmd-map "observed_hwm") (:observed-hwm cmd-map))})]
+             (if-not (:ok? res)
+               (cb {:ok? false :state @state-atom
+                    :response {"ok" false "error" (name (or (:error res) :backup-restore-failed))}})
+               (let [st' (assoc (:state res) :keystore-security-tier (:keystore-security-tier identity))]
+                 (doseq [e (:effects res)] (when (= :diagnose (:effect e)) (emit-stderr-diagnose! e)))
+                 (reset! state-atom st')
+                 (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                 (cb {:ok? true :state st'
+                      :response {"ok" true "restored" true "seq" (:seq res) "cid" (:cid res)
+                                 "path" (:path res) "summary" (:summary res)}}))))))))
 
     "identity-migrate"
     (let [{:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! (ln-shared/extract-cmd-passphrase-opts cmd-map opts))]
@@ -3136,23 +2725,9 @@
                                  :now-ms (or now-ms (.now js/Date))}))
 
 (defn restore-node-encrypted-backup
-  "Node.js Light encrypted backup restore backed by `bitecho.backup.core` (Row 6)."
-  [{:keys [key-provider local-state blob pointer slot min-expected-seq observed-hwm]}]
-  (let [unpacked (backup/unpack-encrypted-backup {:key-provider key-provider
-                                                  :blob blob
-                                                  :pointer pointer
-                                                  :slot slot
-                                                  :min-expected-seq min-expected-seq})]
-    (if-not (:ok? unpacked)
-      {:ok? false :error (:error unpacked) :state local-state :effects (:effects unpacked)}
-      (let [merged (backup/merge-restored-state local-state (:payload unpacked) observed-hwm)]
-        {:ok? true
-         :seq (:seq unpacked)
-         :cid (:cid unpacked)
-         :path (:path unpacked)
-         :summary (:summary merged)
-         :state (:state merged)
-         :effects (:effects merged)}))))
+  "Node.js Light encrypted backup restore via `ln-shared/restore-encrypted-backup` (Row 6)."
+  [opts]
+  (ln-shared/restore-encrypted-backup opts))
 
 ;; =============================================================================
 ;; 4. Single-Authority Shell Lifecycle State Machine (Rules 4 & 5)
@@ -4163,94 +3738,30 @@
                              :detail (name eff-rpc-err) :rpc_error (name eff-rpc-err)
                              :relay-url base-url :cid (or (get r "cid") (:cid r))}))
       :legacy-upload!
-      (fn [{:keys [base-url is-put? blob ptr blob-signer blob-pk raw-bytes]} on-done]
-        (let [parse-body (fn [b] (when (and (string? b) (not (str/blank? b)))
-                                   (try (js->clj (js/JSON.parse b)) (catch :default _ nil))))
-              post-ptr!
-              (fn []
-                (if ptr
-                  (let [ptr-body (pr-str ptr)
-                        ptr-attempt!
-                        (fn ptr-attempt! [attempt]
-                          (http-post-bytes-detailed!
-                           (str base-url "/artifact/v1/pointer") ptr-body {"Content-Type" "application/edn"} 15000
-                           (fn [{:keys [status body error]}]
-                             (let [eval-res (core-infra/evaluate-artifact-pointer-upload-response
-                                             {:status status :parsed-body (parse-body body) :transport-error error})]
-                               (cond
-                                 (:ok? eval-res) (on-done {:ok? true :endpoints [base-url]})
-                                 (and (:retryable? eval-res) (< attempt 2)) (js/setTimeout #(ptr-attempt! (inc attempt)) (* 250 (inc attempt)))
-                                 :else (on-done {:ok? false :error "artifact-pointer-upload-failed" :status (:status eval-res)
-                                                 :detail (or (:detail eval-res) (name (or (:error eval-res) :pointer-upload-failed)))
-                                                 :relay-url base-url :cid (or (get resp "cid") (:cid resp))}))))))]
-                    (ptr-attempt! 0))
-                  (on-done {:ok? true})))]
-          (if is-put?
-            (let [cid (:blob/cid blob)
-                  media-type (or (:blob/media-type blob) "application/octet-stream")]
-              (if-not (and (map? blob) (string? cid) (not (str/blank? cid)) (some? raw-bytes))
-                (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil :detail "missing-blob-payload"
-                          :relay-url base-url :cid (or cid (get resp "cid") (:cid resp))})
-                (let [upload-attempt!
-                      (fn upload-attempt! [attempt]
-                        (let [auth-hdrs (when (and blob-signer blob-pk cid)
-                                          (core-infra/sign-http-blob-auth blob-signer blob-pk cid (.now js/Date)))]
-                          (http-post-bytes-detailed!
-                           (str base-url "/artifact/v1/blob") raw-bytes
-                           (merge {"Content-Type" media-type "X-Bitecho-Blob-Cid" cid} auth-hdrs) 30000
-                           (fn [{:keys [status body error]}]
-                             (let [eval-res (core-infra/evaluate-artifact-blob-upload-response
-                                             {:status status :parsed-body (parse-body body)
-                                              :transport-error error :expected-cid cid})]
-                               (cond
-                                 (:ok? eval-res) (post-ptr!)
-                                 (and (:retryable? eval-res) (< attempt 2))
-                                 (js/setTimeout #(upload-attempt! (inc attempt))
-                                                (core-infra/compute-retry-after-delay-ms nil attempt))
-                                 :else (on-done {:ok? false :error "artifact-blob-upload-failed" :status (:status eval-res)
-                                                 :detail (or (:detail eval-res) (name (or (:error eval-res) :upload-failed)))
-                                                 :relay-url base-url :cid cid})))))))]
-                  (upload-attempt! 0))))
-            (post-ptr!))))}
+      (fn [ctx on-done]
+        (ln-shared/legacy-http-upload-artifact!
+         (assoc ctx
+                :resp-cid (or (get resp "cid") (:cid resp))
+                :max-retries 2
+                :parse-json #(js->clj (js/JSON.parse %))
+                :schedule! (fn [ms f] (js/setTimeout f ms))
+                :post-http! (fn [url body content-type timeout-ms extra-hdrs done]
+                              (http-post-bytes-detailed!
+                               url body (merge {"Content-Type" content-type} extra-hdrs) timeout-ms done)))
+         on-done))}
      (fn [res] (when cb (cb res))))))
 
 (defn- upload-blob-with-retry!
   ([base-url raw-buf content-type expected-cid max-retries on-done]
    (upload-blob-with-retry! base-url raw-buf content-type expected-cid max-retries nil nil on-done))
   ([base-url raw-buf content-type expected-cid max-retries signer owner-pk on-done]
-   (letfn [(attempt! [n]
-             (let [auth-hdrs (when (and signer owner-pk expected-cid)
-                               (core-infra/sign-http-blob-auth signer owner-pk expected-cid (.now js/Date)))]
-               (http-post-bytes-detailed!
-                (str base-url "/artifact/v1/blob")
-                raw-buf
-                (merge {"Content-Type" content-type}
-                       (when expected-cid {"X-Bitecho-Blob-Cid" expected-cid})
-                       auth-hdrs)
-                30000
-                (fn [{:keys [status body error]}]
-                  (let [parsed (when (and (string? body) (not (str/blank? body)))
-                                 (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                        got-cid (some-> (or (get parsed "cid") (:cid parsed)) str str/lower-case)
-                        ok? (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))
-                        retry-ms (when (and (map? parsed) (or (= 429 status) (= 503 status)))
-                                   (let [ra (get parsed "retry_after_ms")]
-                                     (when (number? ra) (str (js/Math.ceil (/ ra 1000))))))]
-                    (cond
-                      ok?
-                      (on-done {:ok? true :cid (or got-cid expected-cid)})
-
-                      (< n max-retries)
-                      (js/setTimeout #(attempt! (inc n))
-                                     (core-infra/compute-retry-after-delay-ms retry-ms n))
-
-                      :else
-                      (on-done {:ok? false
-                                :error (or error (when status (str "http-" status)) "blob-upload-failed")
-                                :status status
-                                :detail (when (and expected-cid got-cid (not= got-cid expected-cid))
-                                          (str "cid-mismatch:" got-cid "!=" expected-cid))})))))))]
-     (attempt! 0))))
+   (ln-shared/upload-blob-with-retry!
+    {:base-url base-url :raw-bytes raw-buf :content-type content-type
+     :expected-cid expected-cid :max-retries max-retries :signer signer :owner-pk owner-pk
+     :post-blob! (fn [url raw hdrs cb] (http-post-bytes-detailed! url raw hdrs 30000 cb))
+     :parse-json #(js->clj (js/JSON.parse %))
+     :schedule! (fn [ms f] (js/setTimeout f ms))}
+    on-done)))
 
 (defn run-bounded-workers!
   "BIP-048 §5.2: Runs `total-count` indexed async tasks with bounded concurrency `max-conc`.
@@ -4515,79 +4026,24 @@
              (try (.closeSync ^js node-fs fd) (catch :default _ nil)))))))))
 
 (defn fetch-remote-pointer-seq-async!
-  "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1 (Node.js): Fetches and cryptographically
-   verifies the remote pointer seq for `(sub-id, ptr-path)`.
-   1. Prefers authenticated Storage RPC `:pointer-get` when identity creds are available,
-      verifying signature + subnet + path fail-closed via `hub-storage/extract-verified-remote-pointer-seq`.
-   2. Distinguishes clean 404 / `:not-found` / `:pointer-not-found` (`{:ok? true :seq 0 :found? false}`)
-      from auth/payment/signature/transport errors (`{:ok? false :error-kw ...}`).
-   3. Falls back to authenticated `GET /artifact/v1/pointer?subnet=...&path=...` (with
-      `X-Bitecho-Read-Sig` headers) when Storage RPC is unavailable."
+  "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1 (Node.js): Delegates to `ln-shared/fetch-remote-pointer-seq!`."
   [state-atom identity rurl sub-id ptr-path cb]
-  (let [base (ln-shared/artifact-endpoint-base-url rurl)
-        clean-path (when (string? ptr-path)
-                     (str/replace (str/trim ptr-path) #"^/+" ""))
-        eff-sub (or (when (and (string? sub-id) (not (str/blank? sub-id)))
-                      (str/trim sub-id))
-                    config/default-network-uri)
-        rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
-        rpc-sk (:privkey-bytes identity)
-        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))]
-    (if-not (and base (string? clean-path) (not (str/blank? clean-path)))
-      (cb {:ok? false
-           :error-kw :vcs-pointer-seq-lookup-failed
-           :detail {:reason "invalid-endpoint-or-path" :path ptr-path}})
-      (let [legacy-http-get!
-            (fn []
-              (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent eff-sub)
-                             "&path=" (js/encodeURIComponent clean-path))]
-                (node-http-get-bytes-signed!
-                 state-atom url nil 5000 nil
-                 (when has-rpc-creds?
-                   {:pk rpc-pk :sk rpc-sk :method "GET" :path "/artifact/v1/pointer" :subnet eff-sub})
-                 (fn [res]
-                   (cond
-                     (= 404 (:status res))
-                     (cb {:ok? true :seq 0 :found? false})
-
-                     (not (and (:ok? res) (:bytes res)))
-                     (cb {:ok? false
-                          :error-kw :vcs-pointer-seq-lookup-failed
-                          :status (:status res)
-                          :detail {:reason "http-error" :error (or (:error res) "http-get-failed") :path clean-path}})
-
-                     :else
-                     (let [body (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8")
-                           parsed (or (try (edn/read-string body) (catch :default _ nil))
-                                      (parse-json-safe body))
-                           raw-ptr (when (map? parsed)
-                                     (or (:pointer parsed) (get parsed "pointer") parsed))
-                           v (hub-storage/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
-                       (if (:ok? v)
-                         (cb v)
-                         (cb {:ok? false
-                              :error-kw :vcs-pointer-seq-lookup-failed
-                              :error (:error v)
-                              :status (:status res)
-                              :detail {:reason "invalid-pointer-signature"
-                                       :verify-error (:error v)
-                                       :path clean-path}}))))))))]
-        (if has-rpc-creds?
-          (ln-shared/storage-rpc-pointer-get!
-           state-atom
-           {:subnet eff-sub
-            :path clean-path}
-           {:pubkey-hex rpc-pk
-            :privkey-bytes rpc-sk
-            :relay-url base
-            :relay-only? true
-            :wire-available? false}
-           {:send-http-rpc! node-http-rpc-sender!}
-           (fn [rpc-res]
-             (if-let [classified (ln-shared/classify-pointer-get-rpc-res rpc-res eff-sub clean-path)]
-               (cb classified)
-               (legacy-http-get!))))
-          (legacy-http-get!))))))
+  (ln-shared/fetch-remote-pointer-seq!
+   state-atom identity rurl sub-id ptr-path
+   {:send-http-rpc! node-http-rpc-sender!
+    :url-encode js/encodeURIComponent
+    :parse-json parse-json-safe
+    :http-get-pointer!
+    (fn [url {:keys [pk sk subnet]} done]
+      (node-http-get-bytes-signed!
+       state-atom url nil 5000 nil
+       (when (and pk sk) {:pk pk :sk sk :method "GET" :path "/artifact/v1/pointer" :subnet subnet})
+       (fn [res]
+         (done (if (and (:ok? res) (:bytes res))
+                 {:status (or (:status res) 200)
+                  :body (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8")}
+                 {:status (:status res) :error (or (:error res) "http-get-failed")})))))}
+   cb))
 
 (defn- make-node-vcs-io
   [state-file state-atom identity]
