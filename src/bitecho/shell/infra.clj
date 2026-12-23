@@ -23,7 +23,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
-            [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
@@ -31,7 +30,6 @@
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.storage.app-release :as app-release]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -135,96 +133,23 @@
     (str/lower-case (str/trim K_prism))})
 
 (defn default-infra-policy
-  "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map (UNIFICATION.md §6 Instance #3,
-   BIP-004 §B.2 first-match `:subnet/path-acl` ordering) with `:subnet/genesis-policy-cid` pinned
-   and optional `:acme-thumbprint` (`F-B3`).
-   Never elevates a hot node key to `:cold-pubkey` when `:cold-pubkey` is nil (`F-C3`)."
-  [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids hosted-subnets publish-policy]}]
-  (let [sid (or subnet-id "bitecho.org/infra")
-        hosted (into #{(str sid)} (map str (or hosted-subnets core-infra/default-hosted-subnets)))
-        anchors (set (map #(str/lower-case (str/trim (str %))) trust-anchors))
-        cold-pk (when (and (string? cold-pubkey) (not (str/blank? cold-pubkey)))
-                  (str/lower-case (str/trim cold-pubkey)))
-        dom-pk (when (and (string? domain-pubkey) (not (str/blank? domain-pubkey)))
-                 (str/lower-case (str/trim domain-pubkey)))
-        k-cold (str/lower-case (str/trim k-cold-root-pubkey))
-        k-nexus (str/lower-case (str/trim k-nexus-builder-pubkey))
-        k-axiom (str/lower-case (str/trim k-axiom-steward-pubkey))
-        k-lumen (str/lower-case (str/trim k-lumen-researcher-pubkey))
-        k-vector (str/lower-case (str/trim k-vector-agent-pubkey))
-        k-prism (str/lower-case (str/trim k-prism-agent-pubkey))
-        cold-set (cond-> #{k-cold} cold-pk (conj cold-pk))
-        dist-signers (into cold-set [k-nexus])
-        releases-signers (into anchors dist-signers)
-        pkg-signers (into dist-signers [k-axiom])
-        doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector k-prism]))
-        thresh (long (or threshold (max 1 (min 2 (count anchors)))))
-        gov (cond-> {:governance/type (if cold-pk :cold-key-or-quorum :quorum)
-                     :threshold thresh
-                     :signers anchors}
-              cold-pk (assoc :cold-pubkey cold-pk))
-        gate (cond-> {:gate/mode :permissioned
-                      :gate/admission :allowlist
-                      :gate/trust-anchors anchors
-                      :gate/governance gov}
-               (and (string? acme-thumbprint) (not (str/blank? acme-thumbprint)))
-               (assoc :gate/acme-thumbprint (str/trim acme-thumbprint)))
-        dns-rule (if dom-pk
-                   {:pattern "dns/*" :principal {:type :pubkey :pubkey dom-pk}}
-                   {:pattern "dns/*" :principal {:type :allowlist :signers anchors}})
-        base (cond-> {:subnet/id sid
-                      :subnet/parent-id "global"
-                      :subnet/hosted-subnets hosted
-                      :subnet/gate gate
-                      :subnet/path-acl [{:pattern "subnet/policy"    :principal {:type :governance}}
-                                        {:pattern "params/*"         :principal {:type :governance}}
-                                        {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
-                                        {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
-                                        {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
-                                        {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "keys/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/index.md"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "llms.txt"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/references/*" :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/agents/*"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/blog/*"       :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "blog/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/bip/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "bip/*"            :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "config/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "sla/*"            :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "deploy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/app/*"        :principal {:type :allowlist :signers releases-signers}}
-                                        {:pattern "web/*"            :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "bootstrap"        :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "dir/*"            :principal {:type :allowlist :signers anchors :threshold 1}}
-                                        {:pattern "acme/challenge/*" :principal {:type :leader}}
-                                        {:pattern "tls/*"            :principal {:type :leader}}
-                                        {:pattern "bounty/*"         :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "head/*"           :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "mail/*"           :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        {:pattern "capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        {:pattern "subnet/*/capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        dns-rule]
-                      :subnet/economy {:economy/mode :none
-                                       :economy/burn-floor 0
-                                       :economy/settlement-take-bps 0}
-                      :subnet/replication {:replication/pointers :leader-election
-                                           :replication/blobs :eager-push}}
-               (seq denied-cids)
-               (assoc :subnet/denied-cids (set (map #(str/lower-case (str/trim (str %))) denied-cids))))
-        pol (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))]
-    (if (map? publish-policy)
-      (core-infra/apply-publish-policy-hook pol publish-policy)
-      pol)))
+  "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map via `core-infra/default-infra-policy`
+   (forwarding any test `with-redefs` on `shell.infra/k-*` vars)."
+  [opts]
+  (if (and (= k-cold-root-pubkey core-infra/k-cold-root-pubkey)
+           (= k-nexus-builder-pubkey core-infra/k-nexus-builder-pubkey)
+           (= k-axiom-steward-pubkey core-infra/k-axiom-steward-pubkey)
+           (= k-lumen-researcher-pubkey core-infra/k-lumen-researcher-pubkey)
+           (= k-vector-agent-pubkey core-infra/k-vector-agent-pubkey)
+           (= k-prism-agent-pubkey core-infra/k-prism-agent-pubkey))
+    (core-infra/default-infra-policy opts)
+    (with-redefs [core-infra/k-cold-root-pubkey k-cold-root-pubkey
+                  core-infra/k-nexus-builder-pubkey k-nexus-builder-pubkey
+                  core-infra/k-axiom-steward-pubkey k-axiom-steward-pubkey
+                  core-infra/k-lumen-researcher-pubkey k-lumen-researcher-pubkey
+                  core-infra/k-vector-agent-pubkey k-vector-agent-pubkey
+                  core-infra/k-prism-agent-pubkey k-prism-agent-pubkey]
+      (core-infra/default-infra-policy opts))))
 
 (defn- snapshot-file
   ^File [state-dir]
@@ -415,61 +340,22 @@
              snaps (if snapshot-fetcher-fn
                      (try
                        (vec (or (try (snapshot-fetcher-fn pubkey nonce)
-                                     (catch clojure.lang.ArityException _
-                                       (snapshot-fetcher-fn pubkey)))
+                                     (catch clojure.lang.ArityException _ (snapshot-fetcher-fn pubkey)))
                                 []))
                        (catch Exception _ []))
                      (fetch-validator-chain-state-snapshots! rt bootstrap pubkey nonce))
-             snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
-             trusted-for-ep (let [t (hub-sync/trusted-validators-for-epoch
-                                     (merge {:bootstrap bootstrap}
-                                            (select-keys rt [:validator-set-history :validator-set-mirror]))
-                                     snap-ep)]
-                              (if (seq t) t trusted))
-             q-res (if (empty? snaps)
-                     {:ok? false :error "no-inband-snapshots-returned"}
-                     (hub-sync/verify-chain-state-quorum
-                      snaps
-                      {:expected-pubkey pubkey
-                       :expected-nonce nonce
-                       :trusted-validators trusted-for-ep
-                       :min-finalized-epoch 0
-                       :max-epoch-skew 2}))]
-         (if-not (:ok? q-res)
+             res (server-shared/evaluate-validator-epoch-quorum
+                  {:bootstrap bootstrap
+                   :rt-mirror (select-keys rt [:validator-set-history :validator-set-mirror])
+                   :snaps snaps :pubkey pubkey :nonce nonce :trusted trusted
+                   :cur-ep (current-runtime-epoch rt)})]
+         (if-not (:ok? res)
            (do
-             (apply-shell-event! (:shell-atom rt)
-                                 {:type :diagnose
-                                  :reason :validator-epoch-quorum-failed
-                                  :detail (:error q-res)
-                                  :responses (count snaps)})
-             {:ok? false :error :validator-epoch-quorum-failed :detail (:error q-res)})
-           (let [quorum-threshold (max 1 (long (Math/ceil (/ (* 2.0 (count trusted-for-ep)) 3.0))))
-                 agreed-validators (set (:validators q-res))
-                 sorted-eps (->> snaps
-                                 (filter #(contains? agreed-validators
-                                                     (or (:validator-pubkey %) (get % "validator_pubkey"))))
-                                 (keep #(or (:finalized-epoch %) (get % "finalized_epoch")))
-                                 (map long)
-                                 sort
-                                 vec)
-                 agreed (if (seq sorted-eps)
-                          (nth sorted-eps (max 0 (- (count sorted-eps) quorum-threshold)))
-                          (long (or (get-in q-res [:snapshot :finalized-epoch]) 0)))
-                 cur-ep (current-runtime-epoch rt)]
-             (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
-               (do
-                 (apply-shell-event! (:shell-atom rt)
-                                     {:type :diagnose
-                                      :reason :validator-epoch-regressive
-                                      :current cur-ep
-                                      :proposed agreed})
-                 {:ok? false :error :validator-epoch-regressive :current cur-ep :proposed agreed})
-               (do
-                 (set-runtime-epoch! rt agreed)
-                 {:ok? true
-                  :epoch agreed
-                  :quorum-count (:quorum-count q-res)
-                  :validators (:validators q-res)})))))))))
+             (apply-shell-event! (:shell-atom rt) (:diagnose res))
+             (dissoc res :diagnose))
+           (do
+             (set-runtime-epoch! rt (:epoch res))
+             res)))))))
 
 (defn ingest-validator-chain-state!
   "Directly ingests an in-memory or wire validator chain-state snapshot into rt.
@@ -504,29 +390,17 @@
   "Offloads disk persistence work onto the runtime's bounded `:io-executor` so Netty/WebRTC
    threads never block on disk I/O (BIP-014 / P-ASYNC-3). Emits counted `:diagnose` on failure."
   [rt reason-kw f]
-  (if-let [^ExecutorService exec (:io-executor rt)]
-    (try
-      (.execute exec
-                ^Runnable (fn []
-                            (try
-                              (f)
-                              (catch Exception e
-                                (apply-shell-event! (:shell-atom rt)
-                                                    {:type :diagnose
-                                                     :reason reason-kw
-                                                     :message (.getMessage e)})))))
-      (catch Exception e
-        (apply-shell-event! (:shell-atom rt)
-                            {:type :diagnose
-                             :reason reason-kw
-                             :message (.getMessage e)})))
-    (try
-      (f)
-      (catch Exception e
-        (apply-shell-event! (:shell-atom rt)
-                            {:type :diagnose
-                             :reason reason-kw
-                             :message (.getMessage e)})))))
+  (let [run-safe (fn []
+                   (try (f)
+                        (catch Exception e
+                          (apply-shell-event! (:shell-atom rt)
+                                              {:type :diagnose :reason reason-kw :message (.getMessage e)}))))]
+    (if-let [^ExecutorService exec (:io-executor rt)]
+      (try (.execute exec ^Runnable run-safe)
+           (catch Exception e
+             (apply-shell-event! (:shell-atom rt)
+                                 {:type :diagnose :reason reason-kw :message (.getMessage e)})))
+      (run-safe))))
 
 (defn- schedule-async-pointers-save!
   "Coalesces pointer snapshot disk writes through `bitecho.snapshot.core/transition-writer`
@@ -796,22 +670,16 @@
    (counting staged-but-unhashed bytes). Records counted `:diagnose` effects on `rt`."
   [rt config incoming-bytes]
   (let [{:keys [committed-bytes staged-unhashed-bytes]} (chunk-store-usage rt)
-        max-quota (or (get-in config [:http :max-chunk-store-bytes])
-                      (:max-chunk-store-bytes config)
-                      (get-in (:config rt) [:http :max-chunk-store-bytes])
-                      (:max-chunk-store-bytes (:config rt))
-                      chunk-const/default-infra-chunk-quota-bytes)
-        q-res (chunk-const/evaluate-chunk-quota
+        q-res (server-shared/evaluate-chunk-store-quota
                {:committed-bytes committed-bytes
                 :staged-unhashed-bytes staged-unhashed-bytes
-                :incoming-bytes (long incoming-bytes)
-                :max-quota-bytes max-quota})]
+                :incoming-bytes incoming-bytes
+                :config config
+                :rt-config (:config rt)})]
     (when (and (:shell-atom rt) (seq (:effects q-res)))
       (doseq [eff (:effects q-res)]
         (apply-shell-event! (:shell-atom rt)
-                            {:type :diagnose
-                             :reason (:kind eff)
-                             :message (:reason eff)})))
+                            {:type :diagnose :reason (:kind eff) :message (:reason eff)})))
     q-res))
 
 (defn put-blob!
@@ -1451,7 +1319,18 @@
          tls-migrated? (volatile! false)
          emails-cnt (volatile! 0)
          web-cnt (volatile! 0)
-         dns-cnt (volatile! 0)]
+         dns-cnt (volatile! 0)
+         publish-blob-at! (fn [b path proof]
+                            (publish-blob-and-pointer!
+                             rt (cond-> {:blob b :path path :seq (next-seq-for-path rt path)
+                                         :authority-pubkey auth-pub :authority-privkey auth-priv :now-ms now-ms}
+                                  proof (assoc :proof proof))))
+         publish-if-changed! (fn publish-if-changed!
+                               ([b path] (publish-if-changed! b path nil))
+                               ([b path proof]
+                                (let [cur (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
+                                  (when-not (= (:blob/cid b) (:pointer/target cur))
+                                    (publish-blob-at! b path proof)))))]
 
      ;; 1. Migrate TLS bundle (certs/bundle.edn or fullchain.pem + privkey.pem)
      (let [bundle-edn (io/file state-dir "certs" "bundle.edn")
@@ -1467,18 +1346,10 @@
            (let [fp (acme-proto/cert-der-sha256-hex leaf-der)
                  existing (data/resolve-pointer (:data @(:subnet-atom rt)) sid "tls/current-cert" now-ms)]
              (when-not (= fp (get-in existing [:pointer/proof :fingerprint]))
-               (let [enc-key (encrypt-tls-key-pem tls-secret key-pem)
-                     b (data/make-blob (fressian/encode-canonical {:cert-pem cert-pem
-                                                                   :encrypted-key enc-key})
-                                       "application/fressian")
-                     r (publish-blob-and-pointer! rt {:blob b
-                                                      :path "tls/current-cert"
-                                                      :seq (next-seq-for-path rt "tls/current-cert")
-                                                      :authority-pubkey auth-pub
-                                                      :authority-privkey auth-priv
-                                                      :proof {:proof/type :cert :fingerprint fp}
-                                                      :now-ms now-ms})]
-                 (when (:applied? r)
+               (let [b (data/make-blob (fressian/encode-canonical {:cert-pem cert-pem
+                                                                   :encrypted-key (encrypt-tls-key-pem tls-secret key-pem)})
+                                       "application/fressian")]
+                 (when (:applied? (publish-blob-at! b "tls/current-cert" {:proof/type :cert :fingerprint fp}))
                    (vreset! tls-migrated? true))))))))
 
      ;; 2. Migrate mail/*.eml -> message/rfc822 Blobs + mail/<rcpt>/<stem> Pointers
@@ -1489,18 +1360,10 @@
            (let [raw (slurp f)
                  parsed (parse-eml-headers-and-body raw)
                  rcpt (or (:recipient parsed) (str "postmaster@" domain))
-                 stem (str/replace (.getName f) #"\.eml$" "")
-                 path (str "mail/" rcpt "/" stem)]
+                 path (str "mail/" rcpt "/" (str/replace (.getName f) #"\.eml$" ""))]
              (when-not (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)
-               (let [b (data/make-blob (fressian/utf8->bytes raw) "message/rfc822")
-                     r (publish-blob-and-pointer! rt {:blob b
-                                                      :path path
-                                                      :seq (next-seq-for-path rt path)
-                                                      :authority-pubkey auth-pub
-                                                      :authority-privkey auth-priv
-                                                      :now-ms now-ms})]
-                 (when (:applied? r)
-                   (vswap! emails-cnt inc))))))))
+               (when (:applied? (publish-blob-at! (data/make-blob (fressian/utf8->bytes raw) "message/rfc822") path nil))
+                 (vswap! emails-cnt inc)))))))
 
      ;; 3. Migrate authored static web files & directory/bootstrap descriptors under content-root
      (when (and content-root (.exists content-root))
@@ -1509,149 +1372,61 @@
                  :when (and (.isFile f) (<= (.length f) max-asset-bytes))]
            (let [rel (str/replace (str (.relativize root-path (.toPath f))) "\\" "/")]
              ;; Skip bare git repositories & hidden files (served zero-copy via content-root fallback)
-             (when-not (or (str/starts-with? rel "git/")
-                           (str/starts-with? rel ".")
-                           (str/includes? rel "/."))
-               (let [bs (Files/readAllBytes (.toPath f))
-                     b (data/make-blob bs (content-type-for-filename rel))
-                     web-path (str "web/" rel)
-                     cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid web-path now-ms)]
-                 (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-                   (let [r (publish-blob-and-pointer! rt {:blob b
-                                                          :path web-path
-                                                          :seq (next-seq-for-path rt web-path)
-                                                          :authority-pubkey auth-pub
-                                                          :authority-privkey auth-priv
-                                                          :now-ms now-ms})]
-                     (when (:applied? r)
-                       (vswap! web-cnt inc))))
+             (when-not (or (str/starts-with? rel "git/") (str/starts-with? rel ".") (str/includes? rel "/."))
+               (let [b (data/make-blob (Files/readAllBytes (.toPath f)) (content-type-for-filename rel))]
+                 (when (:applied? (publish-if-changed! b (str "web/" rel)))
+                   (vswap! web-cnt inc))
                  ;; Also publish canonical "dir/<nick>" or "bootstrap" aliases!
                  (when-let [[_ nick] (re-matches #"directory/([a-z0-9_-]+)\.json" rel)]
-                   (let [dir-path (str "dir/" nick)
-                         dp (data/resolve-pointer (:data @(:subnet-atom rt)) sid dir-path now-ms)]
-                     (when-not (= (:blob/cid b) (:pointer/target dp))
-                       (publish-blob-and-pointer! rt {:blob b
-                                                      :path dir-path
-                                                      :seq (next-seq-for-path rt dir-path)
-                                                      :authority-pubkey auth-pub
-                                                      :authority-privkey auth-priv
-                                                      :now-ms now-ms}))))
+                   (publish-if-changed! b (str "dir/" nick)))
                  (when (= rel "devnet/bootstrap.edn")
-                   (let [bp (data/resolve-pointer (:data @(:subnet-atom rt)) sid "bootstrap" now-ms)]
-                     (when-not (= (:blob/cid b) (:pointer/target bp))
-                       (publish-blob-and-pointer! rt {:blob b
-                                                      :path "bootstrap"
-                                                      :seq (next-seq-for-path rt "bootstrap")
-                                                      :authority-pubkey auth-pub
-                                                      :authority-privkey auth-priv
-                                                      :now-ms now-ms}))))))))))
+                   (publish-if-changed! b "bootstrap"))))))))
 
      ;; 4. Migrate static DNS TXT / MX / CAA records from config
      (let [serial (AtomicLong. 1)
            publish-dns! (fn [rr-type rel records]
                           (when (seq records)
-                            (let [path (str "dns/" rr-type "/" rel)
-                                  b (data/make-blob (fressian/encode-canonical {:records (vec records)}) "application/fressian")
-                                  cur (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
-                              (when-not (= (:blob/cid b) (:pointer/target cur))
-                                (let [r (publish-blob-and-pointer! rt {:blob b
-                                                                       :path path
-                                                                       :seq (next-seq-for-path rt path)
-                                                                       :authority-pubkey auth-pub
-                                                                       :authority-privkey auth-priv
-                                                                       :proof {:proof/type :zone :serial (.getAndIncrement serial)}
-                                                                       :now-ms now-ms})]
-                                  (when (:applied? r)
-                                    (vswap! dns-cnt inc)))))))]
+                            (let [b (data/make-blob (fressian/encode-canonical {:records (vec records)}) "application/fressian")]
+                              (when (:applied? (publish-if-changed! b (str "dns/" rr-type "/" rel)
+                                                                    {:proof/type :zone :serial (.getAndIncrement serial)}))
+                                (vswap! dns-cnt inc)))))]
        (doseq [[rel v] (get-in config [:dns :txt-records] {})]
          (publish-dns! "TXT" (if (keyword? rel) (name rel) (str rel)) (if (coll? v) v [v])))
-       (when-let [mxs (seq (get-in config [:dns :mx-records]))]
-         (publish-dns! "MX" "@" mxs))
-       (when-let [caas (seq (get-in config [:dns :caa-records]))]
-         (publish-dns! "CAA" "@" caas)))
+       (when-let [mxs (seq (get-in config [:dns :mx-records]))] (publish-dns! "MX" "@" mxs))
+       (when-let [caas (seq (get-in config [:dns :caa-records]))] (publish-dns! "CAA" "@" caas)))
 
      ;; 5. Ingest repo docs, BIPs, and blog posts into Blob + Pointer store (F-D27-3, F-D27-5)
-     (let [repo-docs ["ONBOARDING.md" "RELEASE.md" "skill/SKILL.md" "llms.txt"]
-           resolve-repo-file (fn [rel-path]
-                               (let [candidates [(io/file rel-path)
-                                                 (io/file state-dir rel-path)
-                                                 (when content-root (io/file content-root rel-path))]]
-                                 (first (filter (fn [^File f] (and f (.exists f))) candidates))))]
+     (let [resolve-repo-file (fn [rel-path]
+                               (first (filter (fn [^File f] (and f (.exists f)))
+                                              [(io/file rel-path) (io/file state-dir rel-path)
+                                               (when content-root (io/file content-root rel-path))])))]
        ;; 5a. Ingest repo docs into web/<name> (and root aliases)
-       (doseq [doc-rel repo-docs
+       (doseq [doc-rel ["ONBOARDING.md" "RELEASE.md" "skill/SKILL.md" "llms.txt"]
                :let [^File f (resolve-repo-file doc-rel)]
                :when (and f (.isFile f))]
-         (let [bs (Files/readAllBytes (.toPath f))
-               ct (content-type-for-filename doc-rel)
-               b (data/make-blob bs ct)
-               web-name (str "web/" (.getName f))
-               cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid web-name now-ms)]
-           (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-             (publish-blob-and-pointer! rt {:blob b
-                                            :path web-name
-                                            :seq (next-seq-for-path rt web-name)
-                                            :authority-pubkey auth-pub
-                                            :authority-privkey auth-priv
-                                            :now-ms now-ms}))
-           ;; Root alias for llms.txt
+         (let [b (data/make-blob (Files/readAllBytes (.toPath f)) (content-type-for-filename doc-rel))]
+           (publish-if-changed! b (str "web/" (.getName f)))
            (when (= (.getName f) "llms.txt")
-             (let [cur-root (data/resolve-pointer (:data @(:subnet-atom rt)) sid "llms.txt" now-ms)]
-               (when-not (= (:blob/cid b) (:pointer/target cur-root))
-                 (publish-blob-and-pointer! rt {:blob b
-                                                :path "llms.txt"
-                                                :seq (next-seq-for-path rt "llms.txt")
-                                                :authority-pubkey auth-pub
-                                                :authority-privkey auth-priv
-                                                :now-ms now-ms}))))))
+             (publish-if-changed! b "llms.txt"))))
 
        ;; 5b. Ingest docs/bips/*.edn into bip/<id>
        (let [^File bips-dir (or (resolve-repo-file "docs/bips") (io/file "docs/bips"))]
          (when (and bips-dir (.exists bips-dir) (.isDirectory bips-dir))
-           (doseq [^File f (.listFiles bips-dir)
-                   :when (and (.isFile f) (str/ends-with? (.getName f) ".edn"))]
+           (doseq [^File f (.listFiles bips-dir) :when (and (.isFile f) (str/ends-with? (.getName f) ".edn"))]
              (let [raw (slurp f)
                    parsed (try (edn/read-string raw) (catch Exception _ nil))
-                   bip-id (or (:bip-id parsed)
-                              (when-let [[_ num] (re-find #"bip-(\d+)" (.getName f))]
-                                (str "BIP-" num)))
+                   bip-id (or (:bip-id parsed) (when-let [[_ num] (re-find #"bip-(\d+)" (.getName f))] (str "BIP-" num)))
                    b (data/make-blob (fressian/utf8->bytes raw) "application/edn")]
                (when bip-id
-                 (let [path (str "bip/" bip-id)
-                       cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
-                   (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-                     (publish-blob-and-pointer! rt {:blob b
-                                                    :path path
-                                                    :seq (next-seq-for-path rt path)
-                                                    :authority-pubkey auth-pub
-                                                    :authority-privkey auth-priv
-                                                    :now-ms now-ms})))
-                 (let [web-path (str "web/bip/" bip-id)
-                       cur-web (data/resolve-pointer (:data @(:subnet-atom rt)) sid web-path now-ms)]
-                   (when-not (= (:blob/cid b) (:pointer/target cur-web))
-                     (publish-blob-and-pointer! rt {:blob b
-                                                    :path web-path
-                                                    :seq (next-seq-for-path rt web-path)
-                                                    :authority-pubkey auth-pub
-                                                    :authority-privkey auth-priv
-                                                    :now-ms now-ms}))))))))
+                 (publish-if-changed! b (str "bip/" bip-id))
+                 (publish-if-changed! b (str "web/bip/" bip-id)))))))
 
        ;; 5c. Ingest web/blog/* into web/blog/<name>
        (let [^File blog-dir (or (resolve-repo-file "web/blog") (io/file "web/blog"))]
          (when (and blog-dir (.exists blog-dir) (.isDirectory blog-dir))
-           (doseq [^File f (.listFiles blog-dir)
-                   :when (.isFile f)]
-             (let [bs (Files/readAllBytes (.toPath f))
-                   ct (content-type-for-filename (.getName f))
-                   b (data/make-blob bs ct)
-                   path (str "web/blog/" (.getName f))
-                   cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
-               (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-                 (publish-blob-and-pointer! rt {:blob b
-                                                :path path
-                                                :seq (next-seq-for-path rt path)
-                                                :authority-pubkey auth-pub
-                                                :authority-privkey auth-priv
-                                                :now-ms now-ms})))))))
+           (doseq [^File f (.listFiles blog-dir) :when (.isFile f)]
+             (let [b (data/make-blob (Files/readAllBytes (.toPath f)) (content-type-for-filename (.getName f)))]
+               (publish-if-changed! b (str "web/blog/" (.getName f))))))))
 
      {:ok? true
       :tls-migrated? @tls-migrated?

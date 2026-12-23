@@ -519,7 +519,6 @@
            :response/headers hdrs-with-vary
            :response/body (when (not= method :HEAD) raw-body)})))))
 
-(def ^:private parse-byte-range core-infra/parse-byte-range)
 (def extension->media-type "Alias for `core-infra/extension->media-type`." core-infra/extension->media-type)
 (def default-extension-media-types "Alias for `core-infra/default-extension-media-types`." core-infra/default-extension-media-types)
 (def content-type-for-file "Alias for `core-infra/content-type-for-file`." core-infra/content-type-for-file)
@@ -627,61 +626,23 @@
 
 (defn- render-bips-index
   [bips accept-hdr]
-  (let [accept (str/lower-case (or accept-hdr ""))]
-    (cond
-      (str/includes? accept "application/edn")
-      {:response/status 200
-       :response/headers {"Content-Type" "application/edn; charset=utf-8"
-                          "Cache-Control" "public, max-age=60"}
-       :response/body (pr-str bips)}
-
-      (str/includes? accept "application/json")
-      {:response/status 200
-       :response/headers {"Content-Type" "application/json; charset=utf-8"
-                          "Cache-Control" "public, max-age=60"}
-       :response/body (json/write-str bips)}
-
-      :else
-      {:response/status 200
-       :response/headers {"Content-Type" "text/html; charset=utf-8"
-                          "Cache-Control" "public, max-age=60"}
-       :response/body (str "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Bitecho Improvement Proposals (BIPs)</title></head><body>\n"
-                           "<h1>Bitecho Improvement Proposals (BIPs)</h1>\n<ul>\n"
-                           (str/join "\n" (map (fn [b] (str "<li><a href=\"/bip/" (:bip-id b) "\">" (:bip-id b) "</a> (CID: " (:target b) ")</li>")) bips))
-                           "\n</ul>\n</body></html>\n")})))
+  (let [accept (str/lower-case (or accept-hdr ""))
+        [ct body]
+        (cond
+          (str/includes? accept "application/edn") ["application/edn; charset=utf-8" (pr-str bips)]
+          (str/includes? accept "application/json") ["application/json; charset=utf-8" (json/write-str bips)]
+          :else ["text/html; charset=utf-8"
+                 (str "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Bitecho Improvement Proposals (BIPs)</title></head><body>\n"
+                      "<h1>Bitecho Improvement Proposals (BIPs)</h1>\n<ul>\n"
+                      (str/join "\n" (map #(str "<li><a href=\"/bip/" (:bip-id %) "\">" (:bip-id %) "</a> (CID: " (:target %) ")</li>") bips))
+                      "\n</ul>\n</body></html>\n")])]
+    {:response/status 200
+     :response/headers {"Content-Type" ct "Cache-Control" "public, max-age=60"}
+     :response/body body}))
 
 (defn- render-resolved-blob
   [config req resolved method]
   (let [blob (:blob resolved)
-        cid (:blob/cid blob)
-        raw-ct (:blob/media-type blob)
-        ptr (:pointer resolved)
-        ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr) (:authority-pubkey ptr) (:authority ptr))
-        ptr-seq (or (:pointer/seq ptr) (:seq ptr))
-        ptr-sig (or (:pointer/sig ptr) (:pointer/signature ptr) (:signature ptr) (:sig ptr))
-        auth-hdrs (cond-> {}
-                    cid (assoc "X-Bitecho-Blob-Cid" cid)
-                    ptr-pk (assoc "X-Bitecho-Pointer-Pubkey" ptr-pk)
-                    ptr-seq (assoc "X-Bitecho-Pointer-Seq" (str ptr-seq))
-                    ptr-sig (assoc "X-Bitecho-Pointer-Signature" ptr-sig))
-        fallback-name (or (get-in resolved [:pointer :pointer/path])
-                          (when-let [^File df (:file resolved)] (.getName df))
-                          (get-in req [:request/uri :path]))
-        path-ct (content-type-for-file fallback-name)
-        ct (cond
-             (and (string? raw-ct)
-                  (not (str/blank? raw-ct))
-                  (not (contains? default-extension-media-types raw-ct)))
-             raw-ct
-
-             (not= path-ct "application/octet-stream")
-             path-ct
-
-             (and (string? raw-ct) (not (str/blank? raw-ct)))
-             raw-ct
-
-             :else
-             "application/octet-stream")
         ^bytes raw-bs (:blob/bytes blob)
         ^File disk-file (:file resolved)
         total-size (long (if (and disk-file (.exists disk-file))
@@ -689,69 +650,43 @@
                            (if raw-bs (alength raw-bs) 0)))
         max-tier1 (long (get-in config [:http :cache-max-file-bytes] 2097152))
         tier1? (or (<= total-size max-tier1) (nil? disk-file) (not (.exists disk-file)))
-        etag (str "\"" cid "\"")
-        inm (first (get (:request/headers req) :header/if-none-match))
-        range-hdr (first (get (:request/headers req) :header/range))]
-    (cond
-      (and inm (= (str/trim inm) etag))
-      {:response/status 304
-       :response/headers (merge auth-hdrs
-                                {"ETag" etag
-                                 "Cache-Control" "public, max-age=3600"})
-       :response/body nil}
+        fallback-name (or (get-in resolved [:pointer :pointer/path])
+                          (when disk-file (.getName disk-file))
+                          (get-in req [:request/uri :path]))
+        plan (server-shared/plan-resolved-blob-response
+              {:resolved resolved :fallback-name fallback-name :total-size total-size
+               :inm (first (get (:request/headers req) :header/if-none-match))
+               :range-hdr (first (get (:request/headers req) :header/range))})]
+    (case (:action plan)
+      (:not-modified :range-not-satisfiable)
+      {:response/status (:status plan) :response/headers (:headers plan) :response/body nil}
 
-      range-hdr
-      (if-let [[start end] (parse-byte-range range-hdr total-size)]
-        (let [part-len (inc (- end start))
-              hdrs (merge auth-hdrs
-                          {"Content-Type" ct
-                           "Content-Range" (str "bytes " start "-" end "/" total-size)
-                           "Accept-Ranges" "bytes"
-                           "Content-Length" (str part-len)
-                           "ETag" etag
-                           "X-Checksum-SHA256" (or cid "")})
-              body (cond
-                     (= method :HEAD) nil
-                     tier1? (Arrays/copyOfRange raw-bs (int start) (int (inc end)))
-                     :else {:file disk-file :offset start :length part-len})]
-          {:response/status 206 :response/headers hdrs :response/body body})
-        {:response/status 416
-         :response/headers {"Content-Range" (str "bytes */" total-size)}
-         :response/body nil})
+      :range
+      {:response/status 206 :response/headers (:headers plan)
+       :response/body (cond (= method :HEAD) nil
+                            tier1? (Arrays/copyOfRange raw-bs (int (:start plan)) (int (inc (:end plan))))
+                            :else {:file disk-file :offset (:start plan) :length (:length plan)})}
 
-      :else
-      (let [ae (first (get (:request/headers req) :header/accept-encoding))
+      :full
+      (let [ct (:content-type plan)
+            ae (first (get (:request/headers req) :header/accept-encoding))
             max-gz-bytes (long (get-in config [:http :gzip-max-file-bytes] 16777216))
-            want-gz? (and (<= total-size max-gz-bytes)
-                          ae
+            want-gz? (and (<= total-size max-gz-bytes) ae
                           (str/includes? (str/lower-case ae) "gzip")
                           (compressible-content-type? ct))
-            src-bs (when want-gz?
-                     (or raw-bs
-                         (when (and disk-file (.exists disk-file))
-                           (Files/readAllBytes (.toPath disk-file)))))
+            src-bs (when want-gz? (or raw-bs (when (and disk-file (.exists disk-file)) (Files/readAllBytes (.toPath disk-file)))))
             gz-bs (when src-bs (gzip-bytes src-bs))]
         (if (and gz-bs (< (alength gz-bs) total-size))
           {:response/status 200
-           :response/headers (merge auth-hdrs
-                                    {"Content-Type" ct
-                                     "Content-Encoding" "gzip"
-                                     "Vary" "Accept-Encoding"
-                                     "ETag" etag
-                                     "X-Checksum-SHA256" (or cid "")
-                                     "Content-Length" (str (alength gz-bs))})
-           :response/body (if (= method :HEAD) nil gz-bs)}
+           :response/headers (assoc (:auth-headers plan) "Content-Type" ct "Content-Encoding" "gzip"
+                                    "Vary" "Accept-Encoding" "Content-Length" (str (alength gz-bs)))
+           :response/body (when-not (= method :HEAD) gz-bs)}
           {:response/status 200
-           :response/headers (merge auth-hdrs
-                                    {"Content-Type" ct
-                                     "Accept-Ranges" "bytes"
-                                     "ETag" etag
-                                     "X-Checksum-SHA256" (or cid "")
-                                     "Content-Length" (str total-size)})
-           :response/body (cond
-                            (= method :HEAD) nil
-                            tier1? raw-bs
-                            :else {:file disk-file :offset 0 :length total-size})})))))
+           :response/headers (assoc (:auth-headers plan) "Content-Type" ct "Accept-Ranges" "bytes"
+                                    "Content-Length" (str total-size))
+           :response/body (cond (= method :HEAD) nil
+                                tier1? raw-bs
+                                :else {:file disk-file :offset 0 :length total-size})})))))
 
 (declare parse-query-params)
 
@@ -1171,16 +1106,9 @@
 (defn- hydrate-jvm-pointer-target!
   [rt ptr now-ms include-witness?]
   (infra/resolve-cid-blob! rt (:pointer/target ptr) now-ms)
-  (let [pstr (str (:pointer/path ptr))]
-    (when (or (str/starts-with? pstr "anchor/")
-              (and include-witness? (str/starts-with? pstr "witness/")))
-      (let [inst (when (:subnet-atom rt) @(:subnet-atom rt))
-            sid (or (:subnet-id inst) (:pointer/subnet ptr))
-            prev-target (:pointer/target
-                         (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                             (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])))]
-        (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
-          (infra/resolve-cid-blob! rt prev-target now-ms))))))
+  (when-let [prev-target (server-shared/resolve-anchor-prev-target
+                          (when (:subnet-atom rt) @(:subnet-atom rt)) ptr include-witness?)]
+    (infra/resolve-cid-blob! rt prev-target now-ms)))
 
 (defn build-jvm-rpc-ctx
   "BIP-039 Wave E + BIP-038 Gate 4 + BIP-059 Wave S4b:
@@ -1386,20 +1314,33 @@
                             (assoc-in [:pointers [(:pointer/path nptr)]] nptr))))))
       (catch Exception _ nil))))
 
+(defn- with-jvm-bounded-body!
+  [^HttpExchange exchange max-bytes read? f]
+  (let [[body-bytes exceeded?] (if read?
+                                 (with-open [is (.getRequestBody exchange)] (read-body-bounded is max-bytes))
+                                 [nil false])]
+    (if exceeded?
+      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+      (f body-bytes))))
+
+(defn- with-relay-rep-auth!
+  [^HttpExchange exchange req relay-atom config endpoint body-bytes f]
+  (let [rep-auth (verify-jvm-relay-replication-auth req config endpoint (or body-bytes (byte-array 0)))]
+    (if-not (:ok? rep-auth)
+      (do (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
+          (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
+      (f rep-auth))))
+
 (defn- handle-relay-send
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
    (handle-relay-send exchange req relay-atom relay-waiters-atom config nil))
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config subnet-runtime]
-   (let [max-payload (long (or (get @relay-atom :max-payload-bytes) 262144))
-         [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                       (read-body-bounded is max-payload))]
-     (if body-exceeded?
-       (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
-       (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/send" (or body-bytes (byte-array 0)))]
-         (if-not (:ok? rep-auth)
-           (do
-             (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
-             (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
+   (with-jvm-bounded-body!
+     exchange (long (or (get @relay-atom :max-payload-bytes) 262144)) true
+     (fn [body-bytes]
+       (with-relay-rep-auth!
+         exchange req relay-atom config "/relay/v1/send" body-bytes
+         (fn [rep-auth]
            (let [replicated? (:replicated? rep-auth)
                  ct (first (get (:request/headers req) :header/content-type ""))
                  parsed-json (when (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
@@ -1410,9 +1351,7 @@
                        body-bytes)
                  async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                  rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
-                             (assoc :trusted-socket-addr (or (:request/socket-remote-ip req)
-                                                             (:request/remote-ip req)
-                                                             "127.0.0.1")))
+                             (assoc :trusted-socket-addr (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")))
                  rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
                           env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts config async-rpc?))]
              (if (:handled? rpc-out)
@@ -1421,11 +1360,8 @@
                        now-ms (System/currentTimeMillis)
                        norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
                    (swap! relay-atom
-                          (fn [st]
-                            (:state (relay/enqueue-rpc-res-item
-                                     st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                   (when-let [waiters (get @relay-waiters-atom norm-sender)]
-                     (doseq [p waiters] (deliver p true)))
+                          (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                   (when-let [waiters (get @relay-waiters-atom norm-sender)] (doseq [p waiters] (deliver p true)))
                    (send-http-json! exchange 200 {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)}))
                  (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
                    (send-http-json! exchange status body)))
@@ -1436,19 +1372,17 @@
                      (when subnet-runtime
                        (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) env now-ms))
                      (when-not replicated?
-                       ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
-                       ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
-                       ;; reduce-relay envelope-id deduplication already prevents loops.
+                     ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
+                     ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
+                     ;; reduce-relay envelope-id deduplication already prevents loops.
                        (let [forwarder (:on-relay-forward config)]
                          (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
                            (if forwarder
                              (try (forwarder eff) (catch Exception _ nil))
-                             (let [plan (relay/plan-upstream-validator-forwards
-                                         config eff {:local-validator? false :upstream-forwarded? false})]
+                             (let [plan (relay/plan-upstream-validator-forwards config eff {:local-validator? false :upstream-forwarded? false})]
                                (case (:mode plan)
-                                 :upstream-http
-                                 (when-let [^bytes wb (:wire-bytes plan)]
-                                   (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
+                                 :upstream-http (when-let [^bytes wb (:wire-bytes plan)]
+                                                  (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
                                  (when-let [diag (:diagnose plan)]
                                    (swap! relay-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))))))))
                      (when-let [agent-forwarder (:on-agent-forward config)]
@@ -1460,26 +1394,19 @@
                                      (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
                            broadcast? (boolean (get-in r [:response "broadcast"]))]
                        (when (or recip broadcast?)
-                         (doseq [p (concat (when recip (get @relay-waiters-atom recip #{}))
-                                           (get @relay-waiters-atom :broadcast #{}))]
+                         (doseq [p (concat (when recip (get @relay-waiters-atom recip #{})) (get @relay-waiters-atom :broadcast #{}))]
                            (deliver p :notified))))
                      (send-http-json! exchange 200 (:response r)))
                    (send-http-json! exchange (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))
 
 (defn- handle-relay-poll
   [^HttpExchange exchange req relay-atom relay-waiters-atom config]
-  (let [method (:request/method req)
-        [body-bytes body-exceeded?] (if (= method :POST)
-                                      (with-open [is (.getRequestBody exchange)]
-                                        (read-body-bounded is 65536))
-                                      [nil false])]
-    (if body-exceeded?
-      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
-      (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/poll" (or body-bytes (byte-array 0)))]
-        (if-not (:ok? rep-auth)
-          (do
-            (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
-            (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
+  (with-jvm-bounded-body!
+    exchange 65536 (= (:request/method req) :POST)
+    (fn [body-bytes]
+      (with-relay-rep-auth!
+        exchange req relay-atom config "/relay/v1/poll" body-bytes
+        (fn [_]
           (let [{:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature
                         subnets sub-filter-set parsed-wait invalid-wait? missing-query-pop?]}
                 (server-shared/parse-relay-poll-inputs
@@ -1487,17 +1414,12 @@
                   :query-params (parse-query-params (get-in req [:request/uri :query]))
                   :header-fn (make-http-header-lookup req)})]
             (cond
-              missing-query-pop?
-              (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
-
-              invalid-wait?
-              (send-http-json! exchange 400 {"ok" false "error" "invalid-wait-ms"})
-
+              missing-query-pop? (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
+              invalid-wait? (send-http-json! exchange 400 {"ok" false "error" "invalid-wait-ms"})
               :else
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
-                    cur-ep (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
-                    server-ep (or cur-ep (:current-epoch config))
+                    server-ep (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil))) (:current-epoch config))
                     poll-event (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
                                         :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
                                         :nonce nonce :signature signature :now-ms now-ms}
@@ -1511,27 +1433,20 @@
                         bcasts (get-in r [:response "broadcasts"] [])
                         norm-pk (get-in r [:response "pubkey"] pubkey)]
                     (if (and (empty? msgs) (empty? bcasts) (pos? wait-ms))
-                      (let [max-waiters (long (or (:max-relay-waiters config) 256))
-                            max-client-waiters (long (or (:max-relay-waiters-per-pubkey config) 4))
-                            p (promise)
-                            waiter-id (System/identityHashCode p)
+                      (let [p (promise)
                             by-pk (reduce-kv (fn [acc k v]
-                                               (if (= k :broadcast)
-                                                 acc
-                                                 (assoc acc k (into {} (map (fn [wp] [(System/identityHashCode wp) wp]) v)))))
-                                             {}
-                                             @relay-waiters-atom)
+                                               (if (= k :broadcast) acc
+                                                   (assoc acc k (into {} (map (fn [wp] [(System/identityHashCode wp) wp]) v)))))
+                                             {} @relay-waiters-atom)
                             [_ admitted? effs] (state-root/admit-bounded-waiter
-                                                by-pk norm-pk waiter-id p
-                                                {:max-waiters max-waiters :max-per-pubkey max-client-waiters})
-                            reject-reason (:reason (first effs))]
+                                                by-pk norm-pk (System/identityHashCode p) p
+                                                {:max-waiters (long (or (:max-relay-waiters config) 256))
+                                                 :max-per-pubkey (long (or (:max-relay-waiters-per-pubkey config) 4))})]
                         (cond
-                          (and (not admitted?) (= reject-reason :http-waiter-global-cap-exceeded))
+                          (and (not admitted?) (= :http-waiter-global-cap-exceeded (:reason (first effs))))
                           (send-http-json! exchange 429 {"ok" false "error" "too-many-waiters" "status" "rejected"})
-
                           (not admitted?)
                           (send-http-json! exchange 429 {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"})
-
                           :else
                           (do
                             (swap! relay-waiters-atom #(-> % (update norm-pk (fnil conj #{}) p) (update :broadcast (fnil conj #{}) p)))
@@ -1546,28 +1461,22 @@
 
 (defn- handle-relay-ack
   [^HttpExchange exchange req relay-atom config]
-  (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                      (read-body-bounded is 65536))]
-    (if body-exceeded?
-      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
-      (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/ack" (or body-bytes (byte-array 0)))]
-        (if-not (:ok? rep-auth)
-          (do
-            (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
-            (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
-          (let [replicated? (:replicated? rep-auth)
-                {:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature missing-query-pop?]}
+  (with-jvm-bounded-body!
+    exchange 65536 true
+    (fn [body-bytes]
+      (with-relay-rep-auth!
+        exchange req relay-atom config "/relay/v1/ack" body-bytes
+        (fn [rep-auth]
+          (let [{:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature missing-query-pop?]}
                 (server-shared/parse-relay-ack-inputs
                  {:body-json (parse-http-json-bytes body-bytes)
                   :query-params (parse-query-params (get-in req [:request/uri :query]))
                   :header-fn (make-http-header-lookup req)})]
             (if missing-query-pop?
               (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
-              (let [now-ms (System/currentTimeMillis)
-                    cur-ep (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
-                    server-ep (or cur-ep (:current-epoch config))
+              (let [server-ep (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil))) (:current-epoch config))
                     ack-event (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
-                                       :timestamp-ms timestamp-ms :nonce nonce :signature signature :now-ms now-ms}
+                                       :timestamp-ms timestamp-ms :nonce nonce :signature signature :now-ms (System/currentTimeMillis)}
                                 (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
                                 (integer? server-ep) (assoc :current-epoch server-ep)
                                 (pos? ack-broadcast-seq) (assoc :ack-broadcast-seq ack-broadcast-seq))
@@ -1575,8 +1484,7 @@
                 (if-not (:ok? r)
                   (send-http-json! exchange (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
                   (do
-                    (when-not replicated?
-                      (replicate-relay-request! config "/relay/v1/ack" body-bytes))
+                    (when-not (:replicated? rep-auth) (replicate-relay-request! config "/relay/v1/ack" body-bytes))
                     (send-http-json! exchange 200 (:response r))))))))))))
 
 (defn valid-pubkey-or-principal?
@@ -1587,34 +1495,21 @@
 
 (defn- handle-relay-chain-state
   [^HttpExchange exchange req config subnet-runtime]
-  (let [method (:request/method req)
-        [body-bytes body-exceeded?] (if (= method :POST)
-                                      (with-open [is (.getRequestBody exchange)]
-                                        (read-body-bounded is 65536))
-                                      [nil false])]
-    (if body-exceeded?
-      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+  (with-jvm-bounded-body!
+    exchange 65536 (= (:request/method req) :POST)
+    (fn [body-bytes]
       (let [{:keys [pubkey nonce op signer sig epoch local-only?]}
             (server-shared/parse-relay-chain-state-inputs
              {:body-json (parse-http-json-bytes body-bytes)
               :query-params (parse-query-params (get-in req [:request/uri :query]))
               :header-fn (make-http-header-lookup req)})
-            socket-ip (:request/socket-remote-ip req)
-            def-atom (or (:defense-atom config) (:defense-atom subnet-runtime))
-            cur-def (or (when def-atom (:defense-state @def-atom)) (defense/init-defense-state))
-            inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
-            auth-ev (relay/evaluate-chain-state-request
-                     {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
-                     cur-def
-                     {:trusted-socket-addr socket-ip
-                      :trusted-cosign-pubkeys (:trusted-cosign-pubkeys config)
-                      :validator-committee (or (:validator-committee config)
-                                               (get-in inst [:streamlet :validators]))
-                      :allowed-peer-pubkeys (:allowed-peer-pubkeys config)
-                      :require-chain-state-auth? (:require-chain-state-auth? config)
-                      :now-ms (System/currentTimeMillis)})
-            _ (when (and def-atom (:defense-state auth-ev))
-                (swap! def-atom assoc :defense-state (:defense-state auth-ev)))]
+            auth-ev (server-shared/evaluate-chain-state-auth!
+                     {:req-map {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
+                      :def-atom (or (:defense-atom config) (:defense-atom subnet-runtime))
+                      :config config
+                      :inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
+                      :socket-ip (:request/socket-remote-ip req)
+                      :now-ms (System/currentTimeMillis)})]
         (if-not (:ok? auth-ev)
           (send-http-json! exchange (int (or (:status auth-ev) 403))
                            {"ok" false "error" (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})
@@ -1755,10 +1650,9 @@
         (= clean-path "/faucet/v1/claim")
         (if-not (= method :POST)
           (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
-          (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                              (read-body-bounded is 65536))]
-            (if body-exceeded?
-              (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+          (with-jvm-bounded-body!
+            exchange 65536 true
+            (fn [body-bytes]
               (let [cur-epoch (when (and target-rt (:subnet-atom target-rt))
                                 (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
                     claim-req (server-shared/build-faucet-claim-req
@@ -1772,15 +1666,13 @@
         (= clean-path "/faucet/v1/spend-dac")
         (if-not (= method :POST)
           (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
-          (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                              (read-body-bounded is 65536))]
-            (if body-exceeded?
-              (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+          (with-jvm-bounded-body!
+            exchange 65536 true
+            (fn [body-bytes]
               (let [body-json (parse-http-json-bytes body-bytes)
                     cur-epoch (long (or (when (and target-rt (:subnet-atom target-rt))
                                           (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
-                                        (get body-json "epoch")
-                                        0))
+                                        (get body-json "epoch") 0))
                     sd-req (server-shared/build-faucet-spend-dac-req
                             body-json {:default-net-uri (:network-uri config) :epoch cur-epoch})
                     sd-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-spend-dac-issue % sd-req now-ms))
@@ -1806,42 +1698,28 @@
       (= method :POST)
       (if-not (and target-rt dir-path (hub-identity/valid-directory-path? dir-path))
         (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-path" "path" dir-path})
-        (let [[body-bytes exceeded?] (with-open [is (.getRequestBody exchange)]
-                                       (read-body-bounded is 65536))]
-          (if exceeded?
-            (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
-            (let [ct (str/lower-case (str (first (get (:request/headers req) :header/content-type ""))))
-                  fressian? (str/includes? ct "fressian")
-                  parsed (try
-                           (if fressian?
-                             (fressian/decode-wire body-bytes)
-                             (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
-                           (catch Exception _ nil))
-                  pop-map (if (and (map? parsed) (map? (or (get parsed "pop") (:pop parsed))))
-                            (or (get parsed "pop") (:pop parsed))
-                            parsed)]
+        (with-jvm-bounded-body!
+          exchange 65536 true
+          (fn [body-bytes]
+            (let [{:keys [fressian? pop-map]} (server-shared/parse-directory-post-payload
+                                               {:content-type (first (get (:request/headers req) :header/content-type ""))
+                                                :body-bytes body-bytes
+                                                :parse-json-fn #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))})]
               (if-not (and (map? pop-map) (hub-identity/verify-directory-pop pop-map))
                 (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-pop"})
-                (let [ptr-path (str "dir/" net-uri "/" dir-path)
-                      node-ep (long (or (when-let [ea (:epoch-atom target-rt)] @ea) 0))
-                      built (server-shared/build-directory-signed-blob-and-pointer
-                             {:rt target-rt :inst @(:subnet-atom target-rt) :net-uri net-uri :ptr-path ptr-path
-                              :pop-map pop-map :current-epoch node-ep :now-ms now-ms :fressian? fressian?
-                              :encode-json-bytes-fn #(.getBytes ^String (json/write-str %) StandardCharsets/UTF_8)})]
-                  (if-not (:ok? built)
-                    (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-pop"})
-                    (let [{:keys [auth-pub blob desc-wire pubkey ptr-res pointer]} built
-                          blob-res (when pointer (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
-                          ptr-submit (when (:applied? blob-res)
-                                       (infra/submit-event! target-rt {:type :publish-pointer :pointer pointer :sender auth-pub :now-ms now-ms}))]
-                      (if (and pointer (:applied? blob-res) (:applied? ptr-submit))
-                        (send-http-json! exchange 200 {"ok" true "network_uri" net-uri "path" dir-path
-                                                       "uri" (str net-uri "/" dir-path) "pubkey" pubkey
-                                                       "cid" (:blob/cid blob) "descriptor" desc-wire})
-                        (let [err-kw (or (:error ptr-submit) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
-                          (when-let [da (:diagnostics-atom target-rt)]
-                            (swap! da update :http-directory-rejected (fnil inc 0)))
-                          (send-http-json! exchange 403 {"ok" false "error" (name err-kw) "path" dir-path})))))))))))
+                (let [built (server-shared/build-directory-signed-blob-and-pointer
+                             {:rt target-rt :inst @(:subnet-atom target-rt) :net-uri net-uri
+                              :ptr-path (str "dir/" net-uri "/" dir-path) :pop-map pop-map
+                              :current-epoch (long (or (when-let [ea (:epoch-atom target-rt)] @ea) 0))
+                              :now-ms now-ms :fressian? fressian?
+                              :encode-json-bytes-fn #(.getBytes ^String (json/write-str %) StandardCharsets/UTF_8)})
+                      res (server-shared/submit-directory-registration!
+                           {:built built :net-uri net-uri :dir-path dir-path
+                            :now-ms now-ms :submit-event! #(infra/submit-event! target-rt %)})]
+                  (when (= 403 (:status res))
+                    (when-let [da (:diagnostics-atom target-rt)]
+                      (swap! da update :http-directory-rejected (fnil inc 0))))
+                  (send-http-json! exchange (:status res) (:body res))))))))
 
       (or (= method :GET) (= method :HEAD))
       (let [resolved (when (and target-rt dir-path)
@@ -1912,23 +1790,13 @@
                                                         (read-body-bounded is max-blob))]
                       (if body-exceeded?
                         (send-http-json! exchange 413 {"ok" false "error" "payload-too-large" "max_chunk_bytes" max-blob})
-                        (let [ct (first (get (:request/headers req) :header/content-type ""))
-                              header-cid (first (get (:request/headers req) :header/x-bitecho-blob-cid))
-                              parsed-json (when (and body-bytes
-                                                     (pos? (alength ^bytes body-bytes))
-                                                     (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
-                                                         (= 0x7B (aget ^bytes body-bytes 0))))
-                                            (try
-                                              (let [m (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))]
-                                                (when (and (map? m)
-                                                           (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
-                                                  (or (get m "blob") m)))
-                                              (catch Exception _ nil)))
-                              blob-res (if parsed-json
-                                         (core-infra/normalize-artifact-blob parsed-json)
-                                         (core-infra/normalize-artifact-blob {:bytes (or body-bytes (byte-array 0))
-                                                                              :media-type (if (str/blank? (str ct)) "application/octet-stream" (str ct))
-                                                                              :cid header-cid}))]
+                        (let [hdr (make-http-header-lookup req)
+                              blob-res (server-shared/parse-artifact-blob-payload
+                                        {:body-bytes body-bytes
+                                         :content-type (hdr "content-type")
+                                         :header-cid (hdr "x-bitecho-blob-cid")
+                                         :parse-json-fn #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))
+                                         :empty-bytes (byte-array 0)})]
                           (if-not (:ok? blob-res)
                             (send-http-json! exchange 400 {"ok" false "error" (name (or (:error blob-res) :invalid-blob))})
                             (let [blob (:blob blob-res)
@@ -1940,56 +1808,39 @@
                                              :expected-hmac (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
                                                               (compute-relay-auth-hmac secret-bytes "/artifact/v1/blob" (or body-bytes (byte-array 0))))
                                              :got-hmac peer-auth-hdr
-                                             :pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
+                                             :pubkey (hdr "x-bitecho-pubkey")
                                              :default-sender (:default-sender target-rt)
-                                             :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
-                                             :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
-                                             :epoch-str (first (get (:request/headers req) :header/x-bitecho-blob-epoch))
+                                             :sig-hex (hdr "x-bitecho-blob-sig")
+                                             :ts-str (hdr "x-bitecho-blob-ts")
+                                             :epoch-str (hdr "x-bitecho-blob-epoch")
                                              :cid (:blob/cid blob)
                                              :now-ms now-ms
                                              :server-epoch (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
                                                                        (:last-executed-finalized-epoch @sa))
-                                                                     (when-let [sa (:subnet-atom target-rt)]
-                                                                       (:epoch @sa))
+                                                                     (when-let [sa (:subnet-atom target-rt)] (:epoch @sa))
                                                                      0))})
-                                  peer-auth-ok? (and replicated? (true? (:ok? auth-res)))
-                                  post-enf-gate (core-infra/evaluate-http-artifact-enforcement
-                                                 {:method :POST :path clean-path :metering-mode (:metering-mode meter-policy)
-                                                  :replicated? replicated? :peer-auth-verified? peer-auth-ok?})
-                                  post-p-gate (if defer-peer-pressure?
-                                                (core-infra/evaluate-artifact-http-pressure
-                                                 {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
-                                                  :method :POST :replicated? replicated? :peer-auth-verified? peer-auth-ok?})
-                                                {:admitted? true})]
-                              (when (and (:admitted? post-p-gate) (:diagnose post-p-gate))
+                                  gate-res (server-shared/plan-artifact-blob-post-gates
+                                            {:method :POST :path clean-path :metering-mode (:metering-mode meter-policy)
+                                             :replicated? replicated? :defer-peer-pressure? defer-peer-pressure?
+                                             :pressure-fn (fn [peer-ok?]
+                                                            (core-infra/evaluate-artifact-http-pressure
+                                                             {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
+                                                              :method :POST :replicated? replicated? :peer-auth-verified? peer-ok?}))
+                                             :quota-res quota-res :auth-res auth-res})]
+                              (when-let [pd (:admitted-pressure-diag gate-res)]
                                 (when-let [da (:diagnostics-atom target-rt)]
-                                  (swap! da update (get-in post-p-gate [:diagnose :reason]) (fnil inc 0))))
-                              (cond
-                                (not (:admitted? post-enf-gate))
-                                (send-http-artifact-gate-rejected! exchange target-rt :enforcement post-enf-gate)
-
-                                (not (:admitted? post-p-gate))
-                                (send-http-artifact-gate-rejected! exchange target-rt :pressure post-p-gate)
-
-                                (not (:ok? quota-res))
-                                (send-http-json! exchange 507 {"ok" false "error" "chunk-store-quota-exceeded"
-                                                               "bytes_at_rest" (:bytes-at-rest quota-res)
-                                                               "quota_bytes" (:quota-bytes quota-res)})
-
-                                (not (:ok? auth-res))
-                                (do
-                                  (when-let [da (:diagnostics-atom target-rt)]
-                                    (swap! da update :http-blob-auth-failed (fnil inc 0)))
-                                  (send-http-json! exchange
-                                                   (if (:retryable? auth-res) 503 403)
-                                                   (when (:retryable? auth-res) {"Retry-After" "5"})
-                                                   {"ok" false "error" (name (or (:error auth-res) :http-blob-auth-failed))}))
-
-                                :else
-                                (let [_ (when (and (:legacy-wallclock? auth-res) (:diagnostics-atom target-rt))
+                                  (swap! da update (:reason pd) (fnil inc 0))))
+                              (if-not (:ok? gate-res)
+                                (case (:kind gate-res)
+                                  (:enforcement :pressure) (send-http-artifact-gate-rejected! exchange target-rt (:kind gate-res) (:gate gate-res))
+                                  (do
+                                    (when (and (= :auth (:kind gate-res)) (:diagnostics-atom target-rt))
+                                      (swap! (:diagnostics-atom target-rt) update :http-blob-auth-failed (fnil inc 0)))
+                                    (send-http-json! exchange (:status gate-res) (:headers gate-res) (:body gate-res))))
+                                (let [_ (when (and (:legacy-wallclock? gate-res) (:diagnostics-atom target-rt))
                                           (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-blob-auth (fnil inc 0)))
                                       sub-res (infra/submit-event! target-rt
-                                                                   {:type :put-blob :blob blob :sender (:sender auth-res) :now-ms now-ms})]
+                                                                   {:type :put-blob :blob blob :sender (:sender gate-res) :now-ms now-ms})]
                                   (if-not (:applied? sub-res)
                                     (let [err-kw (or (:error sub-res) :put-blob-rejected)]
                                       (when-let [da (:diagnostics-atom target-rt)]
@@ -2032,26 +1883,22 @@
                                  inst (or (:public-blob-cids config) (:public-blob-cids meter-policy))
                                  (:subnet-atom target-rt) #(read-jvm-config-blob-utf8 target-rt %))
                   pub-web-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
-                  enf-gate (core-infra/evaluate-http-artifact-enforcement
-                            {:method method :path clean-path :metering-mode (:metering-mode meter-policy)
-                             :replicated? false :peer-auth-verified? false :public-blob-cids pub-blob-cids
-                             :public-web-pointer-target? pub-web-target?
-                             :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
-                                                            matching-ptrs admitted-kb-sub (:ok? read-auth))
-                             :allow-unauthenticated-blob-get? (or (:allow-unauthenticated-blob-get? config)
-                                                                  (:allow-unauthenticated-blob-get? meter-policy))})]
+                  pub-read-acl (core-infra/evaluate-blob-read-acl
+                                {:cid (core-infra/normalize-cid req-cid) :matching-ptrs matching-ptrs
+                                 :requested-subnet q-subnet :default-subnet (:subnet-id inst)
+                                 :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
+                                 :reader-pubkey (:reader read-auth) :read-auth-ok? (boolean (:ok? read-auth))
+                                 :public-blob-cids pub-blob-cids :current-epoch srv-ep :enforce-read-acl? true})
+                  {:keys [enf-gate public-read-tier?]}
+                  (server-shared/evaluate-blob-get-enforcement
+                   {:method method :path clean-path :metering-mode (:metering-mode meter-policy)
+                    :pub-blob-cids pub-blob-cids :pub-web-target? pub-web-target?
+                    :matching-ptrs matching-ptrs :admitted-subnet admitted-kb-sub
+                    :read-auth-ok? (:ok? read-auth) :config config :meter-policy meter-policy
+                    :ncid (core-infra/normalize-cid req-cid) :policy (:policy pub-read-acl)})]
               (if-not (:admitted? enf-gate)
                 (send-http-artifact-gate-rejected! exchange target-rt :enforcement enf-gate)
-                (let [pub-read-acl (core-infra/evaluate-blob-read-acl
-                                    {:cid (core-infra/normalize-cid req-cid) :matching-ptrs matching-ptrs
-                                     :requested-subnet q-subnet :default-subnet (:subnet-id inst)
-                                     :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
-                                     :reader-pubkey (:reader read-auth) :read-auth-ok? (boolean (:ok? read-auth))
-                                     :public-blob-cids pub-blob-cids :current-epoch srv-ep :enforce-read-acl? true})
-                      public-read-tier? (boolean (or pub-web-target?
-                                                     (= :public (:policy pub-read-acl))
-                                                     (contains? (set pub-blob-cids) (core-infra/normalize-cid req-cid))))
-                      p-gate (core-infra/evaluate-artifact-http-pressure
+                (let [p-gate (core-infra/evaluate-artifact-http-pressure
                               {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
                                :method :GET :replicated? replicated? :public-read-tier? public-read-tier?})]
                   (when (and (:admitted? p-gate) (:diagnose p-gate))
@@ -2059,38 +1906,25 @@
                       (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0))))
                   (if-not (:admitted? p-gate)
                     (send-http-artifact-gate-rejected! exchange target-rt :pressure p-gate)
-                    (let [cid (subs clean-path (count "/artifact/v1/blob/"))
-                          res (infra/resolve-cid-blob! target-rt cid)]
+                    (let [res (infra/resolve-cid-blob! target-rt req-cid)]
                       (if (:ok? res)
                         (let [b (:blob res)
                               bs ^bytes (:blob/bytes b)
                               ^File disk-file (:disk-file res)
                               tier1? (some? bs)
                               total-size (long (if tier1? (alength bs) (if (and disk-file (.exists disk-file)) (.length disk-file) 0)))
-                              ct (or (:blob/media-type b) "application/octet-stream")
-                              range-hdr (first (get (:request/headers req) :header/range))]
-                          (if range-hdr
-                            (if-let [[start end] (parse-byte-range range-hdr total-size)]
-                              (let [part-len (inc (- end start))
-                                    hdrs (chunk-const/safe-blob-response-headers
-                                          {:cid (:blob/cid b) :content-type ct :content-length part-len
-                                           :content-range (str "bytes " start "-" end "/" total-size)})
-                                    body (cond
-                                           (= method :HEAD) nil
-                                           tier1? (Arrays/copyOfRange bs (int start) (int (inc end)))
-                                           :else {:file disk-file :offset start :length part-len})]
-                                (send-response exchange {:response/status 206 :response/headers hdrs :response/body body}))
-                              (send-response exchange
-                                             {:response/status 416
-                                              :response/headers (chunk-const/safe-blob-response-headers
-                                                                 {:cid (:blob/cid b) :content-type ct :content-length 0
-                                                                  :content-range (str "bytes */" total-size)})
-                                              :response/body nil}))
-                            (let [hdrs (chunk-const/safe-blob-response-headers
-                                        {:cid (:blob/cid b) :content-type ct :content-length total-size})
-                                  body (cond (= method :HEAD) nil tier1? bs :else {:file disk-file :offset 0 :length total-size})]
-                              (send-response exchange {:response/status 200 :response/headers hdrs :response/body body}))))
-                        (send-http-json! exchange 404 {"ok" false "error" "blob-not-found" "cid" cid}))))))))
+                              plan (server-shared/plan-blob-byte-response
+                                    {:cid (:blob/cid b) :content-type (:blob/media-type b)
+                                     :total-size total-size :range-hdr (first (get (:request/headers req) :header/range))})
+                              body (cond
+                                     (or (= method :HEAD) (= 416 (:status plan))) nil
+                                     (= 206 (:status plan)) (if tier1?
+                                                              (Arrays/copyOfRange bs (int (:start plan)) (int (inc (:end plan))))
+                                                              {:file disk-file :offset (:start plan) :length (:length plan)})
+                                     tier1? bs
+                                     :else {:file disk-file :offset 0 :length total-size})]
+                          (send-response exchange {:response/status (:status plan) :response/headers (:headers plan) :response/body body}))
+                        (send-http-json! exchange 404 {"ok" false "error" "blob-not-found" "cid" req-cid}))))))))
 
           (= clean-path "/artifact/v1/pointer")
           (cond
@@ -2116,14 +1950,11 @@
                                                 (read-body-bounded is 65536))]
               (if body-exceeded?
                 (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
-                (let [body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                 (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                      parsed (or (when body-str (try (json/read-str body-str) (catch Exception _ nil)))
-                                 (when body-str (try (edn/read-string body-str) (catch Exception _ nil)))
-                                 (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                   (try (fressian/decode-wire body-bytes) (catch Exception _ nil))))
-                      raw-ptr (when (map? parsed) (or (get parsed "pointer") (:pointer parsed) parsed))
-                      ptr (core-infra/normalize-artifact-pointer raw-ptr)]
+                (let [ptr (server-shared/parse-artifact-pointer-payload
+                           {:body-bytes body-bytes
+                            :body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
+                                        (String. ^bytes body-bytes StandardCharsets/UTF_8))
+                            :parse-json-fn #(json/read-str %)})]
                   (if-not ptr
                     (send-http-json! exchange 400 {"ok" false "error" "invalid-pointer"})
                     (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)

@@ -11,14 +11,17 @@
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
+            [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.observability.core :as obs]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.storage.app-release :as app-release]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.data.json :as json])
             [clojure.edn :as edn]
@@ -1611,3 +1614,211 @@
                                                env-enforced?))
     :legacy-http-sunset-epoch (or (:legacy-http-sunset-epoch rt) (get-in rt [:config :legacy-http-sunset-epoch]) env-epoch)
     :current-epoch current-epoch}))
+
+;; =============================================================================
+;; 12. Wave 29A: /artifact/v1/*, /directory/v1/*, Chain-State & Quorum Planners
+;; =============================================================================
+
+(defn parse-artifact-blob-payload
+  "Parses `/artifact/v1/blob` POST body (JSON wrapper or raw bytes) via `core-infra/normalize-artifact-blob`."
+  [{:keys [body-bytes content-type header-cid parse-json-fn empty-bytes]}]
+  (let [ct (str (or content-type ""))
+        has-bytes? (and body-bytes (pos? (fressian/count-bytes body-bytes)))
+        looks-json? (and has-bytes? (or (str/includes? (str/lower-case ct) "application/json")
+                                        (= 0x7B (bit-and 0xff (aget #?(:clj ^bytes body-bytes :cljs body-bytes) 0)))))
+        parsed-json (when (and looks-json? parse-json-fn)
+                      (try (let [m (parse-json-fn body-bytes)]
+                             (when (and (map? m) (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
+                               (or (get m "blob") m)))
+                           (catch #?(:clj Exception :cljs :default) _ nil)))]
+    (if parsed-json
+      (core-infra/normalize-artifact-blob parsed-json)
+      (core-infra/normalize-artifact-blob {:bytes (or body-bytes empty-bytes)
+                                           :media-type (if (str/blank? ct) "application/octet-stream" ct)
+                                           :cid header-cid}))))
+
+(defn parse-artifact-pointer-payload
+  "Parses `/artifact/v1/pointer` POST body (JSON -> EDN -> Fressian) into normalized pointer map or nil."
+  [{:keys [body-bytes body-str parse-json-fn]}]
+  (let [try-or (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
+        parsed (or (when (and body-str parse-json-fn) (try-or #(parse-json-fn body-str)))
+                   (when body-str (try-or #(edn/read-string body-str)))
+                   (when (and body-bytes (pos? (fressian/count-bytes body-bytes))) (try-or #(fressian/decode-wire body-bytes))))
+        raw-ptr (when (map? parsed) (or (get parsed "pointer") (:pointer parsed) parsed))]
+    (core-infra/normalize-artifact-pointer raw-ptr)))
+
+(defn resolve-anchor-prev-target
+  "Returns prior `:pointer/target` CID if `ptr` updates an `anchor/*` (or optional `witness/*`) pointer to a new CID."
+  [inst ptr include-witness?]
+  (let [pstr (str (:pointer/path ptr))]
+    (when (or (str/starts-with? pstr "anchor/") (and include-witness? (str/starts-with? pstr "witness/")))
+      (let [sid (or (:subnet-id inst) (:pointer/subnet ptr))
+            prev-target (:pointer/target (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                             (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])))]
+        (when (and (string? prev-target) (not= prev-target (:pointer/target ptr))) prev-target)))))
+
+(defn evaluate-chunk-store-quota
+  "Resolves effective `:max-chunk-store-bytes` from config maps and runs `chunk-const/evaluate-chunk-quota`."
+  [{:keys [committed-bytes staged-unhashed-bytes incoming-bytes config rt-config]}]
+  (chunk-const/evaluate-chunk-quota
+   {:committed-bytes (long (or committed-bytes 0))
+    :staged-unhashed-bytes (long (or staged-unhashed-bytes 0))
+    :incoming-bytes (long (or incoming-bytes 0))
+    :max-quota-bytes (or (get-in config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes config)
+                         (get-in rt-config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes rt-config)
+                         chunk-const/default-infra-chunk-quota-bytes)}))
+
+(defn plan-artifact-blob-post-gates
+  "Evaluates post-auth enforcement, deferred peer pressure, staged-atom presence, chunk quota,
+   and blob auth for `POST /artifact/v1/blob`. Returns `{:ok? true ...}` or structured rejection."
+  [{:keys [method path metering-mode replicated? defer-peer-pressure? pressure-fn staged-missing? quota-res auth-res]}]
+  (let [peer-auth-ok? (and replicated? (true? (:ok? auth-res)))
+        post-enf (core-infra/evaluate-http-artifact-enforcement
+                  {:method method :path path :metering-mode metering-mode :replicated? replicated? :peer-auth-verified? peer-auth-ok?})
+        post-p (if defer-peer-pressure? (pressure-fn peer-auth-ok?) {:admitted? true})
+        admitted-p-diag (when (and (:admitted? post-p) (:diagnose post-p)) (:diagnose post-p))]
+    (cond
+      (not (:admitted? post-enf)) {:ok? false :kind :enforcement :gate post-enf :admitted-pressure-diag admitted-p-diag}
+      (not (:admitted? post-p)) {:ok? false :kind :pressure :gate post-p}
+      staged-missing? {:ok? false :kind :staged-missing :status 503
+                       :body {"ok" false "error" "admission-control-source-missing"}
+                       :diagnose {:effect :diagnose :reason :admission-control-source-missing :source :staged-unhashed-bytes-atom}
+                       :admitted-pressure-diag admitted-p-diag}
+      (not (:ok? quota-res)) {:ok? false :kind :quota :status 507
+                              :body {"ok" false "error" "chunk-store-quota-exceeded"
+                                     "bytes_at_rest" (:bytes-at-rest quota-res) "quota_bytes" (:quota-bytes quota-res)}
+                              :admitted-pressure-diag admitted-p-diag}
+      (not (:ok? auth-res)) {:ok? false :kind :auth :status (if (:retryable? auth-res) 503 403)
+                             :headers (when (:retryable? auth-res) {"Retry-After" "5"})
+                             :body {"ok" false "error" (name (or (:error auth-res) :http-blob-auth-failed))}
+                             :diagnose (:diagnose auth-res) :admitted-pressure-diag admitted-p-diag}
+      :else {:ok? true :sender (:sender auth-res) :legacy-wallclock? (boolean (:legacy-wallclock? auth-res))
+             :auth-diagnose (:diagnose auth-res) :admitted-pressure-diag admitted-p-diag})))
+
+(defn plan-blob-byte-response
+  "Pure 200 / 206 / 416 byte-range and `chunk-const/safe-blob-response-headers` planner."
+  [{:keys [cid content-type total-size range-hdr]}]
+  (let [ct (or content-type "application/octet-stream")
+        sz (long total-size)
+        hdrs #(chunk-const/safe-blob-response-headers (merge {:cid cid :content-type ct} %))]
+    (if range-hdr
+      (if-let [[start end] (core-infra/parse-byte-range range-hdr sz)]
+        (let [part-len (inc (- (long end) (long start)))]
+          {:status 206 :start (long start) :end (long end) :length part-len
+           :headers (hdrs {:content-length part-len :content-range (str "bytes " start "-" end "/" sz)})})
+        {:status 416 :length 0 :headers (hdrs {:content-length 0 :content-range (str "bytes */" sz)})})
+      {:status 200 :start 0 :end (dec sz) :length sz :headers (hdrs {:content-length sz})})))
+
+(defn evaluate-blob-get-enforcement
+  "Evaluates `GET/HEAD /artifact/v1/blob/<cid>` enforcement gate & public-read-tier flag."
+  [{:keys [method path metering-mode pub-blob-cids pub-web-target? matching-ptrs admitted-subnet
+           read-auth-ok? config meter-policy ncid policy]}]
+  {:enf-gate (core-infra/evaluate-http-artifact-enforcement
+              {:method method :path path :metering-mode metering-mode :replicated? false :peer-auth-verified? false
+               :public-blob-cids pub-blob-cids :public-web-pointer-target? (boolean pub-web-target?)
+               :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target? matching-ptrs admitted-subnet (boolean read-auth-ok?))
+               :allow-unauthenticated-blob-get? (or (:allow-unauthenticated-blob-get? config) (:allow-unauthenticated-blob-get? meter-policy))})
+   :public-read-tier? (boolean (or pub-web-target? (= :public policy) (contains? (set pub-blob-cids) ncid)))})
+
+(defn plan-resolved-blob-response
+  "Pure cross-platform response planner for resolved web/dist blobs (`render-resolved-blob` in JVM
+   and `send-resolved-blob!` in Node.js): resolves Content-Type, pointer auth headers, 304, 206/416, or 200."
+  [{:keys [resolved fallback-name total-size inm range-hdr extra-headers include-vary-on-304?]}]
+  (let [blob (:blob resolved)
+        cid (:blob/cid blob)
+        raw-ct (:blob/media-type blob)
+        ptr (:pointer resolved)
+        ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr) (:authority-pubkey ptr) (:authority ptr))
+        ptr-seq (or (:pointer/seq ptr) (:seq ptr))
+        ptr-sig (or (:pointer/sig ptr) (:pointer/signature ptr) (:signature ptr) (:sig ptr))
+        path-ct (core-infra/content-type-for-file fallback-name)
+        ct (cond (and (string? raw-ct) (not (str/blank? raw-ct)) (not (contains? core-infra/default-extension-media-types raw-ct))) raw-ct
+                 (not= path-ct "application/octet-stream") path-ct
+                 (and (string? raw-ct) (not (str/blank? raw-ct))) raw-ct
+                 :else "application/octet-stream")
+        etag (str "\"" cid "\"")
+        auth-hdrs (cond-> (merge {} extra-headers)
+                    cid (assoc "X-Bitecho-Blob-Cid" cid)
+                    ptr-pk (assoc "X-Bitecho-Pointer-Pubkey" ptr-pk)
+                    ptr-seq (assoc "X-Bitecho-Pointer-Seq" (str ptr-seq))
+                    ptr-sig (assoc "X-Bitecho-Pointer-Signature" ptr-sig))
+        sz (long total-size)]
+    (cond
+      (core-infra/etag-matches? inm etag)
+      (let [h304 (assoc auth-hdrs "ETag" etag "Cache-Control" "public, max-age=3600")]
+        {:action :not-modified :status 304 :cid cid :content-type ct :etag etag
+         :headers (if include-vary-on-304? (core-infra/merge-vary-accept-encoding h304) h304)})
+      range-hdr
+      (if-let [[start end] (core-infra/parse-byte-range range-hdr sz)]
+        (let [part-len (inc (- (long end) (long start)))]
+          {:action :range :status 206 :cid cid :content-type ct :etag etag :start (long start) :end (long end) :length part-len
+           :headers (assoc auth-hdrs "Content-Type" ct "Content-Range" (str "bytes " start "-" end "/" sz)
+                           "Accept-Ranges" "bytes" "Content-Length" (str part-len) "ETag" etag "X-Checksum-SHA256" (or cid ""))})
+        {:action :range-not-satisfiable :status 416 :cid cid :content-type ct :etag etag
+         :headers {"Content-Range" (str "bytes */" sz)}})
+      :else
+      {:action :full :status 200 :cid cid :content-type ct :etag etag :total-size sz
+       :auth-headers (assoc auth-hdrs "ETag" etag "X-Checksum-SHA256" (or cid ""))})))
+
+(defn evaluate-chain-state-auth!
+  "Cross-platform `/relay/v1/chain-state` auth evaluator & defense-state updater."
+  [{:keys [req-map def-atom config inst socket-ip now-ms]}]
+  (let [cur-def (or (when def-atom (:defense-state @def-atom)) (defense/init-defense-state))
+        auth-ev (relay/evaluate-chain-state-request
+                 req-map cur-def
+                 {:trusted-socket-addr socket-ip :trusted-cosign-pubkeys (:trusted-cosign-pubkeys config)
+                  :validator-committee (or (:validator-committee config) (get-in inst [:streamlet :validators]))
+                  :allowed-peer-pubkeys (:allowed-peer-pubkeys config)
+                  :require-chain-state-auth? (:require-chain-state-auth? config) :now-ms now-ms})]
+    (when (and def-atom (:defense-state auth-ev)) (swap! def-atom assoc :defense-state (:defense-state auth-ev)))
+    auth-ev))
+
+(defn evaluate-validator-epoch-quorum
+  "Pure `2f+1` validator chain-state quorum & monotonic finalized-epoch evaluator for `sync-runtime-epoch-from-validators!`."
+  [{:keys [bootstrap rt-mirror snaps pubkey nonce trusted cur-ep]}]
+  (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
+        t-ep (or (seq (hub-sync/trusted-validators-for-epoch (merge {:bootstrap bootstrap} rt-mirror) snap-ep)) trusted)
+        q-res (if (empty? snaps)
+                {:ok? false :error "no-inband-snapshots-returned"}
+                (hub-sync/verify-chain-state-quorum
+                 snaps {:expected-pubkey pubkey :expected-nonce nonce :trusted-validators t-ep :min-finalized-epoch 0 :max-epoch-skew 2}))]
+    (if-not (:ok? q-res)
+      {:ok? false :error :validator-epoch-quorum-failed :detail (:error q-res)
+       :diagnose {:type :diagnose :reason :validator-epoch-quorum-failed :detail (:error q-res) :responses (count snaps)}}
+      (let [q-thresh (max 1 (long (Math/ceil (/ (* 2.0 (count t-ep)) 3.0))))
+            agreed-set (set (:validators q-res))
+            sorted-eps (->> snaps (filter #(contains? agreed-set (or (:validator-pubkey %) (get % "validator_pubkey"))))
+                            (keep #(or (:finalized-epoch %) (get % "finalized_epoch"))) (map long) sort vec)
+            agreed (if (seq sorted-eps) (nth sorted-eps (max 0 (- (count sorted-eps) q-thresh)))
+                       (long (or (get-in q-res [:snapshot :finalized-epoch]) 0)))]
+        (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
+          {:ok? false :error :validator-epoch-regressive :current cur-ep :proposed agreed
+           :diagnose {:type :diagnose :reason :validator-epoch-regressive :current cur-ep :proposed agreed}}
+          {:ok? true :epoch agreed :quorum-count (:quorum-count q-res) :validators (:validators q-res)})))))
+
+(defn parse-directory-post-payload
+  "Parses `POST /directory/v1/*` Fressian or JSON body into `{:fressian? :pop-map :rotation-record}`."
+  [{:keys [content-type body-bytes parse-json-fn]}]
+  (let [fressian? (str/includes? (str/lower-case (str (or content-type ""))) "fressian")
+        parsed (try (if fressian? (fressian/decode-wire body-bytes) (parse-json-fn body-bytes))
+                    (catch #?(:clj Exception :cljs :default) _ nil))
+        pop-map (if (and (map? parsed) (map? (or (get parsed "pop") (:pop parsed))))
+                  (or (get parsed "pop") (:pop parsed))
+                  parsed)]
+    {:fressian? fressian?
+     :pop-map pop-map
+     :rotation-record (when (map? parsed) (or (get parsed "rotation_record") (get parsed "rotation-record") (:rotation-record parsed)))}))
+
+(defn submit-directory-registration!
+  "Submits a pre-built directory `built` blob + pointer via `submit-event!`, returning `{:status :body :error}`."
+  [{:keys [built net-uri dir-path now-ms submit-event!]}]
+  (if-not (:ok? built)
+    {:status 400 :body {"ok" false "error" "invalid-directory-pop"}}
+    (let [{:keys [auth-pub blob desc-wire pubkey ptr-res pointer]} built
+          blob-res (when pointer (submit-event! {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms}))
+          ptr-sub (when (:applied? blob-res) (submit-event! {:type :publish-pointer :pointer pointer :sender auth-pub :now-ms now-ms}))]
+      (if (and pointer (:applied? blob-res) (:applied? ptr-sub))
+        {:status 200 :body {"ok" true "network_uri" net-uri "path" dir-path "uri" (str net-uri "/" dir-path)
+                            "pubkey" pubkey "cid" (:blob/cid blob) "descriptor" desc-wire}}
+        (let [err-kw (or (:error ptr-sub) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
+          {:status 403 :error err-kw :body {"ok" false "error" (name err-kw) "path" dir-path}})))))
