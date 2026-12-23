@@ -130,15 +130,22 @@
                                 (let [model (reduce
                                              (fn [{:keys [max-seq ov stale]} ptr]
                                                (let [s (:seq ptr)
+                                                     raw-ov (get-in ptr [:domains :envelope-v2])
+                                                     norm-ov (when (and (map? raw-ov) (seq raw-ov)) raw-ov)
+                                                     idem? (and (number? max-seq)
+                                                                (number? s)
+                                                                (= (long s) (long max-seq))
+                                                                (= norm-ov ov))
                                                      stale? (and (number? max-seq)
+                                                                 (not idem?)
                                                                  (or (not (number? s))
                                                                      (<= (long s) (long max-seq))))]
-                                                 (if stale?
-                                                   {:max-seq max-seq :ov ov :stale (inc stale)}
-                                                   (let [next-ov (get-in ptr [:domains :envelope-v2])]
-                                                     {:max-seq (if (number? s) (long s) max-seq)
-                                                      :ov (when (and (map? next-ov) (seq next-ov)) next-ov)
-                                                      :stale stale}))))
+                                                 (cond
+                                                   idem? {:max-seq max-seq :ov ov :stale stale}
+                                                   stale? {:max-seq max-seq :ov ov :stale (inc stale)}
+                                                   :else {:max-seq (if (number? s) (long s) max-seq)
+                                                          :ov norm-ov
+                                                          :stale stale})))
                                              {:max-seq nil :ov nil :stale 0}
                                              ptrs)
                                       final-st (reduce ln-shared/apply-config-pointer-env2-override {} ptrs)]

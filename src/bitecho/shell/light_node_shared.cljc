@@ -272,30 +272,47 @@
           (assoc :principal-id (:principal-id pqc-opts)))))))
 
 (defn apply-config-pointer-env2-override
-  "Wave 30B (W4) + Wave 32B (`31B L2`): Extracts `:domains :envelope-v2` from a verified
-   2-of-3 `W4_MS` config pointer into runtime state `:config-pointer-env2-override`
-   (or dissocs when absent/empty), enforcing a strict monotonic `:seq` replay guard
-   (`:config-pointer-env2-seq`) so stale or replayed pointers (`<= prev-seq` or missing
-   `:seq` after a sequenced pointer) are ignored with a counted diagnostic (Rule 5)."
+  "Wave 30B (W4) + Wave 32B (`31B L2`) + Wave 33 (`P2`): Extracts `:domains :envelope-v2`
+   from a verified 2-of-3 `W4_MS` config pointer into runtime state
+   `:config-pointer-env2-override` (or dissocs when absent/empty), enforcing a strict
+   monotonic `:seq` replay guard (`:config-pointer-env2-seq`):
+   - Same `:seq` with identical normalized `:domains :envelope-v2` is an idempotent 0-diag
+     no-op (prevents 60s steady-state re-poll false trips on Stop Trigger #2).
+   - Strict regression (`< prev-seq`), missing `:seq` after a sequenced pointer, OR
+     same-`:seq` equivocation (different `:domains :envelope-v2`) is ignored with a counted
+     diagnostic (`:config-pointer-env2-stale-seq`, Rule 5)."
   [state ptr]
   (let [st (or state {})
         prev-seq (:config-pointer-env2-seq st)
         new-seq (when (map? ptr) (:seq ptr))
+        raw-ov (when (map? ptr) (get-in ptr [:domains :envelope-v2]))
+        norm-ov (when (and (map? raw-ov) (seq raw-ov)) raw-ov)
+        prev-ov (:config-pointer-env2-override st)
+        same-seq-idempotent? (and (number? prev-seq)
+                                  (number? new-seq)
+                                  (= (long new-seq) (long prev-seq))
+                                  (= norm-ov prev-ov))
         stale? (and (number? prev-seq)
+                    (not same-seq-idempotent?)
                     (or (not (number? new-seq))
                         (<= (long new-seq) (long prev-seq))))]
-    (if stale?
+    (cond
+      same-seq-idempotent?
+      st
+
+      stale?
       (-> st
           (update-in [:diagnostics :config-pointer-env2-stale-seq] (fnil inc 0))
           (assoc-in [:diagnostics :last-config-pointer-env2-stale]
                     {:prev-seq (long prev-seq)
                      :seen-seq (when (number? new-seq) (long new-seq))}))
-      (let [ov (when (map? ptr) (get-in ptr [:domains :envelope-v2]))
-            st' (if (number? new-seq)
+
+      :else
+      (let [st' (if (number? new-seq)
                   (assoc st :config-pointer-env2-seq (long new-seq))
                   st)]
-        (if (and (map? ov) (seq ov))
-          (assoc st' :config-pointer-env2-override ov)
+        (if norm-ov
+          (assoc st' :config-pointer-env2-override norm-ov)
           (dissoc st' :config-pointer-env2-override))))))
 
 (defn apply-config-pointer-env2-override!

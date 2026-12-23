@@ -6646,7 +6646,7 @@
                                      :ctrl-svc ctrl-svc :stop-mdns! (when mdns-svc #(mdns/stop-mdns-service! mdns-svc))
                                      :ingress-listener ingress-listener}))
                        _ (when-let [su (start-light-node-auto-updater!
-                                        opts identity events-out stop-all!
+                                        (assoc opts :state-atom state-atom) identity events-out stop-all!
                                         #(save-light-state! state-file @state-atom) conn-atom)]
                            (reset! stop-updater-atom su))
                        _ (when (:max-events-log-bytes opts)
