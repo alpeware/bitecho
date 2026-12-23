@@ -1499,6 +1499,253 @@
       (and peer-id (peer-v2? peer-id)) :v2
       :else :v1)))
 
+(defn v1-event->envelope-v2
+  "Pure converter from a supported outbound Phase-A v1 agent event map into an unsigned
+   canonical S5-1a Envelope v2 (`:v 2`) Outer Header + Typed `:body` map.
+   Returns `{:ok? true :family <kw> :envelope <map>}` or `{:ok? false :error <kw>}`."
+  ([event] (v1-event->envelope-v2 event {}))
+  ([event opts]
+   (if-not (map? event)
+     {:ok? false :error :env2-unsupported-v1-event}
+     (let [opts (if (map? opts) opts {})
+           ev-type (or (:type event) (:bitecho/type event))
+           net-uri (or (:net-uri opts) (:network-uri opts) default-net-uri)
+           peer-id (when (and (string? (:peer-id opts)) (not (str/blank? (:peer-id opts))))
+                     (:peer-id opts))
+           cap (when (map? (:cap opts)) (:cap opts))
+           eff-cap (or cap {:min-v 1 :max-v 2})
+           epoch (or (:epoch opts) (:epoch event))
+           ts-ms (or (:ts-ms opts) (:ts-ms event))
+           base-outer (fn [family id to subnet]
+                        (cond-> {:v 2
+                                 :t family
+                                 :id id
+                                 :net net-uri
+                                 :to (or (:to opts) to)
+                                 :cap eff-cap}
+                          (and (string? subnet) (not (str/blank? subnet))) (assoc :subnet subnet)
+                          (schema/nat-int-val? epoch) (assoc :epoch (long epoch))
+                          (schema/nat-int-val? ts-ms) (assoc :ts-ms (long ts-ms))))]
+       (cond
+         (contains? #{:rpc-req :peer-rpc-req} ev-type)
+         (let [req-id (or (:req-id event) (:id event))
+               op (:op event)
+               payload (if (map? (:payload event)) (:payload event) {})]
+           (if (and (string? req-id) (not (str/blank? req-id)) (keyword? op))
+             (let [body (cond-> {:id req-id
+                                 :op op
+                                 :payload payload}
+                          (schema/nat-int-val? (:ts-ms event)) (assoc :ts-ms (long (:ts-ms event)))
+                          (some? (:dedup-id event)) (assoc :idem-key (:dedup-id event))
+                          (some? (:grant event)) (assoc :grant (:grant event))
+                          (some? (:payment event)) (assoc :payment (:payment event))
+                          (some? (:voucher event)) (assoc :voucher (:voucher event))
+                          (map? (:meta event)) (assoc :meta (:meta event)))
+                   outer (assoc (base-outer :rpc/call req-id
+                                            {:kind :validator :id (or peer-id "any")}
+                                            (:subnet-id event))
+                                :body body)]
+               {:ok? true :family :rpc/call :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         (contains? #{:rpc-res :peer-rpc-res} ev-type)
+         (let [req-id (or (:req-id event) (:in-reply-to event))
+               op (:op event)]
+           (if (and (string? req-id) (not (str/blank? req-id)) (keyword? op) (boolean? (:ok? event)))
+             (let [body (cond-> {:in-reply-to req-id
+                                 :op op
+                                 :ok? (:ok? event)}
+                          (contains? event :data) (assoc :data (:data event))
+                          (contains? event :error) (assoc :error (:error event))
+                          (contains? event :settlement-receipt) (assoc :settlement-receipt (:settlement-receipt event))
+                          (contains? event :diagnose) (assoc :diagnose (:diagnose event)))
+                   outer (assoc (base-outer :rpc/reply req-id
+                                            {:kind :peer :id (or peer-id "reply")}
+                                            (:subnet-id event))
+                                :body body)]
+               {:ok? true :family :rpc/reply :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         (= :broadcast ev-type)
+         (let [subnet (or (:subnet-id event) (:subnet event))
+               body-val (:body event)
+               msg-id (or (:msg-id event) (canonical-gossip-content-id body-val))
+               bseq (:seq event)]
+           (if (and (string? subnet) (not (str/blank? subnet))
+                    (string? msg-id) (not (str/blank? msg-id))
+                    (schema/nat-int-val? bseq)
+                    (some? body-val))
+             (let [body (cond-> {:subnet subnet
+                                 :msg-id msg-id
+                                 :seq (long bseq)
+                                 :body body-val}
+                          (some? (:key-epoch event)) (assoc :key-epoch (:key-epoch event))
+                          (some? (:suite-id event)) (assoc :suite-id (:suite-id event))
+                          (some? (:burn-amount event)) (assoc :burn-amount (:burn-amount event))
+                          (schema/nat-int-val? (:epoch event)) (assoc :epoch (long (:epoch event))))
+                   outer (assoc (base-outer :gossip/msg msg-id
+                                            {:kind :subnet :id subnet}
+                                            subnet)
+                                :body body)]
+               {:ok? true :family :gossip/msg :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         (= :record-put ev-type)
+         (let [subnet (:pointer/subnet event)
+               path (:pointer/path event)
+               rseq (:pointer/seq event)
+               tcid (:pointer/target event)]
+           (if (and (string? subnet) (not (str/blank? subnet))
+                    (string? path) (not (str/blank? path))
+                    (schema/pos-int-val? rseq))
+             (let [rec-id (or (:id event) (str subnet ":" path ":" rseq))
+                   body (cond-> {:subnet subnet
+                                 :path path
+                                 :seq (long rseq)
+                                 :target-cid tcid}
+                          (some? (:pointer/mode event)) (assoc :mode (:pointer/mode event))
+                          (some? (:pointer/leader-term event)) (assoc :leader-term (:pointer/leader-term event)))
+                   outer (assoc (base-outer :record/put rec-id
+                                            {:kind :subnet :id subnet}
+                                            subnet)
+                                :body body)]
+               {:ok? true :family :record/put :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         (contains? valid-session-msg-kinds ev-type)
+         (let [sid (:session-id event)
+               ctr (:counter event)
+               ct (:ciphertext event)]
+           (if (and (string? sid) (not (str/blank? sid))
+                    (schema/nat-int-val? ctr)
+                    (some? ct))
+             (let [msg-id (or (:id event) (str sid ":" ctr))
+                   body (cond-> {:session-id sid
+                                 :counter (long ctr)
+                                 :ciphertext ct
+                                 :kind ev-type}
+                          (some? (:kem-ct event)) (assoc :kem-ct (:kem-ct event))
+                          (some? (:suite-id event)) (assoc :suite-id (:suite-id event)))
+                   outer (assoc (base-outer :session/msg msg-id
+                                            {:kind :peer :id (or peer-id sid)}
+                                            (:subnet-id event))
+                                :body body)]
+               {:ok? true :family :session/msg :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         (= :tx-intent ev-type)
+         (let [tx-id (:tx-id event)
+               sender (:sender event)
+               ops (:ops event)
+               nonce (:nonce event)]
+           (if (and (string? tx-id) (not (str/blank? tx-id))
+                    (string? sender) (not (str/blank? sender))
+                    (vector? ops) (seq ops)
+                    (schema/nat-int-val? nonce))
+             (let [body (cond-> {:tx-id tx-id
+                                 :sender sender
+                                 :ops ops
+                                 :nonce (long nonce)}
+                          (some? (:fee-ech event)) (assoc :fee-ech (:fee-ech event)))
+                   outer (assoc (base-outer :tx/intent tx-id
+                                            {:kind :validator :id (or peer-id "any")}
+                                            (:subnet-id event))
+                                :body body)]
+               {:ok? true :family :tx/intent :envelope outer})
+             {:ok? false :error :env2-unsupported-v1-event}))
+
+         :else
+         {:ok? false :error :env2-unsupported-v1-event})))))
+
+(defn- build-outbound-selection-state
+  [opts]
+  (let [base (if (map? (:env2-state opts))
+               (assoc (:env2-state opts) :emit-v2? true)
+               (init-peer-wire-caps {:emit-v2? true}))
+        pid (:peer-id opts)]
+    (if (and (true? (:peer-supports-v2? opts))
+             (string? pid)
+             (not (str/blank? pid)))
+      (let [root (resolve-canonical-peer-root pid (:alias-registry opts))]
+        (assoc-in base [:peer-caps root] {:min-v 1 :max-v 2}))
+      base)))
+
+(defn maybe-wrap-outbound-envelope-v2
+  "Pure Wave 17B single-authority outbound Envelope v2 gate:
+   - Returns `{:ok? false :wire-version :v1 :reason :env2-emit-disabled}` whenever `:envelope-v2-emit?`
+     is not strictly `true` (default OFF).
+   - Translates `event` via `v1-event->envelope-v2`, selects wire version via
+     `select-outbound-wire-version` (honoring N-1 mixed-peer and mixed-subnet safety),
+     enforces PQC signer (`:allow-v0? false` default), signs via `sign-envelope-v2`,
+     and validates the signed frame fail-closed.
+   - Any signer/signing failure falls back safely to `:v1` with a Rule 5 `:diagnose` map."
+  [event signer opts]
+  (let [opts (if (map? opts) opts {})
+        fallback-diag (fn [reason]
+                        {:effect :diagnose
+                         :type :diagnose
+                         :reason :env2-outbound-fallback-v1
+                         :detail reason})]
+    (if-not (true? (:envelope-v2-emit? opts))
+      {:ok? false :wire-version :v1 :reason :env2-emit-disabled}
+      (let [conv (v1-event->envelope-v2 event opts)]
+        (if-not (:ok? conv)
+          {:ok? false :wire-version :v1 :reason (:error conv)}
+          (let [family (:family conv)
+                sel-state (build-outbound-selection-state opts)
+                chosen (select-outbound-wire-version
+                        sel-state
+                        {:family family
+                         :peer-id (:peer-id opts)
+                         :subnet-subscriber-ids (:subnet-subscriber-ids opts)
+                         :subnet-min-version (:subnet-min-version opts)
+                         :alias-registry (:alias-registry opts)})]
+            (if-not (= :v2 chosen)
+              {:ok? false :wire-version :v1 :reason :env2-peer-v1-only}
+              (cond
+                (not (and (map? signer)
+                          (keyword? (:signer-alg signer))
+                          (some? (:signer-pk signer))
+                          (some? (:signer-sk signer))))
+                {:ok? false
+                 :wire-version :v1
+                 :reason :env2-missing-signer
+                 :diagnose (fallback-diag :env2-missing-signer)}
+
+                (and (not (true? (:allow-v0? opts)))
+                     (not (principal/pqc-signer-alg? (:signer-alg signer))))
+                {:ok? false
+                 :wire-version :v1
+                 :reason :env2-pqc-signer-required
+                 :diagnose (fallback-diag :env2-pqc-signer-required)}
+
+                :else
+                (let [derived (principal/derive-principal-id (:signer-alg signer) (:signer-pk signer))
+                      from-pid (or (:from opts) (:principal-id derived))]
+                  (if-not (and (string? from-pid) (not (str/blank? from-pid)))
+                    {:ok? false
+                     :wire-version :v1
+                     :reason :env2-invalid-signer-principal
+                     :diagnose (fallback-diag :env2-invalid-signer-principal)}
+                    (let [unsigned (assoc (:envelope conv) :from from-pid)
+                          sres (sign-envelope-v2 unsigned signer opts)]
+                      (if-not (:ok? sres)
+                        {:ok? false
+                         :wire-version :v1
+                         :reason (or (:error sres) :env2-sign-failed)
+                         :diagnose (fallback-diag (or (:error sres) :env2-sign-failed))}
+                        (let [signed-env (:envelope sres)
+                              vres (validate-envelope-v2 signed-env {:from-wire? true})]
+                          (if-not (:ok? vres)
+                            {:ok? false
+                             :wire-version :v1
+                             :reason (or (:error vres) :env2-invalid-signed-envelope)
+                             :diagnose (fallback-diag (or (:error vres) :env2-invalid-signed-envelope))}
+                            {:ok? true
+                             :wire-version :v2
+                             :family family
+                             :envelope signed-env}))))))))))))))
+
 (defn apply-unpin-epoch
   "Operator forward-fix hatch (`D4`, `--envelope-v2-unpin-epoch`): clears pins recorded at
    `pinned-epoch <= cutoff-epoch` and emits a counted `:env2-pin-reset` audit diagnostic."

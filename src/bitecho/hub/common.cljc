@@ -354,37 +354,48 @@
 
 (defn wrap-agent-event
   "Pure portable `.cljc` agent envelope wrapper (identical wire layout across JVM and CLJS,
-   zero dependency on `bitecho.core.mesh` or `bitecho.rpc.*`)."
+   zero dependency on `bitecho.core.mesh` or `bitecho.rpc.*`).
+   5-arity accepts optional `opts`; when `:envelope-v2-emit?` is strictly `true` AND a
+   caller-supplied `:envelope-v2-encoder` function returns a signed `:v 2` map with `:proof`,
+   emits that v2 envelope; otherwise remains strictly v1."
   ([event pubkey privkey]
-   (wrap-agent-event event pubkey privkey nil))
+   (wrap-agent-event event pubkey privkey nil nil))
   ([event pubkey privkey dac]
-   (let [sub-id (str (or (:subnet-id event) "global"))]
-     (if (or (nil? privkey) (= :defer-crypto privkey))
-       (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)
-             effective-dac (or dac (:dac event))
-             base (cond-> {:protocol-version current-wire-version
-                           :wire-format current-wire-format
-                           :subnet-id sub-id
-                           :agent-pubkey pubkey
-                           :event clean}
-                    effective-dac (assoc :dac effective-dac))]
-         (assoc base :crypto-effect {:effect :sign-and-emit
-                                     :sender pubkey
-                                     :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]
-                                     :signature-field :signature
-                                     :envelope base}))
-       (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)
-             sb (crypto/canonical-signing-bytes [(or pubkey "") (crypto/canonicalize-agent-event clean)])
-             sig (crypto/sign privkey sb)
-             sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
-             effective-dac (or dac (:dac event))]
-         (cond-> {:protocol-version current-wire-version
-                  :wire-format current-wire-format
-                  :subnet-id sub-id
-                  :agent-pubkey pubkey
-                  :event clean
-                  :signature sig-hex}
-           effective-dac (assoc :dac effective-dac)))))))
+   (wrap-agent-event event pubkey privkey dac nil))
+  ([event pubkey privkey dac opts]
+   (let [sub-id (str (or (:subnet-id event) "global"))
+         clean (dissoc event :sender :sender-pubkey-bytes :rng)
+         effective-dac (or dac (:dac event))
+         v2-candidate (when (and (map? opts)
+                                 (true? (:envelope-v2-emit? opts))
+                                 (fn? (:envelope-v2-encoder opts)))
+                        ((:envelope-v2-encoder opts) clean pubkey privkey effective-dac opts))]
+     (if (and (map? v2-candidate)
+              (= 2 (:v v2-candidate))
+              (map? (:proof v2-candidate)))
+       v2-candidate
+       (if (or (nil? privkey) (= :defer-crypto privkey))
+         (let [base (cond-> {:protocol-version current-wire-version
+                             :wire-format current-wire-format
+                             :subnet-id sub-id
+                             :agent-pubkey pubkey
+                             :event clean}
+                      effective-dac (assoc :dac effective-dac))]
+           (assoc base :crypto-effect {:effect :sign-and-emit
+                                       :sender pubkey
+                                       :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]
+                                       :signature-field :signature
+                                       :envelope base}))
+         (let [sb (crypto/canonical-signing-bytes [(or pubkey "") (crypto/canonicalize-agent-event clean)])
+               sig (crypto/sign privkey sb)
+               sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+           (cond-> {:protocol-version current-wire-version
+                    :wire-format current-wire-format
+                    :subnet-id sub-id
+                    :agent-pubkey pubkey
+                    :event clean
+                    :signature sig-hex}
+             effective-dac (assoc :dac effective-dac))))))))
 
 (defn build-gossip-envelope
   "Builds and signs a `:receive-gossip` agent envelope purely across JVM and CLJS."

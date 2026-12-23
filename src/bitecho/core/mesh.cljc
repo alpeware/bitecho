@@ -11,6 +11,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
@@ -577,26 +578,82 @@
       (or (nil? fmt)
           (contains? supported-wire-formats fmt)))))
 
+(defn- resolve-wrap-env2-emit?
+  [opts]
+  (cond
+    (not (map? opts)) false
+    (map? (:env2-policy-inputs opts))
+    (let [{:keys [cli-flags explicit-cli-keys config-pointer-override]} (:env2-policy-inputs opts)
+          resolved (flags/resolve-effective-envelope-v2-policy
+                    cli-flags
+                    {:explicit-cli-keys explicit-cli-keys
+                     :config-pointer-override config-pointer-override})]
+      (and (true? (:ok? resolved))
+           (true? (:envelope-v2-emit? resolved))))
+    :else
+    (true? (:envelope-v2-emit? opts))))
+
+(defn encode-agent-envelope-wire
+  "Encodes an outbound v1 or v2 agent envelope to wire bytes:
+   - `:v 2` Envelope v2 frames use `env2/canonical-envelope-v2-bytes` (canonical zero-backref
+     Fressian required by strict `decode-envelope-v2-wire`).
+   - v1 frames use `fressian/encode-wire`."
+  [env]
+  (if (and (map? env) (= 2 (:v env)))
+    (env2/canonical-envelope-v2-bytes env)
+    (fressian/encode-wire env)))
+
+(defn- wrap-agent-event-v1
+  [event agent-pubkey-hex agent-privkey-bytes dac]
+  (let [clean-event (dissoc event :sender :sender-pubkey-bytes :rng)
+        sub-id (str (or (:subnet-id event) "global"))
+        sb (agent-event-signing-bytes agent-pubkey-hex clean-event)
+        sig (crypto/sign agent-privkey-bytes sb)
+        sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
+        effective-dac (or dac (:dac event))]
+    (cond-> {:protocol-version current-wire-version
+             :wire-format current-wire-format
+             :subnet-id sub-id
+             :agent-pubkey agent-pubkey-hex
+             :event clean-event
+             :signature sig-hex}
+      effective-dac (assoc :dac effective-dac))))
+
+(defn wrap-agent-event-detailed
+  "Pure Wave 17B outbound wrapper returning `{:envelope ... :wire-version (:v1 | :v2)}`
+   plus optional `:fallback-reason` and Rule 5 `:diagnose` on opt-in v2 fallback.
+   Strictly emits `:v1` whenever `:envelope-v2-emit?` is not explicitly enabled."
+  ([event agent-pubkey-hex agent-privkey-bytes]
+   (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes nil nil))
+  ([event agent-pubkey-hex agent-privkey-bytes dac]
+   (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac nil))
+  ([event agent-pubkey-hex agent-privkey-bytes dac opts]
+   (if-not (resolve-wrap-env2-emit? opts)
+     {:envelope (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes dac)
+      :wire-version :v1}
+     (let [signer (or (:mldsa65-signer opts) (:signer opts))
+           res (env2/maybe-wrap-outbound-envelope-v2
+                event signer (assoc opts :envelope-v2-emit? true))]
+       (if (and (:ok? res) (= :v2 (:wire-version res)))
+         {:envelope (:envelope res)
+          :wire-version :v2
+          :family (:family res)}
+         (cond-> {:envelope (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes dac)
+                  :wire-version :v1
+                  :fallback-reason (:reason res)}
+           (:diagnose res) (assoc :diagnose (:diagnose res))))))))
+
 (defn wrap-agent-event
   "Wraps an agent event into an envelope signed with agent-privkey-bytes.
    Optionally attaches a DAC to the envelope if provided.
-   Includes :protocol-version current-wire-version and :wire-format for rolling upgrade compatibility."
+   Includes :protocol-version current-wire-version and :wire-format for rolling upgrade compatibility.
+   5-arity accepts optional `opts` map (`:envelope-v2-emit?` strictly `false` by default)."
   ([event agent-pubkey-hex agent-privkey-bytes]
-   (wrap-agent-event event agent-pubkey-hex agent-privkey-bytes nil))
+   (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes nil))
   ([event agent-pubkey-hex agent-privkey-bytes dac]
-   (let [clean-event (dissoc event :sender :sender-pubkey-bytes :rng)
-         sub-id (str (or (:subnet-id event) "global"))
-         sb (agent-event-signing-bytes agent-pubkey-hex clean-event)
-         sig (crypto/sign agent-privkey-bytes sb)
-         sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
-         effective-dac (or dac (:dac event))]
-     (cond-> {:protocol-version current-wire-version
-              :wire-format current-wire-format
-              :subnet-id sub-id
-              :agent-pubkey agent-pubkey-hex
-              :event clean-event
-              :signature sig-hex}
-       effective-dac (assoc :dac effective-dac)))))
+   (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes dac))
+  ([event agent-pubkey-hex agent-privkey-bytes dac opts]
+   (:envelope (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac opts))))
 
 (defn- verify-mesh-agent-dac
   "Pure helper. Verifies DAC on incoming agent envelope if present via canonical `data/verify-dac` (BIP-040 Wave A1)."

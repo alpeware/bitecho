@@ -2592,11 +2592,52 @@
                                              :size-bytes (byte-len chunk)})))
            acc))))))
 
+(defn resolve-light-node-env2-wrap-opts
+  "Pure Wave 17B helper resolving opt-in outbound Envelope v2 wrap options for light-node
+   RPC send sites (`:envelope-v2-emit?` strictly `false` by default via
+   `flags/resolve-effective-envelope-v2-policy`)."
+  [opts]
+  (let [m (if (map? opts) opts {})
+        emit? (cond
+                (map? (:env2-policy-inputs m))
+                (let [{:keys [cli-flags explicit-cli-keys config-pointer-override]} (:env2-policy-inputs m)
+                      resolved (flags/resolve-effective-envelope-v2-policy
+                                cli-flags
+                                {:explicit-cli-keys explicit-cli-keys
+                                 :config-pointer-override config-pointer-override})]
+                  (and (true? (:ok? resolved))
+                       (true? (:envelope-v2-emit? resolved))))
+
+                (or (contains? m :cli-flags) (contains? m :config-pointer-override))
+                (let [resolved (flags/resolve-effective-envelope-v2-policy
+                                (:cli-flags m)
+                                {:explicit-cli-keys (:explicit-cli-keys m)
+                                 :config-pointer-override (:config-pointer-override m)})]
+                  (and (true? (:ok? resolved))
+                       (true? (:envelope-v2-emit? resolved))))
+
+                :else
+                (true? (:envelope-v2-emit? m)))]
+    (cond-> {:envelope-v2-emit? emit?}
+      (map? (:env2-state m)) (assoc :env2-state (:env2-state m))
+      (some? (:peer-id m)) (assoc :peer-id (:peer-id m))
+      (true? (:peer-supports-v2? m)) (assoc :peer-supports-v2? true)
+      (some? (:subnet-subscriber-ids m)) (assoc :subnet-subscriber-ids (:subnet-subscriber-ids m))
+      (some? (:subnet-min-version m)) (assoc :subnet-min-version (:subnet-min-version m))
+      (some? (:alias-registry m)) (assoc :alias-registry (:alias-registry m))
+      (or (:net-uri m) (:network-uri m)) (assoc :net-uri (or (:net-uri m) (:network-uri m)))
+      (or (:mldsa65-signer m) (:signer m)) (assoc :mldsa65-signer (or (:mldsa65-signer m) (:signer m)))
+      (some? (:to m)) (assoc :to (:to m))
+      (some? (:epoch m)) (assoc :epoch (:epoch m))
+      (true? (:allow-v0? m)) (assoc :allow-v0? true))))
+
 (defn build-signed-storage-rpc-envelope
   "Validates `rpc-req` via `rpc/validate-rpc-req` fail-closed and encodes it inside
    a signed binary Fressian outer agent envelope (`<= 256 KiB` SCTP MTU).
-   Returns `{:ok? true :rpc-req :wire-bytes}` or `{:ok? false :error :diagnose}`."
-  [rpc-req {:keys [pubkey-hex privkey-bytes]}]
+   Defaults strictly to v1; emits signed Envelope v2 when opted in via `:envelope-v2-emit? true`
+   with a PQC signer and v2-capable peer.
+   Returns `{:ok? true :rpc-req :wire-bytes :wire-version}` or `{:ok? false :error :diagnose}`."
+  [rpc-req {:keys [pubkey-hex privkey-bytes] :as opts}]
   (let [v (rpc/validate-rpc-req rpc-req)]
     (cond
       (not (:ok? v))
@@ -2611,11 +2652,15 @@
                   :op (:op rpc-req)}}
 
       :else
-      (let [env (core-mesh/wrap-agent-event rpc-req pubkey-hex privkey-bytes)
-            wire-bytes (fressian/encode-wire env)]
-        {:ok? true
-         :rpc-req rpc-req
-         :wire-bytes wire-bytes}))))
+      (let [wrap-opts (resolve-light-node-env2-wrap-opts opts)
+            wrapped (core-mesh/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)
+            wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope wrapped))]
+        (cond-> {:ok? true
+                 :rpc-req rpc-req
+                 :wire-bytes wire-bytes
+                 :wire-version (:wire-version wrapped)}
+          (:fallback-reason wrapped) (assoc :fallback-reason (:fallback-reason wrapped))
+          (:diagnose wrapped) (assoc :diagnose (:diagnose wrapped)))))))
 
 (defn execute-storage-rpc-wire-first!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Shared cross-platform CPS-capable executor
@@ -2638,7 +2683,9 @@
       (do
         (record-diag! (:diagnose built))
         (on-done {:ok? false :error (:error built) :diagnose (:diagnose built)}))
-      (let [wire-bytes (:wire-bytes built)
+      (let [_ (when (:diagnose built)
+                (record-diag! (:diagnose built)))
+            wire-bytes (:wire-bytes built)
             http-url (or (:http-url opts) (:relay-url opts))
             relay-endpoint (storage-rpc-relay-endpoint http-url)
             wire-available? (boolean (and (fn? (:send-wire-rpc! io))
@@ -3574,8 +3621,11 @@
      (fn [evt]
        (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
              signer-pk (or (:pubkey-hex identity) (:pubkey identity))
-             signed-env (core-mesh/wrap-agent-event req signer-pk (:privkey-bytes identity))
-             frozen (fressian/encode-wire signed-env)]
+             wrap-opts (resolve-light-node-env2-wrap-opts identity)
+             wrapped (core-mesh/wrap-agent-event-detailed req signer-pk (:privkey-bytes identity) nil wrap-opts)
+             _ (when (and (:diagnose wrapped) (fn? (:emit-diagnose! io)))
+                 ((:emit-diagnose! io) (:diagnose wrapped)))
+             frozen (core-mesh/encode-agent-envelope-wire (:envelope wrapped))]
          (try
            ((:api-send! io) client-node frozen cid)
            (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
