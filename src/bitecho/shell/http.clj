@@ -24,7 +24,6 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.infra :as infra]
@@ -2048,26 +2047,32 @@
                          @meter-atom (transport-rpc/resolve-storage-metering-policy config) @voucher-atom)
                   accept-hdr (str/lower-case (str (or (first (get (:request/headers req) :header/accept)) "")))
                   q-str (str (or (get-in req [:request/uri :query]) ""))
-                  wants-json? (or (str/includes? accept-hdr "application/json") (str/includes? q-str "format=json"))]
+                  wants-json? (or (str/includes? accept-hdr "application/json") (str/includes? q-str "format=json"))
+                  env2-m (when relay-atom (:env2-metrics @relay-atom))
+                  env2-sz (server-shared/server-env2-metrics->statusz-map env2-m)]
               (if wants-json?
                 (let [payload (status-core/merge-full-node-statusz-contract
                                {"role" (name (or (:role st) :standalone)) "leader" (str (or (:leader-id st) :none))
                                 "term" (long (or (:term st) 0)) "epoch" (or (:epoch st) 0)
                                 "healthy" (count (or (:healthy-nodes st) #{})) "egress_bytes" (long egress)
                                 "jvm_heap_used" (long heap-used) "jvm_direct_buf_bytes" (long direct-bytes)
-                                "jvm_direct_buf_count" (long direct-count)}
+                                "jvm_direct_buf_count" (long direct-count)
+                                "envelope_v2" env2-sz
+                                "diagnostics" env2-sz}
                                {:storage-rpc-metering m-sum})]
                   (send-response exchange {:response/status 200
                                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                            :response/body (when-not (= method :HEAD) (json/write-str payload))}))
-                (let [body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d\n"
-                                   (name (or (:role st) :standalone)) (str (or (:leader-id st) :none))
-                                   (str (or (:term st) 0)) (str (or (:epoch st) :none))
-                                   (count (or (:healthy-nodes st) #{})) (long egress)
-                                   (long heap-used) (long direct-bytes) (long direct-count)
-                                   (:mode m-sum) (long (:total_requests m-sum)) (long (:would_charge_count m-sum))
-                                   (long (:charged_count m-sum)) (long (:rejected_unpaid_count m-sum))
-                                   (long (:dedupe_hits m-sum)) (long (:dedupe_entries m-sum)) (long (:total_ech_metered m-sum)))]
+                (let [body (str (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d"
+                                        (name (or (:role st) :standalone)) (str (or (:leader-id st) :none))
+                                        (str (or (:term st) 0)) (str (or (:epoch st) :none))
+                                        (count (or (:healthy-nodes st) #{})) (long egress)
+                                        (long heap-used) (long direct-bytes) (long direct-count)
+                                        (:mode m-sum) (long (:total_requests m-sum)) (long (:would_charge_count m-sum))
+                                        (long (:charged_count m-sum)) (long (:rejected_unpaid_count m-sum))
+                                        (long (:dedupe_hits m-sum)) (long (:dedupe_entries m-sum)) (long (:total_ech_metered m-sum)))
+                                (server-shared/format-validator-env2-statusz-suffix env2-m)
+                                "\n")]
                   (send-response exchange {:response/status 200
                                            :response/headers {"Content-Type" "text/plain; charset=utf-8"}
                                            :response/body (when-not (= method :HEAD) body)}))))
@@ -2402,18 +2407,31 @@
                                     (let [edge-id (:peer-identity subnet-runtime)
                                           edge-pk (or (:pubkey-hex edge-id) (:pubkey edge-id))
                                           edge-priv (:privkey-bytes edge-id)
-                                          reg-env (hub-dispatch/wrap-agent-event-with-opts
-                                                   mesh/wrap-agent-event
+                                          cur-ep (long (or (infra/current-runtime-epoch subnet-runtime) 1))
+                                          live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
+                                          env2-opts (server-shared/build-server-env2-wrap-opts
+                                                     {:rt config
+                                                      :live-state live-st
+                                                      :cfg config
+                                                      :identity edge-id
+                                                      :peer-id (str (or val-bootstrap "node1"))
+                                                      :env2-metrics (:env2-metrics @relay-atom)
+                                                      :epoch cur-ep
+                                                      :skip-wire-bytes? true})
+                                          reg-res (server-shared/wrap-server-agent-event-and-track
                                                    {:type :register-home-set
                                                     :callee edge-pk
                                                     :candidates [{:node-id "node1" :price 100}]
                                                     :price 100
                                                     :price-max 100
-                                                    :epoch (long (or (infra/current-runtime-epoch subnet-runtime) 1))}
-                                                   edge-pk edge-priv
-                                                   nil
-                                                   {:envelope-v2-emit? (true? (:envelope-v2-emit? config))})]
-                                      (light-node/send-all-envelopes! (:send-fn c) [(core-mesh/encode-agent-envelope-wire reg-env)]))
+                                                    :epoch cur-ep}
+                                                   edge-pk edge-priv nil env2-opts)]
+                                      (when-let [me (:metric-event reg-res)]
+                                        (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
+                                      (when-let [d (:diagnose reg-res)]
+                                        (infra/apply-shell-event! shell-atom d))
+                                      (let [reg-env (:envelope reg-res)]
+                                        (light-node/send-all-envelopes! (:send-fn c) [(core-mesh/encode-agent-envelope-wire reg-env)])))
                                     (catch Exception _ nil))
                                   c))
                               (catch Exception _ nil))))
@@ -2462,14 +2480,16 @@
                                                                                    :message gossip-msg})
                                                             nil)))
 
-                                                       ;; BIP-026 S1.1 (B8): Forward valid wrap-agent-event receipts into consensus!
-                                                       (and (map? env) (map? (:event env)) (keyword? (get-in env [:event :type])))
-                                                       (let [env2-opts (cond-> {:envelope-v2-read? (if (contains? config :envelope-v2-read?)
-                                                                                                     (boolean (:envelope-v2-read? config))
-                                                                                                     true)}
-                                                                         (:network-uri config) (assoc :net-uri (:network-uri config)))
-                                                             unwrapped (try (mesh/unwrap-authenticated-agent-event env env2-opts) (catch Exception _ nil))
-                                                             inner-ev (if (:signature env) unwrapped (:event env))
+                                                       ;; BIP-026 S1.1 (B8) + Wave 30A: Forward valid v1/v2 wrap-agent-event receipts into consensus!
+                                                       (server-shared/agent-envelope-candidate? env)
+                                                       (let [env2-opts (server-shared/build-agent-unwrap-opts config)
+                                                             u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
+                                                             _ (when-let [me (:metric-event u-res)]
+                                                                 (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
+                                                             _ (when-let [d (:diagnose u-res)]
+                                                                 (infra/apply-shell-event! shell-atom d))
+                                                             unwrapped (:unwrapped u-res)
+                                                             inner-ev (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env))
                                                              sender-pk (when (map? inner-ev)
                                                                          (or (:sender inner-ev)
                                                                              (:agent-pubkey env)
@@ -2482,15 +2502,27 @@
                                                        :else
                                                        (swap! relay-atom update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0))))
                                                  payload-to-send (if (and edge-pk edge-priv gossip-msg)
-                                                                   (let [rewrapped (hub-dispatch/wrap-agent-event-with-opts
-                                                                                    mesh/wrap-agent-event
-                                                                                    {:type :receive-gossip
-                                                                                     :subnet-id sub-id
-                                                                                     :message gossip-msg}
-                                                                                    edge-pk edge-priv
-                                                                                    nil
-                                                                                    {:envelope-v2-emit? (true? (:envelope-v2-emit? config))})]
-                                                                     (core-mesh/encode-agent-envelope-wire rewrapped))
+                                                                   (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
+                                                                         env2-opts (server-shared/build-server-env2-wrap-opts
+                                                                                    {:rt config
+                                                                                     :live-state live-st
+                                                                                     :cfg config
+                                                                                     :identity edge-id
+                                                                                     :peer-id (str (or val-bootstrap "node1"))
+                                                                                     :env2-metrics (:env2-metrics @relay-atom)
+                                                                                     :epoch (long (or (infra/current-runtime-epoch subnet-runtime) 1))
+                                                                                     :skip-wire-bytes? true})
+                                                                         rewrap-res (server-shared/wrap-server-agent-event-and-track
+                                                                                     {:type :receive-gossip
+                                                                                      :subnet-id sub-id
+                                                                                      :message gossip-msg}
+                                                                                     edge-pk edge-priv nil env2-opts)]
+                                                                     (when-let [me (:metric-event rewrap-res)]
+                                                                       (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
+                                                                     (when-let [d (:diagnose rewrap-res)]
+                                                                       (infra/apply-shell-event! shell-atom d))
+                                                                     (let [rewrapped (:envelope rewrap-res)]
+                                                                       (core-mesh/encode-agent-envelope-wire rewrapped)))
                                                                    (:wire-bytes eff))
                                                  active-conn (when (and (:peer-identity subnet-runtime) val-bootstrap)
                                                                (or (when-let [c @bridge-conn-atom]

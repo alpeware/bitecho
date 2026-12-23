@@ -139,6 +139,12 @@
   ([root path-or-k]
    (server-shared/make-atom-cursor root (if (vector? path-or-k) path-or-k [path-or-k]))))
 
+(defn- record-node-env2-metric!
+  "Records a Wave 30A Envelope v2 metric event into `runtime-metrics-atom` (0 new atoms)."
+  [metric-event]
+  (when (map? metric-event)
+    (swap! runtime-metrics-atom update :env2-metrics server-shared/record-server-env2-metric metric-event)))
+
 (defn- init-cursor!
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
   [root path-or-k init-val]
@@ -1887,26 +1893,36 @@
                                                                              @sa)
                                                                    pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
                                                                (boolean (:envelope-v2-pin-persist? pol false)))})))
+              :envelope_v2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
               :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                 (deploy/statusz-config-pointer-summary @sa))
-              :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
-                            :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
-                            :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
-                            :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
-                            :event_loop_lag_high (long (get-in rt-metrics [:diagnostics :event-loop-lag-high] 0))
-                            :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
-                            :snapshot_encode_backoff_shedding (long (get-in rt-metrics [:diagnostics :snapshot-encode-backoff-shedding] 0))
-                            :pointer_snapshot_backoff_shedding (long (get-in rt-metrics [:diagnostics :pointer-snapshot-backoff-shedding] 0))
-                            :pointer_snapshot_shutdown_flushed (long (get-in rt-metrics [:diagnostics :pointer-snapshot-shutdown-flushed] 0))
-                            :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
-                            :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
-                            :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
-                            :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
-                            :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))
-                            :ab_dedup_cache_hits (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-hits] 0))
-                            :ab_dedup_cache_misses (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-misses] 0))
-                            :telemetry_source_missing telem-missing-cnt
-                            :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}}]
+              :diagnostics (merge
+                            {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
+                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
+                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
+                             :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
+                             :event_loop_lag_high (long (get-in rt-metrics [:diagnostics :event-loop-lag-high] 0))
+                             :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
+                             :snapshot_encode_backoff_shedding (long (get-in rt-metrics [:diagnostics :snapshot-encode-backoff-shedding] 0))
+                             :pointer_snapshot_backoff_shedding (long (get-in rt-metrics [:diagnostics :pointer-snapshot-backoff-shedding] 0))
+                             :pointer_snapshot_shutdown_flushed (long (get-in rt-metrics [:diagnostics :pointer-snapshot-shutdown-flushed] 0))
+                             :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
+                             :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
+                             :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
+                             :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
+                             :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))
+                             :ab_dedup_cache_hits (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-hits] 0))
+                             :ab_dedup_cache_misses (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-misses] 0))
+                             :telemetry_source_missing telem-missing-cnt
+                             :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}
+                            (let [e2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))]
+                              {:env2_tx_count (get e2 "env2_tx_count")
+                               :env2_rx_count (get e2 "env2_rx_count")
+                               :env2_fallback_v1_count (get e2 "env2_fallback_v1_count")
+                               :env2_rejected_count (get e2 "env2_rejected_count")
+                               :env2_forbidden_wire_backref (get e2 "env2_forbidden_wire_backref")
+                               :env2_sign_failed (get e2 "env2_sign_failed")
+                               :wire_bounds_exceeded (get e2 "wire_bounds_exceeded")}))}]
     (status-core/merge-full-node-statusz-contract
      base
      {:runtime :full-node
@@ -2645,16 +2661,15 @@
                                          :message gossip-msg})
                   nil)))
 
-             ;; BIP-026 S1.1 (B8): Forward all valid wrap-agent-event receipts (:lock-intent, :release-intent,
-             ;; :refund-intent, :settle-intent, :bounty-*, :transfer, :burn, BIP-024 receipts) into consensus!
-             (and (map? env) (map? (:event env)) (keyword? (get-in env [:event :type])))
+             ;; BIP-026 S1.1 (B8) + Wave 30A: Forward all valid v1/v2 wrap-agent-event receipts into consensus!
+             (server-shared/agent-envelope-candidate? env)
              (let [rt-cfg (:config rt)
-                   env2-opts (cond-> {:envelope-v2-read? (if (contains? rt-cfg :envelope-v2-read?)
-                                                           (boolean (:envelope-v2-read? rt-cfg))
-                                                           true)}
-                               (:network-uri rt-cfg) (assoc :net-uri (:network-uri rt-cfg)))
-                   unwrapped (try (core-mesh/unwrap-authenticated-agent-event env env2-opts) (catch :default _ nil))
-                   inner-ev (if (:signature env) unwrapped (:event env))
+                   env2-opts (server-shared/build-agent-unwrap-opts rt-cfg)
+                   u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
+                   _ (record-node-env2-metric! (:metric-event u-res))
+                   _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
+                   unwrapped (:unwrapped u-res)
+                   inner-ev (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env))
                    sender-pk (when (map? inner-ev)
                                (or (:sender inner-ev)
                                    (:agent-pubkey env)
@@ -2771,10 +2786,13 @@
                           env remote-ip
                           {:verify-v2-fn
                            (fn [raw-v2]
-                             (let [u (core-mesh/unwrap-authenticated-agent-event
-                                      raw-v2 (assoc (server-shared/build-agent-unwrap-opts rt-cfg) :channel :http))]
-                               (when (and (map? u) (:ok? u) (= 2 (:wire-version u)))
-                                 {:ok? true :wire-version 2 :verified-sender (or (:verified-sender u) (:agent-pubkey u) (:from u))})))}))
+                             (let [u-res (server-shared/unwrap-server-agent-event-and-track
+                                          raw-v2 (assoc (server-shared/build-agent-unwrap-opts rt-cfg) :channel :http))
+                                   _ (record-node-env2-metric! (:metric-event u-res))
+                                   _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
+                                   u (:unwrapped u-res)]
+                               (when (and (map? u) (= 2 (:envelope-version u)))
+                                 {:ok? true :wire-version 2 :verified-sender (or (:sender u) (:agent-pubkey u) (:from u))})))}))
               def-action (if (:replicated? rep-auth)
                            :allow
                            (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
@@ -4984,7 +5002,10 @@
                                 (when close?
                                   (try (api/close! agent-node) (catch :default _ nil))))
                               (let [unwrap-opts (server-shared/build-agent-unwrap-opts (:config ctx))
-                                    unwrapped (core-mesh/unwrap-authenticated-agent-event payload unwrap-opts)]
+                                    u-res (server-shared/unwrap-server-agent-event-and-track payload unwrap-opts)
+                                    _ (record-node-env2-metric! (:metric-event u-res))
+                                    _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
+                                    unwrapped (:unwrapped u-res)]
                                 (if-not unwrapped
                                   (do
                                     (let [inv-box (volatile! nil)]
@@ -5252,8 +5273,10 @@
                                                     (when peer-conns @peer-conns)))
                            conn-diag (core-mesh/mesh-conn-diagnostics-summary
                                       (enrich-conns-with-dtls (when peer-conns @peer-conns))
-                                      (enrich-conns-with-dtls (when agent-conns @agent-conns)))]
-                       (send-text! res 200 (core-mesh/render-statusz st connected total-peers conn-diag) method))
+                                      (enrich-conns-with-dtls (when agent-conns @agent-conns)))
+                           base-sz (str/trim-newline (core-mesh/render-statusz st connected total-peers conn-diag))
+                           env2-sfx (server-shared/format-validator-env2-statusz-suffix (:env2-metrics @runtime-metrics-atom))]
+                       (send-text! res 200 (str base-sz env2-sfx "\n") method))
 
                      (= path "/connz")
                      (let [conn-diag (core-mesh/mesh-conn-diagnostics-summary
@@ -5447,7 +5470,7 @@
 (defn- start-validator-telemetry-publisher!
   "P-OBS-4 / Wave 26A: Periodically publishes signed privacy-preserving `telemetry/<node-id>/digest.edn`
    blobs & pointers from standalone validator nodes (`node1..node3`) via signed Storage RPC."
-  [node-id identity state-atom peer-conns state-dir]
+  [node-id identity state-atom peer-conns state-dir config]
   (let [targets ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org"]]
     (start-node-telemetry-loop!
      {:node-id node-id
@@ -5526,8 +5549,23 @@
                                    p-id :pointer-put
                                    {:pointer ptr :subnet-id "bitecho.org/infra" :path (:path pub)}
                                    (mint-rpc-voucher! :pointer-put p-id))
-                            b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event b-req auth-pub auth-priv)))
-                            p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event p-req auth-pub auth-priv)))]
+                            env2-opts (server-shared/build-server-env2-wrap-opts
+                                       {:rt config
+                                        :live-state (when state-atom @state-atom)
+                                        :cfg config
+                                        :identity identity
+                                        :peer-id h
+                                        :env2-metrics (:env2-metrics @runtime-metrics-atom)
+                                        :epoch finalized-epoch
+                                        :skip-wire-bytes? true})
+                            b-res (server-shared/wrap-server-agent-event-and-track b-req auth-pub auth-priv nil env2-opts)
+                            _ (record-node-env2-metric! (:metric-event b-res))
+                            _ (when-let [d (:diagnose b-res)] (log-diagnostic! d))
+                            p-res (server-shared/wrap-server-agent-event-and-track p-req auth-pub auth-priv nil env2-opts)
+                            _ (record-node-env2-metric! (:metric-event p-res))
+                            _ (when-let [d (:diagnose p-res)] (log-diagnostic! d))
+                            b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (:envelope b-res)))
+                            p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (:envelope p-res)))]
                         (post-https-artifact!
                          h "/relay/v1/send" "application/octet-stream" b-wire nil
                          (fn [ok1 _]
@@ -6255,7 +6293,7 @@
                 (cb {:http-port bound-port}))))
          stop-telemetry! (when (and (not (:embedded? opts))
                                     (not (false? (:publish-telemetry? config))))
-                           (start-validator-telemetry-publisher! node-id identity state-atom peer-conns state-dir))
+                           (start-validator-telemetry-publisher! node-id identity state-atom peer-conns state-dir config))
          stop! (fn []
                  (swap! runtime-metrics-atom
                         status-core/transition-full-node-runtime-metrics

@@ -19,6 +19,7 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.observability.core :as obs]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -1822,3 +1823,260 @@
                             "pubkey" pubkey "cid" (:blob/cid blob) "descriptor" desc-wire}}
         (let [err-kw (or (:error ptr-sub) (:error blob-res) (:error ptr-res) :directory-publish-rejected)]
           {:status 403 :error err-kw :body {"ok" false "error" (name err-kw) "path" dir-path}})))))
+
+;; =============================================================================
+;; 12. Wave 30A: Server Envelope v2 Outbound/Inbound Wiring & /statusz Counters
+;; =============================================================================
+
+(def ^:private max-server-env2-peer-caps 4096)
+
+(defn identity->server-mldsa65-signer
+  "Extracts `{:signer-alg :mldsa65 :signer-pk ... :signer-sk ... :principal-id ...}`
+   from a server identity/runtime map, or `nil` for legacy Ed25519-only identities."
+  [ident]
+  (when (map? ident)
+    (let [kp (or (:mldsa65-keypair ident)
+                 (get-in ident [:peer-identity :mldsa65-keypair])
+                 (when (= :mldsa65 (:signer-alg ident)) ident))
+          pk (when (map? kp) (or (:public-key kp) (:signer-pk kp)))
+          sk (when (map? kp) (or (:private-key kp) (:signer-sk kp)))
+          pid (or (when (map? kp) (:principal-id kp))
+                  (:principal-id ident)
+                  (get-in ident [:peer-identity :principal-id]))]
+      (when (and pk sk)
+        (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
+          (and (string? pid) (not (str/blank? pid))) (assoc :principal-id pid))))))
+
+(defn init-server-env2-metrics
+  "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map (zero pin persist)."
+  []
+  {:env2-tx-count 0
+   :env2-rx-count 0
+   :env2-fallback-v1-count 0
+   :env2-rejected-count 0
+   :env2-forbidden-wire-backref 0
+   :env2-sign-failed 0
+   :wire-bounds-exceeded 0
+   :env2-peer-caps {}})
+
+(defn- classify-env2-wire-error
+  [err-kw]
+  (let [nm (when (keyword? err-kw) (name err-kw))]
+    (cond
+      (= err-kw :env2-forbidden-wire-backref) :env2-forbidden-wire-backref
+      (or (contains? #{:wire-bounds-exceeded :wire-depth-exceeded :wire-nodes-exceeded :wire-collection-len-exceeded} err-kw)
+          (and nm (str/starts-with? nm "wire-max-"))) :wire-bounds-exceeded
+      (= err-kw :env2-sign-failed) :env2-sign-failed
+      :else nil)))
+
+(defn record-server-env2-metric
+  "Pure reducer applying a single Wave 30A metric event (`:tx-v2`, `:rx-v2`, `:fallback-v1`, `:rejected-v2`)
+   to `metrics-map`. Ignores `nil` events."
+  [metrics-map evt]
+  (let [base (if (map? metrics-map) metrics-map (init-server-env2-metrics))]
+    (if-not (map? evt)
+      base
+      (case (:type evt)
+        :tx-v2
+        (update base :env2-tx-count (fnil inc 0))
+
+        :rx-v2
+        (let [pid (:peer-id evt)
+              root (when (and (string? pid) (not (str/blank? pid)))
+                     (str/lower-case (str/trim pid)))
+              caps (or (:env2-peer-caps base) {})
+              caps' (cond
+                      (nil? root) caps
+                      (contains? caps root) caps
+                      (>= (count caps) max-server-env2-peer-caps)
+                      (assoc (dissoc caps (first (keys caps))) root {:min-v 1 :max-v 2})
+                      :else (assoc caps root {:min-v 1 :max-v 2}))]
+          (-> base
+              (update :env2-rx-count (fnil inc 0))
+              (assoc :env2-peer-caps caps')))
+
+        :fallback-v1
+        (let [spec (classify-env2-wire-error (:reason evt))]
+          (cond-> (update base :env2-fallback-v1-count (fnil inc 0))
+            (= spec :env2-sign-failed) (update :env2-sign-failed (fnil inc 0))))
+
+        :rejected-v2
+        (let [spec (classify-env2-wire-error (:error evt))]
+          (cond-> (update base :env2-rejected-count (fnil inc 0))
+            spec (update spec (fnil inc 0))))
+
+        base))))
+
+(defn server-env2-metrics->statusz-map
+  "Formats server Envelope v2 counters into the canonical Wave 30 wire JSON keys."
+  [metrics-map]
+  (let [m (if (map? metrics-map) metrics-map {})]
+    {"env2_tx_count" (long (or (:env2-tx-count m) 0))
+     "env2_rx_count" (long (or (:env2-rx-count m) 0))
+     "env2_fallback_v1_count" (long (or (:env2-fallback-v1-count m) 0))
+     "env2_rejected_count" (long (or (:env2-rejected-count m) 0))
+     "env2_forbidden_wire_backref" (long (or (:env2-forbidden-wire-backref m) 0))
+     "env2_sign_failed" (long (or (:env2-sign-failed m) 0))
+     "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded m) 0))}))
+
+(defn format-validator-env2-statusz-suffix
+  "Formats canonical Wave 30 key=value counter tokens for validator text `/statusz`."
+  [metrics-map]
+  (let [sz (server-env2-metrics->statusz-map metrics-map)]
+    (str " env2_tx_count=" (get sz "env2_tx_count")
+         " env2_rx_count=" (get sz "env2_rx_count")
+         " env2_fallback_v1_count=" (get sz "env2_fallback_v1_count")
+         " env2_rejected_count=" (get sz "env2_rejected_count")
+         " env2_forbidden_wire_backref=" (get sz "env2_forbidden_wire_backref")
+         " env2_sign_failed=" (get sz "env2_sign_failed")
+         " wire_bounds_exceeded=" (get sz "wire_bounds_exceeded"))))
+
+(defn- normalize-peer-host
+  [raw]
+  (when (and (string? raw) (not (str/blank? raw)))
+    (-> (str/lower-case (str/trim raw))
+        (str/replace #"^https?://" "")
+        (str/split #"/" 2)
+        first
+        (str/split #":" 2)
+        first)))
+
+(defn- extract-entry-principal-id
+  [entry]
+  (let [pid (cond
+              (string? entry) entry
+              (map? entry) (or (:principal-id entry) (get entry "principal_id"))
+              :else nil)]
+    (when (and (string? pid) (not (str/blank? pid)))
+      (str/trim pid))))
+
+(defn resolve-server-destination-peer-id
+  "Pure Wave 30A r2 helper resolving a destination hostname or node-id (e.g. `\"ns1.bitecho.org\"`,
+   `\"node1\"`, or URL) to its verified ML-DSA-65 `principal-id` from config/live-state (`:peer-principals`,
+   `:nodes`, `:cluster :nodes`, `:validator-keys`, `:validator :validator-keys`) so outbound
+   `select-outbound-wire-version` matches `:env2-peer-caps` learned via authenticated `:rx-v2`."
+  [raw-peer-id cfg live-state env2-metrics]
+  (when (and (string? raw-peer-id) (not (str/blank? raw-peer-id)))
+    (let [raw-norm (str/lower-case (str/trim raw-peer-id))
+          caps (or (:env2-peer-caps env2-metrics) {})]
+      (if (contains? caps raw-norm)
+        raw-norm
+        (let [host (normalize-peer-host raw-peer-id)
+              short-id (when (string? host) (first (str/split host #"\." 2)))
+              candidates (into #{} (remove str/blank?) [raw-norm host short-id])
+              lookup-map (fn [m]
+                           (when (map? m)
+                             (some (fn [[k v]]
+                                     (let [kn (cond
+                                                (keyword? k) (str/lower-case (name k))
+                                                (string? k) (str/lower-case (str/trim k))
+                                                :else nil)
+                                           vh (when (map? v)
+                                                (keep normalize-peer-host
+                                                      [(:host v) (:domain v) (:url v) (:http-url v)
+                                                       (get v "host") (get v "domain")]))]
+                                       (when (or (contains? candidates kn)
+                                                 (some #(contains? candidates %) vh))
+                                         (extract-entry-principal-id v))))
+                                   m)))]
+          (or (lookup-map (:peer-principals cfg))
+              (lookup-map (:peer-principals live-state))
+              (lookup-map (:peer-principals env2-metrics))
+              (lookup-map (:nodes cfg))
+              (lookup-map (get-in cfg [:cluster :nodes]))
+              (lookup-map (get-in live-state [:config :nodes]))
+              (lookup-map (:validator-keys cfg))
+              (lookup-map (get-in cfg [:validator :validator-keys]))
+              (lookup-map (:validator-keys live-state))
+              (lookup-map (get-in live-state [:config :validator-keys]))
+              raw-peer-id))))))
+
+(defn build-server-env2-wrap-opts
+  "Pure Wave 30A single-authority outbound Envelope v2 opts builder for server shells.
+   Resolves effective policy via `core-infra/resolve-full-node-effective-env2-policy`
+   (CLI explicit > verified config-pointer > default OFF), attaches unlocked ML-DSA-65 signer,
+   resolves destination host/node-id to verified principal-id, and wires in-memory authenticated
+   peer capabilities (zero pin persist/enforce)."
+  [{:keys [rt live-state cfg identity peer-id peer-supports-v2? env2-metrics net-uri epoch skip-wire-bytes?]}]
+  (let [pol (core-infra/resolve-full-node-effective-env2-policy rt live-state cfg)
+        emit? (true? (:envelope-v2-emit? pol))
+        signer (when emit? (identity->server-mldsa65-signer (or identity rt)))
+        caps (or (:env2-peer-caps env2-metrics) {})
+        eff-cfg (or cfg rt)
+        eff-peer-id (resolve-server-destination-peer-id peer-id eff-cfg live-state env2-metrics)
+        eff-net (or net-uri (:network-uri cfg) (:network-uri rt))]
+    (cond-> {:envelope-v2-emit? emit?
+             :envelope-v2-read? (boolean (:envelope-v2-read? pol true))
+             :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? pol false))
+             :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? pol false))}
+      signer (assoc :mldsa65-signer signer)
+      (seq caps) (assoc :env2-state {:emit-v2? emit? :peer-caps caps})
+      (and (string? eff-peer-id) (not (str/blank? eff-peer-id))) (assoc :peer-id eff-peer-id)
+      (some? peer-supports-v2?) (assoc :peer-supports-v2? (boolean peer-supports-v2?))
+      (and (string? eff-net) (not (str/blank? eff-net))) (assoc :net-uri eff-net)
+      (integer? epoch) (assoc :epoch (long epoch))
+      (true? skip-wire-bytes?) (assoc :skip-wire-bytes? true))))
+
+(defn wrap-server-agent-event-and-track
+  "Wraps an outbound server agent event via `core-mesh/wrap-agent-event-detailed`, encodes
+   canonical wire bytes (unless `:skip-wire-bytes? true`), and returns
+   `{:envelope :wire-bytes :wire-version :fallback-reason :metric-event :diagnose}`."
+  [event auth-pub auth-priv dac wrap-opts]
+  (let [res (core-mesh/wrap-agent-event-detailed event auth-pub auth-priv dac wrap-opts)
+        wire-bytes (when-not (true? (:skip-wire-bytes? wrap-opts))
+                     (core-mesh/encode-agent-envelope-wire (:envelope res)))
+        emit? (true? (:envelope-v2-emit? wrap-opts))
+        wv (:wire-version res)
+        fb (:fallback-reason res)
+        m-evt (cond
+                (= :v2 wv) {:type :tx-v2}
+                (and emit? (some? fb)) {:type :fallback-v1 :reason fb}
+                :else nil)
+        diag (or (:diagnose res)
+                 (when (and emit? (some? fb))
+                   {:effect :diagnose :type :diagnose :reason :env2-outbound-fallback-v1 :detail fb}))]
+    (cond-> {:envelope (:envelope res)
+             :wire-version wv}
+      wire-bytes (assoc :wire-bytes wire-bytes)
+      fb (assoc :fallback-reason fb)
+      m-evt (assoc :metric-event m-evt)
+      diag (assoc :diagnose diag))))
+
+(defn- env2-rejection-error?
+  [err-kw]
+  (boolean (and (keyword? err-kw) (not= err-kw :wire-malformed))))
+
+(defn agent-envelope-candidate?
+  "True iff `env` is a v1 agent envelope map (`:event {:type kw}`) or a v2 Envelope candidate map."
+  [env]
+  (boolean
+   (and (map? env)
+        (or (and (map? (:event env)) (keyword? (get-in env [:event :type])))
+            (env2/envelope-v2-candidate-map? env)))))
+
+(defn unwrap-server-agent-event-and-track
+  "Unwraps an inbound v1/v2 agent envelope via `core-mesh/unwrap-authenticated-agent-event`
+   and returns `{:unwrapped :wire-version :metric-event :diagnose}` so shells count live
+   `env2_rx_count`, record authenticated peer v2 capability, and count v2/wire-bounds rejections."
+  [raw-msg unwrap-opts]
+  (let [u (try (core-mesh/unwrap-authenticated-agent-event raw-msg unwrap-opts)
+               (catch #?(:clj Exception :cljs :default) _ nil))]
+    (if (map? u)
+      (if (= 2 (:envelope-version u))
+        {:unwrapped u
+         :wire-version :v2
+         :metric-event {:type :rx-v2 :peer-id (:sender u)}}
+        {:unwrapped u
+         :wire-version :v1})
+      (let [probe (when (or (fressian/bytes? raw-msg) (env2/envelope-v2-candidate-map? raw-msg))
+                    (try (env2/decode-inbound-wire-v1-or-v2 raw-msg unwrap-opts)
+                         (catch #?(:clj Exception :cljs :default) _ nil)))
+            err-kw (when (and (map? probe) (not (:ok? probe))) (:error probe))]
+        (if (env2-rejection-error? err-kw)
+          {:unwrapped nil
+           :wire-version :v2
+           :error err-kw
+           :metric-event {:type :rejected-v2 :error err-kw}
+           :diagnose {:effect :diagnose :type :diagnose :reason err-kw}}
+          {:unwrapped nil
+           :wire-version :v1})))))
