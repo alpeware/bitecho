@@ -3566,7 +3566,7 @@
     (fn [env]
       (if-let [cid @channel-id]
         (let [payload (try
-                        (if ((:bytes-pred io) env) env (fressian/encode-wire env))
+                        (if ((:bytes-pred io) env) env (core-mesh/encode-agent-envelope-wire env))
                         (catch #?(:clj Throwable :cljs :default) t
                           (let [err (str "encode-failed: " (or (ex-message t) (str t)))]
                             (when-let [ca (:conn-atom opts)]
@@ -3684,7 +3684,7 @@
                                       :on-close-fired? false})
             peer-send! (fn [env]
                          (let [payload (try
-                                         (if ((:bytes-pred io) env) env (fressian/encode-wire env))
+                                         (if ((:bytes-pred io) env) env (core-mesh/encode-agent-envelope-wire env))
                                          (catch #?(:clj Throwable :cljs :default) _ nil))]
                            (if (nil? payload)
                              false
