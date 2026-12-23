@@ -31,7 +31,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
@@ -241,15 +240,15 @@
   "Canonical alias for `bitecho.hub.persistence/strip-sensitive-keys` (`M2a-1`)."
   hub-pers/strip-sensitive-keys)
 
-(defn build-one-shot-cmd-map
+(def build-one-shot-cmd-map
   "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.light-node.args`."
-  [verb args]
-  (light-args/build-one-shot-cmd-map
-   verb args
-   {:parse-json #(try (json/read-str %) (catch Exception _ nil))
-    :file-exists? #(.exists (io/file %))
-    :read-utf8! #(try (slurp %) (catch Exception _ nil))
-    :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))}))
+  (fn [verb args]
+    (light-args/build-one-shot-cmd-map
+     verb args
+     {:parse-json #(try (json/read-str %) (catch Exception _ nil))
+      :file-exists? #(.exists (io/file %))
+      :read-utf8! #(try (slurp %) (catch Exception _ nil))
+      :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))})))
 
 (def resolve-proxy-url
   "Canonical alias for `bitecho.shell.light-node-shared/resolve-proxy-url`."
@@ -263,17 +262,18 @@
   "Canonical alias for `bitecho.light-node.cli/extract-subverb-and-args` (`BIP-037` Wave 2 #2)."
   cli/extract-subverb-and-args)
 
-(defn parse-light-node-args
+(def parse-light-node-args
   "Parses light-node command line arguments via shared `bitecho.light-node.args`."
-  ([args]
-   (parse-light-node-args args #(System/getenv %)))
-  ([args getenv-fn]
-   (light-args/parse-light-node-args
-    args
-    {:getenv getenv-fn
-     :default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
-     :build-cmd-map-fn build-one-shot-cmd-map
-     :default-verb nil})))
+  (fn
+    ([args]
+     (parse-light-node-args args #(System/getenv %)))
+    ([args getenv-fn]
+     (light-args/parse-light-node-args
+      args
+      {:getenv getenv-fn
+       :default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
+       :build-cmd-map-fn build-one-shot-cmd-map
+       :default-verb nil}))))
 
 ;; -----------------------------------------------------------------------------
 ;; State Persistence & Identity Loading
@@ -367,41 +367,27 @@
               (basalt/bytes->hex (.digest md))))))
       (catch Exception _ nil))))
 
-(defn build-light-runtime-ctx
+(def build-light-runtime-ctx
   "BIP-025 F3 / BIP-026 S6.1: Projects live `jvm-light-runtime-atom` `:telemetry` into
-   `runtime-ctx` for `status-core/render-status` (`bitecho.status/v1`), including live host usable disk bytes
-   and disk-hydrated `:cache-index-bytes`."
-  []
-  (let [tm (:telemetry @jvm-light-runtime-atom)
-        cs (cache/cache-storage-summary (:cache-index tm))
-        state-dir (or (:state-dir tm) ".")
-        disk-idx-bytes (try
-                         (let [f (io/file (str state-dir) "cache" "index.fressian")]
-                           (when (.exists f)
-                             (.length f)))
-                         (catch Exception _ nil))
-        host-free (try
-                    (.getUsableSpace (io/file state-dir))
-                    (catch Exception _ nil))
-        os-fd (sample-jvm-os-fd-telemetry)]
-    (cond-> {:storage (cond-> (merge cs
-                                     {:state-bytes (long (:state-bytes tm 0))
-                                      :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
-                                      :cache-budget-bytes (long (:cache-budget-bytes tm cache/default-max-cache-bytes))
-                                      :events-log-bytes (long (:events-log-bytes tm 0))
-                                      :events-log-max-bytes (long (:events-log-max-bytes tm cli/default-max-events-log-bytes))})
-                        (integer? host-free) (assoc :host-free-disk-bytes (long host-free)))
-             :latency {:state-save-ms (:state-save-ms tm)
-                       :ctl-ms (:ctl-ms tm)
-                       :event-loop-lag-ms (:event-loop-lag-ms tm)}
+   `runtime-ctx` for `status-core/render-status` (`bitecho.status/v1`)."
+  (fn []
+    (let [tm (:telemetry @jvm-light-runtime-atom)
+          state-dir (or (:state-dir tm) ".")
+          disk-idx-bytes (try
+                           (let [f (io/file (str state-dir) "cache" "index.fressian")]
+                             (when (.exists f) (.length f)))
+                           (catch Exception _ nil))
+          host-free (try (.getUsableSpace (io/file state-dir)) (catch Exception _ nil))]
+      (assoc (ln-shared/build-base-storage-telemetry
+              tm
+              {:disk-idx-bytes disk-idx-bytes
+               :host-free-bytes (when (integer? host-free) host-free)
+               :os-fd (sample-jvm-os-fd-telemetry)
+               :binary-sha256 @process-binary-sha256})
              :runtime-root {:runtime :jvm
                             :phase (or (:conn-phase tm) :idle)
                             :generation (long (or (:conn-generation tm) 1))
-                            :pending_rpc_count (long (or (:pending-rpc-count tm) 0))}}
-      os-fd (assoc :os (cond-> os-fd
-                         (map? (get-in tm [:os-threshold-state :active]))
-                         (assoc :thresholds (get-in tm [:os-threshold-state :active]))))
-      @process-binary-sha256 (assoc :binary-sha256 @process-binary-sha256))))
+                            :pending_rpc_count (long (or (:pending-rpc-count tm) 0))}))))
 
 (declare write-cache-blob!)
 
@@ -907,44 +893,35 @@
           :cache-index (:cache-index ev-res)
           :effects (:effects ev-res)})))))
 
-(defn hydrate-cache-blob!
-  "BIP-025 F1: Read-through hydration for JVM local blob cache.
-   Checks hot `(:blobs @state-atom)` first; on miss, reads `<state-dir>/cache/blobs/<2>/<cid>`,
-   verifies `sha256 == cid`, increments GDSF hit count (`cache/record-hit`) and persists index,
-   or emits counted `:cache-miss` diagnostic on miss."
-  [state-dir cid state-atom]
-  (let [norm-cid (cache/normalize-cid cid)
-        hot-blob (when (and norm-cid state-atom) (get-in @state-atom [:blobs norm-cid]))]
-    (cond
-      (nil? norm-cid)
-      (do
-        (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
-        (when state-atom (swap! state-atom update-in [:diagnostics :cache-miss] (fnil inc 0)))
-        {:ok? false :error :cache-miss :cid cid})
-
-      (some? hot-blob)
-      (do
-        (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-hit norm-cid)
-        {:ok? true :blob hot-blob :hydrated? false :cid norm-cid})
-
-      :else
-      (let [[shard _] (cache/cid-shard-relpath norm-cid)
-            f (io/file (cache-blobs-root state-dir) shard norm-cid)]
-        (if-let [bs (when (.exists f)
-                      (try
-                        (let [raw (Files/readAllBytes (.toPath f))]
-                          (when (= norm-cid (data/compute-cid raw)) raw))
-                        (catch Exception _ nil)))]
-          (let [mt (or (get-in @jvm-light-runtime-atom [:telemetry :cache-index :entries norm-cid :media-type])
-                       "application/octet-stream")
-                blob {:blob/cid norm-cid :blob/bytes bs :blob/media-type mt}]
-            (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-hit norm-cid)
-            (try (save-cache-index! state-dir (get-in @jvm-light-runtime-atom [:telemetry :cache-index])) (catch Exception _ nil))
-            {:ok? true :blob blob :hydrated? true :cid norm-cid})
-          (do
-            (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
-            (when state-atom (swap! state-atom update-in [:diagnostics :cache-miss] (fnil inc 0)))
-            {:ok? false :error :cache-miss :cid norm-cid}))))))
+(def hydrate-cache-blob!
+  "BIP-025 F1: Read-through hydration for JVM local blob cache via `ln-shared/read-verified-disk-cache-blob`."
+  (fn [state-dir cid state-atom]
+    (let [norm-cid (cache/normalize-cid cid)
+          hot-blob (when (and norm-cid state-atom) (get-in @state-atom [:blobs norm-cid]))
+          miss! (fn [c]
+                  (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
+                  (when state-atom (swap! state-atom update-in [:diagnostics :cache-miss] (fnil inc 0)))
+                  {:ok? false :error :cache-miss :cid c})]
+      (cond
+        (nil? norm-cid) (miss! cid)
+        (some? hot-blob)
+        (do
+          (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-hit norm-cid)
+          {:ok? true :blob hot-blob :hydrated? false :cid norm-cid})
+        :else
+        (let [disk (ln-shared/read-verified-disk-cache-blob
+                    state-dir norm-cid
+                    {:join-blob-path (fn [sd s c] (io/file (cache-blobs-root sd) s c))
+                     :exists? #(.exists ^java.io.File %)
+                     :read-bytes! #(Files/readAllBytes (.toPath ^java.io.File %))})]
+          (if (:ok? disk)
+            (let [mt (or (get-in @jvm-light-runtime-atom [:telemetry :cache-index :entries norm-cid :media-type])
+                         "application/octet-stream")
+                  blob {:blob/cid norm-cid :blob/bytes (:bytes disk) :blob/media-type mt}]
+              (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-hit norm-cid)
+              (try (save-cache-index! state-dir (get-in @jvm-light-runtime-atom [:telemetry :cache-index])) (catch Exception _ nil))
+              {:ok? true :blob blob :hydrated? true :cid norm-cid})
+            (miss! norm-cid)))))))
 
 (defn maybe-hydrate-state-for-read!
   "BIP-025 F7 + BIP-026 S3: Production read-through hydration for JVM `storage-get` / `artifact-get`.
@@ -2526,34 +2503,33 @@
                                       :timeout-ms (or (:timeout-ms opts) 12000)})]
      (:res (send-relay-http-json! client req)))))
 
-(defn- dial-validator-oneshot-dc!
-  [identity node opts make-callbacks-fn]
-  (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts (identity/generate-random-ice-creds)))
-        res-promise (promise)
-        transport (or (:transport opts) :datachannel)
-        remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(resolve-proxy-url nil))
-        callbacks (make-callbacks-fn client-node #(deliver res-promise %))]
-    (try
-      (if (or (= transport :tcp) (= transport :connect))
-        (api/start-tcp! client-node remote-sdp callbacks)
-        (do (api/start! client-node remote-sdp callbacks) (configure-udp-receive-buffer! client-node)))
-      (api/set-max-message-size! client-node)
-      (try (deref res-promise (long (or (:timeout-ms opts) 4000)) nil)
-           (catch InterruptedException _ nil))
-      (catch Exception _ nil)
-      (finally (try (api/close! client-node) (catch Exception _ nil))))))
+(defn- jvm-oneshot-dc-io
+  [make-callbacks-fn]
+  (let [res-promise (promise)]
+    {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (identity/generate-random-ice-creds)))
+     :create-node api/create-node
+     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o identity/normalize-fingerprint #(resolve-proxy-url nil)))
+     :make-callbacks (fn [client-node _settle!] (make-callbacks-fn client-node #(deliver res-promise %)))
+     :start-tcp! api/start-tcp!
+     :start-udp! (fn [n sdp cbs] (api/start! n sdp cbs) (configure-udp-receive-buffer! n))
+     :set-max-message-size! api/set-max-message-size!
+     :close! api/close!
+     :await-result! (fn [ms] (try (deref res-promise (long ms) nil) (catch InterruptedException _ nil)))}))
 
-(defn query-validator-chain-state!
-  "Dials a single validator node over Port 5010/DTLS, sends :query-chain-state,
-   awaits and returns the signed :chain-state-snapshot map (or nil on timeout/error)."
-  [identity node pubkey privkey-bytes opts]
-  (let [nonce (or (:nonce opts) (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID)))]
-    (dial-validator-oneshot-dc!
-     identity node opts
-     (fn [client-node deliver-fn]
-       (ln-shared/make-chain-state-query-callbacks
-        client-node identity pubkey privkey-bytes nonce deliver-fn
-        {:api-send! api/send! :bytes-pred bytes?})))))
+(def query-validator-chain-state!
+  "Dials a single validator node over Port 5010/DTLS via `ln-shared/dial-validator-oneshot-dc!`."
+  (fn [identity node pubkey privkey-bytes opts]
+    (let [nonce (or (:nonce opts) (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID)))
+          out (volatile! nil)]
+      (ln-shared/dial-validator-oneshot-dc!
+       identity node opts
+       (jvm-oneshot-dc-io
+        (fn [client-node deliver-fn]
+          (ln-shared/make-chain-state-query-callbacks
+           client-node identity pubkey privkey-bytes nonce deliver-fn
+           {:api-send! api/send! :bytes-pred bytes?})))
+       #(vreset! out %))
+      @out)))
 
 (defn fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for nickname under domain via
@@ -2589,24 +2565,21 @@
                                 (when (.exists f) (slurp f))))}
           clojure.core/identity))))))
 
-(defn fetch-inband-chain-state-quorum!
-  "Fetches chain state snapshots from validators in parallel, verifying quorum via `ln-shared/verify-inband-quorum-snaps`."
-  [identity bootstrap pubkey privkey-bytes opts]
-  (if-let [fetcher (:inband-snapshot-fetcher opts)]
-    (ln-shared/resolve-inband-quorum-from-fetcher fetcher bootstrap pubkey opts)
-    (let [nodes (vals (:nodes bootstrap))]
-      (if (empty? nodes)
-        {:ok? false :error "empty-bootstrap-nodes"}
-        (let [timeout-ms (long (or (:timeout-ms opts) 2500))
-              nonce (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
-              q-opts (assoc opts :timeout-ms timeout-ms :nonce nonce)
-              snaps (->> nodes
-                         (pmap (fn [node]
-                                 (try
-                                   (query-validator-chain-state! identity node pubkey privkey-bytes q-opts)
-                                   (catch Exception _ nil))))
-                         (filterv some?))]
-          (ln-shared/verify-inband-quorum-snaps snaps bootstrap pubkey (assoc opts :expected-nonce nonce)))))))
+(def fetch-inband-chain-state-quorum!
+  "Fetches chain state snapshots from validators in parallel via `ln-shared/fetch-inband-chain-state-quorum!`."
+  (fn [identity bootstrap pubkey privkey-bytes opts]
+    (ln-shared/fetch-inband-chain-state-quorum!
+     identity bootstrap pubkey privkey-bytes opts
+     {:resolve-from-fetcher ln-shared/resolve-inband-quorum-from-fetcher
+      :gen-nonce! #(str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
+      :default-timeout-ms 2500
+      :query-all-nodes! (fn [nodes id pk sk q-opts on-snaps]
+                          (on-snaps (->> nodes
+                                         (pmap (fn [node]
+                                                 (try (query-validator-chain-state! id node pk sk q-opts)
+                                                      (catch Exception _ nil))))
+                                         (filterv some?))))}
+     clojure.core/identity)))
 
 (defn- infer-bootstrap-relay-url
   [bootstrap opts]
@@ -2622,32 +2595,32 @@
       (when (and (string? u) (not (str/blank? u)))
         u))))
 
-(defn maybe-sync-account-state!
-  "Wire-first chain-state 2f+1 quorum sync on JVM (tries in-band validator quorum over
-   Port 5010/DTLS first, falling back to HTTPS `/relay/v1/chain-state` with counted
-   `:chain-state-http-fallback` unless explicit `--relay-only` is set). Delegates to
-   `ln-shared/maybe-sync-account-state!`."
-  [state-atom bootstrap pubkey privkey-bytes opts]
-  (ln-shared/maybe-sync-account-state!
-   state-atom bootstrap pubkey privkey-bytes opts
-   {:gen-nonce! #(str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
-    :infer-bootstrap-relay-url infer-bootstrap-relay-url
-    :fetch-relay-chain-state! (fn [url ropts on-res]
-                                (on-res (try (fetch-relay-chain-state! url ropts) (catch Exception _ nil))))
-    :fetch-inband-quorum! (fn [id bs pk sk iopts on-res]
-                            (on-res (fetch-inband-chain-state-quorum! id bs pk sk iopts)))}
-   clojure.core/identity))
+(def maybe-sync-account-state!
+  "Wire-first chain-state 2f+1 quorum sync on JVM delegating to `ln-shared/maybe-sync-account-state!`."
+  (fn [state-atom bootstrap pubkey privkey-bytes opts]
+    (ln-shared/maybe-sync-account-state!
+     state-atom bootstrap pubkey privkey-bytes opts
+     {:gen-nonce! #(str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
+      :infer-bootstrap-relay-url infer-bootstrap-relay-url
+      :fetch-relay-chain-state! (fn [url ropts on-res]
+                                  (on-res (try (fetch-relay-chain-state! url ropts) (catch Exception _ nil))))
+      :fetch-inband-quorum! (fn [id bs pk sk iopts on-res]
+                              (on-res (fetch-inband-chain-state-quorum! id bs pk sk iopts)))}
+     clojure.core/identity)))
 
-(defn query-validator-statusz!
-  "Dials a single validator/relay node over Port 5010/DTLS on JVM, sends a signed
-   `:rpc-req` `:statusz` frame, and awaits the matching `:rpc-res` (or nil on timeout/error)."
-  [identity node req opts]
-  (dial-validator-oneshot-dc!
-   identity node opts
-   (fn [client-node deliver-fn]
-     (ln-shared/make-statusz-query-callbacks
-      client-node identity req deliver-fn
-      {:api-send! api/send! :bytes-pred bytes?}))))
+(def query-validator-statusz!
+  "Dials a single validator/relay node over Port 5010/DTLS on JVM via `ln-shared/dial-validator-oneshot-dc!`."
+  (fn [identity node req opts]
+    (let [out (volatile! nil)]
+      (ln-shared/dial-validator-oneshot-dc!
+       identity node opts
+       (jvm-oneshot-dc-io
+        (fn [client-node deliver-fn]
+          (ln-shared/make-statusz-query-callbacks
+           client-node identity req deliver-fn
+           {:api-send! api/send! :bytes-pred bytes?})))
+       #(vreset! out %))
+      @out)))
 
 (def query-statusz!
   "Wire-first `:statusz` RPC query on JVM delegating to `ln-shared/query-statusz-with-validator!`."
@@ -2845,33 +2818,33 @@
                 (try (Thread/sleep sleep-ms) (catch Exception _ nil))))
             (recur (inc attempt))))))))
 
-(defn make-client-callbacks
+(def make-client-callbacks
   "Creates callback handlers for client DataChannel connection, delegating to `ln-shared/make-client-callbacks`."
-  [client-node channel-id connected? send-fn-atom ctx]
-  (ln-shared/make-client-callbacks
-   client-node channel-id #(deliver connected? %) send-fn-atom ctx
-   {:apply-conn-event! apply-conn-event!
-    :sync-conn-diagnostics! sync-conn-diagnostics!
-    :create-data-channel! api/create-data-channel!
-    :try-dispatch-chunk-res! try-dispatch-jvm-mesh-chunk-res!
-    :with-state-lock! (fn [c f]
-                        (let [lock-obj (or (:cmd-lock c) (:state-atom c))]
-                          (locking lock-obj (f))))
-    :node-transport-ip ln-shared/node-transport-ip
-    :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
-    :save-state-async! save-light-state-async!
-    :dial-p2p-peer! dial-p2p-peer!
-    :send-routed-envelopes! send-routed-envelopes!
-    :dispatch-auto-reply! (fn [envs sfa sa ca eo rfn copts]
-                            (ln-shared/dispatch-auto-reply!
-                             envs sfa sa ca eo rfn copts
-                             {:apply-conn-event! apply-conn-event!
-                              :sync-conn-diagnostics! sync-conn-diagnostics!
-                              :reconnect-mode :sync}))
-    :proactive-reconnect! (fn [rfn c]
-                            (if (:async-reconnect? c)
-                              (future (attempt-proactive-reconnect! rfn c))
-                              (attempt-proactive-reconnect! rfn c)))}))
+  (fn [client-node channel-id connected? send-fn-atom ctx]
+    (ln-shared/make-client-callbacks
+     client-node channel-id #(deliver connected? %) send-fn-atom ctx
+     {:apply-conn-event! apply-conn-event!
+      :sync-conn-diagnostics! sync-conn-diagnostics!
+      :create-data-channel! api/create-data-channel!
+      :try-dispatch-chunk-res! try-dispatch-jvm-mesh-chunk-res!
+      :with-state-lock! (fn [c f]
+                          (let [lock-obj (or (:cmd-lock c) (:state-atom c))]
+                            (locking lock-obj (f))))
+      :node-transport-ip ln-shared/node-transport-ip
+      :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+      :save-state-async! save-light-state-async!
+      :dial-p2p-peer! dial-p2p-peer!
+      :send-routed-envelopes! send-routed-envelopes!
+      :dispatch-auto-reply! (fn [envs sfa sa ca eo rfn copts]
+                              (ln-shared/dispatch-auto-reply!
+                               envs sfa sa ca eo rfn copts
+                               {:apply-conn-event! apply-conn-event!
+                                :sync-conn-diagnostics! sync-conn-diagnostics!
+                                :reconnect-mode :sync}))
+      :proactive-reconnect! (fn [rfn c]
+                              (if (:async-reconnect? c)
+                                (future (attempt-proactive-reconnect! rfn c))
+                                (attempt-proactive-reconnect! rfn c)))})))
 
 (defn- dial-single-node!
   "Dials a single validator node via WebRTC DataChannel (UDP, TCP, or HTTP CONNECT proxy)."
@@ -2901,30 +2874,30 @@
                    (catch InterruptedException _ :connect-failed))]
       (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
 
-(defn connect-validators!
+(def connect-validators!
   "Establishes WebRTC DataChannel connections to validators in bootstrap-descriptor,
    delegating failover orchestration to `ln-shared/connect-validators!`."
-  [identity bootstrap-descriptor opts]
-  (ln-shared/connect-validators!
-   identity bootstrap-descriptor opts
-   {:make-relay-send-fn (fn [rurl o]
-                          (let [sa (:state-atom o)]
-                            (fn
-                              ([env]
-                               (true? (:ok? (hub-storage/classify-relay-send-result
-                                             (submit-relay-envelope! rurl env o)))))
-                              ([env send-cb]
-                               (let [res (submit-relay-envelope! rurl env o)
-                                     classified (hub-storage/classify-relay-send-result res)]
-                                 (when (and (not (:ok? classified)) sa)
-                                   (swap! sa update-in [:diagnostics :validator-relay-send-failed] (fnil inc 0)))
-                                 (when send-cb (send-cb classified))
-                                 (:ok? classified))))))
-    :validate-node-fingerprints ln-shared/validate-node-fingerprints
-    :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
-    :ordered-validator-candidates ordered-validator-candidates
-    :dial-single-node! (fn [id node o on-res] (on-res (dial-single-node! id node o)))}
-   clojure.core/identity))
+  (fn [identity bootstrap-descriptor opts]
+    (ln-shared/connect-validators!
+     identity bootstrap-descriptor opts
+     {:make-relay-send-fn (fn [rurl o]
+                            (let [sa (:state-atom o)]
+                              (fn
+                                ([env]
+                                 (true? (:ok? (hub-storage/classify-relay-send-result
+                                               (submit-relay-envelope! rurl env o)))))
+                                ([env send-cb]
+                                 (let [res (submit-relay-envelope! rurl env o)
+                                       classified (hub-storage/classify-relay-send-result res)]
+                                   (when (and (not (:ok? classified)) sa)
+                                     (swap! sa update-in [:diagnostics :validator-relay-send-failed] (fnil inc 0)))
+                                   (when send-cb (send-cb classified))
+                                   (:ok? classified))))))
+      :validate-node-fingerprints ln-shared/validate-node-fingerprints
+      :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
+      :ordered-validator-candidates ordered-validator-candidates
+      :dial-single-node! (fn [id node o on-res] (on-res (dial-single-node! id node o)))}
+     clojure.core/identity)))
 
 (defonce ^:private events-out-write-lock (Object.))
 
@@ -3320,54 +3293,47 @@
                   (when listener (try (api/close! listener) (catch Exception _ nil)))
                   (when udp-listener (try (api/close! udp-listener) (catch Exception _ nil))))}))))
 
-(defn probe-stun-srflx!
-  "Probes Bitecho bootstrap STUN servers (`[{:host :port}]`) over UDP with an RFC 5389
-   Binding Request to discover a server-reflexive (`srflx`) UDP address (`Wave 14A` parity
-   with Node.js). Always closes sockets, fails closed with counted `:stun-gather-failed`
-   diagnostic (zero raw IPs), and invokes optional `cb`."
-  ([stun-servers opts]
-   (probe-stun-srflx! stun-servers opts nil))
-  ([stun-servers opts cb]
-   (let [servers (vec (or stun-servers []))
-         timeout-ms (int (max 50 (long (or (:timeout-ms opts) 1500))))
-         state-atom (:state-atom opts)
-         finish! (fn [res]
-                   (when cb (cb res))
-                   res)]
-     (if (empty? servers)
-       (finish! {:ok? false :error :no-stun-servers})
-       (let [rng (SecureRandom.)
-             result (loop [idx 0]
-                      (if (>= idx (count servers))
-                        (do
-                          (when state-atom
-                            (record-conn-diagnostic! state-atom :stun-gather-failed
-                                                     (sanitize-p2p-diagnostic-info {:servers (count servers)})))
-                          {:ok? false :error :stun-gather-failed})
-                        (let [{:keys [host port]} (nth servers idx)
-                              probe-res (try
-                                          (let [tx-id (byte-array 12)
-                                                _ (.nextBytes rng tx-id)
-                                                req-bytes ^bytes (stun-proto/encode-binding-request tx-id)]
-                                            (with-open [sock (DatagramSocket.)]
-                                              (.setSoTimeout sock timeout-ms)
-                                              (let [addr (InetAddress/getByName (str host))
-                                                    send-pkt (DatagramPacket. req-bytes (alength req-bytes) addr (int port))
-                                                    recv-buf (byte-array 512)
-                                                    recv-pkt (DatagramPacket. recv-buf (alength recv-buf))]
-                                                (.send sock send-pkt)
-                                                (.receive sock recv-pkt)
-                                                (let [resp-bytes (Arrays/copyOf (.getData recv-pkt) (.getLength recv-pkt))
-                                                      dec-res (stun-proto/decode-binding-response resp-bytes tx-id)]
-                                                  (if (:ok? dec-res)
-                                                    (assoc dec-res :server {:port (int port)})
-                                                    {:ok? false :error (or (:error dec-res) :stun-invalid-response)})))))
-                                          (catch Exception _
-                                            {:ok? false :error :stun-timeout}))]
-                          (if (:ok? probe-res)
-                            probe-res
-                            (recur (inc idx))))))]
-         (finish! result))))))
+(def probe-stun-srflx!
+  "Probes Bitecho bootstrap STUN servers (`[{:host :port}]`) over UDP via `ln-shared/probe-stun-srflx!`."
+  (fn
+    ([stun-servers opts] (probe-stun-srflx! stun-servers opts nil))
+    ([stun-servers opts cb]
+     (let [state-atom (:state-atom opts)
+           rng (SecureRandom.)
+           eff-opts (assoc opts :timeout-ms (int (max 50 (long (or (:timeout-ms opts) 1500)))))
+           out (volatile! nil)]
+       (ln-shared/probe-stun-srflx!
+        stun-servers eff-opts
+        {:probe-one!
+         (fn [{:keys [host port]} timeout-ms on-one]
+           (on-one
+            (try
+              (let [tx-id (byte-array 12)
+                    _ (.nextBytes rng tx-id)
+                    req-bytes ^bytes (stun-proto/encode-binding-request tx-id)]
+                (with-open [sock (DatagramSocket.)]
+                  (.setSoTimeout sock (int timeout-ms))
+                  (let [addr (InetAddress/getByName (str host))
+                        send-pkt (DatagramPacket. req-bytes (alength req-bytes) addr (int port))
+                        recv-buf (byte-array 512)
+                        recv-pkt (DatagramPacket. recv-buf (alength recv-buf))]
+                    (.send sock send-pkt)
+                    (.receive sock recv-pkt)
+                    (let [resp-bytes (Arrays/copyOf (.getData recv-pkt) (.getLength recv-pkt))
+                          dec-res (stun-proto/decode-binding-response resp-bytes tx-id)]
+                      (if (:ok? dec-res)
+                        (assoc dec-res :server {:port (int port)})
+                        {:ok? false :error (or (:error dec-res) :stun-invalid-response)})))))
+              (catch Exception _ {:ok? false :error :stun-timeout}))))
+         :on-all-failed!
+         (fn [n]
+           (when state-atom
+             (record-conn-diagnostic! state-atom :stun-gather-failed
+                                      (sanitize-p2p-diagnostic-info {:servers n}))))}
+        (fn [res]
+          (when cb (cb res))
+          (vreset! out res)))
+       @out))))
 
 (defn- fetch-relay-pointer-seq-result
   ([raw-relay-url raw-path]
@@ -4759,167 +4725,59 @@
         :exists))))
 
 (defn- read-existing-lock-holder
-  [^java.io.File lock-file ^java.io.File ctrl-file]
-  (let [lock-info (when (.exists lock-file)
-                    (try (edn/read-string (slurp lock-file)) (catch Exception _ nil)))
-        ctrl-info (when (.exists ctrl-file)
-                    (try (json/read-str (slurp ctrl-file)) (catch Exception _ nil)))
-        raw-pid (or (when (map? lock-info) (:pid lock-info))
-                    (when (map? ctrl-info) (or (get ctrl-info "pid") (:pid ctrl-info))))
-        pid-long (when (some? raw-pid)
-                   (try (Long/parseLong (str raw-pid)) (catch Exception _ nil)))]
-    (when (or (map? lock-info) (some? pid-long))
-      {:pid pid-long
-       :token (when (map? lock-info) (:token lock-info))
-       :timestamp-ms (when (map? lock-info) (:timestamp-ms lock-info))})))
+  [lock-path ctrl-path]
+  (let [lf (io/file lock-path)
+        cf (io/file ctrl-path)]
+    (ln-shared/read-existing-lock-holder
+     (when (.exists lf) (try (edn/read-string (slurp lf)) (catch Exception _ nil)))
+     (when (.exists cf) (try (json/read-str (slurp cf)) (catch Exception _ nil))))))
+
+(def ^:private jvm-serve-lock-io
+  {:ensure-dir! (fn [d] (let [f (io/file d)] (when-not (.exists f) (.mkdirs f))))
+   :lock-path (fn [d] (.getAbsolutePath (io/file d "serve.lock")))
+   :ctrl-path (fn [d] (.getAbsolutePath (io/file d "control.json")))
+   :exists? (fn [p] (.exists (io/file p)))
+   :read-lock-holder read-existing-lock-holder
+   :read-edn (fn [p] (try (edn/read-string (slurp (io/file p))) (catch Exception _ nil)))
+   :write-exclusive! (fn [p payload] (write-lock-exclusive! (io/file p) payload))
+   :delete-file! (fn [p] (.delete (io/file p)))})
 
 (defn check-single-instance-lock
-  "OS-atomic single-instance serve/driver guard (`BIP-022` Row 10 / `BIP-010` / `P-OPS-3`, Rules 4 & 5):
-   Uses `FileChannel.open(CREATE_NEW, WRITE)` with POSIX `0600` + `force(true)` driven by
-   `bitecho.lifecycle.lock-core/transition-lock`.
-   - If `serve.lock` (or `control.json`) is held by a live PID (`!= current-pid`), fails fast
-     without touching `control.json`, returning canonical `:duplicate-instance` error + counted
-     `:diagnose {:reason :duplicate-serve-instance-rejected}`.
-   - If held by a dead PID (or corrupt lock), unlinks and retries atomic `CREATE_NEW` (bounded
-     by `lock-core/default-max-reclaim-retries`), emitting counted `:stale-serve-lock-reclaimed`."
+  "OS-atomic single-instance serve/driver guard (`BIP-022` Row 10 / `BIP-010` / `P-OPS-3`, Rules 4 & 5),
+   delegating state-machine orchestration to `ln-shared/acquire-serve-lock!`."
   ([state-dir]
    (check-single-instance-lock state-dir nil))
   ([state-dir {:keys [current-pid pid-alive-fn timestamp-ms state token]}]
    (locking single-instance-lock-guard
-     (let [dir (io/file (or state-dir "."))
-           _ (when-not (.exists dir) (.mkdirs dir))
-           lock-file (io/file dir "serve.lock")
-           ctrl-file (io/file dir "control.json")
-           my-pid (long (or current-pid (current-jvm-pid)))
-           my-tok (or token (generate-lock-token))
-           alive-fn (or pid-alive-fn default-pid-alive?)
-           now-ms (long (or timestamp-ms (System/currentTimeMillis)))
-           ;; Upgrade compatibility: if serve.lock does not exist yet, check live control.json PID
-           ctrl-holder (when (and (not (.exists lock-file)) (.exists ctrl-file))
-                         (read-existing-lock-holder lock-file ctrl-file))
-           init-st (lock-core/init-lock-state {:mode :pid-file
-                                               :lock-id (.getAbsolutePath lock-file)
-                                               :self-id my-pid
-                                               :token my-tok
-                                               :runtime "jvm"
-                                               :generation 1})
-           [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
-       (loop [cur-st st0
-              effs effs0
-              all-diags []]
-         (let [diag-effs (filterv #(= :diagnose (:effect %)) effs)
-               next-diags (into all-diags diag-effs)
-               action-eff (first (remove #(= :diagnose (:effect %)) effs))]
-           (case (:effect action-eff)
-             :fs-create-exclusive
-             (let [live-ctrl? (boolean (and ctrl-holder
-                                            (some? (:pid ctrl-holder))
-                                            (not= (:pid ctrl-holder) my-pid)
-                                            (alive-fn (:pid ctrl-holder))))
-                   create-res (if live-ctrl?
-                                :exists
-                                (write-lock-exclusive! lock-file (:payload action-eff)))]
-               (if (= :created create-res)
-                 (let [[st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-ok
-                                                                      :generation (:generation action-eff)
-                                                                      :now-ms now-ms})]
-                   (recur st' effs' next-diags))
-                 (let [holder (or (read-existing-lock-holder lock-file ctrl-file) ctrl-holder)
-                       h-pid (:pid holder)
-                       alive? (boolean (and h-pid (not= h-pid my-pid) (alive-fn h-pid)))
-                       [st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-exists
-                                                                      :generation (:generation action-eff)
-                                                                      :existing-holder holder
-                                                                      :holder-alive? alive?
-                                                                      :now-ms now-ms})]
-                   (recur st' effs' next-diags))))
+     (let [dir (io/file (or state-dir "."))]
+       (ln-shared/acquire-serve-lock!
+        state-dir
+        {:current-pid (long (or current-pid (current-jvm-pid)))
+         :token (or token (generate-lock-token))
+         :pid-alive-fn (or pid-alive-fn default-pid-alive?)
+         :timestamp-ms (long (or timestamp-ms (System/currentTimeMillis)))
+         :runtime "jvm"
+         :duplicate-error "already-running"
+         :include-fallback-diag? true
+         :track-state-diags? true
+         :state state
+         :state-dir-abs (.getAbsolutePath dir)}
+        jvm-serve-lock-io)))))
 
-             :fs-reclaim-stale
-             (do
-               (when (.exists lock-file)
-                 (try (.delete lock-file) (catch Exception _ nil)))
-               (let [recreate-res (write-lock-exclusive! lock-file (:payload action-eff))]
-                 (if (= :created recreate-res)
-                   (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-ok
-                                                                        :generation (:generation action-eff)
-                                                                        :stale-pid (:expected-stale-pid action-eff)
-                                                                        :now-ms now-ms})]
-                     (recur st' effs' next-diags))
-                   (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-race
-                                                                        :generation (:generation action-eff)
-                                                                        :now-ms now-ms})]
-                     (recur st' effs' next-diags)))))
-
-             :activate-leader
-             (let [reclaimed? (boolean (:reclaimed-stale-lock? cur-st))
-                   stale-pid (:stale-pid cur-st)]
-               (cond-> {:ok? true
-                        :locked-pid my-pid
-                        :token my-tok
-                        :lock-file (.getAbsolutePath lock-file)
-                        :reclaimed-stale-lock? reclaimed?
-                        :lock-state cur-st
-                        :effects next-diags}
-                 reclaimed? (assoc :stale-pid stale-pid)))
-
-             :reject-duplicate
-             (let [canon-err (:error action-eff)
-                   locked-pid (:holder-pid cur-st)
-                   diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
-                            {:effect :diagnose
-                             :type :diagnose
-                             :reason :duplicate-serve-instance-rejected
-                             :locked-pid locked-pid
-                             :attempted-pid my-pid
-                             :state-dir (.getAbsolutePath dir)})
-                   st' (update-in (or state {:diagnostics {}})
-                                  [:diagnostics :duplicate-serve-instance-rejected]
-                                  (fnil inc 0))]
-               {:ok? false
-                :error "already-running"
-                :canonical-error canon-err
-                :locked-pid locked-pid
-                :attempted-pid my-pid
-                :lock-state cur-st
-                :diagnose diag
-                :diagnostics (:diagnostics st')
-                :state st'
-                :effects next-diags})
-
-             {:ok? false
-              :error "lock-acquisition-failed"
-              :lock-state cur-st
-              :effects next-diags})))))))
-
-(defn acquire-serve-lock!
+(def acquire-serve-lock!
   "Acquires the OS-atomic single-instance lock for `state-dir`."
-  ([state-dir]
-   (check-single-instance-lock state-dir nil))
-  ([state-dir opts]
-   (check-single-instance-lock state-dir opts)))
+  (fn
+    ([state-dir] (check-single-instance-lock state-dir nil))
+    ([state-dir opts] (check-single-instance-lock state-dir opts))))
 
-(defn release-serve-lock!
+(def release-serve-lock!
   "Releases `<state-dir>/serve.lock` only if owned by `expected-pid` (and `expected-token` when provided)."
-  ([state-dir]
-   (release-serve-lock! state-dir nil nil))
-  ([state-dir expected-pid]
-   (release-serve-lock! state-dir expected-pid nil))
-  ([state-dir expected-pid expected-token]
-   (locking single-instance-lock-guard
-     (when state-dir
-       (let [lock-file (io/file state-dir "serve.lock")]
-         (when (.exists lock-file)
-           (let [info (try (edn/read-string (slurp lock-file)) (catch Exception _ nil))
-                 owner-pid (when (map? info) (:pid info))
-                 owner-tok (when (map? info) (:token info))
-                 pid-ok? (or (nil? expected-pid)
-                             (nil? owner-pid)
-                             (= (long expected-pid) (long owner-pid)))
-                 tok-ok? (or (nil? expected-token)
-                             (nil? owner-tok)
-                             (= (str expected-token) (str owner-tok)))]
-             (when (and pid-ok? tok-ok?)
-               (try (.delete lock-file) (catch Exception _ false))))))))))
+  (fn
+    ([state-dir] (release-serve-lock! state-dir nil nil))
+    ([state-dir expected-pid] (release-serve-lock! state-dir expected-pid nil))
+    ([state-dir expected-pid expected-token]
+     (locking single-instance-lock-guard
+       (ln-shared/release-serve-lock! state-dir expected-pid expected-token jvm-serve-lock-io)))))
 
 (defn inspect-lkg-recovery-marker-jvm
   "Verifies `<state-dir>/lkg-recovery.marker` hygiene (`Prism seq 51 L2`): non-symlink regular file,
@@ -5533,68 +5391,68 @@
        opts
        (build-light-node-io opts {:out-writer out-writer})))))
 
-(defn run-daemon!
+(def run-daemon!
   "Zero-glue process supervisor managing the light-node serve daemon,
    delegating shared orchestration to `ln-shared/run-daemon!`."
-  [opts]
-  (let [out-writer (PrintWriter. System/out true)
-        tr-boot (updater/verify-boot-trusted-root! opts)]
-    (if-not (:ok? tr-boot)
-      (let [err-code (or (:error tr-boot) :trusted-root-manifest-unavailable)
-            res {:ok? false
-                 :error err-code
-                 :lkg-recovery-action (:lkg-recovery-action tr-boot)
-                 :lkg-available? (boolean (:lkg-available? tr-boot))
-                 :effects (:effects tr-boot)}]
-        (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] (fnil inc 0))
-        (emit-json-line! out-writer (ln-shared/trusted-root-boot-error-payload err-code tr-boot))
-        res)
-      (ln-shared/run-daemon!
-       opts
-       {:ensure-dir! (fn [sd] (let [d (io/file sd)] (when-not (.exists d) (.mkdirs d))))
-        :emit! (fn [m] (emit-json-line! out-writer m))
-        :check-status! (fn [sd on-st]
-                         (ln-shared/check-daemon-status!
-                          sd
-                          {:read-control-json jvm-read-control-json
-                           :post-ctl-http! jvm-post-ctl-http!
-                           :parse-json (fn [s] (try (json/read-str s) (catch Exception _ nil)))}
-                          on-st))
-        :read-daemon-pid (fn [sd]
-                           (let [pf (io/file sd "daemon.pid") cf (io/file sd "control.json")]
-                             (or (when (.exists pf) (try (Long/parseLong (str/trim (slurp pf))) (catch Exception _ nil)))
-                                 (when (.exists cf) (try (get (json/read-str (slurp cf)) "pid") (catch Exception _ nil))))))
-        :kill-pid-and-clean! (fn [sd pid on-done]
-                               (try
-                                 (let [ph-opt (ProcessHandle/of (long pid))]
-                                   (when (.isPresent ph-opt)
-                                     (let [ph (.get ph-opt)]
-                                       (.destroy ph)
-                                       (try (.get (.onExit ph) 3 TimeUnit/SECONDS)
-                                            (catch Exception _ (.destroyForcibly ph))))))
-                                 (catch Exception _ nil))
-                               (doseq [f [(io/file sd "daemon.pid") (io/file sd "control.json")]]
-                                 (when (.exists f) (try (.delete f) (catch Exception _ nil))))
-                               (on-done))
-        :spawn-serve! (fn [sd serve-args]
-                        (let [pf (io/file sd "daemon.pid")
-                              lf (io/file sd "daemon.log")
-                              cmd (into [(str (System/getProperty "java.home") "/bin/java")
-                                         "--enable-native-access=ALL-UNNAMED"
-                                         "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
-                                         "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"
-                                         "-cp" (System/getProperty "java.class.path")
-                                         "clojure.main" "-m" "bitecho.main" "light-node"]
-                                        serve-args)
-                              proc (.start (doto (ProcessBuilder. (into-array String cmd))
-                                             (.redirectErrorStream true)
-                                             (.redirectOutput (ProcessBuilder$Redirect/appendTo lf))))
-                              pid (.pid proc)]
-                          (spit pf (str pid "\n"))
-                          {:pid pid :alive? #(.isAlive proc) :exit-code-fn #(.exitValue proc)
-                           :log-tail-fn #(try (slurp lf) (catch Exception _ ""))}))
-        :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}
-       clojure.core/identity))))
+  (fn [opts]
+    (let [out-writer (PrintWriter. System/out true)
+          tr-boot (updater/verify-boot-trusted-root! opts)]
+      (if-not (:ok? tr-boot)
+        (let [err-code (or (:error tr-boot) :trusted-root-manifest-unavailable)
+              res {:ok? false
+                   :error err-code
+                   :lkg-recovery-action (:lkg-recovery-action tr-boot)
+                   :lkg-available? (boolean (:lkg-available? tr-boot))
+                   :effects (:effects tr-boot)}]
+          (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] (fnil inc 0))
+          (emit-json-line! out-writer (ln-shared/trusted-root-boot-error-payload err-code tr-boot))
+          res)
+        (ln-shared/run-daemon!
+         opts
+         {:ensure-dir! (fn [sd] (let [d (io/file sd)] (when-not (.exists d) (.mkdirs d))))
+          :emit! (fn [m] (emit-json-line! out-writer m))
+          :check-status! (fn [sd on-st]
+                           (ln-shared/check-daemon-status!
+                            sd
+                            {:read-control-json jvm-read-control-json
+                             :post-ctl-http! jvm-post-ctl-http!
+                             :parse-json (fn [s] (try (json/read-str s) (catch Exception _ nil)))}
+                            on-st))
+          :read-daemon-pid (fn [sd]
+                             (let [pf (io/file sd "daemon.pid") cf (io/file sd "control.json")]
+                               (or (when (.exists pf) (try (Long/parseLong (str/trim (slurp pf))) (catch Exception _ nil)))
+                                   (when (.exists cf) (try (get (json/read-str (slurp cf)) "pid") (catch Exception _ nil))))))
+          :kill-pid-and-clean! (fn [sd pid on-done]
+                                 (try
+                                   (let [ph-opt (ProcessHandle/of (long pid))]
+                                     (when (.isPresent ph-opt)
+                                       (let [ph (.get ph-opt)]
+                                         (.destroy ph)
+                                         (try (.get (.onExit ph) 3 TimeUnit/SECONDS)
+                                              (catch Exception _ (.destroyForcibly ph))))))
+                                   (catch Exception _ nil))
+                                 (doseq [f [(io/file sd "daemon.pid") (io/file sd "control.json")]]
+                                   (when (.exists f) (try (.delete f) (catch Exception _ nil))))
+                                 (on-done))
+          :spawn-serve! (fn [sd serve-args]
+                          (let [pf (io/file sd "daemon.pid")
+                                lf (io/file sd "daemon.log")
+                                cmd (into [(str (System/getProperty "java.home") "/bin/java")
+                                           "--enable-native-access=ALL-UNNAMED"
+                                           "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
+                                           "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"
+                                           "-cp" (System/getProperty "java.class.path")
+                                           "clojure.main" "-m" "bitecho.main" "light-node"]
+                                          serve-args)
+                                proc (.start (doto (ProcessBuilder. (into-array String cmd))
+                                               (.redirectErrorStream true)
+                                               (.redirectOutput (ProcessBuilder$Redirect/appendTo lf))))
+                                pid (.pid proc)]
+                            (spit pf (str pid "\n"))
+                            {:pid pid :alive? #(.isAlive proc) :exit-code-fn #(.exitValue proc)
+                             :log-tail-fn #(try (slurp lf) (catch Exception _ ""))}))
+          :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}
+         clojure.core/identity)))))
 
 (defn- init-jvm-mcp-context
   "Initializes shared identity, bootstrap, state-atom, relay URL, and IO adapters for JVM MCP modes."
@@ -5814,22 +5672,17 @@
                   (.flush ^PrintWriter out-writer)))
               (recur))))))))
 
-(defn run-light-node-cli!
-  "Dispatches light-node CLI invocation based on parsed arguments."
-  [args]
-  (let [parsed (parse-light-node-args args)]
-    (case (:mode parsed)
-      :invalid-cli-flags
-      (let [err (:cli-flag-error parsed)]
-        (println (json/write-str err))
-        err)
-      :help
-      (let [res (cli/public-help-payload (:help-verb parsed))]
-        (println (json/write-str res))
-        res)
-      :mcp (run-mcp! parsed)
-      :daemon (run-daemon! parsed)
-      :ctl (run-ctl! parsed)
-      :serve (run-serve! parsed)
-      :wait-event (run-wait-event! parsed)
-      :one-shot (run-one-shot! parsed))))
+(def run-light-node-cli!
+  "Dispatches light-node CLI invocation based on parsed arguments via `ln-shared/run-light-node-cli!`."
+  (fn [args]
+    (ln-shared/run-light-node-cli!
+     args
+     {:parse-args parse-light-node-args
+      :on-invalid-flags (fn [err] (println (json/write-str err)) err)
+      :on-help (fn [res] (println (json/write-str res)) res)
+      :mcp run-mcp!
+      :daemon run-daemon!
+      :ctl run-ctl!
+      :serve run-serve!
+      :wait-event run-wait-event!
+      :one-shot run-one-shot!})))

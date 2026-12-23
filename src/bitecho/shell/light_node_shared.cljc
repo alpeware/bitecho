@@ -30,6 +30,7 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
@@ -5723,3 +5724,272 @@
    "reason" (name err-code)
    "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
    "lkg_available" (boolean (:lkg-available? tr-boot))})
+
+;; =============================================================================
+;; Wave 25B: Serve-Lock, STUN Probe, CLI Dispatch, Oneshot DC, & Cache/Storage Helpers
+;; =============================================================================
+
+(defn read-existing-lock-holder
+  "Extracts `{:pid :token :timestamp-ms}` from parsed `serve.lock` EDN and/or `control.json` map."
+  [lock-info ctrl-info]
+  (let [raw-pid (or (when (map? lock-info) (:pid lock-info))
+                    (when (map? ctrl-info) (or (get ctrl-info "pid") (:pid ctrl-info))))
+        pid-num (when (some? raw-pid)
+                  #?(:clj (try (Long/parseLong (str raw-pid)) (catch Exception _ nil))
+                     :cljs (let [n (js/Number raw-pid)]
+                             (when (and (js/Number.isFinite n) (pos? n)) (long n)))))]
+    (when (or (map? lock-info) (some? pid-num))
+      {:pid pid-num
+       :token (when (map? lock-info) (:token lock-info))
+       :timestamp-ms (when (map? lock-info) (:timestamp-ms lock-info))})))
+
+(defn acquire-serve-lock!
+  "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner
+   driven by `bitecho.lifecycle.lock-core/transition-lock` (Rules 4 & 5)."
+  [state-dir opts io]
+  (let [dir (or state-dir ".")
+        _ ((:ensure-dir! io) dir)
+        lock-path ((:lock-path io) dir)
+        ctrl-path ((:ctrl-path io) dir)
+        my-pid (long (:current-pid opts))
+        my-tok (:token opts)
+        alive-fn (:pid-alive-fn opts)
+        now-ms (long (or (:timestamp-ms opts) (now-ms)))
+        dup-err (or (:duplicate-error opts) "duplicate-instance")
+        ctrl-holder (when (and (not ((:exists? io) lock-path))
+                               ((:exists? io) ctrl-path))
+                      ((:read-lock-holder io) lock-path ctrl-path))
+        init-st (lock-core/init-lock-state {:mode :pid-file
+                                            :lock-id lock-path
+                                            :self-id my-pid
+                                            :token my-tok
+                                            :runtime (or (:runtime opts) "light-node")
+                                            :generation 1})
+        [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
+    (loop [cur-st st0
+           effs effs0
+           all-diags []]
+      (let [diag-effs (filterv #(= :diagnose (:effect %)) effs)
+            next-diags (into all-diags diag-effs)
+            action-eff (first (remove #(= :diagnose (:effect %)) effs))]
+        (case (:effect action-eff)
+          :fs-create-exclusive
+          (let [live-ctrl? (boolean (and ctrl-holder
+                                         (some? (:pid ctrl-holder))
+                                         (not= (:pid ctrl-holder) my-pid)
+                                         (alive-fn (:pid ctrl-holder))))
+                create-res (if live-ctrl?
+                             :exists
+                             ((:write-exclusive! io) lock-path (:payload action-eff)))]
+            (if (= :created create-res)
+              (let [[st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-ok
+                                                                   :generation (:generation action-eff)
+                                                                   :now-ms now-ms})]
+                (recur st' effs' next-diags))
+              (let [holder (or ((:read-lock-holder io) lock-path ctrl-path) ctrl-holder)
+                    h-pid (:pid holder)
+                    alive? (boolean (and h-pid (not= h-pid my-pid) (alive-fn h-pid)))
+                    [st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-exists
+                                                                   :generation (:generation action-eff)
+                                                                   :existing-holder holder
+                                                                   :holder-alive? alive?
+                                                                   :now-ms now-ms})]
+                (recur st' effs' next-diags))))
+
+          :fs-reclaim-stale
+          (do
+            (when ((:exists? io) lock-path)
+              (try ((:delete-file! io) lock-path) (catch #?(:clj Exception :cljs :default) _ nil)))
+            (let [recreate-res ((:write-exclusive! io) lock-path (:payload action-eff))]
+              (if (= :created recreate-res)
+                (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-ok
+                                                                     :generation (:generation action-eff)
+                                                                     :stale-pid (:expected-stale-pid action-eff)
+                                                                     :now-ms now-ms})]
+                  (recur st' effs' next-diags))
+                (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-race
+                                                                     :generation (:generation action-eff)
+                                                                     :now-ms now-ms})]
+                  (recur st' effs' next-diags)))))
+
+          :activate-leader
+          (let [reclaimed? (boolean (:reclaimed-stale-lock? cur-st))
+                stale-pid (:stale-pid cur-st)]
+            (cond-> {:ok? true
+                     :locked-pid my-pid
+                     :token my-tok
+                     :lock-file lock-path
+                     :reclaimed-stale-lock? reclaimed?
+                     :lock-state cur-st
+                     :effects next-diags}
+              reclaimed? (assoc :stale-pid stale-pid)))
+
+          :reject-duplicate
+          (let [canon-err (:error action-eff)
+                locked-pid (:holder-pid cur-st)
+                diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
+                         (when (:include-fallback-diag? opts)
+                           {:effect :diagnose
+                            :type :diagnose
+                            :reason :duplicate-serve-instance-rejected
+                            :locked-pid locked-pid
+                            :attempted-pid my-pid
+                            :state-dir (or (:state-dir-abs opts) dir)}))
+                st' (when (:track-state-diags? opts)
+                      (update-in (or (:state opts) {:diagnostics {}})
+                                 [:diagnostics :duplicate-serve-instance-rejected]
+                                 (fnil inc 0)))]
+            (cond-> {:ok? false
+                     :error dup-err
+                     :canonical-error canon-err
+                     :locked-pid locked-pid
+                     :attempted-pid my-pid
+                     :lock-state cur-st
+                     :diagnose diag
+                     :effects next-diags}
+              st' (assoc :diagnostics (:diagnostics st') :state st')))
+
+          {:ok? false
+           :error "lock-acquisition-failed"
+           :lock-state cur-st
+           :effects next-diags})))))
+
+(defn release-serve-lock!
+  "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
+  [state-dir expected-pid expected-token io]
+  (when state-dir
+    (let [lock-path ((:lock-path io) state-dir)]
+      (when ((:exists? io) lock-path)
+        (let [info ((:read-edn io) lock-path)
+              owner-pid (when (map? info) (:pid info))
+              owner-tok (when (map? info) (:token info))
+              pid-ok? (or (nil? expected-pid)
+                          (nil? owner-pid)
+                          (= (long expected-pid) (long owner-pid)))
+              tok-ok? (or (nil? expected-token)
+                          (nil? owner-tok)
+                          (= (str expected-token) (str owner-tok)))]
+          (when (and pid-ok? tok-ok?)
+            (try ((:delete-file! io) lock-path)
+                 (catch #?(:clj Exception :cljs :default) _ false))))))))
+
+(defn probe-stun-srflx!
+  "CPS-capable cross-platform STUN retry loop. Probes each server in `stun-servers` via
+   `(:probe-one! io)`, returning the first ok result or emitting Rule 5 `:on-all-failed!`."
+  [stun-servers opts io on-done]
+  (let [servers (vec (or stun-servers []))
+        timeout-ms (long (or (:timeout-ms opts) 1500))]
+    (if (empty? servers)
+      (on-done {:ok? false :error :no-stun-servers})
+      (letfn [(step [idx]
+                (if (>= idx (count servers))
+                  (do
+                    (when-let [fail-fn (:on-all-failed! io)]
+                      (fail-fn (count servers)))
+                    (on-done {:ok? false :error :stun-gather-failed}))
+                  ((:probe-one! io)
+                   (nth servers idx)
+                   timeout-ms
+                   (fn [res]
+                     (if (:ok? res)
+                       (on-done res)
+                       (step (inc idx)))))))]
+        (step 0)))))
+
+(defn run-light-node-cli!
+  "Shared cross-platform light-node CLI mode dispatcher across Node.js & JVM."
+  [args handlers]
+  (let [parsed ((:parse-args handlers) args)]
+    (case (:mode parsed)
+      :invalid-cli-flags ((:on-invalid-flags handlers) (:cli-flag-error parsed))
+      :help ((:on-help handlers) (cli/public-help-payload (:help-verb parsed)))
+      :mcp ((:mcp handlers) parsed)
+      :daemon ((:daemon handlers) parsed)
+      :ctl ((:ctl handlers) parsed)
+      :serve ((:serve handlers) parsed)
+      :wait-event ((:wait-event handlers) parsed)
+      :one-shot ((:one-shot handlers) parsed))))
+
+(defn dial-validator-oneshot-dc!
+  "CPS-capable cross-platform one-shot validator DataChannel dialer used by
+   `query-validator-chain-state!` and `query-validator-statusz!` across Node.js & JVM."
+  [identity node opts io on-done]
+  (let [client-node ((:create-node io) ((:build-node-config io) identity node opts))
+        settled? (volatile! false)
+        timer-cell (volatile! nil)
+        settle! (fn [val]
+                  (when-not @settled?
+                    (vreset! settled? true)
+                    (when-let [t @timer-cell]
+                      (vreset! timer-cell nil)
+                      (when-let [clr (:clear-timeout! io)] (clr t)))
+                    (try ((:close! io) client-node) (catch #?(:clj Exception :cljs :default) _ nil))
+                    (on-done val)))
+        transport (or (:transport opts) :datachannel)
+        remote-sdp ((:build-remote-sdp io) node opts)
+        callbacks ((:make-callbacks io) client-node settle!)]
+    (when-let [sched (:schedule-timeout! io)]
+      (vreset! timer-cell (sched (long (or (:timeout-ms opts) 4000)) #(settle! nil))))
+    (try
+      (if (or (= transport :tcp) (= transport :connect))
+        ((:start-tcp! io) client-node remote-sdp callbacks)
+        ((:start-udp! io) client-node remote-sdp callbacks))
+      ((:set-max-message-size! io) client-node)
+      (when-let [await-fn (:await-result! io)]
+        (let [v (await-fn (long (or (:timeout-ms opts) 4000)))]
+          (settle! v)))
+      (catch #?(:clj Exception :cljs :default) _
+        (settle! nil)))))
+
+(defn read-verified-disk-cache-blob
+  "Reads `<state-dir>/cache/blobs/<2>/<cid>` via `io` and verifies `data/compute-cid == norm-cid`."
+  [state-dir cid io]
+  (if-let [[shard norm-cid] (when (and state-dir (string? cid)) (cache/cid-shard-relpath cid))]
+    (let [dest ((:join-blob-path io) state-dir shard norm-cid)]
+      (if (and dest ((:exists? io) dest))
+        (let [raw (try ((:read-bytes! io) dest) (catch #?(:clj Exception :cljs :default) _ nil))
+              valid? (and raw (= norm-cid (try (data/compute-cid raw) (catch #?(:clj Exception :cljs :default) _ nil))))]
+          (if valid?
+            {:ok? true :cid norm-cid :bytes raw}
+            {:ok? false :cid norm-cid :reason :cache-miss}))
+        {:ok? false :cid norm-cid :reason :cache-miss}))
+    {:ok? false :cid cid :reason :cache-miss}))
+
+(defn build-base-storage-telemetry
+  "Shared builder for canonical `:storage`, `:latency`, `:os`, and `:binary-sha256` runtime-ctx fields."
+  [tm {:keys [cache-summary disk-idx-bytes host-free-bytes os-fd binary-sha256 extra-storage]}]
+  (let [cs (or cache-summary (cache/cache-storage-summary (:cache-index tm)))
+        storage (cond-> (merge cs
+                               {:state-bytes (long (or (:state-bytes tm) 0))
+                                :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
+                                :cache-budget-bytes (long (or (:cache-budget-bytes tm) cache/default-max-cache-bytes))
+                                :events-log-bytes (long (or (:events-log-bytes tm) 0))
+                                :events-log-max-bytes (long (or (:events-log-max-bytes tm) cli/default-max-events-log-bytes))}
+                               extra-storage)
+                  (number? host-free-bytes) (assoc :host-free-disk-bytes (long host-free-bytes)))]
+    (cond-> {:storage storage
+             :latency {:state-save-ms (vec (or (:state-save-ms tm) []))
+                       :ctl-ms (vec (or (:ctl-ms tm) []))
+                       :event-loop-lag-ms (vec (or (:event-loop-lag-ms tm) []))}}
+      os-fd (assoc :os (cond-> os-fd
+                         (map? (get-in tm [:os-threshold-state :active]))
+                         (assoc :thresholds (get-in tm [:os-threshold-state :active]))))
+      binary-sha256 (assoc :binary-sha256 binary-sha256))))
+
+(defn fetch-inband-chain-state-quorum!
+  "CPS-capable cross-platform 2f+1 in-band chain-state quorum query runner across Node.js & JVM."
+  [identity bootstrap pubkey privkey-bytes opts io on-done]
+  (if-let [fetcher (:inband-snapshot-fetcher opts)]
+    (on-done ((or (:resolve-from-fetcher io) resolve-inband-quorum-from-fetcher) fetcher bootstrap pubkey opts))
+    (let [nodes (vec (vals (:nodes bootstrap)))]
+      (if (empty? nodes)
+        (on-done {:ok? false :error "empty-bootstrap-nodes"})
+        (let [nonce ((:gen-nonce! io))
+              q-opts (assoc opts
+                            :timeout-ms (long (or (:timeout-ms opts) (:default-timeout-ms io 4000)))
+                            :nonce nonce)
+              verify-opts (assoc opts :expected-nonce nonce)]
+          ((:query-all-nodes! io)
+           nodes identity pubkey privkey-bytes q-opts
+           (fn [snaps]
+             (on-done (verify-inband-quorum-snaps snaps bootstrap pubkey verify-opts)))))))))
