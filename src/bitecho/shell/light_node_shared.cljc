@@ -29,6 +29,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
@@ -5164,3 +5165,211 @@
     (do
       (when (and resp emit!) (emit! resp))
       (done-cb resp))))
+
+(defn init-conn-state
+  "Shared connection-state initializer attaching the single-authority `runtime-adapter`
+   shell lifecycle slot for `:node-light-node` or `:jvm-light-node`."
+  [peer-id]
+  (assoc (conn-core/init-conn-state)
+         :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id peer-id})))
+
+(defn apply-conn-event!
+  "Atomically transitions `conn-atom` via `conn-core/transition-conn`, executes effects
+   outside the swap, drives the live `runtime-adapter` lifecycle slot, and returns `@conn-atom`."
+  ([peer-id close-node! conn-atom event]
+   (apply-conn-event! peer-id close-node! conn-atom event nil))
+  ([peer-id close-node! conn-atom event opts]
+   (let [effects (state-root/swap-transition! conn-atom #(conn-core/transition-conn % event))]
+     (execute-conn-effects! effects (assoc (or opts {}) :close-node! close-node!))
+     (apply-shell-lifecycle-event! conn-atom peer-id event)
+     @conn-atom)))
+
+(defn send-all-envelopes!
+  "Transmits all envelopes using `send-fn` and returns true only if all succeeded.
+   3-arity chains sequential async delivery via `(send-fn env cb)`."
+  ([send-fn envelopes]
+   (if (empty? envelopes)
+     true
+     (and (fn? send-fn)
+          (every? true? (mapv #(boolean (send-fn %)) envelopes)))))
+  ([send-fn envelopes cb]
+   (if (empty? envelopes)
+     (when (fn? cb) (cb true))
+     (letfn [(step [rem]
+               (if-let [env (first rem)]
+                 (if (fn? send-fn)
+                   (send-fn env (fn [ok?]
+                                  (if ok?
+                                    (step (rest rem))
+                                    (when (fn? cb) (cb false)))))
+                   (when (fn? cb) (cb false)))
+                 (when (fn? cb) (cb true))))]
+       (step (vec envelopes))))))
+
+(defn dispatch-auto-reply!
+  "Sends auto-reply envelopes, attempting reconnect (`:sync` on JVM or `:cps` on Node)
+   if connection is lost, or failing closed with counted Rule 5 diagnostics."
+  [envelopes send-fn-atom state-atom conn-atom event-out reconnect-fn conn-opts
+   {:keys [apply-conn-event! sync-conn-diagnostics! reconnect-mode]}]
+  (let [live? (and @send-fn-atom (not (false? (:connected? @state-atom))))
+        sent? (when live? (send-all-envelopes! @send-fn-atom envelopes))
+        record-fail! (fn [err]
+                       (when conn-atom (apply-conn-event! conn-atom {:type :send-failed :error err} conn-opts))
+                       (when state-atom (swap! state-atom assoc :connected? false :connection-error err))
+                       (sync-conn-diagnostics! state-atom conn-atom)
+                       (when event-out (event-out {"event" "connection-failed" "connected" false "error" err})))]
+    (when-not sent?
+      (if reconnect-fn
+        (if (= :cps reconnect-mode)
+          (reconnect-fn
+           (fn [reconn]
+             (when-not (and (:ok? reconn) (send-all-envelopes! (:send-fn reconn) envelopes))
+               (record-fail! (or (:error reconn) "connection-closed")))))
+          (let [reconn (reconnect-fn)]
+            (when-not (and (:ok? reconn) (send-all-envelopes! (:send-fn reconn) envelopes))
+              (record-fail! (or (:error reconn) "connection-closed")))))
+        (record-fail! "connection-closed")))))
+
+(defn check-fd-pressure!
+  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
+   Updates `telemetry-atom` at `telemetry-path` (`[]` for Node, `[:telemetry]` for JVM),
+   bumps `:diagnostics :fd-pressure-high` in telemetry & `state-atom`, and emits to `event-out`."
+  [telemetry-atom telemetry-path state-atom event-out os-fd]
+  (when os-fd
+    (let [update-tm (fn [m]
+                      (let [[t-st effs] (status-core/evaluate-os-thresholds (:os-threshold-state m) os-fd)
+                            fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
+                        (cond-> (assoc m :os-threshold-state t-st :last-fd-pressure-fire? fp?)
+                          fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))))
+          updated (if (seq telemetry-path)
+                    (get-in (swap! telemetry-atom update-in telemetry-path update-tm) telemetry-path)
+                    (swap! telemetry-atom update-tm))]
+      (when (:last-fd-pressure-fire? updated)
+        (when state-atom
+          (swap! state-atom update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))
+        (when event-out
+          (when-let [ev (status-core/build-fd-pressure-event os-fd)]
+            (event-out ev))))
+      os-fd)))
+
+(defn parse-cmd-file-chunk
+  "Pure cross-platform parser for newly read `--cmd-file` bytes (newline-delimited + balanced
+   trailing JSON commands) shared by Node & JVM `read-new-cmd-file-lines!`."
+  [safe-off read-n last-nl slice-utf8 utf8-byte-len]
+  (let [nl-consumed (if (neg? last-nl) 0 (inc last-nl))
+        nl-text (when (pos? nl-consumed) (slice-utf8 0 nl-consumed))
+        nl-lines (if nl-text (mapcat cli/split-jsonl-commands (str/split-lines nl-text)) [])
+        trailing-len (- read-n nl-consumed)
+        trailing-text (when (pos? trailing-len) (slice-utf8 nl-consumed read-n))
+        trailing-cmds (when (seq trailing-text) (cli/split-jsonl-commands trailing-text))
+        trailing-consumed (if (seq trailing-cmds)
+                            (let [last-cmd (last trailing-cmds)
+                                  last-idx (str/last-index-of trailing-text last-cmd)]
+                              (if (and (some? last-idx) (>= last-idx 0))
+                                (utf8-byte-len (subs trailing-text 0 (+ last-idx (count last-cmd))))
+                                0))
+                            0)
+        total-consumed (+ nl-consumed trailing-consumed)
+        all-lines (vec (concat nl-lines (when (pos? trailing-consumed) trailing-cmds)))]
+    (if (zero? total-consumed)
+      {:lines [] :next-offset safe-off}
+      {:lines (->> all-lines (map str/trim) (remove str/blank?) vec)
+       :next-offset (+ safe-off total-consumed)})))
+
+(defn daemon-control-unreachable-error
+  "Canonical fail-closed response when a live serve daemon's `/ctl` endpoint is unreachable."
+  [pid port]
+  {"ok" false
+   "error" "daemon-control-unreachable"
+   "pid" pid
+   "port" port
+   "status" "rejected"})
+
+(defn prepare-daemon-delegation
+  "Extracts daemon connection metadata, `--sync` / `--auto-sync` command enrichment, and
+   verb-aware delegation timeout for `try-delegate-one-shot-to-daemon!`."
+  [control-data cmd-map opts]
+  (let [pid (or (get control-data "pid") (get control-data :pid))
+        port (or (:control-port opts) (get control-data "port") (get control-data :port))
+        token (or (get control-data "token") (get control-data :token))
+        verb (get cmd-map "cmd")
+        eff-cmd (if (and (not (contains? cmd-map "sync"))
+                         (not (contains? cmd-map :sync))
+                         (or (true? (:sync? opts))
+                             (and (:auto-sync? opts) (contains? #{"account" "escrows"} verb))))
+                  (assoc cmd-map "sync" true)
+                  cmd-map)
+        timeout-ms (or (:timeout-ms opts)
+                       (if (contains? #{"put" "artifact-put"} verb) 60000 15000))]
+    {:pid pid :port port :token token :eff-cmd eff-cmd :timeout-ms timeout-ms}))
+
+(defn verify-inband-quorum-snaps
+  "Verifies collected validator `:chain-state-snapshot` maps against epoch-scoped trusted
+   validators via `hub-sync/verify-chain-state-quorum`."
+  [snaps bootstrap pubkey opts]
+  (if (empty? snaps)
+    {:ok? false :error "no-inband-snapshots-returned"}
+    (let [snap-ep (reduce max 0
+                          (map #(long (or (:finalized-epoch %)
+                                          (get % "finalized-epoch")
+                                          (get % "finalized_epoch")
+                                          0))
+                               snaps))
+          trusted (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)]
+      (hub-sync/verify-chain-state-quorum
+       snaps
+       (assoc opts
+              :expected-pubkey pubkey
+              :trusted-validators trusted
+              :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))))))
+
+(defn resolve-inband-quorum-from-fetcher
+  "Invokes injectable `:inband-snapshot-fetcher` and verifies returned snapshots via
+   `verify-inband-quorum-snaps`."
+  [fetcher bootstrap pubkey opts]
+  (let [res (fetcher pubkey)]
+    (if (and (map? res) (contains? res :ok?) (false? (:ok? res)))
+      res
+      (let [snaps (if (map? res) (or (:snapshots res) [res]) res)]
+        (verify-inband-quorum-snaps snaps bootstrap pubkey opts)))))
+
+(defn emit-events-out-with-diagnostics!
+  "Mirrors `data` to `events-out-path` via `append-fn!`, counting Rule 5 diagnostics
+   (`:events-out-write-failed` + `:dropped`) and calling `warn-fn!` on any I/O failure."
+  [events-out-path data append-fn! on-error-count! state-atom warn-fn!]
+  (when events-out-path
+    (try
+      (append-fn! events-out-path data)
+      (catch #?(:clj Exception :cljs :default) err
+        (when on-error-count! (on-error-count!))
+        (when state-atom
+          (swap! state-atom (fn [st]
+                              (-> st
+                                  (update-in [:diagnostics :events-out-write-failed] (fnil inc 0))
+                                  (update-in [:diagnostics :dropped] (fnil inc 0))))))
+        (when warn-fn!
+          (try (warn-fn! err) (catch #?(:clj Exception :cljs :default) _ nil)))))))
+
+(defn cleanup-partial-serve-startup!
+  "Idempotent serve teardown helper (Wave 22B L1): dissocs serve-conn registry, stops
+   optional updater + transport floor save, and delegates resource cleanup to
+   `cleanup-serve-resources!` across both normal shutdown and early-throw startup failures."
+  [{:keys [cleaned-flag on-dissoc-serve-conn! save-floor! stop-updater!] :as res-map}]
+  (let [proceed? (cond
+                   (nil? cleaned-flag) true
+                   #?(:clj (instance? clojure.lang.IAtom cleaned-flag)
+                      :cljs (satisfies? IReset cleaned-flag))
+                   (let [prev (volatile! false)]
+                     (swap! cleaned-flag (fn [c] (vreset! prev (boolean c)) true))
+                     (not @prev))
+                   :else (when-not @cleaned-flag
+                           (vreset! cleaned-flag true)
+                           true))]
+    (when proceed?
+      (when on-dissoc-serve-conn!
+        (try (on-dissoc-serve-conn!) (catch #?(:clj Throwable :cljs :default) _ nil)))
+      (when save-floor!
+        (try (save-floor!) (catch #?(:clj Throwable :cljs :default) _ nil)))
+      (when stop-updater!
+        (try (stop-updater!) (catch #?(:clj Throwable :cljs :default) _ nil)))
+      (cleanup-serve-resources! res-map))))

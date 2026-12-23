@@ -48,7 +48,6 @@
             [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
@@ -1369,10 +1368,11 @@
       (catch :default _ 0))
     0))
 
-(defn record-ctl-latency!
+(def record-ctl-latency!
   "Delegates to canonical `bitecho.shell.light-node-shared/record-ctl-latency!`."
-  ([elapsed-ms] (ln-shared/record-ctl-latency! light-runtime-telemetry-atom elapsed-ms nil nil))
-  ([elapsed-ms state-atom] (ln-shared/record-ctl-latency! light-runtime-telemetry-atom elapsed-ms state-atom nil)))
+  (fn
+    ([elapsed-ms] (ln-shared/record-ctl-latency! light-runtime-telemetry-atom elapsed-ms nil nil))
+    ([elapsed-ms state-atom] (ln-shared/record-ctl-latency! light-runtime-telemetry-atom elapsed-ms state-atom nil))))
 
 (defn sample-light-os-fd-telemetry
   "Samples current process open FD count (`/proc/self/fd`) and soft NOFILE limit
@@ -1393,29 +1393,9 @@
        :fd_utilization_pct fd-util})))
 
 (defn check-light-fd-pressure!
-  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
-   On rising-edge `>= 75%` pressure (latched until `< 60%`), increments `:diagnostics :fd-pressure-high`
-   in `light-runtime-telemetry-atom` and `state-atom` (Rule 5) and emits a structured `fd-pressure-high`
-   event to `event-out`. Pure inside `swap!` (CAS-retry safe)."
+  "Evaluates live process FD utilization via `ln-shared/check-fd-pressure!`."
   [state-atom event-out]
-  (when-let [os-fd (sample-light-os-fd-telemetry)]
-    (let [next-m (swap! light-runtime-telemetry-atom
-                        (fn [m]
-                          (let [[t-st effs] (status-core/evaluate-os-thresholds
-                                             (:os-threshold-state m)
-                                             os-fd)
-                                fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
-                            (cond-> (assoc m
-                                           :os-threshold-state t-st
-                                           :last-fd-pressure-fire? fp?)
-                              fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0))))))]
-      (when (:last-fd-pressure-fire? next-m)
-        (when state-atom
-          (swap! state-atom update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))
-        (when event-out
-          (when-let [ev (status-core/build-fd-pressure-event os-fd)]
-            (event-out ev))))
-      os-fd)))
+  (ln-shared/check-fd-pressure! light-runtime-telemetry-atom [] state-atom event-out (sample-light-os-fd-telemetry)))
 
 (def ^:private process-binary-sha256
   "BIP-059 Phase A Hygiene (Prism 145): Cached SHA-256 of the running Node.js bundle (`process.argv[1]`)
@@ -3738,26 +3718,17 @@
   "Canonical alias for `bitecho.shell.light-node-shared/ordered-validator-candidates`."
   ln-shared/ordered-validator-candidates)
 
-(defn init-conn-state
-  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)
-   and attaches the live single-authority `runtime-adapter` shell lifecycle slot (`BIP-059-S6-5a`)."
-  []
-  (assoc (conn-core/init-conn-state)
-         :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :node-light-node})))
+(def init-conn-state
+  "Canonical alias for `ln-shared/init-conn-state` bound to `:node-light-node`."
+  (partial ln-shared/init-conn-state :node-light-node))
 
 (def transition-conn
   "Canonical alias for `bitecho.light-node.conn/transition-conn` (`BIP-037` Wave 4 §A4)."
   conn-core/transition-conn)
 
-(defn apply-conn-event!
-  "Atomically transitions `conn-atom` via `transition-conn`, executes effects outside the swap,
-   and drives the live `runtime-adapter` lifecycle slot (`BIP-059-S6-5a`)."
-  ([conn-atom event] (apply-conn-event! conn-atom event nil))
-  ([conn-atom event opts]
-   (let [effects (state-root/swap-transition! conn-atom #(transition-conn % event))]
-     (ln-shared/execute-conn-effects! effects (assoc (or opts {}) :close-node! api/close!))
-     (ln-shared/apply-shell-lifecycle-event! conn-atom :node-light-node event)
-     @conn-atom)))
+(def apply-conn-event!
+  "Canonical alias for `ln-shared/apply-conn-event!` bound to `:node-light-node` & `api/close!`."
+  (partial ln-shared/apply-conn-event! :node-light-node api/close!))
 
 (defn select-node-transports
   "BIP-042 §2.4: Selects peer transports for the Node.js runtime via pure `disco/select-transports`."
@@ -3800,14 +3771,14 @@
                          [{:pointer ptr :blob {:blob/cid cid :blob/bytes bs} :seed-id base}]
                          (.now js/Date) opts))))))))))))))
 
-(defn conn-diagnostics-summary
-  "Constructs diagnostic summary map from a connection state map."
-  [conn]
-  (ln-shared/conn-diagnostics-summary
-   conn
-   (fn [eng]
-     {:dtls-version (dtls/negotiated-version eng)
-      :dtls-group (dtls/negotiated-group eng)})))
+(def conn-diagnostics-summary
+  "Constructs diagnostic summary map from a connection state map via `ln-shared/conn-diagnostics-summary`."
+  (fn [conn]
+    (ln-shared/conn-diagnostics-summary
+     conn
+     (fn [eng]
+       {:dtls-version (dtls/negotiated-version eng)
+        :dtls-group (dtls/negotiated-group eng)}))))
 
 (def ^:private mesh-chunk-handlers-atom (cursor process-runtime-atom [:mesh-chunk-handlers]))
 
@@ -3859,13 +3830,12 @@
                                    "detail" msg})))))
                true))))))))
 
-(defn- sync-conn-diagnostics!
-  "Delegates to canonical `bitecho.shell.light-node-shared/sync-conn-diagnostics!`."
-  [state-atom conn-atom]
-  (ln-shared/sync-conn-diagnostics!
-   state-atom conn-atom
-   {:runtime :nodejs
-    :mesh-summary-fn (fn [c] (status-core/derive-node-mesh-summary {:conn c}))}))
+(def ^:private sync-conn-diagnostics!
+  (fn [state-atom conn-atom]
+    (ln-shared/sync-conn-diagnostics!
+     state-atom conn-atom
+     {:runtime :nodejs
+      :mesh-summary-fn (fn [c] (status-core/derive-node-mesh-summary {:conn c}))})))
 
 (def ^:private record-conn-diagnostic! ln-shared/record-conn-diagnostic!)
 
@@ -3873,28 +3843,9 @@
   "Canonical alias for `bitecho.shell.light-node-shared/connection-live?`."
   ln-shared/connection-live?)
 
-(defn send-all-envelopes!
-  "Transmits all envelopes using `send-fn` and returns true only if all succeeded.
-   Supports optional callback `(send-all-envelopes! send-fn envelopes cb)` chaining
-   sequential delivery over async transports (such as HTTP gateway relay)."
-  ([send-fn envelopes]
-   (if (empty? envelopes)
-     true
-     (and (fn? send-fn)
-          (every? true? (mapv #(boolean (send-fn %)) envelopes)))))
-  ([send-fn envelopes cb]
-   (if (empty? envelopes)
-     (when (fn? cb) (cb true))
-     (letfn [(step [rem]
-               (if-let [env (first rem)]
-                 (if (fn? send-fn)
-                   (send-fn env (fn [ok?]
-                                  (if ok?
-                                    (step (rest rem))
-                                    (when (fn? cb) (cb false)))))
-                   (when (fn? cb) (cb false)))
-                 (when (fn? cb) (cb true))))]
-       (step (vec envelopes))))))
+(def send-all-envelopes!
+  "Canonical alias for `bitecho.shell.light-node-shared/send-all-envelopes!`."
+  ln-shared/send-all-envelopes!)
 
 (def build-reconnect-recovery-envelopes
   "Canonical alias for `bitecho.shell.light-node-shared/build-reconnect-recovery-envelopes`."
@@ -3903,23 +3854,6 @@
 ;; =============================================================================
 ;; 5. Async DataChannel Dialing, Validator Quorum Sync, & Directory Fetching
 ;; =============================================================================
-
-(defn- dispatch-auto-reply!
-  [envelopes send-fn-atom state-atom conn-atom event-out reconnect-fn conn-opts]
-  (let [live? (and @send-fn-atom (not (false? (:connected? @state-atom))))
-        sent? (when live? (send-all-envelopes! @send-fn-atom envelopes))
-        record-fail! (fn [err]
-                       (when conn-atom (apply-conn-event! conn-atom {:type :send-failed :error err} conn-opts))
-                       (when state-atom (swap! state-atom assoc :connected? false :connection-error err))
-                       (sync-conn-diagnostics! state-atom conn-atom)
-                       (when event-out (event-out {"event" "connection-failed" "connected" false "error" err})))]
-    (when-not sent?
-      (if reconnect-fn
-        (reconnect-fn
-         (fn [reconn]
-           (when-not (and (:ok? reconn) (send-all-envelopes! (:send-fn reconn) envelopes))
-             (record-fail! (or (:error reconn) "connection-closed")))))
-        (record-fail! "connection-closed")))))
 
 (defn- node-transport-ip
   [dc-node]
@@ -3943,7 +3877,12 @@
     :save-state-async! save-light-state-async!
     :dial-p2p-peer! dial-p2p-peer!
     :send-routed-envelopes! send-routed-envelopes!
-    :dispatch-auto-reply! dispatch-auto-reply!
+    :dispatch-auto-reply! (fn [envs sfa sa ca eo rfn copts]
+                            (ln-shared/dispatch-auto-reply!
+                             envs sfa sa ca eo rfn copts
+                             {:apply-conn-event! apply-conn-event!
+                              :sync-conn-diagnostics! sync-conn-diagnostics!
+                              :reconnect-mode :cps}))
     :on-close-pre! #(on-connected :connect-failed)
     :proactive-reconnect! (fn [rfn _c] (rfn (fn [_] nil)))}))
 
@@ -4043,22 +3982,10 @@
       (catch :default _ (settle! nil)))))
 
 (defn fetch-inband-chain-state-quorum!
-  "Queries all validator nodes in `bootstrap` in parallel and verifies quorum via `hub-sync/verify-chain-state-quorum`."
+  "Queries all validator nodes in `bootstrap` in parallel and verifies quorum via `ln-shared/verify-inband-quorum-snaps`."
   [identity bootstrap pubkey privkey-bytes opts cb]
   (if-let [fetcher (:inband-snapshot-fetcher opts)]
-    (let [res (fetcher pubkey)]
-      (if (and (map? res) (contains? res :ok?) (false? (:ok? res)))
-        (cb res)
-        (let [snaps (if (map? res) (or (:snapshots res) [res]) res)
-              snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
-              trusted (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)
-              q-opts (assoc opts
-                            :expected-pubkey pubkey
-                            :trusted-validators trusted
-                            :min-finalized-epoch (or (:min-finalized-epoch opts) 0))]
-          (cb (if (empty? snaps)
-                {:ok? false :error "no-inband-snapshots-returned"}
-                (hub-sync/verify-chain-state-quorum snaps q-opts))))))
+    (cb (ln-shared/resolve-inband-quorum-from-fetcher fetcher bootstrap pubkey opts))
     (let [nodes (vec (vals (:nodes bootstrap)))]
       (if (empty? nodes)
         (cb {:ok? false :error "empty-bootstrap-nodes"})
@@ -4067,12 +3994,7 @@
               q-opts (assoc opts :timeout-ms timeout-ms :nonce nonce)
               remaining (make-io-cell (count nodes))
               results (make-io-cell [])
-              trusted (set (keep :pubkey nodes))
-              verify-opts (assoc opts
-                                 :expected-pubkey pubkey
-                                 :expected-nonce nonce
-                                 :trusted-validators trusted
-                                 :min-finalized-epoch (or (:min-finalized-epoch opts) 0))]
+              verify-opts (assoc opts :expected-nonce nonce)]
           (doseq [node nodes]
             (query-validator-chain-state!
              identity node pubkey privkey-bytes q-opts
@@ -4080,12 +4002,7 @@
                (when snap
                  (swap! results conj snap))
                (when (zero? (swap! remaining dec))
-                 (let [snaps @results]
-                   (if (empty? snaps)
-                     (cb {:ok? false :error "no-inband-snapshots-returned"})
-                     (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
-                           trusted' (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)]
-                       (cb (hub-sync/verify-chain-state-quorum snaps (assoc verify-opts :trusted-validators trusted')))))))))))))))
+                 (cb (ln-shared/verify-inband-quorum-snaps @results bootstrap pubkey verify-opts)))))))))))
 
 (defn fetch-validator-accountz!
   "Fallback HTTP `/accountz` fetcher across validator candidates."
@@ -4498,27 +4415,19 @@
 
 (defn emit-json-line!
   "Writes `data` as a JSON line to `process.stdout` and optionally mirrors to `events-out-path`.
-   Sanitizes raw byte arrays so `artifact-replicated` / `put` logs never dump raw Uint8Arrays.
-   Never swallows `append-event-jsonl!` I/O errors silently (Rule 5 / BIP-020 Catch 4)."
+   Sanitizes raw byte arrays and never swallows `append-event-jsonl!` I/O errors silently (Rule 5)."
   ([data] (emit-json-line! data nil nil))
   ([data events-out-path] (emit-json-line! data events-out-path nil))
   ([data events-out-path state-atom]
    (let [safe-data (status-core/sanitize-log-payload data log-sanitize-opts)]
      (.write (.-stdout js/process) (str (write-json-str safe-data) "\n"))
-     (when events-out-path
-       (try
-         (append-event-jsonl! events-out-path safe-data)
-         (catch :default err
-           (swap! events-out-error-count-atom inc)
-           (when state-atom
-             (swap! state-atom (fn [st]
-                                 (-> st
-                                     (update-in [:diagnostics :events-out-write-failed] (fnil inc 0))
-                                     (update-in [:diagnostics :dropped] (fnil inc 0))))))
-           (try
-             (.write (.-stderr js/process)
-                     (str "WARN: append-event-jsonl! failed for " events-out-path ": " err "\n"))
-             (catch :default _ nil))))))))
+     (ln-shared/emit-events-out-with-diagnostics!
+      events-out-path safe-data append-event-jsonl!
+      #(swap! events-out-error-count-atom inc)
+      state-atom
+      (fn [err]
+        (.write (.-stderr js/process)
+                (str "WARN: append-event-jsonl! failed for " events-out-path ": " err "\n")))))))
 
 (defn read-new-cmd-file-lines!
   "Reads newly appended complete UTF-8 lines or balanced JSON objects from `cmd-file-path` starting at byte `offset`."
@@ -4542,32 +4451,11 @@
                                   (cond
                                     (neg? idx) -1
                                     (= (.readUInt8 buf idx) 10) idx
-                                    :else (recur (dec idx))))
-                        nl-consumed (if (neg? last-nl) 0 (inc last-nl))
-                        nl-text (when (pos? nl-consumed)
-                                  (.toString buf "utf8" 0 nl-consumed))
-                        nl-lines (if nl-text
-                                   (mapcat cli/split-jsonl-commands (str/split-lines nl-text))
-                                   [])
-                        trailing-len (- read-n nl-consumed)
-                        trailing-text (when (pos? trailing-len)
-                                        (.toString buf "utf8" nl-consumed read-n))
-                        trailing-cmds (when (seq trailing-text)
-                                        (cli/split-jsonl-commands trailing-text))
-                        trailing-consumed (if (seq trailing-cmds)
-                                            (let [last-cmd (last trailing-cmds)
-                                                  last-idx (.lastIndexOf trailing-text last-cmd)]
-                                              (if (>= last-idx 0)
-                                                (let [sub (.substring trailing-text 0 (+ last-idx (count last-cmd)))]
-                                                  (.-length (js/Buffer.from sub "utf8")))
-                                                0))
-                                            0)
-                        total-consumed (+ nl-consumed trailing-consumed)
-                        all-lines (vec (concat nl-lines (when (pos? trailing-consumed) trailing-cmds)))]
-                    (if (zero? total-consumed)
-                      {:lines [] :next-offset safe-off}
-                      {:lines (->> all-lines (map str/trim) (remove str/blank?) vec)
-                       :next-offset (+ safe-off total-consumed)}))))
+                                    :else (recur (dec idx))))]
+                    (ln-shared/parse-cmd-file-chunk
+                     safe-off read-n last-nl
+                     #(.toString buf "utf8" %1 %2)
+                     #(.-length (js/Buffer.from % "utf8"))))))
               (finally
                 (try (.closeSync node-fs fd) (catch :default _ nil))))))))))
 
@@ -4990,16 +4878,14 @@
                                   {:ok? true}))
                               (catch :default _ {:ok? true})))}))})
 
-(defn- enrich-artifact-cmd-map
-  [verb cmd-map]
-  (ln-shared/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io))
+(def ^:private enrich-artifact-cmd-map
+  (fn [verb cmd-map]
+    (ln-shared/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io)))
 
-(defn maybe-write-artifact-out-file!
-  "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
-   (`node-shell/atomic-write-file!`) and returns `{:applied? true :ok? true :response <compact-receipt>}`.
-   On error, fails closed with canonical `:artifact-out-write-failed` + counted Rule 5 `:diagnose`."
-  [verb cmd-map resp state-atom]
-  (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io))
+(def maybe-write-artifact-out-file!
+  "Delegates verified `--out` atomic file writing to `ln-shared/maybe-write-artifact-out-file!`."
+  (fn [verb cmd-map resp state-atom]
+    (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io)))
 
 (defn- post-artifact-to-relay!
   "Uploads raw binary blob bytes (`X-Bitecho-Blob-Cid`) and pointer to `raw-relay-url`.
@@ -8840,10 +8726,8 @@
       (= (.-code e) "EPERM"))))
 
 (defn- try-delegate-one-shot-to-daemon!
-  "If <state-dir>/control.json exists and the daemon's /ctl socket is reachable,
-   delegates the one-shot command map to the running serve daemon (Rule 4).
-   If unreachable and the daemon process is alive, fails closed with daemon-control-unreachable (F-D25-1).
-   Invokes (cb result) if handled/rejected, or (cb nil) to proceed with one-shot."
+  "Delegates one-shot commands to a running serve daemon via `<state-dir>/control.json` (Rule 4),
+   failing closed with `daemon-control-unreachable` if the daemon PID is alive but unreachable."
   [state-dir cmd-map opts cb]
   (let [ctrl-file (when state-dir (.join node-path state-dir "control.json"))]
     (if-not (and ctrl-file (.existsSync node-fs ctrl-file) (map? cmd-map) (contains? cmd-map "cmd"))
@@ -8851,27 +8735,13 @@
       (let [control-data (try
                            (parse-json-safe (.readFileSync node-fs ctrl-file "utf8"))
                            (catch :default _ nil))
-            pid (or (get control-data "pid") (get control-data :pid))
-            port (or (:control-port opts) (get control-data "port") (get control-data :port))
-            token (or (get control-data "token") (get control-data :token))
-            eff-cmd (if (and (not (contains? cmd-map "sync"))
-                             (not (contains? cmd-map :sync))
-                             (or (true? (:sync? opts))
-                                 (and (:auto-sync? opts) (contains? #{"account" "escrows"} (get cmd-map "cmd")))))
-                      (assoc cmd-map "sync" true)
-                      cmd-map)
-            timeout-ms (or (:timeout-ms opts)
-                           (if (contains? #{"put" "artifact-put"} (get cmd-map "cmd")) 60000 15000))]
+            {:keys [pid port token eff-cmd timeout-ms]}
+            (ln-shared/prepare-daemon-delegation control-data cmd-map opts)
+            fail-or-nil (fn [] (when (and pid (pid-alive? pid))
+                                 (ln-shared/daemon-control-unreachable-error pid port)))]
         (if-not (and port token)
-          (if (and pid (pid-alive? pid))
-            (cb {"ok" false
-                 "error" "daemon-control-unreachable"
-                 "pid" pid
-                 "port" port
-                 "status" "rejected"})
-            (cb nil))
-          (let [body-json (write-json-str eff-cmd)
-                body-buf (.from (.-Buffer js/globalThis) body-json "utf8")
+          (cb (fail-or-nil))
+          (let [body-buf (.from (.-Buffer js/globalThis) (write-json-str eff-cmd) "utf8")
                 called? (make-io-cell false)
                 finish! (fn [val]
                           (when (cas! called? false true)
@@ -8892,34 +8762,9 @@
                                        (fn []
                                          (let [resp-str (.toString (.concat (.-Buffer js/globalThis) chunks) "utf8")
                                                parsed (try (parse-json-safe resp-str) (catch :default _ nil))]
-                                           (if (map? parsed)
-                                             (finish! parsed)
-                                             (if (and pid (pid-alive? pid))
-                                               (finish! {"ok" false
-                                                         "error" "daemon-control-unreachable"
-                                                         "pid" pid
-                                                         "port" port
-                                                         "status" "rejected"})
-                                               (finish! nil)))))))))]
-            (.on req "error"
-                 (fn [_]
-                   (if (and pid (pid-alive? pid))
-                     (finish! {"ok" false
-                               "error" "daemon-control-unreachable"
-                               "pid" pid
-                               "port" port
-                               "status" "rejected"})
-                     (finish! nil))))
-            (.on req "timeout"
-                 (fn []
-                   (.destroy req)
-                   (if (and pid (pid-alive? pid))
-                     (finish! {"ok" false
-                               "error" "daemon-control-unreachable"
-                               "pid" pid
-                               "port" port
-                               "status" "rejected"})
-                     (finish! nil))))
+                                           (finish! (if (map? parsed) parsed (fail-or-nil)))))))))]
+            (.on req "error" (fn [_] (finish! (fail-or-nil))))
+            (.on req "timeout" (fn [] (.destroy req) (finish! (fail-or-nil))))
             (.write req body-buf)
             (.end req)))))))
 
@@ -8983,19 +8828,19 @@
                                                    (seq (get-in @state-atom [:bootstrap :stewards]))
                                                    (assoc :trusted-stewards (get-in @state-atom [:bootstrap :stewards])))})))))))))))))))
 
-(defn poll-and-ingest-relay-once!
-  "Polls the relay once on Node.js, ingests incoming messages/broadcasts, saves state, and acks."
-  [relay-url identity state-atom state-file opts cb]
-  (ln-shared/poll-and-ingest-relay-once!
-   relay-url identity state-atom state-file opts
-   {:poll-relay! poll-relay-envelopes!
-    :hex->bytes basalt/hex->bytes
-    :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
-    :fetch-keybox-bundle! fetch-keybox-bundle-node!
-    :dial-p2p-peer! dial-p2p-peer!
-    :save-state-async! save-light-state-async!
-    :ack-relay! ack-relay-envelopes!}
-   cb))
+(def poll-and-ingest-relay-once!
+  "Polls the relay once on Node.js via `ln-shared/poll-and-ingest-relay-once!`."
+  (fn [relay-url identity state-atom state-file opts cb]
+    (ln-shared/poll-and-ingest-relay-once!
+     relay-url identity state-atom state-file opts
+     {:poll-relay! poll-relay-envelopes!
+      :hex->bytes basalt/hex->bytes
+      :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+      :fetch-keybox-bundle! fetch-keybox-bundle-node!
+      :dial-p2p-peer! dial-p2p-peer!
+      :save-state-async! save-light-state-async!
+      :ack-relay! ack-relay-envelopes!}
+     cb)))
 
 (defn- build-light-node-io
   "Builds shared Node.js IO adapter map used across `run-one-shot!`, `run-mcp!`, and `run-mcp-http!`."
@@ -9099,11 +8944,10 @@
      :submit-relay-envelopes-async! submit-envs!
      :delay! (fn [ms f] (js/setTimeout f ms))}))
 
-(defn run-one-shot!
-  "Executes a single one-shot light-node command on Node.js and outputs JSON response,
-   delegating shared orchestration to `bitecho.shell.light-node-shared/run-one-shot!`."
-  [opts]
-  (ln-shared/run-one-shot! opts (build-light-node-io opts)))
+(def run-one-shot!
+  "Executes a single one-shot light-node command on Node.js via `ln-shared/run-one-shot!`."
+  (fn [opts]
+    (ln-shared/run-one-shot! opts (build-light-node-io opts))))
 
 (defn- check-daemon-status
   "Checks if a daemon is running and responsive via control.json. Calls cb with status map or nil."
