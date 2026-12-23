@@ -1424,7 +1424,10 @@ if [ -f resources/public/ceremony.js ] && [ -f resources/public/ceremony.html ];
 fi
 
 echo "Running Node.js + pure-Browser (no node:crypto) smoke assertions on :advanced bundle..."
-node -e "
+# Use stdin script (`node - <<'EOF'`) instead of `node -e` so Node.js does NOT pollute
+# `globalThis` with lazy builtin module getters (`v8`, `fs`, `os`, `vm`, ...) that can
+# collide with Closure `:advanced` 2-char minified globals (e.g. `var v8` in `bitecho-sci.js`).
+node - <<'BITECHO_BROWSER_SMOKE_EOF'
 const _nodeFs = require('fs');
 globalThis.window = globalThis;
 // Delete require so the bundle executes the pure-browser WebCrypto / RFC 8032 Ed25519 path!
@@ -1593,12 +1596,12 @@ async function test() {
     if (!badSriEval || badSriEval.ok !== false || badSriEval.error !== 'invalid-sci-sri' || _appendedWhenMissingSri !== 0) {
       throw new Error('Expected fail-closed invalid-sci-sri: ' + JSON.stringify(badSriEval));
     }
-    // 3. Valid SRI + backslash src (/\\evil.com/...) -> sanitized back to /app/bitecho-sci.js
+    // 3. Valid SRI + backslash src (/\evil.com/...) -> sanitized back to /app/bitecho-sci.js
     globalThis.document = {
       querySelector: (sel) => sel.includes('bitecho-sci-sri')
         ? { getAttribute: () => _expectedSciSri }
         : sel.includes('bitecho-sci-src')
-          ? { getAttribute: () => '/\\\\evil.com/bitecho-sci.js' }
+          ? { getAttribute: () => '/\\evil.com/bitecho-sci.js' }
           : null,
       createElement: (tag) => ({ tagName: tag }),
       head: {
@@ -1635,6 +1638,6 @@ test().then(() => {
   console.error('SMOKE TEST ERROR:', err);
   process.exit(1);
 });
-"
+BITECHO_BROWSER_SMOKE_EOF
 
 echo "=== Browser bundle build complete ==="
