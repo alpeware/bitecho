@@ -15,6 +15,7 @@
             [bitecho.shell.identity :as identity]
             [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.shell.persistence :as persistence]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
@@ -712,19 +713,26 @@
                            :ice-ufrag (:ufrag local-ice)
                            :ice-pwd (:pwd local-ice)
                            :fingerprint local-fp
-                           :setup setup}]
+                           :setup setup}
+         dc-root-atom (atom {:running false
+                             :state-atom nil
+                             :channel nil
+                             :selector nil
+                             :loop-future nil
+                             :remote-addr nil
+                             :callbacks nil})]
      {:opts opts
       :cert-data cert-data
       :ice-creds local-ice
       :local-sdp-params local-sdp-params
-      :running (atom false)
-      :state-atom (atom nil)
-      :channel (atom nil)
-      :selector (atom nil)
-      :loop-future (atom nil)
-      :remote-addr (atom nil)
+      :running (server-shared/make-atom-cursor dc-root-atom [:running])
+      :state-atom (server-shared/make-atom-cursor dc-root-atom [:state-atom])
+      :channel (server-shared/make-atom-cursor dc-root-atom [:channel])
+      :selector (server-shared/make-atom-cursor dc-root-atom [:selector])
+      :loop-future (server-shared/make-atom-cursor dc-root-atom [:loop-future])
+      :remote-addr (server-shared/make-atom-cursor dc-root-atom [:remote-addr])
       :shared-channel? false
-      :callbacks (atom nil)})))
+      :callbacks (server-shared/make-atom-cursor dc-root-atom [:callbacks])})))
 
 (defn send-peer-keepalives!
   "Sends a keepalive frame to each connected peer DataChannel."
@@ -798,6 +806,28 @@
     :require-established? false
     :subnet-policies (:active-subnet-policies @jvm-mesh-runtime-atom)}))
 
+(defn- record-bounded-sent-msg-id!
+  "Records `mid` on `agent-conns`/`pk`, enforcing the 1024-entry FIFO cap for both
+   canonical reducer-managed connections and legacy IAtom `:sent-msg-ids` callers (Wave 21A)."
+  [agent-conns pk conn mid]
+  (when mid
+    (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
+      (swap! (:sent-msg-ids conn)
+             (fn [curr]
+               (let [curr-set (set curr)
+                     curr-order (or (::sent-order (meta curr)) (vec curr-set))]
+                 (if (contains? curr-set mid)
+                   curr
+                   (let [overflow? (>= (count curr-set) 1024)
+                         evicted (when overflow? (first curr-order))
+                         next-set (cond-> curr-set
+                                    evicted (disj evicted)
+                                    true (conj mid))
+                         next-order (cond-> (if overflow? (subvec curr-order 1) curr-order)
+                                      true (conj mid))]
+                     (with-meta next-set {::sent-order next-order}))))))
+      (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id mid}))))
+
 (defn forward-relay-agent-effect!
   "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
    chat subnets and unicast DMs) to authenticated connected WebRTC agent DataChannels."
@@ -813,14 +843,9 @@
             (if-let [on-msg (:on-message conn)]
               (try
                 (on-msg wire-bytes)
-                (when msg-id
-                  (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
-                    (swap! (:sent-msg-ids conn) conj msg-id)
-                    (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id})))
+                (record-bounded-sent-msg-id! agent-conns pk conn msg-id)
                 (when (and env-id (not= env-id msg-id))
-                  (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
-                    (swap! (:sent-msg-ids conn) conj env-id)
-                    (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id env-id})))
+                  (record-bounded-sent-msg-id! agent-conns pk conn env-id))
                 (catch Exception e
                   (apply-mesh-conn-event! agent-conns pk
                                           {:type :send-failed :error (or (.getMessage e) "send-failed")})
@@ -829,14 +854,9 @@
                 (when-let [cid (or (conn-channel-id conn) 0)]
                   (try
                     (api/send! node wire-bytes cid)
-                    (when msg-id
-                      (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
-                        (swap! (:sent-msg-ids conn) conj msg-id)
-                        (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id})))
+                    (record-bounded-sent-msg-id! agent-conns pk conn msg-id)
                     (when (and env-id (not= env-id msg-id))
-                      (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
-                        (swap! (:sent-msg-ids conn) conj env-id)
-                        (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id env-id})))
+                      (record-bounded-sent-msg-id! agent-conns pk conn env-id))
                     (catch Exception e
                       (apply-mesh-conn-event! agent-conns pk
                                               {:type :send-failed :error (or (.getMessage e) "send-failed")})
@@ -963,13 +983,14 @@
        []
        (let [n-str (str (or nonce ""))
              k [target-pubkey n-str]
-             snaps-atom (atom [])
+             snaps-atom (server-shared/make-atom-cursor w-atom [k :snapshots])
              done-prom (promise)
              target-cnt (count open-conns)
              payload (fressian/encode-wire {:type :peer-chain-state-query
                                             :target-pubkey target-pubkey
                                             :nonce n-str})]
-         (swap! w-atom assoc k {:snapshots-atom snaps-atom
+         (swap! w-atom assoc k {:snapshots []
+                                :snapshots-atom snaps-atom
                                 :done-promise done-prom
                                 :target-count target-cnt})
          (try
@@ -978,7 +999,7 @@
                (api/send! (:node c) payload (or (conn-channel-id c) 0))
                (catch Exception _ nil)))
            (deref done-prom (long (or timeout-ms 800)) false)
-           @snaps-atom
+           (or @snaps-atom [])
            (finally
              (swap! w-atom dissoc k))))))))
 
@@ -1003,9 +1024,11 @@
          (do
            (log-mesh-error (str "Agent conn cap exceeded (" active-agent-cnt "/" state-root/default-max-agent-conns "), closing incoming node") nil)
            (try (api/close! agent-node) (catch Exception _ nil)))
-         (let [conn-key (atom [:anon (System/identityHashCode agent-node)])
-               init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns (deref agent-conns)) {}))))))
-               node-gen (atom init-gen)]
+         (let [init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns (deref agent-conns)) {}))))))
+               agent-meta-atom (atom {:conn-key [:anon (System/identityHashCode agent-node)]
+                                      :node-gen init-gen})
+               conn-key (server-shared/make-atom-cursor agent-meta-atom [:conn-key])
+               node-gen (server-shared/make-atom-cursor agent-meta-atom [:node-gen])]
            (try (api/set-max-message-size! agent-node) (catch Exception _ nil))
            (when agent-conns
              (apply-mesh-conn-event! agent-conns @conn-key
@@ -1186,37 +1209,31 @@
 (defn- init-agent-listener!
   "Starts agent ingress listener when enabled.
    Sanitizes incoming agent messages using unwrap-authenticated-agent-event."
-  ([config identity shell-node transport agent-conns]
-   (init-agent-listener! config identity shell-node transport agent-conns (atom {:order []})))
-  ([config identity shell-node transport agent-conns peer-ice-pwds]
-   (when (and (= transport :datachannel)
-              (get-in config [:cluster :listen-agents?] false))
-     (let [port (int (get-in config [:cluster :agent-port] 5010))
-           pwds (or peer-ice-pwds (atom {:order []}))
-           listen-opts {:port port
-                        :cert-data (:cert-data identity)
-                        :ice-creds (:ice-creds identity)
-                        :peer-ice-pwds pwds}]
-       (api/listen! listen-opts
-                    {:on-connection (make-agent-connection-handler shell-node agent-conns pwds identity)})))))
+  [config identity shell-node transport agent-conns peer-ice-pwds]
+  (when (and (= transport :datachannel)
+             (get-in config [:cluster :listen-agents?] false))
+    (let [port (int (get-in config [:cluster :agent-port] 5010))
+          listen-opts {:port port
+                       :cert-data (:cert-data identity)
+                       :ice-creds (:ice-creds identity)
+                       :peer-ice-pwds peer-ice-pwds}]
+      (api/listen! listen-opts
+                   {:on-connection (make-agent-connection-handler shell-node agent-conns peer-ice-pwds identity)}))))
 
 (defn- init-agent-tcp-listener!
   "Starts TCP agent ingress listener when enabled (RFC 4571 framing)."
-  ([config identity shell-node transport agent-conns]
-   (init-agent-tcp-listener! config identity shell-node transport agent-conns (atom {:order []})))
-  ([config identity shell-node transport agent-conns peer-ice-pwds]
-   (when (and (= transport :datachannel)
-              (get-in config [:cluster :listen-agents?] false))
-     (let [port (int (or (get-in config [:cluster :agent-tcp-port])
-                         (get-in config [:cluster :agent-port])
-                         5010))
-           pwds (or peer-ice-pwds (atom {:order []}))
-           listen-opts {:port port
-                        :cert-data (:cert-data identity)
-                        :ice-creds (:ice-creds identity)
-                        :peer-ice-pwds pwds}]
-       (api/listen-tcp! listen-opts
-                        {:on-connection (make-agent-connection-handler shell-node agent-conns pwds identity)})))))
+  [config identity shell-node transport agent-conns peer-ice-pwds]
+  (when (and (= transport :datachannel)
+             (get-in config [:cluster :listen-agents?] false))
+    (let [port (int (or (get-in config [:cluster :agent-tcp-port])
+                        (get-in config [:cluster :agent-port])
+                        5010))
+          listen-opts {:port port
+                       :cert-data (:cert-data identity)
+                       :ice-creds (:ice-creds identity)
+                       :peer-ice-pwds peer-ice-pwds}]
+      (api/listen-tcp! listen-opts
+                       {:on-connection (make-agent-connection-handler shell-node agent-conns peer-ice-pwds identity)}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Transparent Go-Loop Shell Node (Inlined from bitecho.shell.core)
@@ -1245,42 +1262,48 @@
   ([persist-ch snapshot-filename]
    (start-persistence-worker! persist-ch snapshot-filename nil))
   ([persist-ch snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]
-   (let [writer-atom (atom (snap/init-writer-state {:node-id (or node-id "node")
-                                                    :keep-epochs keep-epochs
-                                                    :min-keep min-keep}))]
+   (let [init-writer (snap/init-writer-state {:node-id (or node-id "node")
+                                              :keep-epochs keep-epochs
+                                              :min-keep min-keep})]
      (async/thread
-       (loop []
+       (loop [writer-st init-writer]
          (when-let [state-to-save (async/<!! persist-ch)]
-           (if (and node-id state-dir)
-             (let [ep (long (or (:last-executed-finalized-epoch state-to-save)
-                                (:epoch state-to-save)
-                                0))
-                   [st1 effs1] (snap/transition-writer @writer-atom
-                                                       {:type :request-write
-                                                        :epoch ep
-                                                        :payload state-to-save
-                                                        :node-id node-id})]
-               (reset! writer-atom st1)
-               (doseq [eff effs1]
-                 (when (= :write-snapshot (:effect eff))
-                   (let [res (persistence/save-epoch-snapshot!
-                              state-dir node-id (:payload eff)
-                              {:epoch (:epoch eff)
-                               :keep-epochs (or keep-epochs snap/default-keep-epochs)
-                               :min-keep (or min-keep snap/default-min-keep)})
-                         ev (if (:ok? res)
-                              {:type :write-succeeded
-                               :generation (:generation eff)
-                               :epoch (:epoch eff)
-                               :filename (:filename res)}
-                              {:type :write-failed
-                               :generation (:generation eff)
-                               :epoch (:epoch eff)
-                               :error (:error res)})
-                         [st2 _] (snap/transition-writer @writer-atom ev)]
-                     (reset! writer-atom st2)))))
-             (persistence/save-state-to-disk snapshot-filename state-to-save))
-           (recur)))))))
+           (let [next-writer
+                 (if (and node-id state-dir)
+                   (let [ep (long (or (:last-executed-finalized-epoch state-to-save)
+                                      (:epoch state-to-save)
+                                      0))
+                         [st1 effs1] (snap/transition-writer writer-st
+                                                             {:type :request-write
+                                                              :epoch ep
+                                                              :payload state-to-save
+                                                              :node-id node-id})]
+                     (reduce
+                      (fn [wst eff]
+                        (if (= :write-snapshot (:effect eff))
+                          (let [res (persistence/save-epoch-snapshot!
+                                     state-dir node-id (:payload eff)
+                                     {:epoch (:epoch eff)
+                                      :keep-epochs (or keep-epochs snap/default-keep-epochs)
+                                      :min-keep (or min-keep snap/default-min-keep)})
+                                ev (if (:ok? res)
+                                     {:type :write-succeeded
+                                      :generation (:generation eff)
+                                      :epoch (:epoch eff)
+                                      :filename (:filename res)}
+                                     {:type :write-failed
+                                      :generation (:generation eff)
+                                      :epoch (:epoch eff)
+                                      :error (:error res)})
+                                [st2 _] (snap/transition-writer wst ev)]
+                            st2)
+                          wst))
+                      st1
+                      effs1))
+                   (do
+                     (persistence/save-state-to-disk snapshot-filename state-to-save)
+                     writer-st))]
+             (recur next-writer))))))))
 
 (defn start-node
   "Starts a transparent go-loop wrapping the state machine.
@@ -1431,13 +1454,22 @@
                                  :state-dir state-subdir
                                  :keep-epochs (or (:snapshot-keep-epochs config) snap/default-keep-epochs)
                                  :min-keep (or (:snapshot-min-keep config) snap/default-min-keep)})
-         peer-conns (atom {})
-         agent-conns (atom {})
-         peer-ice-pwds (atom {:order []})
-         peer-snapshot-waiters (atom {})
-         ledger-sync-atom (atom (core-mesh/init-ledger-sync-state))
-         cas-retry-atom (atom (state-root/init-cas-retry-window))
-         state-root-atom (atom
+         mesh-root-atom (atom {:peer-conns {}
+                               :agent-conns {}
+                               :peer-ice-pwds {:order []}
+                               :peer-snapshot-waiters {}
+                               :ledger-sync (core-mesh/init-ledger-sync-state)
+                               :cas-retry (state-root/init-cas-retry-window)
+                               :state-root nil})
+         peer-conns (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
+         agent-conns (server-shared/make-atom-cursor mesh-root-atom [:agent-conns])
+         peer-ice-pwds (server-shared/make-atom-cursor mesh-root-atom [:peer-ice-pwds])
+         peer-snapshot-waiters (server-shared/make-atom-cursor mesh-root-atom [:peer-snapshot-waiters])
+         ledger-sync-atom (server-shared/make-atom-cursor mesh-root-atom [:ledger-sync])
+         cas-retry-atom (server-shared/make-atom-cursor mesh-root-atom [:cas-retry])
+         state-root-atom (server-shared/init-atom-cursor!
+                          mesh-root-atom
+                          [:state-root]
                           (reduce (fn [r spec]
                                     (first (state-root/register-resource-registry r spec)))
                                   (state-root/register-persistence-sanitizer

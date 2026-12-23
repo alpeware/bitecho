@@ -4,7 +4,8 @@
    ledger/halt reconciler, and Markdown/EDN report generator
    (`INV-D16-1`..`INV-D16-5`, `INV-D17-1`..`INV-D17-3`, `INV-D18-1`..`INV-D18-4`)."
   (:require [bitecho.experiments.sandbox :as sandbox]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.light-node :as light-shell]
             [clojure.data.json :as json]
@@ -415,7 +416,7 @@ if __name__ == '__main__':
                     (let [eff-bal (:effective-balance n)
                           funding-tx-id (when live-network?
                                           (maybe-fund-node-from-live-daemon! fund-from-dir (:pubkey-hex n) eff-bal))
-                          init-st (-> (light-core/init-light-state
+                          init-st (-> (hub-pers/init-light-state
                                        (:light-identity n)
                                        {:bootstrap bootstrap
                                         :autonomous? true
@@ -634,7 +635,7 @@ if __name__ == '__main__':
           live-st (when-let [sa (:state-atom node-ctx)] @sa)
           inbox-items (vec (concat (:inbox live-st) (:broadcast-inbox live-st)))
           caps-res (when live-st
-                     (:response (light-core/handle-command live-st {"cmd" "capability-list"} nil)))
+                     (:response (hub-dispatch/handle-command live-st {"cmd" "capability-list"} nil)))
           caps-items (get caps-res "capabilities" [])
           followup (or (:followup-prompt node-ctx)
                        "Check your inbox (`clojure -M:light-node inbox`), complete any remaining orders/deliveries, or write `SUMMARY.md` in your workspace if finished.")]

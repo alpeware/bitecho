@@ -25,7 +25,8 @@
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as sm]
@@ -443,7 +444,7 @@
                                            :cert-data dtls-cert
                                            :now-ms 0}
                                           true)
-        light-st (light-node/init-light-state {:pubkey pub-hex} {:validator-target validator-pubkey})]
+        light-st (hub-pers/init-light-state {:pubkey pub-hex} {:validator-target validator-pubkey})]
     {:id id
      :pubkey pub-hex
      :keypair kp
@@ -2142,13 +2143,13 @@
           cmd {"cmd" "wait" "min_seq" 5}
           scenario-12
           (fn []
-            (let [res (light-node/exec-wait st cmd)
+            (let [res (hub-ops/exec-wait st cmd)
                   evs (get-in res [:response "events"])
                   valid? (= 1 (count evs))]
               {:valid? valid? :events-count (count evs)}))
           mutated-12
           (fn [sc-fn]
-            (with-redefs [light-node/exec-wait
+            (with-redefs [hub-ops/exec-wait
                           (fn [s _c]
                             ;; pre-fix: short-circuited on event_id 0 and failed min_seq 5
                             {:state s :response {"ok" true "events" [] "cursor" 0}})]

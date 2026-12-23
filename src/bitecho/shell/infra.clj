@@ -28,6 +28,7 @@
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-node]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -172,13 +173,8 @@
   ([shell-atom event]
    (apply-shell-event! shell-atom event nil))
   ([shell-atom event close-fn]
-   (let [effects-box (atom [])]
-     (swap! shell-atom
-            (fn [st]
-              (let [[st' effs] (transition-shell st event)]
-                (reset! effects-box effs)
-                st')))
-     (doseq [eff @effects-box]
+   (let [effects (server-shared/step-atom-pair! shell-atom #(transition-shell % event))]
+     (doseq [eff effects]
        (when (and (= :close-resources (:effect eff)) close-fn)
          (try (close-fn (:resources eff)) (catch Exception _ nil))))
      @shell-atom)))
@@ -774,15 +770,12 @@
           sub-snap @(:subnet-atom rt)
           ep (long (or (current-runtime-epoch rt) 0))]
       (if writer-atom
-        (let [effs-box (atom [])]
-          (swap! writer-atom
-                 (fn [wst]
-                   (let [[wst' effs] (snap/transition-writer wst {:type :request-write
-                                                                  :epoch ep
-                                                                  :payload sub-snap})]
-                     (reset! effs-box effs)
-                     wst')))
-          (doseq [eff @effs-box]
+        (let [effs (server-shared/step-atom-pair!
+                    writer-atom
+                    #(snap/transition-writer % {:type :request-write
+                                                :epoch ep
+                                                :payload sub-snap}))]
+          (doseq [eff effs]
             (case (:effect eff)
               :diagnose
               (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose))
@@ -792,29 +785,30 @@
                rt
                :pointers-snapshot-write-failed
                (fn []
-                 (let [gen (:generation eff)
-                       ok? (try
-                             (save-pointers-snapshot! state-dir (:payload eff))
-                             true
-                             (catch Exception e
-                               (apply-shell-event! (:shell-atom rt)
-                                                   {:type :diagnose
-                                                    :reason :pointers-snapshot-write-failed
-                                                    :message (.getMessage e)})
-                               false))
-                       next-effs-box (atom [])]
-                   (swap! writer-atom
-                          (fn [wst]
-                            (let [[wst' effs] (snap/transition-writer
-                                               wst
-                                               (if ok?
-                                                 {:type :write-succeeded :generation gen :epoch (:epoch eff)}
-                                                 {:type :write-failed :generation gen :epoch (:epoch eff) :error :io-error}))]
-                              (reset! next-effs-box effs)
-                              wst')))
-                   (doseq [neff @next-effs-box]
-                     (when (= :write-snapshot (:effect neff))
-                       (schedule-async-pointers-save! rt))))))
+                 (loop [cur-eff eff]
+                   (let [gen (:generation cur-eff)
+                         ok? (try
+                               (save-pointers-snapshot! state-dir (:payload cur-eff))
+                               true
+                               (catch Exception e
+                                 (apply-shell-event! (:shell-atom rt)
+                                                     {:type :diagnose
+                                                      :reason :pointers-snapshot-write-failed
+                                                      :message (.getMessage e)})
+                                 false))
+                         next-effs (server-shared/step-atom-pair!
+                                    writer-atom
+                                    #(snap/transition-writer
+                                      %
+                                      (if ok?
+                                        {:type :write-succeeded :generation gen :epoch (:epoch cur-eff)}
+                                        {:type :write-failed :generation gen :epoch (:epoch cur-eff) :error :io-error})))
+                         next-write (first (filter #(= :write-snapshot (:effect %)) next-effs))]
+                     (doseq [neff next-effs]
+                       (when (= :diagnose (:effect neff))
+                         (apply-shell-event! (:shell-atom rt) (assoc neff :type :diagnose))))
+                     (when next-write
+                       (recur next-write))))))
 
               nil)))
         (submit-async-disk-io! rt :pointers-snapshot-write-failed
@@ -931,15 +925,13 @@
         ev (cond-> event
              (and (nil? (:epoch event)) (some? rt-ep))
              (assoc :epoch rt-ep))
-        res-box (atom nil)]
-    (swap! (:subnet-atom rt)
-           (fn [inst]
-             (let [r (subnet/reduce-subnet inst ev)]
-               (reset! res-box r)
-               (:state r))))
-    (let [res @res-box]
-      (execute-subnet-effects! rt (:effects res) ev)
-      res)))
+        res (server-shared/step-atom-pair!
+             (:subnet-atom rt)
+             (fn [inst]
+               (let [r (subnet/reduce-subnet inst ev)]
+                 [(:state r) r])))]
+    (execute-subnet-effects! rt (:effects res) ev)
+    res))
 
 (defn receive-peer-message!
   "Applies an inbound peer replication, blob-fetch, or heartbeat message to `rt`.
@@ -1096,13 +1088,11 @@
                              (get-in inst [:policy :subnet/denied-cids] #{}))]
        (if (contains? denied-cids norm-cid)
          {:ok? false :denied? true :tombstoned? false :error :denied-cid :cid norm-cid}
-         (let [res-box (atom nil)
-               _ (swap! (:subnet-atom rt)
-                        (fn [cur]
-                          (let [r (data/get-blob (get-in cur [:data :blobs]) norm-cid {:subnet sid :now-ms now-ms})]
-                            (reset! res-box r)
-                            (assoc-in cur [:data :blobs] (:store r)))))
-               r1 @res-box]
+         (let [r1 (server-shared/step-atom-pair!
+                   (:subnet-atom rt)
+                   (fn [cur]
+                     (let [r (data/get-blob (get-in cur [:data :blobs]) norm-cid {:subnet sid :now-ms now-ms})]
+                       [(assoc-in cur [:data :blobs] (:store r)) r])))]
            (if (:hit? r1)
              {:ok? true
               :cid norm-cid
@@ -1190,19 +1180,14 @@
    and forwards any `:diagnose` effects to `(:shell-atom rt)`."
   [rt event]
   (if-let [ar-atom (:app-release-atom rt)]
-    (let [effs-box (atom [])]
-      (swap! ar-atom
-             (fn [st]
-               (let [[st' effs] (app-release/transition st event)]
-                 (reset! effs-box effs)
-                 st')))
-      (doseq [eff @effs-box]
+    (let [effs (server-shared/step-atom-pair! ar-atom #(app-release/transition % event))]
+      (doseq [eff effs]
         (when (= :diagnose (:type eff))
           (apply-shell-event! (:shell-atom rt)
                               {:type :diagnose
                                :reason (or (:kind eff) :app-release-diagnose)
                                :detail (:reason eff)})))
-      {:state @ar-atom :effects @effs-box})
+      {:state @ar-atom :effects effs})
     {:state nil :effects []}))
 
 (defn resolve-app-release-asset!
@@ -1265,7 +1250,16 @@
   [opts]
   (let [state-dir (:state-dir opts)
         _ (when state-dir (.mkdirs (io/file state-dir)))
-        shell-atom (atom (init-shell-state :subnet-runtime))
+        runtime-root-atom (atom {:shell (init-shell-state :subnet-runtime)
+                                 :subnet nil
+                                 :last-poll 0
+                                 :pointer-writer (snap/init-writer-state {:node-id (or (:node-id opts) "infra-pointers")})
+                                 :app-release nil
+                                 :compressed-cache (core-infra/new-compression-cache)
+                                 :epoch (:initial-epoch opts)
+                                 :send-to-peers! nil
+                                 :on-fetch-blob nil})
+        shell-atom (server-shared/make-atom-cursor runtime-root-atom [:shell])
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         resolved-secret (resolve-tls-secret opts)
@@ -1321,14 +1315,14 @@
                         (cond-> (assoc base-inst
                                        :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
                           (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))
-                subnet-atom (atom inst0)
+                subnet-atom (server-shared/init-atom-cursor! runtime-root-atom [:subnet] inst0)
                 default-sender (or (:default-sender opts)
                                    (when (string? (:node-id opts)) (:node-id opts))
                                    (first (get-in (:policy opts) [:subnet/gate :gate/trust-anchors])))
                 validator-bootstrap (:validator-bootstrap opts)
                 val-node (:validator-node opts)
                 poll-ms (long (or (:validator-poll-interval-ms opts) 10000))
-                last-poll-atom (atom 0)
+                last-poll-atom (server-shared/make-atom-cursor runtime-root-atom [:last-poll])
                 ticker (when (or (:heartbeat-ticker? opts) (some? validator-bootstrap) (some? val-node))
                          (Executors/newSingleThreadScheduledExecutor))
                 io-executor (Executors/newSingleThreadExecutor
@@ -1337,20 +1331,23 @@
                                  (doto (Thread. ^Runnable r)
                                    (.setName "bitecho-infra-async-io")
                                    (.setDaemon true)))))
-                pointer-writer-atom (atom (snap/init-writer-state {:node-id (or (:node-id opts) "infra-pointers")}))
-                app-release-atom (atom (app-release/init-release-state
-                                        {:genesis-anchor-cid (or (:genesis-anchor-cid opts)
-                                                                 (get-in inst0 [:policy :subnet/genesis-policy-cid]))
-                                         :trusted-signers (or (:release-signers opts)
-                                                              (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
-                                         :threshold (or (:release-threshold opts) 2)
-                                         :require-pqc-identity? (boolean (:require-pqc-identity? opts))
-                                         :max-bytes (:app-release-max-bytes opts)}))
+                pointer-writer-atom (server-shared/make-atom-cursor runtime-root-atom [:pointer-writer])
+                app-release-atom (server-shared/init-atom-cursor!
+                                  runtime-root-atom
+                                  [:app-release]
+                                  (app-release/init-release-state
+                                   {:genesis-anchor-cid (or (:genesis-anchor-cid opts)
+                                                            (get-in inst0 [:policy :subnet/genesis-policy-cid]))
+                                    :trusted-signers (or (:release-signers opts)
+                                                         (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
+                                    :threshold (or (:release-threshold opts) 2)
+                                    :require-pqc-identity? (boolean (:require-pqc-identity? opts))
+                                    :max-bytes (:app-release-max-bytes opts)}))
                 rt {:shell-atom shell-atom
                     :subnet-atom subnet-atom
                     :app-release-atom app-release-atom
-                    :compressed-cache-atom (atom (core-infra/new-compression-cache))
-                    :epoch-atom (atom (:initial-epoch opts))
+                    :compressed-cache-atom (server-shared/make-atom-cursor runtime-root-atom [:compressed-cache])
+                    :epoch-atom (server-shared/make-atom-cursor runtime-root-atom [:epoch])
                     :epoch-fn (:epoch-fn opts)
                     :peer-identity (:peer-identity opts)
                     :validator-node val-node
@@ -1362,10 +1359,10 @@
                     :tls-manager (:tls-manager opts)
                     :tls-secret (or resolved-secret (when-not multi-node? (:node-privkey opts)))
                     :send-to-peers! (:send-to-peers! opts)
-                    :send-to-peers!-atom (atom nil)
+                    :send-to-peers!-atom (server-shared/make-atom-cursor runtime-root-atom [:send-to-peers!])
                     :on-leader-elected (:on-leader-elected opts)
                     :on-fetch-blob (:on-fetch-blob opts)
-                    :on-fetch-blob-atom (atom nil)
+                    :on-fetch-blob-atom (server-shared/make-atom-cursor runtime-root-atom [:on-fetch-blob])
                     :ticker ticker
                     :io-executor io-executor
                     :pointer-writer-atom pointer-writer-atom}]
@@ -1553,7 +1550,10 @@
   "Starts mutual-DTLS-authenticated `clj-datachannel` UDP peer connections across `[:cluster :nodes]`
    and wires `rt` to broadcast heartbeats, Blobs, Pointers, and `:fetch-blob` peer pulls."
   [config rt]
-  (let [shell-atom (atom (init-shell-state :infra-peer-mesh))
+  (let [mesh-root-atom (atom {:shell (init-shell-state :infra-peer-mesh)
+                              :peer-conns {}
+                              :peer-channels {}})
+        shell-atom (server-shared/make-atom-cursor mesh-root-atom [:shell])
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         node-id (or (:node/id config) (:node-id rt))
@@ -1565,7 +1565,7 @@
         hb-timeout (long (get cluster-cfg :heartbeat-timeout-ms 6000))
         running? (AtomicBoolean. true)
         scheduler (Executors/newSingleThreadScheduledExecutor)
-        peer-conns-atom (atom {})
+        peer-conns-atom (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
         local-ident (load-or-create-infra-peer-identity! state-dir node-id)
         local-fp (identity/normalize-fingerprint (:fingerprint local-ident))
         send-to-conn! (fn [conn msg]
@@ -1609,8 +1609,8 @@
                                                                             :ice-pwd (:pwd local-ice)
                                                                             :fingerprint local-fp
                                                                             :setup setup))
-                                    ctrl-id (atom nil)
-                                    hb-id (atom nil)
+                                    ctrl-id (server-shared/init-atom-cursor! mesh-root-atom [:peer-channels pid :control-id] nil)
+                                    hb-id (server-shared/init-atom-cursor! mesh-root-atom [:peer-channels pid :heartbeat-id] nil)
                                     conn-entry {:node dc-node
                                                 :control-id ctrl-id
                                                 :heartbeat-id hb-id
@@ -1770,10 +1770,10 @@
          max-asset-bytes (long (or (:max-asset-bytes opts) (* 8 1024 1024)))
          now-ms (System/currentTimeMillis)
          sid (:subnet-id @(:subnet-atom rt))
-         tls-migrated? (atom false)
-         emails-cnt (atom 0)
-         web-cnt (atom 0)
-         dns-cnt (atom 0)]
+         tls-migrated? (volatile! false)
+         emails-cnt (volatile! 0)
+         web-cnt (volatile! 0)
+         dns-cnt (volatile! 0)]
 
      ;; 1. Migrate TLS bundle (certs/bundle.edn or fullchain.pem + privkey.pem)
      (let [bundle-edn (io/file state-dir "certs" "bundle.edn")
@@ -1801,7 +1801,7 @@
                                                       :proof {:proof/type :cert :fingerprint fp}
                                                       :now-ms now-ms})]
                  (when (:applied? r)
-                   (reset! tls-migrated? true))))))))
+                   (vreset! tls-migrated? true))))))))
 
      ;; 2. Migrate mail/*.eml -> message/rfc822 Blobs + mail/<rcpt>/<stem> Pointers
      (let [mail-dir (io/file state-dir "mail")]
@@ -1822,7 +1822,7 @@
                                                       :authority-privkey auth-priv
                                                       :now-ms now-ms})]
                  (when (:applied? r)
-                   (swap! emails-cnt inc))))))))
+                   (vswap! emails-cnt inc))))))))
 
      ;; 3. Migrate authored static web files & directory/bootstrap descriptors under content-root
      (when (and content-root (.exists content-root))
@@ -1846,7 +1846,7 @@
                                                           :authority-privkey auth-priv
                                                           :now-ms now-ms})]
                      (when (:applied? r)
-                       (swap! web-cnt inc))))
+                       (vswap! web-cnt inc))))
                  ;; Also publish canonical "dir/<nick>" or "bootstrap" aliases!
                  (when-let [[_ nick] (re-matches #"directory/([a-z0-9_-]+)\.json" rel)]
                    (let [dir-path (str "dir/" nick)
@@ -1884,7 +1884,7 @@
                                                                        :proof {:proof/type :zone :serial (.getAndIncrement serial)}
                                                                        :now-ms now-ms})]
                                   (when (:applied? r)
-                                    (swap! dns-cnt inc)))))))]
+                                    (vswap! dns-cnt inc)))))))]
        (doseq [[rel v] (get-in config [:dns :txt-records] {})]
          (publish-dns! "TXT" (if (keyword? rel) (name rel) (str rel)) (if (coll? v) v [v])))
        (when-let [mxs (seq (get-in config [:dns :mx-records]))]
@@ -1893,10 +1893,7 @@
          (publish-dns! "CAA" "@" caas)))
 
      ;; 5. Ingest repo docs, BIPs, and blog posts into Blob + Pointer store (F-D27-3, F-D27-5)
-     (let [docs-cnt (atom 0)
-           bips-cnt (atom 0)
-           blog-cnt (atom 0)
-           repo-docs ["ONBOARDING.md" "RELEASE.md" "skill/SKILL.md" "llms.txt"]
+     (let [repo-docs ["ONBOARDING.md" "RELEASE.md" "skill/SKILL.md" "llms.txt"]
            resolve-repo-file (fn [rel-path]
                                (let [candidates [(io/file rel-path)
                                                  (io/file state-dir rel-path)
@@ -1912,14 +1909,12 @@
                web-name (str "web/" (.getName f))
                cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid web-name now-ms)]
            (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-             (let [r (publish-blob-and-pointer! rt {:blob b
-                                                    :path web-name
-                                                    :seq (next-seq-for-path rt web-name)
-                                                    :authority-pubkey auth-pub
-                                                    :authority-privkey auth-priv
-                                                    :now-ms now-ms})]
-               (when (:applied? r)
-                 (swap! docs-cnt inc))))
+             (publish-blob-and-pointer! rt {:blob b
+                                            :path web-name
+                                            :seq (next-seq-for-path rt web-name)
+                                            :authority-pubkey auth-pub
+                                            :authority-privkey auth-priv
+                                            :now-ms now-ms}))
            ;; Root alias for llms.txt
            (when (= (.getName f) "llms.txt")
              (let [cur-root (data/resolve-pointer (:data @(:subnet-atom rt)) sid "llms.txt" now-ms)]
@@ -1946,14 +1941,12 @@
                  (let [path (str "bip/" bip-id)
                        cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
                    (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-                     (let [r (publish-blob-and-pointer! rt {:blob b
-                                                            :path path
-                                                            :seq (next-seq-for-path rt path)
-                                                            :authority-pubkey auth-pub
-                                                            :authority-privkey auth-priv
-                                                            :now-ms now-ms})]
-                       (when (:applied? r)
-                         (swap! bips-cnt inc)))))
+                     (publish-blob-and-pointer! rt {:blob b
+                                                    :path path
+                                                    :seq (next-seq-for-path rt path)
+                                                    :authority-pubkey auth-pub
+                                                    :authority-privkey auth-priv
+                                                    :now-ms now-ms})))
                  (let [web-path (str "web/bip/" bip-id)
                        cur-web (data/resolve-pointer (:data @(:subnet-atom rt)) sid web-path now-ms)]
                    (when-not (= (:blob/cid b) (:pointer/target cur-web))
@@ -1975,14 +1968,12 @@
                    path (str "web/blog/" (.getName f))
                    cur-ptr (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
                (when-not (= (:blob/cid b) (:pointer/target cur-ptr))
-                 (let [r (publish-blob-and-pointer! rt {:blob b
-                                                        :path path
-                                                        :seq (next-seq-for-path rt path)
-                                                        :authority-pubkey auth-pub
-                                                        :authority-privkey auth-priv
-                                                        :now-ms now-ms})]
-                   (when (:applied? r)
-                     (swap! blog-cnt inc)))))))))
+                 (publish-blob-and-pointer! rt {:blob b
+                                                :path path
+                                                :seq (next-seq-for-path rt path)
+                                                :authority-pubkey auth-pub
+                                                :authority-privkey auth-priv
+                                                :now-ms now-ms})))))))
 
      {:ok? true
       :tls-migrated? @tls-migrated?

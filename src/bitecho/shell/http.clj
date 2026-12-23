@@ -3589,7 +3589,6 @@
                                 :cas-retry (state-root/init-cas-retry-window)
                                 :state-root nil
                                 :bridge-conn nil
-                                :bridge-sent-msg-ids #{}
                                 :relay-chain-state-cache {}
                                 :faucet (when-not (:faucet-atom config) (faucet/init-faucet-state (or (:faucet config) {})))
                                 :limiter (dns-proto/init-limiter
@@ -3629,7 +3628,6 @@
                                    :registry/destroy! (fn [_] nil)}]))
         val-bootstrap (infra/resolve-validator-bootstrap (or (:validator-bootstrap config) (when subnet-runtime (:validator-bootstrap subnet-runtime))))
         bridge-conn-atom (server-shared/make-atom-cursor server-root-atom [:bridge-conn])
-        bridge-sent-msg-ids-atom (server-shared/make-atom-cursor server-root-atom [:bridge-sent-msg-ids])
         on-bridge-msg (fn [payload]
                         (try
                           (when subnet-runtime
@@ -3664,11 +3662,11 @@
                             (when-let [acs (:agent-conns colocated-val)]
                               (let [bridge-key (keyword (str "colocated-bridge-" (or (:node-id subnet-runtime) "infra")))]
                                 (swap! acs assoc bridge-key
-                                       {:channel-id 0
-                                        :on-message on-bridge-msg
-                                        :node nil
-                                        :generation 1
-                                        :sent-msg-ids bridge-sent-msg-ids-atom}))))
+                                       (assoc (core-mesh/init-mesh-conn-state {:generation 1 :channel-id 0})
+                                              :phase :open
+                                              :ok? true
+                                              :on-message on-bridge-msg
+                                              :node nil)))))
                           (when (and (:peer-identity subnet-runtime) val-bootstrap)
                             (try
                               (when-let [old-c @bridge-conn-atom]
