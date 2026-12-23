@@ -1947,6 +1947,7 @@
                                (fn [ls]
                                  (cond-> (hub-common/bump-diag ls :p2p-peer-closed)
                                    (:error close-res) (hub-common/bump-diag :p2p-transport-close-failed)))))))
+          (browser/cleanup-p2p-dial-conn! node-atom (or (:dial-peer-key entry) pk) (:dial-gen entry))
           close-res)
 
         :ignore-stale
@@ -2018,9 +2019,7 @@
               cand (first udp-candidates)]
           (if-not cand
             (set-p2p-channel-state node-atom sid false {:error "no-valid-candidates"})
-            (let [p2p-conn-atom (do (swap! node-atom assoc-in [:p2p-dial-conns peer-pk]
-                                           (browser/initial-conn-state {:peer-id peer-pk :subnet-id (:subnet-id @node-atom)}))
-                                    (path-cursor node-atom [:p2p-dial-conns peer-pk]))
+            (let [p2p-conn-atom (path-cursor node-atom [:p2p-dial-conns peer-pk])
                   tr-name (name (or (:transport cand) :udp))
                   target-url (str tr-name "://" (:host cand) ":" (:port cand))
                   answer-sdp (browser/format-p2p-sdp-answer dial-info udp-candidates)
@@ -2030,8 +2029,21 @@
                         :target-url target-url
                         :answer-sdp answer-sdp
                         :channel-label "bitecho-p2p"
+                        :dispatch! (fn [ev eff-fn]
+                                     (browser/dispatch-p2p-dial-conn-event!
+                                      node-atom
+                                      peer-pk
+                                      ev
+                                      eff-fn
+                                      {:subnet-id (:subnet-id @node-atom)
+                                       :max-conns state-root/default-max-p2p-peers}))
+                        :on-diagnose (fn [eff]
+                                       (when (= :ignored-stale (:kind eff))
+                                         (swap! node-atom update :light-state hub-common/bump-diag :ignored-stale)))
+                        :on-close (fn [{:keys [generation]}]
+                                    (browser/cleanup-p2p-dial-conn! node-atom peer-pk generation))
                         :on-open
-                        (fn [{:keys [channel transport]}]
+                        (fn [{:keys [channel transport generation]}]
                           (let [st-snap @node-atom
                                 my-gen (browser/next-p2p-peer-generation
                                         (:p2p-channels st-snap)
@@ -2040,6 +2052,8 @@
                                 new-entry {:channel channel
                                            :transport transport
                                            :conn-atom p2p-conn-atom
+                                           :dial-gen generation
+                                           :dial-peer-key peer-pk
                                            :session-id sid
                                            :generation my-gen}
                                 effs-box (volatile! [])]
