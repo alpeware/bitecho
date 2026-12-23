@@ -2507,3 +2507,164 @@
                   (and (map? bounded-res) (false? (:ok? bounded-res))) (or (:error bounded-res) :malformed-envelope)
                   (map? decoded) :invalid-signature
                   :else :malformed-envelope)}))))
+
+;; =============================================================================
+;; Wave 20C: Shared Pure Relay HTTP Client Request Builders (JVM/Node/Browser)
+;; =============================================================================
+
+(defn- unreserved-uri-byte?
+  [b]
+  (let [n (bit-and (int b) 0xff)]
+    (or (<= 0x41 n 0x5a) ;; A-Z
+        (<= 0x61 n 0x7a) ;; a-z
+        (<= 0x30 n 0x39) ;; 0-9
+        (= n 0x2d)       ;; -
+        (= n 0x5f)       ;; _
+        (= n 0x2e)       ;; .
+        (= n 0x7e))))    ;; ~
+
+(defn percent-encode-query-val
+  "Pure RFC-3986 percent-encoder for URL query parameter keys/values (identical on JVM/Node/Browser)."
+  [v]
+  (let [bs (fressian/utf8->bytes (str v))
+        hex-chars "0123456789ABCDEF"]
+    (apply str
+           (map (fn [b]
+                  (let [n (bit-and (int b) 0xff)]
+                    (if (unreserved-uri-byte? n)
+                      (char n)
+                      (str "%"
+                           (.charAt hex-chars (bit-shift-right n 4))
+                           (.charAt hex-chars (bit-and n 0x0f))))))
+                bs))))
+
+(defn build-relay-query-string
+  "Pure deterministic query-string encoder from a sequence or map of `[k v]` entries."
+  [params]
+  (str/join "&"
+            (map (fn [[k v]]
+                   (str (percent-encode-query-val (name k))
+                        "="
+                        (percent-encode-query-val v)))
+                 params)))
+
+(defn build-relay-submit-request
+  "Pure HTTP request spec for `POST <relay>/relay/v1/send`."
+  [relay-url envelope-hex]
+  {:method "POST"
+   :url (str (normalize-relay-base-url relay-url) "/relay/v1/send")
+   :headers {"Content-Type" "application/json"}
+   :body-map {"envelope_hex" envelope-hex}})
+
+(defn build-relay-poll-request
+  "Pure HTTP request spec for `GET <relay>/relay/v1/poll` with Wave 11A v1/v2 PoP auth headers.
+   Caller supplies deterministic `:timestamp-ms` and `:nonce` (zero clock/RNG I/O inside core)."
+  [relay-url pubkey-hex privkey-bytes opts]
+  (let [{:keys [since-seq seq-gte since-broadcast-seq subnets limit timeout-ms
+                nonce timestamp-ms force-v1?]} opts
+        eff-since (long (or since-seq seq-gte 0))
+        bseq (long (or since-broadcast-seq 0))
+        ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
+        now-ms (long (or timestamp-ms 0))
+        eff-nonce (str (or nonce ""))
+        params (cond-> [["pubkey" (str pubkey-hex)]
+                        ["since_seq" (str eff-since)]]
+                 (some? since-broadcast-seq) (conj ["since_broadcast_seq" (str bseq)])
+                 (seq subnets) (conj ["subnets" (str/join "," (map str subnets))])
+                 (some? limit) (conj ["limit" (str limit)])
+                 (some? timeout-ms) (conj ["timeout_ms" (str timeout-ms)]))
+        base-url (str (normalize-relay-base-url relay-url) "/relay/v1/poll")
+        auth (build-poll-auth-fields
+              privkey-bytes
+              (cond-> {:pubkey (str pubkey-hex)
+                       :since-seq eff-since
+                       :timestamp-ms now-ms
+                       :nonce eff-nonce
+                       :force-v1? (boolean force-v1?)}
+                (some? ep) (assoc :poll-epoch ep)))
+        ep-used (:poll-epoch auth)
+        headers (cond-> {"X-Bitecho-Pubkey" (str pubkey-hex)
+                         "X-Bitecho-Since-Seq" (str eff-since)
+                         "X-Bitecho-Since-Broadcast-Seq" (str bseq)
+                         "X-Bitecho-Timestamp-Ms" (str now-ms)
+                         "X-Bitecho-Nonce" eff-nonce
+                         "X-Bitecho-Signature" (:sig auth)}
+                  ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
+                  (some? timeout-ms) (assoc "X-Bitecho-Wait-Ms" (str timeout-ms)))]
+    {:method "GET"
+     :base-url base-url
+     :url (str base-url "?" (build-relay-query-string params))
+     :query-params params
+     :headers headers
+     :auth auth
+     :auth-version (:auth-version auth)
+     :ep-used ep-used
+     :nonce eff-nonce
+     :timestamp-ms now-ms}))
+
+(defn build-relay-ack-request
+  "Pure HTTP request spec for `POST <relay>/relay/v1/ack` with Wave 11A v1/v2 PoP auth headers and JSON body.
+   Caller supplies deterministic `:timestamp-ms` and `:nonce` (zero clock/RNG I/O inside core)."
+  [relay-url pubkey-hex privkey-bytes up-to-seq opts]
+  (let [{:keys [nonce timestamp-ms force-v1?]} opts
+        ack-seq (long (or up-to-seq 0))
+        ack-bseq (if (some? (:ack-broadcast-seq opts))
+                   (:ack-broadcast-seq opts)
+                   (:ack_broadcast_seq opts))
+        ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
+        now-ms (long (or timestamp-ms 0))
+        eff-nonce (str (or nonce ""))
+        url (str (normalize-relay-base-url relay-url) "/relay/v1/ack")
+        auth (build-poll-auth-fields
+              privkey-bytes
+              (cond-> {:pubkey (str pubkey-hex)
+                       :since-seq ack-seq
+                       :timestamp-ms now-ms
+                       :nonce eff-nonce
+                       :force-v1? (boolean force-v1?)}
+                (some? ep) (assoc :poll-epoch ep)))
+        ep-used (:poll-epoch auth)
+        sig (:sig auth)
+        body-map (cond-> {"pubkey" (str pubkey-hex)
+                          "sig" sig
+                          "signature" sig
+                          "ts" now-ms
+                          "timestamp_ms" now-ms
+                          "nonce" eff-nonce
+                          "ack_seq" ack-seq
+                          "up_to_seq" ack-seq}
+                   ep-used (assoc "poll_epoch" ep-used)
+                   (some? ack-bseq) (assoc "ack_broadcast_seq" (long ack-bseq)
+                                           "ack-broadcast-seq" (long ack-bseq)))
+        headers (cond-> {"Content-Type" "application/json"
+                         "X-Bitecho-Pubkey" (str pubkey-hex)
+                         "X-Bitecho-Ack-Seq" (str ack-seq)
+                         "X-Bitecho-Timestamp-Ms" (str now-ms)
+                         "X-Bitecho-Nonce" eff-nonce
+                         "X-Bitecho-Signature" sig}
+                  ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
+                  (some? ack-bseq) (assoc "X-Bitecho-Ack-Broadcast-Seq" (str (long ack-bseq))))]
+    {:method "POST"
+     :url url
+     :headers headers
+     :body-map body-map
+     :auth auth
+     :auth-version (:auth-version auth)
+     :ep-used ep-used
+     :nonce eff-nonce
+     :timestamp-ms now-ms}))
+
+(defn build-relay-chain-state-request
+  "Pure HTTP request spec for `GET <relay>/relay/v1/chain-state`."
+  [relay-url {:keys [pubkey nonce]}]
+  (let [clean (normalize-relay-base-url (or relay-url "https://ns1.bitecho.org"))
+        base-url (str clean "/relay/v1/chain-state")
+        params (cond-> []
+                 pubkey (conj ["pubkey" (str pubkey)])
+                 nonce (conj ["nonce" (str nonce)]))
+        url (if (seq params) (str base-url "?" (build-relay-query-string params)) base-url)]
+    {:method "GET"
+     :clean-base-url clean
+     :base-url base-url
+     :url url
+     :query-params params}))

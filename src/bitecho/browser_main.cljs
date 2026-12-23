@@ -75,17 +75,25 @@
          :tab-lock {:release-fn nil :channel nil :tab-id nil}
          :sci-load-promise nil
          :updater nil
-         :broadcast-channel-bridge nil}))
+         :broadcast-channel-bridge nil
+         :artifact-fetches {}
+         :artifact-fetch-seq 0
+         :mcp-bridge-stats {}}))
+
+(defn- path-cursor
+  "Returns an IDeref/IReset/ISwap lens focused on `ks` inside a single-authority root atom."
+  [root-atom ks]
+  (reify
+    IDeref (-deref [_] (get-in @root-atom ks))
+    IReset (-reset! [_ v] (swap! root-atom assoc-in ks v) v)
+    ISwap
+    (-swap! [_ f] (get-in (swap! root-atom update-in ks f) ks))
+    (-swap! [_ f a] (get-in (swap! root-atom update-in ks f a) ks))
+    (-swap! [_ f a b] (get-in (swap! root-atom update-in ks f a b) ks))
+    (-swap! [_ f a b xs] (get-in (swap! root-atom update-in ks #(apply f % a b xs)) ks))))
 
 (defn- runtime-cursor [k]
-  (reify
-    IDeref (-deref [_] (get @browser-runtime-atom k))
-    IReset (-reset! [_ v] (swap! browser-runtime-atom assoc k v) v)
-    ISwap
-    (-swap! [_ f] (get (swap! browser-runtime-atom update k f) k))
-    (-swap! [_ f a] (get (swap! browser-runtime-atom update k f a) k))
-    (-swap! [_ f a b] (get (swap! browser-runtime-atom update k f a b) k))
-    (-swap! [_ f a b xs] (get (swap! browser-runtime-atom update k #(apply f % a b xs)) k))))
+  (path-cursor browser-runtime-atom [k]))
 
 (def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
 (def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
@@ -899,11 +907,13 @@
                            (when (exists? js/localStorage)
                              (try (js/parseInt (.getItem js/localStorage "relay-since-broadcast-seq")) (catch :default _ nil)))
                            0)
-            poll-atom (atom {:active-relay-idx 0
-                             :since-mseq (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0))
-                             :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
-                             :polling? false
-                             :poll-gate nil})
+            poll-atom (let [init-poll {:active-relay-idx 0
+                                       :since-mseq (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0))
+                                       :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
+                                       :polling? false
+                                       :poll-gate nil}]
+                        (swap! node-atom assoc :relay-poll init-poll)
+                        (path-cursor node-atom [:relay-poll]))
             current-relay-url (fn [] (nth relay-urls (mod (:active-relay-idx @poll-atom) (count relay-urls))))
             record-poll-failure!
             (fn [r-url err-msg]
@@ -946,7 +956,12 @@
                                                 :kind :webrtc-to-http-fallback
                                                 :timestamp-ms (.now js/Date))))
                   (when (:poll? gate-res)
-                    (let [prev (first (swap-vals! poll-atom assoc :polling? true))]
+                    (let [prev-box (volatile! nil)
+                          _ (swap! node-atom (fn [st]
+                                               (let [p (:relay-poll st)]
+                                                 (vreset! prev-box p)
+                                                 (assoc-in st [:relay-poll :polling?] true))))
+                          prev @prev-box]
                       (when-not (:polling? prev)
                         (let [st (:light-state cur-node)
                               pk-hex (or (:pubkey st)
@@ -2003,7 +2018,9 @@
               cand (first udp-candidates)]
           (if-not cand
             (set-p2p-channel-state node-atom sid false {:error "no-valid-candidates"})
-            (let [p2p-conn-atom (atom (browser/initial-conn-state {:peer-id peer-pk :subnet-id (:subnet-id @node-atom)}))
+            (let [p2p-conn-atom (do (swap! node-atom assoc-in [:p2p-dial-conns peer-pk]
+                                           (browser/initial-conn-state {:peer-id peer-pk :subnet-id (:subnet-id @node-atom)}))
+                                    (path-cursor node-atom [:p2p-dial-conns peer-pk]))
                   tr-name (name (or (:transport cand) :udp))
                   target-url (str tr-name "://" (:host cand) ":" (:port cand))
                   answer-sdp (browser/format-p2p-sdp-answer dial-info udp-candidates)
@@ -4453,16 +4470,16 @@
   ([relay-url envelope _opts]
    (js/Promise.
     (fn [resolve _]
-      (let [url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/send")
-            env-hex (cond
+      (let [env-hex (cond
                       (fressian/bytes? envelope) (fressian/bytes->hex envelope)
                       (string? envelope) envelope
                       (map? envelope) (try (fressian/bytes->hex (fressian/encode-canonical envelope)) (catch :default _ nil))
                       :else (str envelope))
-            body-str (js/JSON.stringify #js {:envelope_hex env-hex})]
-        (-> (js/fetch url #js {:method "POST"
-                               :headers #js {"Content-Type" "application/json"}
-                               :body body-str})
+            req (relay/build-relay-submit-request relay-url env-hex)
+            body-str (js/JSON.stringify (clj->js (:body-map req)))]
+        (-> (js/fetch (:url req) #js {:method (:method req)
+                                      :headers (clj->js (:headers req))
+                                      :body body-str})
             (.then (fn [res] (.json res)))
             (.then (fn [data] (resolve (js->clj data :keywordize-keys true))))
             (.catch (fn [err] (resolve {:ok false :error (.-message err)})))))))))
@@ -4485,17 +4502,6 @@
    (js/Promise.
     (fn [resolve _]
       (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
-            since-seq (long (or (:since-seq opts) (:seq-gte opts) 0))
-            bseq (long (or (:since-broadcast-seq opts) 0))
-            params (cond-> {"pubkey" pk-hex
-                            "since_seq" (str since-seq)}
-                     (:since-broadcast-seq opts) (assoc "since_broadcast_seq" (str (:since-broadcast-seq opts)))
-                     (seq (:subnets opts)) (assoc "subnets" (str/join "," (map str (:subnets opts))))
-                     (:limit opts) (assoc "limit" (str (:limit opts)))
-                     (:timeout-ms opts) (assoc "timeout_ms" (str (:timeout-ms opts))))
-            q-str (str/join "&" (map (fn [[k v]] (str (js/encodeURIComponent (name k)) "=" (js/encodeURIComponent (str v)))) params))
-            base-url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/poll")
-            url (str base-url "?" q-str)
             na (:node-atom opts)
             poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when na (browser-synced-epoch na)))
             run-once!
@@ -4504,25 +4510,13 @@
                     nonce (if (and (not force-v1?) (:nonce opts))
                             (:nonce opts)
                             (fressian/bytes->hex (crypto/random-bytes 16)))
-                    auth (relay/build-poll-auth-fields
-                          privkey
-                          (cond-> {:pubkey pk-hex
-                                   :since-seq since-seq
-                                   :timestamp-ms now-ms
-                                   :nonce nonce
-                                   :force-v1? (boolean force-v1?)}
-                            poll-ep (assoc :poll-epoch poll-ep)))
-                    ep-used (:poll-epoch auth)
-                    headers (cond-> {"X-Bitecho-Pubkey" pk-hex
-                                     "X-Bitecho-Since-Seq" (str since-seq)
-                                     "X-Bitecho-Since-Broadcast-Seq" (str bseq)
-                                     "X-Bitecho-Timestamp-Ms" (str now-ms)
-                                     "X-Bitecho-Nonce" nonce
-                                     "X-Bitecho-Signature" (:sig auth)}
-                              ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
-                              (:timeout-ms opts) (assoc "X-Bitecho-Wait-Ms" (str (:timeout-ms opts))))]
-                (-> (js/fetch url #js {:method "GET"
-                                       :headers (clj->js headers)})
+                    req (relay/build-relay-poll-request
+                         relay-url pk-hex privkey
+                         (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
+                           poll-ep (assoc :poll-epoch poll-ep)))
+                    ep-used (:ep-used req)]
+                (-> (js/fetch (:url req) #js {:method (:method req)
+                                              :headers (clj->js (:headers req))})
                     (.then (fn [res]
                              (let [st (gobj/get res "status")]
                                (apply-http-relay-cooldown! na st res relay-url)
@@ -4559,9 +4553,6 @@
    (js/Promise.
     (fn [resolve _]
       (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
-            ack-seq (long (or up-to-seq 0))
-            ack-bseq (or (:ack-broadcast-seq opts) (:ack_broadcast_seq opts))
-            url (str (relay/normalize-relay-base-url relay-url) "/relay/v1/ack")
             na (:node-atom opts)
             poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when na (browser-synced-epoch na)))
             run-once!
@@ -4570,39 +4561,15 @@
                     nonce (if (and (not force-v1?) (:nonce opts))
                             (:nonce opts)
                             (fressian/bytes->hex (crypto/random-bytes 16)))
-                    auth (relay/build-poll-auth-fields
-                          privkey
-                          (cond-> {:pubkey pk-hex
-                                   :since-seq ack-seq
-                                   :timestamp-ms now-ms
-                                   :nonce nonce
-                                   :force-v1? (boolean force-v1?)}
-                            poll-ep (assoc :poll-epoch poll-ep)))
-                    ep-used (:poll-epoch auth)
-                    sig (:sig auth)
-                    payload-map (cond-> {"pubkey" pk-hex
-                                         "sig" sig
-                                         "signature" sig
-                                         "ts" now-ms
-                                         "timestamp_ms" now-ms
-                                         "nonce" nonce
-                                         "ack_seq" ack-seq
-                                         "up_to_seq" ack-seq}
-                                  ep-used (assoc "poll_epoch" ep-used)
-                                  ack-bseq (assoc "ack_broadcast_seq" (long ack-bseq)
-                                                  "ack-broadcast-seq" (long ack-bseq)))
-                    payload (js/JSON.stringify (clj->js payload-map))
-                    headers (cond-> {"Content-Type" "application/json"
-                                     "X-Bitecho-Pubkey" pk-hex
-                                     "X-Bitecho-Ack-Seq" (str ack-seq)
-                                     "X-Bitecho-Timestamp-Ms" (str now-ms)
-                                     "X-Bitecho-Nonce" nonce
-                                     "X-Bitecho-Signature" sig}
-                              ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
-                              ack-bseq (assoc "X-Bitecho-Ack-Broadcast-Seq" (str ack-bseq)))]
-                (-> (js/fetch url #js {:method "POST"
-                                       :headers (clj->js headers)
-                                       :body payload})
+                    req (relay/build-relay-ack-request
+                         relay-url pk-hex privkey up-to-seq
+                         (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
+                           poll-ep (assoc :poll-epoch poll-ep)))
+                    ep-used (:ep-used req)
+                    payload (js/JSON.stringify (clj->js (:body-map req)))]
+                (-> (js/fetch (:url req) #js {:method (:method req)
+                                              :headers (clj->js (:headers req))
+                                              :body payload})
                     (.then (fn [res]
                              (let [st (gobj/get res "status")]
                                (apply-http-relay-cooldown! na st res relay-url)
@@ -4648,18 +4615,15 @@
                        (map? opts) opts
                        (and opts (object? opts)) (js->clj opts :keywordize-keys true)
                        :else {})
-            clean (relay/normalize-relay-base-url (or relay-url "https://ns1.bitecho.org"))
-            base-url (str clean "/relay/v1/chain-state")
             node-atom (or (:node-atom opts-map) (when (and opts (not (map? opts)) (not (object? opts))) opts) @active-node-atom)
             pk (when (and node-atom @node-atom)
                  (or (get-in @node-atom [:light-state :pubkey])
                      (when-let [kp (:keypair @node-atom)]
                        (fressian/bytes->hex (:public-key kp)))))
             nonce (or (:nonce opts-map) (str (.now js/Date) "-" (fressian/bytes->hex (crypto/random-bytes 8))))
-            q-parts (cond-> []
-                      pk (conj (str "pubkey=" (js/encodeURIComponent (str pk))))
-                      nonce (conj (str "nonce=" (js/encodeURIComponent (str nonce)))))
-            url (if (seq q-parts) (str base-url "?" (str/join "&" q-parts)) base-url)
+            cs-req (relay/build-relay-chain-state-request relay-url {:pubkey pk :nonce nonce})
+            clean (:clean-base-url cs-req)
+            url (:url cs-req)
             relay-only? (boolean (or (:relay-only? opts-map) (:relayOnly opts-map)))
             verify-and-apply!
             (fn [resp transport-kw]
@@ -7539,27 +7503,37 @@
                       (js/Promise.resolve #js {"ok" false "error" (name (:error init-res)) "manifestCid" raw-cid})
                       (js/Promise.
                        (fn [resolve _reject]
-                         (let [fetch-atom (atom {:st (:state init-res)
-                                                 :pool (relay-pool/init-relay-pool mirrors {:generation 1})
-                                                 :staged-bytes {}
-                                                 :ordered-chunks []
-                                                 :done? false})]
+                         (let [fetch-id (:artifact-fetch-seq (swap! browser-runtime-atom update :artifact-fetch-seq inc))
+                               init-fetch {:st (:state init-res)
+                                           :pool (relay-pool/init-relay-pool mirrors {:generation 1})
+                                           :staged-bytes {}
+                                           :ordered-chunks []
+                                           :done? false}
+                               _ (swap! browser-runtime-atom assoc-in [:artifact-fetches fetch-id] init-fetch)
+                               fetch-atom (path-cursor browser-runtime-atom [:artifact-fetches fetch-id])]
                            (letfn [(finish! [res-obj]
-                                     (let [prev (first (swap-vals! fetch-atom assoc :done? true))]
-                                       (when-not (:done? prev)
+                                     (let [was-done? (volatile! true)]
+                                       (swap! browser-runtime-atom
+                                              (fn [rt]
+                                                (let [cur (get-in rt [:artifact-fetches fetch-id])]
+                                                  (vreset! was-done? (or (nil? cur) (true? (:done? cur))))
+                                                  (update rt :artifact-fetches dissoc fetch-id))))
+                                       (when-not @was-done?
                                          (resolve res-obj))))
                                    (record-pool-event! [ev]
                                      (let [effs-box (volatile! [])]
-                                       (swap! fetch-atom update :pool
-                                              (fn [p]
-                                                (let [[p' effs] (relay-pool/transition p ev)]
-                                                  (vreset! effs-box effs)
-                                                  p')))
+                                       (swap! browser-runtime-atom
+                                              (fn [rt]
+                                                (if-let [cur (get-in rt [:artifact-fetches fetch-id])]
+                                                  (let [[p' effs] (relay-pool/transition (:pool cur) ev)]
+                                                    (vreset! effs-box effs)
+                                                    (assoc-in rt [:artifact-fetches fetch-id :pool] p'))
+                                                  rt)))
                                        (doseq [d @effs-box]
                                          (emit-diag! d))))
                                    (run-effects! [effs]
                                      (doseq [eff effs]
-                                       (when-not (:done? @fetch-atom)
+                                       (when (and @fetch-atom (not (:done? @fetch-atom)))
                                          (case (:type eff)
                                            :diagnose
                                            (emit-diag! eff)
@@ -8583,7 +8557,9 @@
                                 (.getAttribute iframe-el "sandbox"))
                  sb-check (mcp-bridge/validate-sandbox-flags sandbox-attr pol)
                  confirm-fn (when opts (or (:confirmFn opts) (gobj/get opts "confirmFn")))
-                 stats-atom (atom {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+                 stats-atom (do (swap! browser-runtime-atom assoc-in [:mcp-bridge-stats :post-message]
+                                       {:requests 0 :allowed 0 :denied 0 :diagnostics []})
+                                (path-cursor browser-runtime-atom [:mcp-bridge-stats :post-message]))]
              (cond
                (nil? iframe-win)
                (clj->js {"ok" false "error" "missing-iframe-content-window"})
@@ -8880,7 +8856,9 @@
                                   (fn [ch] (js/BroadcastChannel. ch))))
                  confirm-fn (when opts (or (:confirmFn opts) (gobj/get opts "confirmFn")))
                  ignore-active? (boolean (when opts (or (:ignoreActiveNodeCheck opts) (gobj/get opts "ignoreActiveNodeCheck"))))
-                 stats-atom (atom {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+                 stats-atom (do (swap! browser-runtime-atom assoc-in [:mcp-bridge-stats :broadcast-channel]
+                                       {:requests 0 :allowed 0 :denied 0 :diagnostics []})
+                                (path-cursor browser-runtime-atom [:mcp-bridge-stats :broadcast-channel]))]
              (if-not (fn? bc-factory)
                (clj->js {"ok" false "error" "broadcast-channel-unavailable"})
                (let [bc (bc-factory mcp-bridge/mcp-bridge-channel)
