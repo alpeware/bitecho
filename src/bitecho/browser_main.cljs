@@ -197,6 +197,10 @@
       (catch :default _ :failed))
     :unavailable))
 
+(defn- simple-js-error
+  [error-str]
+  #js {"ok" false "error" error-str})
+
 (defn- effective-dev-subnet
   "Returns non-blank `subnet-id` or defaults to `bitecho.org/dev`."
   [subnet-id]
@@ -1875,74 +1879,57 @@
    and zero silent `.send` catch blocks (Rule 5).
    Returns `{:mesh-submitted? :p2p-direct? :mesh-peers-targeted :p2p-peers-targeted :error}`."
   [node-atom env]
-  (cond
-    (:p2p-broadcast? env)
-    (let [p2p-chans (vals (or (:p2p-channels @node-atom) {}))
-          open-chans (into [] (keep (fn [entry]
-                                      (let [dc (:channel entry)]
-                                        (when (and dc (= (.-readyState dc) "open")) dc)))
-                                    p2p-chans))
-          wire-bytes (core-mesh/encode-agent-envelope-wire env)
-          p2p-sent (reduce
-                    (fn [acc dc]
-                      (try
-                        (.send dc wire-bytes)
-                        (inc acc)
-                        (catch :default err
-                          (swap! node-atom update-in [:light-state :diagnostics :p2p-send-failed] (fnil inc 0))
-                          (emit-browser-event! node-atom {:type "diagnose"
-                                                          :kind :p2p-send-failed
-                                                          :reason (str "p2p-broadcast-send-failed:" err)
-                                                          :timestamp-ms (.now js/Date)})
-                          acc)))
-                    0
-                    open-chans)
-          ;; BIP-020 Catch 2: ALWAYS fan out unconditionally to validator mesh/relay as well
-          mesh-res (send-to-all-channels! node-atom env)]
-      {:mesh-submitted? (boolean (:mesh-submitted? mesh-res))
-       :p2p-direct? (pos? p2p-sent)
-       :mesh-peers-targeted (long (or (:mesh-peers-targeted mesh-res) 0))
-       :p2p-peers-targeted p2p-sent
-       :error (when-not (or (:mesh-submitted? mesh-res) (pos? p2p-sent))
-                (or (:error mesh-res) "broadcast-fanout-failed"))})
+  (let [record-p2p-send-failed!
+        (fn [reason peer-id]
+          (swap! node-atom update-in [:light-state :diagnostics :p2p-send-failed] (fnil inc 0))
+          (emit-browser-event! node-atom (cond-> {:type "diagnose" :kind :p2p-send-failed :reason reason :timestamp-ms (.now js/Date)}
+                                           peer-id (assoc :peer-id peer-id))))
+        mesh-fallback! #(assoc (send-to-all-channels! node-atom env) :p2p-direct? false :p2p-peers-targeted 0)]
+    (cond
+      (:p2p-broadcast? env)
+      (let [open-chans (into [] (keep (fn [e] (when-let [dc (:channel e)] (when (= (.-readyState dc) "open") dc)))
+                                      (vals (or (:p2p-channels @node-atom) {}))))
+            wire-bytes (core-mesh/encode-agent-envelope-wire env)
+            p2p-sent (reduce (fn [acc dc]
+                               (try (.send dc wire-bytes) (inc acc)
+                                    (catch :default err
+                                      (record-p2p-send-failed! (str "p2p-broadcast-send-failed:" err) nil)
+                                      acc)))
+                             0 open-chans)
+            ;; BIP-020 Catch 2: ALWAYS fan out unconditionally to validator mesh/relay as well
+            mesh-res (send-to-all-channels! node-atom env)]
+        {:mesh-submitted? (boolean (:mesh-submitted? mesh-res))
+         :p2p-direct? (pos? p2p-sent)
+         :mesh-peers-targeted (long (or (:mesh-peers-targeted mesh-res) 0))
+         :p2p-peers-targeted p2p-sent
+         :error (when-not (or (:mesh-submitted? mesh-res) (pos? p2p-sent))
+                  (or (:error mesh-res) "broadcast-fanout-failed"))})
 
-    (:p2p-direct? env)
-    (let [peer-pk (hub-common/normalize-pubkey-hex (:p2p-peer env))
-          entry (get-in @node-atom [:p2p-channels peer-pk])
-          dc (:channel entry)]
-      (if (and dc (= (.-readyState dc) "open"))
-        (let [wire-bytes (core-mesh/encode-agent-envelope-wire env)
-              p2p-ok? (try
-                        (.send dc wire-bytes)
-                        true
-                        (catch :default err
-                          (swap! node-atom update-in [:light-state :diagnostics :p2p-send-failed] (fnil inc 0))
-                          (emit-browser-event! node-atom {:type "diagnose"
-                                                          :kind :p2p-send-failed
-                                                          :peer-id peer-pk
-                                                          :reason (str "p2p-direct-send-failed:" err)
-                                                          :timestamp-ms (.now js/Date)})
-                          false))]
-          (if p2p-ok?
-            (do
-              (apply-p2p-liveness-event! node-atom {:type :p2p-tx
-                                                    :peer-pk peer-pk
-                                                    :session-id (or (:p2p-session-id env) (:session-id entry))
-                                                    :generation (long (or (:generation entry) 1))
-                                                    :expects-ack? (browser/p2p-tx-expects-ack? env)
-                                                    :now-ms (.now js/Date)})
-              {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil})
-            (let [mesh-res (send-to-all-channels! node-atom env)]
-              (assoc mesh-res :p2p-direct? false :p2p-peers-targeted 0))))
-        (do
-          (when (:p2p-session-id env)
-            (set-p2p-channel-state node-atom (:p2p-session-id env) false {:error "no-direct-route"}))
-          (let [mesh-res (send-to-all-channels! node-atom env)]
-            (assoc mesh-res :p2p-direct? false :p2p-peers-targeted 0)))))
+      (:p2p-direct? env)
+      (let [peer-pk (hub-common/normalize-pubkey-hex (:p2p-peer env))
+            entry (get-in @node-atom [:p2p-channels peer-pk])
+            dc (:channel entry)]
+        (if (and dc (= (.-readyState dc) "open"))
+          (let [wire-bytes (core-mesh/encode-agent-envelope-wire env)
+                p2p-ok? (try (.send dc wire-bytes) true
+                             (catch :default err
+                               (record-p2p-send-failed! (str "p2p-direct-send-failed:" err) peer-pk)
+                               false))]
+            (if p2p-ok?
+              (do
+                (apply-p2p-liveness-event! node-atom {:type :p2p-tx :peer-pk peer-pk
+                                                      :session-id (or (:p2p-session-id env) (:session-id entry))
+                                                      :generation (long (or (:generation entry) 1))
+                                                      :expects-ack? (browser/p2p-tx-expects-ack? env)
+                                                      :now-ms (.now js/Date)})
+                {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil})
+              (mesh-fallback!)))
+          (do
+            (when (:p2p-session-id env)
+              (set-p2p-channel-state node-atom (:p2p-session-id env) false {:error "no-direct-route"}))
+            (mesh-fallback!))))
 
-    :else
-    (let [mesh-res (send-to-all-channels! node-atom env)]
-      (assoc mesh-res :p2p-direct? false :p2p-peers-targeted 0))))
+      :else (mesh-fallback!))))
 
 (defn- close-browser-p2p-peer!
   "Generation & session-id guarded browser P2P teardown (`Wave 12A` / Axiom M1 & L1).
@@ -3011,7 +2998,7 @@
          node @na
          privkey (:private-key (:keypair node))]
      (if-not privkey
-       (clj->js {:ok false :error "hardware-unlock-required"})
+       (simple-js-error "hardware-unlock-required")
        (let [cmd-res (hub-dispatch/handle-command (:light-state node)
                                                   {"cmd" "accept" "session_id" session-id}
                                                   privkey)
@@ -3075,7 +3062,7 @@
                                  actual-peer-pub)
          privkey (:private-key (:keypair node))]
      (if-not privkey
-       (clj->js {:ok false :error "hardware-unlock-required"})
+       (simple-js-error "hardware-unlock-required")
        (let [cmd-map (cond-> {"cmd" "send"
                               "peer" actual-peer-pub
                               "text" (str text)
@@ -3853,13 +3840,13 @@
   [cmd node-atom session-id opts]
   (let [na (or node-atom @active-node-atom)]
     (if-not na
-      (clj->js {:ok false :error "no-active-node"})
+      (simple-js-error "no-active-node")
       (let [node @na
             privkey (:private-key (:keypair node))
             opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
             candidates (or (:candidates opts-map) [])]
         (if-not privkey
-          (clj->js {:ok false :error "hardware-unlock-required"})
+          (simple-js-error "hardware-unlock-required")
           (let [cmd-res (hub-dispatch/handle-command (:light-state node)
                                                      (cond-> {"cmd" cmd
                                                               "session_id" (str session-id)}
@@ -3906,7 +3893,7 @@
   ([node-atom session-id connected? opts]
    (let [na (resolve-direct-node-atom node-atom)]
      (if-not na
-       (clj->js {:ok false :error "no-active-node"})
+       (simple-js-error "no-active-node")
        (let [node @na
              privkey (:private-key (:keypair node))
              opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
@@ -3961,7 +3948,7 @@
   ([node-atom text subnet-id]
    (let [na (or node-atom @active-node-atom)]
      (if-not na
-       (clj->js {:ok false :error "no-active-node"})
+       (simple-js-error "no-active-node")
        (let [node @na
              privkey (:private-key (:keypair node))
              eff-subnet (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
@@ -3972,7 +3959,7 @@
              pqc-fail (when privkey (reject-browser-broadcast-if-pqc-missing! na pqc-opts))]
          (cond
            (not privkey)
-           (clj->js {:ok false :error "hardware-unlock-required"})
+           (simple-js-error "hardware-unlock-required")
 
            pqc-fail
            (clj->js {:ok false
@@ -4081,6 +4068,10 @@
   (when (instance? js/Uint8Array buf)
     (try (.fill buf 0) (catch :default _ nil))))
 
+(defn- prf-error-js
+  [error-str diagnose]
+  (clj->js (cond-> {:ok false :error error-str} diagnose (assoc :diagnose diagnose))))
+
 (defn derive-prf-mldsa65-seat
   "Window 3 (Gate W3-0/W3-1): Touches the hardware key via WebAuthn PRF
    (`extensions.prf.eval.first = SHA-256('bitecho-mldsa65-prf-v1')`), strictly
@@ -4097,7 +4088,7 @@
          {:rp-id rp-id}
          (fn [err assertion]
            (if err
-             (resolve (clj->js {:ok false :error (or (:error err) "prf-assertion-failed")}))
+             (resolve (prf-error-js (or (:error err) "prf-assertion-failed") nil))
              (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
                (try
                  (if (:ok? derived)
@@ -4108,9 +4099,7 @@
                                       :alg "mldsa65"
                                       :recoverySource "webauthn-prf"
                                       :credentialId (when assertion (gobj/get assertion "id"))}))
-                   (resolve (clj->js {:ok false
-                                      :error (name (or (:error derived) :prf-output-missing))
-                                      :diagnose (:diagnose derived)})))
+                   (resolve (prf-error-js (name (or (:error derived) :prf-output-missing)) (:diagnose derived))))
                  (finally
                    (zeroize-u8! (:private-key derived)))))))))))))
 
@@ -4142,13 +4131,11 @@
           {:rp-id rp-id}
           (fn [err assertion]
             (if err
-              (resolve (clj->js {:ok false :error (or (:error err) "prf-assertion-failed")}))
+              (resolve (prf-error-js (or (:error err) "prf-assertion-failed") nil))
               (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
                 (try
                   (if-not (:ok? derived)
-                    (resolve (clj->js {:ok false
-                                       :error (name (or (:error derived) :prf-output-missing))
-                                       :diagnose (:diagnose derived)}))
+                    (resolve (prf-error-js (name (or (:error derived) :prf-output-missing)) (:diagnose derived)))
                     (let [payload-bytes (fressian/hex->bytes payload-hex)
                           pr-res (principal/sign-principal-proof
                                   {:signer-alg :mldsa65
@@ -4281,63 +4268,41 @@
                                             na
                                             (or (:error prf-derived) :prf-output-missing)
                                             "YubiKey did not return WebAuthn PRF output; ensure your YubiKey supports PRF (FIDO2/CTAP2 hmac-secret)."))
-                                          (if (= :raw-ed25519 (:signing-mode pre))
-                                            (let [bundle (kp/build-prf-mldsa65-rotation-bundle
-                                                          {:ed25519-pubkey-hex (:prev-principal-id pre)
-                                                           :ed25519-privkey-bytes ed-priv
-                                                           :prf-derived prf-derived
-                                                           :keystore-tier tier
-                                                           :yubikey-unlocked? yubikey-unlocked?
-                                                           :epoch (:epoch pre)})]
-                                              (if-not (:ok? bundle)
+                                          (let [make-bundle (fn [extra]
+                                                              (kp/build-prf-mldsa65-rotation-bundle
+                                                               (merge {:ed25519-pubkey-hex (:prev-principal-id pre)
+                                                                       :prf-derived prf-derived :keystore-tier tier
+                                                                       :yubikey-unlocked? yubikey-unlocked? :epoch (:epoch pre)}
+                                                                      extra)))
+                                                async-fail! (fn [s msg]
+                                                              (record-rotation-failure! na (or (when (map? s) (:error s)) :async-sign-failed) msg))
+                                                bad-sig? #(or (nil? %) (and (map? %) (false? (:ok? %))))]
+                                            (if (= :raw-ed25519 (:signing-mode pre))
+                                              (let [bundle (make-bundle {:ed25519-privkey-bytes ed-priv})]
                                                 (js/Promise.resolve
-                                                 (record-rotation-failure! na (:error bundle) (:message bundle)))
-                                                (let [rot-env (hub-dispatch/build-principal-rotate-envelope
-                                                               (:prev-principal-id pre)
-                                                               ed-priv
-                                                               subnet-id
-                                                               (:record bundle))]
-                                                  (js/Promise.resolve (finish-bundle! bundle rot-env)))))
-                                            ;; Async IAsyncKeyProvider path (non-extractable WebAuthn PRF WebCrypto key)
-                                            (let [rot-msg (principal/rotation-signing-bytes
-                                                           (:prev-principal-id pre)
-                                                           (:principal-id prf-derived)
-                                                           (:epoch pre))]
-                                              (-> (kp/sign-async provider rot-msg)
+                                                 (if-not (:ok? bundle)
+                                                   (record-rotation-failure! na (:error bundle) (:message bundle))
+                                                   (finish-bundle! bundle (hub-dispatch/build-principal-rotate-envelope
+                                                                           (:prev-principal-id pre) ed-priv subnet-id (:record bundle))))))
+                                              ;; Async IAsyncKeyProvider path (non-extractable WebAuthn PRF WebCrypto key)
+                                              (-> (kp/sign-async provider (principal/rotation-signing-bytes
+                                                                           (:prev-principal-id pre) (:principal-id prf-derived) (:epoch pre)))
                                                   (.then (fn [sig-or-err]
-                                                           (if (or (nil? sig-or-err)
-                                                                   (and (map? sig-or-err) (false? (:ok? sig-or-err))))
-                                                             (record-rotation-failure!
-                                                              na
-                                                              (or (when (map? sig-or-err) (:error sig-or-err)) :async-sign-failed)
-                                                              "Failed to sign rotation record with active async key provider.")
-                                                             (let [bundle (kp/build-prf-mldsa65-rotation-bundle
-                                                                           {:ed25519-pubkey-hex (:prev-principal-id pre)
-                                                                            :prev-sig-bytes sig-or-err
-                                                                            :prf-derived prf-derived
-                                                                            :keystore-tier tier
-                                                                            :yubikey-unlocked? yubikey-unlocked?
-                                                                            :epoch (:epoch pre)})]
+                                                           (if (bad-sig? sig-or-err)
+                                                             (async-fail! sig-or-err "Failed to sign rotation record with active async key provider.")
+                                                             (let [bundle (make-bundle {:prev-sig-bytes sig-or-err})]
                                                                (if-not (:ok? bundle)
                                                                  (record-rotation-failure! na (:error bundle) (:message bundle))
                                                                  (let [unsigned (hub-dispatch/build-principal-rotate-envelope
-                                                                                 (:prev-principal-id pre)
-                                                                                 :defer-crypto
-                                                                                 subnet-id
-                                                                                 (:record bundle))
+                                                                                 (:prev-principal-id pre) :defer-crypto subnet-id (:record bundle))
                                                                        env-sb (crypto/canonical-signing-bytes
                                                                                (get-in unsigned [:crypto-effect :signing-payload]))]
                                                                    (-> (kp/sign-async provider env-sb)
                                                                        (.then (fn [env-sig]
-                                                                                (if (or (nil? env-sig)
-                                                                                        (and (map? env-sig) (false? (:ok? env-sig))))
-                                                                                  (record-rotation-failure!
-                                                                                   na
-                                                                                   (or (when (map? env-sig) (:error env-sig)) :async-sign-failed)
-                                                                                   "Failed to sign :principal-rotate envelope with active async key provider.")
-                                                                                  (let [signed-env (assoc (get-in unsigned [:crypto-effect :envelope])
-                                                                                                          :signature (fressian/bytes->hex env-sig))]
-                                                                                    (finish-bundle! bundle signed-env))))))))))))))))))]
+                                                                                (if (bad-sig? env-sig)
+                                                                                  (async-fail! env-sig "Failed to sign :principal-rotate envelope with active async key provider.")
+                                                                                  (finish-bundle! bundle (assoc (get-in unsigned [:crypto-effect :envelope])
+                                                                                                                :signature (fressian/bytes->hex env-sig)))))))))))))))))))]
              (if (some? prf-assertion-opt)
                (process-assertion! prf-assertion-opt)
                (js/Promise.
@@ -4459,6 +4424,12 @@
     relay-url pubkey opts "/relay/v1/ack"
     #(relay/build-relay-ack-request relay-url %1 privkey up-to-seq %2))))
 
+(defn- next-wire-rpc-id!
+  [prefix]
+  (str prefix "-" (.now js/Date) "-"
+       (get-in (swap! browser-runtime-atom update-in [:pending-wire-rpcs :next-id] inc)
+               [:pending-wire-rpcs :next-id])))
+
 (defn fetch-relay-chain-state!
   "Queries 2f+1 signed chain-state snapshots respecting transport preference:
    1. When a WebRTC DataChannel is open and `:relay-only?` is not set, sends
@@ -4534,9 +4505,7 @@
                        :relay-only? relay-only?
                        :preferred-peer-id (browser/relay-url->peer-id clean)})]
         (if (= :wire (:transport decision))
-          (let [next-n (get-in (swap! browser-runtime-atom update-in [:pending-wire-rpcs :next-id] inc)
-                               [:pending-wire-rpcs :next-id])
-                req-id (str "cs-" (.now js/Date) "-" next-n)
+          (let [req-id (next-wire-rpc-id! "cs")
                 rpc-req (browser/build-chain-state-rpc-req req-id pk nonce)
                 http-fallback! (fn [cause]
                                  (do-http! (:diagnose
@@ -4602,9 +4571,7 @@
                        :target-peer-id target-peer
                        :relay-only? relay-only?})]
         (if (= :wire (:transport decision))
-          (let [next-n (get-in (swap! browser-runtime-atom update-in [:pending-wire-rpcs :next-id] inc)
-                               [:pending-wire-rpcs :next-id])
-                req-id (str "stz-" (.now js/Date) "-" next-n)
+          (let [req-id (next-wire-rpc-id! "stz")
                 rpc-req (browser/build-statusz-rpc-req req-id)]
             (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
                 (.then (fn [wres]
@@ -4637,26 +4604,17 @@
    timers, auto-sync, and relay polling WITHOUT clearing the unlocked identity or persisted
    light-state so the user can cleanly toggle Disconnect Node <-> Connect Node (Wave 13A)."
   [& [node-atom]]
-  (let [na (or node-atom @active-node-atom)]
-    (when (and na @na)
-      (swap! na (fn [curr]
-                  (-> curr
-                      (assoc :user-disconnected? true
-                             :relay-fallback-active? false)
-                      (assoc-in [:conn :phase] :closed)
-                      (update-in [:light-state :sessions] browser/disconnect-sessions-p2p)
-                      (update :sessions browser/disconnect-sessions-p2p)))))
+  (let [na (or node-atom @active-node-atom)
+        mark-disconnected! #(when (and na @na)
+                              (swap! na (fn [curr]
+                                          (-> (merge curr %)
+                                              (assoc :user-disconnected? true :relay-fallback-active? false)
+                                              (assoc-in [:conn :phase] :closed)
+                                              (update-in [:light-state :sessions] browser/disconnect-sessions-p2p)
+                                              (update :sessions browser/disconnect-sessions-p2p)))))]
+    (mark-disconnected! nil)
     (teardown-all-mesh-and-p2p! na "user-disconnect")
-    (when (and na @na)
-      (swap! na (fn [curr]
-                  (-> curr
-                      (assoc :active-channels {}
-                             :user-disconnected? true
-                             :relay-poll-timer nil
-                             :relay-fallback-active? false)
-                      (assoc-in [:conn :phase] :closed)
-                      (update-in [:light-state :sessions] browser/disconnect-sessions-p2p)
-                      (update :sessions browser/disconnect-sessions-p2p))))
+    (when (mark-disconnected! {:active-channels {} :relay-poll-timer nil})
       (notify-ui-listeners!)
       #js {:ok true :disconnected true})))
 
@@ -4850,6 +4808,37 @@
        (persist-node-state! @node-atom)
        (notify-ui-listeners!)))))
 
+(declare execute-http-post-directory! fetch-remote-directory-fallback! fetch-remote-artifact-fallback!)
+
+(defn- dispatch-cli-http-effects!
+  [node-atom exec-res resp cmd-map verb resolve {:keys [local-only? check-conflicting? record-ptr?]}]
+  (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
+    (cond
+      dir-eff
+      (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve)
+
+      (and (= "directory-lookup" (:cmd exec-res))
+           (not (true? (get resp "ok")))
+           (exists? js/fetch)
+           (not local-only?))
+      (fetch-remote-directory-fallback! node-atom cmd-map resp resolve)
+
+      (and (= "artifact-get" verb)
+           (not (true? (get resp "ok")))
+           (or (not check-conflicting?) (not= "conflicting-artifact-targets" (get resp "error")))
+           (exists? js/fetch)
+           (not (get cmd-map "local_only")))
+      (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
+
+      :else
+      (do
+        (when (and record-ptr?
+                   (= "artifact-get" verb)
+                   (true? (get resp "ok"))
+                   (true? (get resp "signature_verified")))
+          (record-verified-app-pointer! (get resp "authority") (get resp "path") (get resp "cid")))
+        (resolve (clj->js resp))))))
+
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
    Returns a Promise resolving to the JSON response map (Priority 4)."
@@ -4903,37 +4892,12 @@
                                  (:response exec-res)
                                  (detect-browser-keystore-tier node-snap))]
                        (commit-exec-cli-state! node-atom exec-res hydrated-from-cache?)
-                       (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
-                         (cond
-                           dir-eff
-                           (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve)
-
-                           (and (= "directory-lookup" (:cmd exec-res))
-                                (not (true? (get resp "ok")))
-                                (exists? js/fetch)
-                                (not (or (get cmd-map "local_only")
-                                         (get cmd-map "local-only")
-                                         (:local-only (:opts parsed-cli))
-                                         (get-in parsed-cli [:opts "local-only"])
-                                         (get-in parsed-cli [:opts "local_only"]))))
-                           (fetch-remote-directory-fallback! node-atom cmd-map resp resolve)
-
-                           (and (= "artifact-get" eff-verb)
-                                (not (true? (get resp "ok")))
-                                (not= "conflicting-artifact-targets" (get resp "error"))
-                                (exists? js/fetch)
-                                (not (get cmd-map "local_only")))
-                           (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
-
-                           :else
-                           (do
-                             (when (and (= "artifact-get" eff-verb)
-                                        (true? (get resp "ok"))
-                                        (true? (get resp "signature_verified")))
-                               (record-verified-app-pointer! (get resp "authority")
-                                                             (get resp "path")
-                                                             (get resp "cid")))
-                             (resolve (clj->js resp)))))))
+                       (dispatch-cli-http-effects!
+                        node-atom exec-res resp cmd-map eff-verb resolve
+                        {:local-only? (or (get cmd-map "local_only") (get cmd-map "local-only")
+                                          (:local-only (:opts parsed-cli)) (get-in parsed-cli [:opts "local-only"])
+                                          (get-in parsed-cli [:opts "local_only"]))
+                         :check-conflicting? true :record-ptr? true})))
                    dispatch-after-sci!
                    (fn []
                      ;; BIP-025 F7: Read-through hydration from IDB "bitecho-blob-cache" on storage-get / artifact-get hot miss.
@@ -4962,12 +4926,12 @@
   [cmd-map]
   (let [na @active-node-atom]
     (if-not (and na @na)
-      (clj->js {:ok false :error "no-active-node"})
+      (simple-js-error "no-active-node")
       (let [node @na
             privkey (or (get-in node [:keypair :private-key])
                         (when @anchor-state-atom (:privkey-bytes @anchor-state-atom)))]
         (if-not privkey
-          (clj->js {:ok false :error "hardware-unlock-required"})
+          (simple-js-error "hardware-unlock-required")
           (let [cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
                 new-st (:state cmd-res)
                 out-envs (:net-envelopes cmd-res)
@@ -5051,7 +5015,7 @@
   ([bip-id subnet-id]
    (let [na @active-node-atom]
      (if-not (and na @na)
-       (clj->js {:ok false :error "no-active-node"})
+       (simple-js-error "no-active-node")
        (let [node @na
              privkey (get-in node [:keypair :private-key])
              cmd-res (hub-dispatch/handle-command
@@ -5416,29 +5380,27 @@
   []
   (exec-command #js {"cmd" "rpc-policy"}))
 
+(defn- build-peer-rpc-cmd-map
+  [base-map m]
+  (let [sid (or (:sessionId m) (:session_id m))
+        rid (or (:reqId m) (:req_id m))]
+    (cond-> (assoc base-map "now_ms" (.now js/Date))
+      sid (assoc "session_id" sid) (:peer m) (assoc "peer" (:peer m)) rid (assoc "req_id" rid))))
+
 (defn send-peer-rpc
   "Sends an authenticated E2EE BIP-053 `:peer-rpc-req` over an open session."
   [opts]
   (let [m (js->clj opts :keywordize-keys true)]
-    (exec-command (clj->js (cond-> {"cmd" "rpc"
-                                    "now_ms" (.now js/Date)}
-                             (or (:sessionId m) (:session_id m)) (assoc "session_id" (or (:sessionId m) (:session_id m)))
-                             (:peer m) (assoc "peer" (:peer m))
+    (exec-command (clj->js (cond-> (build-peer-rpc-cmd-map {"cmd" "rpc"} m)
                              (:op m) (assoc "op" (name (:op m)))
                              (:expr m) (assoc "expr" (:expr m))
-                             (some? (:payload m)) (assoc "payload" (:payload m))
-                             (or (:reqId m) (:req_id m)) (assoc "req_id" (or (:reqId m) (:req_id m))))))))
+                             (some? (:payload m)) (assoc "payload" (:payload m)))))))
 
 (defn eval-peer-repl
   "Sends an authenticated E2EE BIP-053 `:sci-eval` request over an open session."
   [opts]
   (let [m (js->clj opts :keywordize-keys true)]
-    (exec-command (clj->js (cond-> {"cmd" "repl"
-                                    "expr" (str (or (:expr m) ""))
-                                    "now_ms" (.now js/Date)}
-                             (or (:sessionId m) (:session_id m)) (assoc "session_id" (or (:sessionId m) (:session_id m)))
-                             (:peer m) (assoc "peer" (:peer m))
-                             (or (:reqId m) (:req_id m)) (assoc "req_id" (or (:reqId m) (:req_id m))))))))
+    (exec-command (clj->js (build-peer-rpc-cmd-map {"cmd" "repl" "expr" (str (or (:expr m) ""))} m)))))
 
 (defn handle-peer-rpc-sci-request!
   "Lazy-loads `/app/bitecho-sci.js` under CSP+SRI ONLY when an authorized browser `:sci-eval`
@@ -5655,27 +5617,10 @@
                               (:response exec-res)
                               (detect-browser-keystore-tier node-snap))]
                     (commit-exec-cli-state! node-atom exec-res)
-                    (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
-                      (cond
-                        dir-eff
-                        (execute-http-post-directory! node-atom dir-eff exec-res params-clj resolve)
-
-                        (and (= "directory-lookup" (:cmd exec-res))
-                             (not (true? (get resp "ok")))
-                             (exists? js/fetch)
-                             (not (or (get params-clj "local_only")
-                                      (get params-clj "local-only")
-                                      (get params-clj "localOnly"))))
-                        (fetch-remote-directory-fallback! node-atom params-clj resp resolve)
-
-                        (and (= "artifact-get" norm-verb)
-                             (not (true? (get resp "ok")))
-                             (exists? js/fetch)
-                             (not (get params-clj "local_only")))
-                        (fetch-remote-artifact-fallback! node-atom params-clj resp resolve)
-
-                        :else
-                        (resolve (clj->js resp))))))]
+                    (dispatch-cli-http-effects!
+                     node-atom exec-res resp params-clj norm-verb resolve
+                     {:local-only? (or (get params-clj "local_only") (get params-clj "local-only")
+                                       (get params-clj "localOnly"))})))]
             (if (and (puzzle-ops/command-requires-sci? norm-verb params-clj)
                      (not (puzzle-ops/sci-loaded?)))
               (-> (ensure-sci-loaded!)
@@ -5924,6 +5869,10 @@
      :p2p-ok? p2p-ok?
      :peers-targeted (+ mesh-peers p2p-peers)}))
 
+(defn- normalize-js-arg1
+  [arg1]
+  (if (and (some? arg1) (= "object" (js* "typeof ~{}" arg1)) (not (map? arg1))) (js-params->clj-map arg1) arg1))
+
 (defn send-message-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe sealed message sender accepting either
    `(sessionId, text)` positional or `({sessionId, text})` object.
@@ -5933,10 +5882,7 @@
   ([arg1 arg2 opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)
-         norm-arg1 (if (and (some? arg1) (= "object" (js* "typeof ~{}" arg1)) (not (map? arg1)))
-                     (js-params->clj-map arg1)
-                     arg1)
-         parsed (browser-cli/normalize-send-message-args norm-arg1 arg2)]
+         parsed (browser-cli/normalize-send-message-args (normalize-js-arg1 arg1) arg2)]
      (cond
        (not (:ok? parsed))
        (send-error-promise "sessionId" nil (name (:error parsed)))
@@ -6053,10 +5999,7 @@
   ([arg1 arg2 opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)
-         norm-arg1 (if (and (some? arg1) (= "object" (js* "typeof ~{}" arg1)) (not (map? arg1)))
-                     (js-params->clj-map arg1)
-                     arg1)
-         parsed (browser-cli/normalize-send-broadcast-args norm-arg1 arg2)]
+         parsed (browser-cli/normalize-send-broadcast-args (normalize-js-arg1 arg1) arg2)]
      (cond
        (not (:ok? parsed))
        (send-error-promise "subnetId" nil (name (:error parsed)))
@@ -7584,6 +7527,11 @@
                   (.then resolve)
                   (.catch reject))))))))))
 
+(defn- resolve-backup-endpoint
+  [opts node]
+  {:sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
+   :relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))})
+
 (defn- browser-backup-put-v1
   [& [opts-js]]
   (let [na @active-node-atom
@@ -7594,8 +7542,7 @@
             provider (active-browser-key-provider node)
             st (or (:light-state node) {})
             next-seq (inc (long (or (:backup-seq st) 0)))
-            sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
-            relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))
+            {:keys [sub-id relay-base]} (resolve-backup-endpoint opts node)
             prep (backup/prepare-encrypted-backup-unsigned {:key-provider provider
                                                             :state st
                                                             :subnet-id sub-id
@@ -7613,11 +7560,11 @@
                 rpc-sk (:sk auth-ctx)
                 can-rpc? (and (string? own-pk)
                               (not (str/blank? own-pk))
-                              (some? rpc-sk))]
+                              (some? rpc-sk))
+                fail-fetch-unavail! #(do (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :error "fetch-unavailable"})
+                                         (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob"})))))]
             (if-not (or can-rpc? (fn? fetch-fn))
-              (do
-                (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :error "fetch-unavailable"})
-                (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob"})))))
+              (fail-fetch-unavail!)
               (-> (js/Promise.resolve (kp/sign-async provider (:pointer-signing-bytes prep)))
                   (.then (fn [ptr-sig]
                            (let [packed (backup/finalize-encrypted-backup-pointer prep ptr-sig)]
@@ -7642,9 +7589,7 @@
                                        (record-browser-backup-diag! na :backup-put-legacy-http-fallback
                                                                     {:reason fallback-reason})
                                        (if-not (fn? fetch-fn)
-                                         (do
-                                           (record-browser-backup-diag! na :backup-publish-failed {:stage :blob :error "fetch-unavailable"})
-                                           (js/Promise.resolve (clj->js (errors/canonical-error->wire (errors/canonical-error :storage-publish-failed {:stage "blob"})))))
+                                         (fail-fetch-unavail!)
                                          (let [blob-url (str relay-base "/artifact/v1/blob")
                                                ptr-url (str relay-base "/artifact/v1/pointer")
                                                blob-ts (.now js/Date)
@@ -7773,8 +7718,7 @@
               (let [fetch-fn (gobj/get js/globalThis "fetch")
                     slot (or (:slot opts) backup/default-backup-slot)
                     path (backup/backup-pointer-path own-pk slot)
-                    sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
-                    relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))
+                    {:keys [sub-id relay-base]} (resolve-backup-endpoint opts node)
                     list-url (str relay-base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub-id))
                                   "&prefix=" (js/encodeURIComponent path))]
                 (if-not (fn? fetch-fn)
