@@ -510,11 +510,19 @@
                 new-abuse-strikes (+ (:abuse-strikes lanes) weight)
                 cur-dtls-strikes (:dtls-unauth-strikes lanes)
                 new-strikes (+ new-abuse-strikes cur-dtls-strikes)
+                drop-thresh (long (:drop-threshold policy 6))
                 ban-thresh (long (:ban-threshold policy 10))
+                auth-probe-admitted? (boolean
+                                      (and (true? (:ignore-dtls-unauth-drop-on-clean-probe? req-event))
+                                           (nil? violation)
+                                           (< new-abuse-strikes drop-thresh)
+                                           (< new-strikes ban-thresh)
+                                           (>= new-strikes drop-thresh)))
+                effective-strikes (if auth-probe-admitted? new-abuse-strikes new-strikes)
                 action (cond
-                         (>= new-strikes ban-thresh) :ban
-                         (>= new-strikes (long (:drop-threshold policy 6))) :drop
-                         (>= new-strikes (long (:throttle-threshold policy 3))) :throttle
+                         (>= effective-strikes ban-thresh) :ban
+                         (>= effective-strikes drop-thresh) :drop
+                         (>= effective-strikes (long (:throttle-threshold policy 3))) :throttle
                          :else :allow)
                 ban-dur (long (:ban-duration-ms policy 300000))
                 new-abuse-ban (if (and (= action :ban) (>= new-abuse-strikes ban-thresh))
@@ -554,22 +562,33 @@
                                  :throttle :throttled
                                  :drop :dropped
                                  :ban :banned)
-                    decision {:action action
-                              :exempt? false
-                              :traffic-class effective-class
-                              :source-hash source-hash
-                              :strikes new-strikes
-                              :violation violation
-                              :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
+                    decision (cond-> {:action action
+                                      :exempt? false
+                                      :traffic-class effective-class
+                                      :source-hash source-hash
+                                      :strikes new-strikes
+                                      :violation violation
+                                      :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
+                               auth-probe-admitted? (assoc :auth-probe-admitted? true))
                     st1 (-> st-put
                             (update-in [:counters counter-kw] (fnil inc 0))
                             (cond-> violation
                               (update-in [:counters :strikes-by-class violation] (fnil inc 0)))
+                            (cond-> auth-probe-admitted?
+                              (bump-defense-diag :dtls-auth-probe-admitted))
                             (cond-> (not= action :allow)
                               (bump-defense-diag (keyword (str "defense-" (name action))))))
                     [st2 obs-eff] (if (not= action :allow)
                                     (maybe-emit-obs-effect st1 now-ms policy source-hash action decision route)
                                     [st1 nil])
+                    probe-diag (when auth-probe-admitted?
+                                 {:effect :diagnose
+                                  :type :diagnose
+                                  :reason :dtls-auth-probe-admitted
+                                  :traffic-class effective-class
+                                  :source-hash source-hash
+                                  :dtls-unauth-strikes cur-dtls-strikes
+                                  :abuse-strikes new-abuse-strikes})
                     diag (when (not= action :allow)
                            {:effect :diagnose
                             :type :diagnose
@@ -580,6 +599,7 @@
                             :violation violation})
                     effs (cond-> []
                            evict-diag (conj evict-diag)
+                           probe-diag (conj probe-diag)
                            diag (conj diag)
                            obs-eff (conj obs-eff))]
                 [st2 decision effs]))))))))
@@ -1223,8 +1243,11 @@
   "Pure BIP-030 F3 pre-decode/pre-crypto DTLS/UDP/TCP agent frame admission gate (Rules 2, 4, 5).
    1. Enforces raw frame-size cap (`raw-bytes-len > max-frame-bytes`) BEFORE Fressian decode & Ed25519 verify.
    2. Enforces outer transport-IP rate/ban check (`:zero-burn-relay-authenticated` vs `:zero-burn-relay-unanchored`).
+   3. Wave 18A (`BUG-DTLS-DROP-ZOMBIE-DEADLOCK-AND-BROWSER-RPC-STALL`): when `:first-frame-auth-probe?` is true
+      on an unauthenticated connection, admits a clean, non-banned, within-cap, zero-abuse-drop first frame so
+      legitimate peers behind shared NAT can verify their signature and recover instead of deadlocking in `[drop, ban)`.
    Returns `[new-defense-state decision effects]`."
-  [defense-state {:keys [transport-ip raw-bytes-len authenticated? route now-ms]}]
+  [defense-state {:keys [transport-ip raw-bytes-len authenticated? first-frame-auth-probe? route now-ms]}]
   (let [policy (:policy defense-state default-defense-policy)
         ip (extract-transport-ip transport-ip)
         now (long (or now-ms 0))
@@ -1257,6 +1280,8 @@
                                                {:source-id ip
                                                 :traffic-class effective-class
                                                 :authenticated? auth?
+                                                :ignore-dtls-unauth-drop-on-clean-probe? (and (not auth?)
+                                                                                              (true? first-frame-auth-probe?))
                                                 :byte-len raw-len
                                                 :route eff-route
                                                 :now-ms now})
@@ -1272,6 +1297,36 @@
                            :source-hash (:source-hash dec1)})
                     (vec effs1))]
         [st1 dec1 effs']))))
+
+(defn dtls-frame-decision->shell-action
+  "Pure Wave 18A (`BUG-DTLS-DROP-ZOMBIE-DEADLOCK-AND-BROWSER-RPC-STALL`, Rules 2 & 5)
+   shell action resolver for DTLS frame defense decisions.
+   - `:ban` always closes the agent connection (`:close? true`).
+   - Unauthenticated `:drop` ALSO closes immediately (`:close? true`) with a counted Rule 5
+     `:diagnose` effect (`:dtls-unauth-drop-closed` or `:dtls-unauth-invalid-drop-closed`)
+     so dropped unauthenticated connections NEVER linger as silent zombies causing
+     `wire-rpc-timeout` stalls and `reap-idle-anon-agent-conns!` strike spirals.
+   - Authenticated transient `:drop` and `:allow`/`:throttle` keep the connection open."
+  [decision {:keys [authenticated? invalid-frame?]}]
+  (let [act (:action decision)
+        auth? (boolean authenticated?)
+        sh (:source-hash decision)]
+    (cond
+      (= act :ban)
+      {:close? true :effects []}
+
+      (and (= act :drop) (not auth?))
+      {:close? true
+       :effects [{:effect :diagnose
+                  :type :diagnose
+                  :reason (if invalid-frame?
+                            :dtls-unauth-invalid-drop-closed
+                            :dtls-unauth-drop-closed)
+                  :action act
+                  :source-hash sh}]}
+
+      :else
+      {:close? false :effects []})))
 
 (defn record-dtls-invalid-frame
   "Pure BIP-030 F3 strike recorder for malformed/unauthenticated DTLS/UDP/TCP agent frames.

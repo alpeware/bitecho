@@ -16,6 +16,7 @@
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
@@ -3906,7 +3907,7 @@
                                                    edge-pk edge-priv
                                                    nil
                                                    {:envelope-v2-emit? (true? (:envelope-v2-emit? config))})]
-                                      (light-node/send-all-envelopes! (:send-fn c) [(fressian/encode-wire reg-env)]))
+                                      (light-node/send-all-envelopes! (:send-fn c) [(core-mesh/encode-agent-envelope-wire reg-env)]))
                                     (catch Exception _ nil))
                                   c))
                               (catch Exception _ nil))))
@@ -3983,7 +3984,7 @@
                                                                                     edge-pk edge-priv
                                                                                     nil
                                                                                     {:envelope-v2-emit? (true? (:envelope-v2-emit? config))})]
-                                                                     (fressian/encode-wire rewrapped))
+                                                                     (core-mesh/encode-agent-envelope-wire rewrapped))
                                                                    (:wire-bytes eff))
                                                  active-conn (when (and (:peer-identity subnet-runtime) val-bootstrap)
                                                                (or (when-let [c @bridge-conn-atom]

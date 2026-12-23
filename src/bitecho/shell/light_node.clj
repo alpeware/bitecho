@@ -213,7 +213,8 @@
               (if (<= remaining 0)
                 {:ok? false :reason :mesh-total-timeout}
                 (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
-                      wire (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex priv-bs nil (select-keys eff [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))
+                      wire (core-mesh/encode-agent-envelope-wire
+                            (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex priv-bs nil (select-keys eff [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch])))
                       sent-ok? (try (send-fn wire) true (catch Exception _ false))]
                   (if-not sent-ok?
                     {:ok? false :reason :mesh-send-failed}
@@ -2558,8 +2559,7 @@
          wire-hex (cond
                     (string? envelope) envelope
                     (bytes? envelope) (basalt/bytes->hex envelope)
-                    (map? envelope) (try (basalt/bytes->hex (fressian/encode-canonical envelope))
-                                         (catch Exception _ (basalt/bytes->hex (fressian/encode-wire envelope))))
+                    (map? envelope) (basalt/bytes->hex (core-mesh/encode-agent-envelope-wire envelope))
                     :else (str envelope))
          payload (json/write-str {"envelope_hex" wire-hex})
          req (-> (HttpRequest/newBuilder)
@@ -3671,7 +3671,7 @@
                         on-close-fired? (atom false)
                         peer-send! (fn [env]
                                      (if-let [cid @channel-id]
-                                       (if-let [payload (try (if (bytes? env) env (fressian/encode-wire env)) (catch Throwable _ nil))]
+                                       (if-let [payload (try (if (bytes? env) env (core-mesh/encode-agent-envelope-wire env)) (catch Throwable _ nil))]
                                          (try (api/send! client-node payload cid) true (catch Throwable _ false))
                                          false)
                                        false))

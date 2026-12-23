@@ -6074,7 +6074,8 @@
           :else
           (let [conn-key (make-io-cell [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq (fnil inc 0)))])
                 init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns @agent-conns) {}))))))
-                node-gen (make-io-cell init-gen)]
+                node-gen (make-io-cell init-gen)
+                first-frame-seen? (make-io-cell false)]
             (when-let [sh (:source-hash conn-dec)]
               (swap! runtime-metrics-atom assoc-in [:anon-source-hashes @conn-key] sh))
             (try (api/set-max-message-size! agent-node) (catch :default _ nil))
@@ -6118,6 +6119,8 @@
                                           (string? payload) (.-length payload)
                                           :else 0))
                           auth? (not (core-mesh/anon-conn-key? @conn-key))
+                          first-unauth-frame? (and (not auth?) (not @first-frame-seen?))
+                          _ (reset! first-frame-seen? true)
                           frame-def-box (volatile! nil)
                           _ (swap! runtime-metrics-atom update :defense-state
                                    (fn [dst]
@@ -6125,6 +6128,7 @@
                                                             dst {:transport-ip remote-ip
                                                                  :raw-bytes-len raw-len
                                                                  :authenticated? auth?
+                                                                 :first-frame-auth-probe? first-unauth-frame?
                                                                  :route "/dtls/agent-frame"
                                                                  :now-ms (.now js/Date)})]
                                        (vreset! frame-def-box [dec effs])
@@ -6133,8 +6137,12 @@
                           _ (doseq [eff frame-effs]
                               (log-diagnostic! eff))]
                       (if (contains? #{:drop :ban} (:action frame-dec))
-                        (when (= :ban (:action frame-dec))
-                          (try (api/close! agent-node) (catch :default _ nil)))
+                        (let [{:keys [close? effects]} (defense/dtls-frame-decision->shell-action
+                                                        frame-dec {:authenticated? auth? :invalid-frame? false})]
+                          (doseq [eff effects]
+                            (log-diagnostic! eff))
+                          (when close?
+                            (try (api/close! agent-node) (catch :default _ nil))))
                         (let [cfg (:config ctx)
                               unwrap-opts (cond-> {:envelope-v2-read? (if (contains? cfg :envelope-v2-read?)
                                                                         (boolean (:envelope-v2-read? cfg))
@@ -6153,10 +6161,12 @@
                                                                      :now-ms (.now js/Date)})]
                                            (vreset! inv-box [dec effs])
                                            dst')))
-                                (let [[inv-dec inv-effs] @inv-box]
-                                  (doseq [eff inv-effs]
+                                (let [[inv-dec inv-effs] @inv-box
+                                      {:keys [close? effects]} (defense/dtls-frame-decision->shell-action
+                                                                inv-dec {:authenticated? auth? :invalid-frame? true})]
+                                  (doseq [eff (concat inv-effs effects)]
                                     (log-diagnostic! eff))
-                                  (when (= :ban (:action inv-dec))
+                                  (when close?
                                     (try (api/close! agent-node) (catch :default _ nil)))))
                               (when agent-conns
                                 (apply-mesh-conn-event! agent-conns @conn-key
@@ -6740,8 +6750,8 @@
                                           :subnet-id "bitecho.org/infra"
                                           :path (:path pub)}
                                          p-voucher)
-                                  b-wire (u8->buf (fressian/encode-wire (core-mesh/wrap-agent-event b-req auth-pub auth-priv)))
-                                  p-wire (u8->buf (fressian/encode-wire (core-mesh/wrap-agent-event p-req auth-pub auth-priv)))]
+                                  b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event b-req auth-pub auth-priv)))
+                                  p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event p-req auth-pub auth-priv)))]
                               (post-https-artifact!
                                h "/relay/v1/send" "application/octet-stream" b-wire nil
                                (fn [ok1 _]
