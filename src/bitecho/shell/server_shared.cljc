@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.observability.core :as obs]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.storage.app-release :as app-release]
             #?(:clj [clojure.data.json :as json])
@@ -792,3 +793,224 @@
     (cond-> {:type :artifact-blob-chunk-res :ok? false :error (or (:error disk-res) :not-found) :cid req-cid}
       (:total-bytes disk-res) (assoc :total-bytes (:total-bytes disk-res))
       req-id (assoc :req-id req-id))))
+
+;; =============================================================================
+;; Wave 26A: Pure Telemetry & /artifact/v1/* Shared Helpers
+;; =============================================================================
+
+(defn compute-counter-rate-deltas
+  "Computes non-negative counter deltas between `prev-rates` (or `nil`) and `cur-rates`."
+  [prev-rates cur-rates]
+  (let [next-rates (into {} (map (fn [[k v]] [k (long (or v 0))])) cur-rates)
+        deltas (into {} (map (fn [[k v]]
+                               [k (if prev-rates
+                                    (max 0 (- v (long (or (get prev-rates k) 0))))
+                                    0)]))
+                     next-rates)]
+    {:deltas deltas :next-rates next-rates}))
+
+(defn next-monotonic-telemetry-seq
+  "Computes next strictly monotonic telemetry pointer sequence above `prev-seq`, `prev-on-chain`, and epoch seconds."
+  ([prev-seq now-ms] (next-monotonic-telemetry-seq prev-seq now-ms 0))
+  ([prev-seq now-ms prev-on-chain]
+   (max (inc (long (or prev-seq 0)))
+        (inc (long (or prev-on-chain 0)))
+        (quot (long (or now-ms 0)) 1000))))
+
+(defn build-node-telemetry-runtime-summary
+  "Builds canonical runtime-summary telemetry map from sampled memory, event-loop lag, and snapshot metrics."
+  [{:keys [rss-bytes heap-used-bytes heap-total-bytes heap-slope-bytes-per-min
+           v8-heap-headroom-pct lag-samples rtm runtime]}]
+  {:rss-bytes rss-bytes
+   :heap-used-bytes heap-used-bytes
+   :heap-total-bytes heap-total-bytes
+   :heap-slope-bytes-per-min (Math/round (double (or heap-slope-bytes-per-min 0.0)))
+   :v8-heap-headroom-pct v8-heap-headroom-pct
+   :event-loop-lag-p99-ms (obs/p99-ms lag-samples)
+   :event-loop-lag-max-ms (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
+   :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
+   :snapshot-encode-cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
+   :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
+   :runtime (or runtime "nodejs")})
+
+(defn record-telemetry-stall-step
+  "Pure `[next-ledger transition?]` step recording a stall sample and detecting stall active-state transitions."
+  [ledger {:keys [node-id now-ms head-epoch finalized-epoch max-frozen-ms]}]
+  (let [prev-active? (some? (:active-stall-started-ms ledger))
+        next-ledger (obs/record-stall-sample
+                     ledger
+                     {:node-id node-id
+                      :now-ms now-ms
+                      :head-epoch head-epoch
+                      :finalized-epoch finalized-epoch
+                      :max-frozen-ms (or max-frozen-ms obs/default-max-frozen-ms)})]
+    [next-ledger (not= prev-active? (some? (:active-stall-started-ms next-ledger)))]))
+
+(defn prepare-node-telemetry-publication
+  "Builds canonical privacy-preserving node telemetry publication via `obs/prepare-telemetry-publication`."
+  [{:keys [node-id version bundle-sha256 started-ms now-ms ledger head-epoch finalized-epoch
+           runtime-summary service-counters defense-counters]}]
+  (obs/prepare-telemetry-publication
+   {:node-id node-id
+    :version version
+    :bundle-sha256 bundle-sha256
+    :uptime-ms (max 0 (- (long now-ms) (long started-ms)))
+    :restart-count (:restart-count ledger)
+    :restart-causes (:restart-causes ledger)
+    :downtime-events (obs/effective-downtime-events ledger now-ms)
+    :daily-rollups (:daily-rollups ledger)
+    :head-epoch head-epoch
+    :finalized-epoch finalized-epoch
+    :runtime-summary runtime-summary
+    :service-counters service-counters
+    :defense-counters defense-counters}))
+
+(defn evaluate-artifact-blob-pre-enforcement
+  "Evaluates pre-body enforcement and peer-pressure deferral for `POST /artifact/v1/blob`."
+  [{:keys [method path metering-mode replicated? peer-auth-hdr]}]
+  (let [defer? (boolean (and replicated? (not (str/blank? (str peer-auth-hdr)))))
+        gate (if (and (= :enforce metering-mode) defer?)
+               {:admitted? true :mode :enforce}
+               (core-infra/evaluate-http-artifact-enforcement
+                {:method method
+                 :path path
+                 :metering-mode metering-mode
+                 :replicated? (boolean replicated?)
+                 :peer-auth-verified? false}))]
+    {:gate gate :defer-peer-pressure? defer?}))
+
+(defn classify-blob-put-error-status
+  "Maps `/artifact/v1/blob` write rejection keywords to canonical HTTP status codes."
+  ([err-kw] (classify-blob-put-error-status err-kw nil))
+  ([err-kw {:keys [default-status]}]
+   (cond
+     (= :payload-too-large err-kw) 413
+     (= :self-path-owner-blob-rate-limited err-kw) 429
+     (= :chunk-store-quota-exceeded err-kw) 507
+     (contains? #{:not-in-allowlist :unauthorized-pointer-authority
+                  :invalid-or-missing-dac :mtls-admission-denied
+                  :insufficient-stake :invalid-blob-cid}
+                err-kw) 403
+     :else (or default-status 503))))
+
+(defn evaluate-artifact-blob-post-auth
+  "Evaluates peer HMAC replication auth or signed HTTP blob auth for `POST /artifact/v1/blob`."
+  [{:keys [replicated? expected-hmac got-hmac pubkey default-sender sig-hex ts-str epoch-str cid now-ms server-epoch]}]
+  (if replicated?
+    (if (core-infra/verify-peer-artifact-hmac expected-hmac got-hmac)
+      {:ok? true :sender (or pubkey default-sender)}
+      {:ok? false
+       :error :invalid-peer-artifact-auth
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :http-blob-auth-failed
+                  :error :invalid-peer-artifact-auth}})
+    (core-infra/verify-http-blob-auth
+     {:pubkey pubkey :sig-hex sig-hex :ts-str ts-str :epoch-str epoch-str
+      :cid cid :now-ms now-ms :server-epoch server-epoch})))
+
+(defn build-artifact-gate-rejection
+  "Builds canonical `{:status :headers :body :diagnose}` response descriptors for artifact gate rejections."
+  [kind gate]
+  (case kind
+    :enforcement
+    {:status (:status gate)
+     :headers {}
+     :body {"ok" false "error" (name (:error gate)) "mode" (name (:mode gate))}
+     :diagnose (:diagnose gate)}
+    :pressure
+    {:status (:status gate)
+     :headers {"Retry-After" (str (:retry-after-sec gate))}
+     :body {"ok" false "error" (:error gate) "retry_after_ms" (:retry-after-ms gate)}
+     :diagnose (:diagnose gate)}))
+
+(defn build-pointer-get-response
+  "Builds canonical `GET/HEAD /artifact/v1/pointer` response descriptor for found or missing pointers."
+  [{:keys [ptr subnet path]}]
+  (if-not ptr
+    {:status 404
+     :body-json {"ok" false "error" "pointer-not-found" "subnet" subnet "path" path}}
+    {:status 200
+     :headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
+                       "Cache-Control" "no-store"}
+                (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
+     :body-edn (pr-str {:ok true
+                        :subnet (:pointer/subnet ptr)
+                        :path (:pointer/path ptr)
+                        :cid (:pointer/target ptr)
+                        :seq (:pointer/seq ptr)
+                        :authority (:pointer/authority ptr)
+                        :pointer ptr})}))
+
+(defn build-pointer-publish-response
+  "Builds canonical `POST /artifact/v1/pointer` response descriptor handling accepted, idempotent, and rejected outcomes."
+  [{:keys [ptr sub-res inst fallback-error]}]
+  (let [accepted? (boolean (:applied? sub-res))
+        sid (:subnet-id inst)
+        existing (when inst
+                   (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                       (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])
+                       (get-in inst [:pointers [(str sid) (:pointer/path ptr)]])
+                       (get-in inst [:pointers (:pointer/path ptr)])))
+        idempotent? (boolean (and (not accepted?)
+                                  existing
+                                  (= (:pointer/target existing) (:pointer/target ptr))
+                                  (>= (long (or (:pointer/seq existing) 0))
+                                      (long (or (:pointer/seq ptr) 0)))))]
+    (cond
+      accepted?
+      {:status 200
+       :body {"ok" true "path" (:pointer/path ptr) "cid" (:pointer/target ptr)
+              "seq" (:pointer/seq ptr) "authority" (:pointer/authority ptr)
+              "tombstoned" (nil? (:pointer/target ptr))}}
+      idempotent?
+      {:status 200
+       :body {"ok" true "idempotent" true "path" (:pointer/path ptr) "cid" (:pointer/target existing)
+              "seq" (:pointer/seq existing) "authority" (:pointer/authority existing)
+              "tombstoned" (nil? (:pointer/target existing))}}
+      :else
+      {:status 403
+       :body {"ok" false "error" (name (or (:error sub-res) fallback-error :pointer-rejected))
+              "path" (:pointer/path ptr) "seq" (:pointer/seq ptr)}})))
+
+(defn build-artifact-list-payload
+  "Builds canonical `/artifact/v1/list` JSON response map with sorted live pointers and tombstones."
+  [inst {:keys [subnet-filter prefix include-legacy-tombstones?]}]
+  (let [pfx (or prefix "")
+        raw-ptrs (core-infra/authoritative-hosted-pointers inst)
+        match? (fn [psub p]
+                 (and (or (nil? subnet-filter) (= psub subnet-filter))
+                      (or (str/blank? pfx) (str/starts-with? p pfx))))
+        ptrs (->> raw-ptrs
+                  (keep (fn [[k ptr]]
+                          (let [psub (when (vector? k) (str (first k)))
+                                p (if (vector? k) (str (second k)) (str k))]
+                            (when (and (some? (:pointer/target ptr)) (match? psub p))
+                              (cond-> {"path" p
+                                       "subnet" (or (:pointer/subnet ptr) psub)
+                                       "cid" (:pointer/target ptr)
+                                       "seq" (:pointer/seq ptr)
+                                       "leader_term" (:pointer/leader-term ptr)
+                                       "authority" (:pointer/authority ptr)
+                                       "sig" (:pointer/sig ptr)
+                                       "timestamp" (:pointer/timestamp ptr)}
+                                (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
+                                (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
+                                (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
+                                (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
+                  (sort-by #(get % "path"))
+                  vec)
+        ptr-tombs (keep (fn [[k ptr]]
+                          (let [psub (when (vector? k) (str (first k)))
+                                p (if (vector? k) (str (second k)) (str k))]
+                            (when (and (nil? (:pointer/target ptr)) (match? psub p)) p)))
+                        raw-ptrs)
+        tombs (->> (if include-legacy-tombstones?
+                     (concat (or (:tombstones inst) #{}) ptr-tombs)
+                     ptr-tombs)
+                   (map str)
+                   distinct
+                   (filter #(or (str/blank? pfx) (str/starts-with? % pfx)))
+                   sort
+                   vec)]
+    {:ok true :count (count ptrs) :pointers ptrs :tombstones tombs}))

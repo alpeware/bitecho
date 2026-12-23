@@ -2356,6 +2356,14 @@
                          :error (or err-label "subnet-read-denied")
                          :auth_v2 true})))
 
+(defn- send-artifact-gate-rejected!
+  [rt res kind gate]
+  (let [{:keys [status headers body diagnose]} (server-shared/build-artifact-gate-rejection kind gate)]
+    (when (and (:shell-atom rt) diagnose)
+      (apply-shell-event! (:shell-atom rt) diagnose))
+    (doseq [[k v] headers] (.setHeader res k v))
+    (send-json! res status body)))
+
 (defn- handle-artifact-endpoint!
   [req res rt clean-path query-str method]
   (let [now-ms (.now js/Date)
@@ -2366,38 +2374,17 @@
       (if (not= method "POST")
         (send-json! res 405 {:ok false :error "method-not-allowed"})
         (let [peer-auth-hdr (get-header req "x-bitecho-artifact-auth")
-              pre-enf-gate (if (and (= :enforce (:metering-mode meter-policy))
-                                    replicated?
-                                    (not (str/blank? (str peer-auth-hdr))))
-                             ;; Defer final enforcement verdict until peer HMAC is verified against body
-                             {:admitted? true :mode :enforce}
-                             (core-infra/evaluate-http-artifact-enforcement
-                              {:method "POST"
-                               :path clean-path
-                               :metering-mode (:metering-mode meter-policy)
-                               :replicated? replicated?
-                               :peer-auth-verified? false}))]
-          (if-not (:admitted? pre-enf-gate)
-            (do
-              (when (:shell-atom rt)
-                (apply-shell-event! (:shell-atom rt) (:diagnose pre-enf-gate)))
-              (send-json! res (:status pre-enf-gate)
-                          {:ok false
-                           :error (name (:error pre-enf-gate))
-                           :mode (name (:mode pre-enf-gate))}))
-            (let [defer-peer-pressure? (and replicated? (not (str/blank? (str peer-auth-hdr))))
-                  p-gate (if defer-peer-pressure?
+              {:keys [gate defer-peer-pressure?]}
+              (server-shared/evaluate-artifact-blob-pre-enforcement
+               {:method "POST" :path clean-path :metering-mode (:metering-mode meter-policy)
+                :replicated? replicated? :peer-auth-hdr peer-auth-hdr})]
+          (if-not (:admitted? gate)
+            (send-artifact-gate-rejected! rt res :enforcement gate)
+            (let [p-gate (if defer-peer-pressure?
                            {:admitted? true}
                            (check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? false}))]
               (if-not (:admitted? p-gate)
-                (do
-                  (when (:shell-atom rt)
-                    (apply-shell-event! (:shell-atom rt) (:diagnose p-gate)))
-                  (.setHeader res "Retry-After" (str (:retry-after-sec p-gate)))
-                  (send-json! res (:status p-gate)
-                              {:ok false
-                               :error (:error p-gate)
-                               :retry_after_ms (:retry-after-ms p-gate)}))
+                (send-artifact-gate-rejected! rt res :pressure p-gate)
                 (let [req-max (long (or (get-in (:config rt) [:http :max-artifact-blob-bytes])
                                         chunk-const/max-chunk-bytes))
                       max-blob (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))]
@@ -2434,62 +2421,36 @@
                                                chunk-const/default-infra-chunk-quota-bytes)
                                  quota-res (when staged-atom
                                              (chunk-const/evaluate-chunk-quota
-                                              {:committed-bytes committed
-                                               :staged-unhashed-bytes staged
-                                               :incoming-bytes blob-len
-                                               :max-quota-bytes max-quota}))
-                                 auth-res (if replicated?
-                                            (let [expected (node-relay-auth-hmac (:tls-secret rt) "/artifact/v1/blob" (or body-buf (.alloc js/Buffer 0)))
-                                                  got (get-header req "x-bitecho-artifact-auth")]
-                                              (if (core-infra/verify-peer-artifact-hmac expected got)
-                                                {:ok? true :sender (or (get-header req "x-bitecho-pubkey") (:default-sender rt))}
-                                                {:ok? false
-                                                 :error :invalid-peer-artifact-auth
-                                                 :diagnose {:effect :diagnose
-                                                            :type :diagnose
-                                                            :reason :http-blob-auth-failed
-                                                            :error :invalid-peer-artifact-auth}}))
-                                            (core-infra/verify-http-blob-auth
-                                             {:pubkey (get-header req "x-bitecho-pubkey")
-                                              :sig-hex (get-header req "x-bitecho-blob-sig")
-                                              :ts-str (get-header req "x-bitecho-blob-ts")
-                                              :epoch-str (get-header req "x-bitecho-blob-epoch")
-                                              :cid (:blob/cid blob)
-                                              :now-ms now-ms
-                                              :server-epoch (current-finalized-epoch rt)}))
+                                              {:committed-bytes committed :staged-unhashed-bytes staged
+                                               :incoming-bytes blob-len :max-quota-bytes max-quota}))
+                                 auth-res (server-shared/evaluate-artifact-blob-post-auth
+                                           {:replicated? replicated?
+                                            :expected-hmac (when replicated?
+                                                             (node-relay-auth-hmac (:tls-secret rt) "/artifact/v1/blob" (or body-buf (.alloc js/Buffer 0))))
+                                            :got-hmac peer-auth-hdr
+                                            :pubkey (get-header req "x-bitecho-pubkey")
+                                            :default-sender (:default-sender rt)
+                                            :sig-hex (get-header req "x-bitecho-blob-sig")
+                                            :ts-str (get-header req "x-bitecho-blob-ts")
+                                            :epoch-str (get-header req "x-bitecho-blob-epoch")
+                                            :cid (:blob/cid blob)
+                                            :now-ms now-ms
+                                            :server-epoch (current-finalized-epoch rt)})
                                  peer-auth-ok? (and replicated? (true? (:ok? auth-res)))
                                  post-enf-gate (core-infra/evaluate-http-artifact-enforcement
-                                                {:method "POST"
-                                                 :path clean-path
-                                                 :metering-mode (:metering-mode meter-policy)
-                                                 :replicated? replicated?
-                                                 :peer-auth-verified? peer-auth-ok?})
+                                                {:method "POST" :path clean-path :metering-mode (:metering-mode meter-policy)
+                                                 :replicated? replicated? :peer-auth-verified? peer-auth-ok?})
                                  post-p-gate (if defer-peer-pressure?
-                                               (check-artifact-http-pressure!
-                                                rt "POST" replicated? now-ms
-                                                {:peer-auth-verified? peer-auth-ok?})
+                                               (check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? peer-auth-ok?})
                                                {:admitted? true})]
                              (when (and (:shell-atom rt) (:admitted? post-p-gate) (:diagnose post-p-gate))
                                (apply-shell-event! (:shell-atom rt) (:diagnose post-p-gate)))
                              (cond
                                (not (:admitted? post-enf-gate))
-                               (do
-                                 (when (:shell-atom rt)
-                                   (apply-shell-event! (:shell-atom rt) (:diagnose post-enf-gate)))
-                                 (send-json! res (:status post-enf-gate)
-                                             {:ok false
-                                              :error (name (:error post-enf-gate))
-                                              :mode (name (:mode post-enf-gate))}))
+                               (send-artifact-gate-rejected! rt res :enforcement post-enf-gate)
 
                                (not (:admitted? post-p-gate))
-                               (do
-                                 (when (:shell-atom rt)
-                                   (apply-shell-event! (:shell-atom rt) (:diagnose post-p-gate)))
-                                 (.setHeader res "Retry-After" (str (:retry-after-sec post-p-gate)))
-                                 (send-json! res (:status post-p-gate)
-                                             {:ok false
-                                              :error (:error post-p-gate)
-                                              :retry_after_ms (:retry-after-ms post-p-gate)}))
+                               (send-artifact-gate-rejected! rt res :pressure post-p-gate)
 
                                (nil? staged-atom)
                                (do
@@ -2499,8 +2460,7 @@
                                  (send-json! res 503 {:ok false :error "admission-control-source-missing"}))
 
                                (not (:ok? quota-res))
-                               (send-json! res 507 {:ok false
-                                                    :error "chunk-store-quota-exceeded"
+                               (send-json! res 507 {:ok false :error "chunk-store-quota-exceeded"
                                                     :bytes_at_rest (:bytes-at-rest quota-res)
                                                     :quota_bytes (:quota-bytes quota-res)})
 
@@ -2517,48 +2477,29 @@
                                (let [_ (when (and (:shell-atom rt) (:legacy-wallclock? auth-res) (:diagnose auth-res))
                                          (apply-shell-event! (:shell-atom rt) (:diagnose auth-res)))
                                      sender (:sender auth-res)
-                                     adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob
-                                                                                           :blob blob
-                                                                                           :sender sender})]
+                                     adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob :blob blob :sender sender})]
                                  (if-not (:admitted? adm)
-                                   (let [err-kw (or (:error adm) :not-in-allowlist)
-                                         status (cond
-                                                  (= :payload-too-large err-kw) 413
-                                                  (= :self-path-owner-blob-rate-limited err-kw) 429
-                                                  (= :chunk-store-quota-exceeded err-kw) 507
-                                                  :else 403)]
+                                   (let [err-kw (or (:error adm) :not-in-allowlist)]
                                      (when (:shell-atom rt)
                                        (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
                                               {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
-                                     (send-json! res status {:ok false :error (name err-kw)}))
+                                     (send-json! res (server-shared/classify-blob-put-error-status err-kw {:default-status 403})
+                                                 {:ok false :error (name err-kw)}))
                                    (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt) {:verified-cid? true})
                                        (.then (fn [persist-res]
                                                 (if-not (:ok? persist-res)
-                                                  (send-json! res 503 {:ok false
-                                                                       :error "blob-persist-failed"
+                                                  (send-json! res 503 {:ok false :error "blob-persist-failed"
                                                                        :detail (or (:detail persist-res) "disk-write-failed")})
-                                                  (let [sub-res (submit-subnet-event! rt {:type :put-blob
-                                                                                          :blob blob
-                                                                                          :sender sender
-                                                                                          :now-ms now-ms
-                                                                                          :from-peer? replicated?
+                                                  (let [sub-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender sender
+                                                                                          :now-ms now-ms :from-peer? replicated?
                                                                                           :skip-disk-write? true})]
                                                     (if-not (:applied? sub-res)
-                                                      (let [err-kw (or (:error sub-res) :put-blob-rejected)
-                                                            status (if (contains? #{:not-in-allowlist :unauthorized-pointer-authority
-                                                                                    :invalid-or-missing-dac :mtls-admission-denied
-                                                                                    :insufficient-stake :invalid-blob-cid}
-                                                                                  err-kw)
-                                                                     403
-                                                                     503)]
-                                                        (send-json! res status {:ok false
-                                                                                :error (name err-kw)}))
-                                                      (send-json! res 200 {:ok true
-                                                                           :cid (:blob/cid blob)
-                                                                           :size_bytes blob-len}))))))
+                                                      (let [err-kw (or (:error sub-res) :put-blob-rejected)]
+                                                        (send-json! res (server-shared/classify-blob-put-error-status err-kw)
+                                                                    {:ok false :error (name err-kw)}))
+                                                      (send-json! res 200 {:ok true :cid (:blob/cid blob) :size_bytes blob-len}))))))
                                        (.catch (fn [e]
-                                                 (send-json! res 503 {:ok false
-                                                                      :error "blob-persist-failed"
+                                                 (send-json! res 503 {:ok false :error "blob-persist-failed"
                                                                       :detail (or (.-message e) (str e))})))))))))))))))))))
 
       (str/starts-with? clean-path "/artifact/v1/blob/")
@@ -2581,15 +2522,11 @@
                                  (:shell-atom rt)
                                  #(read-node-config-blob-utf8 rt inst %))
                   read-acl (core-infra/evaluate-blob-read-acl
-                            {:cid ncid
-                             :matching-ptrs matching-ptrs
-                             :requested-subnet q-subnet
+                            {:cid ncid :matching-ptrs matching-ptrs :requested-subnet q-subnet
                              :default-subnet (:subnet-id inst)
                              :subnet-policies (when (:relay-atom rt) (:subnet-policies @(:relay-atom rt)))
-                             :reader-pubkey (:reader read-auth)
-                             :read-auth-ok? (:ok? read-auth)
-                             :read-auth-error (:error read-auth)
-                             :public-blob-cids pub-blob-cids
+                             :reader-pubkey (:reader read-auth) :read-auth-ok? (:ok? read-auth)
+                             :read-auth-error (:error read-auth) :public-blob-cids pub-blob-cids
                              :current-epoch (current-finalized-epoch rt)
                              :enforce-read-acl? (get-in rt [:config :enforce-read-acl?] true)})]
               (when (and (:shell-atom rt) (:diagnose read-acl))
@@ -2598,50 +2535,28 @@
                 (send-read-acl-denied! res read-acl "subnet-read-denied")
                 (let [pub-web-target? (= :public-web (:policy read-acl))
                       enf-gate (core-infra/evaluate-http-artifact-enforcement
-                                {:method method
-                                 :path clean-path
-                                 :metering-mode (:metering-mode meter-policy)
-                                 :replicated? false
-                                 :peer-auth-verified? false
-                                 :public-blob-cids pub-blob-cids
+                                {:method method :path clean-path :metering-mode (:metering-mode meter-policy)
+                                 :replicated? false :peer-auth-verified? false :public-blob-cids pub-blob-cids
                                  :public-web-pointer-target? pub-web-target?
                                  :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
-                                                                matching-ptrs
-                                                                (:subnet read-acl)
-                                                                (:ok? read-auth))
+                                                                matching-ptrs (:subnet read-acl) (:ok? read-auth))
                                  :allow-unauthenticated-blob-get? (or (get-in rt [:config :allow-unauthenticated-blob-get?])
                                                                       (:allow-unauthenticated-blob-get? meter-policy))})]
                   (if-not (:admitted? enf-gate)
-                    (do
-                      (when (:shell-atom rt)
-                        (apply-shell-event! (:shell-atom rt) (:diagnose enf-gate)))
-                      (send-json! res (:status enf-gate)
-                                  {:ok false
-                                   :error (name (:error enf-gate))
-                                   :mode (name (:mode enf-gate))}))
+                    (send-artifact-gate-rejected! rt res :enforcement enf-gate)
                     (let [public-read-tier? (boolean (or pub-web-target?
                                                          (= :public (:policy read-acl))
                                                          (contains? (set pub-blob-cids) ncid)))
                           p-gate (check-artifact-http-pressure!
-                                  rt "GET" replicated? now-ms
-                                  {:public-read-tier? public-read-tier?})]
+                                  rt "GET" replicated? now-ms {:public-read-tier? public-read-tier?})]
                       (when (and (:shell-atom rt) (:admitted? p-gate) (:diagnose p-gate))
                         (apply-shell-event! (:shell-atom rt) (:diagnose p-gate)))
                       (if-not (:admitted? p-gate)
-                        (do
-                          (when (:shell-atom rt)
-                            (apply-shell-event! (:shell-atom rt) (:diagnose p-gate)))
-                          (.setHeader res "Retry-After" (str (:retry-after-sec p-gate)))
-                          (send-json! res (:status p-gate)
-                                      {:ok false
-                                       :error (:error p-gate)
-                                       :retry_after_ms (:retry-after-ms p-gate)}))
+                        (send-artifact-gate-rejected! rt res :pressure p-gate)
                         (let [range-hdr (get-header req "range")
                               send-416! (fn [blob-cid ct total-size]
                                           (let [hdrs (chunk-const/safe-blob-response-headers
-                                                      {:cid blob-cid
-                                                       :content-type ct
-                                                       :content-length 0
+                                                      {:cid blob-cid :content-type ct :content-length 0
                                                        :content-range (str "bytes */" total-size)})]
                                             (.writeHead res 416 (clj->js hdrs))
                                             (.end res)))
@@ -2654,21 +2569,17 @@
                                     (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
                                       (let [^js slice (.subarray buf start (inc end))
                                             hdrs (chunk-const/safe-blob-response-headers
-                                                  {:cid (:blob/cid b)
-                                                   :content-type ct
-                                                   :content-length (.-length slice)
+                                                  {:cid (:blob/cid b) :content-type ct :content-length (.-length slice)
                                                    :content-range (str "bytes " start "-" end "/" total-size)})]
                                         (.writeHead res 206 (clj->js hdrs))
                                         (if (= method "HEAD") (.end res) (stream-buf-response! res slice)))
                                       (send-416! (:blob/cid b) ct total-size))
                                     (let [hdrs (chunk-const/safe-blob-response-headers
-                                                {:cid (:blob/cid b)
-                                                 :content-type ct
-                                                 :content-length total-size})]
+                                                {:cid (:blob/cid b) :content-type ct :content-length total-size})]
                                       (.writeHead res 200 (clj->js hdrs))
                                       (if (= method "HEAD") (.end res) (stream-buf-response! res buf))))))]
                           (if range-hdr
-            ;; BIP-022 Stage D.1 F4: Positional disk Range serving (zero full-file load on disk CAS)
+                            ;; BIP-022 Stage D.1 F4: Positional disk Range serving (zero full-file load on disk CAS)
                             (let [inst @(:subnet-atom rt)
                                   sid (:subnet-id inst)
                                   denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
@@ -2695,9 +2606,7 @@
                                                                         (let [part-len (inc (- end start))]
                                                                           (if (= method "HEAD")
                                                                             (let [hdrs (chunk-const/safe-blob-response-headers
-                                                                                        {:cid ncid
-                                                                                         :content-type ct
-                                                                                         :content-length part-len
+                                                                                        {:cid ncid :content-type ct :content-length part-len
                                                                                          :content-range (str "bytes " start "-" end "/" total-size)})]
                                                                               (.writeHead res 206 (clj->js hdrs))
                                                                               (.end res))
@@ -2708,9 +2617,7 @@
                                                                                (if (:ok? sres)
                                                                                  (let [^js slice-buf (u8->buf (:bytes sres))
                                                                                        hdrs (chunk-const/safe-blob-response-headers
-                                                                                             {:cid ncid
-                                                                                              :content-type ct
-                                                                                              :content-length (.-length slice-buf)
+                                                                                             {:cid ncid :content-type ct :content-length (.-length slice-buf)
                                                                                               :content-range (str "bytes " start "-" (+ start (dec (.-length slice-buf))) "/" total-size)})]
                                                                                    (.writeHead res 206 (clj->js hdrs))
                                                                                    (stream-buf-response! res slice-buf))
@@ -2736,26 +2643,14 @@
               read-acl (check-artifact-read-acl! rt req method clean-path req-subnet req-path nil nil now-ms)]
           (if-not (:admitted? read-acl)
             (send-read-acl-denied! res read-acl "subnet-read-denied")
-            (let [ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
-              (if-not ptr
-                (send-json! res 404 {:ok false
-                                     :error "pointer-not-found"
-                                     :subnet (or req-subnet (:subnet-id inst))
-                                     :path req-path})
-                (let [headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
-                                       "Cache-Control" "no-store"}
-                                (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
-                      body (pr-str {:ok true
-                                    :subnet (:pointer/subnet ptr)
-                                    :path (:pointer/path ptr)
-                                    :cid (:pointer/target ptr)
-                                    :seq (:pointer/seq ptr)
-                                    :authority (:pointer/authority ptr)
-                                    :pointer ptr})]
-                  (.writeHead res 200 (clj->js headers))
-                  (if (= method "HEAD")
-                    (.end res)
-                    (.end res body)))))))
+            (let [ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)
+                  pr (server-shared/build-pointer-get-response
+                      {:ptr ptr :subnet (or req-subnet (:subnet-id inst)) :path req-path})]
+              (if (:body-json pr)
+                (send-json! res (:status pr) (:body-json pr))
+                (do
+                  (.writeHead res (:status pr) (clj->js (:headers pr)))
+                  (if (= method "HEAD") (.end res) (.end res (:body-edn pr))))))))
 
         (not= method "POST")
         (send-json! res 405 {:ok false :error "method-not-allowed"})
@@ -2784,39 +2679,9 @@
                                                                  :epoch (current-finalized-epoch rt)
                                                                  :now-ms now-ms
                                                                  :from-peer? replicated?})
-                               accepted? (boolean (:applied? sub-res))
-                               inst @(:subnet-atom rt)
-                               sid (:subnet-id inst)
-                               existing (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                            (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
-                               idempotent? (boolean (and (not accepted?)
-                                                         existing
-                                                         (= (:pointer/target existing) (:pointer/target ptr))
-                                                         (>= (long (or (:pointer/seq existing) 0))
-                                                             (long (or (:pointer/seq ptr) 0)))))]
-                           (cond
-                             accepted?
-                             (send-json! res 200 {:ok true
-                                                  :path (:pointer/path ptr)
-                                                  :cid (:pointer/target ptr)
-                                                  :seq (:pointer/seq ptr)
-                                                  :authority (:pointer/authority ptr)
-                                                  :tombstoned (nil? (:pointer/target ptr))})
-
-                             idempotent?
-                             (send-json! res 200 {:ok true
-                                                  :idempotent true
-                                                  :path (:pointer/path ptr)
-                                                  :cid (:pointer/target existing)
-                                                  :seq (:pointer/seq existing)
-                                                  :authority (:pointer/authority existing)
-                                                  :tombstoned (nil? (:pointer/target existing))})
-
-                             :else
-                             (send-json! res 403 {:ok false
-                                                  :error (name (or (:error sub-res) :pointer-rejected))
-                                                  :path (:pointer/path ptr)
-                                                  :seq (:pointer/seq ptr)}))))]
+                               resp (server-shared/build-pointer-publish-response
+                                     {:ptr ptr :sub-res sub-res :inst @(:subnet-atom rt)})]
+                           (send-json! res (:status resp) (:body resp))))]
                    (if (core-infra/pointer-requires-target-blob-hydration? ptr)
                      (let [inst @(:subnet-atom rt)
                            sid (or (:subnet-id inst) (:pointer/subnet ptr))
@@ -2847,43 +2712,12 @@
             (let [read-acl (check-artifact-read-acl! rt req method clean-path subnet-filter prefix nil nil now-ms)]
               (if-not (:admitted? read-acl)
                 (send-read-acl-denied! res read-acl "subnet-read-denied")
-                (let [st @(:subnet-atom rt)
-                      raw-ptrs (core-infra/authoritative-hosted-pointers st)
-                      ptrs (->> raw-ptrs
-                                (keep (fn [[k ptr]]
-                                        (let [psub (when (vector? k) (str (first k)))
-                                              p (if (vector? k) (str (second k)) (str k))]
-                                          (when (and (some? (:pointer/target ptr))
-                                                     (= psub subnet-filter)
-                                                     (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                            (cond-> {"path" p
-                                                     "subnet" (or (:pointer/subnet ptr) psub)
-                                                     "cid" (:pointer/target ptr)
-                                                     "seq" (:pointer/seq ptr)
-                                                     "leader_term" (:pointer/leader-term ptr)
-                                                     "authority" (:pointer/authority ptr)
-                                                     "sig" (:pointer/sig ptr)
-                                                     "timestamp" (:pointer/timestamp ptr)}
-                                              (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
-                                              (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
-                                              (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
-                                              (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
-                                (sort-by #(get % "path"))
-                                vec)
-                      tombs (->> raw-ptrs
-                                 (keep (fn [[k ptr]]
-                                         (let [psub (when (vector? k) (str (first k)))
-                                               p (if (vector? k) (str (second k)) (str k))]
-                                           (when (and (nil? (:pointer/target ptr))
-                                                      (= psub subnet-filter)
-                                                      (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                             p))))
-                                 distinct
-                                 sort
-                                 vec)]
-                  (if (= method "HEAD")
-                    (do (.writeHead res 200 #js {"Content-Type" "application/json; charset=utf-8"}) (.end res))
-                    (send-json! res 200 {:ok true :count (count ptrs) :pointers ptrs :tombstones tombs}))))))))
+                (if (= method "HEAD")
+                  (do (.writeHead res 200 #js {"Content-Type" "application/json; charset=utf-8"}) (.end res))
+                  (send-json! res 200
+                              (server-shared/build-artifact-list-payload
+                               @(:subnet-atom rt)
+                               {:subnet-filter subnet-filter :prefix prefix :include-legacy-tombstones? false}))))))))
 
       :else
       (send-json! res 404 {:ok false :error "not-found" :path clean-path}))))
@@ -6244,184 +6078,67 @@
           (.renameSync node-fs tmp p))
         (catch :default _ nil)))))
 
-(defn- start-validator-telemetry-publisher!
-  "P-OBS-4 / D38.1 / D39.5 / D39.6 / Wave 11B: Periodically publishes signed privacy-preserving
-   `telemetry/<node-id>/digest.edn` blobs & pointers from standalone validator nodes
-   (`node1..node3`) via signed Storage RPC (`POST /relay/v1/send` `:blob-put-chunk` + `:pointer-put`),
-   with 10s in-memory `:max-frozen-ms` stall sampling, bounded 35-day `:daily-rollups`,
-   peer-conn diagnostics, and all 6 priority operational metrics."
-  [node-id identity state-atom peer-conns state-dir]
+(defn- start-node-telemetry-loop!
+  "Wave 26A unified telemetry loop shared by validator (`node1..node3`) and infra (`ns1..ns3`)
+   nodes: 10s stall-transition sampling, 60s signed publication build, and clean shutdown marker."
+  [{:keys [node-id state-dir pub-key ledger-key initial-pub-state initial-delay-ms
+           read-epochs-fn auth-fn build-metrics-fn publish-fn on-error-fn]}]
   (start-event-loop-lag-sampler!)
   (let [started-ms (.now js/Date)
         nid (if (keyword? node-id) (name node-id) (str node-id))
-        auth-pub (:pubkey-hex identity)
-        auth-priv (:privkey-bytes identity)
-        targets ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org"]
-        pub-atom (init-cursor! runtime-metrics-atom [:subsystems :validator-telemetry-pub] {:seq 0 :prev-rates nil :voucher-state {}})
-        ledger-atom (init-cursor! runtime-metrics-atom [:subsystems :validator-telemetry-ledger] (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
+        pub-atom (init-cursor! runtime-metrics-atom [:subsystems pub-key] initial-pub-state)
+        ledger-atom (init-cursor! runtime-metrics-atom [:subsystems ledger-key]
+                                  (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
         sample-stall-10s!
         (fn []
           (try
             (let [now-ms (.now js/Date)
-                  st @state-atom
-                  head-ep (long (or (:epoch st) 0))
-                  fin-ep (long (or (:last-executed-finalized-epoch st) 0))
-                  prev-active? (some? (:active-stall-started-ms @ledger-atom))
-                  ledger (swap! ledger-atom obs/record-stall-sample
-                                {:node-id nid
-                                 :now-ms now-ms
-                                 :head-epoch head-ep
-                                 :finalized-epoch fin-ep
-                                 :max-frozen-ms obs/default-max-frozen-ms})
-                  next-active? (some? (:active-stall-started-ms ledger))]
-              ;; Flush disk strictly on stall state transition (or 60s publish tick) to avoid 10s I/O churn
-              (when (not= prev-active? next-active?)
-                (persist-telemetry-lifecycle-async! state-dir nid ledger)))
+                  {:keys [head-epoch finalized-epoch]} (read-epochs-fn)
+                  changed? (server-shared/step-atom-pair!
+                            ledger-atom
+                            #(server-shared/record-telemetry-stall-step
+                              % {:node-id nid :now-ms now-ms :head-epoch head-epoch :finalized-epoch finalized-epoch}))]
+              (when changed?
+                (persist-telemetry-lifecycle-async! state-dir nid @ledger-atom)))
             (catch :default _ nil)))
-        mint-rpc-voucher!
-        (fn [op fin-ep head-ep now-ms req-id]
-          (let [day-tag (obs/epoch-ms->day-utc now-ms)
-                v-st (assoc (:voucher-state @pub-atom)
-                            :epoch head-ep
-                            :finalized-epoch fin-ep)
-                res (transport-rpc/ensure-self-signed-storage-voucher
-                     v-st
-                     {:op op
-                      :pubkey-hex auth-pub
-                      :privkey-bytes auth-priv
-                      :current-epoch fin-ep
-                      :req-id req-id
-                      :dac-id-prefix (str "vdac-val-telemetry-" nid "-" day-tag)})]
-            (when (:ok? res)
-              (when (:provisioned? res)
-                (swap! pub-atom assoc :voucher-state (:state res)))
-              (:voucher res))))
         publish-once!
         (fn []
-          (when (and auth-pub auth-priv)
-            (try
-              (let [now-ms (.now js/Date)
-                    st @state-atom
-                    mem (.memoryUsage js/process)
-                    heap-used (.-heapUsed mem)
-                    heap-slope (record-heap-sample! now-ms heap-used)
-                    rtm @runtime-metrics-atom
-                    lag-samples (:loop-lag-samples rtm)
-                    lag-p99 (obs/p99-ms lag-samples)
-                    lag-max (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
-                    head-ep (long (or (:epoch st) 0))
-                    fin-ep (long (or (:last-executed-finalized-epoch st) 0))
-                    peers-up (count (filter (fn [[_ v]] (= :open (:phase v))) @peer-conns))
-                    conn-diag (core-mesh/mesh-conn-diagnostics-summary @peer-conns nil)
-                    failed-now (long (or (:failed-receipts-count st) 0))
-                    verr-now (long (or (:validator-event-error-count @runtime-metrics-atom) 0))
-                    prev-r (:prev-rates @pub-atom)
-                    failed-delta (if prev-r (max 0 (- failed-now (:failed prev-r))) 0)
-                    verr-delta (if prev-r (max 0 (- verr-now (:verr prev-r))) 0)
-                    _ (swap! pub-atom assoc :prev-rates {:failed failed-now :verr verr-now})
-                    ledger (swap! ledger-atom obs/record-stall-sample
-                                  {:node-id nid
-                                   :now-ms now-ms
-                                   :head-epoch head-ep
-                                   :finalized-epoch fin-ep
-                                   :max-frozen-ms obs/default-max-frozen-ms})
-                    _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
-                    pub (obs/prepare-telemetry-publication
-                         {:node-id nid
-                          :version full-node-version
-                          :bundle-sha256 (running-bundle-sha256)
-                          :uptime-ms (max 0 (- now-ms started-ms))
-                          :restart-count (:restart-count ledger)
-                          :restart-causes (:restart-causes ledger)
-                          :downtime-events (obs/effective-downtime-events ledger now-ms)
-                          :daily-rollups (:daily-rollups ledger)
-                          :head-epoch head-ep
-                          :finalized-epoch fin-ep
-                          :runtime-summary {:rss-bytes (.-rss mem)
-                                            :heap-used-bytes heap-used
-                                            :heap-total-bytes (.-heapTotal mem)
-                                            :heap-slope-bytes-per-min (Math/round heap-slope)
-                                            :v8-heap-headroom-pct (sample-v8-heap-headroom-pct)
-                                            :event-loop-lag-p99-ms lag-p99
-                                            :event-loop-lag-max-ms lag-max
-                                            :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
-                                            :snapshot-encode-cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
-                                            :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
-                                            :runtime "nodejs"}
-                          :service-counters {:peers-connected peers-up
-                                             :pending-receipts (count (:pending-receipts st))
-                                             :failed-receipts failed-now
-                                             :failed-receipts-last-60s failed-delta
-                                             :validator-event-errors verr-now
-                                             :validator-event-errors-last-60s verr-delta
-                                             :notarized-count (+ (count (:notarized-blocks st))
-                                                                 (long (or (:pruned-notarized-count st) 0)))
-                                             :finalized-count (+ (count (:finalized-blocks st))
-                                                                 (long (or (:pruned-finalized-count st) 0)))}
-                          :defense-counters {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) 0))
-                                             :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) 0))
-                                             :corrupt-block-depth-repaired (long (or (get-in st [:diagnostics :corrupt-block-depth-repaired]) 0))}})
-                    blob (data/make-blob (:edn-bytes pub) "application/edn")
-                    next-seq (:seq (swap! pub-atom update :seq (fn [prev] (max (inc (long prev)) (quot now-ms 1000)))))
-                    ptr-res (rc/sign-record-pointer
-                             auth-priv
-                             {:pointer/authority auth-pub
-                              :pointer/subnet "bitecho.org/infra"
-                              :pointer/path (:path pub)
-                              :pointer/seq next-seq
-                              :pointer/target (:blob/cid blob)
-                              :pointer/proof {:proof/type :self}})]
-                (if-not (:ok? ptr-res)
-                  (log-diagnostic! {:effect :diagnose
-                                    :reason :telemetry-digest-publish-failed
-                                    :error (:error ptr-res)
-                                    :node-id nid
-                                    :path (:path pub)})
-                  (let [ptr (:pointer ptr-res)
-                        try-host!
-                        (fn try-host! [idx]
-                          (if (>= idx (count targets))
-                            (log-diagnostic! {:effect :diagnose
-                                              :reason :telemetry-digest-publish-failed
-                                              :node-id nid
-                                              :path (:path pub)})
-                            (let [h (nth targets idx)
-                                  blob-req-id (str "val-tel-blob-" nid "-" next-seq "-" idx)
-                                  ptr-req-id (str "val-tel-ptr-" nid "-" next-seq "-" idx)
-                                  b-voucher (mint-rpc-voucher! :blob-put-chunk fin-ep head-ep now-ms blob-req-id)
-                                  p-voucher (mint-rpc-voucher! :pointer-put fin-ep head-ep now-ms ptr-req-id)
-                                  b-req (transport-rpc/make-rpc-req
-                                         blob-req-id :blob-put-chunk
-                                         {:cid (:blob/cid blob)
-                                          :bytes (:blob/bytes blob)
-                                          :media-type "application/edn"
-                                          :subnet "bitecho.org/infra"}
-                                         b-voucher)
-                                  p-req (transport-rpc/make-rpc-req
-                                         ptr-req-id :pointer-put
-                                         {:pointer ptr
-                                          :subnet-id "bitecho.org/infra"
-                                          :path (:path pub)}
-                                         p-voucher)
-                                  b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event b-req auth-pub auth-priv)))
-                                  p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event p-req auth-pub auth-priv)))]
-                              (post-https-artifact!
-                               h "/relay/v1/send" "application/octet-stream" b-wire nil
-                               (fn [ok1 _]
-                                 (if-not ok1
-                                   (try-host! (inc idx))
-                                   (post-https-artifact!
-                                    h "/relay/v1/send" "application/octet-stream" p-wire nil
-                                    (fn [ok2 _]
-                                      (when-not ok2
-                                        (try-host! (inc idx)))))))))))]
-                    (try-host! 0))))
-              (catch :default e
-                (log-diagnostic! {:effect :diagnose
-                                  :reason :telemetry-digest-build-failed
-                                  :node-id nid
-                                  :detail (.-message e)})))))
-        t0 (js/setTimeout publish-once! 15000)
+          (let [{:keys [auth-pub auth-priv]} (auth-fn)]
+            (when (and auth-pub auth-priv)
+              (try
+                (let [now-ms (.now js/Date)
+                      mem (.memoryUsage js/process)
+                      heap-used (.-heapUsed mem)
+                      heap-slope (record-heap-sample! now-ms heap-used)
+                      rtm @runtime-metrics-atom
+                      runtime-summary (server-shared/build-node-telemetry-runtime-summary
+                                       {:rss-bytes (.-rss mem)
+                                        :heap-used-bytes heap-used
+                                        :heap-total-bytes (.-heapTotal mem)
+                                        :heap-slope-bytes-per-min heap-slope
+                                        :v8-heap-headroom-pct (sample-v8-heap-headroom-pct)
+                                        :lag-samples (:loop-lag-samples rtm)
+                                        :rtm rtm})
+                      {:keys [head-epoch finalized-epoch rate-counters service-counters-fn defense-counters extra]}
+                      (build-metrics-fn rtm)
+                      {:keys [deltas next-rates]} (server-shared/compute-counter-rate-deltas (:prev-rates @pub-atom) rate-counters)
+                      _ (swap! pub-atom assoc :prev-rates next-rates)
+                      ledger (swap! ledger-atom obs/record-stall-sample
+                                    {:node-id nid :now-ms now-ms :head-epoch head-epoch :finalized-epoch finalized-epoch
+                                     :max-frozen-ms obs/default-max-frozen-ms})
+                      _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
+                      pub (server-shared/prepare-node-telemetry-publication
+                           {:node-id nid :version full-node-version :bundle-sha256 (running-bundle-sha256)
+                            :started-ms started-ms :now-ms now-ms :ledger ledger
+                            :head-epoch head-epoch :finalized-epoch finalized-epoch
+                            :runtime-summary runtime-summary
+                            :service-counters (service-counters-fn deltas)
+                            :defense-counters defense-counters})]
+                  (publish-fn {:nid nid :now-ms now-ms :auth-pub auth-pub :auth-priv auth-priv
+                               :pub-atom pub-atom :pub pub :head-epoch head-epoch
+                               :finalized-epoch finalized-epoch :extra extra}))
+                (catch :default e (on-error-fn nid e))))))
+        t0 (js/setTimeout publish-once! initial-delay-ms)
         iv-sample (js/setInterval sample-stall-10s! 10000)
         iv (js/setInterval publish-once! 60000)]
     (fn []
@@ -6429,6 +6146,104 @@
       (js/clearInterval iv-sample)
       (js/clearInterval iv)
       (persist-telemetry-shutdown-marker! state-dir nid ledger-atom))))
+
+(defn- start-validator-telemetry-publisher!
+  "P-OBS-4 / Wave 26A: Periodically publishes signed privacy-preserving `telemetry/<node-id>/digest.edn`
+   blobs & pointers from standalone validator nodes (`node1..node3`) via signed Storage RPC."
+  [node-id identity state-atom peer-conns state-dir]
+  (let [targets ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org"]]
+    (start-node-telemetry-loop!
+     {:node-id node-id
+      :state-dir state-dir
+      :pub-key :validator-telemetry-pub
+      :ledger-key :validator-telemetry-ledger
+      :initial-pub-state {:seq 0 :prev-rates nil :voucher-state {}}
+      :initial-delay-ms 15000
+      :read-epochs-fn (fn []
+                        (let [st @state-atom]
+                          {:head-epoch (long (or (:epoch st) 0))
+                           :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))}))
+      :auth-fn (fn [] {:auth-pub (:pubkey-hex identity) :auth-priv (:privkey-bytes identity)})
+      :build-metrics-fn
+      (fn [rtm]
+        (let [st @state-atom
+              peers-up (count (filter (fn [[_ v]] (= :open (:phase v))) @peer-conns))
+              conn-diag (core-mesh/mesh-conn-diagnostics-summary @peer-conns nil)
+              failed-now (long (or (:failed-receipts-count st) 0))
+              verr-now (long (or (:validator-event-error-count rtm) 0))]
+          {:head-epoch (long (or (:epoch st) 0))
+           :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))
+           :rate-counters {:failed failed-now :verr verr-now}
+           :service-counters-fn
+           (fn [d]
+             {:peers-connected peers-up
+              :pending-receipts (count (:pending-receipts st))
+              :failed-receipts failed-now
+              :failed-receipts-last-60s (:failed d)
+              :validator-event-errors verr-now
+              :validator-event-errors-last-60s (:verr d)
+              :notarized-count (+ (count (:notarized-blocks st)) (long (or (:pruned-notarized-count st) 0)))
+              :finalized-count (+ (count (:finalized-blocks st)) (long (or (:pruned-finalized-count st) 0)))})
+           :defense-counters
+           {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) 0))
+            :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) 0))
+            :corrupt-block-depth-repaired (long (or (get-in st [:diagnostics :corrupt-block-depth-repaired]) 0))}}))
+      :publish-fn
+      (fn [{:keys [nid now-ms auth-pub auth-priv pub-atom pub head-epoch finalized-epoch]}]
+        (let [blob (data/make-blob (:edn-bytes pub) "application/edn")
+              next-seq (:seq (swap! pub-atom update :seq #(server-shared/next-monotonic-telemetry-seq % now-ms)))
+              ptr-res (rc/sign-record-pointer
+                       auth-priv
+                       {:pointer/authority auth-pub :pointer/subnet "bitecho.org/infra"
+                        :pointer/path (:path pub) :pointer/seq next-seq
+                        :pointer/target (:blob/cid blob) :pointer/proof {:proof/type :self}})
+              mint-rpc-voucher!
+              (fn [op req-id]
+                (let [v-st (assoc (:voucher-state @pub-atom) :epoch head-epoch :finalized-epoch finalized-epoch)
+                      res (transport-rpc/ensure-self-signed-storage-voucher
+                           v-st
+                           {:op op :pubkey-hex auth-pub :privkey-bytes auth-priv
+                            :current-epoch finalized-epoch :req-id req-id
+                            :dac-id-prefix (str "vdac-val-telemetry-" nid "-" (obs/epoch-ms->day-utc now-ms))})]
+                  (when (:ok? res)
+                    (when (:provisioned? res) (swap! pub-atom assoc :voucher-state (:state res)))
+                    (:voucher res))))]
+          (if-not (:ok? ptr-res)
+            (log-diagnostic! {:effect :diagnose :reason :telemetry-digest-publish-failed
+                              :error (:error ptr-res) :node-id nid :path (:path pub)})
+            (let [ptr (:pointer ptr-res)
+                  try-host!
+                  (fn try-host! [idx]
+                    (if (>= idx (count targets))
+                      (log-diagnostic! {:effect :diagnose :reason :telemetry-digest-publish-failed
+                                        :node-id nid :path (:path pub)})
+                      (let [h (nth targets idx)
+                            b-id (str "val-tel-blob-" nid "-" next-seq "-" idx)
+                            p-id (str "val-tel-ptr-" nid "-" next-seq "-" idx)
+                            b-req (transport-rpc/make-rpc-req
+                                   b-id :blob-put-chunk
+                                   {:cid (:blob/cid blob) :bytes (:blob/bytes blob)
+                                    :media-type "application/edn" :subnet "bitecho.org/infra"}
+                                   (mint-rpc-voucher! :blob-put-chunk b-id))
+                            p-req (transport-rpc/make-rpc-req
+                                   p-id :pointer-put
+                                   {:pointer ptr :subnet-id "bitecho.org/infra" :path (:path pub)}
+                                   (mint-rpc-voucher! :pointer-put p-id))
+                            b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event b-req auth-pub auth-priv)))
+                            p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (core-mesh/wrap-agent-event p-req auth-pub auth-priv)))]
+                        (post-https-artifact!
+                         h "/relay/v1/send" "application/octet-stream" b-wire nil
+                         (fn [ok1 _]
+                           (if-not ok1
+                             (try-host! (inc idx))
+                             (post-https-artifact!
+                              h "/relay/v1/send" "application/octet-stream" p-wire nil
+                              (fn [ok2 _] (when-not ok2 (try-host! (inc idx)))))))))))]
+              (try-host! 0)))))
+      :on-error-fn
+      (fn [nid e]
+        (log-diagnostic! {:effect :diagnose :reason :telemetry-digest-build-failed
+                          :node-id nid :detail (.-message e)}))})))
 
 (defn- fetch-url-bytes-async!
   "Fetches raw bytes from an HTTP/HTTPS URL asynchronously for P-UPD-1 / BIP-022 Stage D.1
@@ -6990,19 +6805,20 @@
                          (if loaded-floor
                            (bip048-rt/merge-voted-floor-into-state base loaded-floor)
                            base))
-         state-atom (atom initial-state)
-         validator-shell-atom (atom {:peer-conns {}
-                                     :agent-conns {}
-                                     :peer-snapshot-waiters {}
-                                     :ledger-sync (core-mesh/init-ledger-sync-state)
-                                     :interval nil
-                                     :peer-ice-pwds {}
-                                     :val-aux {:stun-handle nil :stop-updater nil}
-                                     :http-srv nil})
-         peer-conns (root-path-cursor validator-shell-atom :peer-conns)
-         agent-conns (root-path-cursor validator-shell-atom :agent-conns)
-         peer-snapshot-waiters (root-path-cursor validator-shell-atom :peer-snapshot-waiters)
-         ledger-sync-atom (root-path-cursor validator-shell-atom :ledger-sync)
+         validator-root-atom (atom {:state initial-state
+                                    :peer-conns {}
+                                    :agent-conns {}
+                                    :peer-snapshot-waiters {}
+                                    :ledger-sync (core-mesh/init-ledger-sync-state)
+                                    :interval nil
+                                    :peer-ice-pwds {}
+                                    :val-aux {:stun-handle nil :stop-updater nil}
+                                    :http-srv nil})
+         state-atom (root-path-cursor validator-root-atom :state)
+         peer-conns (root-path-cursor validator-root-atom :peer-conns)
+         agent-conns (root-path-cursor validator-root-atom :agent-conns)
+         peer-snapshot-waiters (root-path-cursor validator-root-atom :peer-snapshot-waiters)
+         ledger-sync-atom (root-path-cursor validator-root-atom :ledger-sync)
          cluster-cfg (get config :cluster {})
          nodes-cfg (get cluster-cfg :nodes {})
          sorted-ids (vec (sort-by name (keys nodes-cfg)))
@@ -7047,7 +6863,7 @@
          timeout-ms (max 20000 (* 2 tick-interval))
          rem-ms (mod (.now js/Date) tick-interval)
          initial-delay (if (zero? rem-ms) tick-interval (- tick-interval rem-ms))
-         interval-atom (root-path-cursor validator-shell-atom :interval)
+         interval-atom (root-path-cursor validator-root-atom :interval)
          maybe-trigger-ledger-reconcile!
          (fn []
            (when (and (:needs-ledger-reconcile? @state-atom)
@@ -7109,7 +6925,7 @@
                                      (pos? (int ingress-tcp-port-raw))
                                      (not= (int ingress-tcp-port-raw) agent-tcp-port))
                             (int ingress-tcp-port-raw))
-         peer-ice-pwds (root-path-cursor validator-shell-atom :peer-ice-pwds)
+         peer-ice-pwds (root-path-cursor validator-root-atom :peer-ice-pwds)
          agent-listen-base {:cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
          agent-conn-cb {:on-connection (make-node-agent-connection-handler ctx peer-ice-pwds)}
          agent-listener (when listen-agents? (api/listen! (assoc agent-listen-base :port agent-port) agent-conn-cb))
@@ -7123,14 +6939,14 @@
          val-stun-enabled? (and (not (:embedded? opts))
                                 (or (true? (get-in config [:stun :enabled?]))
                                     (pos? val-stun-port)))
-         val-aux-atom (root-path-cursor validator-shell-atom :val-aux)
+         val-aux-atom (root-path-cursor validator-root-atom :val-aux)
          _ (when val-stun-enabled?
              (start-node-stun-server!
               (cond-> config
                 (pos? val-stun-port) (assoc-in [:stun :port] val-stun-port))
               nil
               (fn [h] (swap! val-aux-atom assoc :stun-handle h))))
-         http-srv-atom (root-path-cursor validator-shell-atom :http-srv)
+         http-srv-atom (root-path-cursor validator-root-atom :http-srv)
          _ (start-validator-http-server!
             (get config :http {})
             ctx
@@ -7317,199 +7133,92 @@
      pointers)))
 
 (defn- start-infra-telemetry-publisher!
-  "P-OBS-4 / D38.1 / D39.5 / D39.6 / Wave 11B: Periodically publishes signed privacy-preserving
-   `telemetry/<node-id>/digest.edn`, `telemetry/index.edn`, AND rolling multi-window (`24h`/`7d`/`30d`)
-   `sla/latest.edn` reports from infra nodes (`ns1..ns3`), with 10s in-memory `:max-frozen-ms` stall
-   sampling and bounded 35-day `:daily-rollups`."
+  "P-OBS-4 / Wave 26A: Periodically publishes signed privacy-preserving `telemetry/<node-id>/digest.edn`,
+   `telemetry/index.edn`, AND rolling multi-window (`24h`/`7d`/`30d`) `sla/latest.edn` from infra nodes (`ns1..ns3`)."
   [node-id rt waiters-atom]
-  (start-event-loop-lag-sampler!)
-  (let [started-ms (.now js/Date)
-        nid (if (keyword? node-id) (name node-id) (str node-id))
-        state-dir (:state-dir rt)
-        pub-atom (init-cursor! runtime-metrics-atom [:subsystems :infra-telemetry-pub] {:seq 0 :sla-seq 0 :idx-seq 0 :prev-rates nil})
-        ledger-atom (init-cursor! runtime-metrics-atom [:subsystems :infra-telemetry-ledger] (load-telemetry-lifecycle-ledger! state-dir nid started-ms))
-        sample-stall-10s!
+  (let [read-epochs!
         (fn []
-          (try
-            (let [now-ms (.now js/Date)
-                  inst @(:subnet-atom rt)
-                  vnode (:validator-node rt)
-                  vst (when-let [sa (:state-atom vnode)] @sa)
-                  head-ep (long (or (:epoch vst) (:epoch inst) 0))
-                  fin-ep (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
-                  prev-active? (some? (:active-stall-started-ms @ledger-atom))
-                  ledger (swap! ledger-atom obs/record-stall-sample
-                                {:node-id nid
-                                 :now-ms now-ms
-                                 :head-epoch head-ep
-                                 :finalized-epoch fin-ep
-                                 :max-frozen-ms obs/default-max-frozen-ms})
-                  next-active? (some? (:active-stall-started-ms ledger))]
-              (when (not= prev-active? next-active?)
-                (persist-telemetry-lifecycle-async! state-dir nid ledger)))
-            (catch :default _ nil)))
-        publish-once!
-        (fn []
-          (let [auth-pub (:default-sender rt)
-                auth-priv (:node-privkey rt)]
-            (when (and auth-pub auth-priv)
-              (try
-                (let [now-ms (.now js/Date)
-                      inst @(:subnet-atom rt)
-                      sid (or (:subnet-id inst) "bitecho.org/infra")
-                      vnode (:validator-node rt)
-                      vst (when-let [sa (:state-atom vnode)] @sa)
-                      v-peer-conns (when-let [pc (:peer-conns vnode)] @pc)
-                      conn-diag (when v-peer-conns
-                                  (core-mesh/mesh-conn-diagnostics-summary v-peer-conns nil))
-                      mem (.memoryUsage js/process)
-                      heap-used (.-heapUsed mem)
-                      heap-slope (record-heap-sample! now-ms heap-used)
-                      rtm @runtime-metrics-atom
-                      lag-samples (:loop-lag-samples rtm)
-                      lag-p99 (obs/p99-ms lag-samples)
-                      lag-max (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
-                      head-ep (long (or (:epoch vst) (:epoch inst) 0))
-                      fin-ep (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
-                      rt-shell (when-let [sa (:shell-atom rt)] @sa)
-                      active-waiters (if waiters-atom
-                                       (reduce-kv (fn [acc _ s] (+ acc (count s))) 0 @waiters-atom)
-                                       0)
-                      failed-now (long (or (:failed-receipts-count vst) 0))
-                      verr-now (long (or (:validator-event-error-count @runtime-metrics-atom) 0))
-                      http-5xx-now (long (or (:http-5xx-count rtm) 0))
-                      prev-r (:prev-rates @pub-atom)
-                      failed-delta (if prev-r (max 0 (- failed-now (:failed prev-r))) 0)
-                      verr-delta (if prev-r (max 0 (- verr-now (:verr prev-r))) 0)
-                      http-5xx-delta (if prev-r (max 0 (- http-5xx-now (:http-5xx prev-r))) 0)
-                      _ (swap! pub-atom assoc :prev-rates {:failed failed-now :verr verr-now :http-5xx http-5xx-now})
-                      ledger (swap! ledger-atom obs/record-stall-sample
-                                    {:node-id nid
-                                     :now-ms now-ms
-                                     :head-epoch head-ep
-                                     :finalized-epoch fin-ep
-                                     :max-frozen-ms obs/default-max-frozen-ms})
-                      _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
-                      pub (obs/prepare-telemetry-publication
-                           {:node-id nid
-                            :version full-node-version
-                            :bundle-sha256 (running-bundle-sha256)
-                            :uptime-ms (max 0 (- now-ms started-ms))
-                            :restart-count (:restart-count ledger)
-                            :restart-causes (:restart-causes ledger)
-                            :downtime-events (obs/effective-downtime-events ledger now-ms)
-                            :daily-rollups (:daily-rollups ledger)
-                            :head-epoch head-ep
-                            :finalized-epoch fin-ep
-                            :runtime-summary {:rss-bytes (.-rss mem)
-                                              :heap-used-bytes heap-used
-                                              :heap-total-bytes (.-heapTotal mem)
-                                              :heap-slope-bytes-per-min (Math/round heap-slope)
-                                              :v8-heap-headroom-pct (sample-v8-heap-headroom-pct)
-                                              :event-loop-lag-p99-ms lag-p99
-                                              :event-loop-lag-max-ms lag-max
-                                              :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
-                                              :snapshot-encode-cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
-                                              :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
-                                              :runtime "nodejs"}
-                            :service-counters {:pointer-count (count (get-in inst [:data :pointers] {}))
-                                               :poll-count (long (or (get-in rtm [:poll-telemetry :poll-count]) 0))
-                                               :active-waiters active-waiters
-                                               :http-5xx-last-60s http-5xx-delta
-                                               :validator-event-errors verr-now
-                                               :validator-event-errors-last-60s verr-delta
-                                               :failed-receipts failed-now
-                                               :failed-receipts-last-60s failed-delta}
-                            :defense-counters {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) (:dropped rt-shell) 0))
-                                               :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) (:ignored-stale rt-shell) 0))}})
-                      existing (get-in inst [:data :pointers [(str sid) (:path pub)]])
-                      prev-on-chain (long (or (:pointer/seq existing) 0))
-                      next-seq (:seq (swap! pub-atom update :seq (fn [prev] (max (inc (long prev)) (inc prev-on-chain) (quot now-ms 1000)))))
-                      blob (data/make-blob (:edn-bytes pub) "application/edn")
-                      ptr-res (rc/sign-record-pointer
-                               auth-priv
-                               {:pointer/authority auth-pub
-                                :pointer/subnet (str sid)
-                                :pointer/path (:path pub)
-                                :pointer/seq next-seq
-                                :pointer/target (:blob/cid blob)
-                                :pointer/proof {:proof/type :self}})]
-                  (if-not (:ok? ptr-res)
+          (let [inst @(:subnet-atom rt)
+                vst (when-let [sa (get-in rt [:validator-node :state-atom])] @sa)]
+            {:head-epoch (long (or (:epoch vst) (:epoch inst) 0))
+             :finalized-epoch (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))}))]
+    (start-node-telemetry-loop!
+     {:node-id node-id
+      :state-dir (:state-dir rt)
+      :pub-key :infra-telemetry-pub
+      :ledger-key :infra-telemetry-ledger
+      :initial-pub-state {:seq 0 :sla-seq 0 :idx-seq 0 :prev-rates nil}
+      :initial-delay-ms 10000
+      :read-epochs-fn read-epochs!
+      :auth-fn (fn [] {:auth-pub (:default-sender rt) :auth-priv (:node-privkey rt)})
+      :build-metrics-fn
+      (fn [rtm]
+        (let [inst @(:subnet-atom rt)
+              vnode (:validator-node rt)
+              vst (when-let [sa (:state-atom vnode)] @sa)
+              v-peer-conns (when-let [pc (:peer-conns vnode)] @pc)
+              conn-diag (when v-peer-conns (core-mesh/mesh-conn-diagnostics-summary v-peer-conns nil))
+              rt-shell (when-let [sa (:shell-atom rt)] @sa)
+              active-waiters (if waiters-atom (reduce-kv (fn [acc _ s] (+ acc (count s))) 0 @waiters-atom) 0)
+              failed-now (long (or (:failed-receipts-count vst) 0))
+              verr-now (long (or (:validator-event-error-count rtm) 0))
+              http-5xx-now (long (or (:http-5xx-count rtm) 0))]
+          {:head-epoch (long (or (:epoch vst) (:epoch inst) 0))
+           :finalized-epoch (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
+           :rate-counters {:failed failed-now :verr verr-now :http-5xx http-5xx-now}
+           :service-counters-fn
+           (fn [d]
+             {:pointer-count (count (get-in inst [:data :pointers] {}))
+              :poll-count (long (or (get-in rtm [:poll-telemetry :poll-count]) 0))
+              :active-waiters active-waiters
+              :http-5xx-last-60s (:http-5xx d)
+              :validator-event-errors verr-now
+              :validator-event-errors-last-60s (:verr d)
+              :failed-receipts failed-now
+              :failed-receipts-last-60s (:failed d)})
+           :defense-counters
+           {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) (:dropped rt-shell) 0))
+            :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) (:ignored-stale rt-shell) 0))}
+           :extra {:inst inst :sid (or (:subnet-id inst) "bitecho.org/infra")}}))
+      :publish-fn
+      (fn [{:keys [nid now-ms auth-pub auth-priv pub-atom pub extra]}]
+        (let [{:keys [inst sid]} extra
+              publish-artifact!
+              (fn [src-inst art-pub seq-key diag-reason]
+                (let [existing (get-in src-inst [:data :pointers [(str sid) (:path art-pub)]])
+                      next-s (get (swap! pub-atom update seq-key
+                                         #(server-shared/next-monotonic-telemetry-seq % now-ms (:pointer/seq existing)))
+                                  seq-key)
+                      art-blob (data/make-blob (:edn-bytes art-pub) "application/edn")
+                      art-ptr-res (rc/sign-record-pointer
+                                   auth-priv
+                                   {:pointer/authority auth-pub :pointer/subnet (str sid)
+                                    :pointer/path (:path art-pub) :pointer/seq next-s
+                                    :pointer/target (:blob/cid art-blob) :pointer/proof {:proof/type :self}})]
+                  (if-not (:ok? art-ptr-res)
                     (apply-shell-event! (:shell-atom rt)
-                                        {:type :diagnose
-                                         :reason :telemetry-digest-publish-rejected
-                                         :error (:error ptr-res)
-                                         :path (:path pub)})
-                    (let [ptr (:pointer ptr-res)]
-                      (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                      (let [res (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms})]
+                                        {:type :diagnose :reason diag-reason :error (:error art-ptr-res) :path (:path art-pub)})
+                    (do
+                      (submit-subnet-event! rt {:type :put-blob :blob art-blob :sender auth-pub :now-ms now-ms})
+                      (let [res (submit-subnet-event! rt {:type :publish-pointer :pointer (:pointer art-ptr-res) :sender auth-pub :now-ms now-ms})]
                         (when-not (:applied? res)
                           (apply-shell-event! (:shell-atom rt)
-                                              {:type :diagnose
-                                               :reason :telemetry-digest-publish-rejected
-                                               :error (:error res)
-                                               :path (:path pub)})))))
-                  ;; Publish cluster-wide `sla/latest.edn` (24h/7d/30d) + `telemetry/index.edn`
-                  ;; from the current infra leader (replicated 3/3 via submit-subnet-event!)
-                  (let [fresh-inst @(:subnet-atom rt)
-                        leader-id (get-in fresh-inst [:leader-election :leader-id])
-                        publish-cluster-rollups? (or (nil? leader-id)
-                                                     (= (if (keyword? leader-id) (name leader-id) (str leader-id)) nid))
-                        digests (when publish-cluster-rollups?
-                                  (collect-published-telemetry-digests rt fresh-inst now-ms))]
-                    (when (seq digests)
-                      (let [publish-cluster-artifact!
-                            (fn [art-pub seq-key diag-reason]
-                              (let [art-existing (get-in fresh-inst [:data :pointers [(str sid) (:path art-pub)]])
-                                    prev-seq (long (or (:pointer/seq art-existing) 0))
-                                    next-s (get (swap! pub-atom update seq-key
-                                                       (fn [prev] (max (inc (long (or prev 0))) (inc prev-seq) (quot now-ms 1000))))
-                                                seq-key)
-                                    art-blob (data/make-blob (:edn-bytes art-pub) "application/edn")
-                                    art-ptr-res (rc/sign-record-pointer
-                                                 auth-priv
-                                                 {:pointer/authority auth-pub
-                                                  :pointer/subnet (str sid)
-                                                  :pointer/path (:path art-pub)
-                                                  :pointer/seq next-s
-                                                  :pointer/target (:blob/cid art-blob)
-                                                  :pointer/proof {:proof/type :self}})]
-                                (if-not (:ok? art-ptr-res)
-                                  (apply-shell-event! (:shell-atom rt)
-                                                      {:type :diagnose
-                                                       :reason diag-reason
-                                                       :error (:error art-ptr-res)
-                                                       :path (:path art-pub)})
-                                  (let [art-ptr (:pointer art-ptr-res)]
-                                    (submit-subnet-event! rt {:type :put-blob :blob art-blob :sender auth-pub :now-ms now-ms})
-                                    (let [art-res (submit-subnet-event! rt {:type :publish-pointer :pointer art-ptr :sender auth-pub :now-ms now-ms})]
-                                      (when-not (:applied? art-res)
-                                        (apply-shell-event! (:shell-atom rt)
-                                                            {:type :diagnose
-                                                             :reason diag-reason
-                                                             :error (:error art-res)
-                                                             :path (:path art-pub)})))))))]
-                        (publish-cluster-artifact!
-                         (obs/prepare-sla-publication digests {:window-ms 86400000 :now-ms now-ms})
-                         :sla-seq
-                         :sla-report-publish-rejected)
-                        (publish-cluster-artifact!
-                         (obs/prepare-telemetry-index-publication digests {:now-ms now-ms :subnet (str sid)})
-                         :idx-seq
-                         :telemetry-index-publish-rejected)))))
-                (catch :default e
-                  (apply-shell-event! (:shell-atom rt)
-                                      {:type :diagnose
-                                       :reason :telemetry-digest-build-failed
-                                       :detail (.-message e)}))))))
-        t0 (js/setTimeout publish-once! 10000)
-        iv-sample (js/setInterval sample-stall-10s! 10000)
-        iv (js/setInterval publish-once! 60000)]
-    (fn []
-      (js/clearTimeout t0)
-      (js/clearInterval iv-sample)
-      (js/clearInterval iv)
-      (persist-telemetry-shutdown-marker! state-dir nid ledger-atom))))
+                                              {:type :diagnose :reason diag-reason :error (:error res) :path (:path art-pub)})))))))]
+          (publish-artifact! inst pub :seq :telemetry-digest-publish-rejected)
+          (let [fresh-inst @(:subnet-atom rt)
+                leader-id (get-in fresh-inst [:leader-election :leader-id])
+                digests (when (or (nil? leader-id)
+                                  (= (if (keyword? leader-id) (name leader-id) (str leader-id)) nid))
+                          (collect-published-telemetry-digests rt fresh-inst now-ms))]
+            (when (seq digests)
+              (publish-artifact! fresh-inst (obs/prepare-sla-publication digests {:window-ms 86400000 :now-ms now-ms})
+                                 :sla-seq :sla-report-publish-rejected)
+              (publish-artifact! fresh-inst (obs/prepare-telemetry-index-publication digests {:now-ms now-ms :subnet (str sid)})
+                                 :idx-seq :telemetry-index-publish-rejected)))))
+      :on-error-fn
+      (fn [_ e]
+        (apply-shell-event! (:shell-atom rt)
+                            {:type :diagnose :reason :telemetry-digest-build-failed :detail (.-message e)}))})))
 
 (defn- start-peer-heartbeat-loop!
   [config rt]

@@ -2512,6 +2512,22 @@
                       :response/headers {"Allow" "GET, HEAD, POST" "Content-Type" "application/json; charset=utf-8"}
                       :response/body (json/write-str {"ok" false "error" "method-not-allowed"})}))))
 
+(defn- send-http-json!
+  ([exchange status body]
+   (send-http-json! exchange status nil body))
+  ([exchange status extra-headers body]
+   (send-response exchange
+                  {:response/status status
+                   :response/headers (merge {"Content-Type" "application/json; charset=utf-8"} extra-headers)
+                   :response/body (json/write-str body)})))
+
+(defn- send-http-artifact-gate-rejected!
+  [exchange target-rt kind gate]
+  (let [{:keys [status headers body diagnose]} (server-shared/build-artifact-gate-rejection kind gate)]
+    (when (and (:diagnostics-atom target-rt) diagnose)
+      (swap! (:diagnostics-atom target-rt) update (:reason diagnose) (fnil inc 0)))
+    (send-http-json! exchange status headers body)))
+
 (defn handle-artifact-endpoint
   "Dispatches HTTP /artifact/v1/* endpoints (BIP-004 D30):
    - POST /artifact/v1/blob
@@ -2523,74 +2539,35 @@
         clean-path (str/replace path #"/+$" "")
         now-ms (System/currentTimeMillis)]
     (if-not target-rt
-      (send-response exchange
-                     {:response/status 503
-                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                      :response/body (json/write-str {"ok" false "error" "subnet-runtime-unavailable"})})
+      (send-http-json! exchange 503 {"ok" false "error" "subnet-runtime-unavailable"})
       (let [def-st (when-let [da (:defense-atom target-rt)] @da)
             meter-policy (transport-rpc/resolve-storage-metering-policy config)
             replicated? (= "true" (str/lower-case (str (or (first (get (:request/headers req) :header/x-bitecho-artifact-replicated)) ""))))]
         (cond
           (= clean-path "/artifact/v1/blob")
           (if-not (= method :POST)
-            (send-response exchange
-                           {:response/status 405
-                            :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
             (let [peer-auth-hdr (first (get (:request/headers req) :header/x-bitecho-artifact-auth))
-                  pre-enf-gate (if (and (= :enforce (:metering-mode meter-policy))
-                                        replicated?
-                                        (not (str/blank? (str peer-auth-hdr))))
-                                 ;; Defer final enforcement verdict until peer HMAC is verified against body
-                                 {:admitted? true :mode :enforce}
-                                 (core-infra/evaluate-http-artifact-enforcement
-                                  {:method :POST
-                                   :path clean-path
-                                   :metering-mode (:metering-mode meter-policy)
-                                   :replicated? replicated?
-                                   :peer-auth-verified? false}))]
-              (if-not (:admitted? pre-enf-gate)
-                (do
-                  (when-let [da (:diagnostics-atom target-rt)]
-                    (swap! da update (get-in pre-enf-gate [:diagnose :reason]) (fnil inc 0)))
-                  (send-response exchange
-                                 {:response/status (:status pre-enf-gate)
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str {"ok" false
-                                                                  "error" (name (:error pre-enf-gate))
-                                                                  "mode" (name (:mode pre-enf-gate))})}))
-                (let [defer-peer-pressure? (and replicated? (not (str/blank? (str peer-auth-hdr))))
-                      p-gate (if defer-peer-pressure?
+                  {:keys [gate defer-peer-pressure?]}
+                  (server-shared/evaluate-artifact-blob-pre-enforcement
+                   {:method :POST :path clean-path :metering-mode (:metering-mode meter-policy)
+                    :replicated? replicated? :peer-auth-hdr peer-auth-hdr})]
+              (if-not (:admitted? gate)
+                (send-http-artifact-gate-rejected! exchange target-rt :enforcement gate)
+                (let [p-gate (if defer-peer-pressure?
                                {:admitted? true}
                                (core-infra/evaluate-artifact-http-pressure
-                                {:pressure-state (:pressure-state def-st)
-                                 :backoff-ms (:backoff-ms def-st)
-                                 :method :POST
-                                 :replicated? replicated?
-                                 :peer-auth-verified? false}))]
+                                {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
+                                 :method :POST :replicated? replicated? :peer-auth-verified? false}))]
                   (if-not (:admitted? p-gate)
-                    (do
-                      (when-let [da (:diagnostics-atom target-rt)]
-                        (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0)))
-                      (send-response exchange
-                                     {:response/status (:status p-gate)
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"
-                                                         "Retry-After" (str (:retry-after-sec p-gate))}
-                                      :response/body (json/write-str {"ok" false
-                                                                      "error" (:error p-gate)
-                                                                      "retry_after_ms" (:retry-after-ms p-gate)})}))
+                    (send-http-artifact-gate-rejected! exchange target-rt :pressure p-gate)
                     (let [req-max (long (or (get-in config [:http :max-artifact-blob-bytes])
                                             chunk-const/max-chunk-bytes))
-                          clamp-res (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max)
-                          max-blob (:value clamp-res)
+                          max-blob (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))
                           [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                                         (read-body-bounded is max-blob))]
                       (if body-exceeded?
-                        (send-response exchange
-                                       {:response/status 413
-                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                        :response/body (json/write-str {"ok" false "error" "payload-too-large"
-                                                                        "max_chunk_bytes" max-blob})})
+                        (send-http-json! exchange 413 {"ok" false "error" "payload-too-large" "max_chunk_bytes" max-blob})
                         (let [ct (first (get (:request/headers req) :header/content-type ""))
                               header-cid (first (get (:request/headers req) :header/x-bitecho-blob-cid))
                               parsed-json (when (and body-bytes
@@ -2609,143 +2586,77 @@
                                                                               :media-type (if (str/blank? (str ct)) "application/octet-stream" (str ct))
                                                                               :cid header-cid}))]
                           (if-not (:ok? blob-res)
-                            (send-response exchange
-                                           {:response/status 400
-                                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                            :response/body (json/write-str {"ok" false
-                                                                            "error" (name (or (:error blob-res) :invalid-blob))})})
+                            (send-http-json! exchange 400 {"ok" false "error" (name (or (:error blob-res) :invalid-blob))})
                             (let [blob (:blob blob-res)
                                   blob-len (alength ^bytes (:blob/bytes blob))
                                   quota-res (infra/check-chunk-store-quota! target-rt config blob-len)
-                                  auth-res (if replicated?
-                                             (let [secret-bytes (resolve-relay-shared-secret config)
-                                                   expected (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
+                                  secret-bytes (when replicated? (resolve-relay-shared-secret config))
+                                  auth-res (server-shared/evaluate-artifact-blob-post-auth
+                                            {:replicated? replicated?
+                                             :expected-hmac (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
                                                               (compute-relay-auth-hmac secret-bytes "/artifact/v1/blob" (or body-bytes (byte-array 0))))
-                                                   got (first (get (:request/headers req) :header/x-bitecho-artifact-auth))]
-                                               (if (core-infra/verify-peer-artifact-hmac expected got)
-                                                 {:ok? true
-                                                  :sender (or (first (get (:request/headers req) :header/x-bitecho-pubkey))
-                                                              (:default-sender target-rt))}
-                                                 {:ok? false
-                                                  :error :invalid-peer-artifact-auth
-                                                  :diagnose {:effect :diagnose
-                                                             :type :diagnose
-                                                             :reason :http-blob-auth-failed
-                                                             :error :invalid-peer-artifact-auth}}))
-                                             (core-infra/verify-http-blob-auth
-                                              {:pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
-                                               :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
-                                               :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
-                                               :epoch-str (first (get (:request/headers req) :header/x-bitecho-blob-epoch))
-                                               :cid (:blob/cid blob)
-                                               :now-ms now-ms
-                                               :server-epoch (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
-                                                                         (:last-executed-finalized-epoch @sa))
-                                                                       (when-let [sa (:subnet-atom target-rt)]
-                                                                         (:epoch @sa))
-                                                                       0))}))
+                                             :got-hmac peer-auth-hdr
+                                             :pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
+                                             :default-sender (:default-sender target-rt)
+                                             :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
+                                             :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
+                                             :epoch-str (first (get (:request/headers req) :header/x-bitecho-blob-epoch))
+                                             :cid (:blob/cid blob)
+                                             :now-ms now-ms
+                                             :server-epoch (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
+                                                                       (:last-executed-finalized-epoch @sa))
+                                                                     (when-let [sa (:subnet-atom target-rt)]
+                                                                       (:epoch @sa))
+                                                                     0))})
                                   peer-auth-ok? (and replicated? (true? (:ok? auth-res)))
                                   post-enf-gate (core-infra/evaluate-http-artifact-enforcement
-                                                 {:method :POST
-                                                  :path clean-path
-                                                  :metering-mode (:metering-mode meter-policy)
-                                                  :replicated? replicated?
-                                                  :peer-auth-verified? peer-auth-ok?})
+                                                 {:method :POST :path clean-path :metering-mode (:metering-mode meter-policy)
+                                                  :replicated? replicated? :peer-auth-verified? peer-auth-ok?})
                                   post-p-gate (if defer-peer-pressure?
                                                 (core-infra/evaluate-artifact-http-pressure
-                                                 {:pressure-state (:pressure-state def-st)
-                                                  :backoff-ms (:backoff-ms def-st)
-                                                  :method :POST
-                                                  :replicated? replicated?
-                                                  :peer-auth-verified? peer-auth-ok?})
+                                                 {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
+                                                  :method :POST :replicated? replicated? :peer-auth-verified? peer-auth-ok?})
                                                 {:admitted? true})]
                               (when (and (:admitted? post-p-gate) (:diagnose post-p-gate))
                                 (when-let [da (:diagnostics-atom target-rt)]
                                   (swap! da update (get-in post-p-gate [:diagnose :reason]) (fnil inc 0))))
                               (cond
                                 (not (:admitted? post-enf-gate))
-                                (do
-                                  (when-let [da (:diagnostics-atom target-rt)]
-                                    (swap! da update (get-in post-enf-gate [:diagnose :reason]) (fnil inc 0)))
-                                  (send-response exchange
-                                                 {:response/status (:status post-enf-gate)
-                                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                                  :response/body (json/write-str {"ok" false
-                                                                                  "error" (name (:error post-enf-gate))
-                                                                                  "mode" (name (:mode post-enf-gate))})}))
+                                (send-http-artifact-gate-rejected! exchange target-rt :enforcement post-enf-gate)
 
                                 (not (:admitted? post-p-gate))
-                                (do
-                                  (when-let [da (:diagnostics-atom target-rt)]
-                                    (swap! da update (get-in post-p-gate [:diagnose :reason]) (fnil inc 0)))
-                                  (send-response exchange
-                                                 {:response/status (:status post-p-gate)
-                                                  :response/headers {"Content-Type" "application/json; charset=utf-8"
-                                                                     "Retry-After" (str (:retry-after-sec post-p-gate))}
-                                                  :response/body (json/write-str {"ok" false
-                                                                                  "error" (:error post-p-gate)
-                                                                                  "retry_after_ms" (:retry-after-ms post-p-gate)})}))
+                                (send-http-artifact-gate-rejected! exchange target-rt :pressure post-p-gate)
 
                                 (not (:ok? quota-res))
-                                (send-response exchange
-                                               {:response/status 507
-                                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                                :response/body (json/write-str {"ok" false
-                                                                                "error" "chunk-store-quota-exceeded"
-                                                                                "bytes_at_rest" (:bytes-at-rest quota-res)
-                                                                                "quota_bytes" (:quota-bytes quota-res)})})
+                                (send-http-json! exchange 507 {"ok" false "error" "chunk-store-quota-exceeded"
+                                                               "bytes_at_rest" (:bytes-at-rest quota-res)
+                                                               "quota_bytes" (:quota-bytes quota-res)})
 
                                 (not (:ok? auth-res))
                                 (do
                                   (when-let [da (:diagnostics-atom target-rt)]
                                     (swap! da update :http-blob-auth-failed (fnil inc 0)))
-                                  (send-response exchange
-                                                 {:response/status (if (:retryable? auth-res) 503 403)
-                                                  :response/headers (cond-> {"Content-Type" "application/json; charset=utf-8"}
-                                                                      (:retryable? auth-res) (assoc "Retry-After" "5"))
-                                                  :response/body (json/write-str {"ok" false
-                                                                                  "error" (name (or (:error auth-res) :http-blob-auth-failed))})}))
+                                  (send-http-json! exchange
+                                                   (if (:retryable? auth-res) 503 403)
+                                                   (when (:retryable? auth-res) {"Retry-After" "5"})
+                                                   {"ok" false "error" (name (or (:error auth-res) :http-blob-auth-failed))}))
 
                                 :else
                                 (let [_ (when (and (:legacy-wallclock? auth-res) (:diagnostics-atom target-rt))
                                           (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-blob-auth (fnil inc 0)))
-                                      sender (:sender auth-res)
                                       sub-res (infra/submit-event! target-rt
-                                                                   {:type :put-blob
-                                                                    :blob blob
-                                                                    :sender sender
-                                                                    :now-ms now-ms})]
+                                                                   {:type :put-blob :blob blob :sender (:sender auth-res) :now-ms now-ms})]
                                   (if-not (:applied? sub-res)
-                                    (let [err-kw (or (:error sub-res) :put-blob-rejected)
-                                          status (cond
-                                                   (contains? #{:not-in-allowlist :unauthorized-pointer-authority
-                                                                :invalid-or-missing-dac :mtls-admission-denied
-                                                                :insufficient-stake :invalid-blob-cid}
-                                                              err-kw) 403
-                                                   (= :payload-too-large err-kw) 413
-                                                   (= :self-path-owner-blob-rate-limited err-kw) 429
-                                                   (= :chunk-store-quota-exceeded err-kw) 507
-                                                   :else 503)]
+                                    (let [err-kw (or (:error sub-res) :put-blob-rejected)]
                                       (when-let [da (:diagnostics-atom target-rt)]
                                         (swap! da update :http-blob-rejected (fnil inc 0)))
-                                      (send-response exchange
-                                                     {:response/status status
-                                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                                      :response/body (json/write-str {"ok" false
-                                                                                      "error" (name err-kw)})}))
-                                    (send-response exchange
-                                                   {:response/status 200
-                                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                                    :response/body (json/write-str {"ok" true
-                                                                                    "cid" (:blob/cid blob)
-                                                                                    "size_bytes" blob-len})}))))))))))))))
+                                      (send-http-json! exchange (server-shared/classify-blob-put-error-status err-kw)
+                                                       {"ok" false "error" (name err-kw)}))
+                                    (send-http-json! exchange 200 {"ok" true "cid" (:blob/cid blob) "size_bytes" blob-len}))))))))))))))
 
           (str/starts-with? clean-path "/artifact/v1/blob/")
           (if-not (or (= method :GET) (= method :HEAD))
-            (send-response exchange
-                           {:response/status 405
-                            :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (send-http-json! exchange 405 {"Allow" "GET, HEAD"} {"ok" false "error" "method-not-allowed"})
             (let [req-cid (subs clean-path (count "/artifact/v1/blob/"))
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
                   qparams (parse-query-params (get-in req [:request/uri :query]))
@@ -2763,11 +2674,8 @@
                                   :ts-str (hdr-fn :header/x-bitecho-read-ts)
                                   :epoch-str (hdr-fn :header/x-bitecho-read-epoch)
                                   :nonce (hdr-fn :header/x-bitecho-read-nonce)
-                                  :method (name method)
-                                  :path clean-path
-                                  :subnet (or q-subnet "")
-                                  :now-ms now-read-ms
-                                  :server-epoch srv-ep})
+                                  :method (name method) :path clean-path :subnet (or q-subnet "")
+                                  :now-ms now-read-ms :server-epoch srv-ep})
                   _ (when (and (:ok? raw-read-auth) (:legacy-wallclock? raw-read-auth) (:diagnostics-atom target-rt))
                       (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-read-auth (fnil inc 0)))
                   read-auth (if-not (:ok? raw-read-auth)
@@ -2778,98 +2686,55 @@
                                                (fn [m]
                                                  (let [nr (core-infra/check-and-record-http-read-nonce
                                                            (:http-read-nonces m)
-                                                           {:reader (:reader raw-read-auth)
-                                                            :nonce (:nonce raw-read-auth)
-                                                            :auth-version (:auth-version raw-read-auth)
-                                                            :epoch (:epoch raw-read-auth)
-                                                            :ts-ms (:ts-ms raw-read-auth)
-                                                            :server-epoch srv-ep
-                                                            :now-ms now-read-ms})]
+                                                           {:reader (:reader raw-read-auth) :nonce (:nonce raw-read-auth)
+                                                            :auth-version (:auth-version raw-read-auth) :epoch (:epoch raw-read-auth)
+                                                            :ts-ms (:ts-ms raw-read-auth) :server-epoch srv-ep :now-ms now-read-ms})]
                                                    (vreset! nr-ref nr)
                                                    (cond-> (assoc m :http-read-nonces (:nonces nr))
                                                      (not (:ok? nr)) (update (get-in nr [:diagnose :reason] :http-read-nonce-replayed) (fnil inc 0))))))
                                       nr @nr-ref]
-                                  (if (:ok? nr)
-                                    raw-read-auth
-                                    {:ok? false :error (:error nr) :diagnose (:diagnose nr)}))
+                                  (if (:ok? nr) raw-read-auth {:ok? false :error (:error nr) :diagnose (:diagnose nr)}))
                                 raw-read-auth))
                   kb-read-acl (when (:ok? read-auth)
                                 (core-infra/evaluate-blob-read-acl
-                                 {:cid req-cid
-                                  :matching-ptrs matching-ptrs
-                                  :requested-subnet q-subnet
+                                 {:cid req-cid :matching-ptrs matching-ptrs :requested-subnet q-subnet
                                   :default-subnet (:subnet-id inst)
                                   :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
-                                  :reader-pubkey (:reader read-auth)
-                                  :read-auth-ok? true
-                                  :current-epoch 0
-                                  :enforce-read-acl? true}))
+                                  :reader-pubkey (:reader read-auth) :read-auth-ok? true
+                                  :current-epoch 0 :enforce-read-acl? true}))
                   admitted-kb-sub (when (and (:admitted? kb-read-acl) (= :allowlist (:policy kb-read-acl)))
                                     (:subnet kb-read-acl))
                   pub-blob-cids (server-shared/effective-public-blob-cids
-                                 inst
-                                 (or (:public-blob-cids config) (:public-blob-cids meter-policy))
-                                 (:subnet-atom target-rt)
-                                 #(read-jvm-config-blob-utf8 target-rt %))
+                                 inst (or (:public-blob-cids config) (:public-blob-cids meter-policy))
+                                 (:subnet-atom target-rt) #(read-jvm-config-blob-utf8 target-rt %))
                   pub-web-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
                   enf-gate (core-infra/evaluate-http-artifact-enforcement
-                            {:method method
-                             :path clean-path
-                             :metering-mode (:metering-mode meter-policy)
-                             :replicated? false
-                             :peer-auth-verified? false
-                             :public-blob-cids pub-blob-cids
+                            {:method method :path clean-path :metering-mode (:metering-mode meter-policy)
+                             :replicated? false :peer-auth-verified? false :public-blob-cids pub-blob-cids
                              :public-web-pointer-target? pub-web-target?
                              :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
-                                                            matching-ptrs
-                                                            admitted-kb-sub
-                                                            (:ok? read-auth))
+                                                            matching-ptrs admitted-kb-sub (:ok? read-auth))
                              :allow-unauthenticated-blob-get? (or (:allow-unauthenticated-blob-get? config)
                                                                   (:allow-unauthenticated-blob-get? meter-policy))})]
               (if-not (:admitted? enf-gate)
-                (do
-                  (when-let [da (:diagnostics-atom target-rt)]
-                    (swap! da update (get-in enf-gate [:diagnose :reason]) (fnil inc 0)))
-                  (send-response exchange
-                                 {:response/status (:status enf-gate)
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str {"ok" false
-                                                                  "error" (name (:error enf-gate))
-                                                                  "mode" (name (:mode enf-gate))})}))
+                (send-http-artifact-gate-rejected! exchange target-rt :enforcement enf-gate)
                 (let [pub-read-acl (core-infra/evaluate-blob-read-acl
-                                    {:cid (core-infra/normalize-cid req-cid)
-                                     :matching-ptrs matching-ptrs
-                                     :requested-subnet q-subnet
-                                     :default-subnet (:subnet-id inst)
+                                    {:cid (core-infra/normalize-cid req-cid) :matching-ptrs matching-ptrs
+                                     :requested-subnet q-subnet :default-subnet (:subnet-id inst)
                                      :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
-                                     :reader-pubkey (:reader read-auth)
-                                     :read-auth-ok? (boolean (:ok? read-auth))
-                                     :public-blob-cids pub-blob-cids
-                                     :current-epoch srv-ep
-                                     :enforce-read-acl? true})
+                                     :reader-pubkey (:reader read-auth) :read-auth-ok? (boolean (:ok? read-auth))
+                                     :public-blob-cids pub-blob-cids :current-epoch srv-ep :enforce-read-acl? true})
                       public-read-tier? (boolean (or pub-web-target?
                                                      (= :public (:policy pub-read-acl))
                                                      (contains? (set pub-blob-cids) (core-infra/normalize-cid req-cid))))
                       p-gate (core-infra/evaluate-artifact-http-pressure
-                              {:pressure-state (:pressure-state def-st)
-                               :backoff-ms (:backoff-ms def-st)
-                               :method :GET
-                               :replicated? replicated?
-                               :public-read-tier? public-read-tier?})]
+                              {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
+                               :method :GET :replicated? replicated? :public-read-tier? public-read-tier?})]
                   (when (and (:admitted? p-gate) (:diagnose p-gate))
                     (when-let [da (:diagnostics-atom target-rt)]
                       (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0))))
                   (if-not (:admitted? p-gate)
-                    (do
-                      (when-let [da (:diagnostics-atom target-rt)]
-                        (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0)))
-                      (send-response exchange
-                                     {:response/status (:status p-gate)
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"
-                                                         "Retry-After" (str (:retry-after-sec p-gate))}
-                                      :response/body (json/write-str {"ok" false
-                                                                      "error" (:error p-gate)
-                                                                      "retry_after_ms" (:retry-after-ms p-gate)})}))
+                    (send-http-artifact-gate-rejected! exchange target-rt :pressure p-gate)
                     (let [cid (subs clean-path (count "/artifact/v1/blob/"))
                           res (infra/resolve-cid-blob! target-rt cid)]
                       (if (:ok? res)
@@ -2884,42 +2749,24 @@
                             (if-let [[start end] (parse-byte-range range-hdr total-size)]
                               (let [part-len (inc (- end start))
                                     hdrs (chunk-const/safe-blob-response-headers
-                                          {:cid (:blob/cid b)
-                                           :content-type ct
-                                           :content-length part-len
+                                          {:cid (:blob/cid b) :content-type ct :content-length part-len
                                            :content-range (str "bytes " start "-" end "/" total-size)})
                                     body (cond
                                            (= method :HEAD) nil
                                            tier1? (Arrays/copyOfRange bs (int start) (int (inc end)))
                                            :else {:file disk-file :offset start :length part-len})]
-                                (send-response exchange
-                                               {:response/status 206
-                                                :response/headers hdrs
-                                                :response/body body}))
+                                (send-response exchange {:response/status 206 :response/headers hdrs :response/body body}))
                               (send-response exchange
                                              {:response/status 416
                                               :response/headers (chunk-const/safe-blob-response-headers
-                                                                 {:cid (:blob/cid b)
-                                                                  :content-type ct
-                                                                  :content-length 0
+                                                                 {:cid (:blob/cid b) :content-type ct :content-length 0
                                                                   :content-range (str "bytes */" total-size)})
                                               :response/body nil}))
                             (let [hdrs (chunk-const/safe-blob-response-headers
-                                        {:cid (:blob/cid b)
-                                         :content-type ct
-                                         :content-length total-size})
-                                  body (cond
-                                         (= method :HEAD) nil
-                                         tier1? bs
-                                         :else {:file disk-file :offset 0 :length total-size})]
-                              (send-response exchange
-                                             {:response/status 200
-                                              :response/headers hdrs
-                                              :response/body body}))))
-                        (send-response exchange
-                                       {:response/status 404
-                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                        :response/body (json/write-str {"ok" false "error" "blob-not-found" "cid" cid})}))))))))
+                                        {:cid (:blob/cid b) :content-type ct :content-length total-size})
+                                  body (cond (= method :HEAD) nil tier1? bs :else {:file disk-file :offset 0 :length total-size})]
+                              (send-response exchange {:response/status 200 :response/headers hdrs :response/body body}))))
+                        (send-http-json! exchange 404 {"ok" false "error" "blob-not-found" "cid" cid}))))))))
 
           (= clean-path "/artifact/v1/pointer")
           (cond
@@ -2928,60 +2775,33 @@
                   req-path (or (get qparams "path") "")
                   req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                  ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
-              (if-not ptr
-                (send-response exchange
-                               {:response/status 404
-                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                :response/body (json/write-str {"ok" false
-                                                                "error" "pointer-not-found"
-                                                                "subnet" (or req-subnet (:subnet-id inst))
-                                                                "path" req-path})})
-                (let [headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
-                                       "Cache-Control" "no-store"}
-                                (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
-                      body (pr-str {:ok true
-                                    :subnet (:pointer/subnet ptr)
-                                    :path (:pointer/path ptr)
-                                    :cid (:pointer/target ptr)
-                                    :seq (:pointer/seq ptr)
-                                    :authority (:pointer/authority ptr)
-                                    :pointer ptr})]
-                  (send-response exchange
-                                 {:response/status 200
-                                  :response/headers headers
-                                  :response/body (when-not (= method :HEAD) body)}))))
+                  ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)
+                  pr (server-shared/build-pointer-get-response
+                      {:ptr ptr :subnet (or req-subnet (:subnet-id inst)) :path req-path})]
+              (if (:body-json pr)
+                (send-http-json! exchange (:status pr) (:body-json pr))
+                (send-response exchange {:response/status (:status pr)
+                                         :response/headers (:headers pr)
+                                         :response/body (when-not (= method :HEAD) (:body-edn pr))})))
 
             (not= method :POST)
-            (send-response exchange
-                           {:response/status 405
-                            :response/headers {"Allow" "GET, HEAD, POST" "Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (send-http-json! exchange 405 {"Allow" "GET, HEAD, POST"} {"ok" false "error" "method-not-allowed"})
 
             :else
             (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                                 (read-body-bounded is 65536))]
               (if body-exceeded?
-                (send-response exchange
-                               {:response/status 413
-                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+                (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
                 (let [body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
                                  (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                      parsed (or (when body-str
-                                   (try (json/read-str body-str) (catch Exception _ nil)))
-                                 (when body-str
-                                   (try (edn/read-string body-str) (catch Exception _ nil)))
+                      parsed (or (when body-str (try (json/read-str body-str) (catch Exception _ nil)))
+                                 (when body-str (try (edn/read-string body-str) (catch Exception _ nil)))
                                  (when (and body-bytes (pos? (alength ^bytes body-bytes)))
                                    (try (fressian/decode-wire body-bytes) (catch Exception _ nil))))
-                      raw-ptr (when (map? parsed)
-                                (or (get parsed "pointer") (:pointer parsed) parsed))
+                      raw-ptr (when (map? parsed) (or (get parsed "pointer") (:pointer parsed) parsed))
                       ptr (core-infra/normalize-artifact-pointer raw-ptr)]
                   (if-not ptr
-                    (send-response exchange
-                                   {:response/status 400
-                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                    :response/body (json/write-str {"ok" false "error" "invalid-pointer"})})
+                    (send-http-json! exchange 400 {"ok" false "error" "invalid-pointer"})
                     (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
                               (infra/resolve-cid-blob! target-rt (:pointer/target ptr) now-ms)
                               (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
@@ -2993,115 +2813,32 @@
                                   (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
                                     (infra/resolve-cid-blob! target-rt prev-target now-ms)))))
                           sub-res (infra/submit-event! target-rt
-                                                       {:type :publish-pointer
-                                                        :pointer ptr
+                                                       {:type :publish-pointer :pointer ptr
                                                         :sender (or (:pointer/authority ptr) (:default-sender target-rt))
                                                         :now-ms now-ms})
                           after-diag (:diagnostics @(:shell-atom target-rt))
-                          accepted? (boolean (:applied? sub-res))
-                          inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                          sid (:subnet-id inst)
-                          existing (when inst
-                                     (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                         (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])
-                                         (get-in inst [:pointers [(str sid) (:pointer/path ptr)]])
-                                         (get-in inst [:pointers (:pointer/path ptr)])))
-                          idempotent? (boolean
-                                       (and (not accepted?)
-                                            existing
-                                            (= (:pointer/target existing) (:pointer/target ptr))
-                                            (>= (long (or (:pointer/seq existing) 0))
-                                                (long (or (:pointer/seq ptr) 0)))))]
-                      (cond
-                        accepted?
-                        (send-response exchange
-                                       {:response/status 200
-                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                        :response/body (json/write-str {"ok" true
-                                                                        "path" (:pointer/path ptr)
-                                                                        "cid" (:pointer/target ptr)
-                                                                        "seq" (:pointer/seq ptr)
-                                                                        "authority" (:pointer/authority ptr)
-                                                                        "tombstoned" (nil? (:pointer/target ptr))})})
-
-                        idempotent?
-                        (send-response exchange
-                                       {:response/status 200
-                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                        :response/body (json/write-str {"ok" true
-                                                                        "idempotent" true
-                                                                        "path" (:pointer/path ptr)
-                                                                        "cid" (:pointer/target existing)
-                                                                        "seq" (:pointer/seq existing)
-                                                                        "authority" (:pointer/authority existing)
-                                                                        "tombstoned" (nil? (:pointer/target existing))})})
-
-                        :else
-                        (send-response exchange
-                                       {:response/status 403
-                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                        :response/body (json/write-str {"ok" false
-                                                                        "error" (name (or (:error sub-res) (:last-error after-diag) :pointer-rejected))
-                                                                        "path" (:pointer/path ptr)
-                                                                        "seq" (:pointer/seq ptr)})}))))))))
+                          resp (server-shared/build-pointer-publish-response
+                                {:ptr ptr :sub-res sub-res
+                                 :inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                                 :fallback-error (:last-error after-diag)})]
+                      (send-http-json! exchange (:status resp) (:body resp))))))))
 
           (= clean-path "/artifact/v1/list")
           (if-not (or (= method :GET) (= method :HEAD))
-            (send-response exchange
-                           {:response/status 405
-                            :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (send-http-json! exchange 405 {"Allow" "GET, HEAD"} {"ok" false "error" "method-not-allowed"})
             (let [query-params (parse-query-params (get-in req [:request/uri :query]))
-                  prefix (or (get query-params "prefix") (get query-params "path_prefix") "")
-                  st @(:subnet-atom target-rt)
-                  raw-ptrs (core-infra/authoritative-hosted-pointers st)
-                  ptrs (->> raw-ptrs
-                            (keep (fn [[k ptr]]
-                                    (let [psub (when (vector? k) (str (first k)))
-                                          p (if (vector? k) (str (second k)) (str k))]
-                                      (when (and (some? (:pointer/target ptr))
-                                                 (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                        (cond-> {"path" p
-                                                 "subnet" (or (:pointer/subnet ptr) psub)
-                                                 "cid" (:pointer/target ptr)
-                                                 "seq" (:pointer/seq ptr)
-                                                 "leader_term" (:pointer/leader-term ptr)
-                                                 "authority" (:pointer/authority ptr)
-                                                 "sig" (:pointer/sig ptr)
-                                                 "timestamp" (:pointer/timestamp ptr)}
-                                          (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
-                                          (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
-                                          (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
-                                          (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
-                            (sort-by #(get % "path"))
-                            vec)
-                  ptr-tombs (->> raw-ptrs
-                                 (keep (fn [[k ptr]]
-                                         (let [p (if (vector? k) (str (second k)) (str k))]
-                                           (when (and (nil? (:pointer/target ptr))
-                                                      (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                             p)))))
-                  tombs (->> (concat (or (:tombstones st) #{}) ptr-tombs)
-                             (map str)
-                             distinct
-                             (filter #(or (str/blank? prefix) (str/starts-with? % prefix)))
-                             sort
-                             vec)]
-              (send-response exchange
-                             {:response/status 200
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (if (= method :HEAD)
-                                               nil
-                                               (json/write-str {"ok" true
-                                                                "count" (count ptrs)
-                                                                "pointers" ptrs
-                                                                "tombstones" tombs}))})))
+                  prefix (or (get query-params "prefix") (get query-params "path_prefix") "")]
+              (if (= method :HEAD)
+                (send-response exchange {:response/status 200
+                                         :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                         :response/body nil})
+                (send-http-json! exchange 200
+                                 (server-shared/build-artifact-list-payload
+                                  @(:subnet-atom target-rt)
+                                  {:prefix prefix :include-legacy-tombstones? true})))))
 
           :else
-          (send-response exchange
-                         {:response/status 404
-                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "not-found" "path" path})}))))))
+          (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path}))))))
 
 (defn- make-port-80-handler
   [config subnet-runtime https-port limiter-atom relay-atom relay-waiters-atom]
