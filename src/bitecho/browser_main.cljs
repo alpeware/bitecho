@@ -124,11 +124,28 @@
        (gobj/set obj k v))
      (js/Promise.resolve obj))))
 
+(defn- derefable-arg? [x] (and (some? x) (fn? (.-deref x))))
+(defn- current-hostname [] (if (exists? js/window) js/window.location.hostname "bitecho.org"))
+(defn- js-opts->map [opts] (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true))))
+(defn- random-domain-secret [c]
+  (when-let [grv (when c (gobj/get c "getRandomValues"))]
+    (when (fn? grv) (let [buf (js/Uint8Array. 32)] (.call grv c buf) buf))))
+(defn- pending-offer-entry [sid offer]
+  {:offer-id sid :session-id sid :peer-id (:caller offer) :caller-pubkey (:caller offer)
+   :callee-pubkey (:callee offer) :price (or (:price offer) 10) :burn (or (:burn offer) 100) :epoch (or (:epoch offer) 0)})
+(defn- active-privkey [node]
+  (or (get-in node [:keypair :private-key]) (when @anchor-state-atom (:privkey-bytes @anchor-state-atom))))
+(defn- attach-read-auth-headers! [base signer pk m-str path subnet ts ep nonce force-v1?]
+  (gobj/set base "headers" (clj->js (core-infra/sign-http-read-auth
+                                     signer pk {:method m-str :path (str (or path "")) :subnet (str (or subnet ""))
+                                                :timestamp-ms ts :epoch ep :nonce nonce :force-v1? (boolean force-v1?)})))
+  base)
+
 (defn- resolve-direct-node-atom
   "Returns `node-atom` when it is a derefable atom-like ref, else `@active-node-atom`."
   [node-atom]
   (or (when (or (satisfies? IAtom node-atom)
-                (and (some? node-atom) (fn? (.-deref node-atom))))
+                (derefable-arg? node-atom))
         node-atom)
       @active-node-atom))
 
@@ -510,7 +527,7 @@
   "Initializes or resets the global Human Anchor state atom."
   ([] (init-anchor nil))
   ([opts]
-   (let [opts-map (or (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true))) {})
+   (let [opts-map (or (js-opts->map opts) {})
          fallback-kp (or (when-let [na @active-node-atom] (:keypair @na))
                          (crypto/generate-keypair))
          pubkey-hex (or (:pubkey opts-map)
@@ -554,14 +571,7 @@
                       acc
                       (hub-fed/queue-incoming-offer
                        acc
-                       {:offer-id sid
-                        :session-id sid
-                        :peer-id (:caller offer)
-                        :caller-pubkey (:caller offer)
-                        :callee-pubkey (:callee offer)
-                        :price (or (:price offer) 10)
-                        :burn (or (:burn offer) 100)
-                        :epoch (or (:epoch offer) 0)})))
+                       (pending-offer-entry sid offer))))
                   st1
                   pending-offers))))))
   (let [hw-locked? (if-let [na @active-node-atom]
@@ -826,7 +836,7 @@
   "Initializes a new browser light-node state atom and records it in active-node-atom."
   ([] (init-node nil))
   ([opts]
-   (let [opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+   (let [opts-map (js-opts->map opts)
          node-id (or (:peer-id opts-map) (:peerId opts-map)
                      (str "browser-" (fressian/bytes->hex (crypto/random-bytes 4))))
          explicit-subnet-id (or (:explicit-subnet-id opts-map) (:explicitSubnetId opts-map))
@@ -1474,11 +1484,7 @@
                              pub-u8 (fressian/hex->bytes stored-pk)
                              gt js/globalThis
                              c (when gt (gobj/get gt "crypto"))
-                             domain-sec (let [grv (when c (gobj/get c "getRandomValues"))]
-                                          (when (fn? grv)
-                                            (let [buf (js/Uint8Array. 32)]
-                                              (.call grv c buf)
-                                              buf)))
+                             domain-sec (random-domain-secret c)
                              provider (make-browser-webcrypto-key-provider pub-u8 priv-k domain-sec :webcrypto-non-extractable)]
                          (apply-webcrypto-restored-identity!
                           node-atom stored-pk provider
@@ -1525,11 +1531,7 @@
                                         raw-hex (str/lower-case (fressian/bytes->hex pub-u8))
                                         spki-hex (normalize-ed25519-spki-hex raw-hex)
                                         spki-u8 (fressian/hex->bytes spki-hex)
-                                        domain-sec (let [grv (when c (gobj/get c "getRandomValues"))]
-                                                     (when (fn? grv)
-                                                       (let [buf (js/Uint8Array. 32)]
-                                                         (.call grv c buf)
-                                                         buf)))
+                                        domain-sec (random-domain-secret c)
                                         provider (make-browser-webcrypto-key-provider spki-u8 priv-k domain-sec :webcrypto-non-extractable)]
                                     (-> (persist-webcrypto-keypair-idb! spki-hex priv-k)
                                         (.then (fn [persisted?]
@@ -2471,14 +2473,7 @@
             (when-not @anchor-state-atom
               (init-anchor nil))
             (swap! anchor-state-atom hub-fed/queue-incoming-offer
-                   {:offer-id sid
-                    :session-id sid
-                    :peer-id (:caller offer)
-                    :caller-pubkey (:caller offer)
-                    :callee-pubkey (:callee offer)
-                    :price (or (:price offer) 10)
-                    :burn (or (:burn offer) 100)
-                    :epoch (or (:epoch offer) 0)})
+                   (pending-offer-entry sid offer))
             (emit-browser-event! node-atom
                                  {:type "offer-received"
                                   :session-id sid
@@ -2718,7 +2713,7 @@
    so every ICE disconnect, failure, error, or close is tracked with zero silent losses (Rules 4 & 5)."
   ([] (connect-mesh nil))
   ([opts]
-   (let [opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+   (let [opts-map (js-opts->map opts)
          cur-node (when-let [na @active-node-atom] @na)
          target-desc (or (:bootstrap opts-map)
                          (get-in cur-node [:light-state :bootstrap])
@@ -2940,12 +2935,12 @@
   ([callee] (open-channel @active-node-atom callee 10 500))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (open-channel arg1 arg2 10 500)
      (open-channel @active-node-atom arg1 arg2 500)))
   ([arg1 arg2 arg3]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (open-channel arg1 arg2 arg3 500)
      (open-channel @active-node-atom arg1 arg2 arg3)))
   ([node-atom callee price burn]
@@ -3037,7 +3032,7 @@
   ([peer-id text] (send-message @active-node-atom peer-id text nil))
   ([arg1 arg2 arg3]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (send-message arg1 arg2 arg3 nil)
      (send-message @active-node-atom arg1 arg2 arg3)))
   ([node-atom peer-id text explicit-session-id]
@@ -3458,13 +3453,9 @@
                     (fn [resolve-hold _]
                       (swap! browser-runtime-atom assoc-in [:tab-lock :release-fn] resolve-hold)
                       (transition-tab-lock! node-atom {:type :web-lock-probe :available? true})))
-                   ;; Lock already held by primary tab -> enter :secondary & queue handoff wait
                    (do
                      (transition-tab-lock! node-atom {:type :web-lock-probe :available? false :holder-tab-id nil})
-                     (.call req-fn
-                            locks-api
-                            lock-name
-                            #js {"mode" "exclusive"}
+                     (.call req-fn locks-api lock-name #js {"mode" "exclusive"}
                             (fn [_handoff-lock]
                               (js/Promise.
                                (fn [resolve-hold _]
@@ -3576,12 +3567,12 @@
   ([] (connect-mesh nil))
   ([arg1]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (connect arg1 nil)
      (connect-mesh arg1)))
   ([node-atom opts]
    (let [na (or node-atom @active-node-atom)
-         opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+         opts-map (js-opts->map opts)
          target-url (or (:target-url opts-map) (:targetUrl opts-map) "rtc://default")
          [new-conn effects] (browser/transition-conn (:conn @na)
                                                      {:type :dial :target-url target-url})]
@@ -3605,17 +3596,17 @@
    Resolves peer-or-petname against (:petnames node), default-petnames, and (:supervised-agents @anchor-state-atom)."
   ([arg1]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (create-offer arg1 nil nil)
      (create-offer @active-node-atom arg1 nil)))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (create-offer arg1 arg2 nil)
      (create-offer @active-node-atom arg1 (if (map? arg2) arg2 {:burn arg2 :price arg2}))))
   ([arg1 arg2 arg3]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (let [node-atom arg1
            peer-id arg2
            opts arg3
@@ -3685,12 +3676,7 @@
 
 (defn accept-offer
   "Explicitly accepts an incoming offer after validating its cryptographic signature."
-  ([offer]
-   (if (nil? offer)
-     (clj->js {:ok false :accepted false :error "invalid-offer"})
-     (if-let [na @active-node-atom]
-       (accept-offer na offer)
-       (clj->js {:ok false :accepted false :error "no-active-node"}))))
+  ([offer] (accept-offer @active-node-atom offer))
   ([node-atom offer]
    (if (nil? offer)
      (clj->js {:ok false :accepted false :error "invalid-offer"})
@@ -3755,18 +3741,7 @@
   "Seals and sends a message to an active peer session."
   ([peer-id]
    (send-sealed-message nil peer-id nil))
-  ([peer-id text]
-   (cond
-     (or (nil? peer-id) (and (string? peer-id) (str/blank? peer-id)))
-     (clj->js {:ok false :sent false :error "invalid-peer"})
-
-     (nil? text)
-     (clj->js {:ok false :sent false :error "invalid-message"})
-
-     :else
-     (if-let [na @active-node-atom]
-       (send-sealed-message na peer-id text)
-       (clj->js {:ok false :sent false :error "no-active-node"}))))
+  ([peer-id text] (send-sealed-message @active-node-atom peer-id text))
   ([node-atom peer-id text]
    (cond
      (or (nil? peer-id) (and (string? peer-id) (str/blank? peer-id)))
@@ -3843,7 +3818,7 @@
       (simple-js-error "no-active-node")
       (let [node @na
             privkey (:private-key (:keypair node))
-            opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+            opts-map (js-opts->map opts)
             candidates (or (:candidates opts-map) [])]
         (if-not privkey
           (simple-js-error "hardware-unlock-required")
@@ -3864,7 +3839,7 @@
   ([session-id] (p2p-offer @active-node-atom session-id nil))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (p2p-offer arg1 arg2 nil)
      (p2p-offer @active-node-atom arg1 arg2)))
   ([node-atom session-id opts]
@@ -3875,7 +3850,7 @@
   ([session-id] (p2p-answer @active-node-atom session-id nil))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (p2p-answer arg1 arg2 nil)
      (p2p-answer @active-node-atom arg1 arg2)))
   ([node-atom session-id opts]
@@ -3887,7 +3862,7 @@
    (set-p2p-channel-state @active-node-atom session-id connected? nil))
   ([arg1 arg2 arg3]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (set-p2p-channel-state arg1 arg2 arg3 nil)
      (set-p2p-channel-state @active-node-atom arg1 arg2 arg3)))
   ([node-atom session-id connected? opts]
@@ -3896,7 +3871,7 @@
        (simple-js-error "no-active-node")
        (let [node @na
              privkey (:private-key (:keypair node))
-             opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+             opts-map (js-opts->map opts)
              transport (:transport opts-map)
              err-val (or (:error opts-map) (:reason opts-map))
              gen-val (:generation opts-map)
@@ -3937,12 +3912,14 @@
         (notify-ui-listeners!)
         {:error err-str}))))
 
+(defn- pqc-broadcast-ctx [na privkey] (when privkey (let [opts (hydrate-browser-live-mldsa65! na)] {:pqc-opts opts :pqc-fail (reject-browser-broadcast-if-pqc-missing! na opts)})))
+
 (defn broadcast-message
   "Broadcasts a zero-burn message across a mesh subnet (default node's subnet or `devnet.bitecho.org`)."
   ([text] (broadcast-message @active-node-atom text nil))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
-           (and (some? arg1) (fn? (.-deref arg1))))
+           (derefable-arg? arg1))
      (broadcast-message arg1 arg2 nil)
      (broadcast-message @active-node-atom arg1 arg2)))
   ([node-atom text subnet-id]
@@ -3955,8 +3932,7 @@
                             (:subnet-id node)
                             (get-in node [:light-state :subnet-id])
                             "devnet.bitecho.org")
-             pqc-opts (when privkey (hydrate-browser-live-mldsa65! na))
-             pqc-fail (when privkey (reject-browser-broadcast-if-pqc-missing! na pqc-opts))]
+             {:keys [pqc-opts pqc-fail]} (pqc-broadcast-ctx na privkey)]
          (cond
            (not privkey)
            (simple-js-error "hardware-unlock-required")
@@ -4037,7 +4013,7 @@
   ([] (create-discoverable-credential nil))
   ([opts]
    (let [rp-id (or (when opts (aget opts "rpId"))
-                   (if (exists? js/window) js/window.location.hostname "bitecho.org"))
+                   (current-hostname))
          user-name (or (when opts (aget opts "userName")) "human-anchor@bitecho.org")]
      (js/Promise.
       (fn [resolve reject]
@@ -4053,7 +4029,7 @@
   ([] (get-discoverable-credential nil))
   ([opts]
    (let [rp-id (or (when opts (aget opts "rpId"))
-                   (if (exists? js/window) js/window.location.hostname "bitecho.org"))]
+                   (current-hostname))]
      (js/Promise.
       (fn [resolve reject]
         (webauthn/get-discoverable-credential!
@@ -4081,7 +4057,7 @@
   ([] (derive-prf-mldsa65-seat nil))
   ([opts]
    (let [rp-id (or (when opts (gobj/get opts "rpId"))
-                   (if (exists? js/window) js/window.location.hostname "bitecho.org"))]
+                   (current-hostname))]
      (js/Promise.
       (fn [resolve _reject]
         (webauthn/get-prf-mldsa65-assertion!
@@ -4110,7 +4086,7 @@
    zeroizes the private key in `finally`, and returns a Promise with `proofEdn`."
   [opts]
   (let [rp-id (or (when opts (gobj/get opts "rpId"))
-                  (if (exists? js/window) js/window.location.hostname "bitecho.org"))
+                  (current-hostname))
         payload-hex (str/trim (str (or (when opts (gobj/get opts "payloadHex")) "")))
         ctx-raw (str/lower-case (str/trim (str (or (when opts (gobj/get opts "context")) "pointer"))))
         ctx-kw (case ctx-raw
@@ -4194,7 +4170,7 @@
                      (if (map? opts) (get opts k) (gobj/get opts js-k))))
          na (or (opt-get :node-atom "nodeAtom") @active-node-atom)
          rp-id (or (opt-get :rp-id "rpId")
-                   (if (exists? js/window) js/window.location.hostname "bitecho.org"))
+                   (current-hostname))
          override-epoch (opt-get :epoch "epoch")
          prf-assertion-opt (opt-get :prf-assertion "prfAssertion")]
      (if-not (and na @na)
@@ -4928,8 +4904,7 @@
     (if-not (and na @na)
       (simple-js-error "no-active-node")
       (let [node @na
-            privkey (or (get-in node [:keypair :private-key])
-                        (when @anchor-state-atom (:privkey-bytes @anchor-state-atom)))]
+            privkey (active-privkey node)]
         (if-not privkey
           (simple-js-error "hardware-unlock-required")
           (let [cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
@@ -5892,8 +5867,7 @@
 
        :else
        (let [node @na
-             privkey (or (get-in node [:keypair :private-key])
-                         (when @anchor-state-atom (:privkey-bytes @anchor-state-atom)))
+             privkey (active-privkey node)
              sid (:session-id parsed)
              text (:text parsed)]
          (if-not privkey
@@ -6009,12 +5983,10 @@
 
        :else
        (let [node @na
-             privkey (or (get-in node [:keypair :private-key])
-                         (when @anchor-state-atom (:privkey-bytes @anchor-state-atom)))
+             privkey (active-privkey node)
              sub-id (:subnet-id parsed)
              text (:text parsed)
-             pqc-opts (when privkey (hydrate-browser-live-mldsa65! na))
-             pqc-fail (when privkey (reject-browser-broadcast-if-pqc-missing! na pqc-opts))]
+             {:keys [pqc-opts pqc-fail]} (pqc-broadcast-ctx na privkey)]
          (cond
            (not privkey)
            (send-error-promise "subnetId" sub-id "hardware-unlock-required")
@@ -6035,9 +6007,7 @@
                  intent (:fanout-intent prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
-                 (swap! na assoc :light-state (:state prep-res))
-                 (persist-node-state! @na)
-                 (notify-ui-listeners!)
+                 (swap! na assoc :light-state (:state prep-res)) (persist-node-state! @na) (notify-ui-listeners!)
                  (send-error-promise "subnetId" sub-id (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
@@ -6151,17 +6121,8 @@
                              (throw (ex-info "async-sign-required" sig))
                              sig))))
               ts (.now js/Date)
-              nonce (str ts "-" (js/Math.random))
-              hdrs (core-infra/sign-http-read-auth
-                    signer pk
-                    {:method m-str
-                     :path (str (or path ""))
-                     :subnet (str (or subnet ""))
-                     :timestamp-ms ts
-                     :epoch ep
-                     :nonce nonce})]
-          (gobj/set base "headers" (clj->js hdrs))
-          base)
+              nonce (str ts "-" (js/Math.random))]
+          (attach-read-auth-headers! base signer pk m-str path subnet ts ep nonce false))
         (catch :default _ base))
       base)))
 
@@ -6185,17 +6146,7 @@
              nonce (str ts "-" (js/Math.random))]
          (if sk
            (try
-             (let [hdrs (core-infra/sign-http-read-auth
-                         sk pk
-                         {:method m-str
-                          :path (str (or path ""))
-                          :subnet (str (or subnet ""))
-                          :timestamp-ms ts
-                          :epoch ep
-                          :nonce nonce
-                          :force-v1? (boolean force-v1?)})]
-               (gobj/set base "headers" (clj->js hdrs))
-               (js/Promise.resolve base))
+             (js/Promise.resolve (attach-read-auth-headers! base sk pk m-str path subnet ts ep nonce force-v1?))
              (catch :default _ (js/Promise.resolve base)))
            (let [msg-bytes (if ep
                              (core-infra/http-read-auth-v2-signing-bytes
@@ -6753,10 +6704,7 @@
         (fn [outcome]
           (let [cur-light (:light-state @node-atom)
                 committed (hub-identity/commit-directory-register-outcome cur-light exec-res outcome)]
-            (when (:state committed)
-              (swap! node-atom assoc :light-state (:state committed))
-              (persist-node-state! @node-atom)
-              (notify-ui-listeners!))
+            (when (:state committed) (swap! node-atom assoc :light-state (:state committed)) (persist-node-state! @node-atom) (notify-ui-listeners!))
             (resolve (clj->js (:response committed)))))]
     (cond
       (not (:ok? plan))
@@ -6838,10 +6786,7 @@
         (fn [outcome]
           (let [cur-light (:light-state @node-atom)
                 committed (browser/commit-directory-lookup-http-outcome cur-light cmd-map outcome)]
-            (when (:state committed)
-              (swap! node-atom assoc :light-state (:state committed))
-              (persist-node-state! @node-atom)
-              (notify-ui-listeners!))
+            (when (:state committed) (swap! node-atom assoc :light-state (:state committed)) (persist-node-state! @node-atom) (notify-ui-listeners!))
             (resolve (clj->js (or (:response committed) orig-resp)))))]
     (if-not (:ok? plan)
       (commit-outcome! {:ok? false :error (name (or (:error plan) :invalid-nickname))})
