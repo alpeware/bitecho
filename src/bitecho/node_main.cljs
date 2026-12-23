@@ -1084,104 +1084,98 @@
     (do (start! cb) nil)
     (js/Promise. (fn [resolve _] (start! resolve)))))
 
-(defn submit-relay-envelope!
-  "Submits an envelope (hex string, bytes, or map) to HTTP relay at `relay-url` via `relay/build-relay-submit-request`."
-  ([relay-url envelope] (submit-relay-envelope! relay-url envelope nil nil))
-  ([relay-url envelope arg]
-   (if (fn? arg)
-     (submit-relay-envelope! relay-url envelope nil arg)
-     (submit-relay-envelope! relay-url envelope arg nil)))
-  ([relay-url envelope opts cb]
-   (with-promise-or-cb cb
-     (fn [done]
-       (let [env-hex (cond
-                       (fressian/bytes? envelope) (fressian/bytes->hex envelope)
-                       (string? envelope) envelope
-                       (map? envelope) (try (fressian/bytes->hex (fressian/encode-canonical envelope)) (catch :default _ nil))
-                       :else (str envelope))
-             spec (relay/build-relay-submit-request relay-url env-hex)]
-         (http-post-json!
-          (:url spec) (js/JSON.stringify (clj->js (:body-map spec))) (or (:timeout-ms opts) 5000)
-          (fn [res-str] (done (or (when res-str (read-json-str res-str)) {:ok false :error "network-or-timeout"})))))))))
-
-(defn poll-relay-envelopes!
-  "Polls HTTP relay at `relay-url` via `relay/build-relay-poll-request` with Wave 11A v2 PoP auth
-   and single-shot narrow N-1 v1 retry & Rule 5 counter."
-  ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil nil))
-  ([relay-url pubkey privkey arg]
-   (if (fn? arg)
-     (poll-relay-envelopes! relay-url pubkey privkey nil arg)
-     (poll-relay-envelopes! relay-url pubkey privkey arg nil)))
-  ([relay-url pubkey privkey opts cb]
-   (with-promise-or-cb cb
-     (fn [done]
-       (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
-             sub-coll (when-let [s (:subnets opts)] (if (coll? s) (vec s) [(str s)]))
-             sub-hdr (when (seq sub-coll) (str/join "," sub-coll))
-             poll-ep (synced-poll-epoch-from-opts opts)]
-         (run-node-relay-with-v1-fallback!
-          (:state-atom opts) "/relay/v1/poll"
-          (fn [force-v1? on-res]
-            (let [spec (relay/build-relay-poll-request
-                        relay-url pk-hex privkey
-                        (cond-> (assoc opts
-                                       :timestamp-ms (.now js/Date)
-                                       :nonce (if (and (not force-v1?) (:nonce opts))
-                                                (:nonce opts)
-                                                (fressian/bytes->hex (crypto/random-bytes 16)))
-                                       :force-v1? (boolean force-v1?))
-                          poll-ep (assoc :poll-epoch poll-ep)
-                          (seq sub-coll) (assoc :subnets sub-coll)))
-                  headers (cond-> (:headers spec) sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
-              (http-get-json! (:url spec) headers (+ (or (:timeout-ms opts) 0) 5000)
-                              (fn [res] (on-res res (:ep-used spec))))))
+(def submit-relay-envelope!
+  "Submits an envelope (hex string, bytes, or map) to HTTP relay at `relay-url` via `ln-shared/submit-relay-envelope!`."
+  (fn
+    ([relay-url envelope] (submit-relay-envelope! relay-url envelope nil nil))
+    ([relay-url envelope arg]
+     (if (fn? arg)
+       (submit-relay-envelope! relay-url envelope nil arg)
+       (submit-relay-envelope! relay-url envelope arg nil)))
+    ([relay-url envelope opts cb]
+     (with-promise-or-cb cb
+       (fn [done]
+         (ln-shared/submit-relay-envelope!
+          relay-url envelope opts
+          {:bytes-pred fressian/bytes?
+           :bytes->hex fressian/bytes->hex
+           :encode-map fressian/encode-canonical
+           :post-json! (fn [spec timeout-ms on-res]
+                         (http-post-json!
+                          (:url spec) (js/JSON.stringify (clj->js (:body-map spec))) timeout-ms
+                          (fn [res-str] (on-res (or (when res-str (read-json-str res-str)) {:ok false :error "network-or-timeout"})))))}
           done))))))
 
-(defn ack-relay-envelopes!
-  "Acknowledges envelopes up to `up-to-seq` via `relay/build-relay-ack-request` with Wave 11A v2 PoP auth
-   and single-shot narrow N-1 v1 retry & Rule 5 counter."
-  ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil nil))
-  ([relay-url pubkey privkey up-to-seq arg]
-   (if (fn? arg)
-     (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil arg)
-     (ack-relay-envelopes! relay-url pubkey privkey up-to-seq arg nil)))
-  ([relay-url pubkey privkey up-to-seq opts cb]
-   (with-promise-or-cb cb
-     (fn [done]
-       (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
-             poll-ep (synced-poll-epoch-from-opts opts)]
-         (run-node-relay-with-v1-fallback!
-          (:state-atom opts) "/relay/v1/ack"
-          (fn [force-v1? on-res]
-            (let [spec (relay/build-relay-ack-request
-                        relay-url pk-hex privkey up-to-seq
-                        (cond-> (assoc opts
-                                       :timestamp-ms (.now js/Date)
-                                       :nonce (if (and (not force-v1?) (:nonce opts))
-                                                (:nonce opts)
-                                                (fressian/bytes->hex (crypto/random-bytes 16)))
-                                       :force-v1? (boolean force-v1?))
-                          poll-ep (assoc :poll-epoch poll-ep)))]
-              (http-post-json!
-               (:url spec) (js/JSON.stringify (clj->js (:body-map spec)))
-               (dissoc (:headers spec) "Content-Type") (or (:timeout-ms opts) 5000)
-               (fn [res-str]
-                 (on-res (or (when res-str (read-json-str res-str)) {:ok false :error "network-or-timeout"})
-                         (:ep-used spec))))))
+(def poll-relay-envelopes!
+  "Polls HTTP relay at `relay-url` via `ln-shared/poll-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
+  (fn
+    ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil nil))
+    ([relay-url pubkey privkey arg]
+     (if (fn? arg)
+       (poll-relay-envelopes! relay-url pubkey privkey nil arg)
+       (poll-relay-envelopes! relay-url pubkey privkey arg nil)))
+    ([relay-url pubkey privkey opts cb]
+     (with-promise-or-cb cb
+       (fn [done]
+         (ln-shared/poll-relay-envelopes!
+          relay-url pubkey privkey
+          (cond-> (or opts {})
+            (synced-poll-epoch-from-opts opts) (assoc :poll-epoch (synced-poll-epoch-from-opts opts)))
+          {:bytes-pred fressian/bytes?
+           :bytes->hex fressian/bytes->hex
+           :now-ms #(.now js/Date)
+           :gen-nonce #(fressian/bytes->hex (crypto/random-bytes 16))
+           :run-with-v1-fallback! (fn [attempt! on-done]
+                                    (run-node-relay-with-v1-fallback! (:state-atom opts) "/relay/v1/poll" attempt! on-done))
+           :send-poll! (fn [spec headers timeout-ms on-res]
+                         (http-get-json! (:url spec) headers timeout-ms #(on-res % (:ep-used spec))))}
           done))))))
 
-(defn fetch-relay-chain-state!
-  "Fetches chain-state and bootstrap info from `relay-url` via `relay/build-relay-chain-state-request`."
-  ([relay-url] (fetch-relay-chain-state! relay-url nil nil))
-  ([relay-url arg]
-   (if (fn? arg)
-     (fetch-relay-chain-state! relay-url nil arg)
-     (fetch-relay-chain-state! relay-url arg nil)))
-  ([relay-url opts cb]
-   (with-promise-or-cb cb
-     (fn [done]
-       (http-get-json! (:url (relay/build-relay-chain-state-request relay-url opts))
-                       (or (:timeout-ms opts) 12000) done)))))
+(def ack-relay-envelopes!
+  "Acknowledges envelopes up to `up-to-seq` via `ln-shared/ack-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
+  (fn
+    ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil nil))
+    ([relay-url pubkey privkey up-to-seq arg]
+     (if (fn? arg)
+       (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil arg)
+       (ack-relay-envelopes! relay-url pubkey privkey up-to-seq arg nil)))
+    ([relay-url pubkey privkey up-to-seq opts cb]
+     (with-promise-or-cb cb
+       (fn [done]
+         (ln-shared/ack-relay-envelopes!
+          relay-url pubkey privkey up-to-seq
+          (cond-> (or opts {})
+            (synced-poll-epoch-from-opts opts) (assoc :poll-epoch (synced-poll-epoch-from-opts opts)))
+          {:bytes-pred fressian/bytes?
+           :bytes->hex fressian/bytes->hex
+           :now-ms #(.now js/Date)
+           :gen-nonce #(fressian/bytes->hex (crypto/random-bytes 16))
+           :run-with-v1-fallback! (fn [attempt! on-done]
+                                    (run-node-relay-with-v1-fallback! (:state-atom opts) "/relay/v1/ack" attempt! on-done))
+           :send-ack! (fn [spec timeout-ms on-res]
+                        (http-post-json!
+                         (:url spec) (js/JSON.stringify (clj->js (:body-map spec)))
+                         (dissoc (:headers spec) "Content-Type") timeout-ms
+                         (fn [res-str]
+                           (on-res (or (when res-str (read-json-str res-str)) {:ok false :error "network-or-timeout"})
+                                   (:ep-used spec)))))}
+          done))))))
+
+(def fetch-relay-chain-state!
+  "Fetches chain-state and bootstrap info from `relay-url` via `ln-shared/fetch-relay-chain-state!`."
+  (fn
+    ([relay-url] (fetch-relay-chain-state! relay-url nil nil))
+    ([relay-url arg]
+     (if (fn? arg)
+       (fetch-relay-chain-state! relay-url nil arg)
+       (fetch-relay-chain-state! relay-url arg nil)))
+    ([relay-url opts cb]
+     (with-promise-or-cb cb
+       (fn [done]
+         (ln-shared/fetch-relay-chain-state!
+          relay-url opts
+          {:get-json! (fn [spec timeout-ms on-res] (http-get-json! (:url spec) timeout-ms on-res))}
+          done))))))
 
 (defn load-bootstrap-descriptor!
   "Loads and verifies a bootstrap descriptor from a local file or HTTP/HTTPS URL,
@@ -3860,34 +3854,34 @@
       :on-close-pre! #(on-connected :connect-failed)
       :proactive-reconnect! (fn [rfn _c] (rfn (fn [_] nil)))})))
 
-(defn dial-single-node!
+(def dial-single-node!
   "Dials a single validator node via `datachannel.api` (UDP, TCP, or HTTP CONNECT proxy) on Node.js
    and invokes `(cb {:ok? true ...})` or `(cb {:ok? false :error ...})`."
-  [identity node opts cb]
-  (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts nil))
-        channel-id (make-io-cell nil)
-        send-fn-atom (make-io-cell nil)
-        settled? (make-io-cell false)
-        timer-atom (make-io-cell nil)
-        send-fn (ln-shared/make-validator-send-fn
-                 client-node channel-id opts
-                 {:bytes-pred #(instance? js/Uint8Array %) :api-send! api/send!
-                  :apply-conn-event! apply-conn-event! :sync-conn-diagnostics! sync-conn-diagnostics!})
-        _ (reset! send-fn-atom send-fn)
-        settle! (fn [res]
-                  (when (cas! settled? false true)
-                    (when-let [t @timer-atom] (js/clearTimeout t) (reset! timer-atom nil))
-                    (cb (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
-        callbacks (make-client-callbacks client-node channel-id settle! send-fn-atom (assoc opts :identity identity))
-        transport (:transport opts)
-        remote-sdp (light-rt/build-validator-remote-sdp node opts normalize-fingerprint #(resolve-proxy-url nil))]
-    (reset! timer-atom (js/setTimeout #(settle! :timeout) (long (or (:timeout-ms opts) 8000))))
-    (try
-      (if (or (= transport :tcp) (= transport :connect))
-        (api/start-tcp! client-node remote-sdp callbacks)
-        (api/start! client-node remote-sdp callbacks))
-      (api/set-max-message-size! client-node)
-      (catch :default _ (settle! :connect-failed)))))
+  (fn [identity node opts cb]
+    (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts nil))
+          channel-id (make-io-cell nil)
+          send-fn-atom (make-io-cell nil)
+          settled? (make-io-cell false)
+          timer-atom (make-io-cell nil)
+          send-fn (ln-shared/make-validator-send-fn
+                   client-node channel-id opts
+                   {:bytes-pred #(instance? js/Uint8Array %) :api-send! api/send!
+                    :apply-conn-event! apply-conn-event! :sync-conn-diagnostics! sync-conn-diagnostics!})
+          _ (reset! send-fn-atom send-fn)
+          settle! (fn [res]
+                    (when (cas! settled? false true)
+                      (when-let [t @timer-atom] (js/clearTimeout t) (reset! timer-atom nil))
+                      (cb (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
+          callbacks (make-client-callbacks client-node channel-id settle! send-fn-atom (assoc opts :identity identity))
+          transport (:transport opts)
+          remote-sdp (light-rt/build-validator-remote-sdp node opts normalize-fingerprint #(resolve-proxy-url nil))]
+      (reset! timer-atom (js/setTimeout #(settle! :timeout) (long (or (:timeout-ms opts) 8000))))
+      (try
+        (if (or (= transport :tcp) (= transport :connect))
+          (api/start-tcp! client-node remote-sdp callbacks)
+          (api/start! client-node remote-sdp callbacks))
+        (api/set-max-message-size! client-node)
+        (catch :default _ (settle! :connect-failed))))))
 
 (def connect-validators!
   "Establishes WebRTC DataChannel connection to validators in `bootstrap-descriptor` on Node.js,
@@ -4175,21 +4169,15 @@
                  (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
                  (cb final-res))))))))))
 
-(defn fetch-directory-descriptor!
+(def fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for `nickname` under `domain`.
    Tries pluggable `send-rpc!` (`:directory-lookup` over `:wire` DataChannel or `POST /relay/v1/send`)
    first, falling back to `ln-shared/fetch-directory-descriptor-http-fallback!`."
-  [domain nickname opts cb]
-  (let [{eff-domain :domain eff-nick :nickname raw-nick :raw-nickname}
-        (ln-shared/resolve-directory-target domain nickname)]
+  (fn [domain nickname opts cb]
     (if-let [custom-fetcher (:directory-fetcher opts)]
-      (try
-        (let [res (or (custom-fetcher eff-domain eff-nick)
-                      (when (not= raw-nick eff-nick)
-                        (custom-fetcher domain raw-nick)))]
-          (cb (ln-shared/parse-custom-directory-result res)))
-        (catch :default _ (cb nil)))
-      (let [dom (if (or (nil? eff-domain) (str/blank? eff-domain)) "bitecho.org" (str/trim eff-domain))
+      (cb (ln-shared/resolve-custom-directory-fetcher custom-fetcher domain nickname))
+      (let [{eff-domain :domain eff-nick :nickname} (ln-shared/resolve-directory-target domain nickname)
+            dom (if (or (nil? eff-domain) (str/blank? eff-domain)) "bitecho.org" (str/trim eff-domain))
             net-uri (or (:network-uri opts) "bitecho.org")
             legacy-fallback!
             (fn []
@@ -4201,8 +4189,7 @@
                                      (when (.existsSync node-fs lp)
                                        (.readFileSync node-fs lp "utf8"))))}
                cb))
-            wire-open? (let [wo (:wire-open? opts)]
-                         (if (fn? wo) (boolean (wo)) (boolean wo)))
+            wire-open? (let [wo (:wire-open? opts)] (if (fn? wo) (boolean (wo)) (boolean wo)))
             rpc-pubkey (or (:pubkey opts) (get-in opts [:identity :pubkey-hex]) (get-in opts [:identity :pubkey]))
             rpc-privkey (or (:privkey-bytes opts) (get-in opts [:identity :privkey-bytes]))
             make-req (fn [prefix]
@@ -4258,62 +4245,58 @@
 (def ^:private log-sanitize-opts
   {:size-key "size_bytes" :cid-key "cid" :media-type-key "media_type"})
 
-(defn append-event-jsonl!
-  "BIP-025 §5.2 (V1): Appends a single JSON object line to `events-out-path` with a `timestamp_ms` field,
-   enforcing bounded atomic rotate-1 (`<path> -> <path>.1`) when size exceeds `--max-events-log-bytes`
-   (default 32 MiB), emitting counted `:events-log-rotated`."
-  ([events-out-path data]
-   (append-event-jsonl! events-out-path data nil))
-  ([events-out-path data opts]
-   (when (and (some? events-out-path) (not (str/blank? (str events-out-path))) (map? data))
-     (let [p (str events-out-path)
-           parent (.dirname node-path p)
-           _ (when parent (.mkdirSync node-fs parent #js {:recursive true}))
-           safe-data (status-core/sanitize-log-payload data log-sanitize-opts)
-           enriched (if (or (contains? safe-data "timestamp_ms") (contains? safe-data :timestamp-ms))
-                      safe-data
-                      (assoc safe-data "timestamp_ms" (js/Date.now)))
-           line (str (write-json-str enriched) "\n")
-           line-bytes (.-length (js/Buffer.from line "utf8"))
-           max-bytes (max 1 (long (or (:max-events-log-bytes opts)
-                                      (:events-log-max-bytes @light-runtime-telemetry-atom)
-                                      cli/default-max-events-log-bytes)))
-           cur-size (if (.existsSync node-fs p)
-                      (try (.-size (.statSync node-fs p)) (catch :default _ 0))
-                      0)]
-       (when (and (pos? cur-size) (> (+ cur-size line-bytes) max-bytes))
-         (let [rot-path (str p ".1")]
-           (.renameSync node-fs p rot-path)
-           (swap! light-runtime-telemetry-atom update-in [:diagnostics :events-log-rotated] (fnil inc 0))
-           (when-let [st-atom (:state-atom opts)]
-             (swap! st-atom update-in [:diagnostics :events-log-rotated] (fnil inc 0)))
-           (try
-             (emit-stderr-diagnose! {:reason :events-log-rotated :path rot-path})
-             (catch :default _ nil))))
-       (.appendFileSync node-fs p line "utf8")
-       (swap! light-runtime-telemetry-atom assoc
-              :events-log-bytes (if (and (pos? cur-size) (> (+ cur-size line-bytes) max-bytes))
-                                  line-bytes
-                                  (+ cur-size line-bytes))
-              :events-log-max-bytes max-bytes)))))
+(def append-event-jsonl!
+  "BIP-025 §5.2 (V1): Appends a single JSON object line to `events-out-path` with a `timestamp_ms` field
+   via `ln-shared/enrich-event-jsonl-record`, enforcing bounded atomic rotate-1."
+  (fn
+    ([events-out-path data] (append-event-jsonl! events-out-path data nil))
+    ([events-out-path data opts]
+     (when (and (some? events-out-path) (not (str/blank? (str events-out-path))) (map? data))
+       (let [p (str events-out-path)
+             parent (.dirname node-path p)
+             _ (when parent (.mkdirSync node-fs parent #js {:recursive true}))
+             safe-data (status-core/sanitize-log-payload data log-sanitize-opts)
+             enriched (ln-shared/enrich-event-jsonl-record safe-data (js/Date.now))
+             line (str (write-json-str enriched) "\n")
+             line-bytes (.-length (js/Buffer.from line "utf8"))
+             max-bytes (max 1 (long (or (:max-events-log-bytes opts)
+                                        (:events-log-max-bytes @light-runtime-telemetry-atom)
+                                        cli/default-max-events-log-bytes)))
+             cur-size (if (.existsSync node-fs p)
+                        (try (.-size (.statSync node-fs p)) (catch :default _ 0))
+                        0)]
+         (when (and (pos? cur-size) (> (+ cur-size line-bytes) max-bytes))
+           (let [rot-path (str p ".1")]
+             (.renameSync node-fs p rot-path)
+             (swap! light-runtime-telemetry-atom update-in [:diagnostics :events-log-rotated] (fnil inc 0))
+             (when-let [st-atom (:state-atom opts)]
+               (swap! st-atom update-in [:diagnostics :events-log-rotated] (fnil inc 0)))
+             (try (emit-stderr-diagnose! {:reason :events-log-rotated :path rot-path})
+                  (catch :default _ nil))))
+         (.appendFileSync node-fs p line "utf8")
+         (swap! light-runtime-telemetry-atom assoc
+                :events-log-bytes (if (and (pos? cur-size) (> (+ cur-size line-bytes) max-bytes))
+                                    line-bytes
+                                    (+ cur-size line-bytes))
+                :events-log-max-bytes max-bytes))))))
 
 (def ^:private events-out-error-count-atom (cursor process-runtime-atom [:telemetry :events-out-errors]))
 
-(defn emit-json-line!
-  "Writes `data` as a JSON line to `process.stdout` and optionally mirrors to `events-out-path`.
-   Sanitizes raw byte arrays and never swallows `append-event-jsonl!` I/O errors silently (Rule 5)."
-  ([data] (emit-json-line! data nil nil))
-  ([data events-out-path] (emit-json-line! data events-out-path nil))
-  ([data events-out-path state-atom]
-   (let [safe-data (status-core/sanitize-log-payload data log-sanitize-opts)]
-     (.write (.-stdout js/process) (str (write-json-str safe-data) "\n"))
-     (ln-shared/emit-events-out-with-diagnostics!
-      events-out-path safe-data append-event-jsonl!
-      #(swap! events-out-error-count-atom inc)
-      state-atom
-      (fn [err]
-        (.write (.-stderr js/process)
-                (str "WARN: append-event-jsonl! failed for " events-out-path ": " err "\n")))))))
+(def emit-json-line!
+  "Writes `data` as a JSON line to `process.stdout` and optionally mirrors to `events-out-path`."
+  (fn
+    ([data] (emit-json-line! data nil nil))
+    ([data events-out-path] (emit-json-line! data events-out-path nil))
+    ([data events-out-path state-atom]
+     (let [safe-data (status-core/sanitize-log-payload data log-sanitize-opts)]
+       (.write (.-stdout js/process) (str (write-json-str safe-data) "\n"))
+       (ln-shared/emit-events-out-with-diagnostics!
+        events-out-path safe-data append-event-jsonl!
+        #(swap! events-out-error-count-atom inc)
+        state-atom
+        (fn [err]
+          (.write (.-stderr js/process)
+                  (str "WARN: append-event-jsonl! failed for " events-out-path ": " err "\n"))))))))
 
 (defn read-new-cmd-file-lines!
   "Reads newly appended complete UTF-8 lines or balanced JSON objects from `cmd-file-path` starting at byte `offset`."
@@ -4746,169 +4729,75 @@
   (fn [verb cmd-map resp state-atom]
     (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io)))
 
-(defn- post-artifact-to-relay!
-  "Uploads raw binary blob bytes (`X-Bitecho-Blob-Cid`) and pointer to `raw-relay-url`.
-   Validates both blob and pointer uploads via `core-infra/evaluate-artifact-blob-upload-response`
-   and `core-infra/evaluate-artifact-pointer-upload-response` with up to 2 retries on retryable
-   transport/5xx errors, failing closed (`{:ok? false ...}`) if either upload fails so callers
-   never report `ok=true` after a failed upload (Rule 5, SOAK-F3/F4)."
-  [raw-relay-url verb resp cb]
-  (let [base-url (ln-shared/artifact-endpoint-base-url raw-relay-url)
-        resp-ok? (and (map? resp) (true? (or (get resp "ok") (:ok resp))))
-        is-put? (contains? #{"artifact-put" "put" "storage-put"} (str verb))]
-    (cond
-      (not resp-ok?)
-      (when cb (cb {:ok? true}))
-
-      (nil? base-url)
-      (when cb
-        (cb {:ok? false
-             :error "artifact-blob-upload-failed"
-             :status nil
-             :detail "missing-relay-url"
-             :relay-url raw-relay-url
-             :cid (or (get resp "cid") (:cid resp))}))
-
-      :else
-      (let [ptr (or (get resp "pointer") (:pointer resp))
-            blob (when is-put? (or (get resp "blob") (:blob resp)))
-            id-map (:blob-auth-identity resp)
-            rpc-pk (or (:pubkey-hex id-map) (:pubkey id-map))
-            rpc-sk (:privkey-bytes id-map)
-            raw-bytes (when (map? blob) (:blob/bytes blob))
-            can-rpc? (and (string? rpc-pk)
-                          (not (str/blank? rpc-pk))
-                          (some? rpc-sk)
-                          (or (not is-put?)
-                              (some? raw-bytes)))
-            legacy-upload!
-            (fn []
-              (let [post-ptr!
-                    (fn []
-                      (if ptr
-                        (let [ptr-body (pr-str ptr)
-                              ptr-attempt!
-                              (fn ptr-attempt! [attempt]
-                                (http-post-bytes-detailed!
-                                 (str base-url "/artifact/v1/pointer")
-                                 ptr-body
-                                 {"Content-Type" "application/edn"}
-                                 15000
-                                 (fn [{:keys [status body error]}]
-                                   (let [parsed (when (and (string? body) (not (str/blank? body)))
-                                                  (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                                         eval-res (core-infra/evaluate-artifact-pointer-upload-response
-                                                   {:status status
-                                                    :parsed-body parsed
-                                                    :transport-error error})]
-                                     (cond
-                                       (:ok? eval-res)
-                                       (when cb (cb {:ok? true :endpoints [base-url]}))
-
-                                       (and (:retryable? eval-res) (< attempt 2))
-                                       (js/setTimeout #(ptr-attempt! (inc attempt)) (* 250 (inc attempt)))
-
-                                       :else
-                                       (when cb
-                                         (cb {:ok? false
-                                              :error "artifact-pointer-upload-failed"
-                                              :status (:status eval-res)
-                                              :detail (or (:detail eval-res) (name (or (:error eval-res) :pointer-upload-failed)))
-                                              :relay-url base-url
-                                              :cid (or (get resp "cid") (:cid resp))})))))))]
-                          (ptr-attempt! 0))
-                        (when cb (cb {:ok? true}))))]
-                (if is-put?
-                  (let [cid (:blob/cid blob)
-                        media-type (or (:blob/media-type blob) "application/octet-stream")]
-                    (if-not (and (map? blob) (string? cid) (not (str/blank? cid)) (some? raw-bytes))
-                      (when cb
-                        (cb {:ok? false
-                             :error "artifact-blob-upload-failed"
-                             :status nil
-                             :detail "missing-blob-payload"
-                             :relay-url base-url
-                             :cid (or cid (get resp "cid") (:cid resp))}))
-                      (let [blob-signer (or (:privkey-bytes id-map)
-                                            (when-let [kprov (:key-provider id-map)]
-                                              #(kp/sign kprov %)))
-                            blob-pk (or (:pubkey-hex id-map)
-                                        (when-let [kprov (:key-provider id-map)]
-                                          (kp/public-key kprov)))
-                            upload-attempt!
-                            (fn upload-attempt! [attempt]
-                              (let [auth-hdrs (when (and blob-signer blob-pk cid)
-                                                (core-infra/sign-http-blob-auth blob-signer blob-pk cid (.now js/Date)))]
-                                (http-post-bytes-detailed!
-                                 (str base-url "/artifact/v1/blob")
-                                 raw-bytes
-                                 (merge {"Content-Type" media-type
-                                         "X-Bitecho-Blob-Cid" cid}
-                                        auth-hdrs)
-                                 30000
-                                 (fn [{:keys [status body error]}]
-                                   (let [parsed (when (and (string? body) (not (str/blank? body)))
-                                                  (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                                         eval-res (core-infra/evaluate-artifact-blob-upload-response
-                                                   {:status status
-                                                    :parsed-body parsed
-                                                    :transport-error error
-                                                    :expected-cid cid})]
-                                     (cond
-                                       (:ok? eval-res)
-                                       (post-ptr!)
-
-                                       (and (:retryable? eval-res) (< attempt 2))
-                                       (js/setTimeout #(upload-attempt! (inc attempt))
-                                                      (core-infra/compute-retry-after-delay-ms nil attempt))
-
-                                       :else
-                                       (when cb
-                                         (cb {:ok? false
-                                              :error "artifact-blob-upload-failed"
-                                              :status (:status eval-res)
-                                              :detail (or (:detail eval-res) (name (or (:error eval-res) :upload-failed)))
-                                              :relay-url base-url
-                                              :cid cid}))))))))]
-                        (upload-attempt! 0))))
-                  (post-ptr!))))]
-        (if can-rpc?
-          (ln-shared/storage-rpc-put-artifact!
-           nil
-           {:blob (when is-put? blob)
-            :pointer ptr
-            :subnet (or (:pointer/subnet ptr) (get resp "subnet_id"))
-            :voucher (:voucher resp)
-            :spend-dac-id (:spend-dac-id resp)}
-           {:pubkey-hex rpc-pk
-            :privkey-bytes rpc-sk
-            :relay-url base-url
-            :relay-only? true
-            :wire-available? false
-            :state-snapshot (:storage-rpc-state-snapshot resp)}
-           {:send-http-rpc! node-http-rpc-sender!}
-           (fn [rpc-res]
-             (cond
-               (:ok? rpc-res)
-               (when cb
-                 (cb (merge {:ok? true :endpoints [base-url] :transport (:transport rpc-res)}
-                            (when (:chunked? rpc-res)
-                              (select-keys rpc-res [:chunked? :cid :manifest-cid :total-sha256 :chunks-count :pointer :manifest-blob])))))
-
-               (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-               (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res) :payment-required)]
-                 (when cb
-                   (cb {:ok? false
-                        :error "artifact-storage-rpc-failed"
-                        :status (or (:status rpc-res) 402)
-                        :detail (name eff-rpc-err)
-                        :rpc_error (name eff-rpc-err)
-                        :relay-url base-url
-                        :cid (or (get resp "cid") (:cid resp))})))
-
-               :else
-               (legacy-upload!))))
-          (legacy-upload!))))))
+(def ^:private post-artifact-to-relay!
+  "Uploads raw binary blob bytes and pointer to `raw-relay-url` via `ln-shared/post-artifact-to-relay!`."
+  (fn [raw-relay-url verb resp cb]
+    (ln-shared/post-artifact-to-relay!
+     raw-relay-url verb resp
+     {:require-resp-ok? true
+      :require-blob-on-put? true
+      :kp-sign-fn kp/sign
+      :kp-pk-fn kp/public-key
+      :send-http-rpc! node-http-rpc-sender!
+      :missing-relay-res (fn [raw r]
+                           {:ok? false :error "artifact-blob-upload-failed" :status nil
+                            :detail "missing-relay-url" :relay-url raw :cid (or (get r "cid") (:cid r))})
+      :format-rpc-error (fn [base-url rpc-res r]
+                          (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res) :payment-required)]
+                            {:ok? false :error "artifact-storage-rpc-failed" :status (or (:status rpc-res) 402)
+                             :detail (name eff-rpc-err) :rpc_error (name eff-rpc-err)
+                             :relay-url base-url :cid (or (get r "cid") (:cid r))}))
+      :legacy-upload!
+      (fn [{:keys [base-url is-put? blob ptr blob-signer blob-pk raw-bytes]} on-done]
+        (let [parse-body (fn [b] (when (and (string? b) (not (str/blank? b)))
+                                   (try (js->clj (js/JSON.parse b)) (catch :default _ nil))))
+              post-ptr!
+              (fn []
+                (if ptr
+                  (let [ptr-body (pr-str ptr)
+                        ptr-attempt!
+                        (fn ptr-attempt! [attempt]
+                          (http-post-bytes-detailed!
+                           (str base-url "/artifact/v1/pointer") ptr-body {"Content-Type" "application/edn"} 15000
+                           (fn [{:keys [status body error]}]
+                             (let [eval-res (core-infra/evaluate-artifact-pointer-upload-response
+                                             {:status status :parsed-body (parse-body body) :transport-error error})]
+                               (cond
+                                 (:ok? eval-res) (on-done {:ok? true :endpoints [base-url]})
+                                 (and (:retryable? eval-res) (< attempt 2)) (js/setTimeout #(ptr-attempt! (inc attempt)) (* 250 (inc attempt)))
+                                 :else (on-done {:ok? false :error "artifact-pointer-upload-failed" :status (:status eval-res)
+                                                 :detail (or (:detail eval-res) (name (or (:error eval-res) :pointer-upload-failed)))
+                                                 :relay-url base-url :cid (or (get resp "cid") (:cid resp))}))))))]
+                    (ptr-attempt! 0))
+                  (on-done {:ok? true})))]
+          (if is-put?
+            (let [cid (:blob/cid blob)
+                  media-type (or (:blob/media-type blob) "application/octet-stream")]
+              (if-not (and (map? blob) (string? cid) (not (str/blank? cid)) (some? raw-bytes))
+                (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil :detail "missing-blob-payload"
+                          :relay-url base-url :cid (or cid (get resp "cid") (:cid resp))})
+                (let [upload-attempt!
+                      (fn upload-attempt! [attempt]
+                        (let [auth-hdrs (when (and blob-signer blob-pk cid)
+                                          (core-infra/sign-http-blob-auth blob-signer blob-pk cid (.now js/Date)))]
+                          (http-post-bytes-detailed!
+                           (str base-url "/artifact/v1/blob") raw-bytes
+                           (merge {"Content-Type" media-type "X-Bitecho-Blob-Cid" cid} auth-hdrs) 30000
+                           (fn [{:keys [status body error]}]
+                             (let [eval-res (core-infra/evaluate-artifact-blob-upload-response
+                                             {:status status :parsed-body (parse-body body)
+                                              :transport-error error :expected-cid cid})]
+                               (cond
+                                 (:ok? eval-res) (post-ptr!)
+                                 (and (:retryable? eval-res) (< attempt 2))
+                                 (js/setTimeout #(upload-attempt! (inc attempt))
+                                                (core-infra/compute-retry-after-delay-ms nil attempt))
+                                 :else (on-done {:ok? false :error "artifact-blob-upload-failed" :status (:status eval-res)
+                                                 :detail (or (:detail eval-res) (name (or (:error eval-res) :upload-failed)))
+                                                 :relay-url base-url :cid cid})))))))]
+                  (upload-attempt! 0))))
+            (post-ptr!))))}
+     (fn [res] (when cb (cb res))))))
 
 (defn- upload-blob-with-retry!
   ([base-url raw-buf content-type expected-cid max-retries on-done]
@@ -6151,20 +6040,18 @@
         :sync-conn-diagnostics! sync-conn-diagnostics!
         :save-state-async! save-light-state-async!}))))
 
-(defn- detect-lan-ipv4
-  "Finds the first non-internal IPv4 address using node:os networkInterfaces,
-   falling back to 127.0.0.1 on exception or if none found."
-  []
-  (try
-    (let [ifaces (.networkInterfaces node-os)
-          addrs (for [k (js/Object.keys ifaces)
-                      entry (aget ifaces k)
-                      :when (and (not (.-internal entry))
-                                 (= (.-family entry) "IPv4"))]
-                  (.-address entry))]
-      (or (first addrs) "127.0.0.1"))
-    (catch :default _
-      "127.0.0.1")))
+(def ^:private detect-lan-ipv4
+  "Finds the first non-internal IPv4 address using node:os networkInterfaces, falling back to 127.0.0.1."
+  (fn []
+    (try
+      (let [ifaces (.networkInterfaces node-os)
+            addrs (for [k (js/Object.keys ifaces)
+                        entry (aget ifaces k)
+                        :when (and (not (.-internal entry))
+                                   (= (.-family entry) "IPv4"))]
+                    (.-address entry))]
+        (or (first addrs) "127.0.0.1"))
+      (catch :default _ "127.0.0.1"))))
 
 (declare verify-node-boot-trusted-root!)
 
@@ -8671,72 +8558,50 @@
                     :io io}))))))
 
 (defn run-mcp-http!
-  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server
-   (`--mcp-port <port>`, ONBOARDING-DAVE-BUN-MCP). Strictly loopback-only with
-   Origin DNS-rebinding guard and 1 MiB request ceiling."
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `ln-shared/handle-mcp-http-request!`."
   [opts]
-  (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
+  (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))
+        stderr-json! #(.write (.-stderr js/process) (str (write-json-str %) "\n"))]
     (if-not (:ok? bind-res)
-      (do
-        (.write (.-stderr js/process)
-                (str (write-json-str {"event" "diagnose"
-                                      "reason" (name (:error bind-res))
-                                      "effects" (:effects bind-res)})
-                     "\n"))
-        (.exit js/process 1))
+      (do (stderr-json! {"event" "diagnose" "reason" (name (:error bind-res)) "effects" (:effects bind-res)})
+          (.exit js/process 1))
       (let [{:keys [host port]} bind-res]
         (init-mcp-context!
          opts
          (fn [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]}]
            (let [server-cell (make-io-cell nil)
                  send-json! (fn [^js res status payload origin]
-                              (let [body (if (some? payload) (write-json-str payload) "")
-                                    hdrs (cond-> {"Content-Type" "application/json; charset=utf-8"
-                                                  "Cache-Control" "no-store"}
-                                           (and (string? origin) (not (str/blank? origin)))
-                                           (assoc "Access-Control-Allow-Origin" origin
-                                                  "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
-                                                  "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"))]
-                                (.writeHead res status (clj->js hdrs))
-                                (.end res body)))
+                              (.writeHead res status (clj->js (ln-shared/mcp-http-response-headers origin)))
+                              (.end res (if (some? payload) (write-json-str payload) "")))
                  server
                  (.createServer
                   node-http
                   (fn [^js req ^js res]
-                    (let [method (str (or (.-method req) ""))
-                          url-path (str (or (.-url req) ""))
-                          hdrs (.-headers req)
-                          origin (when hdrs (aget hdrs "origin"))
-                          cl-raw (when hdrs (aget hdrs "content-length"))
-                          cl-num (mcp/parse-mcp-content-length cl-raw)
-                          pre (mcp/validate-mcp-http-request
-                               {:method method :path url-path :origin origin :body-bytes cl-num})]
-                      (if-not (:ok? pre)
-                        (do
-                          (when (seq (:effects pre))
-                            (.write (.-stderr js/process)
-                                    (str (write-json-str {"event" "diagnose" "reason" (name (:error pre)) "status" (:status pre)}) "\n")))
-                          (send-json! res (:status pre) {"ok" false "error" (name (:error pre))} nil))
-                        (case (:route pre)
-                          :healthz
-                          (send-json! res 200
-                                      {"ok" true
-                                       "mode" "mcp-http"
-                                       "host" host
-                                       "port" (when-let [^js srv @server-cell] (.-port (.address srv)))
-                                       "pubkey" (:pubkey-hex identity)
-                                       "subnet_id" (:subnet-id @state-atom)}
-                                      origin)
-
-                          :cors-preflight
-                          (do
-                            (.writeHead res 204
-                                        #js {"Access-Control-Allow-Origin" (or origin "*")
-                                             "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
-                                             "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"})
-                            (.end res))
-
-                          :mcp-rpc
+                    (let [hdrs (.-headers req)]
+                      (ln-shared/handle-mcp-http-request!
+                       {:method (str (or (.-method req) ""))
+                        :path (str (or (.-url req) ""))
+                        :origin (when hdrs (aget hdrs "origin"))
+                        :content-length (mcp/parse-mcp-content-length (when hdrs (aget hdrs "content-length")))}
+                       {:host host
+                        :port-fn #(when-let [^js srv @server-cell] (.-port (.address srv)))
+                        :pubkey (:pubkey-hex identity)
+                        :subnet-id-fn #(:subnet-id @state-atom)
+                        :emit-diag! stderr-json!
+                        :send-json! (fn [status payload origin] (send-json! res status payload origin))
+                        :send-cors-preflight! (fn [origin]
+                                                (.writeHead res 204 (clj->js (ln-shared/mcp-http-cors-preflight-headers origin)))
+                                                (.end res))
+                        :send-empty! (fn [status] (.writeHead res status #js {"Content-Length" "0"}) (.end res))
+                        :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async
+                        :parse-json parse-json-safe
+                        :write-json write-json-str
+                        :exec-cmd-async! (fn [cmd-map on-cmd-resp]
+                                           (ln-shared/execute-mcp-command-async!
+                                            state-dir state-atom identity bootstrap effective-relay-url
+                                            cmd-map opts io on-cmd-resp))
+                        :read-body-async!
+                        (fn [max-bytes on-body]
                           (let [chunks (array)
                                 total-bytes (make-io-cell 0)
                                 aborted? (make-io-cell false)]
@@ -8744,113 +8609,64 @@
                                  (fn [chunk]
                                    (when-not @aborted?
                                      (let [next-sz (+ @total-bytes (.-length chunk))]
-                                       (if (> next-sz mcp/max-mcp-http-body-bytes)
-                                         (do
-                                           (reset! aborted? true)
-                                           (.write (.-stderr js/process)
-                                                   (str (write-json-str {"event" "diagnose" "reason" "mcp-http-body-too-large" "bytes" next-sz}) "\n"))
-                                           (send-json! res 413 {"ok" false "error" "mcp-http-body-too-large"} origin)
-                                           (.destroy req))
-                                         (do
-                                           (reset! total-bytes next-sz)
-                                           (.push chunks chunk)))))))
+                                       (if (> next-sz max-bytes)
+                                         (do (reset! aborted? true)
+                                             (.destroy req)
+                                             (on-body {:ok? false :bytes next-sz}))
+                                         (do (reset! total-bytes next-sz) (.push chunks chunk)))))))
                             (.on req "end"
                                  (fn []
                                    (when-not @aborted?
-                                     (let [raw (.toString (.concat js/Buffer chunks) "utf8")]
-                                       (mcp/handle-mcp-http-jsonrpc-body-async
-                                        raw
-                                        parse-json-safe
-                                        (fn [cmd-map on-cmd-resp]
-                                          (ln-shared/execute-mcp-command-async!
-                                           state-dir state-atom identity bootstrap effective-relay-url
-                                           cmd-map opts io on-cmd-resp))
-                                        write-json-str
-                                        (fn [{:keys [status body]}]
-                                          (if body
-                                            (send-json! res status body origin)
-                                            (do
-                                              (.writeHead res status #js {"Content-Length" "0"})
-                                              (.end res)))))))))))))))]
+                                     (on-body {:ok? true :body (.toString (.concat js/Buffer chunks) "utf8")}))))))}))))]
              (reset! server-cell server)
              (.on server "error"
                   (fn [err]
-                    (.write (.-stderr js/process)
-                            (str (write-json-str {"event" "diagnose" "reason" "mcp-http-listen-failed" "error" (.-message err)}) "\n"))
+                    (stderr-json! {"event" "diagnose" "reason" "mcp-http-listen-failed" "error" (.-message err)})
                     (.exit js/process 1)))
              (.listen server port host
                       (fn []
                         (let [actual-port (.-port (.address server))
                               snip (mcp/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
-                          (.write (.-stderr js/process)
-                                  (str (write-json-str {"event" "mcp-http-ready"
-                                                        "ok" true
-                                                        "url" (:url snip)
-                                                        "healthz" (str "http://" (if (= host "::1") "[::1]" host) ":" actual-port "/healthz")
-                                                        "host" host
-                                                        "port" actual-port
-                                                        "pubkey" (:pubkey-hex identity)
-                                                        "claude_http_config" (:http-config snip)})
-                                       "\n"))))))))))))
+                          (stderr-json! (ln-shared/mcp-http-ready-event
+                                         {:host host :port actual-port :pubkey (:pubkey-hex identity)
+                                          :url (:url snip) :http-config (:http-config snip)}))))))))))))
 
-(defn run-mcp!
-  "Runs the Node.js Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode, BIP-006 Part 1),
-   or delegates to `run-mcp-http!` when `--mcp-port` is provided (ONBOARDING-DAVE-BUN-MCP).
-   All diagnostics/logging go to stderr so stdout carries strictly newline-delimited JSON-RPC 2.0 frames."
-  [opts]
-  (if (some? (:mcp-port opts))
-    (run-mcp-http! opts)
-    (let [ctx-cell (make-io-cell nil)
-          pending-lines (make-io-cell [])
-          processing? (make-io-cell false)
-          closed? (make-io-cell false)
-          maybe-exit! (fn []
-                        (when (and @closed? (not @processing?) (empty? @pending-lines))
-                          (js/setTimeout #(when (and (not @processing?) (empty? @pending-lines))
-                                            (.exit js/process 0))
-                                         20)))
-          process-next!
-          (fn step! []
-            (when (and @ctx-cell (not @processing?))
-              (if-let [next-line (first @pending-lines)]
-                (do
-                  (swap! pending-lines #(subvec (vec %) 1))
-                  (reset! processing? true)
-                  (let [done-line! (fn []
-                                     (reset! processing? false)
-                                     (step!)
-                                     (maybe-exit!))
-                        {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} @ctx-cell]
-                    (ln-shared/handle-mcp-jsonrpc-line-async!
-                     next-line
-                     parse-json-safe
-                     write-json-str
-                     (fn [cmd-map on-cmd-resp]
-                       (ln-shared/execute-mcp-command-async!
-                        state-dir state-atom identity bootstrap effective-relay-url
-                        cmd-map opts io on-cmd-resp))
-                     (fn [rpc-resp]
-                       (try
-                         (when rpc-resp
-                           (emit-json-line! rpc-resp))
-                         (finally
-                           (done-line!)))))))
-                (maybe-exit!))))
-          rl (.createInterface node-readline #js {:input (.-stdin js/process)
-                                                  :terminal false})]
-      (.on rl "line"
-           (fn [line]
-             (swap! pending-lines conj line)
-             (process-next!)))
-      (.on rl "close"
-           (fn []
-             (reset! closed? true)
-             (maybe-exit!)))
-      (init-mcp-context!
-       opts
-       (fn [ctx]
-         (reset! ctx-cell ctx)
-         (process-next!))))))
+(def run-mcp!
+  "Runs the Node.js Bitecho MCP JSON-RPC 2.0 server over stdio or delegates to `run-mcp-http!`."
+  (fn [opts]
+    (if (some? (:mcp-port opts))
+      (run-mcp-http! opts)
+      (let [ctx-cell (make-io-cell nil)
+            pending-lines (make-io-cell [])
+            processing? (make-io-cell false)
+            closed? (make-io-cell false)
+            maybe-exit! (fn []
+                          (when (and @closed? (not @processing?) (empty? @pending-lines))
+                            (js/setTimeout #(when (and (not @processing?) (empty? @pending-lines))
+                                              (.exit js/process 0))
+                                           20)))
+            process-next!
+            (fn step! []
+              (when (and @ctx-cell (not @processing?))
+                (if-let [next-line (first @pending-lines)]
+                  (do
+                    (swap! pending-lines #(subvec (vec %) 1))
+                    (reset! processing? true)
+                    (let [done-line! (fn [] (reset! processing? false) (step!) (maybe-exit!))
+                          {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} @ctx-cell]
+                      (ln-shared/handle-mcp-jsonrpc-line-async!
+                       next-line parse-json-safe write-json-str
+                       (fn [cmd-map on-cmd-resp]
+                         (ln-shared/execute-mcp-command-async!
+                          state-dir state-atom identity bootstrap effective-relay-url cmd-map opts io on-cmd-resp))
+                       (fn [rpc-resp]
+                         (try (when rpc-resp (emit-json-line! rpc-resp))
+                              (finally (done-line!)))))))
+                  (maybe-exit!))))
+            rl (.createInterface node-readline #js {:input (.-stdin js/process) :terminal false})]
+        (.on rl "line" (fn [line] (swap! pending-lines conj line) (process-next!)))
+        (.on rl "close" (fn [] (reset! closed? true) (maybe-exit!)))
+        (init-mcp-context! opts (fn [ctx] (reset! ctx-cell ctx) (process-next!)))))))
 
 (def run-light-node-cli!
   "Dispatches Node.js light-node CLI invocation via `ln-shared/run-light-node-cli!`."

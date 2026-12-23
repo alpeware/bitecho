@@ -5993,3 +5993,241 @@
            nodes identity pubkey privkey-bytes q-opts
            (fn [snaps]
              (on-done (verify-inband-quorum-snaps snaps bootstrap pubkey verify-opts)))))))))
+
+;; =============================================================================
+;; Wave 26B: MCP HTTP Routing, Relay HTTP Pipelines, Artifact Put, Dir & JSONL
+;; =============================================================================
+
+(defn mcp-http-cors-preflight-headers
+  "Canonical CORS preflight headers for localhost Streamable HTTP MCP server."
+  [origin]
+  {"Access-Control-Allow-Origin" (if (and (string? origin) (not (str/blank? origin))) origin "*")
+   "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
+   "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"})
+
+(defn mcp-http-response-headers
+  "Canonical JSON response headers (+ CORS when `origin` is non-blank) for MCP HTTP."
+  [origin]
+  (cond-> {"Content-Type" "application/json; charset=utf-8"
+           "Cache-Control" "no-store"}
+    (and (string? origin) (not (str/blank? origin)))
+    (merge (mcp-http-cors-preflight-headers origin))))
+
+(defn mcp-http-healthz-payload
+  "Canonical `/healthz` JSON payload for localhost Streamable HTTP MCP server."
+  [host port pubkey subnet-id]
+  {"ok" true
+   "mode" "mcp-http"
+   "host" host
+   "port" port
+   "pubkey" pubkey
+   "subnet_id" subnet-id})
+
+(defn mcp-http-ready-event
+  "Canonical `mcp-http-ready` stderr JSON event emitted once MCP HTTP server binds."
+  [{:keys [host port pubkey url http-config]}]
+  {"event" "mcp-http-ready"
+   "ok" true
+   "url" url
+   "healthz" (str "http://" (if (= host "::1") "[::1]" host) ":" port "/healthz")
+   "host" host
+   "port" port
+   "pubkey" pubkey
+   "claude_http_config" http-config})
+
+(defn handle-mcp-http-request!
+  "Shared cross-platform Streamable HTTP MCP request router across Node.js & JVM.
+   Validates method/path/Origin/Content-Length via `mcp/validate-mcp-http-request`,
+   emits Rule 5 diagnostics on rejections, and dispatches `:healthz`, `:cors-preflight`,
+   and `:mcp-rpc`."
+  [{:keys [method path origin content-length]} io]
+  (let [cl-num (if (number? content-length) content-length (mcp/parse-mcp-content-length content-length))
+        pre (mcp/validate-mcp-http-request
+             {:method method :path path :origin origin :body-bytes cl-num})
+        handle-body! (or (:handle-jsonrpc-body-async io) mcp/handle-mcp-http-jsonrpc-body-async)]
+    (if-not (:ok? pre)
+      (do
+        (when (seq (:effects pre))
+          ((:emit-diag! io) {"event" "diagnose"
+                             "reason" (name (:error pre))
+                             "status" (:status pre)}))
+        ((:send-json! io) (:status pre) {"ok" false "error" (name (:error pre))} nil))
+      (case (:route pre)
+        :healthz
+        ((:send-json! io) 200
+                          (mcp-http-healthz-payload (:host io) ((:port-fn io)) (:pubkey io) ((:subnet-id-fn io)))
+                          origin)
+
+        :cors-preflight
+        ((:send-cors-preflight! io) origin)
+
+        :mcp-rpc
+        ((:read-body-async! io)
+         mcp/max-mcp-http-body-bytes
+         (fn [{:keys [ok? body bytes]}]
+           (if-not ok?
+             (do
+               ((:emit-diag! io) {"event" "diagnose" "reason" "mcp-http-body-too-large" "bytes" bytes})
+               ((:send-json! io) 413 {"ok" false "error" "mcp-http-body-too-large"} origin))
+             (handle-body!
+              body
+              (:parse-json io)
+              (:exec-cmd-async! io)
+              (:write-json io)
+              (fn [{:keys [status body]}]
+                (if (some? body)
+                  ((:send-json! io) status body origin)
+                  ((:send-empty! io) status)))))))))))
+
+(defn enrich-event-jsonl-record
+  "Ensures `data` carries a `timestamp_ms` field without overwriting an existing one."
+  [data now-ms-val]
+  (if (or (contains? data "timestamp_ms") (contains? data :timestamp-ms))
+    data
+    (assoc data "timestamp_ms" now-ms-val)))
+
+(defn resolve-custom-directory-fetcher
+  "Invokes custom `:directory-fetcher` against `[eff-domain eff-nick]` with raw fallback."
+  [custom-fetcher domain nickname]
+  (let [{eff-domain :domain eff-nick :nickname raw-nick :raw-nickname}
+        (resolve-directory-target domain nickname)]
+    (try
+      (let [res (or (custom-fetcher eff-domain eff-nick)
+                    (when (not= raw-nick eff-nick)
+                      (custom-fetcher domain raw-nick)))]
+        (parse-custom-directory-result res))
+      (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn submit-relay-envelope!
+  "CPS-capable cross-platform HTTP relay envelope submitter via `relay/build-relay-submit-request`."
+  [relay-url envelope opts io on-done]
+  (let [env-hex (cond
+                  (string? envelope) envelope
+                  ((:bytes-pred io) envelope) ((:bytes->hex io) envelope)
+                  (map? envelope) (try ((:bytes->hex io) ((:encode-map io) envelope))
+                                       (catch #?(:clj Exception :cljs :default) _ nil))
+                  :else (str envelope))
+        spec (relay/build-relay-submit-request relay-url env-hex)]
+    ((:post-json! io) spec (or (:timeout-ms opts) 5000) on-done)))
+
+(defn poll-relay-envelopes!
+  "CPS-capable cross-platform HTTP relay poller with Wave 11A v2 PoP auth and N-1 v1 fallback."
+  [relay-url pubkey privkey opts io on-done]
+  (let [pk-hex (if ((:bytes-pred io) pubkey) ((:bytes->hex io) pubkey) (str pubkey))
+        sub-coll (when-let [s (:subnets opts)] (if (coll? s) (vec s) [(str s)]))
+        sub-hdr (when (seq sub-coll) (str/join "," sub-coll))
+        poll-ep (:poll-epoch opts)]
+    ((:run-with-v1-fallback! io)
+     (fn [force-v1? on-res]
+       (let [spec (relay/build-relay-poll-request
+                   relay-url pk-hex privkey
+                   (cond-> (assoc opts
+                                  :timestamp-ms ((:now-ms io))
+                                  :nonce (if (and (not force-v1?) (:nonce opts))
+                                           (:nonce opts)
+                                           ((:gen-nonce io)))
+                                  :force-v1? (boolean force-v1?))
+                     poll-ep (assoc :poll-epoch poll-ep)
+                     (seq sub-coll) (assoc :subnets sub-coll)))
+             headers (cond-> (:headers spec)
+                       sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
+         ((:send-poll! io) spec headers (+ (or (:timeout-ms opts) 0) 5000) on-res)))
+     on-done)))
+
+(defn ack-relay-envelopes!
+  "CPS-capable cross-platform HTTP relay acker with Wave 11A v2 PoP auth and N-1 v1 fallback."
+  [relay-url pubkey privkey up-to-seq opts io on-done]
+  (let [pk-hex (if ((:bytes-pred io) pubkey) ((:bytes->hex io) pubkey) (str pubkey))
+        poll-ep (:poll-epoch opts)]
+    ((:run-with-v1-fallback! io)
+     (fn [force-v1? on-res]
+       (let [spec (relay/build-relay-ack-request
+                   relay-url pk-hex privkey up-to-seq
+                   (cond-> (assoc opts
+                                  :timestamp-ms ((:now-ms io))
+                                  :nonce (if (and (not force-v1?) (:nonce opts))
+                                           (:nonce opts)
+                                           ((:gen-nonce io)))
+                                  :force-v1? (boolean force-v1?))
+                     poll-ep (assoc :poll-epoch poll-ep)))]
+         ((:send-ack! io) spec (or (:timeout-ms opts) 5000) on-res)))
+     on-done)))
+
+(defn fetch-relay-chain-state!
+  "CPS-capable cross-platform HTTP relay chain-state fetcher via `relay/build-relay-chain-state-request`."
+  [relay-url opts io on-done]
+  (let [spec (relay/build-relay-chain-state-request relay-url opts)]
+    ((:get-json! io) spec (or (:timeout-ms opts) 12000) on-done)))
+
+(defn post-artifact-to-relay!
+  "CPS-capable cross-platform artifact upload orchestrator across Node.js & JVM:
+   validates relay URL/payload, attempts signed binary `storage-rpc-put-artifact!` first,
+   fails closed on payment/enforce errors (Rule 5), and delegates to `:legacy-upload!` otherwise."
+  [raw-relay-url verb resp io on-done]
+  (let [base-url (artifact-endpoint-base-url raw-relay-url)
+        is-put? (contains? #{"artifact-put" "put" "storage-put"} (str verb))]
+    (cond
+      (and (:require-resp-ok? io) (not (and (map? resp) (true? (or (get resp "ok") (:ok resp))))))
+      (on-done {:ok? true})
+
+      (nil? base-url)
+      (on-done (if-let [f (:missing-relay-res io)]
+                 (f raw-relay-url resp)
+                 {:ok? false :error "missing-relay-url" :detail {:relay-url raw-relay-url}}))
+
+      (not (map? resp))
+      (on-done {:ok? false :error "invalid-artifact-payload"})
+
+      :else
+      (let [ptr (or (get resp "pointer") (:pointer resp))
+            blob (when is-put? (or (get resp "blob") (:blob resp)))
+            id-map (:blob-auth-identity resp)
+            kprov (:key-provider id-map)
+            kp-sign-fn (:kp-sign-fn io)
+            kp-pk-fn (:kp-pk-fn io)
+            blob-signer (or (:privkey-bytes id-map)
+                            (when (and kprov kp-sign-fn) #(kp-sign-fn kprov %)))
+            blob-pk (or (:pubkey-hex id-map) (:pubkey id-map)
+                        (when (and kprov kp-pk-fn) (kp-pk-fn kprov)))
+            rpc-sk (:privkey-bytes id-map)
+            raw-bytes (when (map? blob) (:blob/bytes blob))
+            bytes-pred (or (:bytes-pred io) some?)
+            can-rpc? (and (string? blob-pk)
+                          (not (str/blank? blob-pk))
+                          (bytes-pred rpc-sk)
+                          (or (not (and is-put? (or blob (true? (:require-blob-on-put? io)))))
+                              (bytes-pred raw-bytes)))
+            legacy-ctx {:base-url base-url :is-put? is-put? :blob blob :ptr ptr
+                        :id-map id-map :blob-signer blob-signer :blob-pk blob-pk
+                        :raw-bytes raw-bytes :resp resp}
+            rpc-put! (or (:storage-rpc-put! io) storage-rpc-put-artifact!)]
+        (if can-rpc?
+          (rpc-put!
+           nil
+           {:blob (when is-put? blob)
+            :pointer ptr
+            :subnet (or (:pointer/subnet ptr) (get resp "subnet_id"))
+            :voucher (:voucher resp)
+            :spend-dac-id (:spend-dac-id resp)}
+           {:pubkey-hex blob-pk
+            :privkey-bytes rpc-sk
+            :relay-url base-url
+            :relay-only? true
+            :wire-available? false
+            :state-snapshot (:storage-rpc-state-snapshot resp)}
+           {:send-http-rpc! (:send-http-rpc! io)}
+           (fn [rpc-res]
+             (cond
+               (:ok? rpc-res)
+               (let [base-ok (cond-> {:ok? true :endpoints [base-url] :transport (:transport rpc-res)}
+                               (:include-confirmed-replicas? io) (assoc :confirmed-replicas [base-url]))]
+                 (on-done (merge base-ok
+                                 (when (:chunked? rpc-res)
+                                   (select-keys rpc-res [:chunked? :cid :manifest-cid :total-sha256 :chunks-count :pointer :manifest-blob])))))
+
+               (storage-rpc-payment-or-enforce-error? rpc-res)
+               (on-done ((:format-rpc-error io) base-url rpc-res resp))
+
+               :else
+               ((:legacy-upload! io) legacy-ctx on-done))))
+          ((:legacy-upload! io) legacy-ctx on-done))))))
