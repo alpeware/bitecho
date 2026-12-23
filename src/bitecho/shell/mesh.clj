@@ -823,8 +823,7 @@
                          next-set (cond-> curr-set
                                     evicted (disj evicted)
                                     true (conj mid))
-                         next-order (cond-> (if overflow? (subvec curr-order 1) curr-order)
-                                      true (conj mid))]
+                         next-order (conj (if overflow? (into [] (subvec curr-order 1)) curr-order) mid)]
                      (with-meta next-set {::sent-order next-order}))))))
       (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id mid}))))
 
@@ -833,34 +832,14 @@
    chat subnets and unicast DMs) to authenticated connected WebRTC agent DataChannels."
   [agent-conns eff]
   (when agent-conns
-    (let [plan (core-mesh/plan-relay-agent-forward @agent-conns eff {:skip-bridge? true})
-          wire-bytes (:wire-bytes plan)
-          msg-id (:msg-id plan)
-          env-id (:envelope-id plan)]
-      (when (and wire-bytes (seq (:targets plan)))
-        (doseq [pk (:targets plan)]
-          (when-let [conn (get @agent-conns pk)]
-            (if-let [on-msg (:on-message conn)]
-              (try
-                (on-msg wire-bytes)
-                (record-bounded-sent-msg-id! agent-conns pk conn msg-id)
-                (when (and env-id (not= env-id msg-id))
-                  (record-bounded-sent-msg-id! agent-conns pk conn env-id))
-                (catch Exception e
-                  (apply-mesh-conn-event! agent-conns pk
-                                          {:type :send-failed :error (or (.getMessage e) "send-failed")})
-                  nil))
-              (when-let [node (:node conn)]
-                (when-let [cid (or (conn-channel-id conn) 0)]
-                  (try
-                    (api/send! node wire-bytes cid)
-                    (record-bounded-sent-msg-id! agent-conns pk conn msg-id)
-                    (when (and env-id (not= env-id msg-id))
-                      (record-bounded-sent-msg-id! agent-conns pk conn env-id))
-                    (catch Exception e
-                      (apply-mesh-conn-event! agent-conns pk
-                                              {:type :send-failed :error (or (.getMessage e) "send-failed")})
-                      nil)))))))))))
+    (server-shared/dispatch-relay-agent-forward!
+     agent-conns
+     (core-mesh/plan-relay-agent-forward @agent-conns eff {:skip-bridge? true})
+     {:channel-id-fn conn-channel-id
+      :send-node! api/send!
+      :record-sent! record-bounded-sent-msg-id!
+      :on-send-failed! (fn [acs pk err]
+                         (apply-mesh-conn-event! acs pk {:type :send-failed :error err}))})))
 
 (defn- start-net-out-loop!
   "Consumes net-out commands, transforms them to peer events, and delivers to targets."

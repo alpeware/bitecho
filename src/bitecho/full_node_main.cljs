@@ -3023,10 +3023,7 @@
                   {:skip-bridge? true
                    :subnet-policies (:subnet-policies relay-st)
                    :current-epoch (current-finalized-epoch rt)
-                   :revoked-dac-ids (:revoked-dac-ids relay-st)})
-            wire-bytes (:wire-bytes plan)
-            msg-id (:msg-id plan)
-            env-id (:envelope-id plan)]
+                   :revoked-dac-ids (:revoked-dac-ids relay-st)})]
         (when (and (:shell-atom rt) (seq (:denied-read-targets plan)))
           (apply-shell-event! (:shell-atom rt)
                               {:effect :diagnose
@@ -3034,30 +3031,14 @@
                                :reason :subnet-read-denied
                                :subnet (:subnet-id plan)
                                :denied-count (count (:denied-read-targets plan))}))
-        (when (and wire-bytes (seq (:targets plan)))
-          (doseq [pk (:targets plan)]
-            (when-let [conn (get @acs pk)]
-              (if-let [on-msg (:on-message conn)]
-                (try
-                  (on-msg wire-bytes)
-                  (when msg-id
-                    (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id msg-id}))
-                  (when (and env-id (not= env-id msg-id))
-                    (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id env-id}))
-                  (catch :default e
-                    (apply-mesh-conn-event! acs pk {:type :send-failed :error (or (.-message e) "send-failed")})
-                    nil))
-                (when-let [node (:node conn)]
-                  (let [cid (or (core-mesh/conn-channel-id conn) 0)]
-                    (try
-                      (api/send! node wire-bytes cid)
-                      (when msg-id
-                        (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id msg-id}))
-                      (when (and env-id (not= env-id msg-id))
-                        (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id env-id}))
-                      (catch :default e
-                        (apply-mesh-conn-event! acs pk {:type :send-failed :error (or (.-message e) "send-failed")})
-                        nil))))))))))))
+        (server-shared/dispatch-relay-agent-forward!
+         acs plan
+         {:channel-id-fn core-mesh/conn-channel-id
+          :send-node! api/send!
+          :record-sent! (fn [a pk _ mid]
+                          (apply-mesh-conn-event! a pk {:type :record-sent-msg :msg-id mid}))
+          :on-send-failed! (fn [a pk err]
+                             (apply-mesh-conn-event! a pk {:type :send-failed :error err}))})))))
 
 (defn- forward-relay-to-validator-mesh!
   ([rt eff]
@@ -5692,12 +5673,6 @@
   ([conns-atom k event opts]
    (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects! opts)))
 
-(defn- apply-agent-sender-rebind!
-  [agent-conns anon-key sender-hex cid now-ms]
-  (mesh-shared/apply-agent-sender-rebind!
-   agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects!
-   {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
-
 (defn- reap-idle-anon-agent-conns!
   "BIP-027 S6.4 / Wave 9B: Reaps BOTH idle anonymous (`>= 10s`) AND stale authenticated (`>= 300s`)
    `agent-conns` via pure `core-infra/plan-idle-agent-reap`, closing/destroying each stale
@@ -5939,21 +5914,6 @@
                                true))
       :forward-gossip! forward-gossip-to-agents!})))
 
-(defn- send-peer-keepalives!
-  [peer-conns]
-  (mesh-shared/send-peer-keepalives! peer-conns {:apply-event! apply-mesh-conn-event!}))
-
-(defn- check-and-reconnect-peers!
-  [ctx timeout-ms now-ms]
-  (let [active-peers-map (when-let [sa (:state-atom ctx)]
-                           (:peers-map @sa))]
-    (mesh-shared/check-and-reconnect-peers!
-     ctx active-peers-map timeout-ms now-ms
-     {:apply-event! apply-mesh-conn-event!
-      :init-peer! init-datachannel-peer!
-      :on-reconnect-error! (fn [pid e]
-                             (log-diagnostic! {:effect :diagnose :reason :peer-reconnect-error :peer pid :detail (.-message e)}))})))
-
 (defn- make-agent-connection-handler
   [ctx peer-ice-pwds]
   (let [{:keys [state-atom agent-conns identity]} ctx]
@@ -6155,7 +6115,10 @@
                                             (doseq [eff @auth-effs-box]
                                               (log-diagnostic! eff))))]
                                     (if agent-conns
-                                      (let [rebound (apply-agent-sender-rebind! agent-conns old-key sender cid (.now js/Date))]
+                                      (let [rebound (mesh-shared/apply-agent-sender-rebind!
+                                                     agent-conns old-key sender cid (.now js/Date)
+                                                     execute-mesh-conn-effects!
+                                                     {:max-tombstones core-mesh/default-max-agent-conn-tombstones})]
                                         (when (= agent-node (:node rebound))
                                           (credit-established-auth! old-key)
                                           (reset! conn-key sender)
@@ -7357,8 +7320,14 @@
                     (try
                       (step-validator-event! ctx {:type :tick :now-ms (.now js/Date) :rng (crypto/make-random)} false)
                       (when (= transport :datachannel)
-                        (send-peer-keepalives! peer-conns)
-                        (check-and-reconnect-peers! ctx timeout-ms (.now js/Date))
+                        (mesh-shared/send-peer-keepalives! peer-conns {:apply-event! apply-mesh-conn-event!})
+                        (mesh-shared/check-and-reconnect-peers!
+                         ctx (when-let [sa (:state-atom ctx)] (:peers-map @sa))
+                         timeout-ms (.now js/Date)
+                         {:apply-event! apply-mesh-conn-event!
+                          :init-peer! init-datachannel-peer!
+                          :on-reconnect-error! (fn [pid e]
+                                                 (log-diagnostic! {:effect :diagnose :reason :peer-reconnect-error :peer pid :detail (.-message e)}))})
                         (maybe-trigger-ledger-reconcile!))
                       (reap-idle-anon-agent-conns! agent-conns 10000)
                       (catch :default e

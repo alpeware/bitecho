@@ -234,3 +234,33 @@
          :prov-pk prov-pk
          :prov-sk prov-sk
          :gw-st gw-st}))))
+
+;; =============================================================================
+;; 5. Shared Relay-to-Agent Forward Dispatcher (Wave 22A)
+;; =============================================================================
+
+(defn dispatch-relay-agent-forward!
+  "Cross-platform dispatcher for `core-mesh/plan-relay-agent-forward` across authenticated
+   connected agent DataChannels or colocated `:on-message` callbacks (Wave 22A)."
+  [agent-conns {:keys [wire-bytes msg-id envelope-id targets]}
+   {:keys [channel-id-fn send-node! record-sent! on-send-failed!]}]
+  (when (and wire-bytes (seq targets))
+    (doseq [pk targets]
+      (when-let [conn (get @agent-conns pk)]
+        (let [record! (fn []
+                        (when msg-id (record-sent! agent-conns pk conn msg-id))
+                        (when (and envelope-id (not= envelope-id msg-id))
+                          (record-sent! agent-conns pk conn envelope-id)))
+              fail! (fn [e]
+                      (when on-send-failed!
+                        (on-send-failed! agent-conns pk
+                                         (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e))
+                                             "send-failed")))
+                      nil)]
+          (if-let [on-msg (:on-message conn)]
+            (try (on-msg wire-bytes) (record!)
+                 (catch #?(:clj Exception :cljs :default) e (fail! e)))
+            (when-let [node (:node conn)]
+              (try (send-node! node wire-bytes (or (when channel-id-fn (channel-id-fn conn)) 0))
+                   (record!)
+                   (catch #?(:clj Exception :cljs :default) e (fail! e))))))))))

@@ -6,6 +6,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.shell.server-shared :as server-shared]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -344,6 +345,15 @@
         (Files/move (.toPath tmp-file) (.toPath target-file)
                     (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING]))))))
 
+(defn- make-live-pqc-atoms
+  "Creates a single-authority live PQC/KEM state root with cursor lenses for
+   `:live-mldsa65-atom` and `:live-kem-keys-atom` (Wave 22A: 10 -> 1 atom)."
+  ([] (make-live-pqc-atoms nil nil))
+  ([mldsa-val kem-val]
+   (let [root (atom {:mldsa65 mldsa-val :kem-keys kem-val})]
+     {:live-mldsa65-atom (server-shared/make-atom-cursor root [:mldsa65])
+      :live-kem-keys-atom (server-shared/make-atom-cursor root [:kem-keys])})))
+
 (defn load-key-provider-identity!
   "Row 11 Phase 1 uniform identity loader for JVM Light & Full Nodes.
    - If `<state-dir>/identity/keystore.enc.edn` exists: unlocks via `kp/open-keystore-edn`
@@ -421,26 +431,27 @@
 
                  :else
                  (let [arch-kboxes (kp/load-archival-keyboxes opened)]
-                   (cond-> {:ok? true
-                            :node-id node-id
-                            :key-provider provider
-                            :keystore-security-tier :encrypted-keystore-0600
-                            :raw-pubkey-hex (kp/public-key provider)
-                            :pubkey-hex spki-hex
-                            :privkey-hex pkcs8-hex
-                            :keypair kp-map
-                            :fingerprint fp
-                            :ice-creds ice-creds
-                            :cert-data cert-data
-                            :live-mldsa65-atom (atom (when (:present? mldsa-res)
-                                                       {:principal-id (:principal-id mldsa-res)
-                                                        :sig-alg (:sig-alg mldsa-res)
-                                                        :mldsa65-pk-hex (:pk-hex mldsa-res)
-                                                        :mldsa65-privkey-bytes (:private-key mldsa-res)}))
-                            :live-kem-keys-atom (atom (when (:present? kem-res)
-                                                        {:kem-keys (:kem-keys kem-res)
-                                                         :kem-member-keys (:member-keys kem-res)}))
-                            :diagnostics (vec diagnostics)}
+                   (cond-> (merge {:ok? true
+                                   :node-id node-id
+                                   :key-provider provider
+                                   :keystore-security-tier :encrypted-keystore-0600
+                                   :raw-pubkey-hex (kp/public-key provider)
+                                   :pubkey-hex spki-hex
+                                   :privkey-hex pkcs8-hex
+                                   :keypair kp-map
+                                   :fingerprint fp
+                                   :ice-creds ice-creds
+                                   :cert-data cert-data
+                                   :diagnostics (vec diagnostics)}
+                                  (make-live-pqc-atoms
+                                   (when (:present? mldsa-res)
+                                     {:principal-id (:principal-id mldsa-res)
+                                      :sig-alg (:sig-alg mldsa-res)
+                                      :mldsa65-pk-hex (:pk-hex mldsa-res)
+                                      :mldsa65-privkey-bytes (:private-key mldsa-res)})
+                                   (when (:present? kem-res)
+                                     {:kem-keys (:kem-keys kem-res)
+                                      :kem-member-keys (:member-keys kem-res)})))
                      (:present? mldsa-res)
                      (assoc :principal-id (:principal-id mldsa-res)
                             :sig-alg (:sig-alg mldsa-res)
@@ -481,29 +492,27 @@
                                     :reason :keystore-migration-verify-failed
                                     :detail (:error verify-open)})}
                (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
-                 (assoc legacy
-                        :ok? true
-                        :key-provider provider
-                        :keystore-security-tier :encrypted-keystore-0600
-                        :raw-pubkey-hex (kp/public-key provider)
-                        :live-mldsa65-atom (atom nil)
-                        :live-kem-keys-atom (atom nil)
-                        :diagnostics (conj (vec diagnostics)
-                                           {:effect :diagnose
-                                            :reason :keystore-migrated-to-encrypted
-                                            :path (.getAbsolutePath enc-file)})))))
+                 (merge legacy
+                        (make-live-pqc-atoms)
+                        {:ok? true
+                         :key-provider provider
+                         :keystore-security-tier :encrypted-keystore-0600
+                         :raw-pubkey-hex (kp/public-key provider)
+                         :diagnostics (conj (vec diagnostics)
+                                            {:effect :diagnose
+                                             :reason :keystore-migrated-to-encrypted
+                                             :path (.getAbsolutePath enc-file)})}))))
            (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
-             (assoc legacy
-                    :ok? true
-                    :key-provider provider
-                    :keystore-security-tier :legacy-file-0600
-                    :raw-pubkey-hex (kp/public-key provider)
-                    :live-mldsa65-atom (atom nil)
-                    :live-kem-keys-atom (atom nil)
-                    :diagnostics (conj (vec diagnostics)
-                                       {:effect :diagnose
-                                        :reason :legacy-plaintext-keystore-in-use
-                                        :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to migrate to keystore.enc.edn (0600)."})))))
+             (merge legacy
+                    (make-live-pqc-atoms)
+                    {:ok? true
+                     :key-provider provider
+                     :keystore-security-tier :legacy-file-0600
+                     :raw-pubkey-hex (kp/public-key provider)
+                     :diagnostics (conj (vec diagnostics)
+                                        {:effect :diagnose
+                                         :reason :legacy-plaintext-keystore-in-use
+                                         :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to migrate to keystore.enc.edn (0600)."})}))))
 
        ;; Case 3: Fresh state-dir
        :else
@@ -549,42 +558,42 @@
                              :sig-alg (:sig-alg fresh-pqc)
                              :mldsa65-pk-hex (:pk-hex fresh-pqc)
                              :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
-               {:ok? true
-                :node-id node-id
-                :key-provider provider
-                :keystore-security-tier :encrypted-keystore-0600
-                :raw-pubkey-hex (kp/public-key provider)
-                :pubkey-hex (basalt/bytes->hex (:public kp-map))
-                :privkey-hex (basalt/bytes->hex (:private kp-map))
-                :keypair kp-map
-                :fingerprint fp
-                :ice-creds ice-creds
-                :cert-data cert-data
-                :principal-id (:principal-id fresh-pqc)
-                :sig-alg (:sig-alg fresh-pqc)
-                :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                :mldsa65-privkey-bytes (:private-key fresh-pqc)
-                :kem-keys (:kem-keys fresh-kem)
-                :kem-member-keys (:member-keys fresh-kem)
-                :live-mldsa65-atom (atom pqc-live)
-                :live-kem-keys-atom (atom (when (:ok? fresh-kem)
-                                            {:kem-keys (:kem-keys fresh-kem)
-                                             :kem-member-keys (:member-keys fresh-kem)}))
-                :diagnostics (vec diagnostics)})))
+               (merge {:ok? true
+                       :node-id node-id
+                       :key-provider provider
+                       :keystore-security-tier :encrypted-keystore-0600
+                       :raw-pubkey-hex (kp/public-key provider)
+                       :pubkey-hex (basalt/bytes->hex (:public kp-map))
+                       :privkey-hex (basalt/bytes->hex (:private kp-map))
+                       :keypair kp-map
+                       :fingerprint fp
+                       :ice-creds ice-creds
+                       :cert-data cert-data
+                       :principal-id (:principal-id fresh-pqc)
+                       :sig-alg (:sig-alg fresh-pqc)
+                       :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                       :mldsa65-privkey-bytes (:private-key fresh-pqc)
+                       :kem-keys (:kem-keys fresh-kem)
+                       :kem-member-keys (:member-keys fresh-kem)
+                       :diagnostics (vec diagnostics)}
+                      (make-live-pqc-atoms
+                       pqc-live
+                       (when (:ok? fresh-kem)
+                         {:kem-keys (:kem-keys fresh-kem)
+                          :kem-member-keys (:member-keys fresh-kem)}))))))
          (let [legacy (load-or-create-node-identity! state-dir node-id)
                seed (kp/extract-ed25519-seed (get-in legacy [:keypair :private]))
                provider (kp/make-memory-key-provider seed :legacy-file-0600)]
-           (assoc legacy
-                  :ok? true
-                  :key-provider provider
-                  :live-mldsa65-atom (atom nil)
-                  :live-kem-keys-atom (atom nil)
-                  :keystore-security-tier :legacy-file-0600
-                  :raw-pubkey-hex (kp/public-key provider)
-                  :diagnostics (conj (vec diagnostics)
-                                     {:effect :diagnose
-                                      :reason :legacy-plaintext-keystore-in-use
-                                      :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to use encrypted keystore.enc.edn (0600)."}))))))))
+           (merge legacy
+                  (make-live-pqc-atoms)
+                  {:ok? true
+                   :key-provider provider
+                   :keystore-security-tier :legacy-file-0600
+                   :raw-pubkey-hex (kp/public-key provider)
+                   :diagnostics (conj (vec diagnostics)
+                                      {:effect :diagnose
+                                       :reason :legacy-plaintext-keystore-in-use
+                                       :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to use encrypted keystore.enc.edn (0600)."})})))))))
 
 (defn- fsync-dir-best-effort!
   [^File dir]

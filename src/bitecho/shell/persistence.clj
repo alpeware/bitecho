@@ -121,17 +121,17 @@
        {:ok? true :kept 0 :deleted 0 :errors []}
        (let [filenames (mapv #(.getName ^File %) (or (.listFiles dir) []))
              {:keys [keep delete]} (snap/plan-snapshot-retention node-id filenames current-epoch opts)
-             errors (atom [])
-             deleted (atom 0)]
+             errors (volatile! [])
+             deleted (volatile! 0)]
          (doseq [fname delete]
            (try
              (let [f (io/file dir fname)]
                (when (.exists f)
                  (if (.delete f)
-                   (swap! deleted inc)
-                   (swap! errors conj {:file fname :error :delete-returned-false}))))
+                   (vswap! deleted inc)
+                   (vswap! errors conj {:file fname :error :delete-returned-false}))))
              (catch Exception e
-               (swap! errors conj {:file fname :error (.getMessage e)}))))
+               (vswap! errors conj {:file fname :error (.getMessage e)}))))
          {:ok? (empty? @errors)
           :kept (count keep)
           :deleted @deleted

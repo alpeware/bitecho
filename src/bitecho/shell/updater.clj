@@ -6,6 +6,7 @@
    decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
   (:require [bitecho.config :as config]
             [bitecho.deploy.core :as deploy]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -281,30 +282,33 @@
                                 (let [ep (current-epoch-fn)]
                                   (when (and (integer? ep) (pos? ep)) ep))
                                 (catch Exception _ nil))))
-          updater-atom (atom (deploy/init-light-updater-state
-                              (cond-> {:node-id (or node-id "jvm-node")
-                                       :artifact-role :jvm-jar
-                                       :current-version (or current-version config/version)
-                                       :current-cid cur-cid
-                                       :pointer-url pointer-url
-                                       :force-http? (boolean force-http?)
-                                       :prefer-manifest-first? (boolean prefer-manifest-first?)
-                                       :trusted-deploy-authorities eff-trusted
-                                       :pinned-version pinned-version
-                                       :poll-interval-ms poll-ms}
-                                (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
-                                (some? relay-origins) (assoc :relay-origins relay-origins)
-                                (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
-                                (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
-                                (some? enforce-deploy-quorum?) (assoc :enforce-deploy-quorum? (boolean enforce-deploy-quorum?))
-                                (some? deploy-channel) (assoc :deploy-channel deploy-channel)
-                                (some? deploy-grace-until-epoch) (assoc :deploy-grace-until-epoch deploy-grace-until-epoch)
-                                (some? max-config-seq-floor-jump) (assoc :max-config-seq-floor-jump max-config-seq-floor-jump)
-                                (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities))
-                                (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
-                                (some? persisted-pol) (assoc :persisted-policy persisted-pol))))
-          staged-bytes-atom (atom nil)
-          staged-path-atom (atom nil)
+          updater-root-atom (atom {:updater (deploy/init-light-updater-state
+                                             (cond-> {:node-id (or node-id "jvm-node")
+                                                      :artifact-role :jvm-jar
+                                                      :current-version (or current-version config/version)
+                                                      :current-cid cur-cid
+                                                      :pointer-url pointer-url
+                                                      :force-http? (boolean force-http?)
+                                                      :prefer-manifest-first? (boolean prefer-manifest-first?)
+                                                      :trusted-deploy-authorities eff-trusted
+                                                      :pinned-version pinned-version
+                                                      :poll-interval-ms poll-ms}
+                                               (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
+                                               (some? relay-origins) (assoc :relay-origins relay-origins)
+                                               (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
+                                               (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
+                                               (some? enforce-deploy-quorum?) (assoc :enforce-deploy-quorum? (boolean enforce-deploy-quorum?))
+                                               (some? deploy-channel) (assoc :deploy-channel deploy-channel)
+                                               (some? deploy-grace-until-epoch) (assoc :deploy-grace-until-epoch deploy-grace-until-epoch)
+                                               (some? max-config-seq-floor-jump) (assoc :max-config-seq-floor-jump max-config-seq-floor-jump)
+                                               (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities))
+                                               (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
+                                               (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
+                                   :staged-bytes nil
+                                   :staged-path nil})
+          updater-atom (server-shared/make-atom-cursor updater-root-atom [:updater])
+          staged-bytes-atom (server-shared/make-atom-cursor updater-root-atom [:staged-bytes])
+          staged-path-atom (server-shared/make-atom-cursor updater-root-atom [:staged-path])
           emit! (fn [m] (when on-event (try (on-event m) (catch Exception _ nil))))
           ^ScheduledExecutorService exec
           (Executors/newSingleThreadScheduledExecutor
@@ -314,13 +318,8 @@
                  (.setDaemon true)))))
           dispatch!
           (fn dispatch! [ev]
-            (let [effs-box (atom [])]
-              (swap! updater-atom
-                     (fn [st]
-                       (let [[st' effs] (deploy/reduce-light-update-tick st ev)]
-                         (reset! effs-box effs)
-                         st')))
-              (doseq [eff @effs-box]
+            (let [effs (server-shared/step-atom-pair! updater-atom #(deploy/reduce-light-update-tick % ev))]
+              (doseq [eff effs]
                 (case (:effect eff)
                   :fetch-pointer
                   (let [gen (:generation eff)

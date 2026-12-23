@@ -8,6 +8,7 @@
      or socket failure (Rule 5)."
   (:require [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str])
   (:import [java.io BufferedInputStream BufferedOutputStream DataInputStream DataOutputStream]
            [java.net InetSocketAddress ServerSocket SocketException StandardSocketOptions]
@@ -53,15 +54,17 @@
   ([config subnet-runtime]
    (start-dns-server! config subnet-runtime {}))
   ([config subnet-runtime opts]
-   (let [shell-atom (atom (infra/init-shell-state :dns-shell))
+   (let [dns-root-atom (atom {:shell (infra/init-shell-state :dns-shell)
+                              :limiter (dns-proto/init-limiter
+                                        {:capacity (double (or (:rrl-capacity opts) 40.0))
+                                         :refill-per-sec (double (or (:rrl-refill-per-sec opts) 20.0))})})
+         shell-atom (server-shared/make-atom-cursor dns-root-atom [:shell])
          _ (infra/apply-shell-event! shell-atom {:type :start})
          gen (:generation @shell-atom)
          bind-host (get-in config [:dns :bind-ip] "0.0.0.0")
          bind-port (int (get-in config [:dns :port] 53))
          running? (AtomicBoolean. true)
-         limiter-atom (atom (dns-proto/init-limiter
-                             {:capacity (double (or (:rrl-capacity opts) 40.0))
-                              :refill-per-sec (double (or (:rrl-refill-per-sec opts) 20.0))}))]
+         limiter-atom (server-shared/make-atom-cursor dns-root-atom [:limiter])]
      (try
        (let [udp-channel (DatagramChannel/open)
              _ (.setOption udp-channel StandardSocketOptions/SO_REUSEADDR true)
@@ -105,13 +108,12 @@
                                             (str client-addr))
                                 subnet-key (dns-proto/ip->subnet-key client-ip)
                                 now-ms (System/currentTimeMillis)
-                                allowed-box (atom false)
-                                _ (swap! limiter-atom
-                                         (fn [st]
-                                           (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
-                                             (reset! allowed-box (:allowed? r))
-                                             (:state r))))]
-                            (if-not @allowed-box
+                                allowed? (server-shared/step-atom-pair!
+                                          limiter-atom
+                                          (fn [st]
+                                            (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
+                                              [(:state r) (:allowed? r)])))]
+                            (if-not allowed?
                               (infra/apply-shell-event! shell-atom {:type :drop :reason :dns-rrl-rate-limited :detail subnet-key})
                               (try
                                 (let [query-pkt (dns-proto/decode-packet req-bytes)
