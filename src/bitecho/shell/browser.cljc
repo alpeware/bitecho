@@ -33,6 +33,8 @@
 ;; Rule 4 & Rule 5 Single-Authority Connection Lifecycle State Machine
 ;; =============================================================================
 
+(declare decode-browser-wire-bounded)
+
 (def max-diagnostic-events
   "Maximum number of diagnostic lifecycle events retained in bounded ring buffers."
   64)
@@ -2472,12 +2474,15 @@
                    (set! (.-onmessage dc)
                          (fn [ev]
                            (let [raw (.-data ev)
-                                 env (cond
-                                       (string? raw) {:type :raw-string :wire-format "fressian-v1" :text raw}
-                                       (instance? js/ArrayBuffer raw) (fressian/decode-wire (js/Uint8Array. raw))
-                                       (fressian/bytes? raw) (fressian/decode-wire raw)
-                                       (map? raw) raw
-                                       :else nil)]
+                                 dec-res (cond
+                                           (string? raw) {:ok? true :value {:type :raw-string :wire-format "fressian-v1" :text raw}}
+                                           (instance? js/ArrayBuffer raw) (decode-browser-wire-bounded (js/Uint8Array. raw))
+                                           (fressian/bytes? raw) (decode-browser-wire-bounded raw)
+                                           (map? raw) {:ok? true :value raw}
+                                           :else nil)
+                                 _ (when (and (map? dec-res) (false? (:ok? dec-res)) on-diagnose)
+                                     (on-diagnose (:diagnose dec-res)))
+                                 env (when (true? (:ok? dec-res)) (:value dec-res))]
                              (dispatch-ev!
                               {:type :message
                                :generation gen
@@ -2555,7 +2560,8 @@
    (fn [[s-conn r-conn r-state] env]
      (let [raw-payload (or (get-in env [:event :message :payload])
                            (get-in env [:message :payload]))
-           wire-msg (when raw-payload (fressian/decode-wire raw-payload))
+           dec-res (when raw-payload (decode-browser-wire-bounded raw-payload))
+           wire-msg (when (true? (:ok? dec-res)) (:value dec-res))
            [s-conn-next s-effects] (transition-conn s-conn {:type :send :generation (:generation s-conn) :envelope wire-msg})
            emitted? (some #(= (:type %) :emit) s-effects)]
        (if-not (and emitted? wire-msg)
@@ -4161,13 +4167,14 @@
    :envelope-v2-emit? false
    :envelope-v2-pin-enforce? false
    :envelope-v2-pin-persist? false
-   :envelope-v2-unpin-epoch nil})
+   :envelope-v2-unpin-epoch nil
+   :env2-pin-status "unwired-disabled"})
 
 (defn resolve-browser-env2-policy
   "Resolves effective browser Envelope v2 policy uniting explicit local/CLI flags
    with an optional verified 2-of-3 `:config-pointer-env2-override` (`:domains :envelope-v2`).
    Strictly default-OFF (`:envelope-v2-emit? false`); explicit local `:envelope-v2-emit? false`
-   always wins for instant rollback. Invalid overrides fail closed to emit=false."
+   always wins for instant rollback. Invalid overrides and unwired pin flags fail closed."
   [node]
   (let [light-st (when (map? node) (:light-state node))
         explicit-keys (set (or (:explicit-env2-keys node)
@@ -4188,10 +4195,24 @@
         resolved (flags/resolve-effective-envelope-v2-policy
                   cli-flags
                   {:explicit-cli-keys explicit-keys
-                   :config-pointer-override ptr-ovr})]
-    (if (true? (:ok? resolved))
-      resolved
-      (assoc default-browser-env2-policy :policy-error (or (:error resolved) :invalid-env2-policy)))))
+                   :config-pointer-override ptr-ovr})
+        pin-requested? (or (true? (:envelope-v2-pin-enforce? resolved))
+                           (true? (:envelope-v2-pin-persist? resolved))
+                           (some? (:envelope-v2-unpin-epoch resolved)))]
+    (cond
+      (not (true? (:ok? resolved)))
+      (assoc default-browser-env2-policy :policy-error (or (:error resolved) :invalid-env2-policy))
+
+      pin-requested?
+      (assoc resolved
+             :envelope-v2-pin-enforce? false
+             :envelope-v2-pin-persist? false
+             :envelope-v2-unpin-epoch nil
+             :env2-pin-status "unwired-disabled"
+             :policy-error :envelope-v2-pinning-not-yet-wired)
+
+      :else
+      (assoc resolved :env2-pin-status "unwired-disabled"))))
 
 (defn build-browser-mldsa65-signer
   "Returns canonical unlocked ML-DSA-65 signer map (aligned with Vector seq 1786):
@@ -4240,7 +4261,7 @@
   (update-in node [:light-state :diagnostics counter-k] (fnil inc 0)))
 
 (defn build-browser-env2-counters
-  "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (matching Vector seq 1786)."
+  "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (aligned with 30B/31B)."
   [light-st]
   (let [diag (or (:diagnostics light-st) {})]
     {"env2_tx_count" (long (or (:env2-tx-count diag) 0))
@@ -4249,7 +4270,22 @@
      "env2_rejected_count" (long (or (:env2-rejected-count diag) 0))
      "env2_forbidden_wire_backref" (long (or (:env2-forbidden-wire-backref diag) 0))
      "env2_sign_failed" (long (or (:env2-sign-failed diag) 0))
-     "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded diag) 0))}))
+     "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded diag) 0))
+     "env2_pin_status" "unwired-disabled"}))
+
+(defn env2-rejection-detail-counter
+  "Maps a bounded-decode or Envelope v2 error keyword to its specific W5 counter key, or `nil`."
+  [err-kw]
+  (let [nm (when (keyword? err-kw) (name err-kw))]
+    (cond
+      (= err-kw :env2-forbidden-wire-backref) :env2-forbidden-wire-backref
+      (or (contains? #{:wire-bounds-exceeded :wire-size-exceeded :wire-depth-exceeded
+                       :wire-nodes-exceeded :wire-collection-len-exceeded :decompressed-size-exceeded}
+                     err-kw)
+          (and nm (str/starts-with? nm "wire-max-")))
+      :wire-bounds-exceeded
+      (= err-kw :env2-sign-failed) :env2-sign-failed
+      :else nil)))
 
 (defn upgrade-browser-outbound-envelope
   "Pure Wave 30C outbound Envelope v2 upgrade helper (fixes Vector seq 1788 M1).
@@ -4297,3 +4333,29 @@
         :v2
 
         :else nil))))
+
+(defn decode-browser-wire-bounded
+  "Wave 31C bounded browser wire decoder (Risk 10 bounded decode, Risk 5a zero silent drops,
+   30C L1 `:v`/`:wire-version` preservation). Uses `fressian/decode-wire-bounded` with
+   `:cas-chunk` max cap (256 KiB) by default; returns `{:ok? true :value v :env2-kind ...}`
+   or `{:ok? false :error kw :env2-kind :rejected :diagnose ...}`."
+  ([raw-or-bytes] (decode-browser-wire-bounded raw-or-bytes nil))
+  ([raw-or-bytes opts]
+   (if (map? raw-or-bytes)
+     {:ok? true
+      :value raw-or-bytes
+      :env2-kind (classify-inbound-env2-event raw-or-bytes)}
+     (let [dr (fressian/decode-wire-bounded raw-or-bytes (merge {:class :cas-chunk :allow-backrefs? true} opts))]
+       (if (true? (:ok? dr))
+         (let [v (:value dr)]
+           {:ok? true
+            :value v
+            :env2-kind (classify-inbound-env2-event v)
+            :stats (:stats dr)})
+         (let [err-kw (or (:error dr) :wire-decode-failed)]
+           {:ok? false
+            :error err-kw
+            :env2-kind :rejected
+            :diagnose {:type "diagnose"
+                       :kind :browser-wire-decode-rejected
+                       :reason (name err-kw)}}))))))

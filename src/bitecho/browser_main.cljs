@@ -2397,165 +2397,183 @@
    and replies over the WebRTC mesh DataChannel."
   [node-atom env]
   (when (and node-atom env)
-    (when-let [env2-kind (browser/classify-inbound-env2-event env)]
-      (swap! node-atom browser/bump-browser-env2-counter
-             (if (= :v2 env2-kind) :env2-rx-count :env2-rejected-count)))
-    (cond
-      (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
-      (resolve-wire-rpc! node-atom env)
+    (let [decode-res (if (and (not (map? env)) (fressian/bytes? env))
+                       (browser/decode-browser-wire-bounded env)
+                       {:ok? true
+                        :value env
+                        :env2-kind (browser/classify-inbound-env2-event env)})
+          env-val (:value decode-res)]
+      (if-not (true? (:ok? decode-res))
+        (do
+          (swap! node-atom
+                 (fn [n]
+                   (let [n1 (browser/bump-browser-env2-counter n :env2-rejected-count)
+                         detail-k (browser/env2-rejection-detail-counter (:error decode-res))]
+                     (if detail-k
+                       (browser/bump-browser-env2-counter n1 detail-k)
+                       n1))))
+          (emit-browser-event! node-atom (assoc (:diagnose decode-res) :timestamp-ms (.now js/Date)))
+          nil)
+        (let [env env-val]
+          (when-let [env2-kind (:env2-kind decode-res)]
+            (swap! node-atom browser/bump-browser-env2-counter
+                   (if (= :v2 env2-kind) :env2-rx-count :env2-rejected-count)))
+          (cond
+            (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
+            (resolve-wire-rpc! node-atom env)
 
-      (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
-      (let [sender-pk (hub-common/normalize-pubkey-hex (:sender env))
-            sid (:session-id env)
-            sess (get-in @node-atom [:light-state :sessions sid])
-            expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
-            p2p-phase (when sess (get-in sess [:p2p :phase]))]
-        (if (and (verify-p2p-link-bind env)
-                 (some? sess)
-                 (= "open" (:state sess))
-                 (= sender-pk expected-peer)
-                 (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
-          (do
-            (apply-p2p-liveness-event! node-atom {:type :p2p-open
-                                                  :session-id sid
-                                                  :peer sender-pk
-                                                  :now-ms (.now js/Date)})
-            (set-p2p-channel-state node-atom sid true nil))
-          (swap! node-atom update-in [:light-state :diagnostics :p2p-signaling-rejected] (fnil inc 0))))
+            (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
+            (let [sender-pk (hub-common/normalize-pubkey-hex (:sender env))
+                  sid (:session-id env)
+                  sess (get-in @node-atom [:light-state :sessions sid])
+                  expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
+                  p2p-phase (when sess (get-in sess [:p2p :phase]))]
+              (if (and (verify-p2p-link-bind env)
+                       (some? sess)
+                       (= "open" (:state sess))
+                       (= sender-pk expected-peer)
+                       (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
+                (do
+                  (apply-p2p-liveness-event! node-atom {:type :p2p-open
+                                                        :session-id sid
+                                                        :peer sender-pk
+                                                        :now-ms (.now js/Date)})
+                  (set-p2p-channel-state node-atom sid true nil))
+                (swap! node-atom update-in [:light-state :diagnostics :p2p-signaling-rejected] (fnil inc 0))))
 
-      :else
-      (let [node @node-atom
-            privkey (:private-key (:keypair node))
-            st (:light-state node)
-            prev-offers (or (:pending-offers st) {})
-            prev-sessions (or (:sessions st) {})
-            prev-inbox (vec (get-in st [:inbox] []))
-            prev-bcasts (vec (get-in st [:broadcast-inbox] []))
-            locked? (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))
-            res (hub-dispatch/handle-wire-payload st env privkey
-                                                  {:now-ms (.now js/Date)
-                                                   :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
-            _ (when (seq (:cache-effects res))
-                (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
-            new-st (:state res)
-            curr-inbox (vec (get-in new-st [:inbox] []))
-            curr-bcasts (vec (get-in new-st [:broadcast-inbox] []))
-            new-direct-msgs (subvec curr-inbox (min (count prev-inbox) (count curr-inbox)))
-            new-bcast-msgs (subvec curr-bcasts (min (count prev-bcasts) (count curr-bcasts)))
-            new-msgs (into new-direct-msgs new-bcast-msgs)
-            curr-offers (or (:pending-offers new-st) {})
-            curr-sessions (or (:sessions new-st) {})]
-        (swap! node-atom (fn [curr]
-                           (-> curr
-                               (assoc :light-state (update new-st :inbox #(vec (or % []))))
-                               (assoc :sessions (:sessions new-st))
-                               (update :chat-history
-                                       (fn [hist]
-                                         (let [base-hist (vec (or hist []))
-                                               seen-keys (into #{}
-                                                               (keep (fn [e]
-                                                                       (when (and (= (:direction e) :incoming)
-                                                                                  (:sessionId e)
-                                                                                  (:seq e))
-                                                                         [(:sessionId e) (:seq e)])))
-                                                               base-hist)
-                                               pnames (or (:petnames curr) (:petnames new-st) default-petnames)]
-                                           (reduce
-                                            (fn [acc m]
-                                              (let [sid (or (:session-id m) (:session_id m))
-                                                    m-seq (:seq m)
-                                                    sender-hex (or (:sender m) (:from m) (:peer-id m))
-                                                    pname (some (fn [[k v]]
-                                                                  (when (= v sender-hex)
-                                                                    (if (keyword? k) (name k) (str k))))
-                                                                pnames)
-                                                    m-encrypted? (true? (or (:encrypted m) (:encrypted? m) (get m "encrypted") (get m "encrypted?")))
-                                                    m-key-epoch (or (:key-epoch m) (:key_epoch m) (get m "key_epoch") (get m "key-epoch"))
-                                                    m-suite-id (or (:suite-id m) (:suite_id m) (get m "suite_id") (get m "suite-id"))
-                                                    entry (cond-> {:timestamp (.toISOString (js/Date.))
-                                                                   :direction :incoming
-                                                                   :peer (or (:from_petname m) (:from-petname m) pname sender-hex "peer")
-                                                                   :text (or (:text m) (:message m) (str m))
-                                                                   :status :received}
-                                                            sid (assoc :sessionId sid)
-                                                            (some? m-seq) (assoc :seq m-seq)
-                                                            m-encrypted? (assoc :encrypted true)
-                                                            (some? m-key-epoch) (assoc :keyEpoch m-key-epoch)
-                                                            m-suite-id (assoc :suiteId m-suite-id))]
-                                                (if (and sid (some? m-seq) (contains? seen-keys [sid m-seq]))
-                                                  acc
-                                                  (conj acc entry))))
-                                            base-hist
-                                            new-msgs)))))))
+            :else
+            (let [node @node-atom
+                  privkey (:private-key (:keypair node))
+                  st (:light-state node)
+                  prev-offers (or (:pending-offers st) {})
+                  prev-sessions (or (:sessions st) {})
+                  prev-inbox (vec (get-in st [:inbox] []))
+                  prev-bcasts (vec (get-in st [:broadcast-inbox] []))
+                  locked? (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))
+                  res (hub-dispatch/handle-wire-payload st env privkey
+                                                        {:now-ms (.now js/Date)
+                                                         :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
+                  _ (when (seq (:cache-effects res))
+                      (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
+                  new-st (:state res)
+                  curr-inbox (vec (get-in new-st [:inbox] []))
+                  curr-bcasts (vec (get-in new-st [:broadcast-inbox] []))
+                  new-direct-msgs (subvec curr-inbox (min (count prev-inbox) (count curr-inbox)))
+                  new-bcast-msgs (subvec curr-bcasts (min (count prev-bcasts) (count curr-bcasts)))
+                  new-msgs (into new-direct-msgs new-bcast-msgs)
+                  curr-offers (or (:pending-offers new-st) {})
+                  curr-sessions (or (:sessions new-st) {})]
+              (swap! node-atom (fn [curr]
+                                 (-> curr
+                                     (assoc :light-state (update new-st :inbox #(vec (or % []))))
+                                     (assoc :sessions (:sessions new-st))
+                                     (update :chat-history
+                                             (fn [hist]
+                                               (let [base-hist (vec (or hist []))
+                                                     seen-keys (into #{}
+                                                                     (keep (fn [e]
+                                                                             (when (and (= (:direction e) :incoming)
+                                                                                        (:sessionId e)
+                                                                                        (:seq e))
+                                                                               [(:sessionId e) (:seq e)])))
+                                                                     base-hist)
+                                                     pnames (or (:petnames curr) (:petnames new-st) default-petnames)]
+                                                 (reduce
+                                                  (fn [acc m]
+                                                    (let [sid (or (:session-id m) (:session_id m))
+                                                          m-seq (:seq m)
+                                                          sender-hex (or (:sender m) (:from m) (:peer-id m))
+                                                          pname (some (fn [[k v]]
+                                                                        (when (= v sender-hex)
+                                                                          (if (keyword? k) (name k) (str k))))
+                                                                      pnames)
+                                                          m-encrypted? (true? (or (:encrypted m) (:encrypted? m) (get m "encrypted") (get m "encrypted?")))
+                                                          m-key-epoch (or (:key-epoch m) (:key_epoch m) (get m "key_epoch") (get m "key-epoch"))
+                                                          m-suite-id (or (:suite-id m) (:suite_id m) (get m "suite_id") (get m "suite-id"))
+                                                          entry (cond-> {:timestamp (.toISOString (js/Date.))
+                                                                         :direction :incoming
+                                                                         :peer (or (:from_petname m) (:from-petname m) pname sender-hex "peer")
+                                                                         :text (or (:text m) (:message m) (str m))
+                                                                         :status :received}
+                                                                  sid (assoc :sessionId sid)
+                                                                  (some? m-seq) (assoc :seq m-seq)
+                                                                  m-encrypted? (assoc :encrypted true)
+                                                                  (some? m-key-epoch) (assoc :keyEpoch m-key-epoch)
+                                                                  m-suite-id (assoc :suiteId m-suite-id))]
+                                                      (if (and sid (some? m-seq) (contains? seen-keys [sid m-seq]))
+                                                        acc
+                                                        (conj acc entry))))
+                                                  base-hist
+                                                  new-msgs)))))))
       ;; Surface any new live incoming channel offers into the Human Anchor queue
-        (doseq [[sid offer] curr-offers]
-          (when-not (contains? prev-offers sid)
-            (when-not @anchor-state-atom
-              (init-anchor nil))
-            (swap! anchor-state-atom hub-fed/queue-incoming-offer
-                   (pending-offer-entry sid offer))
-            (emit-browser-event! node-atom
-                                 {:type "offer-received"
-                                  :session-id sid
-                                  :from (:caller offer)
-                                  :price (or (:price offer) 10)
-                                  :burn (or (:burn offer) 100)
-                                  :epoch (or (:epoch offer) 0)
-                                  :timestamp-ms (.now js/Date)})))
-        (doseq [[sid sess] curr-sessions]
-          (when (not= (:state (get prev-sessions sid)) (:state sess))
-            (emit-browser-event! node-atom
-                                 {:type "session-updated"
-                                  :session-id sid
-                                  :from (:peer sess)
-                                  :phase (:state sess)
-                                  :text (str "session-" (or (:state sess) "updated"))
-                                  :timestamp-ms (.now js/Date)})))
-        (doseq [reply-env (:net-envelopes res)]
-          (route-browser-envelope! node-atom reply-env))
-        (when-let [dial-info (:p2p-dial res)]
-          (dial-browser-p2p-peer! node-atom dial-info))
-        (when (seq (:effects res))
-          (execute-browser-wire-keybox-effects! node-atom (:effects res)))
-        (doseq [m new-direct-msgs]
-          (emit-browser-event! node-atom
-                               {:type "message-received"
-                                :session-id (or (:session-id m) (:session_id m))
-                                :subnet-id (or (:subnet-id m) (:subnet_id m))
-                                :from (or (:sender m) (:from m) (:peer-id m))
-                                :from-petname (or (:from-petname m) (:from_petname m))
-                                :seq (:seq m)
-                                :text (or (:text m) (:message m))
-                                :timestamp-ms (or (:timestamp-ms m) (:timestamp_ms m) (.now js/Date))}))
-        (doseq [b new-bcast-msgs]
-          (emit-browser-event! node-atom
-                               (cond-> {:type "broadcast-received"
-                                        :session-id (or (:session-id b) (:session_id b))
-                                        :subnet-id (or (:subnet-id b) (:subnet_id b) (:subnet b))
-                                        :from (or (:sender b) (:from b) (:peer-id b))
-                                        :from-petname (or (:from-petname b) (:from_petname b))
-                                        :seq (:seq b)
-                                        :epoch (or (:epoch b) (get b "epoch"))
-                                        :encrypted (true? (or (:encrypted b) (:encrypted? b) (get b "encrypted") (get b "encrypted?")))
-                                        :text (or (:text b) (:message b))
-                                        :timestamp-ms (or (:timestamp-ms b) (:timestamp_ms b) (.now js/Date))}
-                                 (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id"))
-                                 (assoc :msg-id (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id")))
-                                 (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch"))
-                                 (assoc :key-epoch (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch")))
-                                 (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))
-                                 (assoc :suite-id (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))))))
-        (let [now-ms (.now js/Date)]
-          (doseq [ev (:stdout-events res)]
-            (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
-              (emit-browser-event! node-atom ui-ev))
-            (when (and (= "peer-rpc-exec-request" (get ev "event"))
-                       (= "sci-eval" (get ev "op")))
-              (handle-peer-rpc-sci-request! ev))))
-        (browser/persist-state!
-         (-> (browser/sanitize-state-for-persistence @node-atom)
-             (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate)))
-        (notify-ui-listeners!)))))
+              (doseq [[sid offer] curr-offers]
+                (when-not (contains? prev-offers sid)
+                  (when-not @anchor-state-atom
+                    (init-anchor nil))
+                  (swap! anchor-state-atom hub-fed/queue-incoming-offer
+                         (pending-offer-entry sid offer))
+                  (emit-browser-event! node-atom
+                                       {:type "offer-received"
+                                        :session-id sid
+                                        :from (:caller offer)
+                                        :price (or (:price offer) 10)
+                                        :burn (or (:burn offer) 100)
+                                        :epoch (or (:epoch offer) 0)
+                                        :timestamp-ms (.now js/Date)})))
+              (doseq [[sid sess] curr-sessions]
+                (when (not= (:state (get prev-sessions sid)) (:state sess))
+                  (emit-browser-event! node-atom
+                                       {:type "session-updated"
+                                        :session-id sid
+                                        :from (:peer sess)
+                                        :phase (:state sess)
+                                        :text (str "session-" (or (:state sess) "updated"))
+                                        :timestamp-ms (.now js/Date)})))
+              (doseq [reply-env (:net-envelopes res)]
+                (route-browser-envelope! node-atom reply-env))
+              (when-let [dial-info (:p2p-dial res)]
+                (dial-browser-p2p-peer! node-atom dial-info))
+              (when (seq (:effects res))
+                (execute-browser-wire-keybox-effects! node-atom (:effects res)))
+              (doseq [m new-direct-msgs]
+                (emit-browser-event! node-atom
+                                     {:type "message-received"
+                                      :session-id (or (:session-id m) (:session_id m))
+                                      :subnet-id (or (:subnet-id m) (:subnet_id m))
+                                      :from (or (:sender m) (:from m) (:peer-id m))
+                                      :from-petname (or (:from-petname m) (:from_petname m))
+                                      :seq (:seq m)
+                                      :text (or (:text m) (:message m))
+                                      :timestamp-ms (or (:timestamp-ms m) (:timestamp_ms m) (.now js/Date))}))
+              (doseq [b new-bcast-msgs]
+                (emit-browser-event! node-atom
+                                     (cond-> {:type "broadcast-received"
+                                              :session-id (or (:session-id b) (:session_id b))
+                                              :subnet-id (or (:subnet-id b) (:subnet_id b) (:subnet b))
+                                              :from (or (:sender b) (:from b) (:peer-id b))
+                                              :from-petname (or (:from-petname b) (:from_petname b))
+                                              :seq (:seq b)
+                                              :epoch (or (:epoch b) (get b "epoch"))
+                                              :encrypted (true? (or (:encrypted b) (:encrypted? b) (get b "encrypted") (get b "encrypted?")))
+                                              :text (or (:text b) (:message b))
+                                              :timestamp-ms (or (:timestamp-ms b) (:timestamp_ms b) (.now js/Date))}
+                                       (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id"))
+                                       (assoc :msg-id (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id")))
+                                       (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch"))
+                                       (assoc :key-epoch (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch")))
+                                       (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))
+                                       (assoc :suite-id (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))))))
+              (let [now-ms (.now js/Date)]
+                (doseq [ev (:stdout-events res)]
+                  (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
+                    (emit-browser-event! node-atom ui-ev))
+                  (when (and (= "peer-rpc-exec-request" (get ev "event"))
+                             (= "sci-eval" (get ev "op")))
+                    (handle-peer-rpc-sci-request! ev))))
+              (browser/persist-state!
+               (-> (browser/sanitize-state-for-persistence @node-atom)
+                   (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate)))
+              (notify-ui-listeners!))))))))
 
 (defn- send-chain-state-query!
   "Sends a signed :query-chain-state envelope on the given DataChannel."
