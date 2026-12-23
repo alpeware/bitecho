@@ -22,7 +22,8 @@
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-core]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
@@ -554,13 +555,13 @@
      (if (:local-only? opts)
        (if local-snap [local-snap] [])
        (let [local-val-pk (when local-snap
-                            (light-core/normalize-pubkey-hex (:validator-pubkey local-snap)))
+                            (hub-common/normalize-pubkey-hex (:validator-pubkey local-snap)))
              bootstrap (resolve-validator-bootstrap validator-bootstrap)
              remote-nodes (->> (for [[nid node] (:nodes bootstrap)]
                                  (assoc node :node-id (or (:node-id node) nid)))
                                (remove (fn [node]
                                          (and local-val-pk
-                                              (= local-val-pk (light-core/normalize-pubkey-hex (:pubkey node))))))
+                                              (= local-val-pk (hub-common/normalize-pubkey-hex (:pubkey node))))))
                                vec)
              mesh-peer-snaps (when (and vnode target-pubkey)
                                (try
@@ -569,8 +570,8 @@
                                         (keep normalize-http-chain-state-snapshot)
                                         vec))
                                  (catch Exception _ nil)))
-             mesh-pks (set (keep #(light-core/normalize-pubkey-hex (:validator-pubkey %)) mesh-peer-snaps))
-             http-target-nodes (filterv #(not (contains? mesh-pks (light-core/normalize-pubkey-hex (:pubkey %))))
+             mesh-pks (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) mesh-peer-snaps))
+             http-target-nodes (filterv #(not (contains? mesh-pks (hub-common/normalize-pubkey-hex (:pubkey %))))
                                         remote-nodes)
              http-snaps (->> http-target-nodes
                              (pmap #(query-peer-http-local-snapshot! % target-pubkey nonce))
@@ -579,12 +580,12 @@
                                local-snap (conj local-snap)
                                (seq mesh-peer-snaps) (into mesh-peer-snaps)
                                (seq http-snaps) (into http-snaps))
-             collected-pks (set (keep #(light-core/normalize-pubkey-hex (:validator-pubkey %)) collected-snaps))
+             collected-pks (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) collected-snaps))
              total-n (max 1 (count (:nodes bootstrap)))
              quorum-target (long (Math/ceil (/ (* 2.0 total-n) 3.0)))
              remaining-nodes (if (>= (count collected-pks) quorum-target)
                                []
-                               (filterv #(not (contains? collected-pks (light-core/normalize-pubkey-hex (:pubkey %))))
+                               (filterv #(not (contains? collected-pks (hub-common/normalize-pubkey-hex (:pubkey %))))
                                         remote-nodes))
              ident (or (:peer-identity rt)
                        (when (:state-dir rt)
@@ -607,7 +608,7 @@
   "Queries the validator cluster's authenticated `:5010` agent channel using the signed
    `:query-chain-state` -> `:chain-state-snapshot` Fressian protocol message pair (`F-C4` / `B2`).
    Verifies each validator's Ed25519 signature, freshness `:nonce`, trusted validator membership,
-   and `2f+1` (`>= ceil(2n/3)`) BFT quorum agreement via `light-core/verify-chain-state-quorum`,
+   and `2f+1` (`>= ceil(2n/3)`) BFT quorum agreement via `hub-sync/verify-chain-state-quorum`,
    extracting the quorum-attested `:finalized-epoch` (`:last-executed-finalized-epoch` on validators)
    for DAC expiry enforcement.
    Accepts optional `snapshot-fetcher-fn` `(fn [pubkey nonce] snapshots)` (or 1-arity `(fn [pubkey] snapshots)`)
@@ -637,14 +638,14 @@
                        (catch Exception _ []))
                      (fetch-validator-chain-state-snapshots! rt bootstrap pubkey nonce))
              snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
-             trusted-for-ep (let [t (light-core/trusted-validators-for-epoch
+             trusted-for-ep (let [t (hub-sync/trusted-validators-for-epoch
                                      (merge {:bootstrap bootstrap}
                                             (select-keys rt [:validator-set-history :validator-set-mirror]))
                                      snap-ep)]
                               (if (seq t) t trusted))
              q-res (if (empty? snaps)
                      {:ok? false :error "no-inband-snapshots-returned"}
-                     (light-core/verify-chain-state-quorum
+                     (hub-sync/verify-chain-state-quorum
                       snaps
                       {:expected-pubkey pubkey
                        :expected-nonce nonce

@@ -25,8 +25,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
-            [bitecho.light-node.core :as light-core]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.infra :as infra]
@@ -1505,7 +1507,7 @@
       (let [env-val (if (and (string? raw-env) (re-matches #"[0-9a-fA-F]+" (str/trim raw-env)))
                       (try (basalt/hex->bytes (str/trim raw-env)) (catch Exception _ raw-env))
                       raw-env)
-            unwrapped (or (try (light-core/unwrap-wire-message env-val) (catch Exception _ nil))
+            unwrapped (or (try (hub-wire/unwrap-wire-message env-val) (catch Exception _ nil))
                           (when (bytes? env-val) (try (fressian/decode-wire env-val) (catch Exception _ nil)))
                           (when (map? env-val) env-val))]
         (when (map? unwrapped)
@@ -1757,7 +1759,7 @@
                                                               (when (map? d) d))
                                                             (catch Exception _ nil))
                                                           (try
-                                                            (light-core/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8))
+                                                            (hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8))
                                                             (catch Exception _ nil))))))
                                                 candidates))]
                                (if desc
@@ -2677,7 +2679,7 @@
                              [(or (:network-uri config) "bitecho.org") (first segs)])]
     (cond
       (= method :POST)
-      (if-not (and target-rt dir-path (light-core/valid-directory-path? dir-path))
+      (if-not (and target-rt dir-path (hub-identity/valid-directory-path? dir-path))
         (send-response exchange
                        {:response/status 400
                         :response/headers {"Content-Type" "application/json; charset=utf-8"}
@@ -2698,7 +2700,7 @@
                   pop-map (if (and (map? parsed) (map? (or (get parsed "pop") (:pop parsed))))
                             (or (get parsed "pop") (:pop parsed))
                             parsed)]
-              (if-not (and (map? pop-map) (light-core/verify-directory-pop pop-map))
+              (if-not (and (map? pop-map) (hub-identity/verify-directory-pop pop-map))
                 (send-response exchange
                                {:response/status 400
                                 :response/headers {"Content-Type" "application/json; charset=utf-8"}
@@ -2713,7 +2715,7 @@
                       auth-priv (or (:auth-priv resolved-auth) (:private kp))
                       auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
                       node-ep (long (or (when-let [ea (:epoch-atom target-rt)] @ea) 0))
-                      cs (light-core/countersign-directory-pop auth-priv auth-pub pop-map node-ep)]
+                      cs (hub-identity/countersign-directory-pop auth-priv auth-pub pop-map node-ep)]
                   (if-not (:ok? cs)
                     (send-response exchange
                                    {:response/status 400
@@ -3893,14 +3895,17 @@
                                     (let [edge-id (:peer-identity subnet-runtime)
                                           edge-pk (or (:pubkey-hex edge-id) (:pubkey edge-id))
                                           edge-priv (:privkey-bytes edge-id)
-                                          reg-env (mesh/wrap-agent-event
+                                          reg-env (hub-dispatch/wrap-agent-event-with-opts
+                                                   mesh/wrap-agent-event
                                                    {:type :register-home-set
                                                     :callee edge-pk
                                                     :candidates [{:node-id "node1" :price 100}]
                                                     :price 100
                                                     :price-max 100
                                                     :epoch (long (or (infra/current-runtime-epoch subnet-runtime) 1))}
-                                                   edge-pk edge-priv)]
+                                                   edge-pk edge-priv
+                                                   nil
+                                                   {:envelope-v2-emit? (true? (:envelope-v2-emit? config))})]
                                       (light-node/send-all-envelopes! (:send-fn c) [(fressian/encode-wire reg-env)]))
                                     (catch Exception _ nil))
                                   c))
@@ -3970,11 +3975,14 @@
                                                        :else
                                                        (swap! relay-atom update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0))))
                                                  payload-to-send (if (and edge-pk edge-priv gossip-msg)
-                                                                   (let [rewrapped (mesh/wrap-agent-event
+                                                                   (let [rewrapped (hub-dispatch/wrap-agent-event-with-opts
+                                                                                    mesh/wrap-agent-event
                                                                                     {:type :receive-gossip
                                                                                      :subnet-id sub-id
                                                                                      :message gossip-msg}
-                                                                                    edge-pk edge-priv)]
+                                                                                    edge-pk edge-priv
+                                                                                    nil
+                                                                                    {:envelope-v2-emit? (true? (:envelope-v2-emit? config))})]
                                                                      (fressian/encode-wire rewrapped))
                                                                    (:wire-bytes eff))
                                                  active-conn (when (and (:peer-identity subnet-runtime) val-bootstrap)

@@ -10,9 +10,9 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.core :as light-core]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
@@ -36,12 +36,12 @@
   ([loaded-state identity bootstrap opts reconcile-opts]
    (let [reconciled-res (when loaded-state
                           (if reconcile-opts
-                            (light-core/reconcile-startup-subnet-id
+                            (hub-dispatch/reconcile-startup-subnet-id
                              loaded-state
                              (:subnet-id opts)
                              (:subscribe-subnets opts)
                              reconcile-opts)
-                            (light-core/reconcile-startup-subnet-id
+                            (hub-dispatch/reconcile-startup-subnet-id
                              loaded-state
                              (:subnet-id opts)
                              (:subscribe-subnets opts))))]
@@ -292,7 +292,7 @@
    for a standalone MCP command: `effective-subscribed-subnets` union any
    explicit `subnet_id` on `cmd-map`."
   [state cmd-map]
-  (let [base (set (or (light-core/effective-subscribed-subnets state) []))
+  (let [base (set (or (hub-dispatch/effective-subscribed-subnets state) []))
         explicit (when (map? cmd-map)
                    (or (get cmd-map "subnet_id")
                        (get cmd-map "subnet-id")
@@ -357,7 +357,7 @@
          (str (name transport) "://" host ":" port "/relay/v1")))))
 
 (defn build-p2p-channel-state-cmd
-  "Builds the canonical `p2p-channel-state` command map for `light-core/handle-command`."
+  "Builds the canonical `p2p-channel-state` command map for `hub-dispatch/handle-command`."
   [sid connected? {:keys [transport error generation]}]
   (cond-> {"cmd" "p2p-channel-state"
            "session_id" sid
@@ -640,7 +640,7 @@
   [state now-ms autonomous?]
   (vec
    (for [[sid sess] (:sessions state)
-         :when (light-core/should-auto-reoffer? state sid now-ms autonomous?)]
+         :when (hub-dispatch/should-auto-reoffer? state sid now-ms autonomous?)]
      (let [pref-cands (or (get-in sess [:p2p-meta :local-candidates])
                           (get-in sess [:p2p-meta :preferred-candidates])
                           (get-in sess [:p2p :local-candidates])

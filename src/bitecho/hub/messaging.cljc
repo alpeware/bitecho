@@ -510,6 +510,68 @@
       (subvec v (- (count v) inbox-max-entries))
       v)))
 
+(defn rollback-failed-broadcast
+  "Pure rollback helper (BUG-BROADCAST-SEQ-BURN-ON-FAILED-SUBMIT):
+   Reverts tentative `:broadcast-seq`, dedup cache entries (`:broadcast-seen`,
+   `:broadcast-seen-order`, `:encrypted-broadcast-dedup`), and the self-echo
+   `:broadcast-inbox` entry when an outbound broadcast submit fails
+   (e.g. HTTP 429 rate-limited / `mesh_submitted: false` / `p2p_direct: false`).
+   Only rewinds `:broadcast-seq` when it still equals the failed intent's `:seq`
+   so a later broadcast is never clobbered. Safe and idempotent on nil/non-broadcast intents."
+  [state intent]
+  (if (or (not (map? state))
+          (not (map? intent))
+          (not= :broadcast (:kind intent)))
+    state
+    (let [failed-seq (when (integer? (:seq intent)) (long (:seq intent)))
+          curr-seq (long (or (:broadcast-seq state) 0))
+          prev-seq (if (integer? (:prev-broadcast-seq intent))
+                     (max 0 (long (:prev-broadcast-seq intent)))
+                     (when failed-seq (max 0 (dec failed-seq))))
+          rewind-seq? (and (some? failed-seq)
+                           (some? prev-seq)
+                           (= curr-seq failed-seq))
+          dedup-key (:dedup-key intent)
+          drop-dedup? (and (some? dedup-key)
+                           (not (true? (:dedup-was-present? intent))))
+          enc-dedup-key (:enc-dedup-key intent)
+          drop-enc-dedup? (and (some? enc-dedup-key)
+                               (not (true? (:enc-dedup-was-present? intent))))
+          msg-id (:msg-id intent)
+          drop-self-inbox? (and (string? msg-id) (not (str/blank? msg-id))
+                                (not (false? (:rollback-self-inbox? intent))))
+          remove-dedup (fn [s]
+                         (let [seen (or (:broadcast-seen s) #{})
+                               order (or (:broadcast-seen-order s) [])]
+                           (assoc s
+                                  :broadcast-seen (disj seen dedup-key)
+                                  :broadcast-seen-order (filterv #(not= % dedup-key) (vec order)))))
+          remove-enc-dedup (fn [s]
+                             (let [ed (or (:encrypted-broadcast-dedup s) {})
+                                   seen (or (:seen ed) #{})
+                                   order (or (:order ed) [])]
+                               (if (map? ed)
+                                 (assoc s :encrypted-broadcast-dedup
+                                        (assoc ed
+                                               :seen (disj seen enc-dedup-key)
+                                               :order (filterv #(not= % enc-dedup-key) (vec order))))
+                                 s)))
+          remove-self-inbox (fn [s]
+                              (if-let [inbox (:broadcast-inbox s)]
+                                (assoc s :broadcast-inbox
+                                       (filterv (fn [e]
+                                                  (not (and (map? e)
+                                                            (true? (or (:self e) (get e "self")))
+                                                            (= msg-id (or (:msg-id e) (:msg_id e) (get e "msg_id"))))))
+                                                (vec inbox)))
+                                s))]
+      (cond-> state
+        rewind-seq? (assoc :broadcast-seq prev-seq)
+        rewind-seq? (common/bump-diag :broadcast-seq-rolled-back)
+        drop-dedup? remove-dedup
+        drop-enc-dedup? remove-enc-dedup
+        drop-self-inbox? remove-self-inbox))))
+
 (defn detect-relay-broadcast-gap
   "Pure helper (Catch 4): detects evicted relay broadcast ring-buffer slots when a peer's
    local cursor for `relay-id` is strictly below `min-available-broadcast-seq` (and local-cursor > 0)
@@ -1103,7 +1165,12 @@
                                         :p2p-broadcast? true
                                         :mesh-broadcast? true)
                              dedup-key [sender next-seq msg-id]
-                             enc-dedup-res (sb/dedup-encrypted-broadcast (:encrypted-broadcast-dedup st-after-burn) enc-env)
+                             dedup-was-present? (contains? (or (:broadcast-seen st-after-burn) #{}) dedup-key)
+                             prev-enc-dedup (:encrypted-broadcast-dedup st-after-burn)
+                             enc-dedup-res (sb/dedup-encrypted-broadcast prev-enc-dedup enc-env)
+                             enc-dedup-was-present? (boolean (:duplicate? enc-dedup-res))
+                             enc-dedup-key (when (not enc-dedup-was-present?)
+                                             (peek (vec (or (get-in enc-dedup-res [:state :order]) []))))
                              b-entry (cond-> {:type :broadcast
                                               :from sender
                                               :seq next-seq
@@ -1125,11 +1192,16 @@
                                              :msg-id msg-id
                                              :subnet-id sub-id
                                              :seq next-seq
+                                             :prev-broadcast-seq (long (or (:broadcast-seq state) 0))
+                                             :dedup-key dedup-key
+                                             :dedup-was-present? dedup-was-present?
+                                             :enc-dedup-was-present? enc-dedup-was-present?
                                              :burn burn-amt
                                              :zero-burn? (zero? burn-amt)
                                              :encrypted? true
                                              :key-epoch ep-k
                                              :ts-ms now-ms}
+                                      enc-dedup-key (assoc :enc-dedup-key enc-dedup-key)
                                       suite-id (assoc :suite-id suite-id))
                              new-state (-> st-after-burn
                                            (assoc :broadcast-seq next-seq)
@@ -1194,6 +1266,7 @@
                                     :p2p-broadcast? true
                                     :mesh-broadcast? true)
                          dedup-key [sender next-seq msg-id]
+                         dedup-was-present? (contains? (or (:broadcast-seen st-after-burn) #{}) dedup-key)
                          b-entry {:type :broadcast
                                   :from sender
                                   :seq next-seq
@@ -1212,6 +1285,9 @@
                                  :msg-id msg-id
                                  :subnet-id sub-id
                                  :seq next-seq
+                                 :prev-broadcast-seq (long (or (:broadcast-seq state) 0))
+                                 :dedup-key dedup-key
+                                 :dedup-was-present? dedup-was-present?
                                  :burn burn-amt
                                  :zero-burn? (zero? burn-amt)
                                  :ts-ms now-ms}

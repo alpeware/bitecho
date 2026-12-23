@@ -1648,6 +1648,7 @@
                  mesh-ok? (update-in [:delivery-telemetry :fanout :mesh-submitted] (fnil inc 0))
                  p2p-ok? (update-in [:delivery-telemetry :fanout :p2p-direct] (fnil inc 0)))
                (-> state
+                   (hub-msg/rollback-failed-broadcast intent)
                    (update-in [:delivery-telemetry :fanout :mesh-submit-failed] (fnil inc 0))
                    (common/bump-diag :mesh-submit-failed)
                    (common/bump-diag :dropped)

@@ -27,11 +27,19 @@
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
@@ -1310,7 +1318,7 @@
                            (when must-verify?
                              (let [auth-pk (or expected-pk
                                                config/default-devnet-bootstrap-authorities)
-                                   v-res (light-core/verify-bootstrap-descriptor
+                                   v-res (hub-fed/verify-bootstrap-descriptor
                                           auth-pk desc current-epoch
                                           (cond-> {}
                                             (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? req-pqc-id?)))]
@@ -1345,7 +1353,7 @@
 (defn strip-sensitive-keys
   "Pure helper delegating to `bitecho.light-node.core/strip-sensitive-keys` (`M2a-1`)."
   [state]
-  (light-core/strip-sensitive-keys state))
+  (hub-pers/strip-sensitive-keys state))
 
 (defn- parse-json-safe
   [s]
@@ -1713,7 +1721,7 @@
                                                        g {:type :release-scratch :generation scratch-gen}))))))]
              (try
                (let [t0-ns (monotonic-now-ns)
-                     encoded (light-core/encode-light-state
+                     encoded (hub-pers/encode-light-state
                               (state-root/sanitize-state-root-for-persistence st-to-save)
                               (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
                      encoded-len (fressian/count-bytes encoded)]
@@ -1794,7 +1802,7 @@
       (do
         (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
         false)
-      (let [encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence state))]
+      (let [encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence state))]
         (node-shell/atomic-write-file! (str state-file) encoded 0600)
         true))))
 
@@ -1808,7 +1816,7 @@
   (if-not (and (some? state-file) (not (str/blank? (str state-file))))
     (js/Promise.resolve false)
     (let [path-key (str state-file)
-          encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence state))
+          encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence state))
           buf (if (.isBuffer js/Buffer encoded)
                 encoded
                 (.from js/Buffer (.-buffer encoded) (.-byteOffset encoded) (.-byteLength encoded)))
@@ -2272,7 +2280,7 @@
         rpc-pk (or (:pubkey-hex opts) (:pubkey opts))
         rpc-sk (:privkey-bytes opts)
         has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
-        sync-plan (light-core/plan-artifact-get-pointer-sync @state-atom cmd-map (boolean base))
+        sync-plan (hub-storage/plan-artifact-get-pointer-sync @state-atom cmd-map (boolean base))
         local-only? (boolean (or (true? (get cmd-map "local_only"))
                                  (true? (get cmd-map "local-only"))
                                  (true? (:local-only cmd-map))
@@ -2444,7 +2452,7 @@
               (let [hb (volatile! nil)
                     _ (swap! state-atom
                              (fn [st]
-                               (let [h (light-core/hydrate-fetched-artifact-pointer st req-sub norm-path raw-ptr)]
+                               (let [h (hub-storage/hydrate-fetched-artifact-pointer st req-sub norm-path raw-ptr)]
                                  (vreset! hb h)
                                  (:state h))))
                     hyd @hb]
@@ -2495,13 +2503,13 @@
 (defn hydrate-pointer-readthrough-async!
   "D2 / BIP-037 Wave 4 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss for
    `verify-subnet-anchor`, `capability-resolve`, and `capability-list`. Uses pure
-   `light-core/plan-pointer-readthrough`, `relay/normalize-relay-base-url` (strips `/relay/v1`),
-   and `light-core/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5).
+   `hub-storage/plan-pointer-readthrough`, `relay/normalize-relay-base-url` (strips `/relay/v1`),
+   and `hub-storage/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5).
    Attaches BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers when `opts` supplies signing credentials."
   ([state-atom eff-verb cmd-map relay-url cb]
    (hydrate-pointer-readthrough-async! state-atom eff-verb cmd-map relay-url nil cb))
   ([state-atom eff-verb cmd-map relay-url opts cb]
-   (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
+   (let [plan (hub-storage/plan-pointer-readthrough @state-atom eff-verb cmd-map)
          base (relay/normalize-relay-base-url relay-url)
          id (:identity opts)
          rpc-pk (or (:pubkey-hex opts) (:pubkey opts) (:pubkey-hex id) (:pubkey id))
@@ -2531,7 +2539,7 @@
                                      cid (when norm-ptr (:pointer/target norm-ptr))
                                      matches? (and cid p-path
                                                    (or (= :capability-list kind)
-                                                       (light-core/matching-capability-entry? norm-ptr cap-id req-provider)))]
+                                                       (hub-storage/matching-capability-entry? norm-ptr cap-id req-provider)))]
                                  (if-not matches?
                                    (step (rest rem))
                                    (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
@@ -2543,7 +2551,7 @@
                                        (step (rest rem))
 
                                        (and cached-blob (bytes? (:blob/bytes cached-blob)))
-                                       (let [hyd (light-core/hydrate-fetched-pointer-and-blob
+                                       (let [hyd (hub-storage/hydrate-fetched-pointer-and-blob
                                                   @state-atom :capability q-sub p-path raw-ptr (:blob/bytes cached-blob))]
                                          (if (:ok? hyd)
                                            (reset! state-atom (:state hyd))
@@ -2562,7 +2570,7 @@
                                             (if-not (:ok? res)
                                               (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
                                               (let [u8 (crypto/compact-u8 (:bytes res))
-                                                    hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                    hyd (hub-storage/hydrate-fetched-pointer-and-blob
                                                          @state-atom :capability q-sub p-path raw-ptr u8)]
                                                 (if (:ok? hyd)
                                                   (reset! state-atom (:state hyd))
@@ -2589,7 +2597,7 @@
                                   (let [raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
                                                         (when (sequential? parsed) parsed)
                                                         [])
-                                        planned (light-core/plan-capability-list-readthrough-entries @state-atom q-sub raw-entries)
+                                        planned (hub-storage/plan-capability-list-readthrough-entries @state-atom q-sub raw-entries)
                                         _ (reset! state-atom (:state planned))
                                         entries (:entries planned)]
                                     (if (seq entries)
@@ -2613,8 +2621,8 @@
                       new-st (swap! state-atom
                                     (fn [st]
                                       (:state (if (= :storage-list kind)
-                                                (light-core/hydrate-fetched-storage-list st sub raw-entries)
-                                                (light-core/hydrate-fetched-artifact-list st sub raw-entries)))))]
+                                                (hub-storage/hydrate-fetched-storage-list st sub raw-entries)
+                                                (hub-storage/hydrate-fetched-artifact-list st sub raw-entries)))))]
                   (cb new-st)))))
 
            (= :artifact-cid kind)
@@ -2629,7 +2637,7 @@
                 (if-not (:ok? res)
                   (cb @state-atom)
                   (let [u8 (crypto/compact-u8 (:bytes res))
-                        hyd (light-core/hydrate-fetched-artifact-blob @state-atom cid u8)]
+                        hyd (hub-storage/hydrate-fetched-artifact-blob @state-atom cid u8)]
                     (if (:ok? hyd)
                       (do
                         (reset! state-atom (:state hyd))
@@ -2670,7 +2678,7 @@
                                          (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
                                          (cb @state-atom))
                                        (let [u8 (crypto/compact-u8 (:bytes res))
-                                             hyd (light-core/hydrate-fetched-pointer-and-blob
+                                             hyd (hub-storage/hydrate-fetched-pointer-and-blob
                                                   @state-atom kind sub target-path raw-ptr u8)]
                                          (if (:ok? hyd)
                                            (do
@@ -2690,7 +2698,7 @@
    are absent). Always invokes `(cb outcome-map)` with explicit
    `{:ok? bool :status int :stage kw :body str}` — never silently swallows errors."
   [state-atom eff-verb res relay-url cb]
-  (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
+  (let [pub-art (hub-storage/extract-publishable-pointer-artifact @state-atom eff-verb res)
         base (relay/normalize-relay-base-url relay-url)]
     (if-not (and pub-art base)
       (cb {:ok? true :skipped? true})
@@ -2807,15 +2815,15 @@
 (defn handle-node-faucet-claim!
   "BIP-038 onboarding DX (Node.js): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->
    sign canonical v2 Fressian holder PoP -> `POST /faucet/v1/spend-dac`) and commits the outcome
-   through pure `light-core/commit-faucet-claim-outcome`."
+   through pure `hub-sync/commit-faucet-claim-outcome`."
   [cmd-map state-atom identity on-done]
-  (let [prep (light-core/prepare-faucet-claim @state-atom cmd-map)]
+  (let [prep (hub-sync/prepare-faucet-claim @state-atom cmd-map)]
     (if-not (:ok? prep)
       (do
         (reset! state-atom (:state prep))
         (on-done (dissoc prep :ok?)))
       (let [commit-and-done! (fn [outcome]
-                               (let [committed (light-core/commit-faucet-claim-outcome @state-atom prep outcome)]
+                               (let [committed (hub-sync/commit-faucet-claim-outcome @state-atom prep outcome)]
                                  (when (:state committed) (reset! state-atom (:state committed)))
                                  (on-done committed)))
             ch-body (.stringify js/JSON (clj->js {"network_uri" (:network-uri prep)}))]
@@ -2904,11 +2912,11 @@
 
 (defn execute-planned-effects-async!
   "BIP-037 Wave 2 #1/#2 (Node.js): Single mechanical effect runner over pure
-   `light-core/plan-command-effects`. Unconditionally forwards `:net/send-envelopes`
+   `hub-ops/plan-command-effects`. Unconditionally forwards `:net/send-envelopes`
    (when `send-envs-fn` is supplied), executes `:http/replicate-pointer` and
    `:http/post-directory`, and commits outcomes via pure `commit-*-outcome` reducers."
   [state-atom eff-domain-verb cmd-map res relay-url send-envs-fn done-cb]
-  (let [effects (light-core/plan-command-effects @state-atom eff-domain-verb cmd-map res)
+  (let [effects (hub-ops/plan-command-effects @state-atom eff-domain-verb cmd-map res)
         net-eff (first (filter #(= :net/send-envelopes (:effect %)) effects))
         rep-eff (first (filter #(= :http/replicate-pointer (:effect %)) effects))
         dir-eff (first (filter #(= :http/post-directory (:effect %)) effects))]
@@ -2921,13 +2929,13 @@
        (fn [outcome]
          (done-cb (if (:skipped? outcome)
                     res
-                    (light-core/commit-pointer-replication-outcome @state-atom res outcome)))))
+                    (hub-storage/commit-pointer-replication-outcome @state-atom res outcome)))))
 
       dir-eff
       (post-directory-register-async!
        dir-eff relay-url
        (fn [outcome]
-         (done-cb (light-core/commit-directory-register-outcome @state-atom res outcome))))
+         (done-cb (hub-identity/commit-directory-register-outcome @state-atom res outcome))))
 
       :else
       (done-cb res))))
@@ -2950,7 +2958,7 @@
      (when (:migrated? res)
        (swap! light-runtime-telemetry-atom assoc
               :cache-index (:cache-index res)
-              :state-bytes (fressian/count-bytes (light-core/encode-light-state (:state res)))))
+              :state-bytes (fressian/count-bytes (hub-pers/encode-light-state (:state res)))))
      (doseq [d (:effects res)] (swap! last-load-diagnostics-atom conj d))
      res)))
 
@@ -2971,7 +2979,7 @@
        (when (pos? (.-byteLength u8))
          (swap! light-runtime-telemetry-atom assoc :state-bytes (.-byteLength u8))
          (let [decoded (try
-                         (light-core/decode-light-state u8)
+                         (hub-pers/decode-light-state u8)
                          (catch :default e
                            {:__corrupt_error__ (or (.-message e) (str e))}))]
            (if (or (not (map? decoded)) (contains? decoded :__corrupt_error__))
@@ -2982,11 +2990,11 @@
                (swap! last-load-diagnostics-atom conj diag)
                nil)
              (do
-               (when (light-core/legacy-v0238-state? decoded)
+               (when (hub-pers/legacy-v0238-state? decoded)
                  (let [bak-path (str state-file ".v0238.bak")]
                    (when-not (.existsSync node-fs bak-path)
                      (try (node-shell/atomic-write-file! bak-path buf 0600) (catch :default _ nil)))))
-               (let [migrated-v0238 (light-core/migrate-light-state decoded)
+               (let [migrated-v0238 (hub-pers/migrate-light-state decoded)
                      mig-res (migrate-legacy-state-file! (str state-file) migrated-v0238 opts)]
                  (if (:ok? mig-res)
                    (dissoc (:state mig-res) :migration-deferred?)
@@ -3616,7 +3624,7 @@
                      :response {"ok" false
                                 "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
                                 "principal_id" (:principal-id existing-mldsa)}})
-                (let [rot-env (light-core/build-principal-rotate-envelope
+                (let [rot-env (hub-dispatch/build-principal-rotate-envelope
                                (:pubkey-hex identity)
                                (:privkey-bytes identity)
                                (or (:subnet-id st) "devnet.bitecho.org")
@@ -3678,7 +3686,7 @@
                                          :principal-id (:principal-id bundle)
                                          :sig-alg "mldsa65")
                                   (update-in [:diagnostics :principal-rotated] (fnil inc 0)))
-                          rot-env (light-core/build-principal-rotate-envelope
+                          rot-env (hub-dispatch/build-principal-rotate-envelope
                                    (:pubkey-hex identity)
                                    (:privkey-bytes identity)
                                    (or (:subnet-id st') "devnet.bitecho.org")
@@ -4002,7 +4010,7 @@
    (let [has-chunk? (boolean (seq @mesh-chunk-handlers-atom))
          has-rpc? (boolean (seq (get @process-runtime-atom :rpc-wire-callbacks)))]
      (when (or has-chunk? has-rpc?)
-       (let [decoded (try (light-core/thaw-payload payload) (catch :default _ nil))]
+       (let [decoded (try (hub-pers/thaw-payload payload) (catch :default _ nil))]
          (cond
            (and has-rpc? (map? decoded) (= :rpc-res (:type decoded)))
            (let [req-id (str (:req-id decoded))
@@ -4223,7 +4231,7 @@
                                            {:ok? true}
                                            {:ok? false
                                             :error err
-                                            :permanent? (light-core/permanent-relay-send-error? err)})))
+                                            :permanent? (hub-storage/permanent-relay-send-error? err)})))
                               (drain!)))))))]
         (fn [env & [send-cb]]
           (swap! queue-atom conj [env send-cb])
@@ -4262,7 +4270,7 @@
       (catch :default _ (settle! nil)))))
 
 (defn fetch-inband-chain-state-quorum!
-  "Queries all validator nodes in `bootstrap` in parallel and verifies quorum via `light-core/verify-chain-state-quorum`."
+  "Queries all validator nodes in `bootstrap` in parallel and verifies quorum via `hub-sync/verify-chain-state-quorum`."
   [identity bootstrap pubkey privkey-bytes opts cb]
   (if-let [fetcher (:inband-snapshot-fetcher opts)]
     (let [res (fetcher pubkey)]
@@ -4270,14 +4278,14 @@
         (cb res)
         (let [snaps (if (map? res) (or (:snapshots res) [res]) res)
               snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
-              trusted (light-core/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)
+              trusted (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)
               q-opts (assoc opts
                             :expected-pubkey pubkey
                             :trusted-validators trusted
                             :min-finalized-epoch (or (:min-finalized-epoch opts) 0))]
           (cb (if (empty? snaps)
                 {:ok? false :error "no-inband-snapshots-returned"}
-                (light-core/verify-chain-state-quorum snaps q-opts))))))
+                (hub-sync/verify-chain-state-quorum snaps q-opts))))))
     (let [nodes (vec (vals (:nodes bootstrap)))]
       (if (empty? nodes)
         (cb {:ok? false :error "empty-bootstrap-nodes"})
@@ -4303,8 +4311,8 @@
                    (if (empty? snaps)
                      (cb {:ok? false :error "no-inband-snapshots-returned"})
                      (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) snaps))
-                           trusted' (light-core/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)]
-                       (cb (light-core/verify-chain-state-quorum snaps (assoc verify-opts :trusted-validators trusted')))))))))))))))
+                           trusted' (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)]
+                       (cb (hub-sync/verify-chain-state-quorum snaps (assoc verify-opts :trusted-validators trusted')))))))))))))))
 
 (defn fetch-validator-accountz!
   "Fallback HTTP `/accountz` fetcher across validator candidates."
@@ -4414,15 +4422,15 @@
   "Production CLI handler for `ctl statusz` / one-shot `statusz` on Node.js."
   [cmd-map state-atom identity relay-url opts on-done]
   (let [st @state-atom
-        prep (light-core/prepare-statusz-query st cmd-map (assoc opts :relay-url (or (:relay-url opts) relay-url)))
-        target-node (light-core/resolve-statusz-target-node st prep opts)
+        prep (hub-ops/prepare-statusz-query st cmd-map (assoc opts :relay-url (or (:relay-url opts) relay-url)))
+        target-node (hub-ops/resolve-statusz-target-node st prep opts)
         q-opts (cond-> (merge opts prep {:identity identity})
                  (map? target-node) (assoc :node target-node))]
     (query-statusz!
      state-atom q-opts
      (fn [outcome]
        (on-done {:state @state-atom
-                 :response (light-core/format-statusz-response outcome)
+                 :response (hub-ops/format-statusz-response outcome)
                  :effects []
                  :net-envelopes []
                  :stdout-events []})))))
@@ -4534,7 +4542,7 @@
                                            [pub-hex priv-bytes]
                                            (let [kp (crypto/generate-keypair)]
                                              [(basalt/bytes->hex (:public kp)) (:private kp)]))
-                signed-env (core-mesh/wrap-agent-event req signer-pub signer-priv)
+                signed-env (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req signer-pub signer-priv nil (select-keys opts [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))
                 wire-bytes (fressian/encode-wire signed-env)
                 body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
             (http-post-json!
@@ -4574,7 +4582,7 @@
       (let [res (custom-fetcher domain nickname)]
         (cb (cond
               (map? res) res
-              (string? res) (light-core/parse-directory-descriptor-text res)
+              (string? res) (hub-identity/parse-directory-descriptor-text res)
               :else nil)))
       (catch :default _ (cb nil)))
     (let [dom (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/trim domain))
@@ -4588,20 +4596,20 @@
             (http-get-string!
              url-v1 4000
              (fn [body-v1]
-               (if-let [dv1 (when body-v1 (light-core/parse-directory-descriptor-text body-v1))]
+               (if-let [dv1 (when body-v1 (hub-identity/parse-directory-descriptor-text body-v1))]
                  (cb dv1)
                  (http-get-string!
                   url1 4000
                   (fn [body1]
-                    (if-let [d1 (when body1 (light-core/parse-directory-descriptor-text body1))]
+                    (if-let [d1 (when body1 (hub-identity/parse-directory-descriptor-text body1))]
                       (cb d1)
                       (http-get-string!
                        url2 4000
                        (fn [body2]
-                         (if-let [d2 (when body2 (light-core/parse-directory-descriptor-text body2))]
+                         (if-let [d2 (when body2 (hub-identity/parse-directory-descriptor-text body2))]
                            (cb d2)
                            (if (.existsSync node-fs local-path)
-                             (cb (light-core/parse-directory-descriptor-text (.readFileSync node-fs local-path "utf8")))
+                             (cb (hub-identity/parse-directory-descriptor-text (.readFileSync node-fs local-path "utf8")))
                              (cb nil))))))))))))
           rpc-req (transport-rpc/make-rpc-req
                    (str "dir-" (.now js/Date))
@@ -4661,13 +4669,13 @@
 
 (def waitable-event-types
   "Set of incoming asynchronous event types eligible to wake `wait-event`."
-  light-core/waitable-event-types)
+  hub-ops/waitable-event-types)
 
 (defn event-matches-wait-filter?
-  "Delegates to unified pure `.cljc` core `light-core/event-matches-wait-filter?`
+  "Delegates to unified pure `.cljc` core `hub-ops/event-matches-wait-filter?`
    (supporting `broadcast_seq` and `config/equivalent-subnet-id?`)."
   [evt opts]
-  (light-core/event-matches-wait-filter? evt opts))
+  (hub-ops/event-matches-wait-filter? evt opts))
 
 (defn- write-json-str
   [data]
@@ -4878,7 +4886,7 @@
 (defn build-p2p-link-bind-envelope
   "Builds and signs a :p2p-link-bind envelope proving peer pubkey and session identity."
   [sender-pub sender-priv sid]
-  (let [norm-sender (light-core/normalize-pubkey-hex sender-pub)
+  (let [norm-sender (hub-common/normalize-pubkey-hex sender-pub)
         sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
         sig-bytes (crypto/sign sender-priv (fressian/utf8->bytes sig-str))]
     {:bitecho/type :p2p-link-bind
@@ -4891,7 +4899,7 @@
   "Verifies a :p2p-link-bind message signature."
   [msg]
   (when (and (map? msg) (= :p2p-link-bind (or (:type msg) (:bitecho/type msg))))
-    (let [sender (light-core/normalize-pubkey-hex (:sender msg))
+    (let [sender (hub-common/normalize-pubkey-hex (:sender msg))
           sid (:session-id msg)
           sig-hex (:signature msg)]
       (when (and sender sid sig-hex)
@@ -6063,7 +6071,7 @@
   "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1 (Node.js): Fetches and cryptographically
    verifies the remote pointer seq for `(sub-id, ptr-path)`.
    1. Prefers authenticated Storage RPC `:pointer-get` when identity creds are available,
-      verifying signature + subnet + path fail-closed via `light-core/extract-verified-remote-pointer-seq`.
+      verifying signature + subnet + path fail-closed via `hub-storage/extract-verified-remote-pointer-seq`.
    2. Distinguishes clean 404 / `:not-found` / `:pointer-not-found` (`{:ok? true :seq 0 :found? false}`)
       from auth/payment/signature/transport errors (`{:ok? false :error-kw ...}`).
    3. Falls back to authenticated `GET /artifact/v1/pointer?subnet=...&path=...` (with
@@ -6107,7 +6115,7 @@
                                       (parse-json-safe body))
                            raw-ptr (when (map? parsed)
                                      (or (:pointer parsed) (get parsed "pointer") parsed))
-                           v (light-core/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
+                           v (hub-storage/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
                        (if (:ok? v)
                          (cb v)
                          (cb {:ok? false
@@ -6132,7 +6140,7 @@
              (cond
                (:ok? rpc-res)
                (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))
-                     v (light-core/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
+                     v (hub-storage/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
                  (if (:ok? v)
                    (cb (assoc v :transport (:transport rpc-res)))
                    (cb {:ok? false
@@ -6577,7 +6585,7 @@
                                         :until-event until-ev
                                         :allow-eid-fallback-for-min-seq? (nil? cursor)}
                            has-event? (if has-filter?
-                                        (boolean (some #(light-core/event-matches-wait-filter? % filter-opts) q))
+                                        (boolean (some #(hub-ops/event-matches-wait-filter? % filter-opts) q))
                                         (boolean (seq q)))]
                        (if (or has-event?
                                (>= (.now js/Date) deadline))
@@ -7022,7 +7030,7 @@
                                                      (try
                                                        (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
                                                              pk-hex (or (:pubkey-hex identity) (:pubkey identity))
-                                                             wire (core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity))]
+                                                             wire (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil {:envelope-v2-emit? (true? (:envelope-v2-emit? opts))})]
                                                          (send-fn wire))
                                                        (catch :default _
                                                          (fail! :mesh-send-failed))))
@@ -8192,7 +8200,7 @@
           raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
           now-ms (.now js/Date)
           core-st (:core @runtime-atom)
-          member-subs (set (light-core/verified-member-subnets-for-peer core-st sender))
+          member-subs (set (hub-ops/verified-member-subnets-for-peer core-st sender))
           reply! (fn [ok? data err-kw]
                    (send-reply-fn!
                     (cond-> {"cmd" "rpc-respond"
@@ -8403,7 +8411,7 @@
                             src-cid (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :source-cid])
                             src-str (get-in rt-snap [:plugin-rpc :sources src-cid])
                             hsym (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :manifest :handler-symbol])
-                            caller-subs (set (light-core/verified-member-subnets-for-peer cur-core (:sender cur-exec)))
+                            caller-subs (set (hub-ops/verified-member-subnets-for-peer cur-core (:sender cur-exec)))
                             op-art-pol {:allowed-subnets (set (keep identity [(get-in rt-snap [:plugin-rpc :registry :plugins svc :active :effective-caller-policy :required-subnet])]))
                                         :allowed-prefixes ["plans/" "docs/"]}
                             art-ro-fn (fn [{:keys [subnet cid path max-bytes]}]
@@ -8864,10 +8872,10 @@
                                         (assoc :state-root (ln-shared/init-light-state-root (:pubkey-hex identity) :light-node nil))))))
                        state-atom (cursor runtime-atom [:core])
                        _ (when (:enable-mealy-rpc? opts)
-                           (swap! state-atom light-core/seed-mealy-rpc-policy (:mealy-dev-members opts)))
+                           (swap! state-atom hub-ops/seed-mealy-rpc-policy (:mealy-dev-members opts)))
                        _ (when (true? (:enable-peer-devops-admin? opts))
-                           (swap! state-atom light-core/enable-peer-devops-admin-policy))
-                       _ (swap! state-atom light-core/enable-plugin-rpc-policy (true? (:enable-plugin-rpc? opts)))
+                           (swap! state-atom hub-ops/enable-peer-devops-admin-policy))
+                       _ (swap! state-atom hub-ops/enable-plugin-rpc-policy (true? (:enable-plugin-rpc? opts)))
                        _ (load-transport-floor! (cursor runtime-atom [:conn]) state-dir nil)
                        _ (ln-shared/maybe-auto-restore-corrupt-state!
                           state-atom bootstrap opts
@@ -8884,7 +8892,7 @@
                                                res-cell (make-io-cell nil)]
                                            (swap! state-atom
                                                   (fn [st]
-                                                    (let [r (light-core/handle-command st cmd-map skey)]
+                                                    (let [r (hub-dispatch/handle-command st cmd-map skey)]
                                                       (reset! res-cell r)
                                                       (:state r))))
                                            (when-let [r @res-cell]
@@ -8961,7 +8969,7 @@
                                                        (js/clearTimeout t)
                                                        (done! res-map))))
                                             (try
-                                              (let [wrapped (core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity))]
+                                              (let [wrapped (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil (select-keys opts [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))]
                                                 (send-fn (fressian/encode-wire wrapped)))
                                               (catch :default _
                                                 (when (cas! settled false true)
@@ -9100,7 +9108,7 @@
                           (let [plan-atom (make-io-cell nil)]
                             (swap! state-atom
                                    (fn [st]
-                                     (let [p (light-core/plan-keybox-boot-hydration st {:now-ms (.now js/Date)})]
+                                     (let [p (hub-msg/plan-keybox-boot-hydration st {:now-ms (.now js/Date)})]
                                        (reset! plan-atom p)
                                        (:state p))))
                             (doseq [eff (:effects @plan-atom)]
@@ -9113,7 +9121,7 @@
                               poll-tick!
                               (fn poll-tick! []
                                 (when (cas! polling? false true)
-                                  (let [subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))
+                                  (let [subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))
                                         poll-ep (node-synced-epoch state-atom)]
                                     (poll-relay-envelopes!
                                      effective-relay-url (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
@@ -9194,7 +9202,7 @@
                                                 st prev-rt
                                                 {:ring-peers ring-peers
                                                  :now-ms now-ms
-                                                 :min-burn-floor (light-core/effective-signaling-burn-floor st)
+                                                 :min-burn-floor (hub-common/effective-signaling-burn-floor st)
                                                  :jitter-seed (mod now-ms 1000003)})]
                                       (swap! state-atom
                                              (fn [s]
@@ -9344,7 +9352,7 @@
                       (let [res-atom (make-io-cell nil)]
                         (swap! state-atom
                                (fn [st]
-                                 (let [c (light-core/commit-keybox-bundle-fetch-outcome st eff outcome)]
+                                 (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome st eff outcome)]
                                    (reset! res-atom c)
                                    (:state c))))
                         (when-let [c @res-atom]
@@ -9630,12 +9638,12 @@
              base-state (apply-startup-identity-and-load-diagnostics!
                          (or (:state hyd)
                              loaded-state
-                             (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
-                                                                     (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
-                                                                     (:principal-id opts) (assoc :principal-id (:principal-id opts))
-                                                                     (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
-                                                                     (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                                                                     (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts))))))
+                             (hub-pers/init-light-state identity (cond-> {:bootstrap bootstrap}
+                                                                   (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                   (:principal-id opts) (assoc :principal-id (:principal-id opts))
+                                                                   (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
+                                                                   (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                                                                   (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts))))))
                          identity)
              runtime-atom (make-runtime-atom {:core base-state})
              state-atom (cursor runtime-atom [:core])

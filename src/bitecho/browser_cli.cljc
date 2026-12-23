@@ -6,9 +6,9 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]))
 
@@ -86,7 +86,7 @@
 
 (defn normalize-param-key
   "Normalizes camelCase, kebab-case, or snake_case keyword/string parameter keys
-   into canonical lowercase snake_case string keys expected by `light-core/handle-command`."
+   into canonical lowercase snake_case string keys expected by `hub-dispatch/handle-command`."
   [k]
   (let [raw (if (keyword? k) (name k) (str k))
         stripped (if (str/starts-with? raw "--") (subs raw 2) raw)]
@@ -309,7 +309,7 @@
                                    :relay-fallback-active? relay-active?
                                    :connection-error conn-err}))
                                base-target)
-                res (light-core/handle-command target-state cmd-map privkey-bytes)
+                res (hub-dispatch/handle-command target-state cmd-map privkey-bytes)
                 raw-resp (:response res)
                 enriched-resp (if (and status-cmd? mesh-diag)
                                 (assoc raw-resp
@@ -1002,3 +1002,69 @@
                         :kind :chunk-reassembly-failed
                         :reason (keyword err-str)
                         :manifest-cid manifest-cid})}))))
+
+(defn- kw-or-str->str
+  [v]
+  (cond
+    (nil? v) nil
+    (keyword? v) (name v)
+    (string? v) (let [t (str/trim v)] (when (seq t) t))
+    :else (str v)))
+
+(defn session->list-item
+  "Projects an internal light-state session map into the v1.0.0 `listSessions()` item map.
+   Preserves truthful P2P leg state (`p2p`, `p2pConnected`, `p2pPhase`, `p2pStale`,
+   `p2pTransport`) and `subnetId` so `chat.js/classifySessionP2pLeg` reflects live
+   direct zero-burn WebRTC P2P connections instead of falling back to `mesh (relay)`."
+  [sid raw-session safe-session rolodex]
+  (let [s (if (map? raw-session) raw-session {})
+        ss (if (map? safe-session) safe-session s)
+        p2p (let [p (or (:p2p s) (:p2p ss))]
+              (if (map? p) p {}))
+        raw-conn (cond
+                   (contains? p2p :connected?) (:connected? p2p)
+                   (contains? p2p :connected) (:connected p2p)
+                   (contains? p2p "connected") (get p2p "connected")
+                   (contains? s :p2p-connected?) (:p2p-connected? s)
+                   (contains? s :p2p_connected) (:p2p_connected s)
+                   (contains? ss :p2p-connected?) (:p2p-connected? ss)
+                   (contains? ss :p2p_connected) (:p2p_connected ss)
+                   :else nil)
+        raw-stale (cond
+                    (contains? p2p :stale?) (:stale? p2p)
+                    (contains? p2p :stale) (:stale p2p)
+                    (contains? p2p "stale") (get p2p "stale")
+                    (contains? s :p2p-stale?) (:p2p-stale? s)
+                    (contains? s :p2p_stale) (:p2p_stale s)
+                    :else nil)
+        phase-str (kw-or-str->str (or (:phase p2p) (get p2p "phase")
+                                      (:p2p-phase s) (:p2p_phase s)
+                                      (:p2p-phase ss) (:p2p_phase ss)))
+        tr-str (kw-or-str->str (or (:transport p2p) (get p2p "transport")
+                                   (:p2p-transport s) (:p2p_transport s)))
+        stale? (true? raw-stale)
+        conn? (and (true? raw-conn) (not stale?))
+        connecting-phase? (and (some? phase-str)
+                               (contains? #{"offered" "answering" "connecting" "dialing"}
+                                          (str/lower-case phase-str)))
+        p2p-map (cond-> {"stale" stale?}
+                  (or conn? (not connecting-phase?)) (assoc "connected" conn?)
+                  phase-str (assoc "phase" phase-str)
+                  tr-str (assoc "transport" tr-str))
+        subnet-id (kw-or-str->str (or (:subnet-id ss) (:subnet_id ss)
+                                      (:subnet-id s) (:subnet_id s)))]
+    (cond-> {"sessionId" (str sid)
+             "peer" (:peer s)
+             "peerPetname" (:petname rolodex)
+             "voiceId" (:voice-id rolodex)
+             "color" (:color rolodex)
+             "state" (or (:state ss) (when (:status ss) (name (:status ss))) "unknown")
+             "epoch" (long (or (:epoch ss) 0))
+             "txSeq" (long (or (:tx-seq ss) 0))
+             "rxHighSeq" (long (or (:rx-high-seq ss) 0))
+             "p2p" p2p-map
+             "p2pStale" stale?}
+      (or conn? (not connecting-phase?)) (assoc "p2pConnected" conn?)
+      phase-str (assoc "p2pPhase" phase-str)
+      tr-str (assoc "p2pTransport" tr-str)
+      subnet-id (assoc "subnetId" subnet-id))))

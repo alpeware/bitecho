@@ -19,10 +19,10 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-node]
             [bitecho.state.root :as state-root]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
@@ -2462,7 +2462,7 @@
 (defn- route-net-envelopes
   "Pure helper that serializes a light-node's outbound :net-envelopes via fressian-v1,
    passes each through sender's Rule 4 :send transition and receiver's Rule 4 :message
-   transition, and feeds the decoded wire payload into receiver's light-node/handle-wire-payload."
+   transition, and feeds the decoded wire payload into receiver's hub-dispatch/handle-wire-payload."
   [sender-conn receiver-conn receiver-state receiver-priv envelopes]
   (reduce
    (fn [[s-conn r-conn r-state] env]
@@ -2477,7 +2477,7 @@
                deliver-eff (first (filter #(= (:type %) :deliver-message) r-effects))]
            (if-not deliver-eff
              [s-conn-next r-conn-next r-state]
-             (let [res (light-node/handle-wire-payload r-state (:envelope deliver-eff) receiver-priv)]
+             (let [res (hub-dispatch/handle-wire-payload r-state (:envelope deliver-eff) receiver-priv)]
                [s-conn-next r-conn-next (:state res)]))))))
    [sender-conn receiver-conn receiver-state]
    envelopes))
@@ -2528,44 +2528,44 @@
         [carol-conn _] (transition-conn carol-dial {:type :open :generation carol-gen :channel :carol-dc})
 
         ;; 3. Alice offers a channel to Bob (500 ECH burn); Bob holds it pending (autonomous OFF) then explicitly accepts
-        alice-offer-res (light-node/handle-command alice-st0
-                                                   {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
-                                                   (:private alice-kp))
+        alice-offer-res (hub-dispatch/handle-command alice-st0
+                                                     {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
+                                                     (:private alice-kp))
         sid-ab (get-in alice-offer-res [:response "session_id"])
         [alice-conn1 bob-conn1 bob-st1] (route-net-envelopes alice-conn bob-conn bob-st0 (:private bob-kp)
                                                              (:net-envelopes alice-offer-res))
         held-pending? (contains? (:pending-offers bob-st1) sid-ab)
-        bob-accept-res (light-node/handle-command bob-st1
-                                                  {"cmd" "accept" "session_id" sid-ab}
-                                                  (:private bob-kp))
+        bob-accept-res (hub-dispatch/handle-command bob-st1
+                                                    {"cmd" "accept" "session_id" sid-ab}
+                                                    (:private bob-kp))
         [bob-conn2 alice-conn2 alice-st2] (route-net-envelopes bob-conn1 alice-conn1 (:state alice-offer-res) (:private alice-kp)
                                                                (:net-envelopes bob-accept-res))
 
         ;; 4. Alice sends E2E AES-256-GCM sealed message #1 to Bob; Bob decrypts & emits SACK back to Alice
         msg1-text "Browser node Alice greeting to Bob over suite-v1-aes256gcm."
-        alice-send1 (light-node/handle-command alice-st2
-                                               {"cmd" "send" "session_id" sid-ab "text" msg1-text "burn" 500}
-                                               (:private alice-kp))
+        alice-send1 (hub-dispatch/handle-command alice-st2
+                                                 {"cmd" "send" "session_id" sid-ab "text" msg1-text "burn" 500}
+                                                 (:private alice-kp))
         [alice-conn3 bob-conn3 bob-st3] (route-net-envelopes alice-conn2 bob-conn2 (:state bob-accept-res) (:private bob-kp)
                                                              (:net-envelopes alice-send1))
 
         ;; 5. Bob becomes backgrounded (:visibility-change "hidden") and Carol opens & sends message #2 to Bob
         [bob-hidden _] (transition-conn bob-conn3 {:type :visibility-change :state "hidden"})
-        carol-offer-res (light-node/handle-command carol-st0
-                                                   {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
-                                                   (:private carol-kp))
+        carol-offer-res (hub-dispatch/handle-command carol-st0
+                                                     {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
+                                                     (:private carol-kp))
         sid-cb (get-in carol-offer-res [:response "session_id"])
         [carol-conn1 bob-conn4 bob-st4] (route-net-envelopes carol-conn bob-hidden bob-st3 (:private bob-kp)
                                                              (:net-envelopes carol-offer-res))
-        bob-accept2-res (light-node/handle-command bob-st4
-                                                   {"cmd" "accept" "session_id" sid-cb}
-                                                   (:private bob-kp))
+        bob-accept2-res (hub-dispatch/handle-command bob-st4
+                                                     {"cmd" "accept" "session_id" sid-cb}
+                                                     (:private bob-kp))
         [bob-conn5 carol-conn2 carol-st2] (route-net-envelopes bob-conn4 carol-conn1 (:state carol-offer-res) (:private carol-kp)
                                                                (:net-envelopes bob-accept2-res))
         msg2-text "Browser node Carol message to backgrounded Bob."
-        carol-send2 (light-node/handle-command carol-st2
-                                               {"cmd" "send" "session_id" sid-cb "text" msg2-text "burn" 500}
-                                               (:private carol-kp))
+        carol-send2 (hub-dispatch/handle-command carol-st2
+                                                 {"cmd" "send" "session_id" sid-cb "text" msg2-text "burn" 500}
+                                                 (:private carol-kp))
         [_carol-conn3 bob-conn6 bob-st5] (route-net-envelopes carol-conn2 bob-conn5 (:state bob-accept2-res) (:private bob-kp)
                                                               (:net-envelopes carol-send2))
 
@@ -2894,7 +2894,7 @@
                                                                    :relay-fallback-active? relay-active?
                                                                    :connection-error conn-err}))
                                   base-target)
-                res (light-node/handle-command liveness-target (:cmd-map parse-res) privkey-bytes)
+                res (hub-dispatch/handle-command liveness-target (:cmd-map parse-res) privkey-bytes)
             ;; Rule 4: never write projected liveness back into persisted :light-state,
             ;; but preserve counted :legacy-verb-used diagnostics (BIP-039 Wave B M4).
                 legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
@@ -3780,7 +3780,7 @@
 
 (defn commit-directory-lookup-http-outcome
   "Pure Sans-IO outcome reducer for browser `GET /directory/v1/<domain>/<nick>` read-through.
-   Parses text/map descriptors and verifies them strictly via `light-node/handle-command`
+   Parses text/map descriptors and verifies them strictly via `hub-dispatch/handle-command`
    (`verify-directory-descriptor` — never weakens verification). Caches only verified descriptors
    and emits counted diagnostics on verification or HTTP failures (Rule 5)."
   [light-state cmd-map outcome]
@@ -3828,7 +3828,7 @@
                                     "descriptor" raw-desc}
                              dir-pk
                              (assoc "directory_pubkey" dir-pk))
-                v-res (light-node/handle-command light-state verify-cmd nil)]
+                v-res (hub-dispatch/handle-command light-state verify-cmd nil)]
             (if (true? (get-in v-res [:response "ok"]))
               {:ok? true
                :state (:state v-res)

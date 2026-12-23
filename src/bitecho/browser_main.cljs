@@ -25,13 +25,21 @@
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.statusz-dashboard :as statusz-dashboard]
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
@@ -282,9 +290,9 @@
             (let [channels (:active-channels @na)
                   open-dcs (keep (fn [[_id dc]] (when (and dc (= (.-readyState dc) "open")) dc)) channels)]
               (when (seq open-dcs)
-                (let [reg-res (light-core/handle-command (:light-state @na)
-                                                         {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
-                                                         eff-priv)]
+                (let [reg-res (hub-dispatch/handle-command (:light-state @na)
+                                                           {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
+                                                           eff-priv)]
                   (swap! na assoc :light-state (:state reg-res))
                   (doseq [env (:net-envelopes reg-res)]
                     (send-to-all-channels! na env)))
@@ -296,9 +304,9 @@
               (let [plan-atom (volatile! nil)]
                 (swap! na
                        (fn [curr]
-                         (let [p (light-core/plan-keybox-boot-hydration (:light-state curr)
-                                                                        {:now-ms (.now js/Date)
-                                                                         :bypass-rate-limit? true})]
+                         (let [p (hub-msg/plan-keybox-boot-hydration (:light-state curr)
+                                                                     {:now-ms (.now js/Date)
+                                                                      :bypass-rate-limit? true})]
                            (vreset! plan-atom p)
                            (assoc curr :light-state (:state p)))))
                 (when (seq (:effects @plan-atom))
@@ -345,7 +353,7 @@
                            base-light (assoc (:light-state clean-loaded)
                                              :pubkey saved-pub
                                              :ephemeral-node? true)
-                           rec (light-core/reconcile-startup-subnet-id
+                           rec (hub-dispatch/reconcile-startup-subnet-id
                                 base-light explicit-sub nil {:reset-network-state? reset-net?})
                            final-light (:state rec)
                            final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)]
@@ -374,7 +382,7 @@
                          (assoc :hot-pubkey saved-pub)
                          (dissoc :privkey-bytes))))
             (reset! anchor-state-atom
-                    (light-core/init-anchor-state {:pubkey saved-pub} {})))
+                    (hub-dispatch/init-anchor-state {:pubkey saved-pub} {})))
           (let [cur-node @node-atom
                 cur-lock-id (get-in cur-node [:instance-lock :lock-id])
                 target-sub (or (get-in cur-node [:light-state :subnet-id]) (:subnet-id cur-node) config/default-network-uri)
@@ -404,11 +412,11 @@
          privkey-bytes (or (:privkey-bytes opts-map)
                            (:cold-privkey opts-map)
                            (when fallback-kp (:private-key fallback-kp)))
-         st (light-core/init-anchor-state (assoc opts-map :pubkey pubkey-hex)
-                                          (cond-> opts-map
-                                            privkey-bytes (assoc :privkey-bytes privkey-bytes)))]
+         st (hub-dispatch/init-anchor-state (assoc opts-map :pubkey pubkey-hex)
+                                            (cond-> opts-map
+                                              privkey-bytes (assoc :privkey-bytes privkey-bytes)))]
      (reset! anchor-state-atom st)
-     (clj->js (redact-for-js (light-core/anchor-dashboard-view st))))))
+     (clj->js (redact-for-js (hub-fed/anchor-dashboard-view st))))))
 
 (defn get-anchor-dashboard
   "Returns the Human Anchor dashboard view as a JavaScript object, syncing live balance, burn metrics, and pending offers from active-node-atom."
@@ -436,7 +444,7 @@
                     (if (or (contains? existing-ids sid)
                             (contains? open-sessions sid))
                       acc
-                      (light-core/queue-incoming-offer
+                      (hub-fed/queue-incoming-offer
                        acc
                        {:offer-id sid
                         :session-id sid
@@ -451,7 +459,7 @@
   (let [hw-locked? (if-let [na @active-node-atom]
                      (browser-hardware-locked? @na)
                      (nil? (:privkey-bytes @anchor-state-atom)))
-        view (-> (light-core/anchor-dashboard-view (assoc @anchor-state-atom :hardware-locked? hw-locked?))
+        view (-> (hub-fed/anchor-dashboard-view (assoc @anchor-state-atom :hardware-locked? hw-locked?))
                  (assoc :hardware-locked hw-locked?
                         :hardware-locked? hw-locked?
                         :unlocked? (not hw-locked?))
@@ -622,23 +630,23 @@
     (if (and live-offer? hw-locked?)
       (clj->js {:ok false
                 :error "hardware-unlock-required"
-                :dashboard (redact-for-js (light-core/anchor-dashboard-view (or @anchor-state-atom (light-core/init-anchor-state))))})
-      (let [[new-state effects] (light-core/approve-offer (or @anchor-state-atom (light-core/init-anchor-state)) id opts-map)]
+                :dashboard (redact-for-js (hub-fed/anchor-dashboard-view (or @anchor-state-atom (hub-dispatch/init-anchor-state))))})
+      (let [[new-state effects] (hub-fed/approve-offer (or @anchor-state-atom (hub-dispatch/init-anchor-state)) id opts-map)]
         (reset! anchor-state-atom new-state)
         (when live-offer?
           (accept-channel-offer na id))
-        (clj->js {:ok true :effects effects :dashboard (redact-for-js (light-core/anchor-dashboard-view new-state))})))))
+        (clj->js {:ok true :effects effects :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))))
 
 (defn deny-offer-cmd
   "Denies a pending offer in the Human Anchor queue with an explicit reason."
   [offer-id & [reason]]
   (let [id (str offer-id)
         rej-reason (or reason "denied-by-human-anchor")
-        [new-state effects] (light-core/deny-offer (or @anchor-state-atom (light-core/init-anchor-state)) id rej-reason)]
+        [new-state effects] (hub-fed/deny-offer (or @anchor-state-atom (hub-dispatch/init-anchor-state)) id rej-reason)]
     (reset! anchor-state-atom new-state)
     (when-let [na @active-node-atom]
       (swap! na update-in [:light-state :pending-offers] dissoc id))
-    (clj->js {:ok true :effects effects :dashboard (redact-for-js (light-core/anchor-dashboard-view new-state))})))
+    (clj->js {:ok true :effects effects :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))
 
 (defn supervise-agent-cmd
   "Registers an autonomous agent under human anchor supervision with an issued DAC."
@@ -646,21 +654,21 @@
   (let [aid (str agent-id)
         pub-str (str hot-pubkey)
         perms-vec (when perms (js->clj perms :keywordize-keys true))
-        new-state (light-core/register-supervised-agent (or @anchor-state-atom (light-core/init-anchor-state))
-                                                        {:agent-id aid
-                                                         :hot-pubkey pub-str
-                                                         :permissions perms-vec})]
+        new-state (hub-fed/register-supervised-agent (or @anchor-state-atom (hub-dispatch/init-anchor-state))
+                                                     {:agent-id aid
+                                                      :hot-pubkey pub-str
+                                                      :permissions perms-vec})]
     (reset! anchor-state-atom new-state)
-    (clj->js {:ok true :agentId aid :dashboard (redact-for-js (light-core/anchor-dashboard-view new-state))})))
+    (clj->js {:ok true :agentId aid :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))
 
 (defn revoke-agent-dac-cmd
   "Emergency revocation of a supervised agent's DAC."
   [agent-id & [reason]]
   (let [aid (str agent-id)
         rej-reason (or reason "emergency-human-anchor-revocation")
-        [new-state effects] (light-core/revoke-agent-dac (or @anchor-state-atom (light-core/init-anchor-state)) aid rej-reason)]
+        [new-state effects] (hub-fed/revoke-agent-dac (or @anchor-state-atom (hub-dispatch/init-anchor-state)) aid rej-reason)]
     (reset! anchor-state-atom new-state)
-    (clj->js {:ok true :effects effects :dashboard (redact-for-js (light-core/anchor-dashboard-view new-state))})))
+    (clj->js {:ok true :effects effects :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))
 
 (defn encode-bech32m-cmd
   "Encodes raw bytes or hex into a Bech32m address."
@@ -679,21 +687,21 @@
         recovered (webauthn/recover-seed-from-assertion {:user-handle seed})
         anchor-pub (:public-hex recovered)
         anchor-addr (:address recovered)
-        st0 (light-core/init-anchor-state {:pubkey anchor-pub}
-                                          {:privkey-bytes (:private-key recovered)
-                                           :key-mode :yubikey-discoverable})
-        st1 (light-core/set-service-offer st0 :ai-inference {:price 100 :burn-floor 100})
-        st2 (light-core/queue-incoming-offer st1 {:offer-id "off-demo-1" :peer-id "worker-node-1" :burn 100})
-        [st3 _app-effects] (light-core/approve-offer st2 "off-demo-1")
+        st0 (hub-dispatch/init-anchor-state {:pubkey anchor-pub}
+                                            {:privkey-bytes (:private-key recovered)
+                                             :key-mode :yubikey-discoverable})
+        st1 (hub-fed/set-service-offer st0 :ai-inference {:price 100 :burn-floor 100})
+        st2 (hub-fed/queue-incoming-offer st1 {:offer-id "off-demo-1" :peer-id "worker-node-1" :burn 100})
+        [st3 _app-effects] (hub-fed/approve-offer st2 "off-demo-1")
         hot-kp (crypto/generate-keypair)
         hot-pub (fressian/bytes->hex (:public-key hot-kp))
-        st4 (light-core/register-supervised-agent st3 {:agent-id "sub-agent-alpha"
-                                                       :hot-pubkey hot-pub
-                                                       :max-spend 5000})
-        st5 (light-core/log-agent-activity st4 "sub-agent-alpha" {:type :offer-accepted :offer-id "off-demo-1"})
-        [st6 _rev-effects] (light-core/revoke-agent-dac st5 "sub-agent-alpha" "routine-rotation")
-        st7 (light-core/create-team-call-subnet st6 {:topic-name "core-devs" :peers ["worker-node-1"]})
-        dashboard (redact-for-js (light-core/anchor-dashboard-view st7))]
+        st4 (hub-fed/register-supervised-agent st3 {:agent-id "sub-agent-alpha"
+                                                    :hot-pubkey hot-pub
+                                                    :max-spend 5000})
+        st5 (hub-fed/log-agent-activity st4 "sub-agent-alpha" {:type :offer-accepted :offer-id "off-demo-1"})
+        [st6 _rev-effects] (hub-fed/revoke-agent-dac st5 "sub-agent-alpha" "routine-rotation")
+        st7 (hub-fed/create-team-call-subnet st6 {:topic-name "core-devs" :peers ["worker-node-1"]})
+        dashboard (redact-for-js (hub-fed/anchor-dashboard-view st7))]
     (reset! anchor-state-atom st7)
     (clj->js {:ok true
               :anchorAddress anchor-addr
@@ -746,18 +754,18 @@
          principal-id (or (:principal-id opts-map) (:principalId opts-map))
          sig-alg (or (:sig-alg opts-map) (:sigAlg opts-map))
          trusted-auths (or (:trusted-authority-pubkeys opts-map) (:trustedAuthorityPubkeys opts-map))
-         init-light (light-core/init-light-state {:pubkey-hex pubkey-hex}
-                                                 (cond-> {:subnet-id raw-subnet-id
-                                                          :network-uri active-net
-                                                          :bootstrap custom-bootstrap
-                                                          :economy-enabled? true
-                                                          :burn-floor 100
-                                                          :autonomous? false}
-                                                   (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
-                                                   require-pqc? (assoc :require-pqc? true)
-                                                   require-pqc-id? (assoc :require-pqc-identity? true)
-                                                   principal-id (assoc :principal-id principal-id)
-                                                   sig-alg (assoc :sig-alg sig-alg)))
+         init-light (hub-pers/init-light-state {:pubkey-hex pubkey-hex}
+                                               (cond-> {:subnet-id raw-subnet-id
+                                                        :network-uri active-net
+                                                        :bootstrap custom-bootstrap
+                                                        :economy-enabled? true
+                                                        :burn-floor 100
+                                                        :autonomous? false}
+                                                 (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
+                                                 require-pqc? (assoc :require-pqc? true)
+                                                 require-pqc-id? (assoc :require-pqc-identity? true)
+                                                 principal-id (assoc :principal-id principal-id)
+                                                 sig-alg (assoc :sig-alg sig-alg)))
          subnet-id (:subnet-id init-light)
          tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
                        tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
@@ -951,7 +959,7 @@
                                  r-url pk-hex privkey
                                  (cond-> {:since-seq (:since-mseq @poll-atom)
                                           :since-broadcast-seq (:since-bseq @poll-atom)
-                                          :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
+                                          :subnets (vec (sort (hub-dispatch/effective-subscribed-subnets st)))
                                           :timeout-ms 2000
                                           :node-atom node-atom}
                                    (browser-synced-epoch node-atom) (assoc :poll-epoch (browser-synced-epoch node-atom))))
@@ -1683,7 +1691,7 @@
 (defn build-p2p-link-bind-envelope
   "Builds and signs a :p2p-link-bind envelope proving peer pubkey and session identity."
   [sender-pub sender-priv sid]
-  (let [norm-sender (light-core/normalize-pubkey-hex sender-pub)
+  (let [norm-sender (hub-common/normalize-pubkey-hex sender-pub)
         sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
         sig-bytes (crypto/sign sender-priv (fressian/utf8->bytes sig-str))]
     {:bitecho/type :p2p-link-bind
@@ -1696,7 +1704,7 @@
   "Verifies a :p2p-link-bind message signature."
   [msg]
   (when (and (map? msg) (= :p2p-link-bind (or (:type msg) (:bitecho/type msg))))
-    (let [sender (light-core/normalize-pubkey-hex (:sender msg))
+    (let [sender (hub-common/normalize-pubkey-hex (:sender msg))
           sid (:session-id msg)
           sig-hex (:signature msg)]
       (when (and sender sid sig-hex)
@@ -1862,7 +1870,7 @@
                 (or (:error mesh-res) "broadcast-fanout-failed"))})
 
     (:p2p-direct? env)
-    (let [peer-pk (light-core/normalize-pubkey-hex (:p2p-peer env))
+    (let [peer-pk (hub-common/normalize-pubkey-hex (:p2p-peer env))
           entry (get-in @node-atom [:p2p-channels peer-pk])
           dc (:channel entry)]
       (if (and dc (= (.-readyState dc) "open"))
@@ -1906,7 +1914,7 @@
   [node-atom close-info]
   (when (and node-atom @node-atom (map? close-info))
     (let [pk (when-let [raw-pk (or (:peer-pk close-info) (:peer close-info))]
-               (light-core/normalize-pubkey-hex raw-pk))
+               (hub-common/normalize-pubkey-hex raw-pk))
           entry (when pk (get-in @node-atom [:p2p-channels pk]))
           decision (ln-shared/decide-p2p-peer-close entry close-info)]
       (case (:action decision)
@@ -1966,7 +1974,7 @@
   "Dials a remote P2P candidate peer via WebRTC DataChannel in the browser per Rule 4."
   [node-atom dial-info]
   (when (and node-atom dial-info)
-    (let [peer-pk (light-core/normalize-pubkey-hex (:peer dial-info))
+    (let [peer-pk (hub-common/normalize-pubkey-hex (:peer dial-info))
           sid (:session-id dial-info)
           existing-entry (get-in @node-atom [:p2p-channels peer-pk])
           existing-dc (:channel existing-entry)]
@@ -1986,7 +1994,7 @@
               candidates (if (and disco-plan (seq (:targets disco-plan)))
                            (:targets disco-plan)
                            raw-candidates)
-              parsed-candidates (keep #(light-core/parse-p2p-candidate % nil) candidates)
+              parsed-candidates (keep #(hub-msg/parse-p2p-candidate % nil) candidates)
               udp-candidates (vec (filter #(= :udp (or (:transport %) :udp)) parsed-candidates))
               cand (first udp-candidates)]
           (if-not cand
@@ -2190,7 +2198,7 @@
                        (let [res-atom (volatile! nil)]
                          (swap! node-atom
                                 (fn [curr]
-                                  (let [c (light-core/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)
+                                  (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)
                                         replayed-bcasts (filterv #(= "broadcast-received" (get % "event")) (:stdout-events c))
                                         pnames (or (:petnames curr) (get-in curr [:light-state :petnames]) default-petnames)
                                         next-hist (if (seq replayed-bcasts)
@@ -2309,10 +2317,10 @@
       (resolve-wire-rpc! node-atom env)
 
       (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
-      (let [sender-pk (light-core/normalize-pubkey-hex (:sender env))
+      (let [sender-pk (hub-common/normalize-pubkey-hex (:sender env))
             sid (:session-id env)
             sess (get-in @node-atom [:light-state :sessions sid])
-            expected-peer (when sess (light-core/normalize-pubkey-hex (:peer sess)))
+            expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
             p2p-phase (when sess (get-in sess [:p2p :phase]))]
         (if (and (verify-p2p-link-bind env)
                  (some? sess)
@@ -2331,9 +2339,9 @@
             prev-inbox (vec (get-in st [:inbox] []))
             prev-bcasts (vec (get-in st [:broadcast-inbox] []))
             locked? (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))
-            res (light-core/handle-wire-payload st env privkey
-                                                {:now-ms (.now js/Date)
-                                                 :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
+            res (hub-dispatch/handle-wire-payload st env privkey
+                                                  {:now-ms (.now js/Date)
+                                                   :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
             _ (when (seq (:cache-effects res))
                 (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
             new-st (:state res)
@@ -2391,7 +2399,7 @@
           (when-not (contains? prev-offers sid)
             (when-not @anchor-state-atom
               (init-anchor nil))
-            (swap! anchor-state-atom light-core/queue-incoming-offer
+            (swap! anchor-state-atom hub-fed/queue-incoming-offer
                    {:offer-id sid
                     :session-id sid
                     :peer-id (:caller offer)
@@ -2472,7 +2480,7 @@
           privkey (:private-key (:keypair node))]
       (when (and pubkey privkey)
         (let [nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))
-              q-env (light-core/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
+              q-env (hub-sync/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
           (try (.send dc (fressian/encode-wire q-env)) (catch :default _ nil)))))))
 
 (defn- default-relay-origin
@@ -2593,9 +2601,9 @@
   (swap! node-atom assoc-in [:active-channels nid] dc)
   ;; Register home set with devnet nodes when signing key is unlocked
   (when-let [privkey (:private-key (:keypair @node-atom))]
-    (let [reg-res (light-core/handle-command (:light-state @node-atom)
-                                             {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
-                                             privkey)]
+    (let [reg-res (hub-dispatch/handle-command (:light-state @node-atom)
+                                               {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
+                                               privkey)]
       (swap! node-atom assoc :light-state (:state reg-res))
       (doseq [env (:net-envelopes reg-res)]
         (try (.send dc (fressian/encode-wire env)) (catch :default _ nil)))))
@@ -2669,7 +2677,7 @@
                       (cond-> {:source (if tr-m :config :bundled)
                                :allow-unpinned-override? allow-ovr?}
                         tr-dig (assoc :expected-digest tr-dig)))))
-         v-res (light-core/verify-bootstrap-descriptor
+         v-res (hub-fed/verify-bootstrap-descriptor
                 (:authority v-opts)
                 target-desc
                 cur-epoch
@@ -2822,17 +2830,17 @@
         pnames (:petnames node)
         agents (when-let [st @anchor-state-atom] (:supervised-agents st))
         agent-entry (when (map? agents)
-                      (or (light-core/safe-map-get agents target)
-                          (light-core/safe-map-get agents kw-target)))]
-    (or (light-core/safe-map-get pnames target)
-        (light-core/safe-map-get pnames kw-target)
-        (light-core/safe-map-get default-petnames target)
-        (light-core/safe-map-get default-petnames kw-target)
+                      (or (hub-pers/safe-map-get agents target)
+                          (hub-pers/safe-map-get agents kw-target)))]
+    (or (hub-pers/safe-map-get pnames target)
+        (hub-pers/safe-map-get pnames kw-target)
+        (hub-pers/safe-map-get default-petnames target)
+        (hub-pers/safe-map-get default-petnames kw-target)
         (when (map? agent-entry)
-          (or (light-core/safe-map-get agent-entry :agent-pubkey)
-              (light-core/safe-map-get agent-entry "agent-pubkey")
-              (light-core/safe-map-get agent-entry :pubkey)
-              (light-core/safe-map-get agent-entry "pubkey")))
+          (or (hub-pers/safe-map-get agent-entry :agent-pubkey)
+              (hub-pers/safe-map-get agent-entry "agent-pubkey")
+              (hub-pers/safe-map-get agent-entry :pubkey)
+              (hub-pers/safe-map-get agent-entry "pubkey")))
         target)))
 
 (defn open-channel
@@ -2875,12 +2883,12 @@
                            :sessionId existing-sid
                            :envelopesSent 0
                            :response {"ok" true "session_id" existing-sid "state" "open" "reused" true}})
-                 (let [cmd-res (light-core/handle-command (:light-state node)
-                                                          {"cmd" "offer"
-                                                           "callee" target-pub
-                                                           "price" (or price 10)
-                                                           "burn" (or burn 500)}
-                                                          privkey)
+                 (let [cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                            {"cmd" "offer"
+                                                             "callee" target-pub
+                                                             "price" (or price 10)
+                                                             "burn" (or burn 500)}
+                                                            privkey)
                        new-st (:state cmd-res)
                        out-envs (:net-envelopes cmd-res)
                        resp (:response cmd-res)
@@ -2910,9 +2918,9 @@
          privkey (:private-key (:keypair node))]
      (if-not privkey
        (clj->js {:ok false :error "hardware-unlock-required"})
-       (let [cmd-res (light-core/handle-command (:light-state node)
-                                                {"cmd" "accept" "session_id" session-id}
-                                                privkey)
+       (let [cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                  {"cmd" "accept" "session_id" session-id}
+                                                  privkey)
              new-st (:state cmd-res)
              out-envs (:net-envelopes cmd-res)
              resp (:response cmd-res)
@@ -2989,9 +2997,9 @@
                               "text" (str text)
                               "message" (str text)}
                        resolved-sid (assoc "session_id" resolved-sid))
-             cmd-res (light-core/handle-command (:light-state node)
-                                                cmd-map
-                                                privkey)
+             cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                  cmd-map
+                                                  privkey)
              new-st (:state cmd-res)
              out-envs (:net-envelopes cmd-res)
              resp (:response cmd-res)
@@ -3608,20 +3616,20 @@
            sub-id (config/normalize-subnet-id
                    (or (:subnet-id node) (get-in node [:light-state :subnet-id]))
                    (or (:network-uri node) (get-in node [:light-state :network-uri]) config/default-network-uri))
-           net-uri (light-core/resolve-offer-network-uri (merge (:light-state node) node))
+           net-uri (hub-session/resolve-offer-network-uri (merge (:light-state node) node))
            suites (browser/resolve-browser-default-offer-suites opts-map)
-           sid (light-core/compute-session-id caller-pub callee-pub caller-eph)
-           offer-hash (light-core/compute-offer-hash (cond-> {:session-id sid
-                                                              :caller caller-pub
-                                                              :callee callee-pub
-                                                              :caller-ephemeral-pub caller-eph
-                                                              :epoch epoch
-                                                              :price price
-                                                              :burn burn
-                                                              :home-node ""
-                                                              :crypto-suites suites
-                                                              :subnet-id sub-id}
-                                                       net-uri (assoc :network-uri net-uri)))
+           sid (hub-msg/compute-session-id caller-pub callee-pub caller-eph)
+           offer-hash (hub-session/compute-offer-hash (cond-> {:session-id sid
+                                                               :caller caller-pub
+                                                               :callee callee-pub
+                                                               :caller-ephemeral-pub caller-eph
+                                                               :epoch epoch
+                                                               :price price
+                                                               :burn burn
+                                                               :home-node ""
+                                                               :crypto-suites suites
+                                                               :subnet-id sub-id}
+                                                        net-uri (assoc :network-uri net-uri)))
            privkey-bytes (:private-key keypair)
            sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes offer-hash)))
            offer (cond-> {:type :rendezvous-offer
@@ -3681,7 +3689,7 @@
              :mesh-channel
              (let [sid (:session-id classified)]
                (when @anchor-state-atom
-                 (let [[new-anchor _] (light-core/approve-offer @anchor-state-atom sid nil)]
+                 (let [[new-anchor _] (hub-fed/approve-offer @anchor-state-atom sid nil)]
                    (reset! anchor-state-atom new-anchor)))
                (accept-channel-offer na sid))
 
@@ -3800,17 +3808,17 @@
 (defn run-zero-burn-subnet-demo
   "Runs the zero-burn team subnet demo and returns a JavaScript summary object."
   [& _args]
-  (clj->js (light-core/run-zero-burn-team-subnet-demo)))
+  (clj->js (hub-dispatch/run-zero-burn-team-subnet-demo)))
 
 (defn run-federation-demo
   "Runs the two-domain federation demo and returns a JavaScript summary object."
   [& _args]
-  (clj->js (light-core/run-two-domain-federation-demo)))
+  (clj->js (hub-dispatch/run-two-domain-federation-demo)))
 
 (defn run-three-way-p2p-broadcast-demo
   "Runs the Milestone 16 (M4) three-way direct P2P ICE + mDNS handshake and zero-burn broadcast demo."
   [& _args]
-  (clj->js (light-core/run-three-way-p2p-broadcast-demo)))
+  (clj->js (hub-dispatch/run-three-way-p2p-broadcast-demo)))
 
 (defn p2p-offer
   "Initiates a direct P2P ICE + mDNS offer over an existing sealed session."
@@ -3830,11 +3838,11 @@
              candidates (or (:candidates opts-map) [])]
          (if-not privkey
            (clj->js {:ok false :error "hardware-unlock-required"})
-           (let [cmd-res (light-core/handle-command (:light-state node)
-                                                    (cond-> {"cmd" "p2p-offer"
-                                                             "session_id" (str session-id)}
-                                                      (seq candidates) (assoc "candidates" candidates))
-                                                    privkey)
+           (let [cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                      (cond-> {"cmd" "p2p-offer"
+                                                               "session_id" (str session-id)}
+                                                        (seq candidates) (assoc "candidates" candidates))
+                                                      privkey)
                  new-st (:state cmd-res)
                  out-envs (:net-envelopes cmd-res)
                  resp (:response cmd-res)
@@ -3873,11 +3881,11 @@
              candidates (or (:candidates opts-map) [])]
          (if-not privkey
            (clj->js {:ok false :error "hardware-unlock-required"})
-           (let [cmd-res (light-core/handle-command (:light-state node)
-                                                    (cond-> {"cmd" "p2p-answer"
-                                                             "session_id" (str session-id)}
-                                                      (seq candidates) (assoc "candidates" candidates))
-                                                    privkey)
+           (let [cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                      (cond-> {"cmd" "p2p-answer"
+                                                               "session_id" (str session-id)}
+                                                        (seq candidates) (assoc "candidates" candidates))
+                                                      privkey)
                  new-st (:state cmd-res)
                  out-envs (:net-envelopes cmd-res)
                  resp (:response cmd-res)
@@ -3926,7 +3934,7 @@
                        transport (assoc "transport" (str transport))
                        err-val (assoc "error" (str err-val))
                        (some? gen-val) (assoc "generation" (long gen-val)))
-             cmd-res (light-core/handle-command (:light-state node) cmd-map privkey)
+             cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
              new-st (:state cmd-res)
              resp (:response cmd-res)
              cmd-ok? (boolean (get resp "ok" true))]
@@ -4002,13 +4010,13 @@
                      :error (:error pqc-fail)})
 
            :else
-           (let [cmd-res (light-core/handle-command (:light-state @na)
-                                                    {"cmd" "broadcast"
-                                                     "text" (str text)
-                                                     "message" (str text)
-                                                     "subnet_id" (str eff-subnet)}
-                                                    privkey
-                                                    pqc-opts)
+           (let [cmd-res (hub-dispatch/handle-command (:light-state @na)
+                                                      {"cmd" "broadcast"
+                                                       "text" (str text)
+                                                       "message" (str text)
+                                                       "subnet_id" (str eff-subnet)}
+                                                      privkey
+                                                      pqc-opts)
                  new-st (:state cmd-res)
                  out-envs (:net-envelopes cmd-res)
                  resp (:response cmd-res)
@@ -4056,9 +4064,9 @@
                      :burn 500
                      :epoch 1}
                     (when offer-map (js->clj offer-map :keywordize-keys true)))
-         new-st (light-core/queue-incoming-offer @anchor-state-atom off)]
+         new-st (hub-fed/queue-incoming-offer @anchor-state-atom off)]
      (reset! anchor-state-atom new-st)
-     (clj->js (redact-for-js (light-core/anchor-dashboard-view new-st))))))
+     (clj->js (redact-for-js (hub-fed/anchor-dashboard-view new-st))))))
 
 (defn create-discoverable-credential
   "Invokes WebAuthn navigator.credentials.create with discoverable resident key
@@ -4328,7 +4336,7 @@
                                               (if-not (:ok? bundle)
                                                 (js/Promise.resolve
                                                  (record-rotation-failure! na (:error bundle) (:message bundle)))
-                                                (let [rot-env (light-core/build-principal-rotate-envelope
+                                                (let [rot-env (hub-dispatch/build-principal-rotate-envelope
                                                                (:prev-principal-id pre)
                                                                ed-priv
                                                                subnet-id
@@ -4356,7 +4364,7 @@
                                                                             :epoch (:epoch pre)})]
                                                                (if-not (:ok? bundle)
                                                                  (record-rotation-failure! na (:error bundle) (:message bundle))
-                                                                 (let [unsigned (light-core/build-principal-rotate-envelope
+                                                                 (let [unsigned (hub-dispatch/build-principal-rotate-envelope
                                                                                  (:prev-principal-id pre)
                                                                                  :defer-crypto
                                                                                  subnet-id
@@ -4590,7 +4598,7 @@
       `:diagnose` `:chain-state-http-fallback` and falls back to HTTPS
       `GET <relay-url>/relay/v1/chain-state`.
    3. Always verifies 2f+1 validator quorum signatures fail-closed via
-      `light-core/verify-chain-state-quorum` before updating `node-atom`."
+      `hub-sync/verify-chain-state-quorum` before updating `node-atom`."
   ([relay-url] (fetch-relay-chain-state! relay-url nil))
   ([relay-url opts]
    (js/Promise.
@@ -4620,18 +4628,18 @@
                   (let [bootstrap (or (get-in @node-atom [:light-state :bootstrap]) default-bootstrap-descriptor)
                         snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (:finalized_epoch %) 0)) signed-snaps))
                         light-st (assoc (or (:light-state @node-atom) {}) :bootstrap bootstrap)
-                        trusted (light-core/trusted-validators-for-epoch light-st snap-ep)
+                        trusted (hub-sync/trusted-validators-for-epoch light-st snap-ep)
                         verify-opts {:expected-pubkey pk
                                      :expected-nonce nonce
                                      :trusted-validators trusted
                                      :min-finalized-epoch (long (or (:min-finalized-epoch opts-map) 0))}
-                        q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
+                        q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
                     (if (:ok? q-res)
                       (let [snap (:snapshot q-res)
                             fin-ep (long (or (:finalized-epoch snap) 0))]
                         (swap! node-atom update :light-state
                                (fn [st]
-                                 (-> (light-core/apply-verified-chain-state-snapshot st snap)
+                                 (-> (hub-sync/apply-verified-chain-state-snapshot st snap)
                                      (assoc :epoch fin-ep :epoch-initialized? true))))
                         (notify-ui-listeners!)
                         (assoc resp :ok true :transport transport-kw :quorum-verified true :quorum-result q-res))
@@ -5105,7 +5113,7 @@
                         (when @anchor-state-atom (:privkey-bytes @anchor-state-atom)))]
         (if-not privkey
           (clj->js {:ok false :error "hardware-unlock-required"})
-          (let [cmd-res (light-core/handle-command (:light-state node) cmd-map privkey)
+          (let [cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
                 new-st (:state cmd-res)
                 out-envs (:net-envelopes cmd-res)
                 resp (:response cmd-res)]
@@ -5194,7 +5202,7 @@
        (clj->js {:ok false :error "no-active-node"})
        (let [node @na
              privkey (get-in node [:keypair :private-key])
-             cmd-res (light-core/handle-command
+             cmd-res (hub-dispatch/handle-command
                       (:light-state node)
                       {"cmd" "bip-status"
                        "bip_id" (str (or bip-id "BIP-006"))
@@ -5604,7 +5612,7 @@
                        na @active-node-atom
                        node (when na (if (map? na) na @na))
                        ls (or (:light-state node) node {})
-                       snap (light-core/build-peer-rpc-snapshot ls)
+                       snap (hub-ops/build-peer-rpc-snapshot ls)
                        eval-res (if loaded?
                                   (puzzle-ops/eval-repl {:expr expr
                                                          :tier tier
@@ -5986,15 +5994,7 @@
                            (let [peer-pk (:peer s)
                                  rolodex (browser-cli/resolve-petname-entry node peer-pk)
                                  safe-s (redact-for-js s)]
-                             {"sessionId" (str sid)
-                              "peer" peer-pk
-                              "peerPetname" (:petname rolodex)
-                              "voiceId" (:voice-id rolodex)
-                              "color" (:color rolodex)
-                              "state" (or (:state safe-s) (when (:status safe-s) (name (:status safe-s))) "unknown")
-                              "epoch" (long (or (:epoch safe-s) 0))
-                              "txSeq" (long (or (:tx-seq safe-s) 0))
-                              "rxHighSeq" (long (or (:rx-high-seq safe-s) 0))}))
+                             (browser-cli/session->list-item sid s safe-s rolodex)))
                          (sort-by first sessions))]
          (js/Promise.resolve #js {"ok" true
                                   "sessions" (clj->js items)
@@ -6041,16 +6041,16 @@
                        (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
                        (array? raw-subs) (vec (remove str/blank? (map (comp str/trim str) (array-seq raw-subs))))
                        :else [])
-             cmd-res (light-core/handle-command (:light-state node)
-                                                {"cmd" "subscribe-subnets" "subnets" sub-vec}
-                                                privkey)
+             cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                  {"cmd" "subscribe-subnets" "subnets" sub-vec}
+                                                  privkey)
              new-st (:state cmd-res)
              resp (:response cmd-res)]
          (swap! na assoc :light-state new-st)
          (browser/persist-state! (browser/sanitize-state-for-persistence @na))
          (notify-ui-listeners!)
          (js/Promise.resolve #js {"ok" (boolean (get resp "ok" true))
-                                  "subnets" (clj->js (vec (sort (light-core/effective-subscribed-subnets new-st))))}))))))
+                                  "subnets" (clj->js (vec (sort (hub-dispatch/effective-subscribed-subnets new-st))))}))))))
 
 (defn send-message-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe sealed message sender accepting either
@@ -6107,7 +6107,7 @@
                                   "message" text
                                   "now_ms" now-ms}
                            resolved-sid (assoc "session_id" resolved-sid))
-                 prep-res (light-core/prepare-send (:light-state node) cmd-map privkey)
+                 prep-res (hub-session/prepare-send (:light-state node) cmd-map privkey)
                  out-envs (:net-envelopes prep-res)
                  intent (:fanout-intent prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
@@ -6128,7 +6128,7 @@
                      mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) route-outcomes))
                      p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) route-outcomes))
                      first-err (some :error route-outcomes)
-                     committed (light-core/commit-delivery-outcome
+                     committed (hub-dispatch/commit-delivery-outcome
                                 (:state prep-res)
                                 intent
                                 {:mesh-submitted? mesh-ok?
@@ -6275,13 +6275,13 @@
 
            :else
            (let [now-ms (.now js/Date)
-                 prep-res (light-core/prepare-broadcast (:light-state @na)
-                                                        {"subnet_id" sub-id
-                                                         "text" text
-                                                         "message" text
-                                                         "now_ms" now-ms}
-                                                        privkey
-                                                        pqc-opts)
+                 prep-res (hub-msg/prepare-broadcast (:light-state @na)
+                                                     {"subnet_id" sub-id
+                                                      "text" text
+                                                      "message" text
+                                                      "now_ms" now-ms}
+                                                     privkey
+                                                     pqc-opts)
                  out-envs (:net-envelopes prep-res)
                  intent (:fanout-intent prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
@@ -6303,7 +6303,7 @@
                      mesh-peers (reduce + 0 (map #(long (or (:mesh-peers-targeted %) 0)) route-outcomes))
                      p2p-peers (reduce + 0 (map #(long (or (:p2p-peers-targeted %) 0)) route-outcomes))
                      first-err (some :error route-outcomes)
-                     committed (light-core/commit-delivery-outcome
+                     committed (hub-dispatch/commit-delivery-outcome
                                 (:state prep-res)
                                 intent
                                 {:mesh-submitted? mesh-ok?
@@ -6908,7 +6908,7 @@
                                          (js/btoa (.join chunks "")))
                                        (catch :default _ nil)))
                                raw-ct (gobj/get bres "contentType")
-                               mt (light-core/infer-artifact-media-type resolved-path raw-ct)
+                               mt (hub-storage/infer-artifact-media-type resolved-path raw-ct)
                                ;; Axiom/Prism M1: derive signature_verified strictly from cryptographic data/verify-pointer
                                sig-verified? (boolean (and (map? ptr-meta)
                                                            (true? (:ok? (data/verify-pointer ptr-meta)))))
@@ -7025,7 +7025,7 @@
 (defn- execute-http-post-directory!
   "BUG-BROWSER-DIRECTORY-HTTP-PARITY: Executes `:http/post-directory` effect against
    `POST /directory/v1/<domain>/<nickname>`, committing the signed descriptor or error
-   strictly via `light-core/commit-directory-register-outcome` (Rules 2 & 5)."
+   strictly via `hub-identity/commit-directory-register-outcome` (Rules 2 & 5)."
   [node-atom dir-eff exec-res cmd-map resolve]
   (let [node-snap (when node-atom @node-atom)
         explicit-base (some-> (or (get cmd-map "base_url") (get cmd-map "baseUrl")
@@ -7039,7 +7039,7 @@
         commit-outcome!
         (fn [outcome]
           (let [cur-light (:light-state @node-atom)
-                committed (light-core/commit-directory-register-outcome cur-light exec-res outcome)]
+                committed (hub-identity/commit-directory-register-outcome cur-light exec-res outcome)]
             (when (:state committed)
               (swap! node-atom assoc :light-state (:state committed))
               (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
