@@ -16,13 +16,11 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as core-storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
@@ -1620,20 +1618,14 @@
         (dispatch-light-writer-effects! path-key writer-atom effs)
         true))))
 
-(defn save-light-state!
+(def save-light-state!
   "Persists sanitized light-node state via cross-platform Fressian (`state.fressian`)
-   with atomic rename and `0600` permissions (`M2a-2`).
-   Synchronous entry point reserved for one-shot CLI commands and graceful SIGTERM flush.
-   Refuses to overwrite legacy `state.fressian` when `:migration-deferred?` is true (BIP-025 F2)."
-  [state-file state]
-  (when (and (some? state-file) (not (str/blank? (str state-file))))
-    (if (true? (:migration-deferred? state))
-      (do
-        (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
-        false)
-      (let [encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence state))]
-        (node-shell/atomic-write-file! (str state-file) encoded 0600)
-        true))))
+   with atomic rename and `0600` permissions (`M2a-2`), delegating to `ln-shared/save-light-state-sync!`."
+  (fn [state-file state]
+    (ln-shared/save-light-state-sync!
+     state-file state
+     {:on-deferred! #(swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
+      :write-atomic! #(node-shell/atomic-write-file! %1 %2 0600)})))
 
 (def ^:private light-state-barrier-chains-atom (cursor process-runtime-atom [:barrier-chains]))
 
@@ -1729,30 +1721,27 @@
              (long (or (gobj/get st "bsize") 0))))))
     (catch :default _ nil)))
 
-(defn write-cache-blob!
-  "BIP-025 §2.1: Atomically writes raw blob bytes to `<state-dir>/cache/blobs/<2>/<cid>` (`0600`).
-   Skips rewrite if an identical verified blob already exists on disk."
-  [state-dir cid bs]
-  (when-let [[shard norm-cid] (cache/cid-shard-relpath cid)]
-    (let [dest (.join node-path (str state-dir) "cache" "blobs" shard norm-cid)
-          sz (fressian/count-bytes bs)]
-      (if (and (.existsSync node-fs dest)
-               (= (.-size (.statSync node-fs dest)) sz)
-               (try
-                 (= norm-cid (data/compute-cid (crypto/compact-u8 (.readFileSync node-fs dest))))
-                 (catch :default _ false)))
-        {:ok? true :cid norm-cid :skipped? true :path dest}
-        (do
-          (node-shell/atomic-write-file! (str dest) bs 0600)
-          {:ok? true :cid norm-cid :skipped? false :path dest})))))
+(def ^:private node-sync-cache-io
+  {:join-blob-path (fn [sd s c] (.join node-path (str sd) "cache" "blobs" s c))
+   :join-index-path (fn [sd] (.join node-path (str sd) "cache" "index.fressian"))
+   :exists? #(.existsSync node-fs %)
+   :file-size #(.-size (.statSync node-fs %))
+   :read-bytes! #(crypto/compact-u8 (.readFileSync node-fs %))
+   :write-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)
+   :delete-file! (fn [p] (when (.existsSync node-fs p) (.unlinkSync node-fs p) true))
+   :on-error! (fn [_] (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-unlink-failed] (fnil inc 0)))})
 
-(defn save-cache-index!
-  "BIP-025 §2.2 (Axiom A2): Atomically persists `<state-dir>/cache/index.fressian` (`0600`)."
-  [state-dir cache-index]
-  (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")
-        encoded (fressian/encode-wire-uncompressed cache-index)]
-    (node-shell/atomic-write-file! (str idx-path) encoded 0600)
-    {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
+(def write-cache-blob!
+  "BIP-025 §2.1: Atomically writes raw blob bytes to `<state-dir>/cache/blobs/<2>/<cid>` (`0600`)
+   via `ln-shared/write-cache-blob-sync!`."
+  (fn [state-dir cid bs]
+    (ln-shared/write-cache-blob-sync! state-dir cid bs node-sync-cache-io)))
+
+(def save-cache-index!
+  "BIP-025 §2.2 (Axiom A2): Atomically persists `<state-dir>/cache/index.fressian` (`0600`)
+   via `ln-shared/save-cache-index-sync!`."
+  (fn [state-dir cache-index]
+    (ln-shared/save-cache-index-sync! state-dir cache-index node-sync-cache-io)))
 
 (defn write-cache-blob-async!
   "BIP-025 §2.1 (F1/F4): Non-blocking async atomic write of raw blob bytes to
@@ -1791,18 +1780,11 @@
                     false))))
     (js/Promise.resolve false)))
 
-(defn delete-cache-blob!
-  "BIP-025 §2.3 (F1): Synchronous unlink helper (non-hot-path / deterministic tests)."
-  [state-dir cid]
-  (when-let [[shard norm-cid] (cache/cid-shard-relpath cid)]
-    (let [dest (.join node-path (str state-dir) "cache" "blobs" shard norm-cid)]
-      (try
-        (when (.existsSync node-fs dest)
-          (.unlinkSync node-fs dest)
-          true)
-        (catch :default _
-          (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-unlink-failed] (fnil inc 0))
-          false)))))
+(def delete-cache-blob!
+  "BIP-025 §2.3 (F1): Synchronous unlink helper via `ln-shared/delete-cache-blob-sync!`."
+  (fn [state-dir cid]
+    (when-let [r (ln-shared/delete-cache-blob-sync! state-dir cid node-sync-cache-io)]
+      (if (:ok? r) (when (:deleted? r) true) false))))
 
 (defn- apply-cache-effects*
   [state-file state cache-effects opts {:keys [put-blob! delete-blob! save-index! collect-promise!]}]
@@ -1954,29 +1936,27 @@
               :reason :cache-miss
               :state (update-in state [:diagnostics :cache-miss] (fnil inc 0))})))))))
 
-(defn maybe-hydrate-state-for-read!
-  "BIP-025 F7 + BIP-035: Production read-through hydration wrapper for `storage-get` / `artifact-get`.
-   If target/ancestor CIDs are absent from hot `:blobs`/`:storage-blobs`/`:artifact-blobs`, hydrates
-   each missing CID from `<state-dir>/cache/blobs/<2>/<cid>`, updates GDSF hit counts,
-   and ephemerally injects them into the returned transient state map (leaving `state-atom` pruned)."
-  ([state-file state eff-verb cmd-map] (maybe-hydrate-state-for-read! state-file state eff-verb cmd-map nil))
-  ([state-file state eff-verb cmd-map opts]
-   (let [needed-cids (if state-file (cache/resolve-read-chain-cids state eff-verb cmd-map) [])]
-     (if (seq needed-cids)
-       (reduce (fn [cur-st target-cid]
-                 (let [hyd (hydrate-cache-blob! state-file cur-st target-cid opts)]
-                   (if (:hit? hyd)
-                     (do
-                       (when-let [sa (:state-atom opts)]
-                         (swap! sa update-in [:diagnostics :cache-hydrate] (fnil inc 0)))
-                       (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
-                     (do
-                       (when-let [sa (:state-atom opts)]
-                         (swap! sa update-in [:diagnostics :cache-miss] (fnil inc 0)))
-                       (:state hyd)))))
-               state
-               needed-cids)
-       state))))
+(def maybe-hydrate-state-for-read!
+  "BIP-025 F7 + BIP-035: Production read-through hydration wrapper for `storage-get` / `artifact-get`."
+  (fn
+    ([state-file state eff-verb cmd-map] (maybe-hydrate-state-for-read! state-file state eff-verb cmd-map nil))
+    ([state-file state eff-verb cmd-map opts]
+     (let [needed-cids (if state-file (cache/resolve-read-chain-cids state eff-verb cmd-map) [])]
+       (if (seq needed-cids)
+         (reduce (fn [cur-st target-cid]
+                   (let [hyd (hydrate-cache-blob! state-file cur-st target-cid opts)]
+                     (if (:hit? hyd)
+                       (do
+                         (when-let [sa (:state-atom opts)]
+                           (swap! sa update-in [:diagnostics :cache-hydrate] (fnil inc 0)))
+                         (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
+                       (do
+                         (when-let [sa (:state-atom opts)]
+                           (swap! sa update-in [:diagnostics :cache-miss] (fnil inc 0)))
+                         (:state hyd)))))
+                 state
+                 needed-cids)
+         state)))))
 
 (defn node-http-rpc-sender!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Node.js HTTP sender for signed binary Fressian
@@ -2784,45 +2764,25 @@
        (doseq [d (:effects res)] (swap! last-load-diagnostics-atom conj d))
        res))))
 
-(defn load-light-state!
-  "Loads persisted light-node state from `state.fressian`, returning nil if absent or corrupt.
-   Guards `(map? decoded)` so corrupt bytes never crash downstream state reducers, emitting
-   a counted `:local-state-corrupt-fallback` diagnostic. Automatically migrates legacy inline
-   blobs into `<state-dir>/cache/blobs/<2>/<cid>` + `cache/index.fressian` (BIP-025 §2.4).
-   On migration failure (BIP-025 F2), preserves `(:state mig-res)` intact with
-   `:migration-deferred? true` so the next save does NOT strip/clobber legacy blobs."
-  ([state-file] (load-light-state! state-file nil))
-  ([state-file opts]
-   (when (and (some? state-file)
-              (not (str/blank? (str state-file)))
-              (.existsSync node-fs (str state-file)))
-     (let [buf (.readFileSync node-fs (str state-file))
-           u8 (crypto/compact-u8 buf)]
-       (when (pos? (.-byteLength u8))
-         (swap! light-runtime-telemetry-atom assoc :state-bytes (.-byteLength u8))
-         (let [decoded (try
-                         (hub-pers/decode-light-state u8)
-                         (catch :default e
-                           {:__corrupt_error__ (or (.-message e) (str e))}))]
-           (if (or (not (map? decoded)) (contains? decoded :__corrupt_error__))
-             (let [diag {:effect :diagnose
-                         :reason :local-state-corrupt-fallback
-                         :state-file (str state-file)
-                         :detail (if (map? decoded) (:__corrupt_error__ decoded) "non-map-fressian-root")}]
-               (swap! last-load-diagnostics-atom conj diag)
-               nil)
-             (do
-               (when (hub-pers/legacy-v0238-state? decoded)
-                 (let [bak-path (str state-file ".v0238.bak")]
-                   (when-not (.existsSync node-fs bak-path)
-                     (try (node-shell/atomic-write-file! bak-path buf 0600) (catch :default _ nil)))))
-               (let [migrated-v0238 (hub-pers/migrate-light-state decoded)
-                     mig-res (migrate-legacy-state-file! (str state-file) migrated-v0238 opts)]
-                 (if (:ok? mig-res)
-                   (dissoc (:state mig-res) :migration-deferred?)
-                   (-> (:state mig-res)
-                       (assoc :migration-deferred? true)
-                       (update-in [:diagnostics :migration-insufficient-disk-space] (fnil inc 0)))))))))))))
+(def load-light-state!
+  "Loads persisted light-node state from `state.fressian` via `ln-shared/decode-and-migrate-light-state!`."
+  (fn
+    ([state-file] (load-light-state! state-file nil))
+    ([state-file opts]
+     (when (and (some? state-file)
+                (not (str/blank? (str state-file)))
+                (.existsSync node-fs (str state-file)))
+       (let [buf (.readFileSync node-fs (str state-file))
+             u8 (crypto/compact-u8 buf)]
+         (when (pos? (.-byteLength u8))
+           (swap! light-runtime-telemetry-atom assoc :state-bytes (.-byteLength u8))
+           (ln-shared/decode-and-migrate-light-state!
+            state-file u8 opts
+            {:on-corrupt! #(swap! last-load-diagnostics-atom conj %)
+             :backup-v0238! (fn [bak-path _]
+                              (when-not (.existsSync node-fs bak-path)
+                                (try (node-shell/atomic-write-file! bak-path buf 0600) (catch :default _ nil))))
+             :migrate-legacy! migrate-legacy-state-file!})))))))
 
 (defn- resolve-node-keystore-passphrase!
   [{:keys [passphrase passphrase-file keystore-passphrase-file]}]
@@ -2861,223 +2821,225 @@
       (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8"))
                             (:passphrase ks-opts)))))
 
-(defn load-or-create-light-identity!
+(def load-or-create-light-identity!
   "Loads or creates persistent light-node identity in `<state-dir>/identity/` with `0600` permissions,
    supporting Row 11 Phase 1 encrypted `keystore.enc.edn` and seamless read-migration from legacy
    `node-identity.edn`, fully interchangeable with JVM `bitecho.shell.identity`."
-  ([state-dir]
-   (load-or-create-light-identity! state-dir {}))
-  ([state-dir opts]
-   (let [identity-dir (.join node-path (str state-dir) "identity")
-         _ (.mkdirSync node-fs identity-dir #js {:recursive true})
-         enc-file (.join node-path identity-dir "keystore.enc.edn")
-         identity-file (.join node-path identity-dir "node-identity.edn")
-         {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! opts)
-         kdf-iters (long (or (:kdf-iterations opts) kp/min-kdf-iterations))]
-     (cond
+  (fn
+    ([state-dir]
+     (load-or-create-light-identity! state-dir {}))
+    ([state-dir opts]
+     (let [identity-dir (.join node-path (str state-dir) "identity")
+           _ (.mkdirSync node-fs identity-dir #js {:recursive true})
+           enc-file (.join node-path identity-dir "keystore.enc.edn")
+           identity-file (.join node-path identity-dir "node-identity.edn")
+           norm-opts (ln-shared/normalize-keystore-opts opts)
+           {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! norm-opts)
+           kdf-iters (long (or (:kdf-iterations norm-opts) kp/min-kdf-iterations))]
+       (cond
        ;; Case 1: Encrypted keystore exists -> fail-closed unlock via shared identity-shared
-       (.existsSync node-fs enc-file)
-       (let [ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8")) (catch :default _ nil))
-             res (id-shared/unlock-encrypted-keystore-map ks-map passphrase)]
-         (when-not (:ok? res)
-           (throw (ex-info (str "Keystore unlock failed: " (name (or (:detail res) (:error res) :invalid-passphrase-or-corrupt)))
-                           {:error (or (:error res) :keystore-unlock-failed)
-                            :detail (:detail res)
-                            :diagnostics (into (vec diagnostics) (:diagnostics res))})))
-         (let [meta-m (:metadata res)
-               gen-cert (when-not (and (string? (:cert-pem meta-m)) (string? (:key-pem meta-m)))
-                          (dtls/generate-cert))
-               cert-pem (or (:cert-pem meta-m) (:cert-pem gen-cert))
-               key-pem (or (:key-pem meta-m) (:key-pem gen-cert))
-               fp (normalize-fingerprint (or (:fingerprint meta-m) (:fingerprint gen-cert)))
-               ice-creds (or (id-shared/resolve-persisted-ice-creds meta-m)
-                             (generate-random-ice-creds :light-node fp))
-               mldsa-res (:mldsa65-res res)
-               kem-res (:kem-res res)]
-           (cond-> {:node-id :light-node
-                    :key-provider (:key-provider res)
-                    :keystore-security-tier :encrypted-keystore-0600
-                    :raw-pubkey-hex (:raw-pubkey-hex res)
-                    :pubkey-hex (:pubkey-hex res)
-                    :privkey-hex (:privkey-hex res)
-                    :privkey-bytes (:privkey-bytes res)
-                    :keypair (:keypair res)
-                    :fingerprint fp
-                    :ice-creds ice-creds
-                    :cert-data {:cert cert-pem
-                                :key key-pem
-                                :fingerprint fp}
-                    :live-mldsa65-atom (make-io-cell (when (:present? mldsa-res)
-                                                       {:principal-id (:principal-id mldsa-res)
-                                                        :sig-alg (:sig-alg mldsa-res)
-                                                        :mldsa65-pk-hex (:pk-hex mldsa-res)
-                                                        :mldsa65-privkey-bytes (:private-key mldsa-res)}))
-                    :live-kem-keys-atom (make-io-cell (when (:present? kem-res)
-                                                        {:kem-keys (:kem-keys kem-res)
-                                                         :kem-member-keys (:member-keys kem-res)}))
-                    :diagnostics (vec diagnostics)}
-             (:present? mldsa-res)
-             (assoc :principal-id (:principal-id mldsa-res)
-                    :sig-alg (:sig-alg mldsa-res)
-                    :mldsa65-pk-hex (:pk-hex mldsa-res)
-                    :mldsa65-privkey-bytes (:private-key mldsa-res))
+         (.existsSync node-fs enc-file)
+         (let [ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8")) (catch :default _ nil))
+               res (id-shared/unlock-encrypted-keystore-map ks-map passphrase)]
+           (when-not (:ok? res)
+             (throw (ex-info (str "Keystore unlock failed: " (name (or (:detail res) (:error res) :invalid-passphrase-or-corrupt)))
+                             {:error (or (:error res) :keystore-unlock-failed)
+                              :detail (:detail res)
+                              :diagnostics (into (vec diagnostics) (:diagnostics res))})))
+           (let [meta-m (:metadata res)
+                 gen-cert (when-not (and (string? (:cert-pem meta-m)) (string? (:key-pem meta-m)))
+                            (dtls/generate-cert))
+                 cert-pem (or (:cert-pem meta-m) (:cert-pem gen-cert))
+                 key-pem (or (:key-pem meta-m) (:key-pem gen-cert))
+                 fp (normalize-fingerprint (or (:fingerprint meta-m) (:fingerprint gen-cert)))
+                 ice-creds (or (id-shared/resolve-persisted-ice-creds meta-m)
+                               (generate-random-ice-creds :light-node fp))
+                 mldsa-res (:mldsa65-res res)
+                 kem-res (:kem-res res)]
+             (cond-> {:node-id :light-node
+                      :key-provider (:key-provider res)
+                      :keystore-security-tier :encrypted-keystore-0600
+                      :raw-pubkey-hex (:raw-pubkey-hex res)
+                      :pubkey-hex (:pubkey-hex res)
+                      :privkey-hex (:privkey-hex res)
+                      :privkey-bytes (:privkey-bytes res)
+                      :keypair (:keypair res)
+                      :fingerprint fp
+                      :ice-creds ice-creds
+                      :cert-data {:cert cert-pem
+                                  :key key-pem
+                                  :fingerprint fp}
+                      :live-mldsa65-atom (make-io-cell (when (:present? mldsa-res)
+                                                         {:principal-id (:principal-id mldsa-res)
+                                                          :sig-alg (:sig-alg mldsa-res)
+                                                          :mldsa65-pk-hex (:pk-hex mldsa-res)
+                                                          :mldsa65-privkey-bytes (:private-key mldsa-res)}))
+                      :live-kem-keys-atom (make-io-cell (when (:present? kem-res)
+                                                          {:kem-keys (:kem-keys kem-res)
+                                                           :kem-member-keys (:member-keys kem-res)}))
+                      :diagnostics (vec diagnostics)}
+               (:present? mldsa-res)
+               (assoc :principal-id (:principal-id mldsa-res)
+                      :sig-alg (:sig-alg mldsa-res)
+                      :mldsa65-pk-hex (:pk-hex mldsa-res)
+                      :mldsa65-privkey-bytes (:private-key mldsa-res))
 
-             (:present? kem-res)
-             (assoc :kem-keys (:kem-keys kem-res)
-                    :kem-member-keys (:member-keys kem-res))
+               (:present? kem-res)
+               (assoc :kem-keys (:kem-keys kem-res)
+                      :kem-member-keys (:member-keys kem-res))
 
-             (seq (:archival-keyboxes res))
-             (assoc :archival-keyboxes (:archival-keyboxes res)))))
+               (seq (:archival-keyboxes res))
+               (assoc :archival-keyboxes (:archival-keyboxes res)))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
-       (.existsSync node-fs identity-file)
-       (let [edn-data (edn/read-string (.readFileSync node-fs identity-file "utf8"))]
-         (when-not (and (map? edn-data)
-                        (:pubkey-hex edn-data)
-                        (:privkey-hex edn-data)
-                        (:cert-pem edn-data)
-                        (:key-pem edn-data)
-                        (:fingerprint edn-data)
-                        (:ice-creds edn-data))
-           (throw (ex-info "Corrupt node-identity.edn file: missing required fields"
-                           {:file identity-file})))
-         (let [pub-bytes (basalt/hex->bytes (:pubkey-hex edn-data))
-               priv-bytes (basalt/hex->bytes (:privkey-hex edn-data))
-               seed (kp/extract-ed25519-seed priv-bytes)
-               fp (normalize-fingerprint (:fingerprint edn-data))
-               base {:node-id :light-node
-                     :pubkey-hex (:pubkey-hex edn-data)
-                     :privkey-hex (:privkey-hex edn-data)
-                     :privkey-bytes priv-bytes
-                     :keypair {:public pub-bytes :private priv-bytes}
-                     :fingerprint fp
-                     :ice-creds (:ice-creds edn-data)
-                     :cert-data {:cert (:cert-pem edn-data)
-                                 :key (:key-pem edn-data)
-                                 :fingerprint fp}}]
-           (if-not (str/blank? (str passphrase))
-             (let [verify-open (write-sealed-keystore! enc-file
-                                                       {:pubkey (:pubkey-hex edn-data)
-                                                        :seed-bytes seed
-                                                        :passphrase passphrase
-                                                        :iterations kdf-iters
-                                                        :created-ms (.now js/Date)
-                                                        :metadata {:cert-pem (:cert-pem edn-data)
-                                                                   :key-pem (:key-pem edn-data)
-                                                                   :fingerprint fp
-                                                                   :ice-creds (:ice-creds edn-data)}}
-                                                       true)]
-               (when-not (:ok? verify-open)
-                 (throw (ex-info "Keystore migration verification failed"
-                                 {:error :keystore-unlock-failed})))
-               (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
+         (.existsSync node-fs identity-file)
+         (let [edn-data (edn/read-string (.readFileSync node-fs identity-file "utf8"))]
+           (when-not (and (map? edn-data)
+                          (:pubkey-hex edn-data)
+                          (:privkey-hex edn-data)
+                          (:cert-pem edn-data)
+                          (:key-pem edn-data)
+                          (:fingerprint edn-data)
+                          (:ice-creds edn-data))
+             (throw (ex-info "Corrupt node-identity.edn file: missing required fields"
+                             {:file identity-file})))
+           (let [pub-bytes (basalt/hex->bytes (:pubkey-hex edn-data))
+                 priv-bytes (basalt/hex->bytes (:privkey-hex edn-data))
+                 seed (kp/extract-ed25519-seed priv-bytes)
+                 fp (normalize-fingerprint (:fingerprint edn-data))
+                 base {:node-id :light-node
+                       :pubkey-hex (:pubkey-hex edn-data)
+                       :privkey-hex (:privkey-hex edn-data)
+                       :privkey-bytes priv-bytes
+                       :keypair {:public pub-bytes :private priv-bytes}
+                       :fingerprint fp
+                       :ice-creds (:ice-creds edn-data)
+                       :cert-data {:cert (:cert-pem edn-data)
+                                   :key (:key-pem edn-data)
+                                   :fingerprint fp}}]
+             (if-not (str/blank? (str passphrase))
+               (let [verify-open (write-sealed-keystore! enc-file
+                                                         {:pubkey (:pubkey-hex edn-data)
+                                                          :seed-bytes seed
+                                                          :passphrase passphrase
+                                                          :iterations kdf-iters
+                                                          :created-ms (.now js/Date)
+                                                          :metadata {:cert-pem (:cert-pem edn-data)
+                                                                     :key-pem (:key-pem edn-data)
+                                                                     :fingerprint fp
+                                                                     :ice-creds (:ice-creds edn-data)}}
+                                                         true)]
+                 (when-not (:ok? verify-open)
+                   (throw (ex-info "Keystore migration verification failed"
+                                   {:error :keystore-unlock-failed})))
+                 (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
+                   (assoc base
+                          :key-provider provider
+                          :keystore-security-tier :encrypted-keystore-0600
+                          :raw-pubkey-hex (kp/public-key provider)
+                          :live-mldsa65-atom (make-io-cell nil)
+                          :live-kem-keys-atom (make-io-cell nil)
+                          :diagnostics (conj (vec diagnostics)
+                                             {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file}))))
+               (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
                  (assoc base
                         :key-provider provider
-                        :keystore-security-tier :encrypted-keystore-0600
+                        :keystore-security-tier :legacy-file-0600
                         :raw-pubkey-hex (kp/public-key provider)
                         :live-mldsa65-atom (make-io-cell nil)
                         :live-kem-keys-atom (make-io-cell nil)
                         :diagnostics (conj (vec diagnostics)
-                                           {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file}))))
-             (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
-               (assoc base
-                      :key-provider provider
-                      :keystore-security-tier :legacy-file-0600
-                      :raw-pubkey-hex (kp/public-key provider)
-                      :live-mldsa65-atom (make-io-cell nil)
-                      :live-kem-keys-atom (make-io-cell nil)
-                      :diagnostics (conj (vec diagnostics)
-                                         {:effect :diagnose
-                                          :reason :legacy-plaintext-keystore-in-use
-                                          :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to migrate to keystore.enc.edn (0600)."}))))))
+                                           {:effect :diagnose
+                                            :reason :legacy-plaintext-keystore-in-use
+                                            :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to migrate to keystore.enc.edn (0600)."}))))))
 
        ;; Case 3: Fresh state-dir
-       :else
-       (let [cert-data (dtls/generate-cert)
-             fp (normalize-fingerprint (:fingerprint cert-data))
-             cert-pem (:cert-pem cert-data)
-             key-pem (:key-pem cert-data)
-             ice-creds (generate-random-ice-creds :light-node fp)
-             kp-map (crypto/generate-keypair)
-             seed (kp/extract-ed25519-seed (:private kp-map))
-             pub-hex (basalt/bytes->hex (:public kp-map))
-             priv-hex (basalt/bytes->hex (:private kp-map))]
-         (if-not (str/blank? (str passphrase))
-           (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)
-                 fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
-             (when-not (:ok? fresh-pqc)
-               (throw (ex-info "ML-DSA-65 key generation failed during fresh encrypted keystore birth"
-                               {:error (or (:error fresh-pqc) :mldsa65-keygen-failed)
-                                :diagnostics (conj (vec diagnostics)
-                                                   (or (:diagnose fresh-pqc)
-                                                       {:effect :diagnose :reason :mldsa65-keygen-failed}))})))
-             (let [meta-m (cond-> (merge {:cert-pem cert-pem
-                                          :key-pem key-pem
-                                          :fingerprint fp
-                                          :ice-creds ice-creds}
-                                         (:metadata-patch fresh-pqc))
-                            (:ok? fresh-kem) (merge (:metadata-patch fresh-kem)))
-                   _ (write-sealed-keystore! enc-file
-                                             {:pubkey pub-hex
-                                              :seed-bytes seed
-                                              :passphrase passphrase
-                                              :iterations kdf-iters
-                                              :created-ms (.now js/Date)
-                                              :metadata meta-m}
-                                             false)
-                   provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-                   pqc-live {:principal-id (:principal-id fresh-pqc)
-                             :sig-alg (:sig-alg fresh-pqc)
-                             :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                             :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
-               (cond-> {:node-id :light-node
-                        :key-provider provider
-                        :keystore-security-tier :encrypted-keystore-0600
-                        :raw-pubkey-hex (kp/public-key provider)
-                        :pubkey-hex pub-hex
-                        :privkey-hex priv-hex
-                        :privkey-bytes (:private kp-map)
-                        :keypair kp-map
-                        :fingerprint fp
-                        :ice-creds ice-creds
-                        :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-                        :principal-id (:principal-id fresh-pqc)
-                        :sig-alg (:sig-alg fresh-pqc)
-                        :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                        :mldsa65-privkey-bytes (:private-key fresh-pqc)
-                        :live-mldsa65-atom (make-io-cell pqc-live)
-                        :live-kem-keys-atom (make-io-cell (when (:ok? fresh-kem)
-                                                            {:kem-keys (:kem-keys fresh-kem)
-                                                             :kem-member-keys (:member-keys fresh-kem)}))
-                        :diagnostics (vec diagnostics)}
-                 (:ok? fresh-kem)
-                 (assoc :kem-keys (:kem-keys fresh-kem)
-                        :kem-member-keys (:member-keys fresh-kem)))))
-           (let [data-to-save {:pubkey-hex pub-hex
-                               :privkey-hex priv-hex
-                               :cert-pem cert-pem
-                               :key-pem key-pem
-                               :fingerprint fp
-                               :ice-creds ice-creds}
-                 _ (node-shell/atomic-write-file! (str identity-file) (pr-str data-to-save) 0600)
-                 provider (kp/make-memory-key-provider seed :legacy-file-0600)]
-             {:node-id :light-node
-              :key-provider provider
-              :keystore-security-tier :legacy-file-0600
-              :raw-pubkey-hex (kp/public-key provider)
-              :pubkey-hex pub-hex
-              :privkey-hex priv-hex
-              :privkey-bytes (:private kp-map)
-              :keypair kp-map
-              :fingerprint fp
-              :ice-creds ice-creds
-              :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-              :live-mldsa65-atom (make-io-cell nil)
-              :live-kem-keys-atom (make-io-cell nil)
-              :diagnostics (conj (vec diagnostics)
-                                 {:effect :diagnose
-                                  :reason :legacy-plaintext-keystore-in-use
-                                  :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to use encrypted keystore.enc.edn (0600)."})})))))))
+         :else
+         (let [cert-data (dtls/generate-cert)
+               fp (normalize-fingerprint (:fingerprint cert-data))
+               cert-pem (:cert-pem cert-data)
+               key-pem (:key-pem cert-data)
+               ice-creds (generate-random-ice-creds :light-node fp)
+               kp-map (crypto/generate-keypair)
+               seed (kp/extract-ed25519-seed (:private kp-map))
+               pub-hex (basalt/bytes->hex (:public kp-map))
+               priv-hex (basalt/bytes->hex (:private kp-map))]
+           (if-not (str/blank? (str passphrase))
+             (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)
+                   fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
+               (when-not (:ok? fresh-pqc)
+                 (throw (ex-info "ML-DSA-65 key generation failed during fresh encrypted keystore birth"
+                                 {:error (or (:error fresh-pqc) :mldsa65-keygen-failed)
+                                  :diagnostics (conj (vec diagnostics)
+                                                     (or (:diagnose fresh-pqc)
+                                                         {:effect :diagnose :reason :mldsa65-keygen-failed}))})))
+               (let [meta-m (cond-> (merge {:cert-pem cert-pem
+                                            :key-pem key-pem
+                                            :fingerprint fp
+                                            :ice-creds ice-creds}
+                                           (:metadata-patch fresh-pqc))
+                              (:ok? fresh-kem) (merge (:metadata-patch fresh-kem)))
+                     _ (write-sealed-keystore! enc-file
+                                               {:pubkey pub-hex
+                                                :seed-bytes seed
+                                                :passphrase passphrase
+                                                :iterations kdf-iters
+                                                :created-ms (.now js/Date)
+                                                :metadata meta-m}
+                                               false)
+                     provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+                     pqc-live {:principal-id (:principal-id fresh-pqc)
+                               :sig-alg (:sig-alg fresh-pqc)
+                               :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                               :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
+                 (cond-> {:node-id :light-node
+                          :key-provider provider
+                          :keystore-security-tier :encrypted-keystore-0600
+                          :raw-pubkey-hex (kp/public-key provider)
+                          :pubkey-hex pub-hex
+                          :privkey-hex priv-hex
+                          :privkey-bytes (:private kp-map)
+                          :keypair kp-map
+                          :fingerprint fp
+                          :ice-creds ice-creds
+                          :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
+                          :principal-id (:principal-id fresh-pqc)
+                          :sig-alg (:sig-alg fresh-pqc)
+                          :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                          :mldsa65-privkey-bytes (:private-key fresh-pqc)
+                          :live-mldsa65-atom (make-io-cell pqc-live)
+                          :live-kem-keys-atom (make-io-cell (when (:ok? fresh-kem)
+                                                              {:kem-keys (:kem-keys fresh-kem)
+                                                               :kem-member-keys (:member-keys fresh-kem)}))
+                          :diagnostics (vec diagnostics)}
+                   (:ok? fresh-kem)
+                   (assoc :kem-keys (:kem-keys fresh-kem)
+                          :kem-member-keys (:member-keys fresh-kem)))))
+             (let [data-to-save {:pubkey-hex pub-hex
+                                 :privkey-hex priv-hex
+                                 :cert-pem cert-pem
+                                 :key-pem key-pem
+                                 :fingerprint fp
+                                 :ice-creds ice-creds}
+                   _ (node-shell/atomic-write-file! (str identity-file) (pr-str data-to-save) 0600)
+                   provider (kp/make-memory-key-provider seed :legacy-file-0600)]
+               {:node-id :light-node
+                :key-provider provider
+                :keystore-security-tier :legacy-file-0600
+                :raw-pubkey-hex (kp/public-key provider)
+                :pubkey-hex pub-hex
+                :privkey-hex priv-hex
+                :privkey-bytes (:private kp-map)
+                :keypair kp-map
+                :fingerprint fp
+                :ice-creds ice-creds
+                :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
+                :live-mldsa65-atom (make-io-cell nil)
+                :live-kem-keys-atom (make-io-cell nil)
+                :diagnostics (conj (vec diagnostics)
+                                   {:effect :diagnose
+                                    :reason :legacy-plaintext-keystore-in-use
+                                    :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to use encrypted keystore.enc.edn (0600)."})}))))))))
 
 (declare pack-node-encrypted-backup restore-node-encrypted-backup)
 
@@ -4298,35 +4260,24 @@
           (.write (.-stderr js/process)
                   (str "WARN: append-event-jsonl! failed for " events-out-path ": " err "\n"))))))))
 
-(defn read-new-cmd-file-lines!
+(def read-new-cmd-file-lines!
   "Reads newly appended complete UTF-8 lines or balanced JSON objects from `cmd-file-path` starting at byte `offset`."
-  [cmd-file-path offset]
-  (let [p (str cmd-file-path)]
-    (if-not (.existsSync node-fs p)
-      {:lines [] :next-offset offset}
-      (let [stat (.statSync node-fs p)
-            len (.-size stat)
-            safe-off (if (< len offset) 0 offset)]
-        (if (<= len safe-off)
-          {:lines [] :next-offset safe-off}
-          (let [rem (- len safe-off)
-                buf (js/Buffer.alloc rem)
-                fd (.openSync node-fs p "r")]
-            (try
-              (let [read-n (.readSync node-fs fd buf 0 rem safe-off)]
-                (if (<= read-n 0)
-                  {:lines [] :next-offset safe-off}
-                  (let [last-nl (loop [idx (dec read-n)]
-                                  (cond
-                                    (neg? idx) -1
-                                    (= (.readUInt8 buf idx) 10) idx
-                                    :else (recur (dec idx))))]
-                    (ln-shared/parse-cmd-file-chunk
-                     safe-off read-n last-nl
-                     #(.toString buf "utf8" %1 %2)
-                     #(.-length (js/Buffer.from % "utf8"))))))
-              (finally
-                (try (.closeSync node-fs fd) (catch :default _ nil))))))))))
+  (fn [cmd-file-path offset]
+    (ln-shared/read-new-cmd-file-lines!
+     cmd-file-path offset
+     {:exists? #(.existsSync node-fs %)
+      :file-size #(.-size (.statSync node-fs %))
+      :parse-chunk ln-shared/parse-cmd-file-chunk
+      :read-chunk! (fn [p safe-off rem]
+                     (let [buf (js/Buffer.alloc rem)
+                           fd (.openSync node-fs p "r")]
+                       (try
+                         {:read-n (.readSync node-fs fd buf 0 rem safe-off)
+                          :byte-at #(.readUInt8 buf %)
+                          :slice-utf8 #(.toString buf "utf8" %1 %2)
+                          :utf8-len #(.-length (js/Buffer.from % "utf8"))}
+                         (finally
+                           (try (.closeSync node-fs fd) (catch :default _ nil))))))})))
 
 (defn read-new-cmd-file-lines-with-ino!
   "BIP-025 §5.2 (V1): Inode-aware reader across atomic `<path> -> <path>.1` rotations.
@@ -4407,159 +4358,126 @@
 
 (def ^:private admit-bounded-peer-entry! ln-shared/admit-bounded-peer-entry!)
 
-(defn dial-p2p-peer!
+(def dial-p2p-peer!
   "Dials a remote P2P candidate peer via WebRTC DataChannel (TCP/UDP/mDNS) or HTTPS relay leg,
    delegating shared orchestration to `bitecho.shell.light-node-shared/dial-p2p-peer!`."
-  [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info & [state-file]]
-  (ln-shared/dial-p2p-peer!
-   state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info state-file
-   {:resolve-proxy-url #(resolve-proxy-url nil)
-    :plan-dial-targets (fn [pk cands]
-                         (let [ca (:conn-atom dial-info)
-                               relays (or (:relay-urls dial-info) (:relay-urls @state-atom))
-                               _ (when (and ca (nil? (get-in @ca [:disco :hwm pk])) (seq relays))
-                                   (fetch-and-discover-peer-transports! ca relays pk nil))
-                               disco-st (or (:disco dial-info)
-                                            (when ca (:disco @ca))
-                                            (:disco @state-atom))
-                               plan (disco/plan-dial-targets disco-st pk :node cands)]
-                           (when (seq (:effects plan))
-                             (ln-shared/execute-conn-effects! (:effects plan) {:close-node! api/close!}))
-                           plan))
-    :save-state-async! save-light-state-async!
-    :after-mdns-delay! (fn [queried? f]
-                         (if queried? (js/setTimeout f 50) (f)))
-    :dial-https-leg!
-    (fn [cand {:keys [peer-pk sid]} on-result]
-      (let [host (:host cand)
-            initial-url (light-rt/normalize-p2p-https-relay-url cand)
-            local-pub (or (:pubkey @state-atom) "")
-            assigned-gen (make-io-cell nil)
-            on-close-fired? (make-io-cell false)
-            poll-timer (make-io-cell nil)
-            probe-ok? (fn [r]
-                        (and (map? r)
-                             (or (true? (get r "ok")) (true? (:ok r))
-                                 (vector? (get r "messages")) (vector? (:messages r)))))
-            on-close-fn (fn [ev]
-                          (when-let [t @poll-timer] (js/clearTimeout t) (reset! poll-timer nil))
-                          ((ln-shared/make-p2p-on-close-fn
-                            state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                            assigned-gen on-close-fired? state-file save-light-state-async!)
-                           ev))
-            start-https!
-            (fn [active-url]
-              (let [peer-send! (fn [env]
-                                 (if @on-close-fired?
-                                   false
-                                   (try
-                                     (submit-relay-envelope! active-url env (fn [_] nil) {:timeout-ms 5000})
-                                     true
-                                     (catch :default _ false))))
-                    peer-close! #(try (on-close-fn {:type :on-close}) (catch :default _ nil))
-                    my-gen (ln-shared/register-p2p-peer-and-bind!
-                            state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                            peer-send! peer-close! {:transport "https" :relay-url active-url}
-                            assigned-gen build-p2p-link-bind-envelope state-file save-light-state-async!)
-                    since-mseq (make-io-cell 0)
-                    since-bseq (make-io-cell 0)
-                    poll-loop!
-                    (fn poll-loop! []
-                      (when (and (not @on-close-fired?)
-                                 p2p-peers-atom
-                                 (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
-                        (poll-relay-envelopes!
-                         active-url local-pub privkey-bytes
-                         (cond-> {:since-seq @since-mseq :since-broadcast-seq @since-bseq :timeout-ms 1500 :state-atom state-atom}
-                           (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom)))
-                         (fn [poll-res]
-                           (when (and (not @on-close-fired?)
-                                      p2p-peers-atom
-                                      (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
-                             (let [msgs (or (get poll-res "messages") (get poll-res :messages) [])
-                                   bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])]
-                               (reset! since-mseq (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") @since-mseq)))
-                               (reset! since-bseq (long (or (get poll-res "last_broadcast_seq") (get poll-res :last_broadcast_seq) @since-bseq)))
-                               (doseq [item (concat msgs bcasts)]
-                                 (let [env-raw (or (get item "envelope_hex") (get item "envelope") (get item :envelope_hex) (get item :envelope))
-                                       wire-bytes (when env-raw (try (fressian/hex->bytes (str env-raw)) (catch :default _ nil)))]
-                                   (when wire-bytes
-                                     (ln-shared/ingest-p2p-wire-payload!
-                                      state-atom wire-bytes privkey-bytes (str "relay:" active-url)
-                                      emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom)
-                                     (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil)))))))
-                             (reset! poll-timer (js/setTimeout poll-loop! 250)))))))]
-                (reset! poll-timer (js/setTimeout poll-loop! 100))
-                (on-result true)))]
-        (poll-relay-envelopes!
-         initial-url local-pub privkey-bytes
-         (cond-> {:since-seq 0 :timeout-ms 0 :state-atom state-atom}
-           (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom)))
-         (fn [probe-res]
-           (if (probe-ok? probe-res)
-             (start-https! initial-url)
-             (let [loopback-fb (relay/normalize-relay-base-url "http://127.0.0.1:18080/relay/v1")]
-               (if (and (not= initial-url loopback-fb)
-                        (not (contains? #{"127.0.0.1" "localhost" "::1"} (str/lower-case (str host)))))
+  (fn [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info & [state-file]]
+    (ln-shared/dial-p2p-peer!
+     state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info state-file
+     {:resolve-proxy-url #(resolve-proxy-url nil)
+      :plan-dial-targets (fn [pk cands]
+                           (let [ca (:conn-atom dial-info)
+                                 relays (or (:relay-urls dial-info) (:relay-urls @state-atom))]
+                             (when (and ca (nil? (get-in @ca [:disco :hwm pk])) (seq relays))
+                               (fetch-and-discover-peer-transports! ca relays pk nil))
+                             (ln-shared/plan-p2p-dial-targets!
+                              (or (:disco dial-info) (when ca (:disco @ca)) (:disco @state-atom))
+                              pk :node cands api/close!)))
+      :save-state-async! save-light-state-async!
+      :after-mdns-delay! (fn [queried? f] (if queried? (js/setTimeout f 50) (f)))
+      :dial-https-leg!
+      (fn [cand {:keys [peer-pk sid]} on-result]
+        (let [initial-url (light-rt/normalize-p2p-https-relay-url cand)
+              local-pub (or (:pubkey @state-atom) "")
+              assigned-gen (make-io-cell nil)
+              on-close-fired? (make-io-cell false)
+              poll-timer (make-io-cell nil)
+              on-close-fn (fn [ev]
+                            (when-let [t @poll-timer] (js/clearTimeout t) (reset! poll-timer nil))
+                            ((ln-shared/make-p2p-on-close-fn
+                              state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
+                              assigned-gen on-close-fired? state-file save-light-state-async!)
+                             ev))
+              poll-opts (fn [base]
+                          (cond-> (assoc base :state-atom state-atom)
+                            (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom))))
+              start-https!
+              (fn [active-url]
+                (let [peer-send! (fn [env]
+                                   (if @on-close-fired?
+                                     false
+                                     (try (submit-relay-envelope! active-url env (fn [_] nil) {:timeout-ms 5000}) true
+                                          (catch :default _ false))))
+                      peer-close! #(try (on-close-fn {:type :on-close}) (catch :default _ nil))
+                      my-gen (ln-shared/register-p2p-peer-and-bind!
+                              state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
+                              peer-send! peer-close! {:transport "https" :relay-url active-url}
+                              assigned-gen build-p2p-link-bind-envelope state-file save-light-state-async!)
+                      since-mseq (make-io-cell 0)
+                      since-bseq (make-io-cell 0)
+                      poll-loop!
+                      (fn poll-loop! []
+                        (when (and (not @on-close-fired?) p2p-peers-atom
+                                   (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
+                          (poll-relay-envelopes!
+                           active-url local-pub privkey-bytes
+                           (poll-opts {:since-seq @since-mseq :since-broadcast-seq @since-bseq :timeout-ms 1500})
+                           (fn [poll-res]
+                             (when (and (not @on-close-fired?) p2p-peers-atom
+                                        (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
+                               (let [b (ln-shared/ingest-p2p-https-poll-batch!
+                                        state-atom poll-res active-url privkey-bytes emit-event!
+                                        send-routed-envelopes! p2p-peers-atom ingress-peers-atom
+                                        @since-mseq @since-bseq fressian/hex->bytes
+                                        #(when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))]
+                                 (reset! since-mseq (:since-mseq b))
+                                 (reset! since-bseq (:since-bseq b)))
+                               (reset! poll-timer (js/setTimeout poll-loop! 250)))))))]
+                  (reset! poll-timer (js/setTimeout poll-loop! 100))
+                  (on-result true)))]
+          (poll-relay-envelopes!
+           initial-url local-pub privkey-bytes (poll-opts {:since-seq 0 :timeout-ms 0})
+           (fn [probe-res]
+             (if (ln-shared/p2p-https-probe-ok? probe-res)
+               (start-https! initial-url)
+               (if-let [loopback-fb (ln-shared/p2p-https-loopback-fallback-url initial-url (:host cand))]
                  (poll-relay-envelopes!
-                  loopback-fb local-pub privkey-bytes
-                  (cond-> {:since-seq 0 :timeout-ms 0 :state-atom state-atom}
-                    (node-synced-epoch state-atom) (assoc :poll-epoch (node-synced-epoch state-atom)))
-                  (fn [fb-res] (if (probe-ok? fb-res) (start-https! loopback-fb) (on-result false))))
-                 (on-result false))))))))
-    :dial-datachannel-leg!
-    (fn [cand {:keys [peer-pk sid proxy-url]} on-result]
-      (let [host (:host cand)
-            transport (or (:transport cand) :tcp)
-            client-node (api/create-node {:port 0 :setup "active"})
-            channel-id (make-io-cell nil)
-            assigned-gen (make-io-cell nil)
-            on-close-fired? (make-io-cell false)
-            settled? (make-io-cell false)
-            timer (make-io-cell nil)
-            settle! (fn [ok?]
-                      (when (cas! settled? false true)
-                        (when-let [t @timer] (js/clearTimeout t) (reset! timer nil))
-                        (when-not ok? (try (api/close! client-node) (catch :default _ nil)))
-                        (on-result ok?)))
-            peer-send! (fn [env]
-                         (if-let [cid @channel-id]
-                           (if-let [payload (try (if (instance? js/Uint8Array env) env (core-mesh/encode-agent-envelope-wire env)) (catch :default _ nil))]
-                             (try (api/send! client-node payload cid) true (catch :default _ false))
-                             false)
-                           false))
-            on-close-fn (ln-shared/make-p2p-on-close-fn
-                         state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                         assigned-gen on-close-fired? state-file save-light-state-async!)
-            peer-close! #(try (api/close! client-node) (on-close-fn {:type :on-close}) (catch :default _ nil))
-            on-opened! (fn [evt]
-                         (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)]
-                           (reset! channel-id cid)
+                  loopback-fb local-pub privkey-bytes (poll-opts {:since-seq 0 :timeout-ms 0})
+                  (fn [fb-res] (if (ln-shared/p2p-https-probe-ok? fb-res) (start-https! loopback-fb) (on-result false))))
+                 (on-result false)))))))
+      :dial-datachannel-leg!
+      (fn [cand {:keys [peer-pk sid proxy-url]} on-result]
+        (let [transport (or (:transport cand) :tcp)
+              client-node (api/create-node {:port 0 :setup "active"})
+              channel-id (make-io-cell nil)
+              assigned-gen (make-io-cell nil)
+              on-close-fired? (make-io-cell false)
+              settled? (make-io-cell false)
+              timer (make-io-cell nil)
+              settle! (fn [ok?]
+                        (when (cas! settled? false true)
+                          (when-let [t @timer] (js/clearTimeout t) (reset! timer nil))
+                          (when-not ok? (try (api/close! client-node) (catch :default _ nil)))
+                          (on-result ok?)))
+              {:keys [peer-send! on-close-fn peer-close! on-message remote-sdp]}
+              (ln-shared/make-p2p-dc-peer-handlers
+               {:state-atom state-atom :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
+                :peer-pk peer-pk :sid sid :privkey-bytes privkey-bytes :emit-event! emit-event!
+                :send-routed-envelopes! send-routed-envelopes! :state-file state-file :save-state-async! save-light-state-async!
+                :cand cand :dial-info dial-info :normalize-fingerprint normalize-fingerprint :proxy-url proxy-url
+                :client-node client-node :get-channel-id #(deref channel-id)
+                :assigned-gen assigned-gen :on-close-fired? on-close-fired?
+                :bytes-pred #(instance? js/Uint8Array %) :api-send! api/send! :api-close! api/close!})
+              on-opened! (fn [evt]
+                           (reset! channel-id (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0))
                            (when (cas! settled? false true)
                              (when-let [t @timer] (js/clearTimeout t) (reset! timer nil))
                              (ln-shared/register-p2p-peer-and-bind!
                               state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
                               peer-send! peer-close! {:transport (name transport)}
                               assigned-gen build-p2p-link-bind-envelope state-file save-light-state-async!)
-                             (on-result true))))
-            remote-sdp (light-rt/build-p2p-remote-sdp cand dial-info normalize-fingerprint proxy-url)
-            callbacks {:on-open on-opened!
-                       :on-data-channel on-opened!
-                       :on-message (fn [evt]
-                                     (let [nip (ln-shared/node-transport-ip client-node)
-                                           eff-ip (if (= "unknown-transport" nip) (defense/extract-transport-ip host) nip)]
-                                       (ln-shared/ingest-p2p-wire-payload!
-                                        state-atom (:payload evt) privkey-bytes eff-ip
-                                        emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom)
-                                       (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil)))))
-                       :on-close (fn [ev] (if @settled? (on-close-fn ev) (settle! false)))}]
-        (reset! timer (js/setTimeout #(settle! false) 3000))
-        (try
-          (api/set-callbacks! client-node callbacks)
-          (if (or (= transport :tcp) (= transport :connect))
-            (api/start-tcp! client-node remote-sdp callbacks)
-            (api/start! client-node remote-sdp callbacks))
-          (catch :default _ (settle! false)))))}))
+                             (on-result true)))
+              callbacks {:on-open on-opened!
+                         :on-data-channel on-opened!
+                         :on-message on-message
+                         :on-close (fn [ev] (if @settled? (on-close-fn ev) (settle! false)))}]
+          (reset! timer (js/setTimeout #(settle! false) 3000))
+          (try
+            (api/set-callbacks! client-node callbacks)
+            (if (or (= transport :tcp) (= transport :connect))
+              (api/start-tcp! client-node remote-sdp callbacks)
+              (api/start! client-node remote-sdp callbacks))
+            (catch :default _ (settle! false)))))})))
 
 (defn- node-send-routed-envelopes-async!
   [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
@@ -4587,57 +4505,47 @@
         (step (vec envs) 0 nil)))
     (cb (send-routed-envelopes! envs (:send-fn conn) p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))
 
-(defn start-ingress-tcp-listener!
+(def start-ingress-tcp-listener!
   "Starts a passive RFC 4571 DTLS-over-TCP & UDP DataChannel ingress listener on Node.js,
-   delegating peer connection lifecycle to `ln-shared/make-ingress-on-connection-fn`."
-  [identity opts]
-  (let [tcp-port (int (or (:ingress-tcp-port opts) 0))
-        udp-port (int (or (:p2p-udp-port opts) tcp-port 0))]
-    (when (or (pos? tcp-port) (pos? udp-port))
-      (let [{:keys [state-atom p2p-peers-atom]} opts
-            ingress-peers-atom (or (:ingress-peers-atom opts)
-                                   (do (swap! process-runtime-atom assoc-in [:ingress-fallback :peers] {})
-                                       (cursor process-runtime-atom [:ingress-fallback :peers])))
-            peer-ice-pwds (or (:peer-ice-pwds opts)
-                              (do (swap! process-runtime-atom assoc-in [:ingress-fallback :ice-pwds] {:order []})
-                                  (cursor process-runtime-atom [:ingress-fallback :ice-pwds])))
-            on-conn-fn
-            (ln-shared/make-ingress-on-connection-fn
-             identity opts ingress-peers-atom
-             {:set-max-message-size! api/set-max-message-size!
-              :peer-node-key (fn [_pn] (str "ing-" (.now js/Date) "-" (.toString (.randomBytes node-crypto 4) "hex")))
-              :bytes-pred #(instance? js/Uint8Array %)
-              :api-send! api/send!
-              :api-close! api/close!
-              :api-set-callbacks! api/set-callbacks!
-              :admit-bounded-peer! admit-bounded-peer-entry!
-              :verify-p2p-link-bind verify-p2p-link-bind
-              :node-transport-ip ln-shared/node-transport-ip
-              :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
-              :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-node! eff id sa sf eo rurl))
-              :save-state-async! save-light-state-async!
-              :dial-p2p-peer! dial-p2p-peer!
-              :send-routed-envelopes! send-routed-envelopes!
-              :send-routed-envelopes-async! node-send-routed-envelopes-async!
-              :connection-live? connection-live?})
-            tcp-listen-opts {:port tcp-port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
-            udp-listen-opts {:port udp-port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
-            listener (when (pos? tcp-port) (api/listen-tcp! tcp-listen-opts {:on-connection on-conn-fn}))
-            udp-listener (when (pos? udp-port)
-                           (try (api/listen! udp-listen-opts {:on-connection on-conn-fn})
-                                (catch :default e
-                                  (when state-atom
-                                    (record-conn-diagnostic! state-atom :udp-listen-failed {:port udp-port :error (or (ex-message e) (str e))}))
-                                  nil)))]
-        {:listener listener
-         :udp-listener udp-listener
-         :tcp-port tcp-port
-         :udp-port udp-port
-         :ingress-peers-atom ingress-peers-atom
-         :p2p-peers-atom p2p-peers-atom
-         :stop! (fn []
-                  (when listener (try (api/close! listener) (catch :default _ nil)))
-                  (when udp-listener (try (api/close! udp-listener) (catch :default _ nil))))}))))
+   delegating peer connection and listener lifecycle to `ln-shared`."
+  (fn [identity opts]
+    (let [tcp-port (int (or (:ingress-tcp-port opts) 0))
+          udp-port (int (or (:p2p-udp-port opts) tcp-port 0))]
+      (when (or (pos? tcp-port) (pos? udp-port))
+        (let [{:keys [state-atom]} opts
+              ingress-peers-atom (or (:ingress-peers-atom opts)
+                                     (do (swap! process-runtime-atom assoc-in [:ingress-fallback :peers] {})
+                                         (cursor process-runtime-atom [:ingress-fallback :peers])))
+              peer-ice-pwds (or (:peer-ice-pwds opts)
+                                (do (swap! process-runtime-atom assoc-in [:ingress-fallback :ice-pwds] {:order []})
+                                    (cursor process-runtime-atom [:ingress-fallback :ice-pwds])))
+              on-conn-fn
+              (ln-shared/make-ingress-on-connection-fn
+               identity opts ingress-peers-atom
+               {:set-max-message-size! api/set-max-message-size!
+                :peer-node-key (fn [_pn] (str "ing-" (.now js/Date) "-" (.toString (.randomBytes node-crypto 4) "hex")))
+                :bytes-pred #(instance? js/Uint8Array %)
+                :api-send! api/send!
+                :api-close! api/close!
+                :api-set-callbacks! api/set-callbacks!
+                :admit-bounded-peer! admit-bounded-peer-entry!
+                :verify-p2p-link-bind verify-p2p-link-bind
+                :node-transport-ip ln-shared/node-transport-ip
+                :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+                :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-node! eff id sa sf eo rurl))
+                :save-state-async! save-light-state-async!
+                :dial-p2p-peer! dial-p2p-peer!
+                :send-routed-envelopes! send-routed-envelopes!
+                :send-routed-envelopes-async! node-send-routed-envelopes-async!
+                :connection-live? connection-live?})]
+          (ln-shared/start-p2p-ingress-listeners!
+           identity opts tcp-port udp-port ingress-peers-atom peer-ice-pwds on-conn-fn
+           {:listen-tcp! api/listen-tcp!
+            :listen-udp! api/listen!
+            :on-udp-error! (fn [e]
+                             (when state-atom
+                               (record-conn-diagnostic! state-atom :udp-listen-failed {:port udp-port :error (or (ex-message e) (str e))})))
+            :close! api/close!}))))))
 
 (def probe-stun-srflx!
   "Asynchronously probes Bitecho bootstrap STUN servers (`[{:host :port}]`) with an RFC 5389
@@ -4890,399 +4798,134 @@
         (pump!)))))
 
 (defn- handle-node-artifact-put-chunked!
-  "BIP-044 / BIP-017a + FIX-STORAGE-RPC-MULTICHUNK-PUT Node.js light-node handler for
-   `artifact-put-chunked`:
-   - Slices `--file` via pure `chunk-const/plan-rpc-chunk-slices` (`<= 192 KiB` per chunk
-     when signing credentials are present) or `chunk-const/plan-chunk-slices`.
-   - Uploads chunks and the canonical BIP-017a v1 manifest via signed `:blob-put-chunk`
-     Storage RPC with bounded concurrency (`<= 3`) and retries (`<= 3`), and publishes
-     optional `--path` pointers via signed `:pointer-put` (never legacy HTTP `/artifact/v1/blob`
-     when RPC credentials are present)."
+  "BIP-044 / BIP-017a Node.js light-node handler for `artifact-put-chunked`
+   via `ln-shared/handle-artifact-put-chunked!`."
   [cmd-map state-atom identity relay-url on-done]
-  (let [file-path (or (get cmd-map "file") (:file cmd-map))
-        sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
-        path-str (or (get cmd-map "path") (:path cmd-map))
-        req-chunk (or (get cmd-map "chunk_size") (:chunk-size cmd-map))
-        req-conc (or (get cmd-map "concurrency") (:concurrency cmd-map) chunk-const/default-fetch-concurrency)
-        grace-epochs (or (get cmd-map "grace_epochs") (:grace-epochs cmd-map) chunk-const/min-grace-epochs)
-        max-bytes (or (get cmd-map "max_bytes") (:max-bytes cmd-map))
-        req-seq (or (get cmd-map "seq") (:seq cmd-map))
-        art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
-        base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
-        owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (:pubkey-hex identity) "")))
-        rpc-sk (:privkey-bytes identity)
-        can-rpc? (and (string? owner-pk) (not (str/blank? owner-pk)) (some? rpc-sk))
-        voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-        spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
-        rpc-opts (when can-rpc?
-                   {:pubkey-hex owner-pk
-                    :privkey-bytes rpc-sk
-                    :relay-url base-url
-                    :relay-only? true
-                    :wire-available? false
-                    :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])})
-        rpc-io {:send-http-rpc! node-http-rpc-sender!}
-        upload-chunk-rpc-with-retry!
-        (fn [raw-buf content-type expected-cid max-retries cb]
-          (let [u8 (crypto/compact-u8 raw-buf)]
-            (letfn [(attempt! [n]
-                      (ln-shared/storage-rpc-put-chunk!
-                       state-atom
-                       {:cid expected-cid
-                        :bytes u8
-                        :media-type content-type
-                        :subnet sub-str
-                        :voucher voucher
-                        :spend-dac-id spend-dac-id}
-                       rpc-opts
-                       rpc-io
-                       (fn [res]
-                         (cond
-                           (:ok? res)
-                           (cb {:ok? true :cid expected-cid :transport (:transport res)})
-
-                           (ln-shared/storage-rpc-payment-or-enforce-error? res)
-                           (cb {:ok? false
-                                :status (:status res)
-                                :error (name (or (:rpc-error res) (:error res) :storage-rpc-failed))})
-
-                           (< n max-retries)
-                           (js/setTimeout #(attempt! (inc n))
-                                          (core-infra/compute-retry-after-delay-ms nil n))
-
-                           :else
-                           (cb {:ok? false
-                                :status (:status res)
-                                :error (name (or (:rpc-error res) (:error res) :chunk-upload-failed))})))))]
-              (attempt! 0))))
-        fail! (fn [err detail & [extra]]
-                (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))]
-    (cond
-      (or (nil? file-path) (str/blank? (str file-path)) (not (.existsSync node-fs (str file-path))))
-      (fail! "missing-file" (str "file-not-found:" file-path))
-
-      (nil? base-url)
-      (fail! "no-relay-configured" "missing-relay-url")
-
-      :else
-      (let [st-stat (.statSync node-fs (str file-path))
-            total-bytes (long (.-size st-stat))
-            plan (if can-rpc?
-                   (chunk-const/plan-rpc-chunk-slices total-bytes req-chunk)
-                   (chunk-const/plan-chunk-slices total-bytes req-chunk))]
-        (if-not (:ok? plan)
-          (fail! (name (:error plan)) (:reason plan) {"diagnostics" (clj->js (:effects plan))})
-          (let [conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
-                max-conc (max 1 (long (:value conc-clamp)))
-                slices (:slices plan)
-                eff-cs (:chunk-size plan)
-                all-diags (into (vec (:effects plan)) (:effects conc-clamp))
-                fd (.openSync node-fs (str file-path) "r")
-                total-hasher (.createHash node-crypto "sha256")
-                chunk-metas (try
-                              (mapv (fn [{:keys [index offset size]}]
-                                      (let [buf (.alloc js/Buffer size)
-                                            nread (.readSync node-fs fd buf 0 size offset)]
-                                        (when (not= nread size)
-                                          (throw (js/Error. (str "short-read-at-chunk-" index))))
-                                        (.update total-hasher buf)
-                                        (let [ch-cid (.digest (.update (.createHash node-crypto "sha256") buf) "hex")]
-                                          {:index index :offset offset :size size :cid ch-cid})))
-                                    slices)
-                              (catch :default e
-                                (try (.closeSync node-fs fd) (catch :default _ nil))
-                                {:read-error (.-message e)}))]
-            (if (and (map? chunk-metas) (:read-error chunk-metas))
-              (fail! "file-read-failed" (:read-error chunk-metas))
-              (let [total-sha256 (.digest total-hasher "hex")
-                    total-chunks (count chunk-metas)
-                    close-fd! (fn [] (try (.closeSync node-fs fd) (catch :default _ nil)))
-                    on-all-chunks-uploaded!
-                    (fn []
-                      (close-fd!)
-                      (let [manifest-chunks (mapv (fn [{:keys [index cid size]}]
-                                                    {"index" index "cid" cid "size" size})
-                                                  chunk-metas)
-                            art-name (if (and (string? path-str) (not (str/blank? path-str)))
-                                       (.basename node-path path-str)
-                                       (.basename node-path (str file-path)))
-                            built (chunk-const/build-chunk-manifest
-                                   {:artifact-name art-name
-                                    :content-type "application/octet-stream"
-                                    :chunk-size eff-cs
-                                    :total-bytes total-bytes
-                                    :total-sha256 total-sha256
-                                    :state-owner owner-pk
-                                    :grace-epochs grace-epochs
-                                    :max-bytes max-bytes
-                                    :chunks manifest-chunks})]
-                        (if-not (:ok? built)
-                          (fail! (name (:error built)) (:reason built))
-                          (let [jcs-buf (.from js/Buffer (:jcs-json built) "utf8")
-                                blob-cid (:blob-cid built)
-                                mcid (:manifest-cid built)
-                                on-manifest-uploaded!
-                                (fn [mres]
-                                  (if-not (:ok? mres)
-                                    (fail! "manifest-blob-upload-failed" (:error mres))
-                                    (if (or (nil? path-str) (str/blank? (str path-str)))
-                                      (on-done {:response {"ok" true
-                                                           "subnet_id" sub-str
-                                                           "cid" blob-cid
-                                                           "manifest_cid" mcid
-                                                           "total_bytes" total-bytes
-                                                           "total_sha256" total-sha256
-                                                           "chunk_size" eff-cs
-                                                           "chunks_count" total-chunks
-                                                           "diagnostics" all-diags}})
-                                      (let [seq-res (chunk-const/resolve-chunked-pointer-seq
-                                                     @state-atom sub-str path-str req-seq)]
-                                        (if-not (:ok? seq-res)
-                                          (fail! (name (:error seq-res)) (:reason seq-res)
-                                                 {"seq" (:seq seq-res) "current_seq" (:current-seq seq-res)
-                                                  "cid" blob-cid "manifest_cid" mcid})
-                                          (let [seq-num (:seq seq-res)
-                                                clean-path (:path seq-res)
-                                                ptr-res (rc/sign-record-pointer
-                                                         (:privkey-bytes identity)
-                                                         {:pointer/authority owner-pk
-                                                          :pointer/subnet sub-str
-                                                          :pointer/path clean-path
-                                                          :pointer/seq seq-num
-                                                          :pointer/target blob-cid
-                                                          :pointer/leader-term 1
-                                                          :pointer/proof {:proof/type :self}})]
-                                            (if-not (:ok? ptr-res)
-                                              (fail! (name (:error ptr-res)) (str (:error ptr-res))
-                                                     {"cid" blob-cid "manifest_cid" mcid})
-                                              (let [ptr (:pointer ptr-res)
-                                                    on-ptr-ok!
-                                                    (fn [transport]
-                                                      (swap! state-atom
-                                                             (fn [st]
-                                                               (-> st
-                                                                   (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
-                                                                   (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
-                                                      (on-done {:response (cond-> {"ok" true
-                                                                                   "subnet_id" sub-str
-                                                                                   "path" clean-path
-                                                                                   "seq" seq-num
-                                                                                   "cid" blob-cid
-                                                                                   "manifest_cid" mcid
-                                                                                   "total_bytes" total-bytes
-                                                                                   "total_sha256" total-sha256
-                                                                                   "chunk_size" eff-cs
-                                                                                   "chunks_count" total-chunks
-                                                                                   "confirmed_replicas" [base-url]
-                                                                                   "diagnostics" all-diags}
-                                                                            transport (assoc "transport" (name transport)))}))]
-                                                (if can-rpc?
-                                                  (ln-shared/storage-rpc-pointer-put!
-                                                   state-atom
-                                                   {:pointer ptr
-                                                    :subnet sub-str
-                                                    :path clean-path
-                                                    :voucher voucher
-                                                    :spend-dac-id spend-dac-id}
-                                                   rpc-opts
-                                                   rpc-io
-                                                   (fn [pres]
-                                                     (if (:ok? pres)
-                                                       (on-ptr-ok! (:transport pres))
-                                                       (let [st (:status pres)
-                                                             err-name (name (or (:rpc-error pres) (:error pres) :pointer-upload-failed))]
-                                                         (fail! (if (contains? #{401 403} st)
-                                                                  "artifact-pointer-upload-rejected"
-                                                                  "artifact-pointer-upload-failed")
-                                                                err-name
-                                                                {"status" st "cid" blob-cid "manifest_cid" mcid})))))
-                                                  (http-post-bytes-detailed!
-                                                   (str base-url "/artifact/v1/pointer")
-                                                   (pr-str ptr)
-                                                   {"Content-Type" "application/edn"}
-                                                   15000
-                                                   (fn [{:keys [status body error]}]
-                                                     (if (= 200 status)
-                                                       (on-ptr-ok! nil)
-                                                       (fail! (if (contains? #{401 403} status)
-                                                                "artifact-pointer-upload-rejected"
-                                                                "artifact-pointer-upload-failed")
-                                                              (or error (str "http-" status ":" body))
-                                                              {"status" status "cid" blob-cid "manifest_cid" mcid})))))))))))))]
-                            (if can-rpc?
-                              (upload-chunk-rpc-with-retry!
-                               jcs-buf "application/json" blob-cid chunk-const/default-max-retries-per-chunk
-                               on-manifest-uploaded!)
-                              (upload-blob-with-retry!
-                               base-url jcs-buf "application/json" blob-cid chunk-const/default-max-retries-per-chunk
-                               (:privkey-bytes identity) owner-pk
-                               on-manifest-uploaded!))))))]
-                (run-bounded-workers!
-                 total-chunks max-conc
-                 (fn [idx on-ok! on-fail! cancelled?]
-                   (let [{:keys [offset size cid]} (nth chunk-metas idx)
-                         buf (.alloc js/Buffer size)
-                         nread (.readSync node-fs fd buf 0 size offset)]
-                     (if (not= nread size)
-                       (on-fail! #(do (close-fd!) (fail! "file-read-failed" (str "short-read-chunk-" idx))))
-                       (let [on-chunk-res!
-                             (fn [cres]
-                               (when-not (cancelled?)
-                                 (if (:ok? cres)
-                                   (on-ok!)
-                                   (on-fail! #(do (close-fd!)
-                                                  (fail! "chunk-upload-failed" (:error cres)
-                                                         {"chunk_index" idx "chunk_cid" cid}))))))]
-                         (if can-rpc?
-                           (upload-chunk-rpc-with-retry!
-                            buf "application/octet-stream" cid chunk-const/default-max-retries-per-chunk
-                            on-chunk-res!)
-                           (upload-blob-with-retry!
-                            base-url buf "application/octet-stream" cid chunk-const/default-max-retries-per-chunk
-                            (:privkey-bytes identity) owner-pk
-                            on-chunk-res!))))))
-                 on-all-chunks-uploaded!)))))))))
+  (ln-shared/handle-artifact-put-chunked!
+   cmd-map state-atom identity relay-url
+   {:send-http-rpc! node-http-rpc-sender!
+    :resolve-pointer-seq chunk-const/resolve-chunked-pointer-seq
+    :compact-bytes crypto/compact-u8
+    :schedule-retry! (fn [ms f] (js/setTimeout f ms))
+    :utf8->bytes #(.from js/Buffer % "utf8")
+    :basename #(.basename node-path %)
+    :format-plan-diags clj->js
+    :include-diagnostics? true
+    :distinguish-ptr-reject? true
+    :file-info (fn [p]
+                 (if (.existsSync node-fs p)
+                   {:exists? true :total-bytes (long (.-size (.statSync node-fs p))) :basename (.basename node-path p)}
+                   {:exists? false}))
+    :upload-legacy-blob! (fn [base-url raw-buf ct cid max-r owner-pk cb]
+                           (upload-blob-with-retry! base-url raw-buf ct cid max-r (:privkey-bytes identity) owner-pk cb))
+    :post-legacy-pointer! (fn [base-url ptr on-ptr-done!]
+                            (http-post-bytes-detailed!
+                             (str base-url "/artifact/v1/pointer") (pr-str ptr) {"Content-Type" "application/edn"} 15000
+                             (fn [{:keys [status body error]}]
+                               (if (= 200 status)
+                                 (on-ptr-done! {:ok? true})
+                                 (on-ptr-done! {:ok? false :status status :detail (or error (str "http-" status ":" body))})))))
+    :upload-chunks!
+    (fn [{:keys [file-path slices max-conc upload-one!]} on-chunks-done!]
+      (let [fd (.openSync node-fs file-path "r")
+            close-fd! #(try (.closeSync node-fs fd) (catch :default _ nil))
+            total-hasher (.createHash node-crypto "sha256")
+            chunk-metas (try
+                          (mapv (fn [{:keys [index offset size]}]
+                                  (let [buf (.alloc js/Buffer size)
+                                        nread (.readSync node-fs fd buf 0 size offset)]
+                                    (when (not= nread size) (throw (js/Error. (str "short-read-at-chunk-" index))))
+                                    (.update total-hasher buf)
+                                    {:index index :offset offset :size size
+                                     :cid (.digest (.update (.createHash node-crypto "sha256") buf) "hex")}))
+                                slices)
+                          (catch :default e (close-fd!) {:read-error (.-message e)}))]
+        (if (and (map? chunk-metas) (:read-error chunk-metas))
+          (on-chunks-done! {:ok? false :error "file-read-failed" :detail (:read-error chunk-metas)})
+          (let [total-sha256 (.digest total-hasher "hex")]
+            (run-bounded-workers!
+             (count chunk-metas) max-conc
+             (fn [idx on-ok! on-fail! cancelled?]
+               (let [{:keys [offset size cid]} (nth chunk-metas idx)
+                     buf (.alloc js/Buffer size)
+                     nread (.readSync node-fs fd buf 0 size offset)]
+                 (if (not= nread size)
+                   (on-fail! #(do (close-fd!) (on-chunks-done! {:ok? false :error "file-read-failed" :detail (str "short-read-chunk-" idx)})))
+                   (upload-one! buf "application/octet-stream" cid
+                                (fn [cres]
+                                  (when-not (cancelled?)
+                                    (if (:ok? cres)
+                                      (on-ok!)
+                                      (on-fail! #(do (close-fd!)
+                                                     (on-chunks-done! {:ok? false :error "chunk-upload-failed" :detail (:error cres)
+                                                                       :extra {"chunk_index" idx "chunk_cid" cid}}))))))))))
+             (fn []
+               (close-fd!)
+               (on-chunks-done! {:ok? true :total-sha256 total-sha256
+                                 :chunks (mapv (fn [{:keys [index cid size]}] {"index" index "cid" cid "size" size}) chunk-metas)})))))))}
+   on-done))
 
 (defn- handle-node-artifact-get-chunked!
-  "BIP-044 / BIP-017a Node.js light-node handler for `artifact-get-chunked`:
-   - Resolves `--cid` or fetches pointer for `--subnet-id` + `--path`.
-   - Fetches & validates BIP-017a v1 manifest via `chunk-const/validate-manifest`.
-   - Fetches chunks with bounded concurrency (`<= 3`), verifies per-chunk SHA-256 and final
-     `total_sha256` fail-closed, and writes assembled bytes to `--out` when provided."
+  "BIP-044 / BIP-017a Node.js light-node handler for `artifact-get-chunked`
+   via `ln-shared/handle-artifact-get-chunked!`."
   [cmd-map state-atom identity relay-url on-done]
-  (let [raw-cid (or (get cmd-map "cid") (:cid cmd-map))
-        sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
-        path-str (or (get cmd-map "path") (:path cmd-map))
-        out-file (or (get cmd-map "out_file") (:out-file cmd-map) (get cmd-map "out"))
-        req-conc (or (get cmd-map "concurrency") (:concurrency cmd-map) chunk-const/default-fetch-concurrency)
-        max-bytes (or (get cmd-map "max_bytes") (:max-bytes cmd-map))
-        art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
-        base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
-        id-pk (or (:pubkey-hex identity) (:pubkey identity))
+  (let [id-pk (or (:pubkey-hex identity) (:pubkey identity))
         id-sk (or (:privkey-bytes identity) (:key-provider identity))
-        auth-ctx (fn [path sub]
-                   {:pk id-pk :sk id-sk :method "GET" :path path :subnet sub})
-        fail! (fn [err detail & [extra]]
-                (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))]
-    (if (nil? base-url)
-      (fail! "no-relay-configured" "missing-relay-url")
-      (let [fetch-manifest!
-            (fn [manifest-blob-cid]
-              (let [m-path (str "/artifact/v1/blob/" manifest-blob-cid)]
-                (node-http-get-bytes-signed!
-                 state-atom
-                 (str base-url m-path "?subnet=" (js/encodeURIComponent sub-str))
-                 nil 30000 nil (auth-ctx m-path sub-str)
-                 (fn [{:keys [status bytes error]}]
-                   (if (or error (not= 200 status) (nil? bytes))
-                     (fail! "manifest-fetch-failed" (or error (str "http-" status)))
-                     (let [parsed (try (js->clj (js/JSON.parse (.toString (.from js/Buffer bytes) "utf8")))
-                                       (catch :default _ nil))
-                           val-res (chunk-const/validate-manifest
-                                    parsed (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
-                       (if-not (:ok? val-res)
-                         (fail! (name (:error val-res)) (:reason val-res))
-                         (let [manifest (:manifest val-res)
-                               chunks (get manifest "chunks")
-                               total-chunks (count chunks)
-                               expected-sha (get manifest "total_sha256")
-                               total-bytes (long (get manifest "total_bytes"))
-                               conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
-                               max-conc (max 1 (long (:value conc-clamp)))
-                               results-arr (js/Array. total-chunks)
-                               finish-assembly!
-                               (fn []
-                                 (let [hasher (.createHash node-crypto "sha256")
-                                       write-out? (and (string? out-file) (not (str/blank? out-file)))
-                                       tmp-out (when write-out? (str out-file ".tmp." (.now js/Date)))
-                                       fd-box #js {:fd nil}]
-                                   (try
-                                     (when tmp-out
-                                       (set! (.-fd fd-box) (.openSync node-fs tmp-out "w")))
-                                     (dotimes [i total-chunks]
-                                       (let [buf (aget results-arr i)]
-                                         (.update hasher buf)
-                                         (when-let [fd (.-fd fd-box)] (.writeSync node-fs fd buf))))
-                                     (when-let [fd (.-fd fd-box)]
-                                       (.closeSync node-fs fd)
-                                       (set! (.-fd fd-box) nil))
-                                     (let [got-sha (.digest hasher "hex")]
-                                       (if (not= got-sha expected-sha)
-                                         (do
-                                           (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
-                                           (fail! "total-sha256-mismatch" (str got-sha "!=" expected-sha)))
-                                         (do
-                                           (when tmp-out (.renameSync node-fs tmp-out out-file))
-                                           (on-done {:response (cond-> {"ok" true
-                                                                        "cid" manifest-blob-cid
-                                                                        "manifest_cid" (:manifest-cid val-res)
-                                                                        "total_bytes" total-bytes
-                                                                        "total_sha256" got-sha
-                                                                        "chunks_count" total-chunks}
-                                                                 write-out? (assoc "out_file" out-file))}))))
-                                     (catch :default e
-                                       (when-let [fd (.-fd fd-box)] (try (.closeSync node-fs fd) (catch :default _ nil)))
-                                       (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
-                                       (fail! "assemble-failed" (.-message e))))))]
-                           (letfn [(fetch-one! [idx attempt on-ok! on-fail! cancelled?]
-                                     (let [ch (nth chunks idx)
-                                           cid (get ch "cid")
-                                           exp-sz (long (get ch "size"))
-                                           c-path (str "/artifact/v1/blob/" cid)]
-                                       (node-http-get-bytes-signed!
-                                        state-atom
-                                        (str base-url c-path "?subnet=" (js/encodeURIComponent sub-str))
-                                        nil 30000 nil (auth-ctx c-path sub-str)
-                                        (fn [{:keys [status bytes error]}]
-                                          (let [got-cid (when (and (= 200 status) bytes)
-                                                          (.digest (.update (.createHash node-crypto "sha256") bytes) "hex"))
-                                                ok? (and (= 200 status) bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
-                                            (cond
-                                              (cancelled?) (on-ok!)
-
-                                              ok?
-                                              (do
-                                                (aset results-arr idx bytes)
-                                                (on-ok!))
-
-                                              (< attempt chunk-const/default-max-retries-per-chunk)
-                                              (js/setTimeout #(fetch-one! idx (inc attempt) on-ok! on-fail! cancelled?)
-                                                             (* 250 (inc attempt)))
-
-                                              :else
-                                              (on-fail! #(fail! "chunk-fetch-failed"
-                                                                (or error (str "http-" status "-cid-" got-cid))
-                                                                {"chunk_index" idx "chunk_cid" cid}))))))))]
-                             (run-bounded-workers!
-                              total-chunks max-conc
-                              (fn [idx on-ok! on-fail! cancelled?]
-                                (fetch-one! idx 0 on-ok! on-fail! cancelled?))
-                              finish-assembly!))))))))))]
-        (cond
-          (and (some? raw-cid) (not (str/blank? (str raw-cid)))
-               (some? path-str) (not (str/blank? (str path-str))))
-          (fail! "conflicting-artifact-targets" "Pass either --cid <cid> or --path <path>, not both.")
-
-          (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid)))
-          (fetch-manifest! (str/lower-case (str/trim raw-cid)))
-
-          (and (string? path-str) (not (str/blank? path-str)))
-          (node-http-get-bytes-signed!
-           state-atom
-           (str base-url "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub-str)
-                "&path=" (js/encodeURIComponent (str path-str)))
-           nil 15000 nil (auth-ctx "/artifact/v1/pointer" sub-str)
-           (fn [{:keys [status bytes error]}]
-             (if (or error (not= 200 status) (nil? bytes))
-               (fail! "pointer-lookup-failed" (or error (str "http-" status)))
-               (let [parsed (try (edn/read-string (.toString (.from js/Buffer bytes) "utf8")) (catch :default _ nil))
-                     target-cid (or (:cid parsed) (get-in parsed [:pointer :pointer/target]))]
-                 (if (and (string? target-cid) (re-matches #"^[0-9a-fA-F]{64}$" target-cid))
-                   (fetch-manifest! (str/lower-case target-cid))
-                   (fail! "pointer-not-found" (str sub-str "/" path-str)))))))
-
-          :else
-          (fail! "missing-cid-or-path" "provide --cid or --path"))))))
+        http-get! (fn [url path sub timeout-ms cb]
+                    (node-http-get-bytes-signed!
+                     state-atom url nil timeout-ms nil {:pk id-pk :sk id-sk :method "GET" :path path :subnet sub} cb))]
+    (ln-shared/handle-artifact-get-chunked!
+     cmd-map state-atom identity relay-url
+     {:url-encode js/encodeURIComponent
+      :http-get! http-get!
+      :bytes->utf8 #(.toString (.from js/Buffer %) "utf8")
+      :parse-json-bytes #(js->clj (js/JSON.parse (.toString (.from js/Buffer %) "utf8")))
+      :fetch-and-assemble!
+      (fn [{:keys [base-url sub-str chunks expected-sha max-conc out-file]} on-assembled!]
+        (let [total-chunks (count chunks)
+              results-arr (js/Array. total-chunks)
+              finish! (fn []
+                        (let [hasher (.createHash node-crypto "sha256")
+                              tmp-out (when out-file (str out-file ".tmp." (.now js/Date)))
+                              fd-box #js {:fd nil}]
+                          (try
+                            (when tmp-out (set! (.-fd fd-box) (.openSync node-fs tmp-out "w")))
+                            (dotimes [i total-chunks]
+                              (let [buf (aget results-arr i)]
+                                (.update hasher buf)
+                                (when-let [fd (.-fd fd-box)] (.writeSync node-fs fd buf))))
+                            (when-let [fd (.-fd fd-box)] (.closeSync node-fs fd) (set! (.-fd fd-box) nil))
+                            (let [got-sha (.digest hasher "hex")]
+                              (if (not= got-sha expected-sha)
+                                (do (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
+                                    (on-assembled! {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)}))
+                                (do (when tmp-out (.renameSync node-fs tmp-out out-file))
+                                    (on-assembled! {:ok? true :got-sha got-sha}))))
+                            (catch :default e
+                              (when-let [fd (.-fd fd-box)] (try (.closeSync node-fs fd) (catch :default _ nil)))
+                              (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
+                              (on-assembled! {:ok? false :error "assemble-failed" :detail (.-message e)})))))]
+          (letfn [(fetch-one! [idx attempt on-ok! on-fail! cancelled?]
+                    (let [ch (nth chunks idx)
+                          cid (get ch "cid")
+                          exp-sz (long (get ch "size"))
+                          c-path (str "/artifact/v1/blob/" cid)]
+                      (http-get!
+                       (str base-url c-path "?subnet=" (js/encodeURIComponent sub-str)) c-path sub-str 30000
+                       (fn [{:keys [status bytes error]}]
+                         (let [got-cid (when (and (= 200 status) bytes)
+                                         (.digest (.update (.createHash node-crypto "sha256") bytes) "hex"))
+                               ok? (and (= 200 status) bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
+                           (cond
+                             (cancelled?) (on-ok!)
+                             ok? (do (aset results-arr idx bytes) (on-ok!))
+                             (< attempt chunk-const/default-max-retries-per-chunk)
+                             (js/setTimeout #(fetch-one! idx (inc attempt) on-ok! on-fail! cancelled?) (* 250 (inc attempt)))
+                             :else (on-fail! #(on-assembled! {:ok? false :error "chunk-fetch-failed"
+                                                              :detail (or error (str "http-" status "-cid-" got-cid))
+                                                              :extra {"chunk_index" idx "chunk_cid" cid}}))))))))]
+            (run-bounded-workers! total-chunks max-conc #(fetch-one! %1 0 %2 %3 %4) finish!))))}
+     on-done)))
 
 (defn read-node-regular-nofollow-bounded
   "TOCTOU-hardened O_NOFOLLOW + fstatSync + bounded-read regular file reader for Node VCS IO (Axiom M2 + Carried L1).
@@ -5793,166 +5436,105 @@
                             rurl catom sa envs submit-relay-envelope! on-done true))}))))
 
 (defn- handle-ctl-wait!
-  "Non-blocking wait handler for control server /ctl endpoint."
+  "Non-blocking wait handler for control server /ctl endpoint via `ln-shared/run-ctl-wait-async!`."
   [cmd-map ctx cb]
-  (let [peek? (or (true? (get cmd-map "peek"))
-                  (true? (:peek cmd-map))
-                  (= (get cmd-map "peek") "true"))]
-    (if peek?
-      (handle-serve-line! cmd-map ctx cb)
-      (let [state-atom (:state-atom ctx)
-            timeout-ms (ln-shared/compute-ctl-wait-server-timeout-ms cmd-map)
-            min-seq (when-let [ms (or (get cmd-map "min_seq") (get cmd-map "min-seq") (:min-seq cmd-map))]
-                      (long ms))
-            cursor (when-let [c (or (get cmd-map "cursor") (:cursor cmd-map))]
-                     (long c))
-            sub-filter (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet cmd-map))
-            sid-filter (or (get cmd-map "session_id") (get cmd-map "session-id") (:session-id cmd-map))
-            min-bseq (when-let [mb (or (get cmd-map "min_broadcast_seq") (get cmd-map "min-broadcast-seq") (:min-broadcast-seq cmd-map))]
-                       (long mb))
-            after-ts (when-let [at (or (get cmd-map "after_ts") (get cmd-map "after-ts") (:after-ts cmd-map))]
-                       (long at))
-            until-ev (let [ue (or (get cmd-map "until_event") (get cmd-map "until-event") (:until-event cmd-map))]
-                       (when (and (string? ue) (not (str/blank? ue)))
-                         (str/trim ue)))
-            deadline (+ (.now js/Date) timeout-ms)
-            check! (fn check! []
-                     (let [st @state-atom
-                           q (if (some? cursor)
-                               (let [h (:event-history st)] (if (seq h) h (:event-queue st)))
-                               (:event-queue st))
-                           has-filter? (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev)
-                           filter-opts {:enforce-waitable-type? false
-                                        :cursor cursor
-                                        :session-id sid-filter
-                                        :subnet-id sub-filter
-                                        :min-seq min-seq
-                                        :min-broadcast-seq min-bseq
-                                        :after-ts after-ts
-                                        :until-event until-ev
-                                        :allow-eid-fallback-for-min-seq? (nil? cursor)}
-                           has-event? (if has-filter?
-                                        (boolean (some #(hub-ops/event-matches-wait-filter? % filter-opts) q))
-                                        (boolean (seq q)))]
-                       (if (or has-event?
-                               (>= (.now js/Date) deadline))
-                         (handle-serve-line! cmd-map ctx cb)
-                         (js/setTimeout check! 50))))]
-        (check!)))))
+  (ln-shared/run-ctl-wait-async!
+   cmd-map (:state-atom ctx)
+   {:exec-cmd! #(handle-serve-line! %1 ctx %2)
+    :schedule-next! (fn [ms f] (js/setTimeout f ms))}
+   cb))
 
-(defn start-control-server!
+(def start-control-server!
   "Starts loopback-only (127.0.0.1) control HTTP server on control-port (default 5020 or ephemeral).
    Writes <state-dir>/control.json with 0600 permissions including canonical `events_out` (BIP-020 Catch 4)."
-  [state-dir ctx conn-opts]
-  (let [req-port (int (or (:control-port conn-opts) 5020))
-        raw-events-out (or (:events-out conn-opts) (:events-out ctx))
-        canon-events-out (when (and (string? raw-events-out) (not (str/blank? raw-events-out)))
-                           (.resolve node-path raw-events-out))
-        _ (when-let [st-atom (:state-atom ctx)]
-            (swap! st-atom assoc :events-out canon-events-out))
-        token (.toString (.randomBytes node-crypto 32) "hex")
-        pid (.-pid js/process)
-        ctrl-file (.join node-path state-dir "control.json")
-        record-ctl-sock-err! (fn [err]
-                               (when-let [st-atom (:state-atom ctx)]
-                                 (swap! st-atom update-in [:diagnostics :ctl-socket-error] (fnil inc 0)))
-                               (emit-json-line! {"event" "diagnostic"
-                                                 "reason" "ctl-socket-error"
-                                                 "code" (or (when err (.-code err)) "unknown")
-                                                 "detail" (or (when err (.-message err)) (str err))}
-                                                (:events-out ctx)))
-        safe-send-json! (fn [res status-code payload-map]
-                          (when (and res (not (.-writableEnded res)) (not (.-destroyed res)))
-                            (try
-                              (.writeHead res status-code #js {"Content-Type" "application/json"})
-                              (.end res (write-json-str payload-map))
-                              (catch :default e
-                                (record-ctl-sock-err! e)))))
-        server (.createServer
-                node-http
-                (fn [req res]
-                  (.on req "error" record-ctl-sock-err!)
-                  (.on res "error" record-ctl-sock-err!)
-                  (try
-                    (let [url-str (str "http://127.0.0.1" (.-url req))
-                          url-obj (js/URL. url-str)
-                          path (.-pathname url-obj)
-                          method (.-method req)
-                          auth-hdr (aget (.-headers req) "authorization")
-                          expected-auth (str "Bearer " token)]
-                      (cond
-                        (not= auth-hdr expected-auth)
-                        (safe-send-json! res 401 {"ok" false "error" "unauthorized"})
-
-                        (and (= method "POST") (= path "/ctl"))
-                        (let [body-chunks #js []]
-                          (.on req "data" (fn [chunk] (.push body-chunks chunk)))
-                          (.on req "end"
-                               (fn []
-                                 (let [body-str (.toString (.concat (.-Buffer js/globalThis) body-chunks) "utf8")
-                                       cmd-map (parse-json-safe body-str)]
-                                   (if-not (and (map? cmd-map) (contains? cmd-map "cmd"))
-                                     (safe-send-json! res 400 {"ok" false "error" "malformed-command"})
-                                     (let [cmd-name (get cmd-map "cmd")
-                                           ctl-t0-ns (monotonic-now-ns)
-                                           done-fn (fn [result]
-                                                     (when-not (status-core/ctl-latency-excluded-cmd? cmd-name)
-                                                       (record-ctl-latency! (monotonic-elapsed-ms ctl-t0-ns) (:state-atom ctx)))
-                                                     (safe-send-json! res 200 (or result {"ok" true})))]
-                                       (cond
-                                         (contains? #{"wait" "wait-event"} cmd-name)
-                                         (handle-ctl-wait! cmd-map ctx done-fn)
-
-                                         (= "plugin" cmd-name)
-                                         (handle-ctl-plugin-node! cmd-map ctx done-fn)
-
-                                         (= "service" cmd-name)
-                                         (handle-ctl-service-node! cmd-map ctx done-fn)
-
-                                         :else
-                                         (handle-serve-line! cmd-map ctx done-fn))))))))
-
-                        :else
-                        (safe-send-json! res 404 {"ok" false "error" "not-found"})))
-                    (catch :default _
-                      (safe-send-json! res 500 {"ok" false "error" "internal-server-error"})))))]
-    (try (set! (.-requestTimeout server) 0) (catch :default _ nil))
-    (.on server "connection"
-         (fn [sock]
-           (when sock
-             (.on sock "error" record-ctl-sock-err!))))
-    (let [write-ctrl-file!
-          (fn []
-            (let [actual-port (.-port (.address server))
-                  ctrl-info {"port" actual-port
-                             "token" token
-                             "pid" (or pid 0)
-                             "events_out" canon-events-out}
-                  json-str (write-json-str ctrl-info)]
-              (try
-                (node-shell/atomic-write-file! ctrl-file json-str 0600)
-                (catch :default _ nil))))]
-      (.once server "error"
-             (fn [err]
-               (let [code (.-code err)
-                     st-atom (:state-atom ctx)]
-                 (when (and st-atom (= code "EADDRINUSE"))
-                   (swap! st-atom update-in [:diagnostics :control-port-bind-failed] (fnil inc 0)))
-                 (try
-                   (binding [*print-fn* *print-err-fn*]
-                     (println (str "WARN: Control port " req-port " unavailable (" code "), falling back to ephemeral port")))
-                   (catch :default _ nil))
-                 (when (= code "EADDRINUSE")
-                   (.listen server 0 "127.0.0.1" write-ctrl-file!)))))
-      (.listen server req-port "127.0.0.1" write-ctrl-file!))
-    {:server server
-     :control-file ctrl-file
-     :stop! (fn []
-              (try (.close server) (catch :default _ nil))
-              (try
-                (when (.existsSync node-fs ctrl-file)
-                  (.unlinkSync node-fs ctrl-file))
-                (catch :default _ nil)))}))
+  (fn [state-dir ctx conn-opts]
+    (let [req-port (int (or (:control-port conn-opts) 5020))
+          raw-events-out (or (:events-out conn-opts) (:events-out ctx))
+          canon-events-out (when (and (string? raw-events-out) (not (str/blank? raw-events-out)))
+                             (.resolve node-path raw-events-out))
+          _ (when-let [st-atom (:state-atom ctx)]
+              (swap! st-atom assoc :events-out canon-events-out))
+          token (.toString (.randomBytes node-crypto 32) "hex")
+          pid (.-pid js/process)
+          ctrl-file (.join node-path state-dir "control.json")
+          record-ctl-sock-err! (fn [err]
+                                 (when-let [st-atom (:state-atom ctx)]
+                                   (swap! st-atom update-in [:diagnostics :ctl-socket-error] (fnil inc 0)))
+                                 (emit-json-line! {"event" "diagnostic"
+                                                   "reason" "ctl-socket-error"
+                                                   "code" (or (when err (.-code err)) "unknown")
+                                                   "detail" (or (when err (.-message err)) (str err))}
+                                                  (:events-out ctx)))
+          safe-send-json! (fn [res status-code payload-map]
+                            (when (and res (not (.-writableEnded res)) (not (.-destroyed res)))
+                              (try
+                                (.writeHead res status-code #js {"Content-Type" "application/json"})
+                                (.end res (write-json-str payload-map))
+                                (catch :default e
+                                  (record-ctl-sock-err! e)))))
+          server (.createServer
+                  node-http
+                  (fn [req res]
+                    (.on req "error" record-ctl-sock-err!)
+                    (.on res "error" record-ctl-sock-err!)
+                    (try
+                      (let [v (ln-shared/validate-ctl-http-request
+                               {:method (.-method req)
+                                :path (.-pathname (js/URL. (str "http://127.0.0.1" (.-url req))))
+                                :auth-hdr (aget (.-headers req) "authorization")
+                                :expected-token token})]
+                        (if-not (:ok? v)
+                          (safe-send-json! res (:status v) (:body v))
+                          (let [body-chunks #js []]
+                            (.on req "data" (fn [chunk] (.push body-chunks chunk)))
+                            (.on req "end"
+                                 (fn []
+                                   (let [body-str (.toString (.concat (.-Buffer js/globalThis) body-chunks) "utf8")
+                                         cmd-map (parse-json-safe body-str)]
+                                     (if-not (and (map? cmd-map) (contains? cmd-map "cmd"))
+                                       (safe-send-json! res 400 {"ok" false "error" "malformed-command"})
+                                       (let [cmd-name (get cmd-map "cmd")
+                                             ctl-t0-ns (monotonic-now-ns)
+                                             done-fn (fn [result]
+                                                       (when-not (status-core/ctl-latency-excluded-cmd? cmd-name)
+                                                         (record-ctl-latency! (monotonic-elapsed-ms ctl-t0-ns) (:state-atom ctx)))
+                                                       (safe-send-json! res 200 (or result {"ok" true})))]
+                                         (cond
+                                           (contains? #{"wait" "wait-event"} cmd-name) (handle-ctl-wait! cmd-map ctx done-fn)
+                                           (= "plugin" cmd-name) (handle-ctl-plugin-node! cmd-map ctx done-fn)
+                                           (= "service" cmd-name) (handle-ctl-service-node! cmd-map ctx done-fn)
+                                           :else (handle-serve-line! cmd-map ctx done-fn))))))))))
+                      (catch :default _
+                        (safe-send-json! res 500 {"ok" false "error" "internal-server-error"})))))]
+      (try (set! (.-requestTimeout server) 0) (catch :default _ nil))
+      (.on server "connection" (fn [sock] (when sock (.on sock "error" record-ctl-sock-err!))))
+      (let [write-ctrl-file!
+            (fn []
+              (let [ctrl-info (ln-shared/build-control-json-info (.-port (.address server)) token pid canon-events-out)]
+                (try
+                  (node-shell/atomic-write-file! ctrl-file (write-json-str ctrl-info) 0600)
+                  (catch :default _ nil))))]
+        (.once server "error"
+               (fn [err]
+                 (let [code (.-code err)
+                       st-atom (:state-atom ctx)]
+                   (when (and st-atom (= code "EADDRINUSE"))
+                     (swap! st-atom update-in [:diagnostics :control-port-bind-failed] (fnil inc 0)))
+                   (try
+                     (binding [*print-fn* *print-err-fn*]
+                       (println (str "WARN: Control port " req-port " unavailable (" code "), falling back to ephemeral port")))
+                     (catch :default _ nil))
+                   (when (= code "EADDRINUSE")
+                     (.listen server 0 "127.0.0.1" write-ctrl-file!)))))
+        (.listen server req-port "127.0.0.1" write-ctrl-file!))
+      {:server server
+       :control-file ctrl-file
+       :stop! (fn []
+                (try (.close server) (catch :default _ nil))
+                (try
+                  (when (.existsSync node-fs ctrl-file)
+                    (.unlinkSync node-fs ctrl-file))
+                  (catch :default _ nil)))})))
 
 (defn- exit-after-stdout-drain!
   "MATRIX-V3-21: Drains buffered non-blocking `process.stdout` pipe output (> 64 KiB)
