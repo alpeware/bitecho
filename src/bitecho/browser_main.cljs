@@ -87,6 +87,26 @@
 (def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
 (def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
 
+(defn- persist-node-state!
+  "Sanitizes `state` and persists it to browser storage."
+  [state]
+  (browser/persist-state! (browser/sanitize-state-for-persistence state)))
+
+(defn- resolve-node-atom
+  "Resolves the active browser node atom from `opts-clj`, falling back to `active-node-atom`."
+  [opts-clj]
+  (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom))
+
+(defn- node-not-initialized-promise
+  "Returns a resolved Promise with the canonical `node-not-initialized` JS payload,
+   merging optional extra string-keyed fields from `extra`."
+  ([] (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"}))
+  ([extra]
+   (let [obj #js {"ok" false "error" "node-not-initialized"}]
+     (doseq [[k v] extra]
+       (gobj/set obj k v))
+     (js/Promise.resolve obj))))
+
 (def default-authority-pubkey
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
@@ -292,7 +312,7 @@
                            (assoc curr :light-state (:state p)))))
                 (when (seq (:effects @plan-atom))
                   (execute-browser-wire-keybox-effects! na (:effects @plan-atom)))))
-            (browser/persist-state! (browser/sanitize-state-for-persistence @na)))))
+            (persist-node-state! @na))))
       (notify-ui-listeners!)
       recovered)))
 
@@ -351,7 +371,7 @@
                                               :private-key nil}))
                            (assoc :x25519 (when same-pub? (:x25519 curr)))))))
             (when @reconciled?
-              (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))))
+              (persist-node-state! @node-atom)))
           (if @anchor-state-atom
             (swap! anchor-state-atom
                    (fn [st]
@@ -975,7 +995,7 @@
                                                                       (assoc-in [:light-state :relay-since-seq] mseq-val)
                                                                       (assoc-in [:light-state :relay-since-broadcast-seq] bseq-val))))
                                                (when (or (seq msgs) (seq bcasts))
-                                                 (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                                                 (persist-node-state! @node-atom)
                                                  (when (exists? js/localStorage)
                                                    (try
                                                      (.setItem js/localStorage "relay-since-seq" (str mseq-val))
@@ -1161,6 +1181,42 @@
 
         :else nil))))
 
+(def ^:private keystore-idb-name "bitecho-keystore")
+(def ^:private keystore-idb-store "keys")
+
+(defn- open-keystore-idb!
+  "Opens the `bitecho-keystore` IndexedDB v1 handle and invokes `(on-open db resolve)` on success.
+   Ensures the `keys` object store exists on upgrade and resolves `on-error-val` on failure."
+  [idb on-error-val on-open]
+  (js/Promise.
+   (fn [resolve _]
+     (try
+       (let [req (.call (gobj/get idb "open") idb keystore-idb-name 1)]
+         (gobj/set req "onupgradeneeded"
+                   (fn [ev]
+                     (let [db (gobj/get (gobj/get ev "target") "result")]
+                       (when (and db (not (.contains (gobj/get db "objectStoreNames") keystore-idb-store)))
+                         (.call (gobj/get db "createObjectStore") db keystore-idb-store)))))
+         (gobj/set req "onsuccess"
+                   (fn [ev]
+                     (on-open (gobj/get (gobj/get ev "target") "result") resolve)))
+         (gobj/set req "onerror" (fn [_] (resolve on-error-val))))
+       (catch :default _ (resolve on-error-val))))))
+
+(defn- put-keystore-idb!
+  "Writes `record` to the `primary` slot of `bitecho-keystore` via `open-keystore-idb!`."
+  [idb record]
+  (open-keystore-idb!
+   idb false
+   (fn [db resolve]
+     (try
+       (let [tx (.call (gobj/get db "transaction") db keystore-idb-store "readwrite")
+             store (.call (gobj/get tx "objectStore") tx keystore-idb-store)]
+         (.call (gobj/get store "put") store record "primary")
+         (gobj/set tx "oncomplete" (fn [_] (resolve true)))
+         (gobj/set tx "onerror" (fn [_] (resolve false))))
+       (catch :default _ (resolve false))))))
+
 (defn persist-webcrypto-keypair-idb!
   "Best-effort stores a non-extractable WebCrypto `CryptoKey` handle in IndexedDB (`bitecho-keystore`)
    under canonical 88-hex SPKI pubkey format."
@@ -1170,27 +1226,7 @@
         idb (when gt (gobj/get gt "indexedDB"))]
     (if-not (and idb (fn? (gobj/get idb "open")))
       (js/Promise.resolve false)
-      (js/Promise.
-       (fn [resolve _]
-         (try
-           (let [req (.call (gobj/get idb "open") idb "bitecho-keystore" 1)]
-             (gobj/set req "onupgradeneeded"
-                       (fn [ev]
-                         (let [db (gobj/get (gobj/get ev "target") "result")]
-                           (when (and db (not (.contains (gobj/get db "objectStoreNames") "keys")))
-                             (.call (gobj/get db "createObjectStore") db "keys")))))
-             (gobj/set req "onsuccess"
-                       (fn [ev]
-                         (try
-                           (let [db (gobj/get (gobj/get ev "target") "result")
-                                 tx (.call (gobj/get db "transaction") db "keys" "readwrite")
-                                 store (.call (gobj/get tx "objectStore") tx "keys")]
-                             (.call (gobj/get store "put") store #js {"pubkey" spki-hex "privateKey" crypto-priv-key} "primary")
-                             (gobj/set tx "oncomplete" (fn [_] (resolve true)))
-                             (gobj/set tx "onerror" (fn [_] (resolve false))))
-                           (catch :default _ (resolve false)))))
-             (gobj/set req "onerror" (fn [_] (resolve false))))
-           (catch :default _ (resolve false))))))))
+      (put-keystore-idb! idb #js {"pubkey" spki-hex "privateKey" crypto-priv-key}))))
 
 (defn persist-wrapped-seed-webcrypto-idb!
   "Encrypts `privkey-bytes` (and optional `domain-sec`) under a newly generated non-extractable
@@ -1225,33 +1261,14 @@
                           (.then (fn [ct-seed]
                                    (-> (.call enc-fn subtle #js {:name "AES-GCM" :iv dom-iv} wrap-key dom-u8)
                                        (.then (fn [ct-dom]
-                                                (js/Promise.
-                                                 (fn [resolve _]
-                                                   (try
-                                                     (let [req (.call (gobj/get idb "open") idb "bitecho-keystore" 1)]
-                                                       (gobj/set req "onupgradeneeded"
-                                                                 (fn [ev]
-                                                                   (let [db (gobj/get (gobj/get ev "target") "result")]
-                                                                     (when (and db (not (.contains (gobj/get db "objectStoreNames") "keys")))
-                                                                       (.call (gobj/get db "createObjectStore") db "keys")))))
-                                                       (gobj/set req "onsuccess"
-                                                                 (fn [ev]
-                                                                   (try
-                                                                     (let [db (gobj/get (gobj/get ev "target") "result")
-                                                                           tx (.call (gobj/get db "transaction") db "keys" "readwrite")
-                                                                           store (.call (gobj/get tx "objectStore") tx "keys")
-                                                                           rec #js {"pubkey" spki-hex
-                                                                                    "wrapKey" wrap-key
-                                                                                    "iv" iv
-                                                                                    "wrappedSeed" (js/Uint8Array. ct-seed)
-                                                                                    "domainIv" dom-iv
-                                                                                    "wrappedDomainSec" (js/Uint8Array. ct-dom)}]
-                                                                       (.call (gobj/get store "put") store rec "primary")
-                                                                       (gobj/set tx "oncomplete" (fn [_] (resolve true)))
-                                                                       (gobj/set tx "onerror" (fn [_] (resolve false))))
-                                                                     (catch :default _ (resolve false)))))
-                                                       (gobj/set req "onerror" (fn [_] (resolve false))))
-                                                     (catch :default _ (resolve false)))))))))))))
+                                                (put-keystore-idb!
+                                                 idb
+                                                 #js {"pubkey" spki-hex
+                                                      "wrapKey" wrap-key
+                                                      "iv" iv
+                                                      "wrappedSeed" (js/Uint8Array. ct-seed)
+                                                      "domainIv" dom-iv
+                                                      "wrappedDomainSec" (js/Uint8Array. ct-dom)})))))))))
              (.catch (fn [_] false))))))))
 
 (defn load-webcrypto-keypair-idb!
@@ -1262,58 +1279,47 @@
         idb (when gt (gobj/get gt "indexedDB"))]
     (if-not (and idb (fn? (gobj/get idb "open")))
       (js/Promise.resolve {:ok? false :error :indexeddb-unavailable})
-      (js/Promise.
-       (fn [resolve _]
+      (open-keystore-idb!
+       idb {:ok? false :error :webcrypto-idb-open-error}
+       (fn [db resolve]
          (try
-           (let [req (.call (gobj/get idb "open") idb "bitecho-keystore" 1)]
-             (gobj/set req "onupgradeneeded"
-                       (fn [ev]
-                         (let [db (gobj/get (gobj/get ev "target") "result")]
-                           (when (and db (not (.contains (gobj/get db "objectStoreNames") "keys")))
-                             (.call (gobj/get db "createObjectStore") db "keys")))))
-             (gobj/set req "onsuccess"
-                       (fn [ev]
-                         (try
-                           (let [db (gobj/get (gobj/get ev "target") "result")]
-                             (if (or (nil? db) (not (.contains (gobj/get db "objectStoreNames") "keys")))
-                               (resolve {:ok? false :error :webcrypto-idb-empty})
-                               (let [tx (.call (gobj/get db "transaction") db "keys" "readonly")
-                                     store (.call (gobj/get tx "objectStore") tx "keys")
-                                     greq (.call (gobj/get store "get") store "primary")]
-                                 (gobj/set greq "onsuccess"
-                                           (fn [gev]
-                                             (let [rec (gobj/get (gobj/get gev "target") "result")
-                                                   pk (when rec (gobj/get rec "pubkey"))
-                                                   norm-pk (normalize-ed25519-spki-hex pk)
-                                                   priv-k (when rec (gobj/get rec "privateKey"))
-                                                   wrap-k (when rec (gobj/get rec "wrapKey"))
-                                                   iv (when rec (gobj/get rec "iv"))
-                                                   wrapped-seed (when rec (gobj/get rec "wrappedSeed"))
-                                                   dom-iv (when rec (gobj/get rec "domainIv"))
-                                                   wrapped-dom (when rec (gobj/get rec "wrappedDomainSec"))]
-                                               (cond
-                                                 (and (string? norm-pk) (some? wrap-k) (some? iv) (some? wrapped-seed))
-                                                 (resolve {:ok? true
-                                                           :mode :wrapped-seed
-                                                           :pubkey norm-pk
-                                                           :wrap-key wrap-k
-                                                           :iv iv
-                                                           :wrapped-seed wrapped-seed
-                                                           :domain-iv dom-iv
-                                                           :wrapped-domain-sec wrapped-dom})
+           (if (or (nil? db) (not (.contains (gobj/get db "objectStoreNames") keystore-idb-store)))
+             (resolve {:ok? false :error :webcrypto-idb-empty})
+             (let [tx (.call (gobj/get db "transaction") db keystore-idb-store "readonly")
+                   store (.call (gobj/get tx "objectStore") tx keystore-idb-store)
+                   greq (.call (gobj/get store "get") store "primary")]
+               (gobj/set greq "onsuccess"
+                         (fn [gev]
+                           (let [rec (gobj/get (gobj/get gev "target") "result")
+                                 pk (when rec (gobj/get rec "pubkey"))
+                                 norm-pk (normalize-ed25519-spki-hex pk)
+                                 priv-k (when rec (gobj/get rec "privateKey"))
+                                 wrap-k (when rec (gobj/get rec "wrapKey"))
+                                 iv (when rec (gobj/get rec "iv"))
+                                 wrapped-seed (when rec (gobj/get rec "wrappedSeed"))
+                                 dom-iv (when rec (gobj/get rec "domainIv"))
+                                 wrapped-dom (when rec (gobj/get rec "wrappedDomainSec"))]
+                             (cond
+                               (and (string? norm-pk) (some? wrap-k) (some? iv) (some? wrapped-seed))
+                               (resolve {:ok? true
+                                         :mode :wrapped-seed
+                                         :pubkey norm-pk
+                                         :wrap-key wrap-k
+                                         :iv iv
+                                         :wrapped-seed wrapped-seed
+                                         :domain-iv dom-iv
+                                         :wrapped-domain-sec wrapped-dom})
 
-                                                 (and (string? norm-pk) (some? priv-k))
-                                                 (resolve {:ok? true
-                                                           :mode :ed25519-cryptokey
-                                                           :pubkey norm-pk
-                                                           :private-key priv-k})
+                               (and (string? norm-pk) (some? priv-k))
+                               (resolve {:ok? true
+                                         :mode :ed25519-cryptokey
+                                         :pubkey norm-pk
+                                         :private-key priv-k})
 
-                                                 :else
-                                                 (resolve {:ok? false :error :webcrypto-idb-empty})))))
-                                 (gobj/set greq "onerror" (fn [_] (resolve {:ok? false :error :webcrypto-idb-read-error}))))))
-                           (catch :default _ (resolve {:ok? false :error :webcrypto-idb-read-error})))))
-             (gobj/set req "onerror" (fn [_] (resolve {:ok? false :error :webcrypto-idb-open-error}))))
-           (catch :default _ (resolve {:ok? false :error :webcrypto-idb-open-error}))))))))
+                               :else
+                               (resolve {:ok? false :error :webcrypto-idb-empty})))))
+               (gobj/set greq "onerror" (fn [_] (resolve {:ok? false :error :webcrypto-idb-read-error})))))
+           (catch :default _ (resolve {:ok? false :error :webcrypto-idb-read-error}))))))))
 
 (defn restore-webcrypto-key-provider-from-idb!
   "Restores a persisted WebCrypto keystore record from IndexedDB (`bitecho-keystore`) onto
@@ -2279,7 +2285,7 @@
                                                                :reason (if (keyword? err-k) (name err-k) (str err-k))
                                                                :subnet-id sub
                                                                :timestamp-ms (.now js/Date)})))
-                           (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                           (persist-node-state! @node-atom)
                            (notify-ui-listeners!))))]
                  (-> (browser-read-auth-fetch-async!
                       node-atom
@@ -2867,6 +2873,38 @@
               (hub-pers/safe-map-get agent-entry "pubkey")))
         target)))
 
+(defn- commit-hub-cmd-res!
+  "Commits a `hub-dispatch/handle-command` result onto `na`: updates `:light-state` &
+   `:sessions` (plus optional `update-state-fn`), routes `:net-envelopes`, triggers
+   `:p2p-dial` / `:p2p-close-peer`, emits `:stdout-events`, persists, and notifies UI.
+   Returns `{:ok? bool :resp resp :out-envs envs}`."
+  ([na cmd-res] (commit-hub-cmd-res! na cmd-res nil))
+  ([na cmd-res {:keys [route-fn update-state-fn]}]
+   (let [new-st (:state cmd-res)
+         out-envs (:net-envelopes cmd-res)
+         resp (:response cmd-res)
+         cmd-ok? (boolean (get resp "ok" true))
+         dispatch-fn (or route-fn route-browser-envelope!)]
+     (swap! na (fn [curr]
+                 (let [base (-> curr
+                                (assoc :light-state new-st)
+                                (assoc :sessions (:sessions new-st)))]
+                   (if update-state-fn (update-state-fn base cmd-ok?) base))))
+     (doseq [env out-envs]
+       (dispatch-fn na env))
+     (when-let [dial-info (:p2p-dial cmd-res)]
+       (dial-browser-p2p-peer! na dial-info))
+     (when-let [close-info (:p2p-close-peer cmd-res)]
+       (close-browser-p2p-peer! na close-info))
+     (when-let [evs (seq (:stdout-events cmd-res))]
+       (let [now-ms (.now js/Date)]
+         (doseq [ev evs]
+           (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
+             (emit-browser-event! na ui-ev)))))
+     (persist-node-state! @na)
+     (notify-ui-listeners!)
+     {:ok? cmd-ok? :resp resp :out-envs out-envs})))
+
 (defn open-channel
   "Initiates a cryptographically signed channel offer to callee over the live mesh DataChannel.
    Returns {:ok false :error 'not-connected'} if no channels are open and phase is not :open."
@@ -2913,18 +2951,8 @@
                                                              "price" (or price 10)
                                                              "burn" (or burn 500)}
                                                             privkey)
-                       new-st (:state cmd-res)
-                       out-envs (:net-envelopes cmd-res)
-                       resp (:response cmd-res)
-                       cmd-ok? (boolean (get resp "ok" true))]
-                   (swap! na (fn [curr]
-                               (-> curr
-                                   (assoc :light-state new-st)
-                                   (assoc :sessions (:sessions new-st)))))
-                   (doseq [env out-envs]
-                     (send-to-all-channels! na env))
-                   (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-                   (notify-ui-listeners!)
+                       {:keys [ok? resp out-envs]} (commit-hub-cmd-res! na cmd-res {:route-fn send-to-all-channels!})
+                       cmd-ok? ok?]
                    (clj->js (cond-> {:ok cmd-ok?
                                      :reused false
                                      :callee callee
@@ -2945,18 +2973,8 @@
        (let [cmd-res (hub-dispatch/handle-command (:light-state node)
                                                   {"cmd" "accept" "session_id" session-id}
                                                   privkey)
-             new-st (:state cmd-res)
-             out-envs (:net-envelopes cmd-res)
-             resp (:response cmd-res)
-             cmd-ok? (boolean (get resp "ok" true))]
-         (swap! na (fn [curr]
-                     (-> curr
-                         (assoc :light-state new-st)
-                         (assoc :sessions (:sessions new-st)))))
-         (doseq [env out-envs]
-           (route-browser-envelope! na env))
-         (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-         (notify-ui-listeners!)
+             {:keys [ok? resp]} (commit-hub-cmd-res! na cmd-res)
+             cmd-ok? ok?]
          (clj->js (cond-> {:ok cmd-ok?
                            :sessionId session-id
                            :response resp}
@@ -3045,7 +3063,7 @@
                                         :status :sent}))))))
          (doseq [env out-envs]
            (route-browser-envelope! na env))
-         (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+         (persist-node-state! @na)
          (notify-ui-listeners!)
          (clj->js (cond-> {:ok cmd-ok?
                            :peer resolved-peer-label
@@ -3066,7 +3084,7 @@
                    (-> curr
                        (update-in [:light-state :sessions] dissoc sid)
                        (update :sessions dissoc sid))))
-       (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+       (persist-node-state! @na)
        (notify-ui-listeners!))
      (clj->js {:ok true :closedSessionId sid}))))
 
@@ -3844,8 +3862,32 @@
   [& _args]
   (clj->js (hub-dispatch/run-three-way-p2p-broadcast-demo)))
 
+(defn- run-p2p-signal-cmd!
+  "Shared implementation for `p2p-offer` and `p2p-answer` sealed ICE + mDNS signaling commands."
+  [cmd node-atom session-id opts]
+  (let [na (or node-atom @active-node-atom)]
+    (if-not na
+      (clj->js {:ok false :error "no-active-node"})
+      (let [node @na
+            privkey (:private-key (:keypair node))
+            opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+            candidates (or (:candidates opts-map) [])]
+        (if-not privkey
+          (clj->js {:ok false :error "hardware-unlock-required"})
+          (let [cmd-res (hub-dispatch/handle-command (:light-state node)
+                                                     (cond-> {"cmd" cmd
+                                                              "session_id" (str session-id)}
+                                                       (seq candidates) (assoc "candidates" candidates))
+                                                     privkey)
+                {:keys [ok? resp out-envs]} (commit-hub-cmd-res! na cmd-res)]
+            (clj->js (cond-> {:ok ok?
+                              :sessionId (str session-id)
+                              :envelopesSent (count out-envs)
+                              :response resp}
+                       (not ok?) (assoc :error (get resp "error"))))))))))
+
 (defn p2p-offer
-  "Initiates a direct P2P ICE + mDNS offer over an existing sealed session."
+  "Offers a direct P2P ICE + mDNS upgrade over an existing sealed session."
   ([session-id] (p2p-offer @active-node-atom session-id nil))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
@@ -3853,39 +3895,7 @@
      (p2p-offer arg1 arg2 nil)
      (p2p-offer @active-node-atom arg1 arg2)))
   ([node-atom session-id opts]
-   (let [na (or node-atom @active-node-atom)]
-     (if-not na
-       (clj->js {:ok false :error "no-active-node"})
-       (let [node @na
-             privkey (:private-key (:keypair node))
-             opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
-             candidates (or (:candidates opts-map) [])]
-         (if-not privkey
-           (clj->js {:ok false :error "hardware-unlock-required"})
-           (let [cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                      (cond-> {"cmd" "p2p-offer"
-                                                               "session_id" (str session-id)}
-                                                        (seq candidates) (assoc "candidates" candidates))
-                                                      privkey)
-                 new-st (:state cmd-res)
-                 out-envs (:net-envelopes cmd-res)
-                 resp (:response cmd-res)
-                 cmd-ok? (boolean (get resp "ok" true))]
-             (swap! na (fn [curr]
-                         (-> curr
-                             (assoc :light-state new-st)
-                             (assoc :sessions (:sessions new-st)))))
-             (doseq [env out-envs]
-               (route-browser-envelope! na env))
-             (when-let [dial-info (:p2p-dial cmd-res)]
-               (dial-browser-p2p-peer! na dial-info))
-             (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-             (notify-ui-listeners!)
-             (clj->js (cond-> {:ok cmd-ok?
-                               :sessionId (str session-id)
-                               :envelopesSent (count out-envs)
-                               :response resp}
-                        (not cmd-ok?) (assoc :error (get resp "error")))))))))))
+   (run-p2p-signal-cmd! "p2p-offer" node-atom session-id opts)))
 
 (defn p2p-answer
   "Answers a pending direct P2P ICE + mDNS offer over an existing sealed session."
@@ -3896,39 +3906,7 @@
      (p2p-answer arg1 arg2 nil)
      (p2p-answer @active-node-atom arg1 arg2)))
   ([node-atom session-id opts]
-   (let [na (or node-atom @active-node-atom)]
-     (if-not na
-       (clj->js {:ok false :error "no-active-node"})
-       (let [node @na
-             privkey (:private-key (:keypair node))
-             opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
-             candidates (or (:candidates opts-map) [])]
-         (if-not privkey
-           (clj->js {:ok false :error "hardware-unlock-required"})
-           (let [cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                      (cond-> {"cmd" "p2p-answer"
-                                                               "session_id" (str session-id)}
-                                                        (seq candidates) (assoc "candidates" candidates))
-                                                      privkey)
-                 new-st (:state cmd-res)
-                 out-envs (:net-envelopes cmd-res)
-                 resp (:response cmd-res)
-                 cmd-ok? (boolean (get resp "ok" true))]
-             (swap! na (fn [curr]
-                         (-> curr
-                             (assoc :light-state new-st)
-                             (assoc :sessions (:sessions new-st)))))
-             (doseq [env out-envs]
-               (route-browser-envelope! na env))
-             (when-let [dial-info (:p2p-dial cmd-res)]
-               (dial-browser-p2p-peer! na dial-info))
-             (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-             (notify-ui-listeners!)
-             (clj->js (cond-> {:ok cmd-ok?
-                               :sessionId (str session-id)
-                               :envelopesSent (count out-envs)
-                               :response resp}
-                        (not cmd-ok?) (assoc :error (get resp "error")))))))))))
+   (run-p2p-signal-cmd! "p2p-answer" node-atom session-id opts)))
 
 (defn set-p2p-channel-state
   "Sets the direct P2P transport connectivity status for a session per Rule 4."
@@ -3959,21 +3937,8 @@
                        err-val (assoc "error" (str err-val))
                        (some? gen-val) (assoc "generation" (long gen-val)))
              cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
-             new-st (:state cmd-res)
-             resp (:response cmd-res)
-             cmd-ok? (boolean (get resp "ok" true))]
-         (swap! na (fn [curr]
-                     (-> curr
-                         (assoc :light-state new-st)
-                         (assoc :sessions (:sessions new-st)))))
-         (when-let [close-info (:p2p-close-peer cmd-res)]
-           (close-browser-p2p-peer! na close-info))
-         (let [now-ms (.now js/Date)]
-           (doseq [ev (:stdout-events cmd-res)]
-             (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
-               (emit-browser-event! na ui-ev))))
-         (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-         (notify-ui-listeners!)
+             {:keys [ok? resp]} (commit-hub-cmd-res! na cmd-res)
+             cmd-ok? ok?]
          (clj->js (cond-> {:ok cmd-ok?
                            :sessionId (str session-id)
                            :connected (boolean connected?)
@@ -3998,7 +3963,7 @@
                                    (cond-> (update-in n [:light-state :diagnostics :broadcast-missing-mldsa65-keypair] (fnil inc 0))
                                      (not (get-in n [:light-state :last-live-mldsa65-error]))
                                      (assoc-in [:light-state :last-live-mldsa65-error] err-str))))]
-        (browser/persist-state! (browser/sanitize-state-for-persistence updated-st))
+        (persist-node-state! updated-st)
         (notify-ui-listeners!)
         {:error err-str}))))
 
@@ -4041,16 +4006,13 @@
                                                        "subnet_id" (str eff-subnet)}
                                                       privkey
                                                       pqc-opts)
-                 new-st (:state cmd-res)
-                 out-envs (:net-envelopes cmd-res)
-                 resp (:response cmd-res)
-                 cmd-ok? (boolean (get resp "ok" true))]
-             (swap! na (fn [curr]
-                         (cond-> (-> curr
-                                     (assoc :light-state new-st)
-                                     (assoc :sessions (:sessions new-st)))
-                           cmd-ok?
-                           (update :chat-history
+                 {:keys [ok? resp out-envs]}
+                 (commit-hub-cmd-res!
+                  na cmd-res
+                  {:update-state-fn
+                   (fn [base ok?]
+                     (cond-> base
+                       ok? (update :chat-history
                                    (fn [h]
                                      (conj (vec (or h []))
                                            {:timestamp (.toISOString (js/Date.))
@@ -4058,13 +4020,8 @@
                                             :peer eff-subnet
                                             :sessionId eff-subnet
                                             :text (str text)
-                                            :status :sent}))))))
-             (doseq [env out-envs]
-               (route-browser-envelope! na env))
-             (when-let [dial-info (:p2p-dial cmd-res)]
-               (dial-browser-p2p-peer! na dial-info))
-             (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-             (notify-ui-listeners!)
+                                            :status :sent})))))})
+                 cmd-ok? ok?]
              (clj->js (cond-> {:ok cmd-ok?
                                :subnetId eff-subnet
                                :text (str text)
@@ -4092,6 +4049,18 @@
      (reset! anchor-state-atom new-st)
      (clj->js (redact-for-js (hub-fed/anchor-dashboard-view new-st))))))
 
+(defn- apply-and-format-webauthn-result!
+  "Applies a hardware identity result and returns JS-safe fields while preserving
+   privacy-safe Stage 1 diagnostics outside the IndexedDB allowlist (BIP-010 P-WEB-1, Rule 5)."
+  [res]
+  (apply-hardware-identity! res)
+  (let [safe (redact-for-js res)]
+    (clj->js (cond-> safe
+               (:error res) (assoc :error (:error res))
+               (:failure-stage res) (assoc :failure-stage (:failure-stage res))
+               (:failure-reason res) (assoc :failure-reason (:failure-reason res))
+               (:diagnostics res) (assoc :diagnostics (:diagnostics res))))))
+
 (defn create-discoverable-credential
   "Invokes WebAuthn navigator.credentials.create with discoverable resident key
    and PRF extension for hardware seed generation. Returns a Promise."
@@ -4107,17 +4076,7 @@
          (fn [err res]
            (if err
              (reject (js/Error. (or (:error err) "credential-creation-failed")))
-             (do
-               (apply-hardware-identity! res)
-               (let [safe (redact-for-js res)
-                       ;; Preserve privacy-safe Stage 1 diagnostic fields that are outside the
-                       ;; IndexedDB persistence allowlist (BIP-010 P-WEB-1, Rule 5).
-                     with-diag (cond-> safe
-                                 (:error res) (assoc :error (:error res))
-                                 (:failure-stage res) (assoc :failure-stage (:failure-stage res))
-                                 (:failure-reason res) (assoc :failure-reason (:failure-reason res))
-                                 (:diagnostics res) (assoc :diagnostics (:diagnostics res)))]
-                 (resolve (clj->js with-diag))))))))))))
+             (resolve (apply-and-format-webauthn-result! res))))))))))
 
 (defn get-discoverable-credential
   "Invokes WebAuthn navigator.credentials.get to recover discoverable credential seed. Returns a Promise."
@@ -4132,17 +4091,7 @@
          (fn [err res]
            (if err
              (reject (js/Error. (or (:error err) "credential-get-failed")))
-             (do
-               (apply-hardware-identity! res)
-               (let [safe (redact-for-js res)
-                       ;; Preserve privacy-safe Stage 1 diagnostic fields that are outside the
-                       ;; IndexedDB persistence allowlist (BIP-010 P-WEB-1, Rule 5).
-                     with-diag (cond-> safe
-                                 (:error res) (assoc :error (:error res))
-                                 (:failure-stage res) (assoc :failure-stage (:failure-stage res))
-                                 (:failure-reason res) (assoc :failure-reason (:failure-reason res))
-                                 (:diagnostics res) (assoc :diagnostics (:diagnostics res)))]
-                 (resolve (clj->js with-diag))))))))))))
+             (resolve (apply-and-format-webauthn-result! res))))))))))
 
 (defn- zeroize-u8!
   [buf]
@@ -4333,7 +4282,7 @@
                                                                        :mldsa65-privkey-bytes (:private-key bundle)}))))
                                     ;; Persist sanitized public state ONLY (:principal-id + :sig-alg);
                                     ;; sanitize-state-for-persistence strips :live-mldsa65 & :keypair.
-                                    (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                                    (persist-node-state! @na)
                                     (notify-ui-listeners!)
                                     #js {"ok" true
                                          "principal_id" (:principal-id bundle)
@@ -5027,7 +4976,7 @@
                                (route-browser-envelope! node-atom env)))
                            (when-let [dial-info (:p2p-dial exec-res)]
                              (dial-browser-p2p-peer! node-atom dial-info))
-                           (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                           (persist-node-state! @node-atom)
                            (notify-ui-listeners!)))
                        (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
                          (cond
@@ -5103,7 +5052,7 @@
               (browser/execute-browser-cache-effects! (:cache-effects cmd-res) na))
             (doseq [env out-envs]
               (route-browser-envelope! na env))
-            (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+            (persist-node-state! @na)
             (notify-ui-listeners!)
             (clj->js resp)))))))
 
@@ -5258,7 +5207,7 @@
                                                           (-> curr
                                                               (update-in [:light-state :account :balance] (fn [b] (+ (long (or b 0)) amt)))
                                                               (update-in [:light-state :account :spendable] (fn [s] (+ (long (or s 0)) amt))))))
-                                              (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                                              (persist-node-state! @na)
                                               (notify-ui-listeners!))
                                             (resolve (clj->js c-map)))))))))))
               (.catch (fn [err]
@@ -5797,7 +5746,7 @@
                           (route-browser-envelope! node-atom env)))
                       (when-let [dial-info (:p2p-dial exec-res)]
                         (dial-browser-p2p-peer! node-atom dial-info))
-                      (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                      (persist-node-state! @node-atom)
                       (notify-ui-listeners!))
                     (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
                       (cond
@@ -5863,7 +5812,7 @@
   ([node-atom]
    (let [na (or node-atom @active-node-atom)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {:ok false :error "node-not-initialized"})
+       (node-not-initialized-promise)
        (let [node @na
              summary (browser/summarize-mesh-diagnostics (:mesh-conns node))
              p2p-peers (into {}
@@ -5921,9 +5870,9 @@
   ([] (list-petnames-v1 nil))
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized" "petnames" #js []})
+       (node-not-initialized-promise {"petnames" #js []})
        (let [entries (browser-cli/list-petname-entries @na)
              js-entries (clj->js (mapv (fn [e]
                                          {"pubkey" (:pubkey e)
@@ -5939,9 +5888,9 @@
   ([pubkey meta-opts] (set-petname-v1 pubkey meta-opts nil))
   ([pubkey meta-opts opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
+       (node-not-initialized-promise)
        (let [meta-clj (if (string? meta-opts)
                         {:petname meta-opts}
                         (js-params->clj-map meta-opts))
@@ -5953,7 +5902,7 @@
              (js/Promise.resolve #js {"ok" false "error" (name (:error res))}))
            (let [entry (:entry res)]
              (reset! na (:state res))
-             (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+             (persist-node-state! @na)
              (notify-ui-listeners!)
              (js/Promise.resolve #js {"ok" true
                                       "pubkey" (:pubkey entry)
@@ -5966,9 +5915,9 @@
   ([] (list-sessions-v1 nil))
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized" "sessions" #js []})
+       (node-not-initialized-promise {"sessions" #js []})
        (let [node @na
              sessions (or (get-in node [:light-state :sessions]) (:sessions node) {})
              items (mapv (fn [[sid s]]
@@ -5986,9 +5935,9 @@
   ([] (list-subnets-v1 nil))
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized" "subnets" #js []})
+       (node-not-initialized-promise {"subnets" #js []})
        (let [node @na
              light-st (:light-state node)
              raw-subs (or (:subscribed-subnets light-st) (:subnets light-st))
@@ -6005,9 +5954,9 @@
   ([subnets] (subscribe-subnets-v1 subnets nil))
   ([subnets opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
+       (node-not-initialized-promise)
        (let [node @na
              privkey (:private-key (:keypair node))
              raw-subs (if (and (some? subnets)
@@ -6028,7 +5977,7 @@
              new-st (:state cmd-res)
              resp (:response cmd-res)]
          (swap! na assoc :light-state new-st)
-         (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+         (persist-node-state! @na)
          (notify-ui-listeners!)
          (js/Promise.resolve #js {"ok" (boolean (get resp "ok" true))
                                   "subnets" (clj->js (vec (sort (hub-dispatch/effective-subscribed-subnets new-st))))}))))))
@@ -6041,7 +5990,7 @@
   ([arg1 arg2] (send-message-v1 arg1 arg2 nil))
   ([arg1 arg2 opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)
+         na (resolve-node-atom opts-clj)
          norm-arg1 (if (and (some? arg1) (= "object" (js* "typeof ~{}" arg1)) (not (map? arg1)))
                      (js-params->clj-map arg1)
                      arg1)
@@ -6142,7 +6091,7 @@
                                                   :error (when-not cmd-ok? (get resp "error"))}))))))
                  (doseq [diag-ev (:stdout-events committed)]
                    (emit-browser-event! na (assoc diag-ev :type "diagnose" :timestamp-ms (.now js/Date))))
-                 (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                 (persist-node-state! @na)
                  (notify-ui-listeners!)
                  (js/Promise.resolve #js {"ok" cmd-ok?
                                           "sessionId" out-sid
@@ -6208,7 +6157,7 @@
   ([arg1 arg2] (send-broadcast-v1 arg1 arg2 nil))
   ([arg1 arg2 opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)
+         na (resolve-node-atom opts-clj)
          norm-arg1 (if (and (some? arg1) (= "object" (js* "typeof ~{}" arg1)) (not (map? arg1)))
                      (js-params->clj-map arg1)
                      arg1)
@@ -6268,7 +6217,7 @@
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
                  (swap! na assoc :light-state (:state prep-res))
-                 (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                 (persist-node-state! @na)
                  (notify-ui-listeners!)
                  (js/Promise.resolve #js {"ok" false
                                           "subnetId" sub-id
@@ -6324,7 +6273,7 @@
                                                    out-suite-id (assoc :suiteId out-suite-id))))))))
                  (doseq [diag-ev (:stdout-events committed)]
                    (emit-browser-event! na (assoc diag-ev :type "diagnose" :timestamp-ms (.now js/Date))))
-                 (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                 (persist-node-state! @na)
                  (notify-ui-listeners!)
                  (js/Promise.resolve #js {"ok" cmd-ok?
                                           "subnetId" out-sub
@@ -6549,7 +6498,7 @@
                              next-node (swap! na update-in [:light-state :spend-dacs]
                                               (fn [cur]
                                                 (merge (if (map? cur) cur {}) prov-entry)))]
-                         (browser/persist-state! (browser/sanitize-state-for-persistence next-node))
+                         (persist-node-state! next-node)
                          next-node))
         _ (when-let [diag (:diagnose prov-res)]
             (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
@@ -6694,7 +6643,7 @@
    Returns `Promise<{ ok, cid, bytes: Uint8Array, contentType, error, ... }>`."
   [opts]
   (let [opts-clj (js-params->clj-map opts)
-        na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)
+        na (resolve-node-atom opts-clj)
         plan (browser-cli/build-artifact-fetch-plan opts-clj)]
     (cond
       (not (:ok? plan))
@@ -7023,7 +6972,7 @@
                 committed (hub-identity/commit-directory-register-outcome cur-light exec-res outcome)]
             (when (:state committed)
               (swap! node-atom assoc :light-state (:state committed))
-              (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+              (persist-node-state! @node-atom)
               (notify-ui-listeners!))
             (resolve (clj->js (:response committed)))))]
     (cond
@@ -7108,7 +7057,7 @@
                 committed (browser/commit-directory-lookup-http-outcome cur-light cmd-map outcome)]
             (when (:state committed)
               (swap! node-atom assoc :light-state (:state committed))
-              (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+              (persist-node-state! @node-atom)
               (notify-ui-listeners!))
             (resolve (clj->js (or (:response committed) orig-resp)))))]
     (if-not (:ok? plan)
@@ -7138,7 +7087,7 @@
                                                     (do
                                                       (when (:state candidate)
                                                         (swap! node-atom assoc :light-state (:state candidate))
-                                                        (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                                                        (persist-node-state! @node-atom)
                                                         (notify-ui-listeners!))
                                                       (resolve (clj->js (:response candidate))))
                                                     (do
@@ -7231,7 +7180,7 @@
                                   (:actor-freshness fold-res))
                        _ (when (and (not= next-seqs prev-seqs) node-atom @node-atom)
                            (swap! node-atom assoc-in [:light-state :tracker-actor-high-water-seqs] next-seqs)
-                           (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom)))
+                           (persist-node-state! @node-atom))
                        verified-cnt (count (filter :verified? (vals (:actor-freshness fold-res))))
                        verified-required-cnt (count (filter (fn [[a f]]
                                                               (and (contains? required-actors a)
@@ -7267,9 +7216,9 @@
   ([] (list-pending-offers-v11 nil))
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized" "pendingOffers" #js []})
+       (node-not-initialized-promise {"pendingOffers" #js []})
        (let [pending (or (get-in @na [:light-state :pending-offers]) {})
              entries (mapv (fn [[k v]]
                              (let [m (if (map? v) v {:offer v})]
@@ -7283,11 +7232,11 @@
   ([callee] (open-channel-v11 callee nil))
   ([callee opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)
+         na (resolve-node-atom opts-clj)
          price (long (or (:price opts-clj) (get opts-clj "price") 10))
          deposit (long (or (:deposit opts-clj) (get opts-clj "deposit") 500))]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
+       (node-not-initialized-promise)
        (js/Promise.resolve (open-channel na callee price deposit))))))
 
 (defn open-session-v11
@@ -7301,9 +7250,9 @@
   ([offer] (accept-offer-v11 offer nil))
   ([offer opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
+       (node-not-initialized-promise)
        (js/Promise.resolve (accept-offer na offer))))))
 
 (defn approve-offer-v11
@@ -7337,9 +7286,9 @@
   ([] (save-identity-v11 nil))
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+         na (resolve-node-atom opts-clj)]
      (if-not (and na @na)
-       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
+       (node-not-initialized-promise)
        (let [pk (or (:pubkey @na) (get-in @na [:light-state :pubkey]))]
          (-> (save-state-to-indexed-db na)
              (.then (fn [res]
@@ -7377,7 +7326,7 @@
   ([manifest-cid] (get-chunked-artifact-v11 manifest-cid nil))
   ([manifest-cid opts]
    (let [opts-clj (js-params->clj-map opts)
-         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)
+         na (resolve-node-atom opts-clj)
          raw-cid (str/lower-case (str/trim (str (or manifest-cid ""))))
          mirrors (vec (or (:relay-urls opts-clj)
                           (get opts-clj "relayUrls")
@@ -7712,7 +7661,7 @@
                                   (cond-> (assoc curr :kem-member-keys (:member-keys healed))
                                     (map? (:kem-keys healed))
                                     (assoc-in [:light-state :kem-keys] (:kem-keys healed)))))
-                      (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                      (persist-node-state! @na)
                       healed)
                     res))
                 res))))))))
@@ -7725,8 +7674,7 @@
                :else (js->clj opts-js :keywordize-keys true))
         na (or (:node-atom opts) (:nodeAtom opts) @active-node-atom)]
     (if-not (and na @na)
-      (js/Promise.resolve
-       (clj->js {"ok" false "cmd" verb "error" "node-not-initialized"}))
+      (node-not-initialized-promise {"cmd" verb})
       (let [node @na
             provider (active-browser-key-provider node)
             rotate? (boolean (or default-rotate?
@@ -7764,7 +7712,7 @@
                      (-> curr
                          (assoc-in [:light-state :kem-keys] kem-pub)
                          (assoc :kem-member-keys (:member-keys res)))))
-            (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+            (persist-node-state! @na)
             (notify-ui-listeners!)
             (js/Promise.resolve
              (clj->js {"ok" true
@@ -8219,7 +8167,7 @@
               (fn []
                 (let [na @active-node-atom]
                   (if-not na
-                    (js/Promise.resolve (clj->js {"ok" false "error" "node-not-initialized"}))
+                    (node-not-initialized-promise)
                     (let [node @na
                           provider (active-browser-key-provider node)
                           tier (kp/security-tier provider)]
@@ -8235,7 +8183,7 @@
               (fn []
                 (let [na @active-node-atom]
                   (if-not na
-                    (js/Promise.resolve (clj->js {"ok" false "error" "node-not-initialized"}))
+                    (node-not-initialized-promise)
                     (-> (create-browser-webcrypto-key-provider! na)
                         (.then (fn [res]
                                  (clj->js {"ok" (boolean (:ok? res))
@@ -8247,7 +8195,7 @@
               (fn [msg]
                 (let [na @active-node-atom]
                   (if-not na
-                    (js/Promise.resolve (clj->js {"ok" false "error" "node-not-initialized"}))
+                    (node-not-initialized-promise)
                     (let [provider (active-browser-key-provider @na)
                           msg-u8 (cond
                                    (instance? js/Uint8Array msg) msg
@@ -8265,7 +8213,7 @@
               (fn [req]
                 (let [na @active-node-atom]
                   (if-not na
-                    (js/Promise.resolve (clj->js {"ok" false "error" "node-not-initialized"}))
+                    (node-not-initialized-promise)
                     (let [m (if (map? req) req (js->clj req :keywordize-keys true))
                           subnet (str (or (:subnet m) (:subnet-id m) ""))
                           path (str (or (:path m) ""))
