@@ -519,68 +519,24 @@
                 (str (js/JSON.stringify (clj->js (status-core/sanitize-log-payload (assoc diag-out :ts now-ms)))) "\n"))))
     (catch :default _ nil)))
 
-(defn- apply-shell-event!
-  ([shell-atom event]
-   (apply-shell-event! shell-atom event nil))
-  ([shell-atom event close-fn]
-   (let [effs (state-root/swap-transition! shell-atom #(core-infra/transition-shell % event))]
-     (doseq [eff effs]
-       (cond
-         (and (= :close-resources (:effect eff)) close-fn)
-         (try (close-fn (:resources eff)) (catch :default _ nil))
-
-         (= :diagnose (:effect eff))
-         (log-diagnostic! eff)))
-     @shell-atom)))
+(def ^:private apply-shell-event!
+  (server-shared/make-shell-event-applier log-diagnostic!))
 
 ;; =============================================================================
-;; 2. AES-256-GCM TLS Secret & Decryption (Exact JVM Parity with shell/infra.clj)
+;; 2. AES-256-GCM TLS Decryption Adapter (Delegates core logic to server-shared)
 ;; =============================================================================
 
-(defn- resolve-tls-secret
-  [{:keys [tls-secret tls-secret-file]}]
-  (cond
-    (and (some? tls-secret) (fressian/bytes? tls-secret) (pos? (fressian/count-bytes tls-secret)))
-    (u8->buf tls-secret)
-
-    (and (string? tls-secret) (not (str/blank? tls-secret)))
-    (let [s (str/trim tls-secret)]
-      (if (re-matches #"[0-9a-fA-F]{64}" s)
-        (.from js/Buffer (str/lower-case s) "hex")
-        (.from js/Buffer s "utf8")))
-
-    (and (string? tls-secret-file) (.existsSync node-fs tls-secret-file))
-    (let [s (str/trim (.readFileSync node-fs tls-secret-file "utf8"))]
-      (when-not (str/blank? s)
-        (if (re-matches #"[0-9a-fA-F]{64}" s)
-          (.from js/Buffer (str/lower-case s) "hex")
-          (.from js/Buffer s "utf8"))))
-
-    :else nil))
-
-(defn- normalize-32-byte-secret
-  [secret-buf]
-  (cond
-    (and secret-buf (= 32 (.-length secret-buf))) secret-buf
-    secret-buf (-> (.createHash node-crypto "sha256") (.update secret-buf) (.digest))
-    :else (throw (ex-info "Invalid 32-byte TLS cluster secret" {}))))
-
-(defn- decrypt-tls-key-pem
-  "Decrypts JVM-encrypted `{:iv <bytes> :ciphertext <bytes-with-16B-gcm-tag>}` using Node `aes-256-gcm`."
-  [secret-buf {:keys [iv ciphertext]}]
-  (let [key-buf (normalize-32-byte-secret secret-buf)
+(defn- node-aes-gcm-decrypt
+  [key-bytes iv ciphertext]
+  (let [key-buf (u8->buf key-bytes)
         iv-buf (u8->buf iv)
         ct-all (u8->buf ciphertext)
-        ct-len (.-length ct-all)]
-    (when (< ct-len 16)
-      (throw (ex-info "AES-GCM ciphertext too short" {:len ct-len})))
-    (let [ct-body (.subarray ct-all 0 (- ct-len 16))
-          auth-tag (.subarray ct-all (- ct-len 16))
-          decipher (.createDecipheriv node-crypto "aes-256-gcm" key-buf iv-buf)]
-      (.setAuthTag decipher auth-tag)
-      (let [p1 (.update decipher ct-body)
-            p2 (.final decipher)]
-        (.toString (.concat js/Buffer #js [p1 p2]) "utf8")))))
+        ct-len (.-length ct-all)
+        ct-body (.subarray ct-all 0 (- ct-len 16))
+        auth-tag (.subarray ct-all (- ct-len 16))
+        decipher (.createDecipheriv node-crypto "aes-256-gcm" key-buf iv-buf)]
+    (.setAuthTag decipher auth-tag)
+    (.toString (.concat js/Buffer #js [(.update decipher ct-body) (.final decipher)]) "utf8")))
 
 (defn- node-relay-auth-hmac
   [secret-buf endpoint body-buf]
@@ -792,28 +748,68 @@
           (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-io-error :cid ncid :detail (.-message e)})
           {:ok? false :error :blob-io-error})))))
 
-(defn- save-pointers-snapshot!
-  "Zero-Sync-IO async pointer snapshot persistence via `atomic-write-file-async!`."
+(defn- write-pointers-snapshot-now!
   [state-dir subnet-state shell-atom]
-  (when state-dir
-    (try
-      (let [dest (.join node-path state-dir "subnet-pointers.fressian")
-            payload (cond-> {:subnet-id (:subnet-id subnet-state)
-                             :policy (:policy subnet-state)
-                             :pointers (get-in subnet-state [:data :pointers] {})}
-                      (some? (:policy-seq-floor subnet-state))
-                      (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
-                      (map? (:operational-params subnet-state))
-                      (assoc :operational-params (:operational-params subnet-state)))
-            encoded (fressian/encode-canonical payload)]
-        (-> (node-shell/atomic-write-file-async! dest (u8->buf encoded) nil)
-            (.catch (fn [e]
-                      (apply-shell-event! shell-atom
-                                          {:type :diagnose
-                                           :reason :snapshot-save-failed
-                                           :detail (or (.-message e) (str e))})))))
-      (catch :default e
-        (apply-shell-event! shell-atom {:type :diagnose :reason :snapshot-save-failed :detail (.-message e)})))))
+  (try
+    (let [dest (.join node-path state-dir "subnet-pointers.fressian")
+          payload (cond-> {:subnet-id (:subnet-id subnet-state)
+                           :policy (:policy subnet-state)
+                           :pointers (get-in subnet-state [:data :pointers] {})}
+                    (some? (:policy-seq-floor subnet-state))
+                    (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
+                    (map? (:operational-params subnet-state))
+                    (assoc :operational-params (:operational-params subnet-state)))
+          encoded (fressian/encode-canonical payload)]
+      (swap! runtime-metrics-atom assoc-in [:pointer-snapshot-debounce :last-saved-ms] (.now js/Date))
+      (-> (node-shell/atomic-write-file-async! dest (u8->buf encoded) nil)
+          (.catch (fn [e]
+                    (apply-shell-event! shell-atom
+                                        {:type :diagnose
+                                         :reason :snapshot-save-failed
+                                         :detail (or (.-message e) (str e))})))))
+    (catch :default e
+      (apply-shell-event! shell-atom {:type :diagnose :reason :snapshot-save-failed :detail (.-message e)}))))
+
+(defn- save-pointers-snapshot!
+  "Zero-Sync-IO async pointer snapshot persistence via `atomic-write-file-async!`.
+   Wave 23A: Nominal path persists immediately; under `:elevated`/`:shedding` pressure,
+   debounces trailing encodes via `obs/decide-pointer-snapshot-backoff` with counted `:diagnose`."
+  ([state-dir subnet-state shell-atom]
+   (save-pointers-snapshot! state-dir subnet-state shell-atom nil))
+  ([state-dir subnet-state shell-atom {:keys [force? subnet-atom]}]
+   (when state-dir
+     (let [rm @runtime-metrics-atom
+           now-ms (.now js/Date)
+           dec-res (obs/decide-pointer-snapshot-backoff
+                    {:force? (boolean force?)
+                     :last-saved-ms (get-in rm [:pointer-snapshot-debounce :last-saved-ms] 0)
+                     :now-ms now-ms
+                     :pressure-state (get-in rm [:defense-state :pressure-state])})]
+       (if (:persist? dec-res)
+         (do
+           (when-let [prev-tid (get-in rm [:pointer-snapshot-debounce :timer-id])]
+             (js/clearTimeout prev-tid)
+             (swap! runtime-metrics-atom update :pointer-snapshot-debounce dissoc :timer-id :pending-state))
+           (write-pointers-snapshot-now! state-dir subnet-state shell-atom))
+         (do
+           (swap! runtime-metrics-atom
+                  (fn [m]
+                    (-> m
+                        (update-in [:diagnostics :pointer-snapshot-backoff-shedding] (fnil inc 0))
+                        (assoc-in [:pointer-snapshot-debounce :pending-state] subnet-state))))
+           (doseq [eff (:effects dec-res)]
+             (log-diagnostic! eff))
+           (when-not (get-in @runtime-metrics-atom [:pointer-snapshot-debounce :timer-id])
+             (let [tid (js/setTimeout
+                        (fn []
+                          (let [latest (or (when subnet-atom @subnet-atom)
+                                           (get-in @runtime-metrics-atom [:pointer-snapshot-debounce :pending-state]))]
+                            (swap! runtime-metrics-atom update :pointer-snapshot-debounce dissoc :timer-id :pending-state)
+                            (when latest
+                              (write-pointers-snapshot-now! state-dir latest shell-atom))))
+                        (long (:delay-ms dec-res)))]
+               (when (.-unref tid) (.unref tid))
+               (swap! runtime-metrics-atom assoc-in [:pointer-snapshot-debounce :timer-id] tid)))))))))
 
 (defn- load-pointers-snapshot
   [state-dir shell-atom]
@@ -1120,27 +1116,9 @@
                    :file-path (:path disk-res)})
                 {:ok? false :error :missing-blob :cid ncid}))))))))
 
-(defn- resolve-path-blob!
-  [rt path now-ms]
-  (let [inst @(:subnet-atom rt)
-        sid (:subnet-id inst)
-        path-str (str path)
-        raw-ptr (or (get-in inst [:data :pointers [(str sid) path-str]])
-                    (get-in inst [:pointers [(str sid) path-str]])
-                    (get-in inst [:pointers path-str]))
-        tombstoned? (boolean (or (contains? (:tombstones inst) path-str)
-                                 (contains? (get-in inst [:data :tombstones]) path-str)
-                                 (and raw-ptr (nil? (:pointer/target raw-ptr)))))
-        denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))
-        raw-cid (when-let [t (:pointer/target raw-ptr)] (core-infra/normalize-cid t))
-        denied-cid? (boolean (and raw-cid (contains? denied raw-cid)))]
-    (if (or tombstoned? denied-cid?)
-      {:ok? false :denied? true :tombstoned? tombstoned?
-       :error (if tombstoned? :tombstoned :denied-cid) :pointer raw-ptr :cid raw-cid}
-      (let [ptr (data/resolve-pointer (:data inst) sid path-str now-ms)]
-        (if-not ptr
-          {:ok? false :error :not-found}
-          (assoc (resolve-cid-blob! rt (:pointer/target ptr) now-ms) :pointer ptr))))))
+(def ^:private resolve-path-blob!
+  (fn [rt path now-ms]
+    (server-shared/resolve-path-blob! rt path now-ms resolve-cid-blob!)))
 
 (defn- load-tls-cert-key-from-disk-or-subnet!
   [rt]
@@ -1156,7 +1134,7 @@
                 (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
                       cert-pem (:cert-pem decoded)
                       enc-key (:encrypted-key decoded)
-                      key-pem (when enc-key (decrypt-tls-key-pem tls-secret enc-key))]
+                      key-pem (when enc-key (server-shared/decrypt-tls-key-pem tls-secret enc-key node-aes-gcm-decrypt))]
                   (when (and cert-pem key-pem)
                     {:cert-pem cert-pem :key-pem key-pem :source :subnet-fressian}))))
             (catch :default e
@@ -1390,14 +1368,16 @@
 
         :replicate-pointer
         (let [ptr (:pointer eff)]
-          (save-pointers-snapshot! (:state-dir rt) @(:subnet-atom rt) (:shell-atom rt))
+          (save-pointers-snapshot! (:state-dir rt) @(:subnet-atom rt) (:shell-atom rt)
+                                   {:subnet-atom (:subnet-atom rt)})
           (maybe-hot-reload-tls! rt ptr)
           (when-not (:from-peer? event)
             (replicate-artifact-to-peers! rt :pointer (.from js/Buffer (pr-str ptr) "utf8")
                                           {"Content-Type" "application/edn"})))
 
         :policy-updated
-        (save-pointers-snapshot! (:state-dir rt) @(:subnet-atom rt) (:shell-atom rt))
+        (save-pointers-snapshot! (:state-dir rt) @(:subnet-atom rt) (:shell-atom rt)
+                                 {:force? true :subnet-atom (:subnet-atom rt)})
 
         nil))
     res))
@@ -1920,6 +1900,8 @@
                             :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
                             :event_loop_lag_high (long (get-in rt-metrics [:diagnostics :event-loop-lag-high] 0))
                             :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
+                            :snapshot_encode_backoff_shedding (long (get-in rt-metrics [:diagnostics :snapshot-encode-backoff-shedding] 0))
+                            :pointer_snapshot_backoff_shedding (long (get-in rt-metrics [:diagnostics :pointer-snapshot-backoff-shedding] 0))
                             :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
                             :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
                             :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
@@ -2017,86 +1999,6 @@
                                                                               :blob/bytes (buf->u8 buf)}}))))))))))))))))
             (.then (fn [res] (cb res)))
             (.catch (fn [_] (cb {:ok? false :error :not-found}))))))))
-
-(defn- parse-release-pointer-payload
-  [bs]
-  (let [s (fressian/bytes->utf8 bs)
-        parsed (or (try (js->clj (js/JSON.parse s)) (catch :default _ nil))
-                   (try (edn/read-string s) (catch :default _ nil)))]
-    (when (map? parsed)
-      (let [rel (or (:release parsed) (get parsed "release"))
-            env (or (:envelope parsed) (get parsed "envelope"))]
-        (when (and (map? rel) (map? env))
-          {:release rel :envelope env})))))
-
-(defn- hydrate-release-blobs!
-  [rt release now-ms]
-  (let [hdr-cid (or (:headers-config-cid release) (get release "headers_config_cid") (get release "headers-config-cid"))
-        assets (or (:assets release) (get release "assets") {})
-        asset-cids (keep (fn [[_ v]] (when (map? v) (or (:cid v) (get v "cid")))) assets)
-        all-cids (distinct (remove nil? (cons hdr-cid asset-cids)))]
-    (reduce (fn [acc cid]
-              (let [res (resolve-cid-blob! rt cid now-ms)]
-                (if-let [bs (and (:ok? res) (get-in res [:blob :blob/bytes]))]
-                  (assoc acc (str/lower-case (str/trim (str cid))) bs)
-                  acc)))
-            {}
-            all-cids)))
-
-(defn- resolve-app-release-asset!
-  [rt req-path now-ms]
-  (let [ar-atom (:app-release-atom rt)
-        ptr-res (resolve-path-blob! rt "web/app/release" now-ms)]
-    (cond
-      (nil? ar-atom)
-      {:ok? false :fallback? true}
-
-      (and (not (:ok? ptr-res))
-           (nil? (:active-release @ar-atom)))
-      {:ok? false :fallback? true}
-
-      :else
-      (do
-        (when (:ok? ptr-res)
-          (when-let [{:keys [release envelope]} (parse-release-pointer-payload (get-in ptr-res [:blob :blob/bytes]))]
-            (let [cur-cid (get-in @ar-atom [:active-release :release-cid])
-                  cand-cid (app-release/release-cid release)]
-              (when (not= cand-cid cur-cid)
-                (let [blobs (hydrate-release-blobs! rt release now-ms)
-                      effs (state-root/swap-transition!
-                            ar-atom
-                            (fn [st]
-                              (app-release/transition st {:type :apply-release
-                                                          :generation (:generation st 0)
-                                                          :release release
-                                                          :envelope envelope
-                                                          :blobs blobs})))]
-                  (doseq [eff effs]
-                    (when (= :diagnose (:type eff))
-                      (apply-shell-event! (:shell-atom rt)
-                                          {:type :diagnose
-                                           :reason (or (:kind eff) :app-release-diagnose)
-                                           :detail (:reason eff)}))))))))
-        (let [st @ar-atom
-              active (:active-release st)]
-          (if-not active
-            {:ok? false :status 503 :error (or (:last-error st) :release-not-active)}
-            (let [asset-key (app-release/sanitize-app-asset-key req-path)
-                  asset-cid (when asset-key (get-in active [:assets asset-key :cid]))
-                  blobs (if asset-cid
-                          (let [r (resolve-cid-blob! rt asset-cid now-ms)]
-                            (if-let [bs (and (:ok? r) (get-in r [:blob :blob/bytes]))]
-                              {asset-cid bs}
-                              {}))
-                          {})
-                  resp (app-release/resolve-app-asset-response st req-path blobs)]
-              (doseq [eff (:effects resp)]
-                (when (= :diagnose (:type eff))
-                  (apply-shell-event! (:shell-atom rt)
-                                      {:type :diagnose
-                                       :reason (or (:kind eff) :app-release-diagnose)
-                                       :detail (:reason eff)})))
-              resp)))))))
 
 (defn- resolve-web-blob-async!
   "Zero-Sync-IO async web blob resolver: checks subnet pointers first, then falls back to `resolve-safe-content-root-async!`."
@@ -4675,7 +4577,11 @@
               (if (= method "HEAD") (.end res) (.end res body)))
 
             (or (= subpath "app") (str/starts-with? subpath "app/"))
-            (let [rel-res (resolve-app-release-asset! rt raw-path now-ms)]
+            (let [rel-res (server-shared/resolve-app-release-asset!
+                           rt raw-path now-ms
+                           {:resolve-path-fn resolve-path-blob!
+                            :resolve-cid-fn resolve-cid-blob!
+                            :on-diagnose-fn #(apply-shell-event! (:shell-atom rt) %)})]
               (cond
                 (:ok? rel-res)
                 (let [buf (u8->buf (:body rel-res))
@@ -5551,17 +5457,26 @@
              state-dir (.dirname node-path path-key)
              nid (or node-id (:node-id state) (:node/id state) "node")
              now-ms (.now js/Date)
-             prev-entry (get-in @runtime-metrics-atom [:last-saved-snapshots path-key])
+             rm-snap @runtime-metrics-atom
+             prev-entry (get-in rm-snap [:last-saved-snapshots path-key])
              last-saved-ms (long (or (:saved-at-ms prev-entry) 0))
              curr-fin-ep (long (or (:last-executed-finalized-epoch state) (:epoch state) 0))
-             should-save? (obs/should-persist-validator-snapshot?
-                           {:force? force?
-                            :last-saved-ms last-saved-ms
-                            :now-ms now-ms
-                            :min-interval-ms 60000})]
+             dec-res (obs/decide-validator-snapshot-persistence
+                      {:force? force?
+                       :last-saved-ms last-saved-ms
+                       :now-ms now-ms
+                       :min-interval-ms 60000
+                       :pressure-state (get-in rm-snap [:defense-state :pressure-state])})
+             should-save? (:persist? dec-res)]
          (if-not should-save?
            (do
-             (swap! runtime-metrics-atom update :last-saved-snapshots update-in [path-key :skipped-clean] (fnil inc 0))
+             (swap! runtime-metrics-atom
+                    (fn [m]
+                      (cond-> (update-in m [:last-saved-snapshots path-key :skipped-clean] (fnil inc 0))
+                        (:backed-off? dec-res)
+                        (update-in [:diagnostics :snapshot-encode-backoff-shedding] (fnil inc 0)))))
+             (doseq [eff (:effects dec-res)]
+               (log-diagnostic! eff))
              true)
            (if force?
              ;; BIP-027 S2: Fresh-skip check + cooperative chunked encode with <= 5000 ms abort deadline
@@ -7473,10 +7388,6 @@
             (api/send! (:node c) payload (or (core-mesh/conn-channel-id c) 0))
             (catch :default _ nil)))))))
 
-(defn- normalize-http-chain-state-snapshot
-  [s]
-  (relay/normalize-verified-chain-state-snapshot s))
-
 (defn- query-peer-http-local-snapshot!
   [node target-pubkey nonce cb]
   (let [ip (or (:ip4 node) (:ip node) (:host node))
@@ -7508,7 +7419,7 @@
                                          (let [txt (.toString (.concat js/Buffer chunks) "utf8")
                                                parsed (js->clj (js/JSON.parse txt))
                                                raw-snaps (get parsed "snapshots" [])]
-                                           (done! (first (keep normalize-http-chain-state-snapshot raw-snaps))))
+                                           (done! (first (keep relay/normalize-verified-chain-state-snapshot raw-snaps))))
                                          (catch :default _ (done! nil)))))
                                 (.on res "error" (fn [_] (done! nil)))))))]
         (.on req "timeout" (fn [] (.destroy req) (done! nil)))
@@ -7530,7 +7441,7 @@
       (query-peer-validators-chain-state!
        vnode target-pubkey nonce 800
        (fn [mesh-raw-snaps]
-         (let [mesh-snaps (vec (keep normalize-http-chain-state-snapshot mesh-raw-snaps))
+         (let [mesh-snaps (vec (keep relay/normalize-verified-chain-state-snapshot mesh-raw-snaps))
                base-snaps (cond-> []
                             local-snap (conj local-snap)
                             (seq mesh-snaps) (into mesh-snaps))
@@ -8154,7 +8065,10 @@
                 (throw (ex-info (str "Fail-closed policy boot rejected: " (:error policy-boot))
                                 {:error (:error policy-boot) :diagnose (:diagnose policy-boot)})))
             inst0 instance
-            tls-secret (resolve-tls-secret config)
+            tls-secret (some-> (server-shared/resolve-tls-secret
+                                config
+                                {:read-file-fn (fn [f] (when (.existsSync node-fs f) (.readFileSync node-fs f "utf8")))})
+                               u8->buf)
             tls-ctx-atom (init-cursor! infra-root-atom :tls-ctx nil)
             tls-pem-atom (init-cursor! infra-root-atom :tls-pem nil)
             raw-val-cfg (or (:validator config) (when (:enable-validator? config) {}))

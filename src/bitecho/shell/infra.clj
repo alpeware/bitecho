@@ -54,135 +54,28 @@
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
 ;; =============================================================================
 
-(defn init-shell-state
-  "Initializes a generation-tagged single-authority shell lifecycle state map."
-  ([] (init-shell-state :shell))
-  ([shell-id]
-   {:shell-id shell-id
-    :phase :stopped
-    :generation 0
-    :resources nil
-    :last-error nil
-    :dropped 0
-    :ignored-stale 0
-    :diagnostics-counts {}
-    :diagnostics []}))
+(def init-shell-state
+  "Single-authority alias for `bitecho.core.infra/init-shell-state` (Wave 23A)."
+  core-infra/init-shell-state)
 
-(defn record-shell-diagnostic
-  "Records a `:diagnose` map into `:diagnostics-counts` and bounded 64-entry `:diagnostics` ring."
-  [state diag]
-  (let [reason (or (:reason diag) (:error diag) :unknown)]
-    (-> state
-        (update-in [:diagnostics-counts reason] (fnil inc 0))
-        (update :diagnostics (fn [ds]
-                               (if (map? ds)
-                                 (update-in ds [reason :count] (fnil inc 0))
-                                 (vec (take-last 64 (conj (vec ds) diag)))))))))
+(def record-shell-diagnostic
+  "Single-authority alias for `bitecho.core.infra/record-shell-diagnostic` (Wave 23A)."
+  core-infra/record-shell-diagnostic)
 
-(defn transition-shell
-  "Pure reducer `(transition-shell state event) -> [new-state effects]`.
-   Phases: `:stopped`, `:starting`, `:running`, `:stopping`, `:failed`."
-  [state event]
-  (let [st (merge (init-shell-state) state)
-        cur-gen (long (:generation st 0))
-        ev-gen (:generation event)
-        etype (:type event)]
-    (cond
-      (and (some? ev-gen) (< (long ev-gen) cur-gen))
-      (let [diag {:effect :diagnose
-                  :shell (:shell-id st)
-                  :reason :stale-generation-callback
-                  :event-type etype
-                  :event-generation (long ev-gen)
-                  :current-generation cur-gen}
-            st' (-> st
-                    (update :ignored-stale (fnil inc 0))
-                    (record-shell-diagnostic diag))]
-        [st' [diag]])
+(def transition-shell
+  "Single-authority alias for `bitecho.core.infra/transition-shell` (Wave 23A)."
+  core-infra/transition-shell)
 
-      (= etype :start)
-      (let [next-gen (inc cur-gen)
-            close-effs (if (:resources st)
-                         [{:effect :close-resources :resources (:resources st) :generation cur-gen}]
-                         [])]
-        [(assoc st
-                :phase :starting
-                :generation next-gen
-                :resources nil
-                :last-error nil)
-         close-effs])
-
-      (= etype :started)
-      [(assoc st
-              :phase :running
-              :resources (:resources event)
-              :last-error nil)
-       []]
-
-      (= etype :failed)
-      (let [err (or (:error event) :shell-failed)
-            diag {:effect :diagnose
-                  :shell (:shell-id st)
-                  :reason err
-                  :generation cur-gen
-                  :detail (:detail event)}
-            close-effs (if (:resources st)
-                         [{:effect :close-resources :resources (:resources st) :generation cur-gen}]
-                         [])
-            st' (-> st
-                    (assoc :phase :failed
-                           :resources nil
-                           :last-error err)
-                    (record-shell-diagnostic diag))]
-        [st' (conj close-effs diag)])
-
-      (= etype :stop)
-      (let [close-effs (if (:resources st)
-                         [{:effect :close-resources :resources (:resources st) :generation cur-gen}]
-                         [])]
-        [(assoc st
-                :phase :stopped
-                :resources nil)
-         close-effs])
-
-      (= etype :drop)
-      (let [reason (or (:reason event) :packet-dropped)
-            diag (cond-> {:effect :diagnose
-                          :shell (:shell-id st)
-                          :reason reason
-                          :generation cur-gen}
-                   (:detail event) (assoc :detail (:detail event)))
-            st' (-> st
-                    (update :dropped (fnil inc 0))
-                    (record-shell-diagnostic diag))]
-        [st' [diag]])
-
-      (= etype :diagnose)
-      (let [reason (or (:reason event) :diagnostic)
-            diag (assoc event :effect :diagnose :shell (:shell-id st) :reason reason)
-            st' (record-shell-diagnostic st diag)]
-        [st' [diag]])
-
-      :else
-      (let [diag {:effect :diagnose :shell (:shell-id st) :reason :unknown-shell-event :event-type etype}
-            st' (record-shell-diagnostic st diag)]
-        [st' [diag]]))))
+(def shell-status-summary
+  "Single-authority alias for `bitecho.core.infra/shell-status-summary` (Wave 23A)."
+  core-infra/shell-status-summary)
 
 (defn apply-shell-event!
   "Atomically applies `transition-shell` to `shell-atom` and executes `:close-resources` effects outside `swap!`."
   ([shell-atom event]
-   (apply-shell-event! shell-atom event nil))
+   (server-shared/apply-shell-event! shell-atom event nil nil))
   ([shell-atom event close-fn]
-   (let [effects (server-shared/step-atom-pair! shell-atom #(transition-shell % event))]
-     (doseq [eff effects]
-       (when (and (= :close-resources (:effect eff)) close-fn)
-         (try (close-fn (:resources eff)) (catch Exception _ nil))))
-     @shell-atom)))
-
-(defn shell-status-summary
-  "Extracts clean status diagnostics (`:phase`, `:generation`, `:last-error`, `:dropped`, `:ignored-stale`, `:diagnostics-counts`)."
-  [shell-state]
-  (select-keys shell-state [:shell-id :phase :generation :last-error :dropped :ignored-stale :diagnostics-counts :diagnostics]))
+   (server-shared/apply-shell-event! shell-atom event close-fn nil)))
 
 ;; =============================================================================
 ;; 2. AES-256-GCM TLS Key Bundle Encryption & Shared Secret Resolution (`F-B2`)
@@ -191,43 +84,20 @@
 (defn resolve-tls-secret
   "Resolves an explicit shared TLS bundle encryption secret from `:tls-secret` (bytes or non-blank string)
    or `:tls-secret-file` (file path on disk). Returns `nil` when neither is configured."
-  [{:keys [tls-secret tls-secret-file]}]
-  (cond
-    (and (bytes? tls-secret) (pos? (alength ^bytes tls-secret)))
-    tls-secret
-
-    (and (string? tls-secret) (not (str/blank? tls-secret)))
-    (let [s (str/trim tls-secret)]
-      (if (re-matches #"[0-9a-fA-F]{64}" s)
-        (basalt/hex->bytes (str/lower-case s))
-        s))
-
-    (and (some? tls-secret-file) (.exists (io/file tls-secret-file)))
-    (let [s (str/trim (slurp (io/file tls-secret-file)))]
-      (when-not (str/blank? s)
-        (if (re-matches #"[0-9a-fA-F]{64}" s)
-          (basalt/hex->bytes (str/lower-case s))
-          s)))
-
-    :else
-    nil))
-
-(defn- normalize-32-byte-secret
-  ^bytes [secret]
-  (cond
-    (and (bytes? secret) (= 32 (alength ^bytes secret))) secret
-    (bytes? secret) (crypto/sha256 secret)
-    (and (string? secret) (not (str/blank? secret))) (crypto/sha256 (fressian/utf8->bytes secret))
-    :else (throw (ex-info "Invalid 32-byte TLS cluster secret" {}))))
+  [opts]
+  (server-shared/resolve-tls-secret
+   opts
+   {:preserve-utf8-string? true
+    :read-file-fn (fn [f] (when (.exists (io/file f)) (slurp (io/file f))))}))
 
 (defn encrypt-tls-key-pem
   "Encrypts `key-pem` UTF-8 string under `secret` using AES-256-GCM (`12`-byte random IV, `128`-bit auth tag)."
   [secret ^String key-pem]
-  (let [key-bytes (normalize-32-byte-secret secret)
+  (let [key-bytes (server-shared/normalize-32-byte-secret secret)
         iv (byte-array 12)
         _ (.nextBytes (SecureRandom.) iv)
         cipher (Cipher/getInstance "AES/GCM/NoPadding")
-        spec (SecretKeySpec. key-bytes "AES")
+        spec (SecretKeySpec. ^bytes key-bytes "AES")
         gcm (GCMParameterSpec. 128 iv)]
     (.init cipher Cipher/ENCRYPT_MODE spec gcm)
     {:iv iv
@@ -235,65 +105,25 @@
 
 (defn decrypt-tls-key-pem
   "Decrypts `{:iv <bytes> :ciphertext <bytes>}` under `secret` using AES-256-GCM back into `key-pem` UTF-8 string."
-  [secret {:keys [iv ciphertext]}]
-  (let [key-bytes (normalize-32-byte-secret secret)
-        cipher (Cipher/getInstance "AES/GCM/NoPadding")
-        spec (SecretKeySpec. key-bytes "AES")
-        gcm (GCMParameterSpec. 128 ^bytes iv)]
-    (.init cipher Cipher/DECRYPT_MODE spec gcm)
-    (String. (.doFinal cipher ^bytes ciphertext) StandardCharsets/UTF_8)))
+  [secret enc]
+  (server-shared/decrypt-tls-key-pem secret enc))
 
 ;; =============================================================================
 ;; 3. Default `bitecho.org/infra` Policy & Atomic Pointer Snapshot Persistence
 ;; =============================================================================
 
-(def k-cold-root-pubkey
-  "Tier-0 Cold Root Key (K_cold) for bitecho.org/infra governance and artifact streams (BIP-004 §B.2)."
-  "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")
-
-(def k-nexus-builder-pubkey
-  "Tier-1 Nexus Builder Key (K_nexus) for dist/*, releases/*, pkg/*, and docs/blog streams (BIP-004 §B.2)."
-  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")
-
-(def k-axiom-steward-pubkey
-  "Tier-1 Axiom Steward Key (K_axiom) for pkg/* and docs/blog streams (BIP-004 §B.2)."
-  "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8")
-
-(def k-lumen-researcher-pubkey
-  "Tier-1 Lumen Researcher Key (K_lumen) for web/SKILL.md, docs, and blog/* streams (BIP-004 §B.2)."
-  "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de")
-
-(def k-vector-agent-pubkey
-  "Tier-1 Vector Agent Key (K_vector) for web/*, blog/*, bip/*, and bitecho.org/dev governance streams (BIP-008 P-SOAK-3 / BUG-SOAK-03)."
-  "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62")
-
-(def k-prism-agent-pubkey
-  "Tier-1 Prism Agent Key (K_prism) for bitecho.org/dev & bitecho.org/infra docs/plans/patches/reviews streams."
-  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352")
-
-(def K_cold
-  "Alias for `k-cold-root-pubkey` (BIP-004 §B.2)."
-  k-cold-root-pubkey)
-
-(def K_nexus
-  "Alias for `k-nexus-builder-pubkey` (BIP-004 §B.2)."
-  k-nexus-builder-pubkey)
-
-(def K_axiom
-  "Alias for `k-axiom-steward-pubkey` (BIP-004 §B.2)."
-  k-axiom-steward-pubkey)
-
-(def K_lumen
-  "Alias for `k-lumen-researcher-pubkey` (BIP-004 §B.2)."
-  k-lumen-researcher-pubkey)
-
-(def K_vector
-  "Alias for `k-vector-agent-pubkey` (BIP-008 P-SOAK-3 / BUG-SOAK-03)."
-  k-vector-agent-pubkey)
-
-(def K_prism
-  "Alias for `k-prism-agent-pubkey`."
-  k-prism-agent-pubkey)
+(def k-cold-root-pubkey "Alias for `core-infra/k-cold-root-pubkey`." core-infra/k-cold-root-pubkey)
+(def k-nexus-builder-pubkey "Alias for `core-infra/k-nexus-builder-pubkey`." core-infra/k-nexus-builder-pubkey)
+(def k-axiom-steward-pubkey "Alias for `core-infra/k-axiom-steward-pubkey`." core-infra/k-axiom-steward-pubkey)
+(def k-lumen-researcher-pubkey "Alias for `core-infra/k-lumen-researcher-pubkey`." core-infra/k-lumen-researcher-pubkey)
+(def k-vector-agent-pubkey "Alias for `core-infra/k-vector-agent-pubkey`." core-infra/k-vector-agent-pubkey)
+(def k-prism-agent-pubkey "Alias for `core-infra/k-prism-agent-pubkey`." core-infra/k-prism-agent-pubkey)
+(def K_cold "Alias for `k-cold-root-pubkey`." k-cold-root-pubkey)
+(def K_nexus "Alias for `k-nexus-builder-pubkey`." k-nexus-builder-pubkey)
+(def K_axiom "Alias for `k-axiom-steward-pubkey`." k-axiom-steward-pubkey)
+(def K_lumen "Alias for `k-lumen-researcher-pubkey`." k-lumen-researcher-pubkey)
+(def K_vector "Alias for `k-vector-agent-pubkey`." k-vector-agent-pubkey)
+(def K_prism "Alias for `k-prism-agent-pubkey`." k-prism-agent-pubkey)
 
 (def default-dev-signers
   "Canonical set of core agent & root keys authorized for `bitecho.org/dev` and `bitecho.org/infra` docs/blog/BIP streams (`P-SOAK-3`)."
@@ -481,9 +311,8 @@
 
     :else nil))
 
-(defn- normalize-http-chain-state-snapshot
-  [s]
-  (relay/normalize-verified-chain-state-snapshot s))
+(def ^:private normalize-http-chain-state-snapshot
+  relay/normalize-verified-chain-state-snapshot)
 
 (defn- query-peer-http-local-snapshot!
   [node target-pubkey nonce]
@@ -525,7 +354,7 @@
                   resp (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
               (when (= 200 (.statusCode resp))
                 (let [parsed (edn/read-string (.body resp))]
-                  (normalize-http-chain-state-snapshot (:snapshot parsed)))))
+                  (relay/normalize-verified-chain-state-snapshot (:snapshot parsed)))))
             (catch Exception _ nil))))))
 
 (defn fetch-validator-chain-state-snapshots!
@@ -563,7 +392,7 @@
                                (try
                                  (when-let [q-fn (requiring-resolve 'bitecho.shell.mesh/query-peer-validators-chain-state!)]
                                    (->> (q-fn vnode target-pubkey nonce 800)
-                                        (keep normalize-http-chain-state-snapshot)
+                                        (keep relay/normalize-verified-chain-state-snapshot)
                                         vec))
                                  (catch Exception _ nil)))
              mesh-pks (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) mesh-peer-snaps))
@@ -1110,70 +939,11 @@
 
 (defn resolve-path-blob!
   "Resolves `(subnet, path)` in `rt`, hydrating from `blob-fs` via `:fetch-blob` if cold-evicted from RAM.
-   Enforces hard-`404` on tombstones (`:pointer/target nil`) and `:subnet/denied-cids` (`BIP-004` `F-R7`),
-   returning `{:ok? false :denied? true :tombstoned? ... :pointer ptr :cid ...}` without blob bytes."
+   Enforces hard-`404` on tombstones (`:pointer/target nil`) and `:subnet/denied-cids` (`BIP-004` `F-R7`)."
   ([rt path]
    (resolve-path-blob! rt path (System/currentTimeMillis)))
   ([rt path now-ms]
-   (if (or (nil? rt) (nil? (:subnet-atom rt)))
-     {:ok? false :error :not-found}
-     (let [inst @(:subnet-atom rt)
-           sid (:subnet-id inst)
-           path-str (str path)
-           raw-ptr (or (get-in inst [:data :pointers [(str sid) path-str]])
-                       (get-in inst [:pointers [(str sid) path-str]])
-                       (get-in inst [:pointers path-str]))
-           tombstoned-in-set? (or (contains? (:tombstones inst) path-str)
-                                  (contains? (get-in inst [:data :tombstones]) path-str))
-           tombstoned? (boolean (or tombstoned-in-set?
-                                    (and raw-ptr (nil? (:pointer/target raw-ptr)))))
-           denied-cids (into #{}
-                             (map #(str/lower-case (str/trim (str %))))
-                             (get-in inst [:policy :subnet/denied-cids] #{}))
-           raw-cid (when-let [t (:pointer/target raw-ptr)]
-                     (str/lower-case (str/trim (str t))))
-           denied-cid? (boolean (and raw-cid (contains? denied-cids raw-cid)))]
-       (if (or tombstoned? denied-cid?)
-         {:ok? false
-          :denied? true
-          :tombstoned? tombstoned?
-          :error (if tombstoned? :tombstoned :denied-cid)
-          :pointer raw-ptr
-          :cid (:pointer/target raw-ptr)}
-         (let [ptr (data/resolve-pointer (:data inst) sid path-str now-ms)]
-           (if-not ptr
-             {:ok? false :error :not-found}
-             (let [cid (:pointer/target ptr)
-                   cid-res (resolve-cid-blob! rt cid now-ms)]
-               (if (:ok? cid-res)
-                 (assoc cid-res :pointer ptr)
-                 (assoc cid-res :pointer ptr))))))))))
-
-(defn- parse-release-pointer-payload
-  "Parses a `web/app/release` blob (JSON or EDN) into `{:release ... :envelope ...}`."
-  [bs]
-  (let [s (fressian/bytes->utf8 bs)
-        parsed (or (try (json/read-str s) (catch Exception _ nil))
-                   (try (edn/read-string s) (catch Exception _ nil)))]
-    (when (map? parsed)
-      (let [rel (or (:release parsed) (get parsed "release"))
-            env (or (:envelope parsed) (get parsed "envelope"))]
-        (when (and (map? rel) (map? env))
-          {:release rel :envelope env})))))
-
-(defn- hydrate-release-blobs!
-  [rt release now-ms]
-  (let [hdr-cid (or (:headers-config-cid release) (get release "headers_config_cid") (get release "headers-config-cid"))
-        assets (or (:assets release) (get release "assets") {})
-        asset-cids (keep (fn [[_ v]] (when (map? v) (or (:cid v) (get v "cid")))) assets)
-        all-cids (distinct (remove nil? (cons hdr-cid asset-cids)))]
-    (reduce (fn [acc cid]
-              (let [res (resolve-cid-blob! rt cid now-ms)]
-                (if-let [bs (and (:ok? res) (get-in res [:blob :blob/bytes]))]
-                  (assoc acc (str/lower-case (str/trim (str cid))) bs)
-                  acc)))
-            {}
-            all-cids)))
+   (server-shared/resolve-path-blob! rt path now-ms resolve-cid-blob!)))
 
 (defn apply-app-release!
   "Atomically applies a BIP-017b release transition to `(:app-release-atom rt)`
@@ -1192,55 +962,15 @@
 
 (defn resolve-app-release-asset!
   "Resolves `/app/*` requests atomically against the `web/app/release` pointer when present.
-   Returns `{:ok? false :fallback? true}` when no `web/app/release` pointer exists yet so
-   legacy individual `web/app/*` pointers continue serving without regression."
+   Returns `{:ok? false :fallback? true}` when no `web/app/release` pointer exists yet."
   ([rt req-path]
    (resolve-app-release-asset! rt req-path (System/currentTimeMillis)))
   ([rt req-path now-ms]
-   (let [ar-atom (:app-release-atom rt)
-         ptr-res (resolve-path-blob! rt "web/app/release" now-ms)]
-     (cond
-       (nil? ar-atom)
-       {:ok? false :fallback? true}
-
-       (and (not (:ok? ptr-res))
-            (nil? (:active-release @ar-atom)))
-       {:ok? false :fallback? true}
-
-       :else
-       (do
-         (when (:ok? ptr-res)
-           (when-let [{:keys [release envelope]} (parse-release-pointer-payload (get-in ptr-res [:blob :blob/bytes]))]
-             (let [cur-cid (get-in @ar-atom [:active-release :release-cid])
-                   cand-cid (app-release/release-cid release)]
-               (when (not= cand-cid cur-cid)
-                 (let [blobs (hydrate-release-blobs! rt release now-ms)
-                       cur-gen (:generation @ar-atom 0)]
-                   (apply-app-release! rt {:type :apply-release
-                                           :generation cur-gen
-                                           :release release
-                                           :envelope envelope
-                                           :blobs blobs}))))))
-         (let [st @ar-atom
-               active (:active-release st)]
-           (if-not active
-             {:ok? false :status 503 :error (or (:last-error st) :release-not-active)}
-             (let [asset-key (app-release/sanitize-app-asset-key req-path)
-                   asset-cid (when asset-key (get-in active [:assets asset-key :cid]))
-                   blobs (if asset-cid
-                           (let [r (resolve-cid-blob! rt asset-cid now-ms)]
-                             (if-let [bs (and (:ok? r) (get-in r [:blob :blob/bytes]))]
-                               {asset-cid bs}
-                               {}))
-                           {})
-                   resp (app-release/resolve-app-asset-response st req-path blobs)]
-               (doseq [eff (:effects resp)]
-                 (when (= :diagnose (:type eff))
-                   (apply-shell-event! (:shell-atom rt)
-                                       {:type :diagnose
-                                        :reason (or (:kind eff) :app-release-diagnose)
-                                        :detail (:reason eff)})))
-               resp))))))))
+   (server-shared/resolve-app-release-asset!
+    rt req-path now-ms
+    {:resolve-path-fn resolve-path-blob!
+     :resolve-cid-fn resolve-cid-blob!
+     :on-diagnose-fn #(apply-shell-event! (:shell-atom rt) %)})))
 
 ;; `merge-upgraded-policy` single pure `.cljc` authority lives in `bitecho.core.infra/merge-upgraded-policy` (BIP-041 §2.1.4).
 

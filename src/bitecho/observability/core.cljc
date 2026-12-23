@@ -1187,18 +1187,78 @@
      :edn-bytes edn-bytes
      :byte-size (fressian/count-bytes edn-bytes)}))
 
+(def ^:const default-validator-snapshot-interval-ms "Nominal periodic validator snapshot interval (60s)." 60000)
+(def ^:const default-elevated-snapshot-interval-ms "Elevated-pressure validator snapshot interval (120s)." 120000)
+(def ^:const default-shedding-snapshot-interval-ms "Shedding-pressure validator snapshot interval (300s)." 300000)
+(def ^:const max-validator-snapshot-interval-ms "Hard upper bound on validator snapshot backoff (600s)." 600000)
+(def ^:const default-elevated-pointer-snapshot-backoff-ms "Elevated-pressure pointer snapshot debounce (5s)." 5000)
+(def ^:const default-shedding-pointer-snapshot-backoff-ms "Shedding-pressure pointer snapshot debounce (30s)." 30000)
+(def ^:const max-pointer-snapshot-backoff-ms "Hard upper bound on pointer snapshot debounce (60s)." 60000)
+
+(defn- normalize-pressure-tier
+  [pressure-state]
+  (let [kw (cond
+             (keyword? pressure-state) pressure-state
+             (string? pressure-state) (keyword (str/lower-case (str/trim pressure-state)))
+             :else :nominal)]
+    (if (contains? #{:nominal :elevated :shedding} kw) kw :nominal)))
+
+(defn effective-validator-snapshot-interval-ms
+  "Pure Wave 23A CPU self-preservation interval selector (nominal unchanged, monotonic & bounded)."
+  [{:keys [min-interval-ms elevated-interval-ms shedding-interval-ms pressure-state]}]
+  (let [base-ms (-> (long (or min-interval-ms default-validator-snapshot-interval-ms)) (max 1000) (min max-validator-snapshot-interval-ms))
+        elev-ms (-> (long (or elevated-interval-ms default-elevated-snapshot-interval-ms)) (max base-ms) (min max-validator-snapshot-interval-ms))
+        shed-ms (-> (long (or shedding-interval-ms default-shedding-snapshot-interval-ms)) (max elev-ms) (min max-validator-snapshot-interval-ms))]
+    (case (normalize-pressure-tier pressure-state) :shedding shed-ms :elevated elev-ms base-ms)))
+
+(defn decide-validator-snapshot-persistence
+  "Pure Wave 23A validator snapshot persistence decision (Rule 2 + Rule 5).
+   Always persists on `force? true` or first save; nominal path unchanged; emits counted `:diagnose` on backoff."
+  [{:keys [force? last-saved-ms now-ms min-interval-ms pressure-state] :as opts}]
+  (let [tier (normalize-pressure-tier pressure-state)
+        last-ms (long (or last-saved-ms 0))
+        base-ms (-> (long (or min-interval-ms default-validator-snapshot-interval-ms)) (max 1000) (min max-validator-snapshot-interval-ms))
+        eff-ms (effective-validator-snapshot-interval-ms opts)
+        elapsed (- (long (or now-ms 0)) last-ms)
+        persist? (or (boolean force?) (<= last-ms 0) (>= elapsed eff-ms))
+        backed-off? (and (not persist?) (not= tier :nominal) (>= elapsed base-ms))]
+    {:persist? persist?
+     :backed-off? backed-off?
+     :pressure-state tier
+     :base-interval-ms base-ms
+     :effective-interval-ms eff-ms
+     :elapsed-ms elapsed
+     :effects (if backed-off?
+                [{:effect :diagnose :type :diagnose :reason :snapshot-encode-backoff-shedding
+                  :pressure-state tier :elapsed-ms elapsed :base-interval-ms base-ms :effective-interval-ms eff-ms}]
+                [])}))
+
+(defn decide-pointer-snapshot-backoff
+  "Pure Wave 23A pointer snapshot trailing-debounce decision (nominal/force? immediate; bounded under pressure)."
+  [{:keys [force? last-saved-ms now-ms pressure-state elevated-interval-ms shedding-interval-ms]}]
+  (let [tier (normalize-pressure-tier pressure-state)
+        last-ms (long (or last-saved-ms 0))
+        elev-ms (-> (long (or elevated-interval-ms default-elevated-pointer-snapshot-backoff-ms)) (max 1000) (min max-pointer-snapshot-backoff-ms))
+        shed-ms (-> (long (or shedding-interval-ms default-shedding-pointer-snapshot-backoff-ms)) (max elev-ms) (min max-pointer-snapshot-backoff-ms))
+        eff-ms (case tier :shedding shed-ms :elevated elev-ms 0)
+        elapsed (max 0 (- (long (or now-ms 0)) last-ms))
+        immediate? (or (boolean force?) (= tier :nominal) (<= last-ms 0) (>= elapsed eff-ms))
+        delay-ms (if immediate? 0 (max 1 (- eff-ms elapsed)))]
+    {:persist? immediate?
+     :defer? (not immediate?)
+     :pressure-state tier
+     :effective-interval-ms eff-ms
+     :delay-ms delay-ms
+     :elapsed-ms elapsed
+     :effects (if immediate?
+                []
+                [{:effect :diagnose :type :diagnose :reason :pointer-snapshot-backoff-shedding
+                  :pressure-state tier :elapsed-ms elapsed :delay-ms delay-ms :effective-interval-ms eff-ms}])}))
+
 (defn should-persist-validator-snapshot?
-  "Pure throttle decision for synchronous Fressian validator snapshot persistence on single-threaded
-   shells (`D38.1`). Always returns true when `force?` is true (graceful shutdown) or on first save
-   (`last-saved-ms <= 0`). Otherwise strictly enforces `min-interval-ms` (default 60s) even when
-   `finalized-epoch` advances every 10s tick, preventing 12MB synchronous serialization storms."
-  [{:keys [force? last-saved-ms now-ms min-interval-ms]}]
-  (let [last-ms (long (or last-saved-ms 0))
-        curr-ms (long (or now-ms 0))
-        min-ms (max 1000 (long (or min-interval-ms 60000)))]
-    (or (boolean force?)
-        (<= last-ms 0)
-        (>= (- curr-ms last-ms) min-ms))))
+  "Pure throttle decision for validator snapshot persistence (`D38.1`, backed off under pressure in Wave 23A)."
+  [opts]
+  (:persist? (decide-validator-snapshot-persistence opts)))
 
 (defn prepare-telemetry-publication
   "Pure P-OBS-4 publication builder: constructs a privacy-preserving `bitecho-telemetry-digest-v1`

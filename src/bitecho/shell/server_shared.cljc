@@ -3,11 +3,19 @@
    atom/cursor adapters unified from `bitecho.full-node-main` (Node.js) and
    `bitecho.shell.http` (JVM)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.rpc.service-gateway :as service-gw]
-            [clojure.string :as str]))
+            [bitecho.storage.app-release :as app-release]
+            #?(:clj [clojure.data.json :as json])
+            [clojure.edn :as edn]
+            [clojure.string :as str])
+  #?(:clj (:import [java.nio.charset StandardCharsets]
+                   [javax.crypto Cipher]
+                   [javax.crypto.spec GCMParameterSpec SecretKeySpec])))
 
 ;; =============================================================================
 ;; 1. Single-Authority Atom Cursors & Pure State-Pair Stepper
@@ -264,3 +272,212 @@
               (try (send-node! node wire-bytes (or (when channel-id-fn (channel-id-fn conn)) 0))
                    (record!)
                    (catch #?(:clj Exception :cljs :default) e (fail! e))))))))))
+
+;; =============================================================================
+;; 6. Shell Lifecycle Event Applier, TLS Secret/Decrypt & BIP-017b Helpers (Wave 23A)
+;; =============================================================================
+
+(defn apply-shell-event!
+  "Atomically applies `core-infra/transition-shell` to `shell-atom` and executes
+   `:close-resources` and optional `:diagnose` effects outside `swap!`."
+  ([shell-atom event]
+   (apply-shell-event! shell-atom event nil nil))
+  ([shell-atom event close-fn]
+   (apply-shell-event! shell-atom event close-fn nil))
+  ([shell-atom event close-fn on-diagnose-fn]
+   (let [effs (step-atom-pair! shell-atom #(core-infra/transition-shell % event))]
+     (doseq [eff effs]
+       (cond
+         (and (= :close-resources (:effect eff)) close-fn)
+         (try (close-fn (:resources eff)) (catch #?(:clj Exception :cljs :default) _ nil))
+
+         (and (= :diagnose (:effect eff)) on-diagnose-fn)
+         (on-diagnose-fn eff)))
+     @shell-atom)))
+
+(defn make-shell-event-applier
+  "Returns a 2/3-arity `(fn [shell-atom event & [close-fn]])` bound to `on-diagnose-fn`."
+  [on-diagnose-fn]
+  (fn
+    ([shell-atom event] (apply-shell-event! shell-atom event nil on-diagnose-fn))
+    ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn on-diagnose-fn))))
+
+(defn- decode-secret-string
+  [raw-s preserve-utf8-string?]
+  (let [s (str/trim (str raw-s))]
+    (when-not (str/blank? s)
+      (cond
+        (re-matches #"[0-9a-fA-F]{64}" s) (basalt/hex->bytes (str/lower-case s))
+        preserve-utf8-string? s
+        :else (fressian/utf8->bytes s)))))
+
+(defn resolve-tls-secret
+  "Resolves an explicit shared TLS bundle encryption secret from `:tls-secret` (bytes or
+   non-blank string) or `:tls-secret-file` (via optional `:read-file-fn`). Browser-safe."
+  ([cfg]
+   (resolve-tls-secret cfg nil))
+  ([{:keys [tls-secret tls-secret-file]} {:keys [read-file-fn preserve-utf8-string?]}]
+   (cond
+     (and (some? tls-secret) (fressian/bytes? tls-secret) (pos? (fressian/count-bytes tls-secret)))
+     tls-secret
+
+     (and (string? tls-secret) (not (str/blank? tls-secret)))
+     (decode-secret-string tls-secret preserve-utf8-string?)
+
+     (and (some? tls-secret-file) read-file-fn)
+     (when-let [content (read-file-fn tls-secret-file)]
+       (decode-secret-string content preserve-utf8-string?))
+
+     :else nil)))
+
+(defn normalize-32-byte-secret
+  "Normalizes a shared TLS secret (bytes or non-blank string) to an exact 32-byte key."
+  [secret]
+  (cond
+    (and (some? secret) (fressian/bytes? secret) (= 32 (fressian/count-bytes secret)))
+    secret
+
+    (and (some? secret) (fressian/bytes? secret) (pos? (fressian/count-bytes secret)))
+    (crypto/sha256 secret)
+
+    (and (string? secret) (not (str/blank? secret)))
+    (crypto/sha256 (fressian/utf8->bytes secret))
+
+    :else
+    (throw (ex-info "Invalid 32-byte TLS cluster secret" {}))))
+
+(defn decrypt-tls-key-pem
+  "Decrypts `{:iv <bytes> :ciphertext <bytes-with-16B-gcm-tag>}` under `secret` into UTF-8 PEM.
+   On JVM uses standard `javax.crypto.Cipher` (`AES/GCM/NoPadding`); on CLJS delegates to
+   caller-provided `aes-gcm-decrypt-fn` so `server-shared` stays 100% browser-safe."
+  ([secret enc]
+   (decrypt-tls-key-pem secret enc nil))
+  ([secret {:keys [iv ciphertext]} aes-gcm-decrypt-fn]
+   (let [key-bytes (normalize-32-byte-secret secret)
+         ct-len (if (and (some? ciphertext) (fressian/bytes? ciphertext))
+                  (fressian/count-bytes ciphertext)
+                  0)]
+     (when (< ct-len 16)
+       (throw (ex-info "AES-GCM ciphertext too short" {:len ct-len})))
+     (if aes-gcm-decrypt-fn
+       (aes-gcm-decrypt-fn key-bytes iv ciphertext)
+       #?(:clj
+          (let [cipher (Cipher/getInstance "AES/GCM/NoPadding")
+                spec (SecretKeySpec. ^bytes key-bytes "AES")
+                gcm (GCMParameterSpec. 128 ^bytes iv)]
+            (.init cipher Cipher/DECRYPT_MODE spec gcm)
+            (String. (.doFinal cipher ^bytes ciphertext) StandardCharsets/UTF_8))
+          :cljs
+          (throw (ex-info "CLJS decrypt-tls-key-pem requires aes-gcm-decrypt-fn" {})))))))
+
+(defn resolve-path-blob!
+  "Resolves `(subnet, path)` in `rt` using `resolve-cid-fn`, enforcing hard-denied tombstones
+   and `:subnet/denied-cids` identically across JVM and Node.js infra runtimes."
+  [rt path now-ms resolve-cid-fn]
+  (if (or (nil? rt) (nil? (:subnet-atom rt)))
+    {:ok? false :error :not-found}
+    (let [inst @(:subnet-atom rt)
+          sid (:subnet-id inst)
+          path-str (str path)
+          raw-ptr (or (get-in inst [:data :pointers [(str sid) path-str]])
+                      (get-in inst [:pointers [(str sid) path-str]])
+                      (get-in inst [:pointers path-str]))
+          tombstoned? (boolean (or (contains? (:tombstones inst) path-str)
+                                   (contains? (get-in inst [:data :tombstones]) path-str)
+                                   (and raw-ptr (nil? (:pointer/target raw-ptr)))))
+          denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))
+          raw-cid (when-let [t (:pointer/target raw-ptr)] (core-infra/normalize-cid t))
+          denied-cid? (boolean (and raw-cid (contains? denied raw-cid)))]
+      (if (or tombstoned? denied-cid?)
+        {:ok? false
+         :denied? true
+         :tombstoned? tombstoned?
+         :error (if tombstoned? :tombstoned :denied-cid)
+         :pointer raw-ptr
+         :cid raw-cid}
+        (let [ptr (data/resolve-pointer (:data inst) sid path-str now-ms)]
+          (if-not ptr
+            {:ok? false :error :not-found}
+            (assoc (resolve-cid-fn rt (:pointer/target ptr) now-ms) :pointer ptr)))))))
+
+(defn parse-release-pointer-payload
+  "Parses a `web/app/release` blob (JSON or EDN) into `{:release ... :envelope ...}`."
+  [bs]
+  (let [s (fressian/bytes->utf8 bs)
+        parsed (or (try #?(:clj (json/read-str s)
+                           :cljs (js->clj (js/JSON.parse s)))
+                        (catch #?(:clj Exception :cljs :default) _ nil))
+                   (try (edn/read-string s)
+                        (catch #?(:clj Exception :cljs :default) _ nil)))]
+    (when (map? parsed)
+      (let [rel (or (:release parsed) (get parsed "release"))
+            env (or (:envelope parsed) (get parsed "envelope"))]
+        (when (and (map? rel) (map? env))
+          {:release rel :envelope env})))))
+
+(defn hydrate-release-blobs!
+  "Hydrates all distinct header-config and asset blobs for `release` via `resolve-cid-fn`."
+  [rt release now-ms resolve-cid-fn]
+  (let [hdr-cid (or (:headers-config-cid release) (get release "headers_config_cid") (get release "headers-config-cid"))
+        assets (or (:assets release) (get release "assets") {})
+        asset-cids (keep (fn [[_ v]] (when (map? v) (or (:cid v) (get v "cid")))) assets)
+        all-cids (distinct (remove nil? (cons hdr-cid asset-cids)))]
+    (reduce (fn [acc cid]
+              (let [res (resolve-cid-fn rt cid now-ms)]
+                (if-let [bs (and (:ok? res) (get-in res [:blob :blob/bytes]))]
+                  (assoc acc (str/lower-case (str/trim (str cid))) bs)
+                  acc)))
+            {}
+            all-cids)))
+
+(defn resolve-app-release-asset!
+  "Resolves `/app/*` requests atomically against the `web/app/release` pointer across JVM & Node.js."
+  [rt req-path now-ms {:keys [resolve-path-fn resolve-cid-fn on-diagnose-fn]}]
+  (let [ar-atom (:app-release-atom rt)
+        ptr-res (resolve-path-fn rt "web/app/release" now-ms)
+        emit-diags! (fn [effs]
+                      (doseq [eff effs]
+                        (when (and (= :diagnose (:type eff)) on-diagnose-fn)
+                          (on-diagnose-fn {:type :diagnose
+                                           :reason (or (:kind eff) :app-release-diagnose)
+                                           :detail (:reason eff)}))))]
+    (cond
+      (nil? ar-atom)
+      {:ok? false :fallback? true}
+
+      (and (not (:ok? ptr-res))
+           (nil? (:active-release @ar-atom)))
+      {:ok? false :fallback? true}
+
+      :else
+      (do
+        (when (:ok? ptr-res)
+          (when-let [{:keys [release envelope]} (parse-release-pointer-payload (get-in ptr-res [:blob :blob/bytes]))]
+            (let [cur-cid (get-in @ar-atom [:active-release :release-cid])
+                  cand-cid (app-release/release-cid release)]
+              (when (not= cand-cid cur-cid)
+                (let [blobs (hydrate-release-blobs! rt release now-ms resolve-cid-fn)
+                      effs (step-atom-pair!
+                            ar-atom
+                            (fn [st]
+                              (app-release/transition st {:type :apply-release
+                                                          :generation (:generation st 0)
+                                                          :release release
+                                                          :envelope envelope
+                                                          :blobs blobs})))]
+                  (emit-diags! effs))))))
+        (let [st @ar-atom
+              active (:active-release st)]
+          (if-not active
+            {:ok? false :status 503 :error (or (:last-error st) :release-not-active)}
+            (let [asset-key (app-release/sanitize-app-asset-key req-path)
+                  asset-cid (when asset-key (get-in active [:assets asset-key :cid]))
+                  blobs (if asset-cid
+                          (let [r (resolve-cid-fn rt asset-cid now-ms)]
+                            (if-let [bs (and (:ok? r) (get-in r [:blob :blob/bytes]))]
+                              {asset-cid bs}
+                              {}))
+                          {})
+                  resp (app-release/resolve-app-asset-response st req-path blobs)]
+              (emit-diags! (:effects resp))
+              resp)))))))
