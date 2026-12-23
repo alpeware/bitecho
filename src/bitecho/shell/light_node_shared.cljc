@@ -31,12 +31,14 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.shell :as shell]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
@@ -4963,3 +4965,202 @@
      (when (and state-atom (seq effs))
        (swap! state-atom update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))
      effs)))
+
+;; =============================================================================
+;; Wave 22B: Lifted Shared Pure & Boundary Orchestration Helpers (Node + JVM)
+;; =============================================================================
+
+(defn bootstrap-load-opts
+  "Builds options map for `load-bootstrap-descriptor!` from CLI `opts`, preserving
+   `:require-pqc-identity?` and forwarding `--trusted-directory-pubkeys` as
+   `:expected-authority-pubkey` when explicitly supplied."
+  [opts]
+  (let [tdp (:trusted-directory-pubkeys opts)
+        m (cond-> {}
+            (contains? opts :require-pqc-identity?)
+            (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+            (seq tdp)
+            (assoc :expected-authority-pubkey (set tdp)))]
+    (when (seq m) m)))
+
+(defn pointer-not-found-rpc-res?
+  "Returns true when a Storage RPC `:pointer-get` response indicates a clean missing pointer."
+  [rpc-res]
+  (let [e (:error rpc-res)
+        re (:rpc-error rpc-res)]
+    (or (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} e)
+        (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} re))))
+
+(defn pointer-seq-rpc-semantic-rejection?
+  "Returns true when a Storage RPC `:pointer-get` response is an auth/payment/policy rejection."
+  [rpc-res]
+  (let [e (:error rpc-res)
+        re (:rpc-error rpc-res)
+        st (:status rpc-res)]
+    (or (storage-rpc-payment-or-enforce-error? rpc-res)
+        (contains? #{401 402 403} st)
+        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} e)
+        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} re))))
+
+(defn classify-pointer-get-rpc-res
+  "Pure classifier for Storage RPC `:pointer-get` responses shared by Node & JVM light nodes.
+   Returns a terminal result map `{:ok? ...}` or `nil` when caller should fall back to HTTP."
+  [rpc-res eff-sub clean-path]
+  (cond
+    (:ok? rpc-res)
+    (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))
+          v (hub-storage/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
+      (if (:ok? v)
+        (assoc v :transport (:transport rpc-res))
+        {:ok? false
+         :error-kw :vcs-pointer-seq-lookup-failed
+         :error (:error v)
+         :detail {:reason "invalid-pointer-signature"
+                  :verify-error (:error v)
+                  :path clean-path}}))
+
+    (pointer-not-found-rpc-res? rpc-res)
+    {:ok? true :seq 0 :found? false :transport (:transport rpc-res)}
+
+    (pointer-seq-rpc-semantic-rejection? rpc-res)
+    (cond-> {:ok? false
+             :error-kw :vcs-pointer-seq-lookup-failed
+             :error (or (:rpc-error rpc-res) (:error rpc-res) :rpc-rejected)
+             :detail {:reason "rpc-rejected"
+                      :error (or (:rpc-error rpc-res) (:error rpc-res))
+                      :path clean-path}}
+      (some? (:status rpc-res)) (assoc :status (:status rpc-res)))
+
+    :else nil))
+
+(defn discover-peer-transports!
+  "BIP-042 Stage 1: Feeds fetched `{:pointer :blob :seed-id}` capability descriptor responses
+   for `peer-pk` into `conn-atom`'s single-authority `:disco` sub-reducer via `apply-conn-event!`."
+  [apply-conn-event! conn-atom peer-pk responses t-ms opts]
+  (doseq [{:keys [pointer blob seed-id]} responses]
+    (apply-conn-event!
+     conn-atom
+     (disco/ingest-capability-pointer-response
+      {:peer-pk peer-pk
+       :pointer pointer
+       :blob blob
+       :now-ms t-ms
+       :seed-id seed-id})
+     opts))
+  (:disco @conn-atom))
+
+(defn handle-devops-rpc-exec-request!
+  "Opt-in shell executor for `:devops/*` `peer-rpc-exec-request` events (BIP-053 M1).
+   ONLY runs when `(:enable-peer-devops-admin? opts)` is explicitly `true` (default OFF)."
+  [opts send-reply-fn! req-evt execute-plan!]
+  (when (true? (:enable-peer-devops-admin? opts))
+    (let [op-str (str (or (get req-evt "op") ""))
+          op-kw (peer-rpc/normalize-op op-str)
+          sid-wire (get req-evt "session_id")
+          req-id (get req-evt "req_id")
+          idem-key (get req-evt "idempotency_key")
+          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
+          res (execute-plan! opts op-kw raw-payload req-id idem-key)]
+      (send-reply-fn!
+       (cond-> {"cmd" "rpc-respond"
+                "session_id" sid-wire
+                "req_id" req-id
+                "op" op-str
+                "ok" (boolean (:ok? res))
+                "now_ms" (now-ms)}
+         idem-key (assoc "idempotency_key" idem-key)
+         (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
+                                     {:op op-kw
+                                      :idempotency-key (:idempotency-key res)
+                                      :output (:output res)}))
+         (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
+                                           (name (:error res))
+                                           (str (or (:error res) "devops-admin-exec-failed")))))))))
+
+(defn reconcile-archival-startup!
+  "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery shared by Node & JVM."
+  [state identity opts]
+  (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
+
+(defn reconcile-boot-mode-b-floors!
+  "Reconciles durable `:mode-b-floors` at light-node boot (`W2.3`, `Prism seq 51 L1/L2`).
+   Persists reset floors via `(:save-state! io)` STRICTLY BEFORE unlinking recovery marker."
+  [state-file state-dir initial-state active-generation opts
+   {:keys [inspect-marker! file-exists? save-state! unlink-and-fsync-marker!]}]
+  (let [lkg-flag? (boolean (:lkg-recovery? opts))
+        marker-info (when (and state-dir lkg-flag?) (inspect-marker! state-dir))
+        persisted-floors (:mode-b-floors initial-state)
+        eff-qc (or (:chain-state-qc opts)
+                   (:lkg-recovery-qc opts)
+                   (:last-verified-chain-state-qc initial-state))
+        chk (state-root/check-floor-release-generation
+             persisted-floors
+             active-generation
+             (cond-> {:lkg-recovery? lkg-flag?
+                      :chain-state-qc eff-qc}
+               marker-info (assoc :marker-mode (:marker-mode marker-info)
+                                  :marker-fsynced? (:marker-fsynced? marker-info))))]
+    (if-not (:ok? chk)
+      {:ok? false
+       :error (:error chk)
+       :state initial-state
+       :effects (:effects chk)}
+      (let [next-floors (:floors chk)
+            st' (if (some? next-floors)
+                  (assoc initial-state :mode-b-floors next-floors)
+                  initial-state)
+            must-save? (boolean (and state-file
+                                     (or (= :lkg-reset (:action chk))
+                                         (and (= :missing-floors (:action chk))
+                                              (file-exists? (str state-file)))
+                                         (not= persisted-floors next-floors))))]
+        (when must-save?
+          (when-let [f (:on-save-state! opts)] (f state-file))
+          (save-state! state-file st'))
+        (when (and (:consume-marker? chk)
+                   marker-info
+                   (:present? marker-info))
+          (let [mref (or (:marker-path marker-info) (:marker-file marker-info))]
+            (when-let [f (:on-unlink-marker! opts)] (f mref))
+            (unlink-and-fsync-marker! mref)))
+        {:ok? true
+         :action (:action chk)
+         :state st'
+         :effects (:effects chk)}))))
+
+(defn maybe-wait-open!
+  "Shared session `--wait-open-ms` polling loop for Node (async `:delay!`) and JVM
+   (iterative `:sleep-ms!`), delegating outcome classification to `cli/evaluate-wait-open-outcome`."
+  [resp sid wait-ms state-atom conn-opts relay-url emit! done-cb
+   {:keys [now-ms-fn delay! sleep-ms! poll-relay!]}]
+  (if (and resp (true? (or (get resp "ok") (get resp :ok))) (string? sid) (pos? (long (or wait-ms 0))))
+    (let [clock (or now-ms-fn now-ms)
+          deadline (+ (long (clock)) (long wait-ms))
+          poll-once! (fn []
+                       (when (and relay-url poll-relay!)
+                         (try
+                           (let [pk (or (:pubkey-hex (:identity conn-opts)) (:pubkey @state-atom))
+                                 sk (or (:privkey-bytes (:identity conn-opts)) (:privkey @state-atom))]
+                             (when (and pk sk) (poll-relay! relay-url pk sk)))
+                           (catch #?(:clj Exception :cljs :default) _ nil))))
+          finish! (fn [st timed-out?]
+                    (let [final-resp (cli/evaluate-wait-open-outcome resp st timed-out?)]
+                      (when emit! (emit! final-resp))
+                      (done-cb final-resp)))]
+      (if sleep-ms!
+        (loop []
+          (let [st (get-in @state-atom [:sessions sid :state])]
+            (cond
+              (= st "open") (finish! st false)
+              (>= (long (clock)) deadline) (finish! st true)
+              :else (do (sleep-ms! 50) (poll-once!) (recur)))))
+        (letfn [(step! []
+                  (let [st (get-in @state-atom [:sessions sid :state])]
+                    (cond
+                      (= st "open") (finish! st false)
+                      (>= (long (clock)) deadline) (finish! st true)
+                      :else (do (poll-once!) (delay! 50 step!)))))]
+          (step!))))
+    (do
+      (when (and resp emit!) (emit! resp))
+      (done-cb resp))))

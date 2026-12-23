@@ -1184,19 +1184,6 @@
        (http-get-json! (:url (relay/build-relay-chain-state-request relay-url opts))
                        (or (:timeout-ms opts) 12000) done)))))
 
-(defn- bootstrap-load-opts
-  "Builds options map for `load-bootstrap-descriptor!` from CLI `opts`,
-   preserving `:require-pqc-identity?` and forwarding `--trusted-directory-pubkeys`
-   as `:expected-authority-pubkey` when explicitly supplied."
-  [opts]
-  (let [tdp (:trusted-directory-pubkeys opts)
-        m (cond-> {}
-            (contains? opts :require-pqc-identity?)
-            (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-            (seq tdp)
-            (assoc :expected-authority-pubkey (set tdp)))]
-    (when (seq m) m)))
-
 (defn load-bootstrap-descriptor!
   "Loads and verifies a bootstrap descriptor from a local file or HTTP/HTTPS URL,
    invoking `(cb {:ok? true :descriptor desc})` or `(cb {:ok? false :error ...})`."
@@ -3779,22 +3766,9 @@
     (ln-shared/execute-conn-effects! effects (assoc (or opts {}) :close-node! api/close!))
     transports))
 
-(defn discover-peer-transports!
-  "BIP-042 Stage 1: Feeds fetched `{:pointer :blob :seed-id}` capability descriptor responses
-   for `peer-pk` into `conn-atom`'s single-authority `:disco` sub-reducer and executes
-   resulting `:diagnose` effects."
-  [conn-atom peer-pk responses now-ms opts]
-  (doseq [{:keys [pointer blob seed-id]} responses]
-    (apply-conn-event!
-     conn-atom
-     (disco/ingest-capability-pointer-response
-      {:peer-pk peer-pk
-       :pointer pointer
-       :blob blob
-       :now-ms now-ms
-       :seed-id seed-id})
-     opts))
-  (:disco @conn-atom))
+(def discover-peer-transports!
+  "Canonical alias for `bitecho.shell.light-node-shared/discover-peer-transports!` (`BIP-042` Stage 1)."
+  (partial ln-shared/discover-peer-transports! apply-conn-event!))
 
 (defn fetch-and-discover-peer-transports!
   "BIP-042 Stage 1 (Node.js): Asynchronously fetches `bitecho.org/infra @ capability/<peer-pk>/transport`
@@ -4973,39 +4947,6 @@
                         (finish! {:ok? false :error :stun-send-error}))))))]
         (step 0)))))
 
-(defn- maybe-wait-open!
-  [resp sid wait-ms state-atom conn-opts relay-url emit! done-cb]
-  (if (and resp (true? (or (get resp "ok") (get resp :ok))) (string? sid) (pos? wait-ms))
-    (let [deadline (+ (.now js/Date) wait-ms)
-          poll-step!
-          (fn poll-step! []
-            (let [st (get-in @state-atom [:sessions sid :state])]
-              (cond
-                (= st "open")
-                (let [final-resp (cli/evaluate-wait-open-outcome resp st false)]
-                  (when emit! (emit! final-resp))
-                  (done-cb final-resp))
-
-                (>= (.now js/Date) deadline)
-                (let [final-resp (cli/evaluate-wait-open-outcome resp st true)]
-                  (when emit! (emit! final-resp))
-                  (done-cb final-resp))
-
-                :else
-                (do
-                  (when relay-url
-                    (try
-                      (let [pk (or (:pubkey-hex (:identity conn-opts)) (:pubkey @state-atom))
-                            sk (or (:privkey-bytes (:identity conn-opts)) (:privkey @state-atom))]
-                        (when (and pk sk)
-                          (poll-relay-envelopes! relay-url pk sk nil nil)))
-                      (catch :default _ nil)))
-                  (js/setTimeout poll-step! 50)))))]
-      (poll-step!))
-    (do
-      (when (and resp emit!) (emit! resp))
-      (done-cb resp))))
-
 (def ^:private node-artifact-io
   {:file-exists? #(.existsSync node-fs %)
    :read-hex! #(.toString (.readFileSync node-fs %) "hex")
@@ -5789,23 +5730,6 @@
            (finally
              (try (.closeSync ^js node-fs fd) (catch :default _ nil)))))))))
 
-(defn- pointer-not-found-rpc-res?
-  [rpc-res]
-  (let [e (:error rpc-res)
-        re (:rpc-error rpc-res)]
-    (or (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} e)
-        (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} re))))
-
-(defn- pointer-seq-rpc-semantic-rejection?
-  [rpc-res]
-  (let [e (:error rpc-res)
-        re (:rpc-error rpc-res)
-        st (:status rpc-res)]
-    (or (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-        (contains? #{401 402 403} st)
-        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} e)
-        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} re))))
-
 (defn fetch-remote-pointer-seq-async!
   "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1 (Node.js): Fetches and cryptographically
    verifies the remote pointer seq for `(sub-id, ptr-path)`.
@@ -5876,32 +5800,8 @@
             :wire-available? false}
            {:send-http-rpc! node-http-rpc-sender!}
            (fn [rpc-res]
-             (cond
-               (:ok? rpc-res)
-               (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))
-                     v (hub-storage/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
-                 (if (:ok? v)
-                   (cb (assoc v :transport (:transport rpc-res)))
-                   (cb {:ok? false
-                        :error-kw :vcs-pointer-seq-lookup-failed
-                        :error (:error v)
-                        :detail {:reason "invalid-pointer-signature"
-                                 :verify-error (:error v)
-                                 :path clean-path}})))
-
-               (pointer-not-found-rpc-res? rpc-res)
-               (cb {:ok? true :seq 0 :found? false :transport (:transport rpc-res)})
-
-               (pointer-seq-rpc-semantic-rejection? rpc-res)
-               (cb (cond-> {:ok? false
-                            :error-kw :vcs-pointer-seq-lookup-failed
-                            :error (or (:rpc-error rpc-res) (:error rpc-res) :rpc-rejected)
-                            :detail {:reason "rpc-rejected"
-                                     :error (or (:rpc-error rpc-res) (:error rpc-res))
-                                     :path clean-path}}
-                     (some? (:status rpc-res)) (assoc :status (:status rpc-res))))
-
-               :else
+             (if-let [classified (ln-shared/classify-pointer-get-rpc-res rpc-res eff-sub clean-path)]
+               (cb classified)
                (legacy-http-get!))))
           (legacy-http-get!))))))
 
@@ -6210,7 +6110,11 @@
       :execute-planned-effects! (fn [sa verb m res rurl on-done]
                                   (execute-planned-effects-async! sa verb m res rurl nil on-done))
       :dial-p2p-peer! dial-p2p-peer!
-      :maybe-wait-open! maybe-wait-open!
+      :maybe-wait-open! (fn [resp sid wms sa copts rurl em done-cb]
+                          (ln-shared/maybe-wait-open!
+                           resp sid wms sa copts rurl em done-cb
+                           {:delay! (fn [ms f] (js/setTimeout f ms))
+                            :poll-relay! (fn [u pk sk] (poll-relay-envelopes! u pk sk nil nil))}))
       :connection-live? connection-live?
       :send-routed-envelopes! send-routed-envelopes!
       :send-routed-envelopes-async! (fn [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
@@ -7231,55 +7135,22 @@
          :marker-fsynced? (boolean fsync-ok?)
          :marker-path marker-path}))))
 
-(defn reconcile-boot-mode-b-floors!
-  "Reconciles durable `:mode-b-floors` at Node.js boot (`W2.3`, `Prism seq 51 L1/L2`).
-   Persists reset floors via `save-light-state!` (`write-atomic-fsync!`) STRICTLY BEFORE
-   unlinking `lkg-recovery.marker` and syncing parent directory."
-  [state-file state-dir initial-state active-generation opts]
-  (let [lkg-flag? (boolean (:lkg-recovery? opts))
-        marker-info (when (and state-dir lkg-flag?) (inspect-lkg-recovery-marker-node state-dir))
-        persisted-floors (:mode-b-floors initial-state)
-        eff-qc (or (:chain-state-qc opts)
-                   (:lkg-recovery-qc opts)
-                   (:last-verified-chain-state-qc initial-state))
-        chk (state-root/check-floor-release-generation
-             persisted-floors
-             active-generation
-             (cond-> {:lkg-recovery? lkg-flag?
-                      :chain-state-qc eff-qc}
-               marker-info (assoc :marker-mode (:marker-mode marker-info)
-                                  :marker-fsynced? (:marker-fsynced? marker-info))))]
-    (if-not (:ok? chk)
-      {:ok? false
-       :error (:error chk)
-       :state initial-state
-       :effects (:effects chk)}
-      (let [next-floors (:floors chk)
-            st' (if (some? next-floors)
-                  (assoc initial-state :mode-b-floors next-floors)
-                  initial-state)
-            must-save? (boolean (and state-file
-                                     (or (= :lkg-reset (:action chk))
-                                         (and (= :missing-floors (:action chk))
-                                              (.existsSync ^js node-fs (str state-file)))
-                                         (not= persisted-floors next-floors))))]
-        (when must-save?
-          (when-let [f (:on-save-state! opts)] (f state-file))
-          (save-light-state! state-file st'))
-        (when (and (:consume-marker? chk)
-                   marker-info
-                   (:present? marker-info))
-          (let [mp (:marker-path marker-info)]
-            (when-let [f (:on-unlink-marker! opts)] (f mp))
-            (.unlinkSync ^js node-fs mp)
-            (try
-              (let [dfd (.openSync ^js node-fs (.dirname ^js node-path mp) "r")]
-                (try (.fsyncSync ^js node-fs dfd) (finally (.closeSync ^js node-fs dfd))))
-              (catch :default _ nil))))
-        {:ok? true
-         :action (:action chk)
-         :state st'
-         :effects (:effects chk)}))))
+(def reconcile-boot-mode-b-floors!
+  "Reconciles durable `:mode-b-floors` at Node.js boot (`W2.3`, `Prism seq 51 L1/L2`) via
+   canonical `ln-shared/reconcile-boot-mode-b-floors!`."
+  (fn [state-file state-dir initial-state active-generation opts]
+    (ln-shared/reconcile-boot-mode-b-floors!
+     state-file state-dir initial-state active-generation opts
+     {:inspect-marker! inspect-lkg-recovery-marker-node
+      :file-exists? #(.existsSync ^js node-fs %)
+      :save-state! save-light-state!
+      :unlink-and-fsync-marker!
+      (fn [mp]
+        (.unlinkSync ^js node-fs mp)
+        (try
+          (let [dfd (.openSync ^js node-fs (.dirname ^js node-path mp) "r")]
+            (try (.fsyncSync ^js node-fs dfd) (finally (.closeSync ^js node-fs dfd))))
+          (catch :default _ nil)))})))
 
 (defn store-node-archival-keybox!
   "BIP-050 Wave 2 (`W2.5`): Stores an archival epoch master key into `<state-dir>/identity/keystore.enc.edn`
@@ -7327,10 +7198,9 @@
                :archival-keyboxes (:archival-keyboxes store-res)
                :receipt receipt})))))))
 
-(defn reconcile-archival-startup!
-  "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery for Node.js light node."
-  [state identity opts]
-  (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
+(def reconcile-archival-startup!
+  "Canonical alias for `bitecho.shell.light-node-shared/reconcile-archival-startup!` (`BIP-050` W2.5)."
+  ln-shared/reconcile-archival-startup!)
 
 (defn- resolve-mealy-workspace-roots!
   "Resolves configured `--mealy-workspace-roots` via `fs.realpathSync` at startup (Lumen L3)."
@@ -7386,36 +7256,6 @@
            :error :devops-admin-exec-failed
            :detail (peer-rpc/sanitize-error-detail
                     (peer-rpc/redact-string-secrets (or (.-message e) (str e))))})))))
-
-(defn- handle-devops-rpc-exec-request!
-  "Opt-in Node shell executor for `:devops/*` `peer-rpc-exec-request` events (BIP-053 M1).
-   ONLY runs when `(:enable-peer-devops-admin? opts)` is explicitly `true` (default OFF).
-   Executes the allowlisted non-shell plan and replies via `send-reply-fn!` (which atomically
-   records the redacted response into `:peer-rpc-state`'s bounded idempotency cache)."
-  [opts send-reply-fn! req-evt]
-  (when (true? (:enable-peer-devops-admin? opts))
-    (let [op-str (str (or (get req-evt "op") ""))
-          op-kw (peer-rpc/normalize-op op-str)
-          sid-wire (get req-evt "session_id")
-          req-id (get req-evt "req_id")
-          idem-key (get req-evt "idempotency_key")
-          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
-          res (execute-structured-devops-plan! opts op-kw raw-payload req-id idem-key)]
-      (send-reply-fn!
-       (cond-> {"cmd" "rpc-respond"
-                "session_id" sid-wire
-                "req_id" req-id
-                "op" op-str
-                "ok" (boolean (:ok? res))
-                "now_ms" (.now js/Date)}
-         idem-key (assoc "idempotency_key" idem-key)
-         (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
-                                     {:op op-kw
-                                      :idempotency-key (:idempotency-key res)
-                                      :output (:output res)}))
-         (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
-                                           (name (:error res))
-                                           (str (or (:error res) "devops-admin-exec-failed")))))))))
 
 (defn- persist-plugin-pins-node!
   "Atomically persists non-secret durable plugin pins (`plugins-pins.edn`, `0600`) in `state-dir` (`Prism L2`)."
@@ -8523,7 +8363,7 @@
             identity (load-or-create-light-identity! state-dir opts)]
         (load-bootstrap-descriptor!
          (:bootstrap opts)
-         (bootstrap-load-opts opts)
+         (ln-shared/bootstrap-load-opts opts)
          (fn [b-res]
            (if-not (:ok? b-res)
              (do
@@ -8664,7 +8504,7 @@
                                               (map? ev)
                                               (= "peer-rpc-exec-request" (get ev "event"))
                                               (str/starts-with? (str (get ev "op")) "devops/"))
-                                     (handle-devops-rpc-exec-request! opts mealy-reply-fn! ev))
+                                     (ln-shared/handle-devops-rpc-exec-request! opts mealy-reply-fn! ev execute-structured-devops-plan!))
                                    (when (and (true? (:enable-plugin-rpc? opts))
                                               (map? ev)
                                               (= "peer-rpc-exec-request" (get ev "event"))
@@ -9192,7 +9032,7 @@
      :load-bootstrap! (fn [bpath on-done]
                         (load-bootstrap-descriptor!
                          bpath
-                         (bootstrap-load-opts opts)
+                         (ln-shared/bootstrap-load-opts opts)
                          on-done))
      :apply-telemetry! apply-telemetry-cli-opts!
      :load-state! (fn [sf o]
@@ -9371,7 +9211,7 @@
                     (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))]
     (load-bootstrap-descriptor!
      (:bootstrap opts)
-     (bootstrap-load-opts opts)
+     (ln-shared/bootstrap-load-opts opts)
      (fn [b-res]
        (when (and (not (:ok? b-res)) (true? (:require-pqc-identity? opts)))
          (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error b-res))
