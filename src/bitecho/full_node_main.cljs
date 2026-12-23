@@ -8464,7 +8464,7 @@
                                               broadcast? (boolean (get-in res [:response "broadcast"]))]
                                           (when (relay/should-replicate-to-peers? res {:replicated? false :from-validator? true})
                                             (try
-                                              (let [payload-bytes (if (fressian/bytes? payload) payload (fressian/encode-wire payload))
+                                              (let [payload-bytes (if (fressian/bytes? payload) payload (core-mesh/encode-agent-envelope-wire payload))
                                                     wire-hex (basalt/bytes->hex payload-bytes)
                                                     body-buf (.from js/Buffer (js/JSON.stringify #js {:envelope_hex wire-hex}) "utf8")]
                                                 (replicate-relay-to-peers! cur-rt "/relay/v1/send" body-buf))
