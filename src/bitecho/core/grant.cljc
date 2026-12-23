@@ -508,8 +508,8 @@
                          (sequential? parent-chain) (into {} (keep #(when (map? %) [(:grant/id %) %])) parent-chain)
                          :else {})
              revoked (into #{} (keep normalize-hex-lc) (or (:revoked-ids opts) (:revoked-dac-ids opts) #{}))
-             has-anchors? (contains? opts :trust-anchors)
-             anchors (when has-anchors?
+             enforce-anchors? (not (true? (:allow-self-signed-root? opts)))
+             anchors (when enforce-anchors?
                        (into #{} (mapcat #(or (principal/identity-alias-set % (:rotation-registry opts))
                                               (when-let [c (principal/canonical-principal-id % {:allow-v0? true})] #{c})))
                              (or (:trust-anchors opts) #{})))]
@@ -532,8 +532,9 @@
                  (fail-grant :grant-missing-parent nil {:parent-cid (:grant/parent-cid cur)}))
                :else
                (let [issuer-als (or (principal/identity-alias-set (:grant/issuer cur) (:rotation-registry opts)) #{})]
-                 (if (and has-anchors? (not-any? anchors issuer-als))
-                   (fail-grant :grant-untrusted-root nil {:issuer (:grant/issuer cur)})
+                 (if (and enforce-anchors? (or (empty? anchors) (not-any? anchors issuer-als)))
+                   (fail-grant :grant-untrusted-root nil {:issuer (:grant/issuer cur)
+                                                          :missing-trust-anchors? (empty? anchors)})
                    {:ok? true :root cur :depth steps}))))))))))
 
 (defn- canon-id-or [x] (or (principal/canonical-principal-id x {:allow-v0? true}) x))

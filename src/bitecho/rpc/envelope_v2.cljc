@@ -1137,7 +1137,8 @@
   ([raw-or-map] (decode-inbound-wire-v1-or-v2 raw-or-map {}))
   ([raw-or-map {:keys [envelope-v2-read? net-uri allow-v0? dsa-provider
                        pin-state pin-enforce? alias-registry alias-fn epoch
-                       generation dtls-attestation channel
+                       generation dtls-attestation enforce-dtls-attestation?
+                       allow-record-put? channel
                        v1-authenticated-sender v1-sender-authenticated?]
                 :or {envelope-v2-read? true
                      allow-v0? false}}]
@@ -1210,23 +1211,41 @@
             :effects [(diag-fx :env2-read-disabled {:type (get-in decoded-res [:envelope :t])})]}
            (let [env (:envelope decoded-res)
                  consensus? (= :chain/consensus (:t env))
-                 chan-res (if (and (= :rpc/call (:t env)) (some? channel))
+                 record-put? (= :record/put (:t env))
+                 enforced-att? (and consensus?
+                                    (true? enforce-dtls-attestation?)
+                                    (dtls-attestation? dtls-attestation)
+                                    (integer? (:term dtls-attestation)))
+                 chan-res (cond
+                            (and record-put? (not (true? allow-record-put?)))
+                            {:ok? false
+                             :error :env2-record-put-unsupported
+                             :effects [(diag-fx :env2-record-put-unsupported {:id (:id env) :from (:from env)})]}
+
+                            (and (= :rpc/call (:t env)) (some? channel))
                             (validate-rpc-call-channel (get-in env [:body :op]) channel)
-                            {:ok? true})]
+
+                            :else {:ok? true})]
              (if-not (:ok? chan-res)
                chan-res
-               (let [ver-res (if consensus?
-                               (let [with-att (if (dtls-attestation? dtls-attestation)
-                                                (attach-dtls-attestation env dtls-attestation)
-                                                env)]
-                                 (validate-envelope-v2 with-att {:from-wire? false
-                                                                 :require-dtls-attestation? true}))
+               (let [ver-res (cond
+                               enforced-att?
+                               (validate-envelope-v2 (attach-dtls-attestation env dtls-attestation)
+                                                     {:from-wire? false
+                                                      :require-dtls-attestation? true})
+
+                               (and consensus? (not (map? (:proof env))))
+                               {:ok? false
+                                :error :env2-consensus-unverified
+                                :effects [(diag-fx :env2-consensus-unverified {:id (:id env) :from (:from env)})]}
+
+                               :else
                                (verify-envelope-v2 env {:expected-net eff-net
                                                         :allow-v0? allow-v0?
                                                         :dsa-provider dsa-provider}))]
                  (if-not (:ok? ver-res)
                    ver-res
-                   (if (and (not consensus?)
+                   (if (and (not enforced-att?)
                             (not (true? allow-v0?))
                             (not (principal/pqc-signer-alg? (:signer-alg ver-res))))
                      {:ok? false

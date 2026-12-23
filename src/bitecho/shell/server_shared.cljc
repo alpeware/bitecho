@@ -1941,19 +1941,39 @@
         (str/split #":" 2)
         first)))
 
+(defn- strip-ed25519-spki-prefix
+  [pk]
+  (when (and (string? pk) (not (str/blank? pk)))
+    (let [s (str/lower-case (str/trim pk))]
+      (if (and (= 88 (count s)) (str/starts-with? s "302a300506032b6570032100"))
+        (subs s 24)
+        s))))
+
 (defn- extract-entry-principal-id
-  [entry]
-  (let [pid (cond
-              (string? entry) entry
-              (map? entry) (or (:principal-id entry) (get entry "principal_id"))
-              :else nil)]
-    (when (and (string? pid) (not (str/blank? pid)))
-      (str/trim pid))))
+  [entry val-keys-maps]
+  (let [direct (cond
+                 (string? entry) entry
+                 (map? entry) (or (:principal-id entry) (get entry "principal_id"))
+                 :else nil)]
+    (if (and (string? direct) (not (str/blank? direct)))
+      (str/trim direct)
+      (when (map? entry)
+        (when-let [pk (or (:pubkey entry) (:pubkey-hex entry) (get entry "pubkey"))]
+          (let [pk-lc (str/lower-case (str/trim (str pk)))
+                raw64 (strip-ed25519-spki-prefix pk-lc)]
+            (some (fn [vm]
+                    (when (map? vm)
+                      (when-let [ve (or (get vm pk-lc) (get vm raw64))]
+                        (let [pid (if (string? ve) ve (or (:principal-id ve) (get ve "principal_id")))]
+                          (when (and (string? pid) (not (str/blank? pid)))
+                            (str/trim pid))))))
+                  val-keys-maps)))))))
 
 (defn resolve-server-destination-peer-id
-  "Pure Wave 30A r2 helper resolving a destination hostname or node-id (e.g. `\"ns1.bitecho.org\"`,
+  "Pure Wave 30A r2 / 31A helper resolving a destination hostname or node-id (e.g. `\"ns1.bitecho.org\"`,
    `\"node1\"`, or URL) to its verified ML-DSA-65 `principal-id` from config/live-state (`:peer-principals`,
-   `:nodes`, `:cluster :nodes`, `:validator-keys`, `:validator :validator-keys`) so outbound
+   `:nodes`, `:cluster :nodes`, `:validator-keys`, `:validator :validator-keys` — including the deployed
+   2-hop `:cluster :nodes :pubkey` SPKI -> raw-64 `:validator-keys` join) so outbound
    `select-outbound-wire-version` matches `:env2-peer-caps` learned via authenticated `:rx-v2`."
   [raw-peer-id cfg live-state env2-metrics]
   (when (and (string? raw-peer-id) (not (str/blank? raw-peer-id)))
@@ -1964,6 +1984,11 @@
         (let [host (normalize-peer-host raw-peer-id)
               short-id (when (string? host) (first (str/split host #"\." 2)))
               candidates (into #{} (remove str/blank?) [raw-norm host short-id])
+              val-keys-maps (filter map?
+                                    [(:validator-keys cfg)
+                                     (get-in cfg [:validator :validator-keys])
+                                     (:validator-keys live-state)
+                                     (get-in live-state [:config :validator-keys])])
               lookup-map (fn [m]
                            (when (map? m)
                              (some (fn [[k v]]
@@ -1977,7 +2002,7 @@
                                                        (get v "host") (get v "domain")]))]
                                        (when (or (contains? candidates kn)
                                                  (some #(contains? candidates %) vh))
-                                         (extract-entry-principal-id v))))
+                                         (extract-entry-principal-id v val-keys-maps))))
                                    m)))]
           (or (lookup-map (:peer-principals cfg))
               (lookup-map (:peer-principals live-state))

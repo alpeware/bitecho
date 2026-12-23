@@ -300,7 +300,8 @@
             stale-auth (grant/authorized?
                         {:grant g
                          :request {:op :speak :subnet subnet-id :actor (:pid holder)}
-                         :policy {:current-epoch 100 :revocation-sync-epoch 35 :network-uri net-uri :genesis-cid gen-cid}})]
+                         :policy {:current-epoch 100 :revocation-sync-epoch 35 :network-uri net-uri :genesis-cid gen-cid
+                                  :trust-anchors #{(:pid issuer)}}})]
         (is (= :revoked (:status f1)))
         (is (= :duplicate (:status fdup)))
         (is (= (:state f1) (:state fdup)))
@@ -367,7 +368,8 @@
                           {:grant (:grant res)
                            :request (cond-> {:op op :subnet subnet-id :actor (:pid holder)}
                                       (= expected-kind :read) (assoc :path "archival/ep1"))
-                           :policy {:current-epoch 10 :network-uri net-uri :genesis-cid gen-cid}}))))))))
+                           :policy {:current-epoch 10 :network-uri net-uri :genesis-cid gen-cid
+                                    :trust-anchors #{(:pid issuer)}}}))))))))
 
 (deftest prop-wave-a-authority-narrowing-and-max-safe-int-test
   (let [issuer (kp-from-seed 73)
@@ -445,7 +447,8 @@
                                      auth (grant/authorized?
                                            {:grant (:grant g-res)
                                             :request {:op :sync :subnet subnet-id :actor (:pid holder) :amount amt}
-                                            :policy {:current-epoch 10 :network-uri net-uri :genesis-cid gen-cid}})]
+                                            :policy {:current-epoch 10 :network-uri net-uri :genesis-cid gen-cid
+                                                     :trust-anchors #{(:pid issuer)}}})]
                                  (if (> sp (- max-safe-int amt))
                                    (and (false? (:ok? auth)) (= :grant-budget-exceeded (:error auth)))
                                    (true? (:ok? auth))))))]

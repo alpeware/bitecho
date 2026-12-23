@@ -256,7 +256,11 @@
        :effects [(diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :missing-grant})]}
 
       :else
-      (let [pol (merge {:current-epoch cur-ep} (:grant-policy ctx))
+      (let [raw-pol (merge {:current-epoch cur-ep} (:grant-policy ctx))
+            eff-anchors (or (:trust-anchors raw-pol) (:trusted-dac-anchors ctx))
+            pol (-> raw-pol
+                    (dissoc :allow-self-signed-root?)
+                    (assoc :trust-anchors eff-anchors))
             pol-ep (:current-epoch pol)
             budget-kind (get-in grant-map [:grant/budget :kind])
             budgeted-grant? (or (contains? #{:spend :vault-spend} (:grant/kind grant-map))
@@ -264,6 +268,10 @@
             paid? (not= :free (:settlement-mode svc))
             pay-max (when (map? payment) (:max-price-ech payment))]
         (cond
+          (not (seq eff-anchors))
+          {:ok? false :error :rpc-unauthorized
+           :effects [(diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :missing-trust-anchors})]}
+
           (not (schema/nat-int-val? pol-ep))
           {:ok? false :error :rpc-unauthorized
            :effects [(diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :invalid-current-epoch})]}
