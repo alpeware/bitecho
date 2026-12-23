@@ -5039,9 +5039,10 @@
                                           chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
                                           rpc-req? (= (:type unwrapped) :rpc-req)
                                           ephemeral-rpc? (or query-only? chunk-req? rpc-req?)]
-                                      (when (and sender ephemeral-rpc? (core-mesh/anon-conn-key? @conn-key))
-                                  ;; One-shot verified ephemeral queries never earn shared-NAT DTLS auth credit,
-                                  ;; and clearing the ephemeral anon hash prevents false idle-reap strikes before close.
+                                      (when (and ephemeral-rpc? (or sender query-only?) (core-mesh/anon-conn-key? @conn-key))
+                                        ;; One-shot ephemeral queries (including pre-unlock browser :query-chain-state)
+                                        ;; never earn shared-NAT DTLS auth credit, and clearing the ephemeral anon hash
+                                        ;; prevents false idle-reap strikes before close.
                                         (swap! runtime-metrics-atom update :anon-source-hashes dissoc @conn-key))
                                       (when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))
                                         (let [old-key @conn-key
