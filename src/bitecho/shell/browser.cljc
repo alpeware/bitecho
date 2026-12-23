@@ -2480,20 +2480,27 @@
                                            (fressian/bytes? raw) (decode-browser-wire-bounded raw)
                                            (map? raw) {:ok? true :value raw}
                                            :else nil)
-                                 _ (when (and (map? dec-res) (false? (:ok? dec-res)) on-diagnose)
-                                     (on-diagnose (:diagnose dec-res)))
-                                 env (when (true? (:ok? dec-res)) (:value dec-res))]
-                             (dispatch-ev!
-                              {:type :message
-                               :generation gen
-                               :envelope env
-                               :timestamp-ms (now-ms)}
-                              (fn [eff]
-                                (case (:type eff)
-                                  :deliver-message (when on-deliver-message (on-deliver-message (:envelope eff)))
-                                  :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
-                                  :diagnose (when on-diagnose (on-diagnose eff))
-                                  nil))))))
+                                 _ (cond
+                                     (and (map? dec-res) (false? (:ok? dec-res)))
+                                     (when on-diagnose (on-diagnose (:diagnose dec-res)))
+
+                                     (nil? dec-res)
+                                     (when on-diagnose
+                                       (on-diagnose {:type "diagnose"
+                                                     :kind :browser-wire-decode-rejected
+                                                     :reason "unsupported-raw-payload-type"})))]
+                             (when (true? (:ok? dec-res))
+                               (dispatch-ev!
+                                {:type :message
+                                 :generation gen
+                                 :envelope (:value dec-res)
+                                 :timestamp-ms (now-ms)}
+                                (fn [eff]
+                                  (case (:type eff)
+                                    :deliver-message (when on-deliver-message (on-deliver-message (:envelope eff)))
+                                    :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
+                                    :diagnose (when on-diagnose (on-diagnose eff))
+                                    nil)))))))
                    (set! (.-onerror dc)
                          (fn [err]
                            (let [err-msg (or (when (and err (.-error err)) (str (.-message (.-error err))))
@@ -4335,27 +4342,51 @@
         :else nil))))
 
 (defn decode-browser-wire-bounded
-  "Wave 31C bounded browser wire decoder (Risk 10 bounded decode, Risk 5a zero silent drops,
-   30C L1 `:v`/`:wire-version` preservation). Uses `fressian/decode-wire-bounded` with
-   `:cas-chunk` max cap (256 KiB) by default; returns `{:ok? true :value v :env2-kind ...}`
-   or `{:ok? false :error kw :env2-kind :rejected :diagnose ...}`."
+  "Wave 31C/32C bounded browser wire decoder (Risk 10 bounded decode, Risk 5a zero silent drops,
+   30C L1 `:v`/`:wire-version` preservation, 31C L1 strict-v2 enforcement in production path).
+   For v1-compat dual-read (default), bases bounds on `fressian/default-v1-compat-decode-opts`
+   (`:max-depth 64`, `:max-nodes 131072`, `:max-collection-len 65536`, scalar-only backrefs,
+   `tag-bigint`/`tag-sym` allowed, unsafe tags blocked) with `:class :cas-chunk` (256 KiB).
+   Whenever a decoded frame classifies as `:v2` (even on 1-arity calls) OR `:strict-v2?` is
+   truthy, enforces `fressian/default-bounded-decode-opts` with `:class :cas-chunk` and
+   `:allow-backrefs? false` (strict bounds always win over caller opts)."
   ([raw-or-bytes] (decode-browser-wire-bounded raw-or-bytes nil))
   ([raw-or-bytes opts]
    (if (map? raw-or-bytes)
      {:ok? true
       :value raw-or-bytes
       :env2-kind (classify-inbound-env2-event raw-or-bytes)}
-     (let [dr (fressian/decode-wire-bounded raw-or-bytes (merge {:class :cas-chunk :allow-backrefs? true} opts))]
-       (if (true? (:ok? dr))
-         (let [v (:value dr)]
-           {:ok? true
-            :value v
-            :env2-kind (classify-inbound-env2-event v)
-            :stats (:stats dr)})
-         (let [err-kw (or (:error dr) :wire-decode-failed)]
-           {:ok? false
-            :error err-kw
-            :env2-kind :rejected
-            :diagnose {:type "diagnose"
-                       :kind :browser-wire-decode-rejected
-                       :reason (name err-kw)}}))))))
+     (let [strict-v2? (boolean (:strict-v2? opts))
+           clean-opts (dissoc opts :strict-v2?)
+           strict-opts (assoc fressian/default-bounded-decode-opts
+                              :class :cas-chunk
+                              :allow-backrefs? false)
+           v1-opts (merge (assoc fressian/default-v1-compat-decode-opts
+                                 :class :cas-chunk)
+                          clean-opts)
+           strict-merged (merge clean-opts strict-opts)
+           fail-res (fn [dr]
+                      (let [err-kw (or (:error dr) :wire-decode-failed)]
+                        {:ok? false
+                         :error err-kw
+                         :env2-kind :rejected
+                         :diagnose {:type "diagnose"
+                                    :kind :browser-wire-decode-rejected
+                                    :reason (name err-kw)}}))
+           dr (fressian/decode-wire-bounded raw-or-bytes (if strict-v2? strict-merged v1-opts))]
+       (if-not (true? (:ok? dr))
+         (fail-res dr)
+         (let [v (:value dr)
+               kind (classify-inbound-env2-event v)]
+           (if (and (not strict-v2?) (= :v2 kind))
+             (let [sr (fressian/decode-wire-bounded raw-or-bytes strict-merged)]
+               (if (true? (:ok? sr))
+                 {:ok? true
+                  :value (:value sr)
+                  :env2-kind :v2
+                  :stats (:stats sr)}
+                 (fail-res sr)))
+             {:ok? true
+              :value v
+              :env2-kind kind
+              :stats (:stats dr)})))))))

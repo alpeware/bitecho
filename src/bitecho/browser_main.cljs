@@ -2704,13 +2704,32 @@
   [node-atom nid dc gen]
   (swap! node-atom assoc-in [:active-channels nid] dc)
   ;; Register home set with devnet nodes when signing key is unlocked
-  (when-let [privkey (:private-key (:keypair @node-atom))]
+  (if-let [privkey (:private-key (:keypair @node-atom))]
     (let [reg-res (hub-dispatch/handle-command (:light-state @node-atom)
                                                {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
-                                               privkey)]
+                                               privkey)
+          envs (:net-envelopes reg-res)]
       (swap! node-atom assoc :light-state (:state reg-res))
-      (doseq [env (:net-envelopes reg-res)]
-        (try (.send dc (encode-browser-wire-envelope! node-atom env nid)) (catch :default _ nil)))))
+      (if (seq envs)
+        (doseq [env envs]
+          (try
+            (.send dc (encode-browser-wire-envelope! node-atom env nid))
+            (catch :default e
+              (emit-browser-event! node-atom {:type "diagnose"
+                                              :kind :register-home-set-send-failed
+                                              :peer-id nid
+                                              :reason (str (or (.-message e) e))
+                                              :timestamp-ms (.now js/Date)}))))
+        (emit-browser-event! node-atom {:type "diagnose"
+                                        :kind :register-home-set-empty
+                                        :peer-id nid
+                                        :reason "no-net-envelopes"
+                                        :timestamp-ms (.now js/Date)})))
+    (emit-browser-event! node-atom {:type "diagnose"
+                                    :kind :register-home-set-skipped
+                                    :peer-id nid
+                                    :reason "missing-private-key"
+                                    :timestamp-ms (.now js/Date)}))
   ;; Fast-path 4-of-6 HTTPS/wire chain-state quorum sync (BIP-007 / FOLLOWUP-BROWSER-WEBRTC-RPC-TIMEOUT-FALLBACK):
   ;; Trigger on infra aggregator open (ns1..ns3) rather than standalone validator node1 so wire :chain-state
   ;; hits a peer hosting snapshot aggregation (while send-chain-state-query! below still queries every peer).

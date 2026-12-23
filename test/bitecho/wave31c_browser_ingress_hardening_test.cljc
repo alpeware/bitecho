@@ -13,7 +13,7 @@
 
 (deftest bounded-browser-decode-preserves-v2-version-test
   (testing "30C L1: valid encoded :v 2 map decoded from raw bytes preserves :v and classifies :env2-kind :v2"
-    (let [wire-bytes (fressian/encode-wire {:v 2 :type :rpc-res :req-id "w31c-1" :ok? true})
+    (let [wire-bytes (fressian/encode-canonical {:v 2 :type :rpc-res :req-id "w31c-1" :ok? true})
           res (browser/decode-browser-wire-bounded wire-bytes)]
       (is (true? (:ok? res)))
       (is (= 2 (get-in res [:value :v])))
