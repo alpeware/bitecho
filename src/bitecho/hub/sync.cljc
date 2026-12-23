@@ -710,7 +710,7 @@
                  :pubkey target-pk
                  :epoch epoch-val
                  :nonce (or (:nonce opts-map) default-nonce)}]
-    (common/wrap-agent-event payload pubkey-hex privkey-bytes)))
+    (common/wrap-agent-event payload pubkey-hex privkey-bytes nil opts-map)))
 
 ;; =============================================================================
 ;; 2. Faucet Claim Two-Phase Reducers (BIP-038 Onboarding DX)

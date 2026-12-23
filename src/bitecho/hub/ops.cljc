@@ -313,7 +313,14 @@
                                             "vouchers_count" (count (:vouchers state []))}
                               "p2p_legs" (p2p-ring/project-p2p-legs state eff-rctx)
                               "subnet_keybox_status" (p2p-ring/project-subnet-keybox-status state eff-rctx)
-                              "wire_protocol" wire-proto})
+                              "wire_protocol" wire-proto
+                              "envelope_v2" {"env2_tx_count" (long (or (get combined-diags :env2-tx-count) 0))
+                                             "env2_rx_count" (long (or (get combined-diags :env2-rx-count) 0))
+                                             "env2_fallback_v1_count" (long (or (get combined-diags :env2-fallback-v1-count) 0))
+                                             "env2_rejected_count" (long (or (get combined-diags :env2-rejected-count) 0))
+                                             "env2_forbidden_wire_backref" (long (or (get combined-diags :env2-forbidden-wire-backref) 0))
+                                             "env2_sign_failed" (long (or (get combined-diags :env2-sign-failed) 0))
+                                             "wire_bounds_exceeded" (long (or (get combined-diags :wire-bounds-exceeded) 0))}})
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))
                 (:lan-ip state) (assoc "lan_ip" (:lan-ip state))

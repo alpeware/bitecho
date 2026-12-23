@@ -54,6 +54,36 @@
        (wrap-fn event pubkey privkey dac)
        (wrap-fn event pubkey privkey)))))
 
+(defn maybe-upgrade-command-envelopes
+  "Wave 30B (Stage C Prerequisite W1–W3, strictly default-OFF):
+   When `opts` has `:envelope-v2-emit? true` AND `:envelope-v2-encoder` fn, upgrades
+   non-deferred `:net-envelopes` through the caller-supplied canonical v2 encoder,
+   bumping `[:diagnostics :env2-tx-count]` on `:v2` and `[:diagnostics :env2-fallback-v1-count]`
+   (plus fallback reason) on `:v1` fallback. Zero-cost no-op when `:envelope-v2-emit?` is false."
+  [state envs privkey-bytes opts]
+  (if-not (and (map? opts)
+               (true? (:envelope-v2-emit? opts))
+               (fn? (:envelope-v2-encoder opts))
+               (seq envs))
+    {:state state :net-envelopes envs}
+    (let [enc-fn (:envelope-v2-encoder opts)]
+      (reduce (fn [{:keys [state net-envelopes]} env]
+                (if (and (map? env)
+                         (not= 2 (:v env))
+                         (not (:crypto-effect env))
+                         (map? (:event env)))
+                  (let [w (enc-fn (:event env) (:agent-pubkey env) privkey-bytes (:dac env) opts)]
+                    (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
+                      {:state (hub-common/bump-diag state :env2-tx-count)
+                       :net-envelopes (conj net-envelopes (:envelope w))}
+                      (let [reason (or (get-in w [:diagnose :reason]) (:fallback-reason w))]
+                        {:state (cond-> (hub-common/bump-diag state :env2-fallback-v1-count)
+                                  (keyword? reason) (hub-common/bump-diag reason))
+                         :net-envelopes (conj net-envelopes env)})))
+                  {:state state :net-envelopes (conj net-envelopes env)}))
+              {:state state :net-envelopes []}
+              envs))))
+
 (defn build-principal-rotate-envelope
   "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record."
   [sender-pub-hex sender-priv-bytes subnet-id record]
@@ -914,12 +944,15 @@
                             (seq (:effects reply-payload))
                             (assoc :effects (:effects reply-payload))))))
                  res' (cond-> (if (seq (:net-envelopes res))
-                                (update res :net-envelopes (fn [envs]
-                                                             (mapv (fn [e]
-                                                                     (if (or (nil? (:subnet-id e)) (= (:subnet-id e) "global"))
-                                                                       (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
-                                                                       e))
-                                                                   envs)))
+                                (let [tagged (mapv (fn [e]
+                                                     (if (or (nil? (:subnet-id e)) (= (:subnet-id e) "global"))
+                                                       (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
+                                                       e))
+                                                   (:net-envelopes res))
+                                      upgraded (maybe-upgrade-command-envelopes (:state res) tagged privkey-bytes opts)]
+                                  (assoc res
+                                         :state (:state upgraded)
+                                         :net-envelopes (:net-envelopes upgraded)))
                                 res)
                         legacy-diag (update :effects (fnil conj []) legacy-diag))]
              (if (seq (:stdout-events res'))

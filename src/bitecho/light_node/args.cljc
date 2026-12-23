@@ -568,7 +568,16 @@
       true (assoc :envelope-v2-read? (boolean (:envelope-v2-read? env2-flags))
                   :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-flags))
                   :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-flags))
-                  :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags)))
+                  :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags))
+                  :envelope-v2-explicit-cli-keys
+                  (into #{}
+                        (keep (fn [[flag k]]
+                                (when (some #(or (= % flag) (str/starts-with? (str %) (str flag "="))) clean-args)
+                                  k)))
+                        [["--envelope-v2-read" :envelope-v2-read?]
+                         ["--envelope-v2-emit" :envelope-v2-emit?]
+                         ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
+                         ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]]))
       (some? (:envelope-v2-unpin-epoch env2-flags)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
       (false? (:ok? env2-flags)) (assoc :envelope-v2-flag-error env2-flags)
       timeout-ms (assoc :timeout-ms timeout-ms)

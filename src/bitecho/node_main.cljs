@@ -3184,7 +3184,9 @@
                                            [pub-hex priv-bytes]
                                            (let [kp (crypto/generate-keypair)]
                                              [(basalt/bytes->hex (:public kp)) (:private kp)]))
-                signed-env (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req signer-pub signer-priv nil (select-keys opts [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))
+                signed-env (hub-dispatch/wrap-agent-event-with-opts
+                            core-mesh/wrap-agent-event req signer-pub signer-priv nil
+                            (ln-shared/build-outbound-env2-opts (:state-atom opts) (:identity opts) opts opts))
                 wire-bytes (core-mesh/encode-agent-envelope-wire signed-env)
                 body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
             (http-post-json!
@@ -4283,11 +4285,12 @@
    :handle-vcs! handle-node-vcs!
    :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                               (if (and (= verb "artifact-get") (seq urls))
-                                (hydrate-artifact-get-async!
-                                 sf sa m (first urls)
-                                 (merge {:state-atom sa}
-                                        (select-keys (get-identity-fn) [:pubkey-hex :privkey-bytes]))
-                                 on-done)
+                                (let [ident (get-identity-fn)]
+                                  (hydrate-artifact-get-async!
+                                   sf sa m (first urls)
+                                   (merge {:state-atom sa :identity ident}
+                                          (select-keys ident [:pubkey-hex :privkey-bytes]))
+                                   on-done))
                                 (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa}))))
    :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
                                    (if-let [rurl (first urls)]
@@ -4701,6 +4704,11 @@
                                                 cur-ep (read-cur-epoch)]
                                             (swap! light-runtime-telemetry-atom update :auto-update
                                                    status-core/record-auto-update-check now-ms nil)
+                                            (when (and (:state-atom opts)
+                                                       (:ok? (deploy/verify-config-pointer
+                                                              {:trusted-deploy-authorities trusted-auths}
+                                                              ptr {:check-seq? false})))
+                                              (ln-shared/apply-config-pointer-env2-override! (:state-atom opts) ptr))
                                             (dispatch! (cond-> {:type :pointer-seen
                                                                 :pointer ptr
                                                                 :pointer-url pointer-url
@@ -4825,7 +4833,9 @@
                                                      (try
                                                        (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
                                                              pk-hex (or (:pubkey-hex identity) (:pubkey identity))
-                                                             wire (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil {:envelope-v2-emit? (true? (:envelope-v2-emit? opts))})]
+                                                             wire (hub-dispatch/wrap-agent-event-with-opts
+                                                                   core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
+                                                                   (ln-shared/build-outbound-env2-opts (:state-atom opts) identity opts))]
                                                          (send-fn wire))
                                                        (catch :default _
                                                          (fail! :mesh-send-failed))))
@@ -6589,7 +6599,9 @@
                                                        (js/clearTimeout t)
                                                        (done! res-map))))
                                             (try
-                                              (let [wrapped (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil (select-keys opts [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))]
+                                              (let [wrapped (hub-dispatch/wrap-agent-event-with-opts
+                                                             core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
+                                                             (ln-shared/build-outbound-env2-opts state-atom identity opts opts))]
                                                 (send-fn (core-mesh/encode-agent-envelope-wire wrapped)))
                                               (catch :default _
                                                 (when (cas! settled false true)

@@ -252,6 +252,108 @@
            (when (map? live)
              (select-keys live [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])))))
 
+(defn identity->mldsa65-signer
+  "Wave 30B (W1): Builds a canonical `:mldsa65` signer map for `core-mesh/wrap-agent-event-detailed`
+   from `ident` (honoring live `:live-mldsa65-atom` rotations). Returns `nil` cleanly for legacy
+   Ed25519-only or locked identities so N-1 `:v 1` fallback works without throwing."
+  [ident]
+  (when (map? ident)
+    (let [pqc-opts (identity->pqc-cmd-opts ident)
+          pk-hex (:mldsa65-pk-hex pqc-opts)
+          sk (:mldsa65-privkey-bytes pqc-opts)
+          pk-bytes (when (and (string? pk-hex) (not (str/blank? pk-hex)))
+                     (try (basalt/hex->bytes pk-hex)
+                          (catch #?(:clj Exception :cljs :default) _ nil)))]
+      (when (and pk-bytes sk)
+        (cond-> {:signer-alg :mldsa65
+                 :signer-pk pk-bytes
+                 :signer-sk sk}
+          (and (string? (:principal-id pqc-opts)) (not (str/blank? (:principal-id pqc-opts))))
+          (assoc :principal-id (:principal-id pqc-opts)))))))
+
+(defn apply-config-pointer-env2-override
+  "Wave 30B (W4): Extracts `:domains :envelope-v2` from a verified 2-of-3 `W4_MS` config pointer
+   into runtime state `:config-pointer-env2-override` (or dissocs when absent/empty)."
+  [state ptr]
+  (let [ov (when (map? ptr) (get-in ptr [:domains :envelope-v2]))]
+    (if (and (map? ov) (seq ov))
+      (assoc (or state {}) :config-pointer-env2-override ov)
+      (dissoc (or state {}) :config-pointer-env2-override))))
+
+(defn apply-config-pointer-env2-override!
+  "Wave 30B (W4): Applies verified config-pointer `:domains :envelope-v2` override to `state-atom`."
+  [state-atom ptr]
+  (when state-atom
+    (try (swap! state-atom apply-config-pointer-env2-override ptr)
+         (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn resolve-light-node-effective-env2-policy
+  "Wave 30B (W4): Resolves effective Envelope v2 policy with strict precedence:
+   explicit CLI flag > verified `:config-pointer-env2-override` > defaults (`:envelope-v2-emit? false`)."
+  [state cli-opts]
+  (let [cli (if (map? cli-opts) cli-opts {})
+        explicit-keys (set (or (:envelope-v2-explicit-cli-keys cli) #{}))
+        ptr-ov (when (map? state) (:config-pointer-env2-override state))]
+    (flags/resolve-effective-envelope-v2-policy
+     (select-keys cli [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?
+                       :envelope-v2-pin-persist? :envelope-v2-unpin-epoch])
+     (cond-> {:explicit-cli-keys explicit-keys}
+       (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))))
+
+(defn record-peer-env2-capability
+  "Wave 30B (W2): Records in-memory peer v2 read capability (`{:min-v 1 :max-v 2}`) in
+   `[:env2-state :peer-caps peer-id]` when `supports-v2?` is strictly `true`.
+   Leaves unknown/v1-only peers absent (N-1 safe); NEVER touches pin tables."
+  [state peer-id supports-v2?]
+  (if (and (true? supports-v2?) (string? peer-id) (not (str/blank? peer-id)))
+    (assoc-in (or state {}) [:env2-state :peer-caps peer-id] {:min-v 1 :max-v 2})
+    (or state {})))
+
+(defn record-peer-env2-capability!
+  "Wave 30B (W2): Atom wrapper around `record-peer-env2-capability`."
+  [state-atom peer-id supports-v2?]
+  (when (and state-atom (true? supports-v2?) (string? peer-id) (not (str/blank? peer-id)))
+    (try (swap! state-atom record-peer-env2-capability peer-id true)
+         (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn build-outbound-env2-opts
+  "Wave 30B (W1–W4): Single-authority outbound Envelope v2 wrap-opts builder across light-node
+   shells (`node_main.cljs`, `shell/light_node.clj`, `light_node_shared.cljc`).
+   Strictly default-OFF (`:envelope-v2-emit? false`)."
+  ([state-or-atom ident cli-opts]
+   (build-outbound-env2-opts state-or-atom ident cli-opts nil))
+  ([state-or-atom ident cli-opts extra-opts]
+   (let [st (if (map? state-or-atom)
+              state-or-atom
+              (when state-or-atom
+                (try @state-or-atom (catch #?(:clj Exception :cljs :default) _ nil))))
+         pol (resolve-light-node-effective-env2-policy st cli-opts)
+         emit? (and (true? (:ok? pol)) (true? (:envelope-v2-emit? pol)))
+         signer (when emit? (or (identity->mldsa65-signer ident)
+                                (:mldsa65-signer extra-opts)
+                                (:mldsa65-signer cli-opts)))
+         base-env2-state (or (when (map? (:env2-state st)) (:env2-state st))
+                             (when (map? (:env2-state extra-opts)) (:env2-state extra-opts))
+                             (when (map? (:env2-state cli-opts)) (:env2-state cli-opts)))
+         peer-id (or (:peer-id extra-opts) (:relay-url extra-opts) (:peer-id cli-opts) (:relay-url cli-opts))
+         peer-v2? (or (true? (:peer-supports-v2? extra-opts)) (true? (:peer-supports-v2? cli-opts)))
+         net-uri (or (:net-uri extra-opts) (:net-uri cli-opts))
+         sub-ids (or (:subnet-subscriber-ids extra-opts) (:subnet-subscriber-ids cli-opts))
+         sub-min (or (:subnet-min-version extra-opts) (:subnet-min-version cli-opts))
+         to-addr (or (:to extra-opts) (:to cli-opts))
+         ep (or (:epoch extra-opts) (:epoch cli-opts) (:finalized-epoch st) (:epoch st))]
+     (cond-> {:envelope-v2-emit? emit?
+              :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
+       signer (assoc :mldsa65-signer signer)
+       base-env2-state (assoc :env2-state base-env2-state)
+       (and (string? peer-id) (not (str/blank? peer-id))) (assoc :peer-id peer-id)
+       peer-v2? (assoc :peer-supports-v2? true)
+       net-uri (assoc :net-uri net-uri)
+       sub-ids (assoc :subnet-subscriber-ids sub-ids)
+       sub-min (assoc :subnet-min-version sub-min)
+       to-addr (assoc :to to-addr)
+       (integer? ep) (assoc :epoch (long ep))))))
+
 (def known-external-wire-effects
   "Allowlisted wire-ingress effect kinds intentionally NOT executed by `dispatch-wire-effects!`,
    mapped to their exact owning executor(s) per shell (Wave 14C, closes Axiom 2962 L3).
@@ -949,9 +1051,11 @@
                                                                          (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
                                   run-handle!
                                   (fn [st-for-cmd]
-                                    (let [cmd-res (hub-dispatch/handle-command
+                                    (let [cmd-opts (merge (identity->pqc-cmd-opts identity)
+                                                          (build-outbound-env2-opts st-for-cmd identity conn-opts {:peer-id relay-url}))
+                                          cmd-res (hub-dispatch/handle-command
                                                    st-for-cmd effective-map-with-now (:privkey-bytes identity)
-                                                   (identity->pqc-cmd-opts identity))]
+                                                   cmd-opts)]
                                       (after-cmd! (if hydrated-from-cache?
                                                     (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
                                                     cmd-res))))]
@@ -2707,6 +2811,15 @@
         (on-done {:ok? false :error (:error built) :diagnose (:diagnose built)}))
       (let [_ (when (:diagnose built)
                 (record-diag! (:diagnose built)))
+            _ (when state-atom
+                (cond
+                  (= :v2 (:wire-version built))
+                  (try (swap! state-atom update-in [:diagnostics :env2-tx-count] (fnil inc 0))
+                       (catch #?(:clj Exception :cljs :default) _ nil))
+
+                  (true? (:envelope-v2-emit? (resolve-light-node-env2-wrap-opts opts)))
+                  (try (swap! state-atom update-in [:diagnostics :env2-fallback-v1-count] (fnil inc 0))
+                       (catch #?(:clj Exception :cljs :default) _ nil))))
             wire-bytes (:wire-bytes built)
             http-url (or (:http-url opts) (:relay-url opts))
             relay-endpoint (storage-rpc-relay-endpoint http-url)
@@ -7558,8 +7671,9 @@
                        state-atom
                        {:subnet eff-sub :path norm-path
                         :voucher (:voucher rpc-opts) :spend-dac-id (:spend-dac-id rpc-opts)}
-                       {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
-                        :relay-only? true :wire-available? false}
+                       (merge (build-outbound-env2-opts state-atom (:identity rpc-opts) rpc-opts {:relay-url base})
+                              {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
+                               :relay-only? true :wire-available? false})
                        {:send-http-rpc! send-http-rpc!}
                        (fn [rpc-res]
                          (if-let [r (when (:ok? rpc-res)
@@ -7625,8 +7739,9 @@
            state-atom
            {:cid cid :subnet (:subnet rpc-opts) :voucher (:voucher rpc-opts)
             :spend-dac-id (:spend-dac-id rpc-opts) :max-bytes max-b}
-           {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
-            :relay-only? true :wire-available? false}
+           (merge (build-outbound-env2-opts state-atom (:identity rpc-opts) rpc-opts {:relay-url base})
+                  {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
+                   :relay-only? true :wire-available? false})
            {:send-http-rpc! send-http-rpc!}
            (fn [rpc-hit]
              (cond
@@ -7741,9 +7856,12 @@
                                 (on-done st)))
                             on-done)
                   sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
-                  blob-rpc-opts {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :subnet sub-for-auth
-                                 :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                                 :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
+                  resolved-env2 (build-outbound-env2-opts state-atom (:identity opts) opts {:relay-url base})
+                  blob-rpc-opts (merge resolved-env2
+                                       {:identity (:identity opts)
+                                        :pubkey-hex rpc-pk :privkey-bytes rpc-sk :subnet sub-for-auth
+                                        :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                                        :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))})
                   blob-io {:send-http-rpc! send-http-rpc! :url-encode enc :compact-bytes compact
                            :write-cache-blob! write-cache-blob!
                            :legacy-get-blob!
@@ -7761,8 +7879,10 @@
                                            (when (:hit? h) {:hit? true :state (:state h) :val (:bytes h)}))))
                       :can-fetch? (boolean base)
                       :req-ctx (select-keys blob-rpc-opts [:subnet :voucher :spend-dac-id])
-                      :rpc-opts {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
-                                 :relay-only? true :wire-available? false}
+                      :rpc-opts (merge resolved-env2
+                                       {:identity (:identity opts)
+                                        :pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
+                                        :relay-only? true :wire-available? false})
                       :fetch-chunk! (fn [req-cid on-bytes]
                                       (fetch-and-hydrate-artifact-blob!
                                        state-dir state-atom base req-cid blob-rpc-opts blob-io

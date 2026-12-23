@@ -129,7 +129,9 @@
                 {:ok? false :reason :mesh-total-timeout}
                 (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
                       wire (core-mesh/encode-agent-envelope-wire
-                            (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex priv-bs nil (select-keys eff [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch])))
+                            (hub-dispatch/wrap-agent-event-with-opts
+                             core-mesh/wrap-agent-event req pk-hex priv-bs nil
+                             (ln-shared/build-outbound-env2-opts (:state-atom eff) (:identity eff) eff eff)))
                       sent-ok? (try (send-fn wire) true (catch Exception _ false))]
                   (if-not sent-ok?
                     {:ok? false :reason :mesh-send-failed}
@@ -546,7 +548,8 @@
       (let [sub (:subnet-id eff)
             path (:path eff)
             state-dir (when (string? state-file) (.getParent (io/file state-file)))
-            rpc-opts (cond-> {:pubkey-hex (or (:pubkey-hex identity) (:pubkey identity))
+            rpc-opts (cond-> {:identity identity
+                              :pubkey-hex (or (:pubkey-hex identity) (:pubkey identity))
                               :privkey-bytes (:privkey-bytes identity)}
                        (string? sub) (assoc :subnet sub))
             ptr-res (when (and (string? sub) (string? path))
@@ -2662,7 +2665,7 @@
                     (or (.getParent (io/file (str state-file))) "."))
         rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
         rpc-sk (:privkey-bytes identity)
-        rpc-opts {:pubkey-hex rpc-pk :privkey-bytes rpc-sk}]
+        rpc-opts {:identity identity :pubkey-hex rpc-pk :privkey-bytes rpc-sk}]
     {:read-cache-blob!
      (fn [cid]
        (if state-dir
@@ -2853,9 +2856,11 @@
                                 (let [{:keys [id state-atom]} (get-ctx-fn)]
                                   (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom state-atom :identity id}))))
    :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
-                              (on-done (maybe-hydrate-state-for-read!
-                                        (or (.getParent (io/file sf)) ".") sa verb m urls
-                                        (select-keys (:id (get-ctx-fn)) [:pubkey-hex :privkey-bytes]))))
+                              (let [ident (:id (get-ctx-fn))]
+                                (on-done (maybe-hydrate-state-for-read!
+                                          (or (.getParent (io/file sf)) ".") sa verb m urls
+                                          (merge {:identity ident}
+                                                 (select-keys ident [:pubkey-hex :privkey-bytes]))))))
    :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
                                    (on-done (hydrate-pointer-readthrough! sa verb m urls {:identity (:id (get-ctx-fn))})))
    :post-artifact! (fn [rurl verb intent on-done] (on-done (post-artifact-to-relay! rurl verb intent)))
