@@ -7675,14 +7675,29 @@
                 (storage-rpc-reassemble-chunk-manifest!
                  state-atom mval req-ctx rpc-opts {:fetch-chunk! fetch-chunk!}
                  (fn [rres]
-                   (if-not (:ok? rres)
-                     (on-done cur-st)
-                     (let [assembled (compact (:bytes rres))]
-                       (when write-cache-blob!
-                         (try (write-cache-blob! total-sha assembled)
-                              (catch #?(:clj Exception :cljs :default) _ nil)))
-                       (let [injected-val (if on-assembled! (on-assembled! total-sha assembled) assembled)]
-                         (on-done (cache/inject-hydrated-blob cur-st total-sha injected-val)))))))))))))))
+                   (let [merged-st
+                         (if-let [live (when state-atom
+                                         (try @state-atom (catch #?(:clj Exception :cljs :default) _ nil)))]
+                           (cond-> (merge cur-st live)
+                             (or (:diagnostics cur-st) (:diagnostics live))
+                             (assoc :diagnostics
+                                    (merge-with (fn [a b] (if (and (number? a) (number? b)) (max a b) b))
+                                                (:diagnostics cur-st) (:diagnostics live)))
+                             (or (:blobs cur-st) (:blobs live))
+                             (assoc :blobs (merge (:blobs live) (:blobs cur-st)))
+                             (or (:storage-blobs cur-st) (:storage-blobs live))
+                             (assoc :storage-blobs (merge (:storage-blobs live) (:storage-blobs cur-st)))
+                             (or (:artifact-blobs cur-st) (:artifact-blobs live))
+                             (assoc :artifact-blobs (merge (:artifact-blobs live) (:artifact-blobs cur-st))))
+                           cur-st)]
+                     (if-not (:ok? rres)
+                       (on-done merged-st)
+                       (let [assembled (compact (:bytes rres))]
+                         (when write-cache-blob!
+                           (try (write-cache-blob! total-sha assembled)
+                                (catch #?(:clj Exception :cljs :default) _ nil)))
+                         (let [injected-val (if on-assembled! (on-assembled! total-sha assembled) assembled)]
+                           (on-done (cache/inject-hydrated-blob merged-st total-sha injected-val))))))))))))))))
 
 (defn hydrate-artifact-get!
   "CPS cross-platform `artifact-get` read-through hydration (local hot/disk cache,
@@ -7750,7 +7765,7 @@
                                  :relay-only? true :wire-available? false}
                       :fetch-chunk! (fn [req-cid on-bytes]
                                       (fetch-and-hydrate-artifact-blob!
-                                       nil nil base req-cid blob-rpc-opts blob-io
+                                       state-dir state-atom base req-cid blob-rpc-opts blob-io
                                        (fn [r] (on-bytes (if (:ok? r) {:ok? true :bytes (:bytes r)}
                                                              {:ok? false :error (or (:error r) :blob-fetch-failed)})))))
                       :write-cache-blob! (when (and state-dir write-cache-blob!)

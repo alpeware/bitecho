@@ -10,12 +10,16 @@
    - `fetch-and-hydrate-artifact-blob!`
    - `hydrate-artifact-get!`"
   (:require [bitecho.backup.core :as backup]
+            [bitecho.cache.core :as cache]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.set :as set])
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
@@ -259,6 +263,166 @@
        {:url-encode identity :compact-bytes identity}
        #(vreset! out2 %))
       (is (some? (get-in @out2 [:artifact-blobs cid]))))))
+
+(defn- make-two-chunk-manifest-fixture
+  "Constructs a valid 2-chunk BIP-017a v1 manifest (`65536 + tail` bytes) for Wave 29.1 tests."
+  [owner-pk tail-str]
+  (let [c0-bytes (fressian/utf8->bytes (apply str (repeat chunk-const/min-chunk-bytes "a")))
+        c1-bytes (fressian/utf8->bytes tail-str)
+        full-bytes (fressian/utf8->bytes (str (apply str (repeat chunk-const/min-chunk-bytes "a")) tail-str))
+        c0-cid (data/compute-cid c0-bytes)
+        c1-cid (data/compute-cid c1-bytes)
+        total-sha (data/compute-cid full-bytes)
+        built (chunk-const/build-chunk-manifest
+               {:artifact-name "tracker.edn"
+                :content-type "application/edn"
+                :chunk-size chunk-const/min-chunk-bytes
+                :total-bytes (fressian/count-bytes full-bytes)
+                :total-sha256 total-sha
+                :state-owner owner-pk
+                :grace-epochs chunk-const/min-grace-epochs
+                :chunks [{"index" 0 "cid" c0-cid "size" (fressian/count-bytes c0-bytes)}
+                         {"index" 1 "cid" c1-cid "size" (fressian/count-bytes c1-bytes)}]})
+        manifest-bytes (fressian/utf8->bytes (:jcs-json built))
+        manifest-cid (:blob-cid built)]
+    {:c0-cid c0-cid
+     :c0-bytes c0-bytes
+     :c1-cid c1-cid
+     :c1-bytes c1-bytes
+     :total-sha total-sha
+     :full-bytes full-bytes
+     :manifest-bytes manifest-bytes
+     :manifest-cid manifest-cid}))
+
+(defspec ^{:doc "Wave 29.1 hotfix: hydrate-artifact-get! passes state-dir and state-atom to :fetch-chunk! so Spend-DAC vouchers resolve under paid-read enforcement and chunks + assembled blob are cached."}
+  prop-hydrate-artifact-get-chunked-resolves-voucher-and-caches 10
+  (prop/for-all [tail gen-nonblank-ascii]
+                (let [issuer (make-test-identity)
+                      client (make-test-identity)
+                      dac (spend-dac/issue-spend-dac
+                           (:pubkey-hex issuer)
+                           (:privkey-bytes issuer)
+                           {:dac-id "dac-w291"
+                            :holder (:pubkey-hex client)
+                            :cap 1000
+                            :spent 0
+                            :issued-epoch 1
+                            :expiry-epoch 500
+                            :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
+                      {:keys [c0-cid c0-bytes c1-cid c1-bytes total-sha manifest-bytes manifest-cid]}
+                      (make-two-chunk-manifest-fixture (:pubkey-hex client) tail)
+                      ptr (data/sign-pointer
+                           (:privkey-bytes client)
+                           {:pointer/subnet "bitecho.org/dev"
+                            :pointer/path "plans/tracker/actors/nexus.edn"
+                            :pointer/authority (:pubkey-hex client)
+                            :pointer/seq 1
+                            :pointer/leader-term 1
+                            :pointer/target manifest-cid
+                            :pointer/proof {:type :self}})
+                      blobs {manifest-cid manifest-bytes
+                             c0-cid c0-bytes
+                             c1-cid c1-bytes}
+                      sa (atom (assoc (:state client)
+                                      :epoch 100
+                                      :spend-dacs {"dac-w291" dac}
+                                      :artifact-pointers {["bitecho.org/dev" "plans/tracker/actors/nexus.edn"] ptr}))
+                      ledger (atom (rpc/init-voucher-ledger-state))
+                      seen-vouchers (atom [])
+                      cached-writes (atom [])
+                      rpc-ctx {:paid-reads-enabled? true
+                               :current-epoch 100
+                               :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                               :voucher-ledger-read-fn #(deref ledger)
+                               :voucher-charge-fn (fn [reduce-fn]
+                                                    (let [box (volatile! nil)]
+                                                      (swap! ledger (fn [st]
+                                                                      (let [[st' r] (reduce-fn st)]
+                                                                        (vreset! box r)
+                                                                        st')))
+                                                      @box))
+                               :verified-sender (:pubkey-hex client)
+                               :handlers
+                               {:pointer-get
+                                (fn [_p _auth-ctx]
+                                  {:ok? true :data {:pointer ptr}})
+                                :blob-get-chunk
+                                (fn [p auth-ctx]
+                                  (swap! seen-vouchers conj {:cid (:cid p) :nonce (get-in auth-ctx [:voucher :nonce])})
+                                  (if-let [bs (get blobs (:cid p))]
+                                    {:ok? true
+                                     :data {:cid (:cid p)
+                                            :offset 0
+                                            :length (fressian/count-bytes bs)
+                                            :total-bytes (fressian/count-bytes bs)
+                                            :bytes bs}}
+                                    {:ok? false :error :not-found}))}}
+                      out (volatile! nil)]
+                  (ln-shared/hydrate-artifact-get!
+                   "/tmp/w291/state.fressian" sa
+                   {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev"
+                    "path" "plans/tracker/actors/nexus.edn" "sync" true "local_only" false}
+                   "https://ns1.bitecho.org"
+                   {:pubkey-hex (:pubkey-hex client)
+                    :privkey-bytes (:privkey-bytes client)}
+                   {:state-dir "/tmp/w291"
+                    :url-encode identity
+                    :compact-bytes identity
+                    :write-cache-blob! (fn [sd cid _bs] (swap! cached-writes conj [sd cid]))
+                    :send-http-rpc! (fn [_url wire-bytes _rpc-req on-done]
+                                      (let [res (rpc/try-dispatch-relay-rpc-envelope wire-bytes rpc-ctx)]
+                                        (on-done {:ok? true :rpc-res (:rpc-res res)})))
+                    :legacy-get-pointer-str! (fn [_url _auth done] (done {:ok? false :status 402}))
+                    :legacy-get-blob-bytes! (fn [_url _auth done]
+                                              (done {:ok? false :status 402 :error "payment-required"}))}
+                   #(vreset! out %))
+                  (let [cids-written (set (map second @cached-writes))
+                        chunk-nonces (->> @seen-vouchers
+                                          (filter #(contains? #{c0-cid c1-cid} (:cid %)))
+                                          (keep :nonce))]
+                    (and (= 2 (count chunk-nonces))
+                         (= 2 (count (set chunk-nonces)))
+                         (every? #(= "/tmp/w291" (first %)) @cached-writes)
+                         (contains? cids-written c0-cid)
+                         (contains? cids-written c1-cid)
+                         (contains? cids-written total-sha)
+                         (some? (get-in @out [:artifact-blobs total-sha])))))))
+
+(defspec ^{:doc "Wave 29.1 hotfix (Rule 5): hydrate-chunk-manifest-blob! preserves live @state-atom diagnostics and state updates on both chunk-fetch failure and success without losing the manifest blob."}
+  prop-hydrate-chunk-manifest-blob-preserves-live-state-updates 20
+  (prop/for-all [tail gen-nonblank-ascii
+                 init-hits (gen/choose 0 10)
+                 fail? gen/boolean]
+                (let [{:keys [pubkey-hex]} (make-test-identity)
+                      {:keys [c0-cid c0-bytes c1-bytes total-sha manifest-bytes manifest-cid]}
+                      (make-two-chunk-manifest-fixture pubkey-hex tail)
+                      sa (atom {:subnet-id "bitecho.org/dev"
+                                :diagnostics {:cache-hydrate init-hits}})
+                      cur-st (cache/inject-hydrated-blob
+                              (assoc @sa :diagnostics {:cache-hydrate (inc init-hits)})
+                              manifest-cid manifest-bytes)
+                      out (volatile! nil)]
+                  (ln-shared/hydrate-chunk-manifest-blob!
+                   sa cur-st manifest-bytes
+                   {:compact-bytes identity
+                    :can-fetch? true
+                    :req-ctx {:subnet "bitecho.org/dev"}
+                    :rpc-opts {}
+                    :fetch-chunk! (fn [req-cid cb]
+                                    (swap! sa assoc :voucher-touched? true)
+                                    (swap! sa update-in [:diagnostics :rpc-http-fallback] (fnil inc 0))
+                                    (if fail?
+                                      (cb {:ok? false :error :payment-required})
+                                      (cb {:ok? true :bytes (if (= req-cid c0-cid) c0-bytes c1-bytes)})))}
+                   #(vreset! out %))
+                  (and (true? (:voucher-touched? @out))
+                       (= (inc init-hits) (get-in @out [:diagnostics :cache-hydrate]))
+                       (pos? (get-in @out [:diagnostics :rpc-http-fallback] 0))
+                       (some? (get-in @out [:artifact-blobs manifest-cid]))
+                       (if fail?
+                         (and (= 1 (get-in @out [:diagnostics :chunk-fetch-failed]))
+                              (nil? (get-in @out [:artifact-blobs total-sha])))
+                         (some? (get-in @out [:artifact-blobs total-sha])))))))
 
 ;; =============================================================================
 ;; 3. Static Northstar Ratchets (JVM)
