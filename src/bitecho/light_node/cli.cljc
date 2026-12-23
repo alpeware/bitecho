@@ -302,6 +302,7 @@
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
    "--media-type" "--enable-peer-devops-admin" "--enable-plugin-rpc" "--plugin-allow-describe" "--advertise" "--no-advertise" "--service" "--price-ech" "--settlement-mode" "--recipient-principal" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
+   "--allow" "--expr" "--tier" "--ttl-ms"
    "--nickname" "--name" "--domain"
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
@@ -3068,7 +3069,25 @@
     "usage" "bitecho-light-node ctl --state-dir <dir> plugin <install|enable|disable|rollback|remove|list|status> [--name <service-id>] [--file <manifest>] [--in <source>] [--cid <cid>] [--authority <pk>] [--subnet-id <subnet>] [--mode <caps-csv>]"
     "key_flags" ["--state-dir" "--name" "--file" "--in" "--cid" "--authority" "--subnet-id" "--mode"]
     "canonical_verb" "ctl"
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln plugin list"}})
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln plugin list"}
+   "repl"
+   {"summary" "Send an E2EE peer-to-peer sandboxed SCI REPL expression over an active DM session (BIP-053)."
+    "usage" "bitecho-light-node ctl --state-dir <dir> repl --session-id <sid> [--peer <pk>] --expr <clj> [--req-id <id>]"
+    "key_flags" ["--state-dir" "--session-id" "--peer" "--expr" "--req-id"]
+    "canonical_verb" "send"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln repl --session-id <sid> --expr \"(+ 1 2)\""}
+   "rpc"
+   {"summary" "Invoke an E2EE peer-to-peer capability RPC over an active DM session (BIP-053)."
+    "usage" "bitecho-light-node ctl --state-dir <dir> rpc --session-id <sid> [--peer <pk>] --op <op> [--expr <clj>] [--payload <json>] [--req-id <id>]"
+    "key_flags" ["--state-dir" "--session-id" "--peer" "--op" "--expr" "--payload" "--req-id"]
+    "canonical_verb" "send"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln rpc --session-id <sid> --op sci-eval --expr \"(status)\""}
+   "rpc-policy"
+   {"summary" "Grant or revoke peer-specific BIP-053 E2EE RPC/REPL capabilities, tier, and lease TTL."
+    "usage" "bitecho-light-node ctl --state-dir <dir> rpc-policy --peer <pk> [--allow <ops-csv>] [--tier <tier>] [--ttl-ms <ms>] [--revoke]"
+    "key_flags" ["--state-dir" "--peer" "--allow" "--tier" "--ttl-ms" "--revoke"]
+    "canonical_verb" "ctl"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln rpc-policy --peer <pk> --allow sci-eval --tier read --ttl-ms 600000"}})
 
 (defn- domain-subverb-entry
   "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."

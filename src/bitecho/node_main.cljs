@@ -4543,7 +4543,7 @@
                                            (let [kp (crypto/generate-keypair)]
                                              [(basalt/bytes->hex (:public kp)) (:private kp)]))
                 signed-env (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req signer-pub signer-priv nil (select-keys opts [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))
-                wire-bytes (fressian/encode-wire signed-env)
+                wire-bytes (core-mesh/encode-agent-envelope-wire signed-env)
                 body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
             (http-post-json!
              endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
@@ -5076,7 +5076,7 @@
                         (on-result ok?)))
             peer-send! (fn [env]
                          (if-let [cid @channel-id]
-                           (if-let [payload (try (if (instance? js/Uint8Array env) env (fressian/encode-wire env)) (catch :default _ nil))]
+                           (if-let [payload (try (if (instance? js/Uint8Array env) env (core-mesh/encode-agent-envelope-wire env)) (catch :default _ nil))]
                              (try (api/send! client-node payload cid) true (catch :default _ false))
                              false)
                            false))
@@ -8970,7 +8970,7 @@
                                                        (done! res-map))))
                                             (try
                                               (let [wrapped (hub-dispatch/wrap-agent-event-with-opts core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil (select-keys opts [:envelope-v2-emit? :env2-state :peer-id :subnet-subscriber-ids :subnet-min-version :net-uri :mldsa65-signer :to :epoch]))]
-                                                (send-fn (fressian/encode-wire wrapped)))
+                                                (send-fn (core-mesh/encode-agent-envelope-wire wrapped)))
                                               (catch :default _
                                                 (when (cas! settled false true)
                                                   (js/clearTimeout t)
