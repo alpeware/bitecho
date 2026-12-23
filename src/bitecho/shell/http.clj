@@ -28,13 +28,12 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
-            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.mesh :as mesh]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -317,8 +316,9 @@
         bundle (if (and disk-bundle (> (:expires-at disk-bundle) now))
                  disk-bundle
                  (generate-self-signed-cert domain 30))
-        bundle-atom (atom bundle)
-        ssl-ctx-atom (atom (build-ssl-context bundle-atom))
+        tls-root-atom (atom {:bundle bundle :ssl-context nil})
+        bundle-atom (server-shared/make-atom-cursor tls-root-atom [:bundle])
+        ssl-ctx-atom (server-shared/init-atom-cursor! tls-root-atom [:ssl-context] (build-ssl-context bundle-atom))
         mgr-base {:ssl-context-atom ssl-ctx-atom
                   :bundle-atom bundle-atom
                   :state-dir state-dir
@@ -1292,36 +1292,28 @@
       (when-let [s (get-in config [:cluster :shared-secret])]
         (if (bytes? s) s (when (string? s) (.getBytes ^String s StandardCharsets/UTF_8))))))
 
-(defn- check-relay-replication-auth
-  "Validates X-Bitecho-Relay-Replicated header with X-Bitecho-Relay-Auth HMAC (F-P0-1 / F-Bb-1).
-   Returns:
-     {:ok? true :replicated? true}   if claimed and auth is valid
-     {:ok? true :replicated? false}  if not claimed
-     {:ok? false :error :unauthorized-replication} if claimed but auth is missing/invalid"
+(defn- jvm-timing-safe-str-eq?
+  [^String a ^String b]
+  (MessageDigest/isEqual (.getBytes a StandardCharsets/UTF_8)
+                         (.getBytes b StandardCharsets/UTF_8)))
+
+(defn- verify-jvm-relay-replication-auth
   [req config endpoint ^bytes body-bytes]
   (let [headers (:request/headers req)
-        rep-val (str (first (or (get headers :header/x-bitecho-relay-replicated)
-                                (get headers "x-bitecho-relay-replicated"))))
-        replicated-header? (= "true" (str/lower-case rep-val))]
-    (if-not replicated-header?
-      {:ok? true :replicated? false}
-      (let [auth-hdr (str (first (or (get headers :header/x-bitecho-relay-auth)
-                                     (get headers "x-bitecho-relay-auth"))))
-            secret-bytes (resolve-relay-shared-secret config)]
-        (if (and secret-bytes (pos? (alength ^bytes secret-bytes)))
-          (let [expected (compute-relay-auth-hmac secret-bytes endpoint body-bytes)
-                valid? (and (string? auth-hdr)
-                            (seq auth-hdr)
-                            (MessageDigest/isEqual (.getBytes auth-hdr StandardCharsets/UTF_8)
-                                                   (.getBytes ^String expected StandardCharsets/UTF_8)))]
-            (if valid?
-              {:ok? true :replicated? true}
-              {:ok? false :error :unauthorized-replication}))
-          (if-let [vf (:verify-relay-auth-fn config)]
-            (if (vf req body-bytes)
-              {:ok? true :replicated? true}
-              {:ok? false :error :unauthorized-replication})
-            {:ok? false :error :unauthorized-replication}))))))
+        rep-hdr (first (or (get headers :header/x-bitecho-relay-replicated)
+                           (get headers "x-bitecho-relay-replicated")))
+        auth-hdr (first (or (get headers :header/x-bitecho-relay-auth)
+                            (get headers "x-bitecho-relay-auth")))
+        vf (:verify-relay-auth-fn config)]
+    (server-shared/verify-relay-replication-auth
+     {:replicated-header rep-hdr
+      :auth-header auth-hdr
+      :secret-bytes (resolve-relay-shared-secret config)
+      :endpoint endpoint
+      :body-bytes body-bytes
+      :compute-hmac-fn compute-relay-auth-hmac
+      :timing-safe-eq-fn jvm-timing-safe-str-eq?
+      :fallback-verify-fn (when (fn? vf) #(vf req body-bytes))})))
 
 (defn default-http-client
   "Returns the shared process-wide JDK 25 `HttpClient` instance (`P-SOAK-1` / `BUG-SOAK-01`)."
@@ -1369,198 +1361,14 @@
                           eligible-peers)]
           res)))))
 
-(defn- normalize-artifact-proof
-  [proof]
-  (if (map? proof)
-    (let [raw-type (or (:proof/type proof) (get proof "proof/type") (:type proof) (get proof "type") :self)
-          ptype (if (keyword? raw-type)
-                  raw-type
-                  (keyword (str/replace (str/trim (str raw-type)) #"^:+" "")))]
-      (cond-> {:proof/type ptype}
-        (or (:signatures proof) (get proof "signatures"))
-        (assoc :signatures (into {}
-                                 (map (fn [[k v]]
-                                        [(str/lower-case (str/trim (if (keyword? k) (name k) (str k))))
-                                         (str/lower-case (str/trim (str v)))]))
-                                 (or (:signatures proof) (get proof "signatures"))))
-        (or (:agent-pubkey proof) (get proof "agent_pubkey") (get proof "agent-pubkey"))
-        (assoc :agent-pubkey (str/lower-case (str/trim (str (or (:agent-pubkey proof) (get proof "agent_pubkey") (get proof "agent-pubkey"))))))
-        (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))
-        (assoc :pop-sig (str/lower-case (str/trim (str (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))))))))
-    {:proof/type :self}))
-
-(defn- normalize-artifact-pointer
-  [raw-p]
-  (let [p (if (and (map? raw-p) (or (map? (:pointer raw-p)) (map? (get raw-p "pointer"))))
-            (or (:pointer raw-p) (get raw-p "pointer"))
-            raw-p)]
-    (when (map? p)
-      (let [auth (or (:pointer/authority p) (get p "pointer/authority") (:authority p) (get p "authority")
-                     (:pointer/authority-pubkey p) (get p "authority_pubkey"))
-            sub (or (:pointer/subnet p) (get p "pointer/subnet") (:subnet p) (get p "subnet")
-                    (:subnet-id p) (get p "subnet_id") "bitecho.org/infra")
-            path (or (:pointer/path p) (get p "pointer/path") (:path p) (get p "path"))
-            seq-raw (or (:pointer/seq p) (get p "pointer/seq") (:seq p) (get p "seq") 1)
-            seq-num (try (Long/parseLong (str seq-raw)) (catch Exception _ 1))
-            has-term? (or (contains? p :pointer/leader-term)
-                          (contains? p "pointer/leader-term")
-                          (contains? p :leader-term)
-                          (contains? p "leader_term")
-                          (contains? p "leader-term"))
-            term-raw (or (:pointer/leader-term p) (get p "pointer/leader-term")
-                         (:leader-term p) (get p "leader_term") (get p "leader-term"))
-            has-exp? (or (contains? p :pointer/expires)
-                         (contains? p "pointer/expires")
-                         (contains? p :expires)
-                         (contains? p "expires"))
-            exp-raw (or (:pointer/expires p) (get p "pointer/expires") (:expires p) (get p "expires"))
-            has-ts? (or (contains? p :pointer/timestamp)
-                        (contains? p "pointer/timestamp")
-                        (contains? p :timestamp)
-                        (contains? p "timestamp"))
-            ts-raw (or (:pointer/timestamp p) (get p "pointer/timestamp") (:timestamp p) (get p "timestamp"))
-            raw-target (if (or (contains? p :pointer/target) (contains? p "pointer/target")
-                               (contains? p :target) (contains? p "target")
-                               (contains? p :cid) (contains? p "cid"))
-                         (or (:pointer/target p) (get p "pointer/target")
-                             (:target p) (get p "target")
-                             (:cid p) (get p "cid"))
-                         nil)
-            target (when (and (some? raw-target) (not (str/blank? (str raw-target))))
-                     (str/lower-case (str/trim (str raw-target))))
-            sig (or (:pointer/sig p) (get p "pointer/sig") (:sig p) (get p "sig")
-                    (:pointer/signature p) (get p "signature"))
-            proof (normalize-artifact-proof
-                   (or (:pointer/proof p) (get p "pointer/proof") (:proof p) (get p "proof")))
-            sig-alg-raw (or (:pointer/sig-alg p) (get p "pointer/sig-alg")
-                            (:sig-alg p) (get p "sig_alg") (get p "sig-alg"))
-            sig-alg (when (some? sig-alg-raw)
-                      (let [s (str/lower-case (str/trim (if (keyword? sig-alg-raw)
-                                                          (name sig-alg-raw)
-                                                          (str/replace (str sig-alg-raw) #"^:+" ""))))]
-                        (when-not (str/blank? s) (keyword s))))
-            dsa-pk-raw (or (:pointer/mldsa65-pk p) (get p "pointer/mldsa65-pk")
-                           (:mldsa65-pk p) (get p "mldsa65_pk") (get p "mldsa65-pk"))
-            dsa-pk (when (and (some? dsa-pk-raw) (not (str/blank? (str dsa-pk-raw))))
-                     (str/lower-case (str/trim (str dsa-pk-raw))))
-            dsa-sig-raw (or (:pointer/mldsa65-sig p) (get p "pointer/mldsa65-sig")
-                            (:mldsa65-sig p) (get p "mldsa65_sig") (get p "mldsa65-sig"))
-            dsa-sig (when (and (some? dsa-sig-raw) (not (str/blank? (str dsa-sig-raw))))
-                      (str/lower-case (str/trim (str dsa-sig-raw))))
-            dsa-pk-sig-raw (or (:pointer/mldsa65-pk-sig p) (get p "pointer/mldsa65-pk-sig")
-                               (:mldsa65-pk-sig p) (get p "mldsa65_pk_sig") (get p "mldsa65-pk-sig"))
-            dsa-pk-sig (when (and (some? dsa-pk-sig-raw) (not (str/blank? (str dsa-pk-sig-raw))))
-                         (str/lower-case (str/trim (str dsa-pk-sig-raw))))]
-        (cond-> {:pointer/authority (when auth (str/lower-case (str/trim (str auth))))
-                 :pointer/subnet (str sub)
-                 :pointer/path (when path (str/replace (str/trim (str path)) #"^/+" ""))
-                 :pointer/seq (long seq-num)
-                 :pointer/target target
-                 :pointer/proof proof
-                 :pointer/sig (when sig (str/lower-case (str/trim (str sig))))}
-          (some? sig-alg) (assoc :pointer/sig-alg sig-alg)
-          (some? dsa-pk) (assoc :pointer/mldsa65-pk dsa-pk)
-          (some? dsa-sig) (assoc :pointer/mldsa65-sig dsa-sig)
-          (some? dsa-pk-sig) (assoc :pointer/mldsa65-pk-sig dsa-pk-sig)
-          (and has-term? (some? term-raw))
-          (assoc :pointer/leader-term (long (try (Long/parseLong (str term-raw)) (catch Exception _ 1))))
-          (and has-exp? (some? exp-raw))
-          (assoc :pointer/expires (long (try (Long/parseLong (str exp-raw)) (catch Exception _ 0))))
-          (and has-ts? (some? ts-raw))
-          (assoc :pointer/timestamp (long (try (Long/parseLong (str ts-raw)) (catch Exception _ 0)))))))))
-
-(defn- normalize-artifact-blob
-  [raw-b]
-  (let [b (if (and (map? raw-b) (or (map? (:blob raw-b)) (map? (get raw-b "blob"))))
-            (or (:blob raw-b) (get raw-b "blob"))
-            raw-b)]
-    (when (map? b)
-      (let [media (str (or (:blob/media-type b) (get b "blob/media-type")
-                           (:media-type b) (get b "media_type") (get b "media-type")
-                           "application/octet-stream"))
-            raw-bytes (or (:blob/bytes b) (get b "blob/bytes")
-                          (:bytes b) (get b "bytes")
-                          (:bytes-hex b) (get b "bytes_hex") (get b "bytes-hex")
-                          (:data b) (get b "data"))
-            bs (cond
-                 (bytes? raw-bytes) raw-bytes
-                 (and (string? raw-bytes)
-                      (or (contains? b :bytes-hex) (contains? b "bytes_hex") (contains? b "bytes-hex")
-                          (and (even? (count (str/trim raw-bytes)))
-                               (re-matches #"[0-9a-fA-F]+" (str/trim raw-bytes)))))
-                 (try (basalt/hex->bytes (str/trim raw-bytes))
-                      (catch Exception _ (.getBytes ^String raw-bytes StandardCharsets/UTF_8)))
-                 (string? raw-bytes)
-                 (.getBytes ^String raw-bytes StandardCharsets/UTF_8)
-                 :else nil)
-            blob (when (bytes? bs) (data/make-blob bs media))
-            declared-cid (or (:blob/cid b) (get b "blob/cid") (:cid b) (get b "cid"))]
-        (when blob
-          (if (and (string? declared-cid) (not (str/blank? declared-cid))
-                   (not= (str/lower-case (str/trim declared-cid)) (:blob/cid blob)))
-            {:ok? false :error :blob-cid-mismatch :expected (str/lower-case (str/trim declared-cid)) :actual (:blob/cid blob)}
-            {:ok? true :blob blob}))))))
-
-(defn- maybe-ingest-artifact-envelope!
-  [subnet-runtime raw-env now-ms]
-  (when subnet-runtime
-    (try
-      (let [env-val (if (and (string? raw-env) (re-matches #"[0-9a-fA-F]+" (str/trim raw-env)))
-                      (try (basalt/hex->bytes (str/trim raw-env)) (catch Exception _ raw-env))
-                      raw-env)
-            unwrapped (or (try (hub-wire/unwrap-wire-message env-val) (catch Exception _ nil))
-                          (when (bytes? env-val) (try (fressian/decode-wire env-val) (catch Exception _ nil)))
-                          (when (map? env-val) env-val))]
-        (when (map? unwrapped)
-          (let [mtype (keyword (or (:bitecho/type unwrapped) (:type unwrapped) (get unwrapped "type")))]
-            (when (contains? #{:sync-pointer :artifact-replicate :replicate-pointer} mtype)
-              (let [ptr (normalize-artifact-pointer (or (:pointer unwrapped) (get unwrapped "pointer") unwrapped))
-                    blob-res (normalize-artifact-blob (or (:blob unwrapped) (get unwrapped "blob")))
-                    sender (or (:pointer/authority ptr)
-                               (:sender unwrapped)
-                               (get unwrapped "sender")
-                               (:default-sender subnet-runtime))]
-                (when (and blob-res (:ok? blob-res))
-                  (infra/submit-event! subnet-runtime
-                                       {:type :put-blob
-                                        :blob (:blob blob-res)
-                                        :sender sender
-                                        :now-ms now-ms}))
-                (when ptr
-                  (infra/submit-event! subnet-runtime
-                                       {:type :publish-pointer
-                                        :pointer ptr
-                                        :sender (or (:pointer/authority ptr) sender)
-                                        :now-ms now-ms})))))))
-      (catch Exception _ nil))))
-
 (defonce ^:private default-http-runtime-atom
   (atom {:voucher-ledger (transport-rpc/init-voucher-ledger-state)
-         :storage-metering (transport-rpc/init-storage-metering-state)}))
+         :storage-metering (transport-rpc/init-storage-metering-state)
+         :default-faucet (faucet/init-faucet-state {})}))
 
-(defn- http-runtime-cursor
-  "Zero-atom `clojure.lang.IDeref`/`IAtom` lens into single-authority `default-http-runtime-atom`.
-   Intentionally omits `IWatchable`, `IMeta`, and `IAtom2` (`add-watch`, `meta`,
-   `swap-vals!`, and `reset-vals!` are unsupported on this cursor)."
-  [k]
-  (reify
-    clojure.lang.IDeref
-    (deref [_] (get @default-http-runtime-atom k))
-    clojure.lang.IAtom
-    (reset [_ v] (swap! default-http-runtime-atom assoc k v) v)
-    (swap [_ f] (get (swap! default-http-runtime-atom update k f) k))
-    (swap [_ f a] (get (swap! default-http-runtime-atom update k f a) k))
-    (swap [_ f a b] (get (swap! default-http-runtime-atom update k f a b) k))
-    (swap [_ f x y args]
-      (get (swap! default-http-runtime-atom #(assoc % k (apply f (get % k) x y args))) k))
-    (compareAndSet [_ o n]
-      (let [ok? (volatile! false)]
-        (swap! default-http-runtime-atom
-               #(if (= (get % k) o) (do (vreset! ok? true) (assoc % k n)) (do (vreset! ok? false) %)))
-        @ok?))))
-
-(def ^:private default-voucher-ledger-atom (http-runtime-cursor :voucher-ledger))
-(def ^:private default-storage-metering-atom (http-runtime-cursor :storage-metering))
+(def ^:private default-voucher-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:voucher-ledger]))
+(def ^:private default-storage-metering-atom (server-shared/make-atom-cursor default-http-runtime-atom [:storage-metering]))
+(def ^:private default-faucet-atom (server-shared/make-atom-cursor default-http-runtime-atom [:default-faucet]))
 
 (defn- swap-state-result!
   "Atomically swaps `a` with pure state-plus-result step function `(f st) -> {:state st' ...}`
@@ -1571,42 +1379,12 @@
     (swap! a (fn [st] (let [r (f st)] (vreset! box r) (:state r))))
     @box))
 
-(defn- step-atom-pair!
-  "Applies a pure `[st' res]` transition function `f` atomically to `a` and returns `res`."
-  [a f]
-  (let [box (volatile! nil)]
-    (swap! a (fn [st]
-               (let [[st' r] (f st)]
-                 (vreset! box r)
-                 st')))
-    @box))
-
-(defn- read-local-config-blob-utf8
+(defn- read-jvm-config-blob-utf8
   "Reads an immutable local blob by CID as UTF-8 string for `resolve-public-config-asset-cids-cached`."
   [rt cid]
   (when-let [res (when rt (infra/resolve-cid-blob! rt cid))]
     (when-let [bs (:bytes res)]
       (String. ^bytes bs "UTF-8"))))
-
-(defn- effective-public-blob-cids
-  "Unions configured `:public-blob-cids` with deploy asset and BIP-017a chunk-manifest CIDs
-   referenced by public `config/*` and `bitecho.org/infra` pointers (JVM parity with
-   `full_node_main.cljs` `6b83c0f`). Caches immutable manifest CIDs inside `(:subnet-atom rt)`
-   (0 extra atoms)."
-  [rt inst config meter-policy]
-  (let [base (or (:public-blob-cids config)
-                 (:public-blob-cids meter-policy))
-        sub-atom (:subnet-atom rt)
-        prev-cache (when sub-atom (:config-manifest-cids-cache @sub-atom))
-        {:keys [cids cache]} (core-infra/resolve-public-config-asset-cids-cached
-                              inst
-                              prev-cache
-                              #(read-local-config-blob-utf8 rt %))]
-    (when (and sub-atom (not= cache prev-cache))
-      (swap! sub-atom assoc :config-manifest-cids-cache cache))
-    (if (seq cids)
-      (into (set (or base #{})) cids)
-      base)))
 
 (defn build-jvm-rpc-ctx
   "BIP-039 Wave E + BIP-038 Gate 4 + BIP-059 Wave S4b:
@@ -1649,11 +1427,11 @@
       :subnet-read-fn subnet-st-fn
       :current-epoch-fn cur-ep-fn
       :now-ms-fn #(System/currentTimeMillis)
-      :meter-step-fn #(step-atom-pair! meter-atom %)
+      :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
       :meter-read-fn #(deref meter-atom)
-      :voucher-step-fn #(step-atom-pair! voucher-atom %)
+      :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
       :voucher-read-fn #(deref voucher-atom)
-      :gw-step-fn (when gw-atom #(step-atom-pair! gw-atom %))
+      :gw-step-fn (when gw-atom #(server-shared/step-atom-pair! gw-atom %))
       :gw-read-fn (when gw-atom #(deref gw-atom))
       :cross-stack-lock-fn (fn [f] (locking voucher-atom (f)))
       :gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
@@ -1735,7 +1513,11 @@
                                   (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
                                     (infra/resolve-cid-blob! subnet-runtime prev-target now-ms))))))
       :public-blob-cids-fn (fn [inst meter-policy]
-                             (effective-public-blob-cids subnet-runtime inst config meter-policy))
+                             (server-shared/effective-public-blob-cids
+                              inst
+                              (or (:public-blob-cids config) (:public-blob-cids meter-policy))
+                              (:subnet-atom subnet-runtime)
+                              #(read-jvm-config-blob-utf8 subnet-runtime %)))
       :directory-lookup-fn (fn [p _now-ms]
                              (let [raw-name (or (:name p) (get p "name"))
                                    domain (or (:domain p)
@@ -1822,7 +1604,7 @@
                       {:response/status 413
                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
                        :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-       (let [rep-auth (check-relay-replication-auth req config "/relay/v1/send" (or body-bytes (byte-array 0)))]
+       (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/send" (or body-bytes (byte-array 0)))]
          (if-not (:ok? rep-auth)
            (do
              (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
@@ -1878,7 +1660,8 @@
                      r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope env :now-ms now-ms}))]
                  (if (:ok? r)
                    (do
-                     (maybe-ingest-artifact-envelope! subnet-runtime env now-ms)
+                     (when subnet-runtime
+                       (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) env now-ms))
                      (when-not replicated?
                        ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
                        ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
@@ -1945,7 +1728,7 @@
                      {:response/status 413
                       :response/headers {"Content-Type" "application/json; charset=utf-8"}
                       :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-      (let [rep-auth (check-relay-replication-auth req config "/relay/v1/poll" (or body-bytes (byte-array 0)))]
+      (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/poll" (or body-bytes (byte-array 0)))]
         (if-not (:ok? rep-auth)
           (do
             (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
@@ -2152,7 +1935,7 @@
                      {:response/status 413
                       :response/headers {"Content-Type" "application/json; charset=utf-8"}
                       :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-      (let [rep-auth (check-relay-replication-auth req config "/relay/v1/ack" (or body-bytes (byte-array 0)))]
+      (let [rep-auth (verify-jvm-relay-replication-auth req config "/relay/v1/ack" (or body-bytes (byte-array 0)))]
         (if-not (:ok? rep-auth)
           (do
             (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
@@ -2902,10 +2685,10 @@
                                                   (or (get m "blob") m)))
                                               (catch Exception _ nil)))
                               blob-res (if parsed-json
-                                         (normalize-artifact-blob parsed-json)
-                                         (normalize-artifact-blob {:bytes (or body-bytes (byte-array 0))
-                                                                   :media-type (if (str/blank? (str ct)) "application/octet-stream" (str ct))
-                                                                   :cid header-cid}))]
+                                         (core-infra/normalize-artifact-blob parsed-json)
+                                         (core-infra/normalize-artifact-blob {:bytes (or body-bytes (byte-array 0))
+                                                                              :media-type (if (str/blank? (str ct)) "application/octet-stream" (str ct))
+                                                                              :cid header-cid}))]
                           (if-not (:ok? blob-res)
                             (send-response exchange
                                            {:response/status 400
@@ -3104,7 +2887,11 @@
                                   :enforce-read-acl? true}))
                   admitted-kb-sub (when (and (:admitted? kb-read-acl) (= :allowlist (:policy kb-read-acl)))
                                     (:subnet kb-read-acl))
-                  pub-blob-cids (effective-public-blob-cids target-rt inst config meter-policy)
+                  pub-blob-cids (server-shared/effective-public-blob-cids
+                                 inst
+                                 (or (:public-blob-cids config) (:public-blob-cids meter-policy))
+                                 (:subnet-atom target-rt)
+                                 #(read-jvm-config-blob-utf8 target-rt %))
                   pub-web-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
                   enf-gate (core-infra/evaluate-http-artifact-enforcement
                             {:method method
@@ -3270,7 +3057,7 @@
                                    (try (fressian/decode-wire body-bytes) (catch Exception _ nil))))
                       raw-ptr (when (map? parsed)
                                 (or (get parsed "pointer") (:pointer parsed) parsed))
-                      ptr (normalize-artifact-pointer raw-ptr)]
+                      ptr (core-infra/normalize-artifact-pointer raw-ptr)]
                   (if-not ptr
                     (send-response exchange
                                    {:response/status 400
@@ -3398,192 +3185,188 @@
                           :response/body (json/write-str {"ok" false "error" "not-found" "path" path})}))))))
 
 (defn- make-port-80-handler
-  ([subnet-runtime https-port limiter-atom]
-   (make-port-80-handler {} subnet-runtime https-port limiter-atom (atom (relay/init-relay-state)) (atom {})))
-  ([config subnet-runtime https-port limiter-atom relay-atom relay-waiters-atom]
-   (reify HttpHandler
-     (handle [_ exchange]
-       (let [req (exchange->request exchange)
-             path (get-in req [:request/uri :path])
-             method (:request/method req)
-             now-ms (System/currentTimeMillis)]
-         (cond
-           (str/starts-with? path "/relay/v1/")
-           (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config subnet-runtime limiter-atom)
+  [config subnet-runtime https-port limiter-atom relay-atom relay-waiters-atom]
+  (reify HttpHandler
+    (handle [_ exchange]
+      (let [req (exchange->request exchange)
+            path (get-in req [:request/uri :path])
+            method (:request/method req)
+            now-ms (System/currentTimeMillis)]
+        (cond
+          (str/starts-with? path "/relay/v1/")
+          (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config subnet-runtime limiter-atom)
 
-           (str/starts-with? path "/artifact/v1/")
-           (handle-artifact-endpoint exchange req config subnet-runtime)
+          (str/starts-with? path "/artifact/v1/")
+          (handle-artifact-endpoint exchange req config subnet-runtime)
 
-           (str/starts-with? path "/faucet/v1/")
-           (let [f-atom (or (:faucet-atom config) (atom (faucet/init-faucet-state (or (:faucet config) {}))))]
-             (handle-faucet-endpoint exchange req f-atom config subnet-runtime limiter-atom))
+          (str/starts-with? path "/faucet/v1/")
+          (let [f-atom (or (:faucet-atom config) default-faucet-atom)]
+            (handle-faucet-endpoint exchange req f-atom config subnet-runtime limiter-atom))
 
-           (str/starts-with? path "/directory/v1/")
-           (handle-directory-endpoint exchange req config subnet-runtime)
+          (str/starts-with? path "/directory/v1/")
+          (handle-directory-endpoint exchange req config subnet-runtime)
 
-           (and (or (= method :GET) (= method :HEAD))
-                (str/starts-with? path "/.well-known/acme-challenge/"))
-           (let [token (subs path (count "/.well-known/acme-challenge/"))
-                 key-auth (lookup-acme-http01-key-auth subnet-runtime token now-ms)]
-             (if key-auth
-               (send-response exchange
-                              {:response/status 200
-                               :response/headers {"Content-Type" "application/octet-stream"}
-                               :response/body (if (= method :HEAD) nil key-auth)})
-               (send-response exchange
-                              {:response/status 404
-                               :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                               :response/body "Not Found\n"})))
+          (and (or (= method :GET) (= method :HEAD))
+               (str/starts-with? path "/.well-known/acme-challenge/"))
+          (let [token (subs path (count "/.well-known/acme-challenge/"))
+                key-auth (lookup-acme-http01-key-auth subnet-runtime token now-ms)]
+            (if key-auth
+              (send-response exchange
+                             {:response/status 200
+                              :response/headers {"Content-Type" "application/octet-stream"}
+                              :response/body (if (= method :HEAD) nil key-auth)})
+              (send-response exchange
+                             {:response/status 404
+                              :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+                              :response/body "Not Found\n"})))
 
-           (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
-           (send-response exchange
-                          {:response/status 200
-                           :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                           :response/body (if (= method :HEAD) nil "ok\n")})
+          (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
+          (send-response exchange
+                         {:response/status 200
+                          :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+                          :response/body (if (= method :HEAD) nil "ok\n")})
 
-           (and (or (= method :GET) (= method :HEAD))
-                (= path "/statusz")
-                (#{"127.0.0.1" "::1" "0:0:0:0:0:0:0:1"} (:request/remote-ip req)))
-           (let [st (when subnet-runtime (infra/runtime-status subnet-runtime))
-                 sdf (SimpleDateFormat. "yyyy-MM")
-                 month-key (.format sdf (Date. now-ms))
-                 egress (get-in @limiter-atom [:egress-by-month month-key] 0)
-                 rt-jvm (Runtime/getRuntime)
-                 heap-used (- (.totalMemory rt-jvm) (.freeMemory rt-jvm))
-                 direct-pool (try
-                               (first (filter #(= "direct" (.getName ^BufferPoolMXBean %))
-                                              (ManagementFactory/getPlatformMXBeans BufferPoolMXBean)))
-                               (catch Exception _ nil))
-                 direct-bytes (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0)
-                 direct-count (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0)
-                 meter-atom (or (:storage-metering-atom config)
-                                (:storage-metering-atom subnet-runtime)
-                                default-storage-metering-atom)
-                 voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
-                 meter-policy (transport-rpc/resolve-storage-metering-policy config)
-                 m-sum (transport-rpc/storage-metering-status-summary @meter-atom meter-policy @voucher-atom)
-                 accept-hdr (str/lower-case (str (or (first (get (:request/headers req) :header/accept)) "")))
-                 q-str (str (or (get-in req [:request/uri :query]) ""))
-                 wants-json? (or (str/includes? accept-hdr "application/json")
-                                 (str/includes? q-str "format=json"))]
-             (if wants-json?
-               (let [payload (status-core/merge-full-node-statusz-contract
-                              {"role" (name (or (:role st) :standalone))
-                               "leader" (str (or (:leader-id st) :none))
-                               "term" (long (or (:term st) 0))
-                               "epoch" (or (:epoch st) 0)
-                               "healthy" (count (or (:healthy-nodes st) #{}))
-                               "egress_bytes" (long egress)
-                               "jvm_heap_used" (long heap-used)
-                               "jvm_direct_buf_bytes" (long direct-bytes)
-                               "jvm_direct_buf_count" (long direct-count)}
-                              {:storage-rpc-metering m-sum})]
-                 (send-response exchange
-                                {:response/status 200
-                                 :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                 :response/body (if (= method :HEAD) nil (json/write-str payload))}))
-               (let [body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d\n"
-                                  (name (or (:role st) :standalone))
-                                  (str (or (:leader-id st) :none))
-                                  (str (or (:term st) 0))
-                                  (str (or (:epoch st) :none))
-                                  (count (or (:healthy-nodes st) #{}))
-                                  (long egress)
-                                  (long heap-used)
-                                  (long direct-bytes)
-                                  (long direct-count)
-                                  (:mode m-sum)
-                                  (long (:total_requests m-sum))
-                                  (long (:would_charge_count m-sum))
-                                  (long (:charged_count m-sum))
-                                  (long (:rejected_unpaid_count m-sum))
-                                  (long (:dedupe_hits m-sum))
-                                  (long (:dedupe_entries m-sum))
-                                  (long (:total_ech_metered m-sum)))]
-                 (send-response exchange
-                                {:response/status 200
-                                 :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                                 :response/body (if (= method :HEAD) nil body)}))))
+          (and (or (= method :GET) (= method :HEAD))
+               (= path "/statusz")
+               (#{"127.0.0.1" "::1" "0:0:0:0:0:0:0:1"} (:request/remote-ip req)))
+          (let [st (when subnet-runtime (infra/runtime-status subnet-runtime))
+                sdf (SimpleDateFormat. "yyyy-MM")
+                month-key (.format sdf (Date. now-ms))
+                egress (get-in @limiter-atom [:egress-by-month month-key] 0)
+                rt-jvm (Runtime/getRuntime)
+                heap-used (- (.totalMemory rt-jvm) (.freeMemory rt-jvm))
+                direct-pool (try
+                              (first (filter #(= "direct" (.getName ^BufferPoolMXBean %))
+                                             (ManagementFactory/getPlatformMXBeans BufferPoolMXBean)))
+                              (catch Exception _ nil))
+                direct-bytes (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0)
+                direct-count (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0)
+                meter-atom (or (:storage-metering-atom config)
+                               (:storage-metering-atom subnet-runtime)
+                               default-storage-metering-atom)
+                voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
+                meter-policy (transport-rpc/resolve-storage-metering-policy config)
+                m-sum (transport-rpc/storage-metering-status-summary @meter-atom meter-policy @voucher-atom)
+                accept-hdr (str/lower-case (str (or (first (get (:request/headers req) :header/accept)) "")))
+                q-str (str (or (get-in req [:request/uri :query]) ""))
+                wants-json? (or (str/includes? accept-hdr "application/json")
+                                (str/includes? q-str "format=json"))]
+            (if wants-json?
+              (let [payload (status-core/merge-full-node-statusz-contract
+                             {"role" (name (or (:role st) :standalone))
+                              "leader" (str (or (:leader-id st) :none))
+                              "term" (long (or (:term st) 0))
+                              "epoch" (or (:epoch st) 0)
+                              "healthy" (count (or (:healthy-nodes st) #{}))
+                              "egress_bytes" (long egress)
+                              "jvm_heap_used" (long heap-used)
+                              "jvm_direct_buf_bytes" (long direct-bytes)
+                              "jvm_direct_buf_count" (long direct-count)}
+                             {:storage-rpc-metering m-sum})]
+                (send-response exchange
+                               {:response/status 200
+                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                :response/body (if (= method :HEAD) nil (json/write-str payload))}))
+              (let [body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d\n"
+                                 (name (or (:role st) :standalone))
+                                 (str (or (:leader-id st) :none))
+                                 (str (or (:term st) 0))
+                                 (str (or (:epoch st) :none))
+                                 (count (or (:healthy-nodes st) #{}))
+                                 (long egress)
+                                 (long heap-used)
+                                 (long direct-bytes)
+                                 (long direct-count)
+                                 (:mode m-sum)
+                                 (long (:total_requests m-sum))
+                                 (long (:would_charge_count m-sum))
+                                 (long (:charged_count m-sum))
+                                 (long (:rejected_unpaid_count m-sum))
+                                 (long (:dedupe_hits m-sum))
+                                 (long (:dedupe_entries m-sum))
+                                 (long (:total_ech_metered m-sum)))]
+                (send-response exchange
+                               {:response/status 200
+                                :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+                                :response/body (if (= method :HEAD) nil body)}))))
 
-           :else
-           (let [host (get-in req [:request/uri :host] "localhost")
-                 port-suffix (if (and https-port (not= https-port 443)) (str ":" https-port) "")
-                 query (get-in req [:request/uri :query])
-                 q-suffix (if (seq query) (str "?" query) "")
-                 loc (str "https://" host port-suffix path q-suffix)]
-             (send-response exchange
-                            {:response/status 308
-                             :response/headers {"Location" loc "Connection" "close"}
-                             :response/body nil}))))))))
+          :else
+          (let [host (get-in req [:request/uri :host] "localhost")
+                port-suffix (if (and https-port (not= https-port 443)) (str ":" https-port) "")
+                query (get-in req [:request/uri :query])
+                q-suffix (if (seq query) (str "?" query) "")
+                loc (str "https://" host port-suffix path q-suffix)]
+            (send-response exchange
+                           {:response/status 308
+                            :response/headers {"Location" loc "Connection" "close"}
+                            :response/body nil})))))))
 
 (defn- make-port-443-handler
-  ([config shell-atom default-runtime limiter-atom forwarded-ips-atom]
-   (make-port-443-handler config shell-atom default-runtime limiter-atom forwarded-ips-atom (atom (relay/init-relay-state)) (atom {})))
-  ([config shell-atom default-runtime limiter-atom forwarded-ips-atom relay-atom relay-waiters-atom]
-   (let [host-subnets (get-in config [:http :host-subnets] {})]
-     (reify HttpHandler
-       (handle [_ exchange]
-         (let [req (exchange->request exchange forwarded-ips-atom)
-               path (get-in req [:request/uri :path])
-               method (:request/method req)
-               host (get-in req [:request/uri :host])
-               target-rt (or (get host-subnets host) default-runtime)
-               remote-ip (:request/remote-ip req)
-               subnet-key (dns-proto/ip->subnet-key remote-ip)
-               now-ms (System/currentTimeMillis)]
-           (cond
-             (str/starts-with? path "/relay/v1/")
-             (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config target-rt limiter-atom)
+  [config shell-atom default-runtime limiter-atom forwarded-ips-atom relay-atom relay-waiters-atom]
+  (let [host-subnets (get-in config [:http :host-subnets] {})]
+    (reify HttpHandler
+      (handle [_ exchange]
+        (let [req (exchange->request exchange forwarded-ips-atom)
+              path (get-in req [:request/uri :path])
+              method (:request/method req)
+              host (get-in req [:request/uri :host])
+              target-rt (or (get host-subnets host) default-runtime)
+              remote-ip (:request/remote-ip req)
+              subnet-key (dns-proto/ip->subnet-key remote-ip)
+              now-ms (System/currentTimeMillis)]
+          (cond
+            (str/starts-with? path "/relay/v1/")
+            (handle-relay-endpoint exchange req relay-atom relay-waiters-atom config target-rt limiter-atom)
 
-             (str/starts-with? path "/artifact/v1/")
-             (handle-artifact-endpoint exchange req config target-rt)
+            (str/starts-with? path "/artifact/v1/")
+            (handle-artifact-endpoint exchange req config target-rt)
 
-             (str/starts-with? path "/faucet/v1/")
-             (let [f-atom (or (:faucet-atom config) (atom (faucet/init-faucet-state (or (:faucet config) {}))))]
-               (handle-faucet-endpoint exchange req f-atom config target-rt limiter-atom))
+            (str/starts-with? path "/faucet/v1/")
+            (let [f-atom (or (:faucet-atom config) default-faucet-atom)]
+              (handle-faucet-endpoint exchange req f-atom config target-rt limiter-atom))
 
-             (str/starts-with? path "/directory/v1/")
-             (handle-directory-endpoint exchange req config target-rt)
+            (str/starts-with? path "/directory/v1/")
+            (handle-directory-endpoint exchange req config target-rt)
 
-             (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
-             (send-response exchange
-                            {:response/status 200
-                             :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                             :response/body (if (= method :HEAD) nil "ok\n")})
+            (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
+            (send-response exchange
+                           {:response/status 200
+                            :response/headers {"Content-Type" "text/plain; charset=utf-8"}
+                            :response/body (if (= method :HEAD) nil "ok\n")})
 
-             :else
-             (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
-               (if-not (:allowed? rl-res)
-                 (let [retry-s (max 1 (long (Math/ceil (/ (long (:retry-after-ms rl-res 1000)) 1000.0))))]
-                   (infra/apply-shell-event! shell-atom {:type :drop :reason :https-rate-limited :detail subnet-key})
-                   (send-response exchange
-                                  {:response/status 429
-                                   :response/headers {"Retry-After" (str retry-s)
-                                                      "Content-Type" "text/plain; charset=utf-8"}
-                                   :response/body "Too Many Requests\n"}))
-                 (let [resp (-> (serve-subnet-request config shell-atom target-rt req now-ms)
-                                (update :response/headers assoc
-                                        "Strict-Transport-Security" "max-age=31536000; includeSubDomains"))
-                       body (:response/body resp)
-                       body-len (cond
-                                  (bytes? body) (alength ^bytes body)
-                                  (string? body) (alength (.getBytes ^String body StandardCharsets/UTF_8))
-                                  (map? body) (long (or (:length body) 0))
-                                  (instance? File body) (.length ^File body)
-                                  :else 0)]
-                   (if (pos? body-len)
-                     (let [month-key (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))
-                           eg-res (swap-state-result! limiter-atom #(dns-proto/record-egress % body-len month-key))]
-                       (if-not (:allowed? eg-res)
-                         (do
-                           (infra/apply-shell-event! shell-atom {:type :drop :reason :monthly-egress-exceeded})
-                           (send-response exchange
-                                          {:response/status 429
-                                           :response/headers {"Retry-After" "3600"
-                                                              "Content-Type" "text/plain; charset=utf-8"}
-                                           :response/body "Monthly egress limit exceeded\n"}))
-                         (send-response exchange resp)))
-                     (send-response exchange resp))))))))))))
+            :else
+            (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
+              (if-not (:allowed? rl-res)
+                (let [retry-s (max 1 (long (Math/ceil (/ (long (:retry-after-ms rl-res 1000)) 1000.0))))]
+                  (infra/apply-shell-event! shell-atom {:type :drop :reason :https-rate-limited :detail subnet-key})
+                  (send-response exchange
+                                 {:response/status 429
+                                  :response/headers {"Retry-After" (str retry-s)
+                                                     "Content-Type" "text/plain; charset=utf-8"}
+                                  :response/body "Too Many Requests\n"}))
+                (let [resp (-> (serve-subnet-request config shell-atom target-rt req now-ms)
+                               (update :response/headers assoc
+                                       "Strict-Transport-Security" "max-age=31536000; includeSubDomains"))
+                      body (:response/body resp)
+                      body-len (cond
+                                 (bytes? body) (alength ^bytes body)
+                                 (string? body) (alength (.getBytes ^String body StandardCharsets/UTF_8))
+                                 (map? body) (long (or (:length body) 0))
+                                 (instance? File body) (.length ^File body)
+                                 :else 0)]
+                  (if (pos? body-len)
+                    (let [month-key (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))
+                          eg-res (swap-state-result! limiter-atom #(dns-proto/record-egress % body-len month-key))]
+                      (if-not (:allowed? eg-res)
+                        (do
+                          (infra/apply-shell-event! shell-atom {:type :drop :reason :monthly-egress-exceeded})
+                          (send-response exchange
+                                         {:response/status 429
+                                          :response/headers {"Retry-After" "3600"
+                                                             "Content-Type" "text/plain; charset=utf-8"}
+                                          :response/body "Monthly egress limit exceeded\n"}))
+                        (send-response exchange resp)))
+                    (send-response exchange resp)))))))))))
 
 (defn- pipe-stream!
   [^InputStream in ^OutputStream out ^Socket dst-sock ^Socket other-sock cleanup-fn]
@@ -3620,18 +3403,6 @@
                 [buf curr]))
             [buf curr])))
       [buf 0])))
-
-(defn- find-header-end-idx
-  "Finds the byte offset immediately after `\r\n\r\n` in `buf[0..len)`, or `nil`."
-  [^bytes buf ^long len]
-  (loop [i 0]
-    (when (<= (+ i 4) len)
-      (if (and (= (aget buf i) 13)
-               (= (aget buf (+ i 1)) 10)
-               (= (aget buf (+ i 2)) 13)
-               (= (aget buf (+ i 3)) 10))
-        (+ i 4)
-        (recur (inc i))))))
 
 (defn- splice-bidirectional!
   [^Socket client-sock ^Socket backend-sock ^ExecutorService vthread-executor extra-cleanup-fn]
@@ -3757,7 +3528,7 @@
                 (let [backend-sock (Socket. ^String (:host backend-target) (int (:port backend-target)))
                       client-out (.getOutputStream client-sock)
                       backend-out (.getOutputStream backend-sock)
-                      hdr-end (or (find-header-end-idx buf n) n)]
+                      hdr-end (or (server-shared/find-header-end-idx buf n) n)]
                   (.setTcpNoDelay client-sock true)
                   (.setTcpNoDelay backend-sock true)
                   (.write client-out (.getBytes "HTTP/1.1 200 Connection Established\r\n\r\n" StandardCharsets/UTF_8))
@@ -3807,22 +3578,38 @@
   "Starts JDK 25 Virtual-Thread `HttpServer` (`:80`), internal `HttpsServer` (`setWantClientAuth(true)`),
    and front-door Port `:443` passthrough multiplexer backed by `subnet-runtime`."
   [config tls-manager subnet-runtime]
-  (let [shell-atom (atom (infra/init-shell-state :http-shell))
+  (let [relay-opts (let [base (or (get-in config [:http :relay]) {})
+                         merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
+                     (cond-> base
+                       (seq merged-pols) (assoc :subnet-policies merged-pols)))
+        server-root-atom (atom {:shell (infra/init-shell-state :http-shell)
+                                :forwarded-ips {}
+                                :relay (when-not (:relay-atom config) (relay/init-relay-state relay-opts))
+                                :relay-waiters {}
+                                :cas-retry (state-root/init-cas-retry-window)
+                                :state-root nil
+                                :bridge-conn nil
+                                :bridge-sent-msg-ids #{}
+                                :relay-chain-state-cache {}
+                                :faucet (when-not (:faucet-atom config) (faucet/init-faucet-state (or (:faucet config) {})))
+                                :limiter (dns-proto/init-limiter
+                                          {:capacity 100.0
+                                           :refill-per-sec 20.0
+                                           :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)})})
+        shell-atom (server-shared/make-atom-cursor server-root-atom [:shell])
         _ (infra/apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         bind-ip (get-in config [:http :bind-ip] "0.0.0.0")
         http-port (int (get-in config [:http :http-port] 80))
         https-port (int (get-in config [:http :https-port] 443))
         vthread-executor (Executors/newVirtualThreadPerTaskExecutor)
-        forwarded-ips-atom (atom {})
-        relay-opts (let [base (or (get-in config [:http :relay]) {})
-                         merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
-                     (cond-> base
-                       (seq merged-pols) (assoc :subnet-policies merged-pols)))
-        relay-atom (or (:relay-atom config) (atom (relay/init-relay-state relay-opts)))
-        relay-waiters-atom (or (:relay-waiters-atom config) (atom {}))
-        cas-retry-atom (atom (state-root/init-cas-retry-window))
-        state-root-atom (atom
+        forwarded-ips-atom (server-shared/make-atom-cursor server-root-atom [:forwarded-ips])
+        relay-atom (or (:relay-atom config) (server-shared/make-atom-cursor server-root-atom [:relay]))
+        relay-waiters-atom (or (:relay-waiters-atom config) (server-shared/make-atom-cursor server-root-atom [:relay-waiters]))
+        cas-retry-atom (server-shared/make-atom-cursor server-root-atom [:cas-retry])
+        state-root-atom (server-shared/init-atom-cursor!
+                         server-root-atom
+                         [:state-root]
                          (reduce (fn [r spec]
                                    (first (state-root/register-resource-registry r spec)))
                                  (state-root/init-state-root {:node-id (or (:node/id config) :http-shell) :runtime :jvm-http})
@@ -3841,10 +3628,12 @@
                                    :registry/reaper {:on-shutdown true}
                                    :registry/destroy! (fn [_] nil)}]))
         val-bootstrap (infra/resolve-validator-bootstrap (or (:validator-bootstrap config) (when subnet-runtime (:validator-bootstrap subnet-runtime))))
-        bridge-conn-atom (atom nil)
+        bridge-conn-atom (server-shared/make-atom-cursor server-root-atom [:bridge-conn])
+        bridge-sent-msg-ids-atom (server-shared/make-atom-cursor server-root-atom [:bridge-sent-msg-ids])
         on-bridge-msg (fn [payload]
                         (try
-                          (maybe-ingest-artifact-envelope! subnet-runtime payload (System/currentTimeMillis))
+                          (when subnet-runtime
+                            (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) payload (System/currentTimeMillis)))
                           (swap! relay-atom
                                  (fn [st]
                                    (let [res (relay/reduce-relay st {:type :relay-submit
@@ -3879,7 +3668,7 @@
                                         :on-message on-bridge-msg
                                         :node nil
                                         :generation 1
-                                        :sent-msg-ids (atom #{})}))))
+                                        :sent-msg-ids bridge-sent-msg-ids-atom}))))
                           (when (and (:peer-identity subnet-runtime) val-bootstrap)
                             (try
                               (when-let [old-c @bridge-conn-atom]
@@ -4006,8 +3795,8 @@
                                                  (try
                                                    (mesh/forward-relay-agent-effect! acs eff)
                                                    (catch Exception _ nil)))))))
-        relay-chain-state-cache (or (:relay-chain-state-cache config) (atom {}))
-        faucet-atom (or (:faucet-atom config) (atom (faucet/init-faucet-state (or (:faucet config) {}))))
+        relay-chain-state-cache (or (:relay-chain-state-cache config) (server-shared/make-atom-cursor server-root-atom [:relay-chain-state-cache]))
+        faucet-atom (or (:faucet-atom config) (server-shared/make-atom-cursor server-root-atom [:faucet]))
         effective-config (cond-> (assoc config :relay-chain-state-cache relay-chain-state-cache :faucet-atom faucet-atom)
                            default-forwarder (assoc :on-relay-forward default-forwarder)
                            default-agent-forwarder (assoc :on-agent-forward default-agent-forwarder))
@@ -4019,10 +3808,7 @@
                      ^Runnable
                      (fn []
                        (connect-bridge!))))
-        limiter-atom (atom (dns-proto/init-limiter
-                            {:capacity 100.0
-                             :refill-per-sec 20.0
-                             :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)}))]
+        limiter-atom (server-shared/make-atom-cursor server-root-atom [:limiter])]
     (try
       (let [https-server (HttpsServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
             _ (.setHttpsConfigurator https-server (make-https-configurator (:ssl-context-atom tls-manager)))
@@ -4131,28 +3917,23 @@
    `0600` (`rw-------`) `<state-dir>/rpc-receipts.wal.edn` and calls `FileChannel/.force(true)`
    (`fsync`) before returning. Fails closed loudly if `state-dir` is blank (Axiom M1)."
   [state-dir effects]
-  (let [wal-recs (keep #(when (= :wal-append-fsync (:effect %)) (:record %)) effects)]
-    (when (seq wal-recs)
-      (when-not (and (string? state-dir) (not (str/blank? state-dir)))
-        (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
-                        {:error :service-gateway-wal-invalid-state-dir :state-dir state-dir})))
-      (let [dir (io/file state-dir)
-            _ (.mkdirs dir)
-            f (io/file dir "rpc-receipts.wal.edn")
-            p (.toPath f)
-            perms (PosixFilePermissions/fromString "rw-------")
-            _ (when-not (.exists f)
-                (Files/createFile p (into-array java.nio.file.attribute.FileAttribute
-                                                [(PosixFilePermissions/asFileAttribute perms)])))
-            _ (try (Files/setPosixFilePermissions p perms) (catch Exception _ nil))
-            payload (apply str (map #(str (pr-str %) "\n") wal-recs))
-            buf (ByteBuffer/wrap (.getBytes payload StandardCharsets/UTF_8))]
-        (with-open [ch (FileChannel/open p (into-array OpenOption [StandardOpenOption/CREATE
-                                                                   StandardOpenOption/WRITE
-                                                                   StandardOpenOption/APPEND]))]
-          (while (.hasRemaining buf)
-            (.write ch buf))
-          (.force ch true))))))
+  (when-let [payload (server-shared/format-service-gateway-wal-payload state-dir effects)]
+    (let [dir (io/file state-dir)
+          _ (.mkdirs dir)
+          f (io/file dir "rpc-receipts.wal.edn")
+          p (.toPath f)
+          perms (PosixFilePermissions/fromString "rw-------")
+          _ (when-not (.exists f)
+              (Files/createFile p (into-array java.nio.file.attribute.FileAttribute
+                                              [(PosixFilePermissions/asFileAttribute perms)])))
+          _ (try (Files/setPosixFilePermissions p perms) (catch Exception _ nil))
+          buf (ByteBuffer/wrap (.getBytes ^String payload StandardCharsets/UTF_8))]
+      (with-open [ch (FileChannel/open p (into-array OpenOption [StandardOpenOption/CREATE
+                                                                 StandardOpenOption/WRITE
+                                                                 StandardOpenOption/APPEND]))]
+        (while (.hasRemaining buf)
+          (.write ch buf))
+        (.force ch true)))))
 
 (defn maybe-init-native-datalog-service-gateway!
   "BIP-057 Phase 3 (`L1`–`L3`): Opt-in native `:datalog-query` service gateway initializer.
@@ -4162,32 +3943,15 @@
      identity (`Axiom M1`/`L2`), replays `<state-dir>/rpc-receipts.wal.edn`, registers
      `core.datalog`, and surfaces `:boot-diagnostics` (`Nexus L1`)."
   [cfg ident]
-  (let [pol (service-gw/resolve-native-datalog-gateway-policy cfg)]
-    (when (:enabled? pol)
-      (let [raw-sd (if (contains? cfg :state-dir) (:state-dir cfg) "data/infra")
-            _ (when-not (and (string? raw-sd) (not (str/blank? raw-sd)))
-                (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
-                                {:error :service-gateway-invalid-state-dir :state-dir raw-sd})))
-            prov-pk (or (:pubkey ident) (:pubkey-hex ident))
-            prov-sk (or (:privkey ident) (:privkey-bytes ident) (:private ident))
-            _ (when-not (and (string? prov-pk) (not (str/blank? prov-pk)) (some? prov-sk))
-                (throw (ex-info "Cannot enable service gateway: missing provider signing key"
-                                {:error :service-gateway-missing-provider-key})))
-            wal-lines (load-service-gateway-wal-lines! raw-sd)
-            gw-st (service-gw/init-native-datalog-gateway-state
-                   {:provider-principal prov-pk
-                    :signing-configured? true
-                    :price-ech (:price-ech pol)
-                    :settlement-mode (:settlement-mode pol)
-                    :advertise? (:advertise? pol)
-                    :wal-lines wal-lines
-                    :now-ms (System/currentTimeMillis)})
-            gw-atom (atom gw-st)
-            gw-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
-            wal-fn (fn [effects]
-                     (append-service-gateway-wal-effects! raw-sd effects))]
-        {:service-gateway-atom gw-atom
-         :service-gateway-sign-fn gw-sign-fn
-         :service-gateway-wal-fn wal-fn
-         :boot-diagnostics (:boot-diagnostics gw-st)
-         :policy pol}))))
+  (when-let [{:keys [policy state-dir prov-sk gw-st]}
+             (server-shared/validate-and-init-native-datalog-gateway
+              {:cfg cfg
+               :ident ident
+               :default-state-dir "data/infra"
+               :load-wal-lines-fn load-service-gateway-wal-lines!
+               :now-ms (System/currentTimeMillis)})]
+    {:service-gateway-atom (atom gw-st)
+     :service-gateway-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
+     :service-gateway-wal-fn (fn [effects] (append-service-gateway-wal-effects! state-dir effects))
+     :boot-diagnostics (:boot-diagnostics gw-st)
+     :policy policy}))
