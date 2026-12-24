@@ -276,24 +276,25 @@
     :default false
     :shells all-shells
     :security-relevant? true
-    :wired? false
-    :status :unwired-disabled}
+    :wired? true
+    :status :shadow-wired}
    {:flag "--envelope-v2-unpin-epoch"
     :config-key :envelope-v2-unpin-epoch
     :type :long
     :default nil
     :shells all-shells
     :security-relevant? true
-    :wired? false
-    :status :unwired-disabled}])
+    :wired? true
+    :status :shadow-wired}])
 
 (def envelope-v2-pin-wiring-status
-  "Wave 31B (Risk 3 / Rule 6): Single-authority wiring status for Envelope v2 downgrade pinning."
-  :unwired-disabled)
+  "Wave 36 (Rule 6): Default pin-persist shadow wiring status when default-OFF (`shadow-disabled`).
+   Note: `--envelope-v2-pin-enforce` remains strictly `:unwired-disabled`."
+  :shadow-disabled)
 
 (def unwired-envelope-v2-pin-flags
-  "Wave 31B (Risk 3 / Rule 6): Pin flags currently unwired and hidden from active CLI help."
-  #{"--envelope-v2-pin-enforce" "--envelope-v2-pin-persist" "--envelope-v2-unpin-epoch"})
+  "Wave 36 (Rule 6): Pin flags currently unwired and hidden from active CLI help."
+  #{"--envelope-v2-pin-enforce"})
 
 (def security-relevant-flags
   "Filtered vector of all `:security-relevant? true` flag specs."
@@ -471,7 +472,7 @@
            trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier
            principal-id sig-alg require-pqc-identity? require-pqc?
            require-pqc-validator-qc? validator-pqc-qc-ready?
-           envelope-v2-read? envelope-v2-emit?]}]
+           envelope-v2-read? envelope-v2-emit? envelope-v2-pin-persist?]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
@@ -493,15 +494,18 @@
      :envelope-v2-read? (if (some? envelope-v2-read?) (boolean envelope-v2-read?) true)
      :envelope-v2-emit? (boolean envelope-v2-emit?)
      :envelope-v2-pin-enforce? false
-     :envelope-v2-pin-persist? false
-     :envelope-v2-pin-status envelope-v2-pin-wiring-status}))
+     :envelope-v2-pin-persist? (boolean envelope-v2-pin-persist?)
+     :envelope-v2-pin-status (if (true? envelope-v2-pin-persist?)
+                               :shadow-active
+                               :shadow-disabled)}))
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
   [sf]
   (let [echo (if (contains? sf :keystore-security-tier) sf (build-security-flags-echo sf))
         dac (:trusted-dac-anchors echo)
-        dep (:trusted-deploy-authorities echo)]
+        dep (:trusted-deploy-authorities echo)
+        pin-per? (boolean (:envelope-v2-pin-persist? echo))]
     {"subnet_id" (:subnet-id echo)
      "subnet_id_overridden" (boolean (:subnet-id-overridden? echo))
      "trusted_dac_anchors" (if (= dac :none) "none" (vec dac))
@@ -519,8 +523,8 @@
      "env2_read" (if (contains? echo :envelope-v2-read?) (boolean (:envelope-v2-read? echo)) true)
      "env2_emit" (boolean (:envelope-v2-emit? echo))
      "env2_pin_enforce" false
-     "env2_pin_persist" false
-     "env2_pin_status" (name (or (:envelope-v2-pin-status echo) envelope-v2-pin-wiring-status))}))
+     "env2_pin_persist" pin-per?
+     "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),
@@ -685,16 +689,30 @@
                                  base
                                  (conj bool-keys :envelope-v2-unpin-epoch))]
             (cond
-              (or (true? (:envelope-v2-pin-enforce? resolved))
-                  (true? (:envelope-v2-pin-persist? resolved))
-                  (some? (:envelope-v2-unpin-epoch resolved)))
+              (true? (:envelope-v2-pin-enforce? resolved))
               {:ok? false
                :error :envelope-v2-pinning-not-yet-wired
-               :pin-status envelope-v2-pin-wiring-status
+               :pin-status :unwired-disabled
+               :envelope-v2-read? (boolean (:envelope-v2-read? resolved))
                :envelope-v2-emit? (boolean (:envelope-v2-emit? resolved))
                :envelope-v2-pin-enforce? false
                :envelope-v2-pin-persist? false
                :envelope-v2-unpin-epoch nil}
 
+              (and (true? (:envelope-v2-pin-persist? resolved))
+                   (not (true? (:envelope-v2-emit? resolved))))
+              {:ok? false
+               :error :envelope-v2-pin-requires-emit
+               :pin-status :shadow-disabled
+               :envelope-v2-read? (boolean (:envelope-v2-read? resolved))
+               :envelope-v2-emit? false
+               :envelope-v2-pin-enforce? false
+               :envelope-v2-pin-persist? false
+               :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch resolved)}
+
               :else
-              (assoc resolved :pin-status envelope-v2-pin-wiring-status))))))))
+              (assoc resolved
+                     :envelope-v2-pin-enforce? false
+                     :pin-status (if (true? (:envelope-v2-pin-persist? resolved))
+                                   :shadow-active
+                                   :shadow-disabled)))))))))

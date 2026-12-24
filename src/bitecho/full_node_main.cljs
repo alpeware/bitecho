@@ -1889,10 +1889,9 @@
                                                                              @sa)
                                                                    pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
                                                                (boolean (:envelope-v2-pin-enforce? pol false)))
-                                   :envelope-v2-pin-persist? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                                                             @sa)
-                                                                   pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
-                                                               (boolean (:envelope-v2-pin-persist? pol false)))})))
+                                   ;; Wave 36 M2 (Rule 6): shadow pin wiring is scoped to light-node/browser;
+                                   ;; keep full-node /statusz truthfully shadow-disabled until full-node ingress is wired.
+                                   :envelope-v2-pin-persist? false})))
               :envelope_v2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
               :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                 (deploy/statusz-config-pointer-summary @sa))

@@ -2477,3 +2477,8 @@
   "Validates if an incoming event map from the external network is in the whitelist."
   [event]
   (contains? allowed-network-events (:type event)))
+
+(defn record-shadow-pin-observation
+  "Wave 36 pure thin wrapper delegating shadow pin observation to `bitecho.rpc.envelope-v2`."
+  [env2-state obs]
+  (env2/record-shadow-pin-observation env2-state obs))

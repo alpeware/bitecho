@@ -145,24 +145,30 @@
       (is (false? (:ok? r-enf)))
       (is (= :envelope-v2-pinning-not-yet-wired (:error r-enf)))
       (is (= :unwired-disabled (:pin-status r-enf)))
-      (is (false? (:ok? r-per)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:error r-per)))
-      (is (false? (:ok? r-unp)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:error r-unp)))
+      ;; Wave 36: pin-persist + unpin-epoch are wired for shadow mode (never enforce)
+      (is (true? (:ok? r-per)))
+      (is (= :shadow-active (:pin-status r-per)))
+      (is (true? (:ok? r-unp)))
+      (is (= :shadow-disabled (:pin-status r-unp)))
       (is (false? (:ok? r-ptr)))
       (is (= :envelope-v2-pinning-not-yet-wired (:error r-ptr)))))
 
-  (testing "Risk 3: security-flags->wire always reports env2_pin_status=unwired-disabled and active-cli-flag-names hides unwired pin flags"
+  (testing "Risk 3 / Wave 36: security-flags->wire never echoes pin_enforce=true and active-cli-flag-names hides unwired pin-enforce"
     (let [wire (flags/security-flags->wire
                 (flags/build-security-flags-echo {:envelope-v2-pin-enforce? true
                                                   :envelope-v2-pin-persist? true}))
+          wire-off (flags/security-flags->wire
+                    (flags/build-security-flags-echo {:envelope-v2-pin-enforce? false
+                                                      :envelope-v2-pin-persist? false}))
           active (set (flags/active-cli-flag-names))]
       (is (false? (get wire "env2_pin_enforce")))
-      (is (false? (get wire "env2_pin_persist")))
-      (is (= "unwired-disabled" (get wire "env2_pin_status")))
+      (is (true? (get wire "env2_pin_persist")))
+      (is (= "shadow-active" (get wire "env2_pin_status")))
+      (is (false? (get wire-off "env2_pin_persist")))
+      (is (= "shadow-disabled" (get wire-off "env2_pin_status")))
       (is (not (contains? active "--envelope-v2-pin-enforce")))
-      (is (not (contains? active "--envelope-v2-pin-persist")))
-      (is (not (contains? active "--envelope-v2-unpin-epoch")))
+      (is (contains? active "--envelope-v2-pin-persist"))
+      (is (contains? active "--envelope-v2-unpin-epoch"))
       (is (contains? active "--envelope-v2-read"))
       (is (contains? active "--envelope-v2-emit")))))
 

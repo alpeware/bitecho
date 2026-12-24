@@ -58,15 +58,15 @@
     (is (nil? (browser/env2-rejection-detail-counter :wire-empty)))))
 
 (deftest browser-pin-flag-truth-contract-test
-  (testing "Risk 3 / 31B contract: default policy reports unwired-disabled pin status"
+  (testing "Risk 3 / Wave 36 contract: default policy reports shadow-disabled pin status"
     (let [pol (browser/resolve-browser-env2-policy {:light-state {}})
           counters (browser/build-browser-env2-counters {})]
-      (is (= "unwired-disabled" (:env2-pin-status pol)))
-      (is (= "unwired-disabled" (get counters "env2_pin_status")))
+      (is (= "shadow-disabled" (:env2-pin-status pol)))
+      (is (= "shadow-disabled" (get counters "env2_pin_status")))
       (is (false? (:envelope-v2-pin-enforce? pol)))
       (is (false? (:envelope-v2-pin-persist? pol)))))
 
-  (testing "Attempting to enable unwired pin flags fails closed with :env2-pinning-not-yet-wired"
+  (testing "Attempting to enable unwired pin-enforce fails closed; pin-persist with emit=true enters shadow-active"
     (let [pol-enf (browser/resolve-browser-env2-policy
                    {:config-pointer-env2-override {:envelope-v2-emit? true
                                                    :envelope-v2-pin-enforce? true}
@@ -77,9 +77,9 @@
       (is (false? (:envelope-v2-pin-enforce? pol-enf)))
       (is (= :envelope-v2-pinning-not-yet-wired (:policy-error pol-enf)))
       (is (= "unwired-disabled" (:env2-pin-status pol-enf)))
-      (is (false? (:envelope-v2-pin-persist? pol-per)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:policy-error pol-per)))
-      (is (= "unwired-disabled" (:env2-pin-status pol-per))))))
+      (is (true? (:envelope-v2-pin-persist? pol-per)))
+      (is (nil? (:policy-error pol-per)))
+      (is (= "shadow-active" (:env2-pin-status pol-per))))))
 
 #?(:clj
    (deftest browser-ingress-bounded-decode-ratchet-test

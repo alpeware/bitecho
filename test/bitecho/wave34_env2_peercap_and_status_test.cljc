@@ -168,7 +168,7 @@
       (is (true? (get-in r-on ["security_flags" "env2_emit"])))
       (is (false? (get-in r-on ["security_flags" "env2_pin_enforce"])))
       (is (false? (get-in r-on ["security_flags" "env2_pin_persist"])))
-      (is (= "unwired-disabled" (get-in r-on ["security_flags" "env2_pin_status"])))
+      (is (= "shadow-disabled" (get-in r-on ["security_flags" "env2_pin_status"])))
       (is (false? (get-in r-cli-lock ["security_flags" "env2_emit"])))
       (is (false? (get-in r-rev ["security_flags" "env2_emit"])))))
   (testing "34B: light_node/runtime threads :envelope-v2-explicit-cli-keys into initial state"

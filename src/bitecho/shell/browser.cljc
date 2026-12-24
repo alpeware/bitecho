@@ -4175,7 +4175,7 @@
    :envelope-v2-pin-enforce? false
    :envelope-v2-pin-persist? false
    :envelope-v2-unpin-epoch nil
-   :env2-pin-status "unwired-disabled"})
+   :env2-pin-status "shadow-disabled"})
 
 (defn resolve-browser-env2-policy
   "Resolves effective browser Envelope v2 policy uniting explicit local/CLI flags
@@ -4203,14 +4203,16 @@
                   cli-flags
                   {:explicit-cli-keys explicit-keys
                    :config-pointer-override ptr-ovr})
-        pin-requested? (or (true? (:envelope-v2-pin-enforce? resolved))
-                           (true? (:envelope-v2-pin-persist? resolved))
-                           (some? (:envelope-v2-unpin-epoch resolved)))]
+        pin-enforce-requested? (true? (:envelope-v2-pin-enforce? resolved))]
     (cond
       (not (true? (:ok? resolved)))
-      (assoc default-browser-env2-policy :policy-error (or (:error resolved) :invalid-env2-policy))
+      (assoc default-browser-env2-policy
+             :env2-pin-status (if (= :envelope-v2-pinning-not-yet-wired (:error resolved))
+                                "unwired-disabled"
+                                "shadow-disabled")
+             :policy-error (or (:error resolved) :invalid-env2-policy))
 
-      pin-requested?
+      pin-enforce-requested?
       (assoc resolved
              :envelope-v2-pin-enforce? false
              :envelope-v2-pin-persist? false
@@ -4219,7 +4221,9 @@
              :policy-error :envelope-v2-pinning-not-yet-wired)
 
       :else
-      (assoc resolved :env2-pin-status "unwired-disabled"))))
+      (assoc resolved :env2-pin-status (if (true? (:envelope-v2-pin-persist? resolved))
+                                         "shadow-active"
+                                         "shadow-disabled")))))
 
 (defn build-browser-mldsa65-signer
   "Returns canonical unlocked ML-DSA-65 signer map (aligned with Vector seq 1786):
@@ -4270,7 +4274,20 @@
 (defn build-browser-env2-counters
   "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (aligned with 30B/31B)."
   [light-st]
-  (let [diag (or (:diagnostics light-st) {})]
+  (let [diag (or (:diagnostics light-st) {})
+        e2-st (:env2-state light-st)
+        pin-cnt (+ (count (or (:tier-a-pins e2-st) {}))
+                   (count (or (:tier-b-pins e2-st) {})))
+        sh-stats (or (:shadow-pin-stats e2-st) {})
+        wrc (max (long (or (:would-reject-downgrade-count sh-stats) 0))
+                 (long (or (:env2-would-reject-downgrade-count diag) 0)))
+        explicit (set (or (:envelope-v2-explicit-cli-keys light-st) #{}))
+        ptr-ov (:config-pointer-env2-override light-st)
+        pin-per? (if (and (map? ptr-ov)
+                          (contains? ptr-ov :envelope-v2-pin-persist?)
+                          (not (contains? explicit :envelope-v2-pin-persist?)))
+                   (boolean (:envelope-v2-pin-persist? ptr-ov))
+                   (boolean (:envelope-v2-pin-persist? light-st)))]
     {"env2_tx_count" (long (or (:env2-tx-count diag) 0))
      "env2_rx_count" (long (or (:env2-rx-count diag) 0))
      "env2_fallback_v1_count" (long (or (:env2-fallback-v1-count diag) 0))
@@ -4278,7 +4295,10 @@
      "env2_forbidden_wire_backref" (long (or (:env2-forbidden-wire-backref diag) 0))
      "env2_sign_failed" (long (or (:env2-sign-failed diag) 0))
      "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded diag) 0))
-     "env2_pin_status" "unwired-disabled"}))
+     "env2_pin_persisted_count" pin-cnt
+     "env2_would_reject_downgrade_count" wrc
+     "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
+     "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}))
 
 (defn env2-rejection-detail-counter
   "Maps a bounded-decode or Envelope v2 error keyword to its specific W5 counter key, or `nil`."

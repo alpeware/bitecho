@@ -112,7 +112,7 @@
              dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                           (:trusted-dac-anchors-spec opts)
                                                           (:trusted-dac-anchors bootstrap))
-             st (:state dac-rec)
+             st (hub-pers/hydrate-persisted-env2-pins (:state dac-rec) {})
              sec-echo (flags/security-flags->wire
                        (flags/build-security-flags-echo
                         {:subnet-id (:subnet-id st)

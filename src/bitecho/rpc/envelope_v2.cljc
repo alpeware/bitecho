@@ -1354,14 +1354,14 @@
   (when (and (string? peer-id) (not (str/blank? peer-id)))
     (str/lower-case (str/trim peer-id))))
 
-(defn- resolve-canonical-peer-root
+(defn resolve-canonical-peer-root
   "Resolves canonical equivalence-class root across raw/SPKI/ech1/echp1/rotated aliases."
   [peer-id alias-registry]
   (when-let [norm (normalize-peer-key peer-id)]
     (or (when (map? (:aliases alias-registry))
           (normalize-peer-key (get (:aliases alias-registry) norm)))
         (when (map? alias-registry)
-          (let [r (principal/resolve-authoritative-id norm alias-registry)]
+          (let [r (principal/resolve-authoritative-id alias-registry norm)]
             (when (and (string? r) (not (str/blank? r))) (str/lower-case r))))
         norm)))
 
@@ -1501,6 +1501,128 @@
           [state [(diag-fx :env2-unsupported-version {:wire-version wire-version :peer root})]]))
 
       [state [(diag-fx :env2-unknown-transition {:type type})]])))
+
+;; ---------------------------------------------------------------------------
+;; Wave 36: Pin-Persist SHADOW Core (Pure Sans-IO, 0 atoms, NEVER rejects)
+;; ---------------------------------------------------------------------------
+
+(def default-pin-ttl-epochs
+  "Default sliding TTL for shadow v2 peer pins (~28h at 10s/epoch)."
+  10080)
+
+(def default-max-persisted-pins
+  "Upper bound on persisted Tier B shadow peer pins in `state.fressian`."
+  1024)
+
+(defn hash-peer-prefix
+  "Returns a 16-char lowercase SHA-256 hex prefix of `peer-id` for zero-PII shadow diagnostics."
+  [peer-id]
+  (when (and (string? peer-id) (not (str/blank? peer-id)))
+    (let [norm (str/lower-case (str/trim peer-id))
+          bs #?(:clj (.getBytes norm "UTF-8")
+                :cljs (.encode (js/TextEncoder.) norm))
+          hex (basalt/bytes->hex (crypto/sha256 bs))]
+      (subs hex 0 (min 16 (count hex))))))
+
+(defn- pin-entry-stale?
+  [entry current-epoch ttl-epochs unpin-epoch]
+  (let [ep (long (or (:last-v2-epoch entry) (:pinned-epoch entry) 0))
+        cur (when (and (integer? current-epoch) (pos? (long current-epoch))) (long current-epoch))
+        ttl (long (or ttl-epochs default-pin-ttl-epochs))
+        unp (when (and (integer? unpin-epoch) (>= (long unpin-epoch) 0)) (long unpin-epoch))]
+    (boolean
+     (or (and (some? unp) (<= ep unp))
+         (and (some? cur) (pos? ttl) (pos? ep) (> (- cur ep) ttl))))))
+
+(defn prune-expired-and-unpinned-pins
+  "Purely prunes Tier A and Tier B peer pins that are `<= unpin-epoch` or older than
+   `ttl-epochs` relative to `current-epoch`, preserving `:tier-b-order` invariant."
+  [state {:keys [current-epoch ttl-epochs unpin-epoch]}]
+  (if-not (map? state)
+    (init-peer-wire-caps {})
+    (let [keep-map (fn [m]
+                     (into {}
+                           (keep (fn [[k v]]
+                                   (when (and (string? k) (map? v)
+                                              (not (pin-entry-stale? v current-epoch ttl-epochs unpin-epoch)))
+                                     [k v])))
+                           (or m {})))
+          new-a (keep-map (:tier-a-pins state))
+          new-b (keep-map (:tier-b-pins state))
+          new-order (into [] (filter #(contains? new-b %)) (or (:tier-b-order state) []))]
+      (assoc state
+             :tier-a-pins new-a
+             :tier-b-pins new-b
+             :tier-b-order new-order))))
+
+(defn record-shadow-pin-observation
+  "Wave 36 pure Sans-IO shadow pin reducer (`(f state obs) -> [new-state effects]`):
+   - Default-OFF (`pin-persist?` false): 100% no-op (`[state []]`).
+   - Keyed strictly by canonical `principal-id` + §2.4 `:rotation-registry` (NEVER IP/origin/relay URL).
+   - Authenticate-Before-Pin: unauthenticated `:v2` emits `:env2-unauthenticated-v2-ignored`, NEVER pins.
+   - Authenticated-Sender Guard: unauthenticated `:v1` is ignored (cannot spoof downgrade count).
+   - Verified `:v2` -> records/slides pin entry (`:first-v2-epoch`, `:last-v2-epoch`, `:pinned-epoch`, `:v2-count`).
+   - Authenticated `:v1` from a pinned `:v2` peer -> bumps `:would-reject-downgrade-count`, records
+     16-char `:last-downgrade-peer-hash` (zero raw PII/IPs), emits counted `:env2-would-reject-downgrade`
+     warning — NEVER rejects in shadow mode."
+  [state {:keys [peer-id wire-version authenticated? epoch alias-registry
+                 pin-persist? pin-ttl-epochs unpin-epoch transport-tag]}]
+  (if-not (true? pin-persist?)
+    [state []]
+    (let [base-st (if (and (map? state) (contains? state :tier-b-pins))
+                    state
+                    (merge (init-peer-wire-caps {:pin-persist? true})
+                           (when (map? state) state)))
+          ep (long (or epoch 0))
+          st0 (prune-expired-and-unpinned-pins
+               base-st {:current-epoch ep
+                        :ttl-epochs (or pin-ttl-epochs default-pin-ttl-epochs)
+                        :unpin-epoch unpin-epoch})
+          root (resolve-canonical-peer-root peer-id alias-registry)]
+      (cond
+        (nil? root)
+        [st0 []]
+
+        (= :v2 wire-version)
+        (if-not (true? authenticated?)
+          [st0 [(diag-fx :env2-unauthenticated-v2-ignored
+                         {:peer-hash (hash-peer-prefix root) :epoch ep})]]
+          (let [prev (or (get-in st0 [:tier-a-pins root])
+                         (get-in st0 [:tier-b-pins root]))
+                entry {:version :v2
+                       :first-v2-epoch (long (or (:first-v2-epoch prev) ep))
+                       :last-v2-epoch ep
+                       :pinned-epoch ep
+                       :v2-count (inc (long (or (:v2-count prev) 0)))}]
+            (put-peer-pin st0 root entry)))
+
+        (= :v1 wire-version)
+        (if-not (true? authenticated?)
+          [st0 []]
+          (let [pinned (peer-pin-version st0 peer-id alias-registry)]
+            (if (= :v2 pinned)
+              (let [ph (hash-peer-prefix root)
+                    st1 (-> st0
+                            (update-in [:shadow-pin-stats :would-reject-downgrade-count] (fnil inc 0))
+                            (assoc-in [:shadow-pin-stats :last-downgrade-peer-hash] ph))]
+                [st1 [(diag-fx :env2-would-reject-downgrade :warning
+                               {:peer-hash ph
+                                :epoch ep
+                                :transport (or transport-tag :unknown)})]])
+              [st0 []])))
+
+        :else
+        [st0 []]))))
+
+(defn shadow-pin-status-summary
+  "Pure projection of shadow pin counts & zero-PII downgrade hash for status rendering."
+  [env2-state]
+  (let [ta (count (or (:tier-a-pins env2-state) {}))
+        tb (count (or (:tier-b-pins env2-state) {}))
+        stats (or (:shadow-pin-stats env2-state) {})]
+    {:persisted-count (+ ta tb)
+     :would-reject-downgrade-count (long (or (:would-reject-downgrade-count stats) 0))
+     :last-downgrade-peer-hash (:last-downgrade-peer-hash stats)}))
 
 (defn select-outbound-wire-version
   "Selects `:v2` or `:v1` for outbound encoding:

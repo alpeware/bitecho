@@ -41,6 +41,113 @@
    Raw blob bytes live in `<state-dir>/cache/blobs/<2>/<cid>` and cache metadata in `<state-dir>/cache/index.fressian`."
   [:blobs :artifact-blobs :storage-blobs :capability-blobs :blob-index])
 
+(def ^:private default-max-persisted-env2-pins 1024)
+(def ^:private default-env2-pin-ttl-epochs 10080)
+
+(defn- sanitize-pin-entry
+  [v]
+  (when (and (map? v) (= :v2 (:version v)))
+    (let [pe (long (or (:pinned-epoch v) (:last-v2-epoch v) 0))
+          le (long (or (:last-v2-epoch v) pe))
+          fe (long (or (:first-v2-epoch v) le))
+          vc (long (or (:v2-count v) 1))]
+      (when (and (>= pe 0) (>= le 0) (>= fe 0) (pos? vc))
+        {:version :v2
+         :first-v2-epoch fe
+         :last-v2-epoch le
+         :pinned-epoch pe
+         :v2-count vc}))))
+
+(defn- sanitize-pin-map
+  [m max-entries current-epoch ttl-epochs unpin-epoch]
+  (if-not (map? m)
+    {}
+    (let [cur (when (and (integer? current-epoch) (pos? (long current-epoch))) (long current-epoch))
+          ttl (long (or ttl-epochs default-env2-pin-ttl-epochs))
+          unp (when (and (integer? unpin-epoch) (>= (long unpin-epoch) 0)) (long unpin-epoch))
+          lim (long (or max-entries default-max-persisted-env2-pins))
+          valid-entries (keep (fn [[k v]]
+                                (when (and (string? k) (not (str/blank? k)))
+                                  (when-let [clean-v (sanitize-pin-entry v)]
+                                    (let [ep (:last-v2-epoch clean-v)
+                                          stale? (or (and (some? unp) (<= ep unp))
+                                                     (and (some? cur) (pos? ttl) (pos? ep) (> (- cur ep) ttl)))]
+                                      (when-not stale?
+                                        [(str/lower-case (str/trim k)) clean-v])))))
+                              m)
+          ;; Wave 36 L2: deterministic LRU retention sorted by :last-v2-epoch desc, key asc
+          ordered (sort-by (fn [[k v]] [(- (long (:last-v2-epoch v))) k]) valid-entries)]
+      (into {} (take lim ordered)))))
+
+(defn- effective-pin-persist?
+  [state opts]
+  (if (contains? opts :pin-persist?)
+    (boolean (:pin-persist? opts))
+    (let [explicit (set (or (:envelope-v2-explicit-cli-keys state) #{}))
+          ptr-ov (:config-pointer-env2-override state)]
+      (if (and (map? ptr-ov)
+               (contains? ptr-ov :envelope-v2-pin-persist?)
+               (not (contains? explicit :envelope-v2-pin-persist?)))
+        (boolean (:envelope-v2-pin-persist? ptr-ov))
+        (boolean (:envelope-v2-pin-persist? state))))))
+
+(defn- export-persisted-env2-pins
+  [state]
+  (when (effective-pin-persist? state nil)
+    (let [e2 (or (:env2-state state) {})
+          ta (sanitize-pin-map (:tier-a-pins e2) default-max-persisted-env2-pins nil nil nil)
+          tb (sanitize-pin-map (:tier-b-pins e2) default-max-persisted-env2-pins nil nil nil)
+          ord (into [] (filter #(contains? tb %)) (or (:tier-b-order e2) (keys tb)))
+          stats (or (:shadow-pin-stats e2) {})
+          wrc (max 0 (long (or (:would-reject-downgrade-count stats) 0)))
+          lh (when (and (string? (:last-downgrade-peer-hash stats))
+                        (<= (count (:last-downgrade-peer-hash stats)) 16))
+               (:last-downgrade-peer-hash stats))]
+      {:schema :env2-peer-pins/v1
+       :tier-a-pins ta
+       :tier-b-pins tb
+       :tier-b-order ord
+       :would-reject-downgrade-count wrc
+       :last-downgrade-peer-hash lh})))
+
+(defn hydrate-persisted-env2-pins
+  "Wave 36 pure hydrator: validates additive optional `:env2-persisted-pins` from `state.fressian`,
+   enforces bounded `max-entries` (default 1024), applies `unpin-epoch` and `ttl-epochs` pruning,
+   and merges into `[:env2-state]` ONLY when effective `pin-persist?` is true (M1 rollback hygiene:
+   when default-OFF or rolled back to `false`, returns empty pin maps). Fails closed on corrupt schema."
+  ([state] (hydrate-persisted-env2-pins state {}))
+  ([state {:keys [current-epoch ttl-epochs unpin-epoch max-entries] :as opts}]
+   (if-not (map? state)
+     state
+     (let [raw (:env2-persisted-pins state)
+           pin-per? (effective-pin-persist? state opts)
+           eff-ep (or current-epoch (:epoch state) (:finalized-epoch state))
+           eff-unp (or unpin-epoch
+                       (:envelope-v2-unpin-epoch state)
+                       (get-in state [:config-pointer-env2-override :envelope-v2-unpin-epoch]))]
+       (if (and pin-per? (map? raw) (= :env2-peer-pins/v1 (:schema raw)))
+         (let [ta (sanitize-pin-map (:tier-a-pins raw) max-entries eff-ep ttl-epochs eff-unp)
+               tb (sanitize-pin-map (:tier-b-pins raw) max-entries eff-ep ttl-epochs eff-unp)
+               ord (into [] (filter #(contains? tb %)) (or (:tier-b-order raw) (keys tb)))
+               wrc (max 0 (long (or (:would-reject-downgrade-count raw) 0)))
+               lh (when (and (string? (:last-downgrade-peer-hash raw))
+                             (<= (count (:last-downgrade-peer-hash raw)) 16))
+                    (:last-downgrade-peer-hash raw))]
+           (update state :env2-state
+                   (fn [e2]
+                     (-> (if (map? e2) e2 {})
+                         (assoc :tier-a-pins ta
+                                :tier-b-pins tb
+                                :tier-b-order ord
+                                :shadow-pin-stats {:would-reject-downgrade-count wrc
+                                                   :last-downgrade-peer-hash lh})))))
+         (update state :env2-state
+                 (fn [e2]
+                   (-> (if (map? e2) e2 {})
+                       (assoc :tier-a-pins {}
+                              :tier-b-pins {}
+                              :tier-b-order [])))))))))
+
 (defn sanitize-core-state-for-persistence
   "BIP-025 §2.2: Strips sensitive/transient runtime keys AND enforces the hard Core State invariant
    removing any residual inline blob maps (`:blobs`, `:artifact-blobs`, `:storage-blobs`,
@@ -86,6 +193,10 @@
                                                       {:key-epoch (long ep)
                                                        :min-key-epoch (max 1 (long (if (integer? mep) mep 1)))}])))))
                                        kbe)))))
+        persisted-pins (export-persisted-env2-pins invalidated)
+        stripped (if (some? persisted-pins)
+                   (assoc stripped :env2-persisted-pins persisted-pins)
+                   (dissoc stripped :env2-persisted-pins))
         diags (if had-inline?
                 [{:effect :diagnose
                   :reason :core-state-inline-blob-stripped}]
