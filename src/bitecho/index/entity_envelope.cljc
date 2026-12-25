@@ -19,10 +19,6 @@
   "Canonical schema identifier for unified entity envelopes."
   "bitecho/entity-envelope-v1")
 
-(def known-entity-types
-  "Open vocabulary of canonical entity types (unknown keyword types are preserved with warning)."
-  #{:artifact :capability :bounty :tracker-item :release :eval-report})
-
 (def max-query-chars
   "Maximum character budget for bounded Datalog queries over the entity index."
   4096)

@@ -14,21 +14,9 @@
 (def ^:private sha256-hex-pattern
   #"^[0-9a-f]{64}$")
 
-(def canonical-primary-circle-channel
-  "Single primary circle coordination & consent channel settled in BIP-015 Stage 1."
-  "bitecho.org/team")
-
 (def canonical-required-channels
   "Core canonical channels required for agent/browser/watcher migration readiness."
   #{"bitecho.org/team" "bitecho.org/dev" "bitecho.org/ops"})
-
-(def canonical-all-channels
-  "Full taxonomy of canonical Bitecho channels."
-  ["bitecho.org/team"
-   "bitecho.org/dev"
-   "bitecho.org/ops"
-   "bitecho.org/observability"
-   "bitecho.org/infra"])
 
 (def legacy-deprecated-channel
   "Legacy coordination channel scheduled for deprecation after dual-post soak."

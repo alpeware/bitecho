@@ -1596,12 +1596,6 @@
                  subtle (select-webcrypto-subtle g-crypto gt-crypto (node-webcrypto))]
              (WebCryptoBoundary. subtle))))
 
-#?(:cljs
-   (defn make-web-crypto-boundary
-     "Creates a WebCryptoBoundary instance for Node/browser environments."
-     []
-     (make-crypto-boundary)))
-
 ;; =============================================================================
 ;; BIP-047 Phase 1: Signature Suite Registry & Additive Envelope :suite-id Plumbing
 ;; =============================================================================

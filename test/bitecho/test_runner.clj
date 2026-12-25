@@ -280,6 +280,7 @@
             [bitecho.wave39-gate1-pin-parity-and-fresh-probe-test]
             [bitecho.wave40-browser-backup-async-webrtc-and-env2-test]
             [bitecho.wave41-relay-auth-and-browser-hardening-test]
+            [bitecho.wave42-hardening-and-ci-hygiene-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

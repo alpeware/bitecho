@@ -599,28 +599,6 @@
       :warning non-extractable-warning})))
 
 #?(:cljs
-   (defn create-non-extractable-webcrypto-key!
-     "Creates a native non-extractable WebCrypto keypair via crypto.subtle.generateKey(alg, false, ['sign','verify'])
-      when WebCrypto SubtleCrypto is available in the browser; invokes (cb err result-map)."
-     [opts cb]
-     (let [spec (generate-non-extractable-keypair-spec opts)]
-       (if (and (exists? js/globalThis)
-                (.-crypto js/globalThis)
-                (.-subtle (.-crypto js/globalThis)))
-         (-> (.generateKey (.-subtle (.-crypto js/globalThis))
-                           (clj->js (:algorithm spec))
-                           false
-                           (clj->js (:key-usages spec)))
-             (.then (fn [kp]
-                      (cb nil (assoc spec
-                                     :webcrypto-keypair kp
-                                     :public-key-handle (.-publicKey kp)
-                                     :private-key-handle (.-privateKey kp)))))
-             (.catch (fn [err]
-                       (cb {:error (str err) :spec spec} nil))))
-         (cb nil spec)))))
-
-#?(:cljs
    (defn create-discoverable-credential!
      "Executes navigator.credentials.create({publicKey: ...}) in the browser for a YubiKey
       discoverable credential (residentKey: required, credProtect: userVerificationRequired,

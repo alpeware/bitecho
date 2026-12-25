@@ -1710,27 +1710,6 @@
 ;; 6. P-DEPLOY-7: Control-Plane Transport Redundancy
 ;; =============================================================================
 
-(def control-plane-envelope-types
-  "Set of control-plane wire envelope types that MUST be mirrored across all available
-   independent transports (`:validator-udp` and `:https-relay`) (`P-DEPLOY-7`)."
-  #{:channel-offer
-    :channel-accept
-    :channel-close
-    :rendezvous-offer-header
-    :rendezvous-ack-voucher
-    :rendezvous-reveal
-    :p2p-offer
-    :p2p-answer
-    :p2p-link-bind
-    :sync-pointer
-    :storage-replicate
-    :artifact-replicate
-    :replicate-pointer
-    :capability-replicate
-    :governance-replicate
-    :config-pointer-updated
-    :code-pointer-updated})
-
 (defn route-control-plane-envelope
   "Pure control-plane transport router (`P-DEPLOY-7`, `Rule 5`):
    Mirrors a control-plane `envelope` across all available independent `transports`

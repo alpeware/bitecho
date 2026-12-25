@@ -4214,63 +4214,94 @@
   [node counter-k]
   (update-in node [:light-state :diagnostics counter-k] (fnil inc 0)))
 
+(defn- browser-sender-pinned?
+  "Checks whether `sender` (or any canonical principal/rotation alias in `alias-reg`)
+   is pinned in `e2` `:tier-a-pins` or `:tier-b-pins`."
+  [e2 sender alias-reg]
+  (when (and (map? e2) (string? sender) (not (str/blank? sender)))
+    (let [norm (str/lower-case (str/trim sender))
+          mapped-root (or (when (map? (:aliases alias-reg))
+                            (when-let [r (get (:aliases alias-reg) norm)]
+                              (str/lower-case (str/trim (str r)))))
+                          (when (map? alias-reg)
+                            (when-let [r (principal/resolve-authoritative-id alias-reg norm)]
+                              (when (and (string? r) (not (str/blank? r)))
+                                (str/lower-case (str/trim r))))))
+          aliases (cond-> (conj (set (or (principal/identity-alias-set norm alias-reg) #{})) norm)
+                    mapped-root (into (conj (set (or (principal/identity-alias-set mapped-root alias-reg) #{}))
+                                            mapped-root)))
+          ta (or (:tier-a-pins e2) {})
+          tb (or (:tier-b-pins e2) {})]
+      (boolean (some #(or (contains? ta %) (contains? tb %)) aliases)))))
+
 (defn record-browser-inbound-env2-event
-  "Wave 41 D2 (`Lumen 711 L2`): Pure browser inbound Envelope v2 counter & shadow-pin
-   downgrade splitter. Distinguishes pinned `:v2 -> :v1` downgrades
-   (`:env2-would-reject-downgrade-count`) from unpinned `:v1` (`:env2-unpinned-v1-rx-count`).
-   Accepts optional `shadow-pin-obs-fn` (`(f env2-state obs) -> [next-state fx]`) to keep
-   `bitecho.shell.browser` free of transitive `bitecho.rpc.envelope-v2` requires (S5 §5.7)."
+  "Wave 41 D2 (`Lumen 711 L2`) + Wave 42 D1b (`Lumen 715 L2`): Pure browser inbound Envelope v2
+   counter & shadow-pin downgrade splitter.
+   - Enforces Authenticate-Before-Pin (fail-closed): unauthenticated `:v2` never pins and never
+     bumps `:env2-rx-count` (counted under `:env2-unauthenticated-v2-ignored`); unauthenticated
+     `:v1` never spoofs `:env2-would-reject-downgrade-count` (counted under
+     `:env2-unauthenticated-v1-ignored`).
+   - Resolves canonical peer roots & `:rotation-registry` aliases across `64-hex`/`88-hex`/`ech1`/`echp1`
+     both when delegating to `shadow-pin-obs-fn` and in pure fallback mode.
+   - Accepts optional `shadow-pin-obs-fn` (`(f env2-state obs) -> [next-state fx]`) to keep
+     `bitecho.shell.browser` free of transitive `bitecho.rpc.envelope-v2` requires (S5 §5.7)."
   ([node env env2-kind]
-   (record-browser-inbound-env2-event node env env2-kind nil))
+   (record-browser-inbound-env2-event node env env2-kind nil nil))
   ([node env env2-kind shadow-pin-obs-fn]
-   (case env2-kind
-     :v2
-     (let [n1 (bump-browser-env2-counter node :env2-rx-count)
-           pol (resolve-browser-env2-policy n1)
-           sender (when (map? env) (or (:from env) (:sender env) (:agent-pubkey env)))]
-       (if (and (fn? shadow-pin-obs-fn)
-                (true? (:envelope-v2-pin-persist? pol))
-                (string? sender)
-                (not (str/blank? sender)))
-         (let [ls (:light-state n1)
-               [e2' _] (shadow-pin-obs-fn
-                        (:env2-state ls)
-                        {:peer-id sender :wire-version :v2 :authenticated? true
-                         :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
-                         :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
-                         :transport-tag :browser})]
-           (assoc-in n1 [:light-state :env2-state] e2'))
-         n1))
+   (record-browser-inbound-env2-event node env env2-kind shadow-pin-obs-fn nil))
+  ([node env env2-kind shadow-pin-obs-fn opts]
+   (let [opts-m (if (map? opts) opts {})
+         authenticated? (true? (:authenticated? opts-m))
+         ls (:light-state node)
+         alias-reg (or (:alias-registry opts-m) (:rotation-registry ls))
+         pol (resolve-browser-env2-policy node)]
+     (case env2-kind
+       :v2
+       (if-not authenticated?
+         (bump-browser-env2-counter node :env2-unauthenticated-v2-ignored)
+         (let [n1 (bump-browser-env2-counter node :env2-rx-count)
+               sender (when (map? env) (or (:from env) (:sender env) (:agent-pubkey env)))]
+           (if (and (fn? shadow-pin-obs-fn)
+                    (true? (:envelope-v2-pin-persist? pol))
+                    (string? sender)
+                    (not (str/blank? sender)))
+             (let [[e2' _] (shadow-pin-obs-fn
+                            (:env2-state ls)
+                            {:peer-id sender :wire-version :v2 :authenticated? true
+                             :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
+                             :alias-registry alias-reg
+                             :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
+                             :transport-tag :browser})]
+               (assoc-in n1 [:light-state :env2-state] e2'))
+             n1)))
 
-     :rejected
-     (bump-browser-env2-counter node :env2-rejected-count)
+       :rejected
+       (bump-browser-env2-counter node :env2-rejected-count)
 
-     (let [ls (:light-state node)
-           e2 (:env2-state ls)
-           sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
-           norm (when (and (string? sender) (not (str/blank? sender)))
-                  (str/lower-case (str/trim sender)))
-           pinned? (boolean (and norm
-                                 (or (contains? (:tier-a-pins e2) norm)
-                                     (contains? (:tier-b-pins e2) norm))))
-           pol (resolve-browser-env2-policy node)]
-       (cond
-         (and pinned? (fn? shadow-pin-obs-fn) (true? (:envelope-v2-pin-persist? pol)))
-         (let [[e2' _] (shadow-pin-obs-fn
-                        e2
-                        {:peer-id norm :wire-version :v1 :authenticated? true
-                         :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
-                         :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
-                         :transport-tag :browser})]
-           (-> node
-               (bump-browser-env2-counter :env2-would-reject-downgrade-count)
-               (assoc-in [:light-state :env2-state] e2')))
-
-         pinned?
-         (bump-browser-env2-counter node :env2-would-reject-downgrade-count)
-
-         :else
-         (bump-browser-env2-counter node :env2-unpinned-v1-rx-count))))))
+       (if-not authenticated?
+         (bump-browser-env2-counter node :env2-unauthenticated-v1-ignored)
+         (let [e2 (:env2-state ls)
+               sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))]
+           (if (and (fn? shadow-pin-obs-fn)
+                    (true? (:envelope-v2-pin-persist? pol))
+                    (string? sender)
+                    (not (str/blank? sender)))
+             (let [[e2' fx] (shadow-pin-obs-fn
+                             e2
+                             {:peer-id sender :wire-version :v1 :authenticated? true
+                              :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
+                              :alias-registry alias-reg
+                              :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
+                              :transport-tag :browser})
+                   downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))]
+               (-> node
+                   (bump-browser-env2-counter (if downgrade?
+                                                :env2-would-reject-downgrade-count
+                                                :env2-unpinned-v1-rx-count))
+                   (assoc-in [:light-state :env2-state] e2')))
+             (bump-browser-env2-counter node (if (browser-sender-pinned? e2 sender alias-reg)
+                                               :env2-would-reject-downgrade-count
+                                               :env2-unpinned-v1-rx-count)))))))))
 
 (defn build-browser-env2-counters
   "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (aligned with 30B/31B)."
@@ -4522,13 +4553,23 @@
                :pointer/proof {:proof/type :self}
                :pointer/sig (or (get matched "sig") (:sig matched))}}))
 
+(defn storage-rpc-error->http-status
+  "Wave 42 D1a (`Lumen 715 L1`): Canonical fail-closed HTTP status mapper for Storage RPC errors:
+   preserves explicit `:status`, defaults `429` for `:rate-limited`, `401` for
+   `:storage-rpc-async-sign-failed`, and `402` otherwise."
+  [rpc-res]
+  (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+    (or (:status rpc-res)
+        (case eff-rpc-err
+          :rate-limited 429
+          :storage-rpc-async-sign-failed 401
+          402))))
+
 (defn format-backup-restore-payment-error
   "Builds canonical fail-closed wire payload for a `402`/rate-limit/async-sign-refused backup restore RPC."
   [rpc-res]
   (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
-        st-code (or (:status rpc-res)
-                    (when (= :storage-rpc-async-sign-failed eff-rpc-err) 401)
-                    402)]
+        st-code (storage-rpc-error->http-status rpc-res)]
     {:status st-code
      :error-name (when eff-rpc-err (name eff-rpc-err))
      :wire (cond-> {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}

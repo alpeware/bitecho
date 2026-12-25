@@ -125,6 +125,11 @@
      (js/Promise.resolve obj))))
 
 (defn- derefable-arg? [x] (and (some? x) (fn? (.-deref x))))
+(defn- atom-arg? [x] (or (satisfies? IAtom x) (derefable-arg? x)))
+(defn- deref-safe [a] (when a @a))
+(defn- active-na [a] (or a @active-node-atom))
+(defn- persist-na! [na] (persist-node-state! @na))
+(defn- node-privkey [n] (:private-key (:keypair n)))
 (defn- current-hostname [] (if (exists? js/window) js/window.location.hostname "bitecho.org"))
 (defn- js-opts->map [opts] (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true))))
 (defn- random-domain-secret [c]
@@ -144,8 +149,7 @@
 (defn- resolve-direct-node-atom
   "Returns `node-atom` when it is a derefable atom-like ref, else `@active-node-atom`."
   [node-atom]
-  (or (when (or (satisfies? IAtom node-atom)
-                (derefable-arg? node-atom))
+  (or (when (atom-arg? node-atom)
         node-atom)
       @active-node-atom))
 
@@ -272,7 +276,7 @@
    `:event-listener-errors` diagnostic, emits a `:diagnose` event (`:event-listener-error`),
    and continues delivering to all remaining subscribers (Rules 4 & 5)."
   [node-atom raw-event]
-  (let [state (if (and node-atom @node-atom) @node-atom {})
+  (let [state (if (deref-safe node-atom) @node-atom {})
         ev-with-meta (cond-> (if (map? raw-event) raw-event {})
                        (nil? (or (:timestamp-ms raw-event) (:timestampMs raw-event)))
                        (assoc :timestamp-ms (.now js/Date))
@@ -288,7 +292,7 @@
         (catch :default err
           (let [err-msg (str (or (when err (.-message err)) err "listener-error"))]
             (vswap! listener-errors conj err-msg)
-            (when (and node-atom @node-atom)
+            (when (deref-safe node-atom)
               (swap! node-atom
                      (fn [curr]
                        (-> curr
@@ -426,7 +430,7 @@
                            (assoc curr :light-state (:state p)))))
                 (when (seq (:effects @plan-atom))
                   (execute-browser-wire-keybox-effects! na (:effects @plan-atom)))))
-            (persist-node-state! @na))))
+            (persist-na! na))))
       (notify-ui-listeners!)
       recovered)))
 
@@ -1001,7 +1005,7 @@
             record-poll-failure!
             (fn [r-url err-msg]
               (swap! poll-atom update :active-relay-idx inc)
-              (when (and node-atom @node-atom)
+              (when (deref-safe node-atom)
                 (swap! node-atom
                        (fn [curr]
                          (-> curr
@@ -1489,7 +1493,7 @@
    after page refresh (`BROWSER-WEBCRYPTO-EPHEMERAL-GAP`). Returns a Promise resolving to a JS object."
   ([] (recover-from-webcrypto @active-node-atom))
   ([node-atom]
-   (-> (restore-webcrypto-key-provider-from-idb! (or node-atom @active-node-atom))
+   (-> (restore-webcrypto-key-provider-from-idb! (active-na node-atom))
        (.then (fn [res]
                 (clj->js (cond-> {"ok" (boolean (:ok? res))}
                            (:pubkey res) (assoc "pubkey" (:pubkey res))
@@ -1968,7 +1972,7 @@
   "BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Drives pure single-authority `browser/transition-p2p-liveness`
    on `node-atom` and executes resulting `:close-p2p-peer`, `:downgrade-to-mesh`, and `:diagnose` effects."
   [node-atom event]
-  (when (and node-atom @node-atom)
+  (when (deref-safe node-atom)
     (let [[next-st effs] (browser/transition-p2p-liveness (:p2p-liveness @node-atom) event)]
       (swap! node-atom assoc :p2p-liveness next-st)
       (doseq [eff effs]
@@ -2118,7 +2122,7 @@
 (defn- open-mesh-peer-ids
   "Returns the set of mesh peer IDs with an currently open WebRTC DataChannel."
   [node-atom]
-  (if (and node-atom @node-atom)
+  (if (deref-safe node-atom)
     (into #{}
           (keep (fn [[nid dc]]
                   (when (and dc (= "open" (.-readyState dc)))
@@ -2147,7 +2151,7 @@
           :data (:data env)
           :error (:error env)
           :rpc-res env}))
-      (when (and node-atom @node-atom)
+      (when (deref-safe node-atom)
         (inc-ls-diag! node-atom :stale-rpc-res)))))
 
 (defn- send-wire-rpc-bytes!
@@ -2165,7 +2169,7 @@
                     (fn []
                       (when (get-in @browser-runtime-atom [:pending-wire-rpcs :pending req-id])
                         (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
-                        (when (and node-atom @node-atom)
+                        (when (deref-safe node-atom)
                           (inc-ls-diag! node-atom :wire-rpc-timeout)
                           (let [redial-box (volatile! false)]
                             (swap! browser-runtime-atom
@@ -2396,19 +2400,27 @@
           nil)
         (let [env env-val
               env2-kind (:env2-kind decode-res)]
-          (swap! node-atom browser/record-browser-inbound-env2-event
-                 env env2-kind core-mesh/record-shadow-pin-observation)
           (cond
             (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
-            (resolve-wire-rpc! node-atom env)
+            (do
+              ;; Inbound `:rpc-res` wire replies are intentionally treated as unauthenticated for
+              ;; shadow-pin observation so unsigned replies never pin or spoof downgrade counters.
+              (swap! node-atom browser/record-browser-inbound-env2-event
+                     env env2-kind core-mesh/record-shadow-pin-observation
+                     {:authenticated? false})
+              (resolve-wire-rpc! node-atom env))
 
             (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
             (let [sender-pk (hub-common/normalize-pubkey-hex (:sender env))
                   sid (:session-id env)
                   sess (get-in @node-atom [:light-state :sessions sid])
                   expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
-                  p2p-phase (when sess (get-in sess [:p2p :phase]))]
-              (if (and (verify-p2p-link-bind env)
+                  p2p-phase (when sess (get-in sess [:p2p :phase]))
+                  verified? (boolean (verify-p2p-link-bind env))]
+              (swap! node-atom browser/record-browser-inbound-env2-event
+                     env env2-kind core-mesh/record-shadow-pin-observation
+                     {:authenticated? verified?})
+              (if (and verified?
                        (some? sess)
                        (= "open" (:state sess))
                        (= sender-pk expected-peer)
@@ -2423,7 +2435,7 @@
 
             :else
             (let [node @node-atom
-                  privkey (:private-key (:keypair node))
+                  privkey (node-privkey node)
                   st (:light-state node)
                   prev-offers (or (:pending-offers st) {})
                   prev-sessions (or (:sessions st) {})
@@ -2561,7 +2573,7 @@
   (when (and node-atom dc (= (.-readyState dc) "open"))
     (let [node @node-atom
           pubkey (get-in node [:light-state :pubkey])
-          privkey (:private-key (:keypair node))]
+          privkey (node-privkey node)]
       (when (and pubkey privkey)
         (let [nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))
               q-env (hub-sync/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
@@ -2588,7 +2600,7 @@
   "Wave 13A single-authority mesh teardown: bumps generation and closes BOTH DataChannels
    and RTCPeerConnections for every peer tracked in `[:mesh-conns :peers]` plus `:active-channels`."
   [na cause]
-  (when (and na @na)
+  (when (deref-safe na)
     (let [now-ms (.now js/Date)
           plan (browser/plan-mesh-disconnect-events (:mesh-conns @na) cause now-ms)]
       (doseq [{:keys [peer-id event]} plan]
@@ -2610,7 +2622,7 @@
   [na cause]
   (stop-browser-auto-sync! na)
   (clear-mesh-timers!)
-  (when (and na @na)
+  (when (deref-safe na)
     (let [now-ms (.now js/Date)]
       (clear-interval! (:relay-poll-timer @na))
       (when (:redial-state @na)
@@ -2887,7 +2899,7 @@
          (swap! browser-runtime-atom assoc :redial-timer
                 (js/setInterval
                  (fn []
-                   (when-let [st (and node-atom @node-atom)]
+                   (when-let [st (deref-safe node-atom)]
                      (when-not (:user-disconnected? st)
                        (let [now-ms (.now js/Date)
                              mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
@@ -2962,7 +2974,7 @@
          (doseq [ev evs]
            (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
              (emit-browser-event! na ui-ev)))))
-     (persist-node-state! @na)
+     (persist-na! na)
      (notify-ui-listeners!)
      {:ok? cmd-ok? :resp resp :out-envs out-envs})))
 
@@ -2971,17 +2983,15 @@
    Returns {:ok false :error 'not-connected'} if no channels are open and phase is not :open."
   ([callee] (open-channel @active-node-atom callee 10 500))
   ([arg1 arg2]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (open-channel arg1 arg2 10 500)
      (open-channel @active-node-atom arg1 arg2 500)))
   ([arg1 arg2 arg3]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (open-channel arg1 arg2 arg3 500)
      (open-channel @active-node-atom arg1 arg2 arg3)))
   ([node-atom callee price burn]
-   (let [na (or node-atom @active-node-atom)
+   (let [na (active-na node-atom)
          emit-err! (fn [code detail]
                      (let [err (errors/canonical-error code detail)]
                        (when na
@@ -2994,10 +3004,10 @@
              phase (get-in node [:conn :phase])]
          (if (and (empty? channels) (not= phase :open))
            (emit-err! :transport-disconnected {:phase (when phase (name phase))})
-           (if-not (:private-key (:keypair node))
+           (if-not (node-privkey node)
              (emit-err! :hardware-unlock-required {:action "open-channel"})
              (let [target-pub (resolve-peer-target node callee)
-                   privkey (:private-key (:keypair node))
+                   privkey (node-privkey node)
                    existing-sid (browser/find-reusable-open-session (get-in node [:light-state :sessions]) target-pub)]
                (if existing-sid
                  (clj->js {:ok true
@@ -3026,9 +3036,9 @@
   "Accepts a pending session offer by session-id over the live mesh DataChannel."
   ([session-id] (accept-channel-offer @active-node-atom session-id))
   ([node-atom session-id]
-   (let [na (or node-atom @active-node-atom)
+   (let [na (active-na node-atom)
          node @na
-         privkey (:private-key (:keypair node))]
+         privkey (node-privkey node)]
      (if-not privkey
        (simple-js-error "hardware-unlock-required")
        (let [cmd-res (hub-dispatch/handle-command (:light-state node)
@@ -3068,12 +3078,11 @@
   "Sends a cryptographically sealed message to a peer or explicit session-id over the live mesh DataChannel."
   ([peer-id text] (send-message @active-node-atom peer-id text nil))
   ([arg1 arg2 arg3]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (send-message arg1 arg2 arg3 nil)
      (send-message @active-node-atom arg1 arg2 arg3)))
   ([node-atom peer-id text explicit-session-id]
-   (let [na (or node-atom @active-node-atom)
+   (let [na (active-na node-atom)
          node @na
          sessions (or (get-in node [:light-state :sessions]) {})
          direct-sess (get sessions peer-id)
@@ -3092,7 +3101,7 @@
                                        pnames)
                                  (when (and (not direct-sess) (not explicit-session-id)) peer-id)
                                  actual-peer-pub)
-         privkey (:private-key (:keypair node))]
+         privkey (node-privkey node)]
      (if-not privkey
        (simple-js-error "hardware-unlock-required")
        (let [cmd-map (cond-> {"cmd" "send"
@@ -3124,7 +3133,7 @@
                                         :status :sent}))))))
          (doseq [env out-envs]
            (route-browser-envelope! na env))
-         (persist-node-state! @na)
+         (persist-na! na)
          (notify-ui-listeners!)
          (clj->js (cond-> {:ok cmd-ok?
                            :peer resolved-peer-label
@@ -3138,14 +3147,14 @@
   "Removes or closes a session by session-id from the browser light-node state."
   ([session-id] (close-session @active-node-atom session-id))
   ([node-atom session-id]
-   (let [na (or node-atom @active-node-atom)
+   (let [na (active-na node-atom)
          sid (str session-id)]
      (when na
        (swap! na (fn [curr]
                    (-> curr
                        (update-in [:light-state :sessions] dissoc sid)
                        (update :sessions dissoc sid))))
-       (persist-node-state! @na)
+       (persist-na! na)
        (notify-ui-listeners!))
      (clj->js {:ok true :closedSessionId sid}))))
 
@@ -3153,13 +3162,13 @@
   "Returns the vector of chat messages exchanged with peers."
   ([] (get-chat-history @active-node-atom))
   ([node-atom]
-   (clj->js (or (:chat-history @(or node-atom @active-node-atom)) []))))
+   (clj->js (or (:chat-history @(active-na node-atom)) []))))
 
 (defn get-sessions
   "Returns active and pending sessions map."
   ([] (get-sessions @active-node-atom))
   ([node-atom]
-   (let [node @(or node-atom @active-node-atom)
+   (let [node @(active-na node-atom)
          st (:light-state node)
          sessions (or (:sessions st) {})]
      (clj->js (into {} (map (fn [[k v]] [(str k) (redact-for-js v)]) sessions))))))
@@ -3202,13 +3211,13 @@
       (when-let [rem-fn (aget js/document "removeEventListener")]
         (try (.call rem-fn js/document "visibilitychange" vis-fn) (catch :default _ nil))))
     (swap! browser-runtime-atom assoc :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil})
-    (when (and node-atom @node-atom)
+    (when (deref-safe node-atom)
       (let [[st' _] (sync-core/step-auto-sync (:auto-sync @node-atom) {:type :stop})]
         (swap! node-atom assoc :auto-sync st')))))
 
 (defn- apply-browser-sync-state!
   [node-atom sync-st']
-  (when (and node-atom @node-atom)
+  (when (deref-safe node-atom)
     (swap! node-atom
            (fn [n]
              (let [ls (or (:light-state n) {})
@@ -3234,7 +3243,7 @@
    projecting stall-tracker fields via `apply-browser-sync-state!`), and executes effects."
   ([node-atom event] (step-browser-auto-sync! node-atom event false))
   ([node-atom event apply-sync-state?]
-   (when (and node-atom @node-atom)
+   (when (deref-safe node-atom)
      (let [[st' effs] (sync-core/step-auto-sync (:auto-sync @node-atom) event)]
        (if apply-sync-state?
          (apply-browser-sync-state! node-atom st')
@@ -3246,7 +3255,7 @@
   (doseq [eff effects]
     (case (:effect eff)
       :diagnose
-      (when (and node-atom @node-atom)
+      (when (deref-safe node-atom)
         (let [reason (or (:reason eff) :auto-sync-diagnostic)
               alias-reason (:alias-reason eff)]
           (swap! node-atom
@@ -3255,7 +3264,7 @@
                      alias-reason (update-in [:light-state :diagnostics alias-reason] (fnil inc 0)))))))
 
       :emit-event
-      (when (and node-atom @node-atom)
+      (when (deref-safe node-atom)
         (notify-ui-listeners!))
 
       :cancel-timer
@@ -3268,7 +3277,7 @@
         (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
         (let [new-timer (js/setInterval
                          (fn []
-                           (when (and node-atom @node-atom)
+                           (when (deref-safe node-atom)
                              (let [node @node-atom
                                    now-ms (.now js/Date)
                                    active? (boolean (or (seq (:active-channels node))
@@ -3285,7 +3294,7 @@
           (swap! browser-runtime-atom assoc-in [:auto-sync :timer] new-timer)))
 
       :fetch-quorum-sync
-      (when (and node-atom @node-atom)
+      (when (deref-safe node-atom)
         (let [gen (:generation eff)
               timeout-ms (or (:timeout-ms eff) sync-core/default-fetch-timeout-ms)
               node @node-atom
@@ -3347,7 +3356,7 @@
    driven by `bitecho.sync.core/step-auto-sync` (BIP-022 Stage B Row 5)."
   [node-atom]
   (stop-browser-auto-sync! node-atom)
-  (when (and node-atom @node-atom)
+  (when (deref-safe node-atom)
     (let [node @node-atom
           vis (current-doc-visibility)
           gen (inc (long (get-in node [:auto-sync :generation] 0)))
@@ -3369,7 +3378,7 @@
                       {:type :visibility-change :generation (get-in @node-atom [:auto-sync :generation] gen)
                        :now-ms (.now js/Date) :visibility (current-doc-visibility)})))
           online-fn (fn []
-                      (when (and node-atom @node-atom)
+                      (when (deref-safe node-atom)
                         (step-browser-auto-sync!
                          node-atom
                          {:type :online :generation (get-in @node-atom [:auto-sync :generation] gen)
@@ -3390,7 +3399,7 @@
   (doseq [eff effects]
     (case (:effect eff)
       :diagnose
-      (when (and node-atom @node-atom)
+      (when (deref-safe node-atom)
         (inc-ls-diag! node-atom (or (:reason eff) :tab-lock-diagnostic)))
 
       :broadcast-channel
@@ -3399,7 +3408,7 @@
           (try (.call post-fn ch (clj->js (:message eff))) (catch :default _ nil))))
 
       (:activate-leader :enter-secondary)
-      (when (and node-atom @node-atom)
+      (when (deref-safe node-atom)
         (step-browser-auto-sync!
          node-atom
          {:type :role-change
@@ -3426,7 +3435,7 @@
 (defn- transition-tab-lock!
   "Applies a `lock-core/transition-lock` event onto `node-atom` and executes effects."
   [node-atom event]
-  (when (and node-atom @node-atom)
+  (when (deref-safe node-atom)
     (let [[l-st' l-effs] (lock-core/transition-lock
                           (:instance-lock @node-atom)
                           (assoc event
@@ -3441,7 +3450,7 @@
    Uses unmangled `aget`/`aset`/`.call` + string-keyed `#js` options for Closure `:advanced` safety."
   [node-atom]
   (release-browser-tab-lock! node-atom)
-  (when (and node-atom @node-atom)
+  (when (deref-safe node-atom)
     (let [node @node-atom
           light-st (:light-state node)
           subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
@@ -3571,13 +3580,15 @@
   ([] (restore-from-indexed-db! @active-node-atom nil))
   ([node-atom] (restore-from-indexed-db! node-atom nil))
   ([node-atom cb]
-   (let [na (or node-atom @active-node-atom)]
+   (let [na (active-na node-atom)]
      (browser/load-persisted-state
       (fn [err loaded]
         (let [restored (if (and (nil? err) na (map? loaded))
                          (apply-restored-state! na loaded)
                          loaded)
-              needs-webcrypto? (and (nil? err) na (nil? (:key-provider @na)))]
+              idb (when (exists? js/globalThis) (gobj/get js/globalThis "indexedDB"))
+              needs-webcrypto? (and (nil? err) na (nil? (:key-provider @na))
+                                    (some? idb) (fn? (gobj/get idb "open")))]
           (if needs-webcrypto?
             (-> (restore-webcrypto-key-provider-from-idb! na)
                 (.then (fn [_] (when cb (cb err restored))))
@@ -3603,12 +3614,11 @@
    When called with 0 arguments or an options object (without node-atom), delegates to connect-mesh."
   ([] (connect-mesh nil))
   ([arg1]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (connect arg1 nil)
      (connect-mesh arg1)))
   ([node-atom opts]
-   (let [na (or node-atom @active-node-atom)
+   (let [na (active-na node-atom)
          opts-map (js-opts->map opts)
          target-url (or (:target-url opts-map) (:targetUrl opts-map) "rtc://default")
          [new-conn effects] (browser/transition-conn (:conn @na)
@@ -3632,18 +3642,15 @@
      (create-offer node-atom peer-id & [opts])
    Resolves peer-or-petname against (:petnames node), default-petnames, and (:supervised-agents @anchor-state-atom)."
   ([arg1]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (create-offer arg1 nil nil)
      (create-offer @active-node-atom arg1 nil)))
   ([arg1 arg2]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (create-offer arg1 arg2 nil)
      (create-offer @active-node-atom arg1 (if (map? arg2) arg2 {:burn arg2 :price arg2}))))
   ([arg1 arg2 arg3]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (let [node-atom arg1
            peer-id arg2
            opts arg3
@@ -3850,11 +3857,11 @@
 (defn- run-p2p-signal-cmd!
   "Shared implementation for `p2p-offer` and `p2p-answer` sealed ICE + mDNS signaling commands."
   [cmd node-atom session-id opts]
-  (let [na (or node-atom @active-node-atom)]
+  (let [na (active-na node-atom)]
     (if-not na
       (simple-js-error "no-active-node")
       (let [node @na
-            privkey (:private-key (:keypair node))
+            privkey (node-privkey node)
             opts-map (js-opts->map opts)
             candidates (or (:candidates opts-map) [])]
         (if-not privkey
@@ -3875,8 +3882,7 @@
   "Offers a direct P2P ICE + mDNS upgrade over an existing sealed session."
   ([session-id] (p2p-offer @active-node-atom session-id nil))
   ([arg1 arg2]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (p2p-offer arg1 arg2 nil)
      (p2p-offer @active-node-atom arg1 arg2)))
   ([node-atom session-id opts]
@@ -3886,8 +3892,7 @@
   "Answers a pending direct P2P ICE + mDNS offer over an existing sealed session."
   ([session-id] (p2p-answer @active-node-atom session-id nil))
   ([arg1 arg2]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (p2p-answer arg1 arg2 nil)
      (p2p-answer @active-node-atom arg1 arg2)))
   ([node-atom session-id opts]
@@ -3898,8 +3903,7 @@
   ([session-id connected?]
    (set-p2p-channel-state @active-node-atom session-id connected? nil))
   ([arg1 arg2 arg3]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (set-p2p-channel-state arg1 arg2 arg3 nil)
      (set-p2p-channel-state @active-node-atom arg1 arg2 arg3)))
   ([node-atom session-id connected? opts]
@@ -3907,7 +3911,7 @@
      (if-not na
        (simple-js-error "no-active-node")
        (let [node @na
-             privkey (:private-key (:keypair node))
+             privkey (node-privkey node)
              opts-map (js-opts->map opts)
              transport (:transport opts-map)
              err-val (or (:error opts-map) (:reason opts-map))
@@ -3955,16 +3959,15 @@
   "Broadcasts a zero-burn message across a mesh subnet (default node's subnet or `devnet.bitecho.org`)."
   ([text] (broadcast-message @active-node-atom text nil))
   ([arg1 arg2]
-   (if (or (satisfies? IAtom arg1)
-           (derefable-arg? arg1))
+   (if (atom-arg? arg1)
      (broadcast-message arg1 arg2 nil)
      (broadcast-message @active-node-atom arg1 arg2)))
   ([node-atom text subnet-id]
-   (let [na (or node-atom @active-node-atom)]
+   (let [na (active-na node-atom)]
      (if-not na
        (simple-js-error "no-active-node")
        (let [node @na
-             privkey (:private-key (:keypair node))
+             privkey (node-privkey node)
              eff-subnet (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
                             (:subnet-id node)
                             (get-in node [:light-state :subnet-id])
@@ -4185,7 +4188,7 @@
   [node-atom err-kw message]
   (let [reason (or err-kw :rotation-failed)
         reason-str (name reason)]
-    (when (and node-atom @node-atom)
+    (when (deref-safe node-atom)
       (inc-ls-diag! node-atom reason))
     #js {"ok" false
          "error" reason-str
@@ -4210,7 +4213,7 @@
                    (current-hostname))
          override-epoch (opt-get :epoch "epoch")
          prf-assertion-opt (opt-get :prf-assertion "prfAssertion")]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (js/Promise.resolve
         (record-rotation-failure! nil :node-not-initialized "Browser light node is not initialized yet."))
        (let [node @na
@@ -4265,7 +4268,7 @@
                                                                        :mldsa65-privkey-bytes (:private-key bundle)}))))
                                     ;; Persist sanitized public state ONLY (:principal-id + :sig-alg);
                                     ;; sanitize-state-for-persistence strips :live-mldsa65 & :keypair.
-                                    (persist-node-state! @na)
+                                    (persist-na! na)
                                     (notify-ui-listeners!)
                                     #js {"ok" true
                                          "principal_id" (:principal-id bundle)
@@ -4362,7 +4365,7 @@
 
 (defn- record-browser-poll-auth-v1-fallback!
   [na path]
-  (when (and na @na)
+  (when (deref-safe na)
     (swap! na update :light-state core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
   (emit-diagnose-event! na {:reason "poll-auth-v1-n1-fallback"
                             :path (str (or path ""))}))
@@ -4459,7 +4462,7 @@
     (fn [resolve _]
       (let [opts-map (opts-obj->clj opts)
             node-atom (or (:node-atom opts-map) (when (and opts (not (map? opts)) (not (object? opts))) opts) @active-node-atom)
-            pk (when (and node-atom @node-atom)
+            pk (when (deref-safe node-atom)
                  (or (get-in @node-atom [:light-state :pubkey])
                      (when-let [kp (:keypair @node-atom)]
                        (fressian/bytes->hex (:public-key kp)))))
@@ -4494,7 +4497,7 @@
                       {:ok false :transport transport-kw :error (:error q-res)}))
                   (if (seq signed-snaps)
                     (assoc resp :transport transport-kw)
-                    (if (and node-atom @node-atom)
+                    (if (deref-safe node-atom)
                       {:ok false :transport transport-kw :error "no-verified-relay-snapshots"}
                       (assoc resp :transport transport-kw))))))
             record-diag!
@@ -4572,7 +4575,7 @@
                              (js/Promise.reject (js/Error. (str "HTTP " (.-status res)))))))
                   (.then (fn [data]
                            (let [m (js->clj data :keywordize-keys true)]
-                             (when (and node-atom @node-atom)
+                             (when (deref-safe node-atom)
                                (swap! node-atom browser/record-browser-peer-env2-cap-from-statusz (or target-peer base-url) m))
                              (resolve (clj->js (browser/format-statusz-result m "http" diag))))))
                   (.catch (fn [err]
@@ -4592,7 +4595,7 @@
                 (.then (fn [wres]
                          (if (and (:ok wres) (map? (:data wres)))
                            (do
-                             (when (and node-atom @node-atom)
+                             (when (deref-safe node-atom)
                                (swap! node-atom browser/record-browser-peer-env2-cap-from-statusz (:peer-id decision) (:data wres)))
                              (resolve (clj->js (browser/format-statusz-result (:data wres) "wire" nil))))
                            (let [fb (browser/choose-statusz-transport
@@ -4612,8 +4615,8 @@
 (defn get-state
   "Returns current sanitized browser node state as a JavaScript object (Priority 4)."
   [& [node-atom]]
-  (let [na (or node-atom @active-node-atom)]
-    (if (and na @na)
+  (let [na (active-na node-atom)]
+    (if (deref-safe na)
       (clj->js (redact-for-js @na))
       nil)))
 
@@ -4622,8 +4625,8 @@
    timers, auto-sync, and relay polling WITHOUT clearing the unlocked identity or persisted
    light-state so the user can cleanly toggle Disconnect Node <-> Connect Node (Wave 13A)."
   [& [node-atom]]
-  (let [na (or node-atom @active-node-atom)
-        mark-disconnected! #(when (and na @na)
+  (let [na (active-na node-atom)
+        mark-disconnected! #(when (deref-safe na)
                               (swap! na (fn [curr]
                                           (-> (merge curr %)
                                               (assoc :user-disconnected? true :relay-fallback-active? false)
@@ -4640,10 +4643,10 @@
   "Stops active browser node, closing ALL WebRTC DataChannels and RTCPeerConnections (mesh + P2P),
    cancelling all timers, releasing tab lock, and clearing state (Wave 13A)."
   [& [node-atom]]
-  (let [na (or node-atom @active-node-atom)]
+  (let [na (active-na node-atom)]
     (teardown-all-mesh-and-p2p! na "stop-node")
     (release-browser-tab-lock! na)
-    (when (and na @na)
+    (when (deref-safe na)
       (reset! na nil)
       (when (= na @active-node-atom)
         (reset! active-node-atom nil))
@@ -4865,7 +4868,7 @@
    (fn [resolve _reject]
      (let [opts-clj (if (map? opts) opts (if opts (js->clj opts :keywordize-keys true) {}))
            node-atom (or (:node-atom opts-clj) @active-node-atom)]
-       (if-not (and node-atom @node-atom)
+       (if-not (deref-safe node-atom)
          (resolve #js {:ok false :error "node-not-initialized"})
          (let [priv (or (get-in @node-atom [:keypair :private-key])
                         (:privkey-bytes @anchor-state-atom))
@@ -4943,7 +4946,7 @@
 (defn- run-browser-governance-cmd!
   [cmd-map]
   (let [na @active-node-atom]
-    (if-not (and na @na)
+    (if-not (deref-safe na)
       (simple-js-error "no-active-node")
       (let [node @na
             privkey (active-privkey node)]
@@ -4958,7 +4961,7 @@
               (browser/execute-browser-cache-effects! (:cache-effects cmd-res) na))
             (doseq [env out-envs]
               (route-browser-envelope! na env))
-            (persist-node-state! @na)
+            (persist-na! na)
             (notify-ui-listeners!)
             (clj->js resp)))))))
 
@@ -5031,7 +5034,7 @@
    (get-bip-status-cmd bip-id nil))
   ([bip-id subnet-id]
    (let [na @active-node-atom]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (simple-js-error "no-active-node")
        (let [node @na
              privkey (get-in node [:keypair :private-key])
@@ -5109,7 +5112,7 @@
                                                           (-> curr
                                                               (update-in [:light-state :account :balance] (fn [b] (+ (long (or b 0)) amt)))
                                                               (update-in [:light-state :account :spendable] (fn [s] (+ (long (or s 0)) amt))))))
-                                              (persist-node-state! @na)
+                                              (persist-na! na)
                                               (notify-ui-listeners!))
                                             (resolve (clj->js c-map)))))))))))
               (.catch (fn [err]
@@ -5593,7 +5596,7 @@
 
           (contains? browser-cli/browser-unsupported-verbs norm-verb)
           (let [norm (browser-cli/normalize-cli-invocation norm-verb params-clj)]
-            (when (and node-atom @node-atom)
+            (when (deref-safe node-atom)
               (dispatch-mesh-peer-event!
                node-atom
                "cli"
@@ -5604,7 +5607,7 @@
                nil))
             (resolve (clj->js (:response norm))))
 
-          (not (and node-atom @node-atom))
+          (not (deref-safe node-atom))
           (resolve #js {:ok false :error "node-not-initialized" :verb norm-verb})
 
           (= norm-verb "status")
@@ -5678,8 +5681,8 @@
   "Returns a JS Promise resolving to the full validator mesh + P2P peer diagnostics object."
   ([] (get-peers-status @active-node-atom))
   ([node-atom]
-   (let [na (or node-atom @active-node-atom)]
-     (if-not (and na @na)
+   (let [na (active-na node-atom)]
+     (if-not (deref-safe na)
        (node-not-initialized-promise)
        (let [node @na
              summary (browser/summarize-mesh-diagnostics (:mesh-conns node))
@@ -5713,7 +5716,7 @@
   ([] (get-light-node-status @active-node-atom))
   ([node-atom]
    (let [na (resolve-direct-node-atom node-atom)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (js/Promise.resolve #js {"ok" false
                                 "apiVersion" browser-cli/api-version
                                 "error" "node-not-initialized"})
@@ -5736,7 +5739,7 @@
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise {"petnames" #js []})
        (let [entries (browser-cli/list-petname-entries @na)
              js-entries (clj->js (mapv (fn [e]
@@ -5754,7 +5757,7 @@
   ([pubkey meta-opts opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise)
        (let [meta-clj (if (string? meta-opts)
                         {:petname meta-opts}
@@ -5767,7 +5770,7 @@
              (js/Promise.resolve #js {"ok" false "error" (name (:error res))}))
            (let [entry (:entry res)]
              (reset! na (:state res))
-             (persist-node-state! @na)
+             (persist-na! na)
              (notify-ui-listeners!)
              (js/Promise.resolve #js {"ok" true
                                       "pubkey" (:pubkey entry)
@@ -5781,7 +5784,7 @@
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise {"sessions" #js []})
        (let [node @na
              sessions (or (get-in node [:light-state :sessions]) (:sessions node) {})
@@ -5801,7 +5804,7 @@
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise {"subnets" #js []})
        (let [node @na
              light-st (:light-state node)
@@ -5820,10 +5823,10 @@
   ([subnets opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise)
        (let [node @na
-             privkey (:private-key (:keypair node))
+             privkey (node-privkey node)
              raw-subs (if (and (some? subnets)
                                (not (string? subnets))
                                (not (coll? subnets))
@@ -5842,7 +5845,7 @@
              new-st (:state cmd-res)
              resp (:response cmd-res)]
          (swap! na assoc :light-state new-st)
-         (persist-node-state! @na)
+         (persist-na! na)
          (notify-ui-listeners!)
          (js/Promise.resolve #js {"ok" (boolean (get resp "ok" true))
                                   "subnets" (clj->js (vec (sort (hub-dispatch/effective-subscribed-subnets new-st))))}))))))
@@ -5877,7 +5880,7 @@
                             (fn [h] (conj (vec (or h [])) (make-history-entry curr cmd-ok? resp)))))))
     (doseq [diag-ev (:stdout-events committed)]
       (emit-diagnose-event! na diag-ev))
-    (persist-node-state! @na)
+    (persist-na! na)
     (notify-ui-listeners!)
     {:ok? cmd-ok?
      :resp resp
@@ -5903,7 +5906,7 @@
        (not (:ok? parsed))
        (send-error-promise "sessionId" nil (name (:error parsed)))
 
-       (not (and na @na))
+       (not (deref-safe na))
        (send-error-promise "sessionId" (:session-id parsed) "node-not-initialized")
 
        :else
@@ -5968,7 +5971,7 @@
    divergence instead of silently swapping a mismatched key. Never persists `:live-mldsa65`
    to IndexedDB/localStorage."
   [na]
-  (when (and na @na)
+  (when (deref-safe na)
     (let [node @na
           emit-diag! (fn [chk]
                        (when-let [d (:diagnose chk)]
@@ -6019,7 +6022,7 @@
        (not (:ok? parsed))
        (send-error-promise "subnetId" nil (name (:error parsed)))
 
-       (not (and na @na))
+       (not (deref-safe na))
        (send-error-promise "subnetId" (:subnet-id parsed) "node-not-initialized")
 
        :else
@@ -6048,7 +6051,7 @@
                  intent (:fanout-intent prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
-                 (swap! na assoc :light-state (:state prep-res)) (persist-node-state! @na) (notify-ui-listeners!)
+                 (swap! na assoc :light-state (:state prep-res)) (persist-na! na) (notify-ui-listeners!)
                  (send-error-promise "subnetId" sub-id (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
@@ -6109,7 +6112,7 @@
 
 (defn- resolve-browser-read-auth-context
   [na provider-override]
-  (let [snap (when (and na @na) @na)
+  (let [snap (when (deref-safe na) @na)
         id (:identity snap)
         kp-map (:keypair snap)
         provider (or provider-override
@@ -6232,7 +6235,7 @@
                                      (if (core-infra/should-fallback-http-auth-v1?
                                           {:kind :read :status 403 :body-str body-str})
                                        (do
-                                         (when (and na @na)
+                                         (when (deref-safe na)
                                            (swap! na update :light-state core-infra/bump-diagnostic-counter :http-auth-v1-n1-fallback))
                                          (emit-diagnose-event! na {:reason "http-auth-v1-n1-fallback"
                                                                    :kind "read"
@@ -6350,7 +6353,7 @@
                                                           :base-url u-base
                                                           :error nil})
                                                 (do
-                                                  (when (and na @na)
+                                                  (when (deref-safe na)
                                                     (swap! na
                                                            (fn [curr]
                                                              (-> curr
@@ -6495,7 +6498,7 @@
                         emit-reassembly-diag!
                         (fn [diag]
                           (let [reason-kw (or (:reason diag) :chunk-reassembly-failed)]
-                            (when (and na @na)
+                            (when (deref-safe na)
                               (swap! na
                                      (fn [curr]
                                        (-> curr
@@ -6979,7 +6982,7 @@
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise {"pendingOffers" #js []})
        (let [pending (or (get-in @na [:light-state :pending-offers]) {})
              entries (mapv (fn [[k v]]
@@ -6997,7 +7000,7 @@
          na (resolve-node-atom opts-clj)
          price (long (or (:price opts-clj) (get opts-clj "price") 10))
          deposit (long (or (:deposit opts-clj) (get opts-clj "deposit") 500))]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise)
        (js/Promise.resolve (open-channel na callee price deposit))))))
 
@@ -7013,7 +7016,7 @@
   ([offer opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise)
        (js/Promise.resolve (accept-offer na offer))))))
 
@@ -7049,7 +7052,7 @@
   ([opts]
    (let [opts-clj (js-params->clj-map opts)
          na (resolve-node-atom opts-clj)]
-     (if-not (and na @na)
+     (if-not (deref-safe na)
        (node-not-initialized-promise)
        (let [pk (or (:pubkey @na) (get-in @na [:light-state :pubkey]))]
          (-> (save-state-to-indexed-db na)
@@ -7108,7 +7111,7 @@
          pre-manifest (or (:manifest opts-clj) (get opts-clj "manifest"))
          envelope (or (:envelope opts-clj) (get opts-clj "envelope"))
          emit-diag! (fn [d]
-                      (when (and na @na)
+                      (when (deref-safe na)
                         (emit-browser-event! na (assoc d :type "diagnose" :timestamp-ms (.now js/Date)))))]
      (if-not (re-matches #"^[0-9a-f]{64}$" raw-cid)
        (do
@@ -7324,7 +7327,7 @@
    on fresh/upgraded YubiKey unlock without requiring manual `provisionKemKeys()`.
    Never persists private KEM keys to IndexedDB/localStorage."
   [na]
-  (when (and na @na)
+  (when (deref-safe na)
     (let [node @na
           existing-kem (get-in node [:light-state :kem-keys])
           provider (active-browser-key-provider node)
@@ -7366,7 +7369,7 @@
                                   (cond-> (assoc curr :kem-member-keys (:member-keys healed))
                                     (map? (:kem-keys healed))
                                     (assoc-in [:light-state :kem-keys] (:kem-keys healed)))))
-                      (persist-node-state! @na)
+                      (persist-na! na)
                       healed)
                     res))
                 res))))))))
@@ -7375,7 +7378,7 @@
   [verb default-rotate? opts-js]
   (let [opts (opts-obj->clj opts-js)
         na (or (:node-atom opts) (:nodeAtom opts) @active-node-atom)]
-    (if-not (and na @na)
+    (if-not (deref-safe na)
       (node-not-initialized-promise {"cmd" verb})
       (let [node @na
             provider (active-browser-key-provider node)
@@ -7414,7 +7417,7 @@
                      (-> curr
                          (assoc-in [:light-state :kem-keys] kem-pub)
                          (assoc :kem-member-keys (:member-keys res)))))
-            (persist-node-state! @na)
+            (persist-na! na)
             (notify-ui-listeners!)
             (js/Promise.resolve
              (clj->js {"ok" true
@@ -7656,9 +7659,7 @@
                                      :on-payment-err (fn [rpc-res]
                                                        (let [stage (or (:stage rpc-res) :storage-rpc)
                                                              eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
-                                                             status (or (:status rpc-res)
-                                                                        (when (= :storage-rpc-async-sign-failed eff-rpc-err) 401)
-                                                                        402)
+                                                             status (browser/storage-rpc-error->http-status rpc-res)
                                                              err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
                                                          (record-browser-backup-diag! na :backup-publish-failed
                                                                                       {:stage stage :status status :error (when eff-rpc-err (name eff-rpc-err))})

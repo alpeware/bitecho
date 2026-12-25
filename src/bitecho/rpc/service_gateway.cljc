@@ -1527,14 +1527,6 @@
 ;; 11. Phase 3 Dormant Enablement Wiring (Default-OFF CLI Flags & WAL Init)
 ;; =============================================================================
 
-(def service-gateway-cli-flags
-  "BIP-057 Phase 3 (`L1`–`L3`): Canonical operator CLI flags for opt-in native `:datalog-query`
-   service gateway enablement (strictly default-OFF)."
-  #{"--enable-datalog-service-gateway"
-    "--datalog-service-price-ech"
-    "--datalog-service-settlement-mode"
-    "--datalog-service-advertise"})
-
 (defn- parse-pos-ech-int-strict
   [raw flag-name]
   (let [s (str/trim (str raw))]

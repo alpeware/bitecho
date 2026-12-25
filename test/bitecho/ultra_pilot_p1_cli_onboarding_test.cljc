@@ -144,11 +144,11 @@
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 5 "text" "live-match"}]
                (+ base-ts 300))
           res (hub-ops/exec-wait st4 {"cmd" "wait"
-                                         "block" true
-                                         "after_ts" base-ts
-                                         "until_event" "broadcast-received"
-                                         "min_broadcast_seq" 5
-                                         "cursor" 1})
+                                      "block" true
+                                      "after_ts" base-ts
+                                      "until_event" "broadcast-received"
+                                      "min_broadcast_seq" 5
+                                      "cursor" 1})
           evs (get-in res [:response "events"])]
       (is (true? (get-in res [:response "ok"])))
       (is (= 1 (count evs)))
@@ -159,11 +159,11 @@
       ;; Live event was NOT dropped into after-ts-filter; only the old event was skipped by cursor (eid 1 <= cursor 1).
       ;; Verify live wait with cursor 0 drops old event into after-ts-filter and still matches Event 4.
       (let [res2 (hub-ops/exec-wait st4 {"cmd" "wait"
-                                            "block" true
-                                            "after_ts" base-ts
-                                            "until_event" "broadcast-received"
-                                            "min_broadcast_seq" 5
-                                            "cursor" 0})
+                                         "block" true
+                                         "after_ts" base-ts
+                                         "until_event" "broadcast-received"
+                                         "min_broadcast_seq" 5
+                                         "cursor" 0})
             sup (get-in res2 [:state :delivery-telemetry :received-but-not-emitted])]
         (is (= 1 (count (get-in res2 [:response "events"]))))
         (is (= "live-match" (get (first (get-in res2 [:response "events"])) "text")))
@@ -431,18 +431,23 @@
       (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" "not-a-num"})))))
 
   #?(:clj
-     (testing "Both JVM light_node.clj and Node node_main.cljs wire ln-shared/compute-ctl-wait-server-timeout-ms"
-       (let [clj-src (slurp "src/bitecho/shell/light_node.clj")
+     (testing "Both JVM light_node.clj and Node node_main.cljs wire ln-shared wait loops delegating to compute-ctl-wait-server-timeout-ms"
+       (let [shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
+             clj-src (slurp "src/bitecho/shell/light_node.clj")
              cljs-src (slurp "src/bitecho/node_main.cljs")]
-         (is (str/includes? clj-src "ln-shared/compute-ctl-wait-server-timeout-ms"))
-         (is (str/includes? cljs-src "ln-shared/compute-ctl-wait-server-timeout-ms"))))))
+         (is (str/includes? shared-src "(compute-ctl-wait-server-timeout-ms cmd-map)"))
+         (is (str/includes? clj-src "ln-shared/run-ctl-wait-sync!"))
+         (is (str/includes? cljs-src "ln-shared/run-ctl-wait-async!"))))))
 
 (deftest ctl-non-wait-explicit-timeout-test
-  (testing "Non-wait ctl verbs honor explicit timeout_ms/timeout-ms while preserving defaults"
+  (testing "Non-wait ctl verbs honor explicit timeout_ms/timeout-ms while preserving transfer floors and defaults"
     (is (= 10000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send"})))
-    (is (= 10000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"})))
+    (is (= 10000 (ln-shared/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout_ms" "not-a-num"})))
+    (is (= 60000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"})))
     (is (= 26000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" "timeout_ms" 25000})))
-    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"})))
+    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout-ms" "45000"})))
+    (is (= 60000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"})))
+    (is (= 121000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "120000"})))
     (is (= 6000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" :timeout_ms 5000})))
     (is (= 60000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put"})))
     (is (= 121000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put" "timeout_ms" 120000})))

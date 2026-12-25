@@ -51,7 +51,8 @@
                                                         :bounty/status status
                                                         :bounty/amount (long amt)
                                                         :bounty/creator (str/lower-case creator)
-                                                        :bounty/escrowed? (boolean esc?)})})
+                                                        :bounty/escrowed? (boolean esc?)
+                                                        :bounty/scope :subnet-only})})
                                         (let [[_ sub bid] op]
                                           {:ri (didx/retract-bounty ri sub bid)
                                            :ref (dissoc ref [sub bid])})))

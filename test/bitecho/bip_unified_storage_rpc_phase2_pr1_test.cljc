@@ -18,6 +18,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as rpc]
+            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -196,28 +197,36 @@
 ;; =============================================================================
 
 (deftest pointer-sender-authorization-multisig-test
-  (testing "single-authority pointers authorize exact authority match and reject spoofers"
-    (let [ptr {:pointer/authority "AABBCC"
-               :pointer/proof {:proof/type :self}}]
-      (is (true? (rpc/pointer-sender-authorized? ptr "aabbcc" {})))
-      (is (false? (rpc/pointer-sender-authorized? ptr "ddeeff" {})))
-      (is (false? (rpc/pointer-sender-authorized? ptr nil {})))
-      (is (false? (rpc/pointer-sender-authorized? ptr "   " {})))))
+  (let [auth-pk (apply str (repeat 64 "a"))
+        other-pk (apply str (repeat 64 "d"))
+        nexus-pk (apply str (repeat 64 "1"))
+        vector-pk (apply str (repeat 64 "2"))
+        axiom-pk (apply str (repeat 64 "3"))
+        attacker-pk (apply str (repeat 64 "9"))
+        ms-root-pk (apply str (repeat 64 "f"))]
+    (testing "single-authority pointers authorize exact canonical principal match and reject spoofers / non-principals"
+      (let [ptr {:pointer/authority (str/upper-case auth-pk)
+                 :pointer/proof {:proof/type :self}}]
+        (is (true? (rpc/pointer-sender-authorized? ptr auth-pk {})))
+        (is (false? (rpc/pointer-sender-authorized? ptr other-pk {})))
+        (is (false? (rpc/pointer-sender-authorized? ptr "aabbcc" {})))
+        (is (false? (rpc/pointer-sender-authorized? ptr nil {})))
+        (is (false? (rpc/pointer-sender-authorized? ptr "   " {})))))
 
-  (testing "multisig/quorum pointers authorize ACL quorum signers without allowing untrusted self-authorization"
-    (let [ms-ptr {:pointer/authority "w4-multisig-root"
-                  :pointer/proof {:proof/type :quorum
-                                  :signatures {"nexus-pk" "sig1"
-                                               "vector-pk" "sig2"
-                                               "attacker-pk" "forged"}}}
-          acl-signers #{"nexus-pk" "vector-pk" "axiom-pk"}]
-      ;; Authorized quorum member passes
-      (is (true? (rpc/pointer-sender-authorized? ms-ptr "nexus-pk" {:quorum-signers acl-signers})))
-      (is (true? (rpc/pointer-sender-authorized? ms-ptr "VECTOR-PK" {:quorum-signers acl-signers})))
-      ;; Attacker listed in untrusted proof map but NOT in ACL quorum-signers fails closed
-      (is (false? (rpc/pointer-sender-authorized? ms-ptr "attacker-pk" {:quorum-signers acl-signers})))
-      ;; Without ACL quorum-signers, non-authority sender fails closed
-      (is (false? (rpc/pointer-sender-authorized? ms-ptr "nexus-pk" {}))))))
+    (testing "multisig/quorum pointers authorize ACL quorum signers without allowing untrusted self-authorization"
+      (let [ms-ptr {:pointer/authority ms-root-pk
+                    :pointer/proof {:proof/type :quorum
+                                    :signatures {nexus-pk "sig1"
+                                                 vector-pk "sig2"
+                                                 attacker-pk "forged"}}}
+            acl-signers #{nexus-pk vector-pk axiom-pk}]
+        ;; Authorized quorum member passes (case-insensitive canonical principal match)
+        (is (true? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {:quorum-signers acl-signers})))
+        (is (true? (rpc/pointer-sender-authorized? ms-ptr (str/upper-case vector-pk) {:quorum-signers acl-signers})))
+        ;; Attacker listed in untrusted proof map but NOT in ACL quorum-signers fails closed
+        (is (false? (rpc/pointer-sender-authorized? ms-ptr attacker-pk {:quorum-signers acl-signers})))
+        ;; Without ACL quorum-signers, non-authority sender fails closed
+        (is (false? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {})))))))
 
 ;; =============================================================================
 ;; 5. Idempotent Storage RPC Metering + Shadow Mode (Axiom C)
