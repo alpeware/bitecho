@@ -21,6 +21,7 @@
             [bitecho.observability.core :as obs]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
@@ -829,17 +830,22 @@
   "Builds canonical runtime-summary telemetry map from sampled memory, event-loop lag, and snapshot metrics."
   [{:keys [rss-bytes heap-used-bytes heap-total-bytes heap-slope-bytes-per-min
            v8-heap-headroom-pct lag-samples rtm runtime]}]
-  {:rss-bytes rss-bytes
-   :heap-used-bytes heap-used-bytes
-   :heap-total-bytes heap-total-bytes
-   :heap-slope-bytes-per-min (Math/round (double (or heap-slope-bytes-per-min 0.0)))
-   :v8-heap-headroom-pct v8-heap-headroom-pct
-   :event-loop-lag-p99-ms (obs/p99-ms lag-samples)
-   :event-loop-lag-max-ms (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
-   :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
-   :snapshot-encode-cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
-   :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
-   :runtime (or runtime "nodejs")})
+  (let [cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
+        wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
+        ratio-eval (status-core/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
+    {:rss-bytes rss-bytes
+     :heap-used-bytes heap-used-bytes
+     :heap-total-bytes heap-total-bytes
+     :heap-slope-bytes-per-min (Math/round (double (or heap-slope-bytes-per-min 0.0)))
+     :v8-heap-headroom-pct v8-heap-headroom-pct
+     :event-loop-lag-p99-ms (obs/p99-ms lag-samples)
+     :event-loop-lag-max-ms (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
+     :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
+     :snapshot-encode-cpu-ms cpu-ms
+     :snapshot-encode-wall-ms wall-ms
+     :snapshot-encode-cpu-wall-ratio (:ratio ratio-eval)
+     :cpu-throttle-suspected? (boolean (:cpu-throttle-suspected? ratio-eval))
+     :runtime (or runtime "nodejs")}))
 
 (defn record-telemetry-stall-step
   "Pure `[next-ledger transition?]` step recording a stall sample and detecting stall active-state transitions."

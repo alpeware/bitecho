@@ -129,6 +129,7 @@
           :defense-state (defense/init-defense-state
                           {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})
           :peer-replication-queue (core-infra/init-peer-replication-queue)
+          :cold-blob-write-queue (core-infra/init-cold-blob-write-queue)
           :default-storage-metering (transport-rpc/init-storage-metering-state)
           :default-voucher-ledger (transport-rpc/init-voucher-ledger-state)})))
 
@@ -560,11 +561,63 @@
 ;; 3. Disk-Backed Blob CAS (`blobs/<2>/<cid>`) & Fressian Pointer Snapshot
 ;; =============================================================================
 
+(declare dispatch-cold-blob-write-effects!)
+
+(defn- run-cold-blob-write-io!
+  [{:keys [ncid dest mdest buf meta-str shell-atom]}]
+  (let [finished? (volatile! false)
+        complete-queue!
+        (fn [outcome]
+          (when-not @finished?
+            (vreset! finished? true)
+            (let [res-box (volatile! nil)]
+              (swap! runtime-metrics-atom update :cold-blob-write-queue
+                     (fn [q]
+                       (let [r (core-infra/complete-cold-blob-write q ncid)]
+                         (vreset! res-box r)
+                         (:queue r))))
+              (let [{:keys [effects completed-waiters]} @res-box]
+                (doseq [w completed-waiters]
+                  (when (fn? w) (w outcome)))
+                (dispatch-cold-blob-write-effects! effects)))))]
+    (-> (.access node-fsp dest)
+        (.catch (fn [_] (node-shell/atomic-write-file-async! dest buf nil)))
+        (.then (fn [_]
+                 (-> (.access node-fsp mdest)
+                     (.catch (fn [_] (node-shell/atomic-write-file-async! mdest meta-str nil))))))
+        (.then (fn [_]
+                 (complete-queue! {:ok? true :cid ncid :path dest})))
+        (.catch (fn [e]
+                  (let [msg (or (.-message e) (str e))]
+                    (apply-shell-event! shell-atom
+                                        {:type :diagnose
+                                         :reason :blob-fs-async-write-failed
+                                         :cid ncid
+                                         :detail msg})
+                    (complete-queue! {:ok? false :error :blob-fs-async-write-failed :detail msg})))))))
+
+(defn- dispatch-cold-blob-write-effects!
+  [effects]
+  (doseq [eff effects]
+    (case (:effect eff)
+      :write-cold-blob
+      (run-cold-blob-write-io! (:item eff))
+
+      :diagnose
+      (do
+        (when (= :cold-blob-write-queue-full (:reason eff))
+          (swap! runtime-metrics-atom update-in [:diagnostics :cold-blob-write-queue-full] (fnil inc 0)))
+        (log-diagnostic! eff))
+
+      nil)))
+
 (defn- write-disk-blob-async!
-  "Zero-Sync-IO async CAS blob persistence (`fs.promises`) returning a JS Promise
-   that resolves to `{:ok? true :cid ... :path ...}` or `{:ok? false :error ... :detail ...}`.
-   Emits Rule 5 `:diagnose` on failure. When `(:verified-cid? opts)` is true, skips
-   redundant SHA-256 recomputation on already-verified blobs (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE)."
+  "Zero-Sync-IO async CAS blob persistence (`fs.promises`) bounded by Wave 37
+   `cold-blob-write-queue` (`max-in-flight: 2`, `max-pending: 64`, CID dedup + waiter
+   coalescing, `0` new atoms). Concurrent waiters for an in-flight/pending CID resolve
+   ONLY when the actual disk write completes with its true outcome (Lumen 692 M1 / Vector 1891 M1).
+   When `(:verified-cid? opts)` is true (trusted in-process verified callers only), skips
+   redundant SHA-256 recomputation on already-verified blobs."
   ([state-dir blob shell-atom]
    (write-disk-blob-async! state-dir blob shell-atom nil))
   ([state-dir blob shell-atom opts]
@@ -584,26 +637,32 @@
                  mdest (node-shell/blob-meta-path state-dir ncid)
                  buf (u8->buf bs)
                  meta-str (pr-str {:media-type mt :size (.-length buf)})]
-             (-> (.access node-fsp dest)
-                 (.catch (fn [_] (node-shell/atomic-write-file-async! dest buf nil)))
-                 (.then (fn [_]
-                          (-> (.access node-fsp mdest)
-                              (.catch (fn [_] (node-shell/atomic-write-file-async! mdest meta-str nil))))))
-                 (.then (fn [_] {:ok? true :cid ncid :path dest}))
-                 (.catch (fn [e]
-                           (let [msg (or (.-message e) (str e))]
-                             (apply-shell-event! shell-atom
-                                                 {:type :diagnose
-                                                  :reason :blob-fs-async-write-failed
-                                                  :cid ncid
-                                                  :detail msg})
-                             {:ok? false :error :blob-fs-async-write-failed :detail msg})))))))))))
+             (js/Promise.
+              (fn [resolve _reject]
+                (let [item {:ncid ncid :dest dest :mdest mdest :buf buf :meta-str meta-str
+                            :shell-atom shell-atom :waiter resolve}
+                      res-box (volatile! nil)]
+                  (swap! runtime-metrics-atom update :cold-blob-write-queue
+                         (fn [q]
+                           (let [r (core-infra/enqueue-cold-blob-write q ncid item)]
+                             (vreset! res-box r)
+                             (:queue r))))
+                  (let [r @res-box]
+                    (dispatch-cold-blob-write-effects! (:effects r))
+                    (when-not (:accepted? r)
+                      (resolve {:ok? false
+                                :error :cold-blob-write-queue-full
+                                :detail "cold-blob-write-queue-full"})))))))))))))
 
 (defn- write-disk-blob!
-  "Fire-and-forget wrapper over `write-disk-blob-async!` for non-HTTP gossip ingestion paths."
-  [state-dir blob shell-atom]
-  (write-disk-blob-async! state-dir blob shell-atom)
-  {:ok? true :cid (core-infra/normalize-cid (:blob/cid blob))})
+  "Fire-and-forget wrapper over `write-disk-blob-async!` for trusted in-process gossip/subnet
+   ingestion paths (`:cold-blob-write-queue-full` is a counted best-effort disk-spill skip
+   leaving hot/in-memory state intact)."
+  ([state-dir blob shell-atom]
+   (write-disk-blob! state-dir blob shell-atom nil))
+  ([state-dir blob shell-atom opts]
+   (write-disk-blob-async! state-dir blob shell-atom opts)
+   {:ok? true :cid (core-infra/normalize-cid (:blob/cid blob))}))
 
 (def ^:private max-concurrent-mesh-chunk-reads 2)
 
@@ -1249,24 +1308,44 @@
 
 (defn- schedule-peer-replication-drain!
   [rt delay-ms]
-  (let [d (long (max 250 (min 30000 (or delay-ms 2000))))]
-    (js/setTimeout
-     (fn []
-       (let [eff-box (volatile! nil)]
-         (swap! runtime-metrics-atom update :peer-replication-queue
-                (fn [q]
-                  (let [r (core-infra/drain-peer-replication q (.now js/Date))]
-                    (vreset! eff-box (:effects r))
-                    (:queue r))))
-         (dispatch-peer-replication-effects! rt @eff-box)))
-     d)))
+  (let [d (long (max 250 (min 60000 (or delay-ms 2000))))
+        now-ms (.now js/Date)
+        target-at (+ now-ms d)
+        cur-at (:peer-repl-drain-at-ms @runtime-metrics-atom)
+        cur-timer (:peer-repl-drain-timer @runtime-metrics-atom)]
+    (when (or (nil? cur-timer) (nil? cur-at) (< target-at (long cur-at)))
+      (when cur-timer (js/clearTimeout cur-timer))
+      (let [t (js/setTimeout
+               (fn []
+                 (let [drain-now (.now js/Date)
+                       eff-box (volatile! nil)]
+                   (swap! runtime-metrics-atom
+                          (fn [m]
+                            (let [r (core-infra/drain-peer-replication (:peer-replication-queue m) drain-now)]
+                              (vreset! eff-box (:effects r))
+                              (-> m
+                                  (assoc :peer-replication-queue (:queue r))
+                                  (assoc :peer-repl-drain-timer nil)
+                                  (assoc :peer-repl-drain-at-ms nil)))))
+                   (dispatch-peer-replication-effects! rt @eff-box)
+                   (when-let [next-delay (core-infra/next-peer-replication-drain-delay-ms
+                                          (:peer-replication-queue @runtime-metrics-atom)
+                                          (.now js/Date))]
+                     (schedule-peer-replication-drain! rt next-delay))))
+               d)]
+        (swap! runtime-metrics-atom assoc
+               :peer-repl-drain-timer t
+               :peer-repl-drain-at-ms target-at)))))
 
 (defn- dispatch-peer-replication-effects!
   [rt effects]
   (doseq [eff effects]
     (case (:effect eff)
       :diagnose
-      (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose))
+      (do
+        (when (= :peer-artifact-replicate-perm-rejected (:reason eff))
+          (swap! runtime-metrics-atom update-in [:diagnostics :peer-artifact-replicate-perm-rejected] (fnil inc 0)))
+        (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose)))
 
       :dispatch-peer-replication
       (let [{:keys [peer req-id item]} eff
@@ -1284,9 +1363,10 @@
                          (vreset! eff-box (:effects r))
                          (:queue r))))
               (dispatch-peer-replication-effects! rt @eff-box)
-              (when (and (not (:ok? outcome))
-                         (seq (get-in @runtime-metrics-atom [:peer-replication-queue :peers peer :pending])))
-                (schedule-peer-replication-drain! rt (or (:retry-after-ms outcome) 2000)))))}))
+              (when-let [next-delay (core-infra/next-peer-replication-drain-delay-ms
+                                     (:peer-replication-queue @runtime-metrics-atom)
+                                     now-ms)]
+                (schedule-peer-replication-drain! rt next-delay))))}))
 
       nil)))
 
@@ -1335,10 +1415,10 @@
                  [(:state r) r])))
         skip-disk? (boolean (:skip-disk-write? event))
         written-cids (volatile! #{})]
-    (when (and (not skip-disk?) (= :put-blob (:type event)) (:blob event))
+    (when (and (:applied? res) (not skip-disk?) (= :put-blob (:type event)) (:blob event))
       (let [cid (core-infra/normalize-cid (:blob/cid (:blob event)))]
         (vswap! written-cids conj cid)
-        (write-disk-blob! (:state-dir rt) (:blob event) (:shell-atom rt))))
+        (write-disk-blob! (:state-dir rt) (:blob event) (:shell-atom rt) {:verified-cid? true})))
     (doseq [eff (:effects res)]
       (case (:effect eff)
         :diagnose
@@ -1349,7 +1429,7 @@
               cid (core-infra/normalize-cid (:blob/cid b))]
           (when (and (not skip-disk?) (not (contains? @written-cids cid)))
             (vswap! written-cids conj cid)
-            (write-disk-blob! (:state-dir rt) b (:shell-atom rt)))
+            (write-disk-blob! (:state-dir rt) b (:shell-atom rt) {:verified-cid? true}))
           (when-not (:from-peer? event)
             (replicate-artifact-to-peers! rt :blob (u8->buf (:blob/bytes b))
                                           {"Content-Type" (or (:blob/media-type b) "application/octet-stream")
@@ -1907,6 +1987,13 @@
                              :pointer_snapshot_shutdown_flushed (long (get-in rt-metrics [:diagnostics :pointer-snapshot-shutdown-flushed] 0))
                              :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
                              :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
+                             :snapshot_encode_cpu_wall_ratio (:snapshot-encode-cpu-wall-ratio rt-metrics)
+                             :cpu_throttle_suspected (boolean (:cpu-throttle-suspected? rt-metrics))
+                             :host_cpu_throttle_detected (long (get-in rt-metrics [:diagnostics :host-cpu-throttle-detected] 0))
+                             :peer_heartbeat_probe_backed_off (long (get-in rt-metrics [:diagnostics :peer-heartbeat-probe-backed-off] 0))
+                             :peer_artifact_replicate_perm_rejected (long (get-in rt-metrics [:diagnostics :peer-artifact-replicate-perm-rejected] 0))
+                             :artifact_http_shed_peer_replication_paced (long (get-in rt-metrics [:diagnostics :artifact-http-shed-peer-replication-paced] 0))
+                             :cold_blob_write_queue_full (long (get-in rt-metrics [:diagnostics :cold-blob-write-queue-full] 0))
                              :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
                              :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
                              :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))
@@ -2199,28 +2286,43 @@
          fd-util (double (or (:fd-utilization-pct opts)
                              (get-in m0 [:os-telemetry :fd_utilization_pct])
                              0.0))
-         p-box (volatile! nil)
-         _ (swap! runtime-metrics-atom update :defense-state
-                  (fn [dst]
-                    (let [prev-tier (or (:pressure-state dst) :nominal)
+         out-box (volatile! nil)
+         _ (swap! runtime-metrics-atom
+                  (fn [m]
+                    (let [dst (:defense-state m)
+                          prev-tier (or (:pressure-state dst) :nominal)
                           eff-lag (defense/effective-sustained-lag-ms prev-samples latest-lag prev-tier)
                           [dst' p-map p-effs] (defense/update-adaptive-pressure
                                                dst {:event-loop-lag-ms eff-lag
                                                     :fd-utilization-pct fd-util
-                                                    :now-ms now-ms})]
-                      (vreset! p-box [p-map p-effs])
-                      dst')))
-         [p-map p-effs] @p-box]
+                                                    :now-ms now-ms})
+                          [m1 gate] (core-infra/evaluate-and-acquire-peer-repl-pressure
+                                     (assoc m :defense-state dst')
+                                     {:pressure-state (:pressure-state p-map)
+                                      :backoff-ms (:backoff-ms p-map)
+                                      :method (keyword method)
+                                      :replicated? replicated?
+                                      :peer-auth-verified? (boolean (:peer-auth-verified? opts))
+                                      :public-read-tier? (boolean (:public-read-tier? opts))
+                                      :fd-utilization-pct fd-util
+                                      :now-ms now-ms})
+                          paced? (= :artifact-http-shed-peer-replication-paced (get-in gate [:diagnose :reason]))
+                          m2 (if paced?
+                               (update-in m1 [:diagnostics :artifact-http-shed-peer-replication-paced] (fnil inc 0))
+                               m1)]
+                      (vreset! out-box [gate p-effs])
+                      m2)))
+         [gate p-effs] @out-box]
      (doseq [eff p-effs]
        (log-diagnostic! eff))
-     (core-infra/evaluate-artifact-http-pressure
-      {:pressure-state (:pressure-state p-map)
-       :backoff-ms (:backoff-ms p-map)
-       :method (keyword method)
-       :replicated? replicated?
-       :peer-auth-verified? (boolean (:peer-auth-verified? opts))
-       :public-read-tier? (boolean (:public-read-tier? opts))
-       :fd-utilization-pct fd-util}))))
+     (if (:slot-acquired? gate)
+       (let [released? (volatile! false)
+             release-fn (fn []
+                          (when-not @released?
+                            (vreset! released? true)
+                            (swap! runtime-metrics-atom core-infra/release-peer-repl-slot)))]
+         (assoc gate :release-slot-fn release-fn))
+       gate))))
 
 (defn- read-node-config-blob-utf8
   "Reads a small (`<= 262144 B`) local config or BIP-017a chunk manifest blob by CID from
@@ -2359,30 +2461,44 @@
                                             :cid (:blob/cid blob)
                                             :now-ms now-ms
                                             :server-epoch (current-finalized-epoch rt)})
+                                 slot-release-box (volatile! nil)
+                                 release-peer-slot! (fn []
+                                                      (when-let [rf @slot-release-box]
+                                                        (rf)))
                                  gate-res (server-shared/plan-artifact-blob-post-gates
                                            {:method "POST" :path clean-path :metering-mode (:metering-mode meter-policy)
                                             :replicated? replicated? :defer-peer-pressure? defer-peer-pressure?
-                                            :pressure-fn #(check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? %})
+                                            :pressure-fn (fn [verified?]
+                                                           (let [g (check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? verified?})]
+                                                             (when-let [rf (:release-slot-fn g)]
+                                                               (vreset! slot-release-box rf)
+                                                               (.once res "finish" rf)
+                                                               (.once res "close" rf)
+                                                               (.once req "error" rf))
+                                                             g))
                                             :staged-missing? (nil? staged-atom)
                                             :quota-res quota-res :auth-res auth-res})]
                              (when (and (:shell-atom rt) (:admitted-pressure-diag gate-res))
                                (apply-shell-event! (:shell-atom rt) (:admitted-pressure-diag gate-res)))
                              (if-not (:ok? gate-res)
-                               (case (:kind gate-res)
-                                 (:enforcement :pressure) (send-artifact-gate-rejected! rt res (:kind gate-res) (:gate gate-res))
-                                 (do
-                                   (when (and (:shell-atom rt) (:diagnose gate-res))
-                                     (if (= :staged-missing (:kind gate-res))
-                                       (swap! (:shell-atom rt) core-infra/record-shell-diagnostic (:diagnose gate-res))
-                                       (apply-shell-event! (:shell-atom rt) (:diagnose gate-res))))
-                                   (doseq [[k v] (:headers gate-res)] (.setHeader res k v))
-                                   (send-json! res (:status gate-res) (:body gate-res))))
+                               (do
+                                 (release-peer-slot!)
+                                 (case (:kind gate-res)
+                                   (:enforcement :pressure) (send-artifact-gate-rejected! rt res (:kind gate-res) (:gate gate-res))
+                                   (do
+                                     (when (and (:shell-atom rt) (:diagnose gate-res))
+                                       (if (= :staged-missing (:kind gate-res))
+                                         (swap! (:shell-atom rt) core-infra/record-shell-diagnostic (:diagnose gate-res))
+                                         (apply-shell-event! (:shell-atom rt) (:diagnose gate-res))))
+                                     (doseq [[k v] (:headers gate-res)] (.setHeader res k v))
+                                     (send-json! res (:status gate-res) (:body gate-res)))))
                                (let [_ (when (and (:shell-atom rt) (:legacy-wallclock? gate-res) (:auth-diagnose gate-res))
                                          (apply-shell-event! (:shell-atom rt) (:auth-diagnose gate-res)))
                                      sender (:sender gate-res)
                                      adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob :blob blob :sender sender})]
                                  (if-not (:admitted? adm)
                                    (let [err-kw (or (:error adm) :not-in-allowlist)]
+                                     (release-peer-slot!)
                                      (when (:shell-atom rt)
                                        (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
                                               {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
@@ -2390,6 +2506,7 @@
                                                  {:ok false :error (name err-kw)}))
                                    (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt) {:verified-cid? true})
                                        (.then (fn [persist-res]
+                                                (release-peer-slot!)
                                                 (if-not (:ok? persist-res)
                                                   (send-json! res 503 {:ok false :error "blob-persist-failed"
                                                                        :detail (or (:detail persist-res) "disk-write-failed")})
@@ -2402,6 +2519,7 @@
                                                                     {:ok false :error (name err-kw)}))
                                                       (send-json! res 200 {:ok true :cid (:blob/cid blob) :size_bytes blob-len}))))))
                                        (.catch (fn [e]
+                                                 (release-peer-slot!)
                                                  (send-json! res 503 {:ok false :error "blob-persist-failed"
                                                                       :detail (or (.-message e) (str e))})))))))))))))))))))
 
@@ -4456,16 +4574,22 @@
                                 cpu-ms
                                 {:max-samples status-core/default-latency-ring-max
                                  :warn-ms warn-ms
-                                 :diag-reason :snapshot-encode-slow})]
+                                 :diag-reason :snapshot-encode-slow})
+         ratio-eval (status-core/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
      (swap! runtime-metrics-atom
             (fn [m]
               (cond-> (assoc m
                              :last-snapshot-encode-ms wall-ms
                              :snapshot-encode-cpu-ms cpu-ms
                              :snapshot-encode-wall-ms wall-ms
+                             :snapshot-encode-cpu-wall-ratio (:ratio ratio-eval)
+                             :cpu-throttle-suspected? (boolean (:cpu-throttle-suspected? ratio-eval))
                              :last-snapshot-bytes snap-bytes
                              :snapshot-encode-samples next-ring)
-                (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] (fnil inc 0))))))))
+                (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] (fnil inc 0))
+                (:cpu-throttle-suspected? ratio-eval) (update-in [:diagnostics :host-cpu-throttle-detected] (fnil inc 0)))))
+     (doseq [eff (:effects ratio-eval)]
+       (log-diagnostic! eff)))))
 
 (declare execute-validator-writer-effects!)
 
@@ -6567,37 +6691,86 @@
   [config rt]
   (when (get-in config [:cluster :enabled?] false)
     (let [peers (vec (eligible-http-peers config))
-          hb-ms (long (get-in config [:cluster :heartbeat-interval-ms] 5000))]
+          hb-ms (long (get-in config [:cluster :heartbeat-interval-ms] 5000))
+          base-hb-timeout (long (get-in config [:cluster :heartbeat-timeout-ms] (* 3 hb-ms)))]
       (when (seq peers)
         (js/setInterval
          (fn []
-           (let [now-ms (.now js/Date)]
-             (submit-subnet-event! rt {:type :leader-tick :now-ms now-ms})
+           (let [now-ms (.now js/Date)
+                 m @runtime-metrics-atom
+                 pressure-state (or (get-in m [:defense-state :pressure-state]) :nominal)
+                 hb-state (or (:peer-heartbeat-state m) {})
+                 max-backed-off (reduce (fn [acc [_ v]]
+                                          (max acc (long (or (:backed-off-interval-ms v) 0))))
+                                        0 hb-state)
+                 eff-hb-timeout (core-infra/effective-heartbeat-timeout-ms
+                                 {:pressure-state pressure-state
+                                  :base-interval-ms hb-ms
+                                  :base-timeout-ms base-hb-timeout
+                                  :max-backed-off-interval-ms max-backed-off})]
+             (submit-subnet-event! rt {:type :leader-tick
+                                       :now-ms now-ms
+                                       :effective-timeout-ms eff-hb-timeout})
              (doseq [peer peers]
-               (try
-                 (let [req (.request node-http
-                                     #js {:hostname (:ip peer)
-                                          :port (:port peer)
-                                          :path "/healthz"
-                                          :method "GET"
-                                          :timeout 1500
-                                          :agent peer-http-agent}
-                                     (fn [res]
-                                       (.resume res)
-                                       (when (= 200 (.-statusCode res))
-                                         (let [le (get @(:subnet-atom rt) :leader-election)]
-                                           (submit-subnet-event! rt {:type :leader-heartbeat
-                                                                     :from (:node-id peer)
-                                                                     :term (long (or (:term le) 1))
-                                                                     :leader-id (or (:leader-id le) (:node-id peer))
-                                                                     :now-ms (.now js/Date)
-                                                                     :from-peer? true})))))]
-                   (.on req "error" (fn [e]
-                                      (apply-shell-event! (:shell-atom rt)
-                                                          {:type :diagnose :reason :peer-heartbeat-probe-failed :peer (:node-id peer) :detail (.-message e)})))
-                   (.on req "timeout" (fn [] (.destroy req)))
-                   (.end req))
-                 (catch :default _ nil)))))
+               (let [pid (:node-id peer)
+                     p-rec (get hb-state pid)
+                     plan (core-infra/plan-peer-heartbeat-probe
+                           {:pressure-state pressure-state
+                            :consecutive-failures (long (or (:consecutive-failures p-rec) 0))
+                            :base-interval-ms hb-ms
+                            :last-probe-ms (:last-probe-ms p-rec)
+                            :now-ms now-ms})]
+                 (if-not (:probe? plan)
+                   (do
+                     (swap! runtime-metrics-atom
+                            (fn [rm]
+                              (-> rm
+                                  (update-in [:diagnostics :peer-heartbeat-probe-backed-off] (fnil inc 0))
+                                  (update :peer-heartbeat-state
+                                          core-infra/record-peer-heartbeat-backoff pid (:effective-interval-ms plan)))))
+                     (doseq [eff (:effects plan)]
+                       (apply-shell-event! (:shell-atom rt) (assoc eff :peer pid))))
+                   (do
+                     (swap! runtime-metrics-atom assoc-in [:peer-heartbeat-state pid :last-probe-ms] now-ms)
+                     (try
+                       (let [recorded? (volatile! false)
+                             record-outcome!
+                             (fn [ok?]
+                               (when-not @recorded?
+                                 (vreset! recorded? true)
+                                 (swap! runtime-metrics-atom update :peer-heartbeat-state
+                                        core-infra/record-peer-heartbeat-outcome pid ok? (.now js/Date))))
+                             req (.request node-http
+                                           #js {:hostname (:ip peer)
+                                                :port (:port peer)
+                                                :path "/healthz"
+                                                :method "GET"
+                                                :timeout 1500
+                                                :agent peer-http-agent}
+                                           (fn [res]
+                                             (.resume res)
+                                             (let [ok? (= 200 (.-statusCode res))]
+                                               (record-outcome! ok?)
+                                               (when ok?
+                                                 (let [le (get @(:subnet-atom rt) :leader-election)]
+                                                   (submit-subnet-event! rt {:type :leader-heartbeat
+                                                                             :from pid
+                                                                             :term (long (or (:term le) 1))
+                                                                             :leader-id (or (:leader-id le) pid)
+                                                                             :now-ms (.now js/Date)
+                                                                             :effective-timeout-ms eff-hb-timeout
+                                                                             :from-peer? true}))))))]
+                         (.on req "error" (fn [e]
+                                            (record-outcome! false)
+                                            (apply-shell-event! (:shell-atom rt)
+                                                                {:type :diagnose :reason :peer-heartbeat-probe-failed :peer pid :detail (.-message e)})))
+                         (.on req "timeout" (fn []
+                                              (record-outcome! false)
+                                              (.destroy req)))
+                         (.end req))
+                       (catch :default _
+                         (swap! runtime-metrics-atom update :peer-heartbeat-state
+                                core-infra/record-peer-heartbeat-outcome pid false (.now js/Date))))))))))
          hb-ms)))))
 
 (defn- full-node-pid-alive?

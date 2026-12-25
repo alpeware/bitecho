@@ -1688,6 +1688,9 @@
    :max-free-sockets 1
    :timeout-ms 15000})
 
+(def ^:private permanent-peer-repl-4xx-statuses
+  #{400 401 403 404 413 422})
+
 (defn init-peer-replication-queue
   "Initializes a pure single-authority bounded per-peer artifact replication queue (Rules 2, 4, 5)."
   ([] (init-peer-replication-queue nil))
@@ -1695,6 +1698,8 @@
    {:max-in-flight-per-peer (max 1 (long (or (:max-in-flight-per-peer opts) 1)))
     :max-queued-per-peer (max 1 (long (or (:max-queued-per-peer opts) 64)))
     :default-backoff-ms (max 250 (long (or (:default-backoff-ms opts) 2000)))
+    :perm-4xx-backoff-ms (max 1000 (long (or (:perm-4xx-backoff-ms opts) 30000)))
+    :max-backoff-ms (max 5000 (long (or (:max-backoff-ms opts) 60000)))
     :next-req-id 1
     :peers {}}))
 
@@ -1772,26 +1777,67 @@
 
 (defn complete-peer-replication
   "Completes an in-flight replication request `req-id` for `peer`, applying peer backoff
-   on 429/503/timeout/error and dispatching the next queued item when eligible."
+   on 429/503/timeout/error (exponential capped at `:max-backoff-ms`) or permanent-4xx
+   cooldown (`:perm-4xx-backoff-ms`, emitting Rule 5 `:peer-artifact-replicate-perm-rejected`),
+   and dispatching the next queued item when eligible."
   [q peer req-id {:keys [ok? status retry-after-ms error]} now-ms]
-  (let [ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0})
+  (let [ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0 :consecutive-errors 0})
         ps1 (update ps :in-flight dissoc req-id)
-        needs-backoff? (or (not ok?)
-                           (= status 429)
-                           (= status 503)
-                           (some? error))
-        backoff-ms (if needs-backoff?
-                     (max (long (:default-backoff-ms q))
-                          (long (or retry-after-ms 0)))
-                     0)
-        ps2 (if needs-backoff?
-              (assoc ps1 :backoff-until-ms (max (long (or (:backoff-until-ms ps1) 0))
-                                                (+ (long now-ms) backoff-ms)))
-              ps1)
+        perm-4xx? (and (not ok?) (contains? permanent-peer-repl-4xx-statuses status))
+        transient-fail? (and (not perm-4xx?)
+                             (or (not ok?)
+                                 (= status 429)
+                                 (= status 503)
+                                 (some? error)))
+        prev-errs (long (or (:consecutive-errors ps1) 0))
+        next-errs (if (or perm-4xx? transient-fail?) (inc prev-errs) 0)
+        default-b (long (or (:default-backoff-ms q) 2000))
+        perm-b (long (or (:perm-4xx-backoff-ms q) 30000))
+        max-b (long (or (:max-backoff-ms q) 60000))
+        backoff-ms (cond
+                     perm-4xx?
+                     (max perm-b (long (or retry-after-ms 0)))
+
+                     transient-fail?
+                     (let [shift (min 5 (max 0 (dec next-errs)))
+                           exp-b (min max-b (* default-b (bit-shift-left 1 shift)))]
+                       (max exp-b (long (or retry-after-ms 0))))
+
+                     :else 0)
+        ps2 (if (or perm-4xx? transient-fail?)
+              (-> ps1
+                  (assoc :consecutive-errors next-errs)
+                  (assoc :backoff-until-ms (max (long (or (:backoff-until-ms ps1) 0))
+                                                (+ (long now-ms) backoff-ms))))
+              (-> ps1
+                  (assoc :consecutive-errors 0)
+                  (assoc :backoff-until-ms 0)))
+        perm-effs (if perm-4xx?
+                    [{:effect :diagnose
+                      :type :diagnose
+                      :reason :peer-artifact-replicate-perm-rejected
+                      :peer peer
+                      :status status
+                      :backoff-ms backoff-ms}]
+                    [])
         q1 (assoc-in q [:peers peer] ps2)
         [q2 effs] (dispatch-peer-ready q1 peer now-ms)]
     {:queue q2
-     :effects effs}))
+     :effects (into perm-effs effs)}))
+
+(defn next-peer-replication-drain-delay-ms
+  "Wave 37 (Lumen #1 / Prism L2): Returns the earliest runnable drain delay (ms, min 250)
+   across all peers that have pending replication items, or `nil` if no peer has pending work.
+   Ensures a single peer in 30s permanent-4xx cooldown never starves healthy peers."
+  [q now-ms]
+  (let [now (long now-ms)
+        delays (keep (fn [[_peer ps]]
+                       (when (seq (:pending ps))
+                         (let [until-ms (long (or (:backoff-until-ms ps) 0))]
+                           (max 250 (- until-ms now)))))
+                     (:peers q))]
+    (when (seq delays)
+      (long (apply min delays)))))
 
 (defn drain-peer-replication
   "Advances time to `now-ms` and dispatches any queued replication items whose peer backoff has expired."
@@ -1801,6 +1847,175 @@
               {:queue q' :effects (into effects effs')}))
           {:queue q :effects []}
           (keys (:peers q))))
+
+(defn plan-peer-heartbeat-probe
+  "Wave 37 (Fix 2.1, Prism L1): Pure adaptive peer `/healthz` heartbeat probe planner.
+   - `:nominal` + `0` failures -> `base-interval-ms`.
+   - `:elevated` -> `(max 10000 (* 2 base))`.
+   - `:shedding` -> `(max 20000 (* 4 base))`.
+   - Consecutive failures `f > 0` -> exponential backoff capped at 30s (never shrinking below
+     pressure interval when `base > 7500`).
+   - Negative clock deltas (`now-ms < last-probe-ms`) fail open (`:probe? true`) so NTP steps
+     never stall heartbeats indefinitely."
+  [{:keys [pressure-state consecutive-failures base-interval-ms last-probe-ms now-ms]}]
+  (let [tier (or pressure-state :nominal)
+        base (max 1000 (long (or base-interval-ms 5000)))
+        fails (max 0 (long (or consecutive-failures 0)))
+        pressure-int (case tier
+                       :elevated (max 10000 (* 2 base))
+                       :shedding (max 20000 (* 4 base))
+                       base)
+        fail-int (if (pos? fails)
+                   (min 30000 (* base (bit-shift-left 1 (min 4 fails))))
+                   base)
+        eff-int (long (max pressure-int fail-int))
+        now (long (or now-ms 0))
+        probe? (or (nil? last-probe-ms)
+                   (< now (long last-probe-ms))
+                   (>= (- now (long last-probe-ms)) eff-int))]
+    {:probe? probe?
+     :effective-interval-ms eff-int
+     :effects (if probe?
+                []
+                [{:effect :diagnose
+                  :type :diagnose
+                  :reason :peer-heartbeat-probe-backed-off
+                  :pressure-state tier
+                  :consecutive-failures fails
+                  :effective-interval-ms eff-int}])}))
+
+(defn effective-heartbeat-timeout-ms
+  "Wave 37 (Vector 1891 H1 + 1892 H1-recovery): Computes the leader-election peer liveness timeout
+   aligned with adaptive pressure probe backoff AND any outstanding `:max-backed-off-interval-ms`
+   carried across a `:shedding -> :nominal` recovery tick until the post-recovery probe completes.
+   Guarantees healthy peers never falsely expire or bump `:term` on recovery while genuinely dead
+   peers still expire cleanly once their probe fails (clearing `:backed-off-interval-ms`)."
+  [{:keys [pressure-state base-interval-ms base-timeout-ms max-backed-off-interval-ms]}]
+  (let [tier (or pressure-state :nominal)
+        base (max 1000 (long (or base-interval-ms 5000)))
+        base-to (max 1000 (long (or base-timeout-ms (* 3 base))))
+        pressure-int (case tier
+                       :elevated (max 10000 (* 2 base))
+                       :shedding (max 20000 (* 4 base))
+                       0)
+        eff-int (long (max pressure-int (max 0 (long (or max-backed-off-interval-ms 0)))))]
+    (if (pos? eff-int)
+      (long (max base-to (+ (* 2 eff-int) base)))
+      base-to)))
+
+(defn record-peer-heartbeat-backoff
+  "Wave 37 (Vector 1892 H1-recovery): Records that `peer` skipped a probe due to pressure backoff
+   so `effective-heartbeat-timeout-ms` stays widened across a `:shedding -> :nominal` recovery tick
+   until an actual post-recovery probe completes."
+  [hb-state peer effective-interval-ms]
+  (let [st (or hb-state {})
+        prev (get st peer {:consecutive-failures 0 :last-probe-ms 0 :backed-off-interval-ms 0})
+        prev-b (long (or (:backed-off-interval-ms prev) 0))
+        eff-b (max 0 (long (or effective-interval-ms 0)))]
+    (assoc st peer (assoc prev :backed-off-interval-ms (max prev-b eff-b)))))
+
+(defn record-peer-heartbeat-outcome
+  "Wave 37 (Fix 2.1 + Vector 1892 H1-recovery): Pure state update for per-peer heartbeat probe
+   outcomes inside `runtime-metrics-atom` (`0` new atoms). Resets `:consecutive-failures` on
+   `ok? true` and always clears `:backed-off-interval-ms` to `0` once a probe completes."
+  [hb-state peer ok? now-ms]
+  (let [st (or hb-state {})
+        prev (get st peer {:consecutive-failures 0 :last-probe-ms 0 :backed-off-interval-ms 0})
+        next-fails (if ok? 0 (inc (long (or (:consecutive-failures prev) 0))))]
+    (assoc st peer {:consecutive-failures next-fails
+                    :last-probe-ms (long (or now-ms 0))
+                    :backed-off-interval-ms 0})))
+
+(defn init-cold-blob-write-queue
+  "Wave 37 (Fix 2.4, `axiom-213`): Initializes a pure bounded-concurrency async cold-blob
+   disk-write queue (`max-in-flight: 2`, `max-pending: 64`) with CID deduplication and
+   waiter coalescing (Lumen 692 M1 / Vector 1891 M1)."
+  ([] (init-cold-blob-write-queue nil))
+  ([opts]
+   {:max-in-flight (max 1 (long (or (:max-in-flight opts) 2)))
+    :max-pending (max 1 (long (or (:max-pending opts) 64)))
+    :in-flight {}
+    :pending []
+    :pending-cids #{}
+    :waiters {}}))
+
+(defn enqueue-cold-blob-write
+  "Wave 37 (Fix 2.4): Enqueues a cold-blob disk write under strict concurrency/pending bounds
+   with CID deduplication and waiter coalescing (`:waiter` on `item` is appended under `[:waiters cid]`
+   so concurrent HTTP `POST`s never resolve prematurely before disk persistence completes).
+   Overflow emits counted Rule 5 `:cold-blob-write-queue-full`."
+  [q cid item]
+  (let [q0 (or q (init-cold-blob-write-queue))
+        max-inf (:max-in-flight q0)
+        max-pend (:max-pending q0)
+        in-flight (:in-flight q0)
+        pending (:pending q0)
+        pending-cids (:pending-cids q0)
+        waiter (:waiter item)
+        add-waiter (fn [st]
+                     (if (some? waiter)
+                       (update-in st [:waiters cid] (fnil conj []) waiter)
+                       st))]
+    (cond
+      (or (contains? in-flight cid) (contains? pending-cids cid))
+      {:accepted? true
+       :deduped? true
+       :coalesced? (some? waiter)
+       :queue (add-waiter q0)
+       :effects []}
+
+      (and (< (count in-flight) max-inf) (empty? pending))
+      {:accepted? true
+       :started? true
+       :queue (-> q0
+                  (assoc-in [:in-flight cid] item)
+                  (add-waiter))
+       :effects [{:effect :write-cold-blob :cid cid :item item}]}
+
+      (< (count pending) max-pend)
+      {:accepted? true
+       :queued? true
+       :queue (-> q0
+                  (update :pending conj {:cid cid :item item})
+                  (update :pending-cids conj cid)
+                  (add-waiter))
+       :effects []}
+
+      :else
+      {:accepted? false
+       :dropped? true
+       :queue q0
+       :effects [{:effect :diagnose
+                  :type :diagnose
+                  :reason :cold-blob-write-queue-full
+                  :cid cid
+                  :in-flight (count in-flight)
+                  :pending (count pending)}]})))
+
+(defn complete-cold-blob-write
+  "Wave 37 (Fix 2.4, Vector L1 / Prism L3 / Lumen M1): Completes an in-flight cold-blob write
+   (must be called unconditionally on both success and `fs` error paths), returns all coalesced
+   `:completed-waiters` for `cid`, and dispatches the next queued write."
+  [q cid]
+  (let [q0 (or q (init-cold-blob-write-queue))
+        waiters (vec (get-in q0 [:waiters cid] []))
+        q1 (-> q0
+               (update :in-flight dissoc cid)
+               (update :waiters dissoc cid))
+        max-inf (:max-in-flight q1)]
+    (loop [cur-q q1
+           effs []]
+      (if (and (< (count (:in-flight cur-q)) max-inf)
+               (seq (:pending cur-q)))
+        (let [{next-cid :cid next-item :item} (first (:pending cur-q))
+              next-q (-> cur-q
+                         (assoc :pending (vec (rest (:pending cur-q))))
+                         (update :pending-cids disj next-cid)
+                         (assoc-in [:in-flight next-cid] next-item))]
+          (recur next-q (conj effs {:effect :write-cold-blob :cid next-cid :item next-item})))
+        {:queue cur-q
+         :completed-waiters waiters
+         :effects effs}))))
 
 (defn- sanitize-fd-utilization-pct
   "Pure fail-closed finite `[0.0, 100.0]` clamp for FD utilization percentage (Wave 16B, Axiom 2972 L1).
@@ -1819,22 +2034,34 @@
         (> d 100.0) 100.0
         :else d))))
 
+(def ^:const default-peer-repl-shed-max-in-flight
+  "Wave 37 (`axiom-212`): Default max concurrent peer-replication POSTs admitted under `:shedding`."
+  1)
+
+(def ^:const default-peer-repl-shed-min-interval-ms
+  "Wave 37 (`axiom-212`): Default minimum interval (ms) between peer-replication POSTs admitted under `:shedding`."
+  500)
+
 (defn evaluate-artifact-http-pressure
-  "Pure adaptive pressure gate for `POST`/`GET /artifact/v1/blob` (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE + Wave 15B):
+  "Pure adaptive pressure gate for `POST`/`GET /artifact/v1/blob` (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE + Wave 15B + Wave 37 `axiom-212`):
    - `:nominal` -> admitted.
    - `:elevated` -> unverified/client `POST` returns `429` + `Retry-After`; authenticated peer
      replication (`replicated?` AND `peer-auth-verified?`) and reads proceed.
    - `:shedding` ->
      - Under severe FD exhaustion (`fd-utilization-pct >= 95.0` or non-finite/malformed): all requests fail closed (`503`).
      - Otherwise:
-       - Authenticated peer replication (`POST` with `replicated?` AND `peer-auth-verified?`)
-         is admitted with counted `:artifact-http-shed-peer-replication-admitted` diagnostic
-         (fail-closed: spoofed `replicated? true` without `peer-auth-verified? true` returns `503`).
+       - Authenticated peer replication (`POST` with `replicated?` AND `peer-auth-verified?`):
+         - When pacing counters are supplied and either `peer-repl-in-flight >= max` OR
+           `0 <= (now-ms - peer-repl-last-admitted-ms) < min-interval-ms`: returns `503` + `Retry-After`
+           with counted `:artifact-http-shed-peer-replication-paced` diagnostic (Wave 37 `axiom-212`).
+         - Otherwise admitted with counted `:artifact-http-shed-peer-replication-admitted` diagnostic
+           (fail-closed: spoofed `replicated? true` without `peer-auth-verified? true` returns `503`).
        - Already-ACL-admitted public read-only `GET` (`public-read-tier? true`) is admitted
          with counted `:artifact-http-shed-read-tier-admitted` diagnostic (rate-bounded by
          per-source ingress defense; never widens ACL or read isolation).
        - All other writes/reads return `503` + `Retry-After` (`:artifact-http-shed-pressure`)."
-  [{:keys [pressure-state backoff-ms method replicated? peer-auth-verified? public-read-tier? fd-utilization-pct]}]
+  [{:keys [pressure-state backoff-ms method replicated? peer-auth-verified? public-read-tier? fd-utilization-pct
+           peer-repl-in-flight peer-repl-shed-max-in-flight peer-repl-last-admitted-ms now-ms peer-repl-shed-min-interval-ms]}]
   (let [tier (or pressure-state :nominal)
         b-ms (max 1000 (long (or backoff-ms 1000)))
         retry-sec (long (max 1 (quot (+ b-ms 999) 1000)))
@@ -1844,10 +2071,32 @@
                                  (true? replicated?)
                                  (true? peer-auth-verified?))
         public-read-get? (and (= method :GET)
-                              (true? public-read-tier?))]
+                              (true? public-read-tier?))
+        max-inf (max 1 (long (or peer-repl-shed-max-in-flight default-peer-repl-shed-max-in-flight)))
+        min-int (max 0 (long (or peer-repl-shed-min-interval-ms default-peer-repl-shed-min-interval-ms)))
+        in-flight-paced? (and (some? peer-repl-in-flight)
+                              (>= (long peer-repl-in-flight) max-inf))
+        interval-paced? (and (some? peer-repl-last-admitted-ms)
+                             (some? now-ms)
+                             (pos? min-int)
+                             (>= (long now-ms) (long peer-repl-last-admitted-ms))
+                             (< (- (long now-ms) (long peer-repl-last-admitted-ms)) min-int))]
     (cond
       (= tier :shedding)
       (cond
+        (and (not severe-fd?) verified-peer-post? (or in-flight-paced? interval-paced?))
+        {:admitted? false
+         :status 503
+         :error "peer-replication-paced"
+         :retry-after-ms b-ms
+         :retry-after-sec retry-sec
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :artifact-http-shed-peer-replication-paced
+                    :pressure-state tier
+                    :method method
+                    :in-flight (long (or peer-repl-in-flight 0))}}
+
         (and (not severe-fd?) verified-peer-post?)
         {:admitted? true
          :tier-exempt :authenticated-peer-replication
@@ -1892,6 +2141,39 @@
 
       :else
       {:admitted? true})))
+
+(defn evaluate-and-acquire-peer-repl-pressure
+  "Wave 37 (Prism M1 / Lumen #2 / Vector L2): Pure atomic `[next-metrics gate-res]` step
+   suitable for `swap!` on `runtime-metrics-atom`. Evaluates `evaluate-artifact-http-pressure`
+   using live `:peer-repl-in-flight` and `:peer-repl-last-admitted-ms`, and atomically acquires
+   a peer-replication slot when admitted for a verified peer `POST` (marking `:slot-acquired? true`)."
+  [metrics-state params]
+  (let [ms (or metrics-state {})
+        verified-peer-post? (and (= (:method params) :POST)
+                                 (true? (:replicated? params))
+                                 (true? (:peer-auth-verified? params)))
+        cur-inf (max 0 (long (or (:peer-repl-in-flight ms) 0)))
+        last-ms (:peer-repl-last-admitted-ms ms)
+        gate (evaluate-artifact-http-pressure
+              (cond-> params
+                verified-peer-post?
+                (assoc :peer-repl-in-flight cur-inf
+                       :peer-repl-last-admitted-ms last-ms)))
+        acquire? (and (:admitted? gate) verified-peer-post?)
+        next-ms (if acquire?
+                  (-> ms
+                      (assoc :peer-repl-in-flight (inc cur-inf))
+                      (assoc :peer-repl-last-admitted-ms (long (or (:now-ms params) 0))))
+                  ms)]
+    [next-ms (assoc gate :slot-acquired? acquire?)]))
+
+(defn release-peer-repl-slot
+  "Wave 37 (Prism M1 / Vector L2): Clamps `:peer-repl-in-flight` decrement at 0 so duplicate
+   or out-of-order release calls can never drive the counter negative."
+  [metrics-state]
+  (let [ms (or metrics-state {})
+        cur (max 0 (long (or (:peer-repl-in-flight ms) 0)))]
+    (assoc ms :peer-repl-in-flight (max 0 (dec cur)))))
 
 (def ^:const http-blob-auth-max-skew-ms
   "Maximum allowed clock skew (5 minutes) for legacy v1 signed HTTP `POST /artifact/v1/blob` requests."

@@ -190,17 +190,23 @@
      :term (if leader 1 0)}))
 
 (defn compute-healthy-nodes
-  "Returns reachable nodes (local `:node-id` + peers seen within `:heartbeat-timeout-ms`)."
-  [le-state now-ms]
-  (let [node-id (:node-id le-state)
-        hb-timeout (long (:heartbeat-timeout-ms le-state 6000))
-        healthy-peers (keep (fn [[pid info]]
-                              (let [seen (:last-seen-ms info)]
-                                (when (and seen (< (- (long now-ms) (long seen)) hb-timeout))
-                                  pid)))
-                            (:peers le-state))]
-    (cond-> (set healthy-peers)
-      node-id (conj node-id))))
+  "Returns reachable nodes (local `:node-id` + peers seen within effective heartbeat timeout).
+   When optional `effective-timeout-ms` is positive, widens timeout to `(max base-timeout effective-timeout-ms)`
+   so adaptive pressure probe backoff (`Wave 37`) never falsely expires healthy peers."
+  ([le-state now-ms] (compute-healthy-nodes le-state now-ms nil))
+  ([le-state now-ms effective-timeout-ms]
+   (let [node-id (:node-id le-state)
+         base-timeout (long (:heartbeat-timeout-ms le-state 6000))
+         hb-timeout (if (and (number? effective-timeout-ms) (pos? (long effective-timeout-ms)))
+                      (max base-timeout (long effective-timeout-ms))
+                      base-timeout)
+         healthy-peers (keep (fn [[pid info]]
+                               (let [seen (:last-seen-ms info)]
+                                 (when (and seen (< (- (long now-ms) (long seen)) hb-timeout))
+                                   pid)))
+                             (:peers le-state))]
+     (cond-> (set healthy-peers)
+       node-id (conj node-id)))))
 
 (defn elect-leader
   "Determines leader from `healthy-nodes` and `total-configured-nodes`.
@@ -247,7 +253,7 @@
                           (assoc-in [:peers pid :last-seen-ms] nil))))
 
               le-state)
-        healthy (compute-healthy-nodes st1 t)
+        healthy (compute-healthy-nodes st1 t (:effective-timeout-ms event))
         prev-leader (:leader-id st1)
         all-nodes-set (set (:all-nodes st1))
         adopt-higher? (and (= etype :heartbeat)
@@ -833,7 +839,9 @@
       (:leader-tick :leader-heartbeat :peer-connected :peer-disconnected)
       (if-let [le (:leader-election instance)]
         (let [le-ev (case etype
-                      :leader-tick {:type :tick}
+                      :leader-tick (cond-> {:type :tick}
+                                     (:effective-timeout-ms event)
+                                     (assoc :effective-timeout-ms (:effective-timeout-ms event)))
                       :leader-heartbeat (assoc event :type :heartbeat :from (or (normalize-hex (:from event)) (:from event)))
                       event)
               le-res (step-leader-election le le-ev now-ms)]

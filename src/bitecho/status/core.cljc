@@ -1442,16 +1442,69 @@
         :dc-total-ab-bytes (max 0 (long dc-b))
         :age-ms (- now measured-ms)}))))
 
+(def default-cpu-wall-ratio-opts
+  "Wave 37 (`axiom-217/218`): calibrated e2-micro CPU/wall throttle thresholds
+   (observed healthy ~0.21-0.24 vs hypervisor-throttled 0.050-0.072)."
+  {:min-ratio-wall-ms 20
+   :min-throttle-wall-ms 200
+   :throttle-threshold 0.12})
+
+(defn- finite-number?
+  [v]
+  (and (number? v)
+       (let [d (double v)]
+         #?(:clj (Double/isFinite d)
+            :cljs (js/Number.isFinite d)))))
+
+(defn evaluate-cpu-wall-ratio
+  "Pure Wave 37 (`axiom-217/218`) snapshot-encode CPU/wall ratio evaluator.
+   Returns `{:ratio double-or-nil :cpu-throttle-suspected? bool :effects [...]}`.
+   Guards zero/negative/non-finite inputs cleanly (`:ratio nil`, never throws or emits NaN)."
+  ([cpu-ms wall-ms]
+   (evaluate-cpu-wall-ratio cpu-ms wall-ms nil))
+  ([cpu-ms wall-ms opts]
+   (let [min-ratio-wall (double (or (:min-ratio-wall-ms opts) (:min-ratio-wall-ms default-cpu-wall-ratio-opts)))
+         min-throttle-wall (double (or (:min-throttle-wall-ms opts) (:min-throttle-wall-ms default-cpu-wall-ratio-opts)))
+         thresh (double (or (:throttle-threshold opts) (:throttle-threshold default-cpu-wall-ratio-opts)))]
+     (if-not (and (finite-number? cpu-ms)
+                  (finite-number? wall-ms)
+                  (>= (double cpu-ms) 0.0)
+                  (>= (double wall-ms) min-ratio-wall)
+                  (pos? (double wall-ms)))
+       {:ratio nil
+        :cpu-throttle-suspected? false
+        :effects []}
+       (let [c (double cpu-ms)
+             w (double wall-ms)
+             raw (max 0.0 (min 1.0 (/ c w)))
+             ratio (/ (double (Math/round (* 1000.0 raw))) 1000.0)
+             suspected? (and (>= w min-throttle-wall) (< ratio thresh))]
+         {:ratio ratio
+          :cpu-throttle-suspected? suspected?
+          :effects (if suspected?
+                     [{:effect :diagnose
+                       :type :diagnose
+                       :reason :host-cpu-throttle-detected
+                       :cpu-ms (long c)
+                       :wall-ms (long w)
+                       :ratio ratio
+                       :threshold thresh}]
+                     [])})))))
+
 (defn init-full-node-runtime-metrics
   "BIP-048 Wave 2.5 Patch 5 + §5.2 Slice A1-1 (Pure Sans-IO, Rule 4):
    Initializes the single-authority full-node root state map (metrics, status cache/rate-limiter,
    shutdown flag, scratch-buffer guard, off-heap attribution anchor, obs-router, defense-state,
    peer replication queue, passthrough registry, subnet policies, and persistence caches)."
   [{:keys [status-rate-limiter scratch-guard obs-router defense-state
-           peer-replication-queue default-storage-metering default-voucher-ledger]}]
+           peer-replication-queue cold-blob-write-queue default-storage-metering default-voucher-ledger]}]
   {:loop-lag-samples []
    :snapshot-encode-samples []
    :last-snapshot-encode-ms 0
+   :snapshot-encode-cpu-ms 0
+   :snapshot-encode-wall-ms 0
+   :snapshot-encode-cpu-wall-ratio nil
+   :cpu-throttle-suspected? false
    :last-snapshot-bytes 0
    :last-gc-pause-ms 0
    :http-5xx-count 0
@@ -1466,7 +1519,12 @@
                  :snapshot-orphan-tmp-cleaned 0
                  :agent-conn-idle-reaped 0
                  :ab-dedup-cache-hits 0
-                 :ab-dedup-cache-misses 0}
+                 :ab-dedup-cache-misses 0
+                 :host-cpu-throttle-detected 0
+                 :peer-heartbeat-probe-backed-off 0
+                 :peer-artifact-replicate-perm-rejected 0
+                 :artifact-http-shed-peer-replication-paced 0
+                 :cold-blob-write-queue-full 0}
    :ab-dedup-cache {:st-ab-bytes nil
                     :dc-total-ab-bytes nil
                     :measured-at-ms 0
@@ -1485,6 +1543,12 @@
    :obs-router obs-router
    :defense-state defense-state
    :peer-replication-queue peer-replication-queue
+   :peer-repl-drain-timer nil
+   :peer-repl-drain-at-ms nil
+   :peer-heartbeat-state {}
+   :peer-repl-in-flight 0
+   :peer-repl-last-admitted-ms 0
+   :cold-blob-write-queue cold-blob-write-queue
    :active-subnet-policies {}
    :default-storage-metering default-storage-metering
    :default-voucher-ledger default-voucher-ledger
