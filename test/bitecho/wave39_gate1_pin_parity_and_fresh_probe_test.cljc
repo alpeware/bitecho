@@ -264,9 +264,9 @@
                      pub-n1 (:private kp-n1))
           v1-n1-bytes (fressian/encode-wire v1-n1-env)
           auth-n1 (relay/extract-authenticated-relay-send-source v1-n1-bytes "198.51.100.10" {})
-          ;; 2. Simulate pinned v2 peer via :rx-v2, then signed v1 downgrade over HTTP /relay/v1/send
+          ;; 2. Simulate pinned v2 peer via :rx-v2, then signed unicast v1 downgrade over HTTP /relay/v1/send
           v1-circle-env (core-mesh/wrap-agent-event
-                         {:type :receive-gossip :subnet-id "bitecho.org/welcome-01" :text "downgrade" :seq 2}
+                         {:type :receive-offer-header :session-id "s-downgrade" :seq 2}
                          pub-circle (:private kp-circle))
           v1-circle-bytes (fressian/encode-wire v1-circle-env)
           auth-circle-v1 (relay/extract-authenticated-relay-send-source v1-circle-bytes "198.51.100.11" {})

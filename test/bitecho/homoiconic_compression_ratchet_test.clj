@@ -32,12 +32,13 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Wave 44 monotonic structural compression ratchets (`0`-failure full JVM `:fast` + CLJS green suite
-   + `max-ns-sexprs <= 16500` across all 172 production files, zero new `src/` atoms).
+  "Wave 45 monotonic structural compression ratchets (Gate 2 Findings A + B: full-node `:alias-registry`
+   rotated principal correlation + `D5` mixed-subnet `:v 1` gossip Rule-5 exemption + `G2-SIM-1/2` / `G2-LIVE-1`
+   scenario pack, zero new `src/` atoms).
    Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9679.0
-   :min-cljc-share 0.7678
+   :max-sexprs-per-cap 9678.0
+   :min-cljc-share 0.7685
    :max-ns-sexprs 16500
    :min-live-capabilities 35})
 

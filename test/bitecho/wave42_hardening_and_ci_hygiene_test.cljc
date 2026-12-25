@@ -114,21 +114,21 @@
                 {:authenticated? true})
             ;; 2. Unauthenticated :v1 from same peer MUST NOT spoof downgrade count!
             n2 (browser/record-browser-inbound-env2-event
-                n1 {:sender spki-hex :type :broadcast} nil core-mesh/record-shadow-pin-observation
+                n1 {:sender spki-hex :type :sealed-message} nil core-mesh/record-shadow-pin-observation
                 {:authenticated? false})
-            ;; 3. Authenticated :v1 from 64-hex raw alias of pinned SPKI -> downgrade detected!
+            ;; 3. Authenticated unicast :v1 from 64-hex raw alias of pinned SPKI -> downgrade detected!
             n3 (browser/record-browser-inbound-env2-event
-                n2 {:sender raw-hex :type :broadcast} nil core-mesh/record-shadow-pin-observation
+                n2 {:sender raw-hex :type :sealed-message} nil core-mesh/record-shadow-pin-observation
                 {:authenticated? true})
-            ;; 4. Authenticated :v1 from rotated alias via :rotation-registry -> downgrade detected!
+            ;; 4. Authenticated unicast :v1 from rotated alias via :rotation-registry -> downgrade detected!
             n4 (browser/record-browser-inbound-env2-event
-                n3 {:sender rotated-spki :type :broadcast} nil core-mesh/record-shadow-pin-observation
+                n3 {:sender rotated-spki :type :sealed-message} nil core-mesh/record-shadow-pin-observation
                 {:authenticated? true})
             ;; 5. Pure fallback path (shadow-pin-obs-fn = nil) ALSO matches canonical aliases (raw-hex & rotated-spki)
             n5 (browser/record-browser-inbound-env2-event
-                n4 {:sender raw-hex :type :broadcast} nil nil {:authenticated? true})
+                n4 {:sender raw-hex :type :sealed-message} nil nil {:authenticated? true})
             n6 (browser/record-browser-inbound-env2-event
-                n5 {:sender rotated-spki :type :broadcast} nil nil {:authenticated? true})]
+                n5 {:sender rotated-spki :type :sealed-message} nil nil {:authenticated? true})]
         (is (= 1 (long (get-in n1 [:light-state :diagnostics :env2-rx-count] 0))))
         (is (= 1 (count (get-in n1 [:light-state :env2-state :tier-b-pins]))))
         (is (zero? (long (get-in n2 [:light-state :diagnostics :env2-would-reject-downgrade-count] 0)))

@@ -1131,6 +1131,115 @@
           (and (= :rpc/call t) (contains? #{:blob-put-chunk :blob-put} op))
           (and (= :rpc/reply t) (contains? #{:blob-get-chunk :blob-get} op))))))
 
+(def v1-gossip-broadcast-types
+  "Canonical `:v 1` envelope/event `:type` values eligible for `D5` mixed-subnet `:v 1` gossip."
+  #{:receive-gossip :broadcast :p2p-broadcast :p2p-encrypted-broadcast})
+
+(def ^:private v1-inner-broadcast-types
+  "Canonical inner broadcast types allowed inside a `:receive-gossip` `:payload` (Vector 1942 M1)."
+  #{:broadcast :p2p-broadcast :p2p-encrypted-broadcast})
+
+(def ^:private v1-type-tag-keys
+  [:bitecho/type :type "bitecho/type" "type"])
+
+(def ^:private v1-non-gossip-discriminator-keys
+  [:transfer "transfer" :validator-pubkey "validator-pubkey" "validator_pubkey"
+   :rpc-req "rpc_req" :cmd "cmd" :op "op"])
+
+(defn- coerce-v1-type-tag
+  [v]
+  (cond
+    (keyword? v) v
+    (and (string? v) (not (str/blank? v))) (keyword (str/trim v))
+    :else :invalid/non-tag))
+
+(defn- has-non-gossip-disc?
+  [mp]
+  (boolean (and (map? mp) (some #(contains? mp %) v1-non-gossip-discriminator-keys))))
+
+(defn- collect-map-type-tags
+  [mp]
+  (when (map? mp)
+    (keep #(when (contains? mp %) (coerce-v1-type-tag (get mp %))) v1-type-tag-keys)))
+
+(defn- find-v1-raw-payload
+  [m ev msg]
+  (some (fn [mp]
+          (when (map? mp)
+            (cond
+              (contains? mp :payload) [:present (:payload mp)]
+              (contains? mp "payload") [:present (get mp "payload")]
+              :else nil)))
+        [msg ev m]))
+
+(defn- decode-v1-inner-payload
+  [raw-p]
+  (cond
+    (map? raw-p) raw-p
+    (fressian/bytes? raw-p)
+    (let [r (try (fressian/decode-wire-bounded raw-p fressian/default-v1-compat-decode-opts)
+                 (catch #?(:clj Exception :cljs :default) _ nil))]
+      (when (and (map? r) (true? (:ok? r)) (map? (:value r)))
+        (:value r)))
+    :else nil))
+
+(defn- resolve-v1-envelope-layers
+  [m]
+  (let [ev (when (map? (:event m)) (:event m))
+        msg (or (when (map? (:message m)) (:message m))
+                (when (and ev (map? (:message ev))) (:message ev)))
+        payload-entry (find-v1-raw-payload m ev msg)]
+    {:ev ev
+     :msg msg
+     :has-payload? (some? payload-entry)
+     :inner (when payload-entry (decode-v1-inner-payload (second payload-entry)))}))
+
+(defn v1-mixed-subnet-gossip-frame?
+  "Returns true strictly when decoded `:v 1` envelope `m` is an unambiguous gossip/broadcast
+   frame across ALL type-tag slots (`:bitecho/type`, `:type`, `\"bitecho/type\"`, `\"type\"`)
+   on top-level, nested `:event`, nested `:message`, AND thawed `:payload` inner map
+   (Lumen 728 M1 + Vector 1942 M1).
+   Fails closed (`false`) on any shadowed/conflicting tag, non-keyword/non-string tag,
+   non-gossip discriminator, corrupt `:payload`, or non-broadcast inner `:payload`
+   (such as `:sealed-message`, `:channel-offer`, `:transfer`, or `:storage-replicate`)."
+  [m]
+  (boolean
+   (when (map? m)
+     (let [{:keys [ev msg has-payload? inner]} (resolve-v1-envelope-layers m)]
+       (when-not (or (has-non-gossip-disc? m) (has-non-gossip-disc? ev) (has-non-gossip-disc? msg))
+         (let [outer-tags (concat (collect-map-type-tags m)
+                                  (collect-map-type-tags ev)
+                                  (collect-map-type-tags msg))]
+           (when (and (seq outer-tags) (every? v1-gossip-broadcast-types outer-tags))
+             (if-not has-payload?
+               true
+               (and (map? inner)
+                    (not (has-non-gossip-disc? inner))
+                    (let [inner-tags (collect-map-type-tags inner)]
+                      (and (seq inner-tags)
+                           (every? v1-inner-broadcast-types inner-tags))))))))))))
+
+(defn extract-v1-mixed-gossip-subnet-id
+  "Extracts canonical target `:subnet-id` for a `:v 1` mixed-subnet gossip frame, preferring
+   thawed inner `:payload` `:subnet-id`/`\"subnet-id\"`/`\"subnet_id\"` before outer `:message`,
+   `:event`, or top-level keys (Vector 1942 M1 corollary + Lumen 729 L2)."
+  [m]
+  (when (map? m)
+    (let [{:keys [ev msg inner]} (resolve-v1-envelope-layers m)
+          pick-sub (fn [mp]
+                     (when (map? mp)
+                       (some (fn [k]
+                               (let [v (get mp k)]
+                                 (when (and (string? v) (not (str/blank? v))) v)))
+                             [:subnet-id "subnet-id" "subnet_id"])))]
+      (some pick-sub [inner msg ev m]))))
+
+(defn- mixed-subnet-gossip-allowed?
+  [v1-mixed-subnet-gossip? subnet-min-version]
+  (and (true? v1-mixed-subnet-gossip?)
+       (not (and (schema/nat-int-val? subnet-min-version)
+                 (>= (long subnet-min-version) 2)))))
+
 (defn decode-inbound-wire-v1-or-v2
   "Pure single-entry dual-read inbound adapter (`BIP-059 S5-1b r2` + hygiene `L2`):
    - Accepts raw Fressian bytes (PREFERRED for all wire ingress callers) OR a pre-decoded map.
@@ -1158,8 +1267,9 @@
   ([raw-or-map {:keys [envelope-v2-read? net-uri allow-v0? dsa-provider
                        pin-state pin-enforce? alias-registry alias-fn epoch
                        generation dtls-attestation enforce-dtls-attestation?
-                       allow-record-put? channel
-                       v1-authenticated-sender v1-sender-authenticated?]
+                       allow-record-put? channel subnet-min-version
+                       v1-authenticated-sender v1-sender-authenticated?
+                       v1-mixed-subnet-gossip?]
                 :or {envelope-v2-read? true
                      allow-v0? false}}]
    (let [eff-net (or net-uri default-net-uri)
@@ -1306,13 +1416,18 @@
              (let [eff-reg (build-effective-alias-registry auth-v1-sender alias-registry alias-fn)
                    st0 (cond-> pin-state
                          (some? pin-enforce?) (assoc :pin-enforce? (boolean pin-enforce?)))
+                   mixed-gossip? (if (some? v1-mixed-subnet-gossip?)
+                                   (true? v1-mixed-subnet-gossip?)
+                                   (v1-mixed-subnet-gossip-frame? clean-v1))
                    [next-pin pin-fx] (transition-peer-wire-cap st0 {:type :inbound-frame
                                                                     :peer-id auth-v1-sender
                                                                     :wire-version :v1
                                                                     :authenticated? true
                                                                     :generation generation
                                                                     :epoch epoch
-                                                                    :alias-registry eff-reg})
+                                                                    :alias-registry eff-reg
+                                                                    :v1-mixed-subnet-gossip? mixed-gossip?
+                                                                    :subnet-min-version subnet-min-version})
                    downgrade? (some #(= :env2-downgrade-rejected (:code %)) pin-fx)]
                (if downgrade?
                  {:ok? false
@@ -1465,7 +1580,8 @@
    - Canonical Alias-Closure downgrade rejection (`:env2-downgrade-rejected`).
    - Two-tier non-evictable Tier A + bounded Tier B (`:env2-pin-evicted`).
    - Counted legacy AEAD / DAC / v1 telemetry."
-  [state {:keys [type peer-id wire-version authenticated? generation epoch cap alias-registry legacy-kind]}]
+  [state {:keys [type peer-id wire-version authenticated? generation epoch cap alias-registry legacy-kind
+                 v1-mixed-subnet-gossip? subnet-min-version]}]
   (let [root (resolve-canonical-peer-root peer-id alias-registry)]
     (case type
       :peer-generation-advanced
@@ -1507,7 +1623,9 @@
           (= :v1 wire-version)
           (let [pinned (peer-pin-version state peer-id alias-registry)]
             (if (and (= :v2 pinned) (true? (:pin-enforce? state)))
-              [state [(diag-fx :env2-downgrade-rejected {:peer peer-id :root root :epoch epoch})]]
+              (if (mixed-subnet-gossip-allowed? v1-mixed-subnet-gossip? subnet-min-version)
+                [state [(diag-fx :env2-mixed-subnet-v1-gossip-allowed :info {:peer peer-id :root root :epoch epoch})]]
+                [state [(diag-fx :env2-downgrade-rejected {:peer peer-id :root root :epoch epoch})]])
               [state [(diag-fx :env2-legacy-v1-rx :info {:peer root :epoch epoch})]]))
 
           :else
@@ -1575,7 +1693,8 @@
      16-char `:last-downgrade-peer-hash` (zero raw PII/IPs), emits counted `:env2-would-reject-downgrade`
      warning — NEVER rejects in shadow mode."
   [state {:keys [peer-id wire-version authenticated? epoch alias-registry
-                 pin-persist? pin-ttl-epochs unpin-epoch transport-tag]}]
+                 pin-persist? pin-ttl-epochs unpin-epoch transport-tag
+                 v1-mixed-subnet-gossip? subnet-min-version]}]
   (if-not (true? pin-persist?)
     [state []]
     (let [base-st (if (and (map? state) (contains? state :tier-b-pins))
@@ -1610,14 +1729,20 @@
           [st0 []]
           (let [pinned (peer-pin-version st0 peer-id alias-registry)]
             (if (= :v2 pinned)
-              (let [ph (hash-peer-prefix root)
-                    st1 (-> st0
-                            (update-in [:shadow-pin-stats :would-reject-downgrade-count] (fnil inc 0))
-                            (assoc-in [:shadow-pin-stats :last-downgrade-peer-hash] ph))]
-                [st1 [(diag-fx :env2-would-reject-downgrade :warning
-                               {:peer-hash ph
-                                :epoch ep
-                                :transport (or transport-tag :unknown)})]])
+              (let [ph (hash-peer-prefix root)]
+                (if (mixed-subnet-gossip-allowed? v1-mixed-subnet-gossip? subnet-min-version)
+                  [(update-in st0 [:shadow-pin-stats :mixed-subnet-v1-gossip-allowed-count] (fnil inc 0))
+                   [(diag-fx :env2-mixed-subnet-v1-gossip-allowed :info
+                             {:peer-hash ph
+                              :epoch ep
+                              :transport (or transport-tag :unknown)})]]
+                  (let [st1 (-> st0
+                                (update-in [:shadow-pin-stats :would-reject-downgrade-count] (fnil inc 0))
+                                (assoc-in [:shadow-pin-stats :last-downgrade-peer-hash] ph))]
+                    [st1 [(diag-fx :env2-would-reject-downgrade :warning
+                                   {:peer-hash ph
+                                    :epoch ep
+                                    :transport (or transport-tag :unknown)})]])))
               [(update-in st0 [:shadow-pin-stats :unpinned-v1-rx-count] (fnil inc 0)) []])))
 
         :else
@@ -1632,6 +1757,7 @@
     {:persisted-count (+ ta tb)
      :would-reject-downgrade-count (long (or (:would-reject-downgrade-count stats) 0))
      :unpinned-v1-rx-count (long (or (:unpinned-v1-rx-count stats) 0))
+     :mixed-subnet-v1-gossip-allowed-count (long (or (:mixed-subnet-v1-gossip-allowed-count stats) 0))
      :last-downgrade-peer-hash (:last-downgrade-peer-hash stats)}))
 
 (defn select-outbound-wire-version

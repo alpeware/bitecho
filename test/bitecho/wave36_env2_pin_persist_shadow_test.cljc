@@ -175,17 +175,17 @@
           prop-res (tc/quick-check
                     25
                     (prop/for-all [steps (gen/vector gen-step 1 40)]
-                      (let [st0 (env2/init-peer-wire-caps {:max-tier-b 8})
-                            [final-st all-fx]
-                            (reduce
-                             (fn [[st fx-acc] step]
-                               (let [[st' fx] (env2/record-shadow-pin-observation
-                                               st (assoc step :pin-persist? true))]
-                                 [st' (into fx-acc fx)]))
-                             [st0 []]
-                             steps)]
-                        (and (<= (count (:tier-b-pins final-st)) 8)
-                             (not-any? #(= :env2-downgrade-rejected (:code %)) all-fx)))))]
+                                  (let [st0 (env2/init-peer-wire-caps {:max-tier-b 8})
+                                        [final-st all-fx]
+                                        (reduce
+                                         (fn [[st fx-acc] step]
+                                           (let [[st' fx] (env2/record-shadow-pin-observation
+                                                           st (assoc step :pin-persist? true))]
+                                             [st' (into fx-acc fx)]))
+                                         [st0 []]
+                                         steps)]
+                                    (and (<= (count (:tier-b-pins final-st)) 8)
+                                         (not-any? #(= :env2-downgrade-rejected (:code %)) all-fx)))))]
       (is (:pass? prop-res) (pr-str prop-res)))))
 
 (deftest wave36-persistence-roundtrip-and-status-truth-test
@@ -289,9 +289,10 @@
                :rotation-registry (:rot-reg seat)}
           res-v2 (hub-wire/handle-wire-payload st0 wire-v2 1798076000000)
           st1 (:state res-v2)
-          ;; H1: Authenticated :v1 agent envelope from same seat's rotated Ed25519 key -> bumps would-reject-downgrade WITHOUT dropping message
+          ;; H1: Authenticated unicast :v1 agent envelope from same seat's rotated Ed25519 key -> bumps would-reject-downgrade WITHOUT dropping message
+          v1-unicast-ev {:type :receive-offer-header :session-id "s-w36-downgrade" :seq 1}
           w-v1 (core-mesh/wrap-agent-event-detailed
-                ev (:ed-pk-hex seat) (:ed-sk seat) nil
+                v1-unicast-ev (:ed-pk-hex seat) (:ed-sk seat) nil
                 {:envelope-v2-emit? false :epoch 348605})
           wire-v1 (fressian/encode-wire (:envelope w-v1))
           res-v1 (hub-wire/handle-wire-payload st1 wire-v1 1798076005000)

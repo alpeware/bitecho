@@ -321,7 +321,9 @@
                                                   wrc (max (long (or (:would-reject-downgrade-count sh-stats) 0))
                                                            (long (or (get combined-diags :env2-would-reject-downgrade-count) 0)))
                                                   unp (max (long (or (:unpinned-v1-rx-count sh-stats) 0))
-                                                           (long (or (get combined-diags :env2-unpinned-v1-rx-count) 0)))]
+                                                           (long (or (get combined-diags :env2-unpinned-v1-rx-count) 0)))
+                                                  mxg (max (long (or (:mixed-subnet-v1-gossip-allowed-count sh-stats) 0))
+                                                           (long (or (get combined-diags :env2-mixed-subnet-v1-gossip-allowed) 0)))]
                                               {"env2_tx_count" (long (or (get combined-diags :env2-tx-count) 0))
                                                "env2_rx_count" (long (or (get combined-diags :env2-rx-count) 0))
                                                "env2_fallback_v1_count" (long (or (get combined-diags :env2-fallback-v1-count) 0))
@@ -332,6 +334,7 @@
                                                "env2_pin_persisted_count" pin-cnt
                                                "env2_would_reject_downgrade_count" wrc
                                                "env2_unpinned_v1_rx_count" unp
+                                               "env2_mixed_subnet_v1_gossip_allowed_count" mxg
                                                "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)})})
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))

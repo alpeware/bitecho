@@ -2494,3 +2494,13 @@
   "Wave 36 pure thin wrapper delegating shadow pin observation to `bitecho.rpc.envelope-v2`."
   [env2-state obs]
   (env2/record-shadow-pin-observation env2-state obs))
+
+(defn v1-mixed-subnet-gossip-frame?
+  "Wave 45 Finding B thin wrapper delegating `:v 1` mixed-subnet gossip classification to `bitecho.rpc.envelope-v2`."
+  [m]
+  (env2/v1-mixed-subnet-gossip-frame? m))
+
+(defn extract-v1-mixed-gossip-subnet-id
+  "Wave 45 Finding B thin wrapper delegating inner-first `:subnet-id` extraction to `bitecho.rpc.envelope-v2`."
+  [m]
+  (env2/extract-v1-mixed-gossip-subnet-id m))

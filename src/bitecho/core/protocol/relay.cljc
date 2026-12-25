@@ -2526,6 +2526,8 @@
          valid-v1-sig? (boolean (and (map? decoded)
                                      (not v2-candidate?)
                                      (verify-envelope-signature decoded)))
+         v1-mixed-gossip? (boolean (and valid-v1-sig? (env2/v1-mixed-subnet-gossip-frame? decoded)))
+         v1-sub-id (when v1-mixed-gossip? (env2/extract-v1-mixed-gossip-subnet-id decoded))
          norm-v1-sender (when valid-v1-sig?
                           (normalize-pubkey-hex (or (:sender decoded)
                                                     (:agent-pubkey decoded)
@@ -2533,11 +2535,13 @@
                                                     (get-in decoded [:event :pubkey]))))
          verified-principal (or v2-verified-sender norm-v1-sender)]
      (if verified-principal
-       {:authenticated? true
-        :wire-version (if v2-verified-sender 2 1)
-        :traffic-class :zero-burn-relay-authenticated
-        :source-id (str "principal:" verified-principal)
-        :source-pubkey verified-principal}
+       (cond-> {:authenticated? true
+                :wire-version (if v2-verified-sender 2 1)
+                :traffic-class :zero-burn-relay-authenticated
+                :source-id (str "principal:" verified-principal)
+                :source-pubkey verified-principal}
+         (not v2-verified-sender) (assoc :v1-mixed-subnet-gossip? v1-mixed-gossip?)
+         (and (not v2-verified-sender) (string? v1-sub-id)) (assoc :subnet-id v1-sub-id))
        {:authenticated? false
         :traffic-class :unauthenticated-ingress
         :source-id fallback-ip

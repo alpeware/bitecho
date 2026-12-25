@@ -1,0 +1,476 @@
+(ns bitecho.wave45-gate2-findings-ab-and-scenarios-test
+  "Wave 45 Strict TDD (`Simon GO` Axiom 3184, `3/3` Stage-1 Consent: Lumen 727, Vector 1939):
+   - Finding A: Full-node `resolve-server-shadow-pin-policy` correlates rotated ML-DSA-65 principals
+     (`64-hex`/`88-hex`/`ech1`/`echp1-v0`/`echp1-v1`) via `:alias-registry` sourced from
+     `live-st` (`:rotation-registry`), `:relay-state`, or `cfg` (parity with `hub/wire_ingress`
+     & `shell/browser`).
+   - Finding B: Scopes `D5` mixed-subnet `:v 1` gossip allowance strictly to authenticated
+     gossip/broadcast frames (`:receive-gossip`, `:broadcast`, `:p2p-broadcast`,
+     `:p2p-encrypted-broadcast`) when `subnet-min-version < 2`, emitting a counted Rule-5
+     `:env2-mixed-subnet-v1-gossip-allowed` diagnostic (`env2_mixed_subnet_v1_gossip_allowed_count`)
+     while NEVER exempting unicast RPC, session offers, P2P signaling, storage-put, or v2-only
+     subnets (`subnet-min-version >= 2`).
+   - `G2-SIM-1` & `G2-SIM-2`: Accelerated epoch/TTL/unpin/Tier-A-B saturation + cross-shell
+     alias & mixed-subnet matrix."
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.wire-ingress :as wire-ingress]
+            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.shell.browser :as browser]
+            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.sieve.core :as sieve]
+            #?(:clj [clojure.java.io :as io])
+            #?(:clj [clojure.string :as str])
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(defn- make-deterministic-mldsa65-pub-bytes
+  [seed-str]
+  (let [h (crypto/sha256 (fressian/utf8->bytes seed-str))
+        ;; Deterministic 1952-byte ML-DSA-65 public key material for fast pure Bech32m principal derivation
+        bs #?(:clj (let [arr (byte-array 1952)]
+                     (dotimes [i 1952]
+                       (aset-byte arr i (aget ^bytes h (mod i 32))))
+                     arr)
+              :cljs (let [arr (js/Uint8Array. 1952)]
+                      (dotimes [i 1952]
+                        (aset arr i (aget h (mod i 32))))
+                      arr))]
+    bs))
+
+(defn- make-rotated-identity
+  [seed-str]
+  (let [ed-kp (crypto/generate-keypair (str "ed-" seed-str))
+        ed-spki (basalt/bytes->hex (:public ed-kp))
+        ed-raw (subs ed-spki (- (count ed-spki) 64))
+        v0-pid (:principal-id (principal/derive-principal-id :ed25519 ed-spki))
+        v1-pid (:principal-id (principal/derive-principal-id :mldsa65 (make-deterministic-mldsa65-pub-bytes (str "mldsa65-" seed-str))))
+        rot-reg (assoc (principal/init-rotation-registry)
+                       :prev->new {ed-spki {:v1-id v1-pid :epoch 10}
+                                   v0-pid {:v1-id v1-pid :epoch 10}}
+                       :new->prev {v1-pid ed-spki})]
+    {:ed-kp ed-kp
+     :ed-spki ed-spki
+     :ed-raw ed-raw
+     :v0-pid v0-pid
+     :v1-pid v1-pid
+     :rot-reg rot-reg}))
+
+;; =============================================================================
+;; 1. G2-SIM-1: Accelerated Epoch / Sliding TTL / Emergency Unpin / Tier A-B Bounds
+;; =============================================================================
+
+(defspec ^{:doc "G2-SIM-1 (Lumen S1+S3 / Vector G2-SIM-1): Synthetic epoch fast-forward across default-pin-ttl-epochs (10,080), emergency unpin-epoch kill-switch, and Tier A/B FIFO saturation invariants."}
+  prop-g2-sim-1-ttl-unpin-and-tier-ab-saturation 30
+  (prop/for-all [start-ep (gen/choose 100 5000)
+                 mid-delta (gen/choose 4000 8000)
+                 tail-delta (gen/choose 4000 7000)
+                 n-tier-a (gen/choose 2 6)
+                 n-tier-b (gen/choose 10 24)]
+                (let [ttl env2/default-pin-ttl-epochs
+                      max-b 8
+                      tier-a-ids (mapv #(str "echp1tiera" % "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") (range n-tier-a))
+                      st0 (first (env2/set-tier-a-peers
+                                  (env2/init-peer-wire-caps {:pin-persist? true
+                                                             :max-tier-a 16
+                                                             :max-tier-b max-b})
+                                  tier-a-ids))
+                      active-peer "echp1activepeer000000000000000000000000000000000000"
+                      idle-peer "echp1idlepeer00000000000000000000000000000000000000"
+          ;; Pin active + idle at start-ep
+                      [st1 _] (env2/record-shadow-pin-observation
+                               st0 {:peer-id active-peer :wire-version :v2 :authenticated? true
+                                    :epoch start-ep :pin-persist? true})
+                      [st2 _] (env2/record-shadow-pin-observation
+                               st1 {:peer-id idle-peer :wire-version :v2 :authenticated? true
+                                    :epoch start-ep :pin-persist? true})
+          ;; Slide active peer at mid-ep (< start-ep + ttl)
+                      mid-ep (+ start-ep mid-delta)
+                      [st3 _] (env2/record-shadow-pin-observation
+                               st2 {:peer-id active-peer :wire-version :v2 :authenticated? true
+                                    :epoch mid-ep :pin-persist? true})
+          ;; Fast-forward past start-ep + ttl (idle expires, active stays pinned because mid-ep + tail-delta <= mid-ep + ttl)
+                      end-ep (max (+ start-ep ttl 5) (+ mid-ep tail-delta))
+          ;; Idle peer sends :v1 at end-ep -> MUST classify as unpinned (NOT downgrade)
+                      [st4 fx-idle] (env2/record-shadow-pin-observation
+                                     st3 {:peer-id idle-peer :wire-version :v1 :authenticated? true
+                                          :epoch end-ep :pin-persist? true})
+                      idle-not-downgrade? (not (some #(= :env2-would-reject-downgrade (:code %)) fx-idle))
+          ;; Active peer stays pinned at end-ep (since tail-delta <= 7000 < 10080)
+                      active-still-pinned? (= :v2 (env2/peer-pin-version st4 active-peer nil))
+          ;; Emergency unpin-epoch = end-ep immediately clears active-peer -> :v1 rollback succeeds cleanly
+                      [st5 fx-unpin] (env2/record-shadow-pin-observation
+                                      st4 {:peer-id active-peer :wire-version :v1 :authenticated? true
+                                           :epoch (+ end-ep 1) :pin-persist? true :unpin-epoch end-ep})
+                      unpin-cleared? (and (not (some #(= :env2-would-reject-downgrade (:code %)) fx-unpin))
+                                          (nil? (env2/peer-pin-version st5 active-peer nil)))
+          ;; Tier A + Tier B saturation flood (> max-b ephemeral peers)
+                      st-a (reduce (fn [s p]
+                                     (first (env2/record-shadow-pin-observation
+                                             s {:peer-id p :wire-version :v2 :authenticated? true
+                                                :epoch (+ end-ep 2) :pin-persist? true})))
+                                   st5
+                                   tier-a-ids)
+                      st-sat (reduce (fn [s i]
+                                       (first (env2/record-shadow-pin-observation
+                                               s {:peer-id (str "echp1ephem" i "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                                                  :wire-version :v2 :authenticated? true
+                                                  :epoch (+ end-ep 3) :pin-persist? true})))
+                                     st-a
+                                     (range n-tier-b))
+                      all-tier-a-kept? (every? #(= :v2 (env2/peer-pin-version st-sat % nil)) tier-a-ids)
+                      tier-b-bounded? (<= (count (:tier-b-pins st-sat)) max-b)
+                      tier-b-order-bijection? (= (set (:tier-b-order st-sat)) (set (keys (:tier-b-pins st-sat))))]
+                  (and idle-not-downgrade?
+                       active-still-pinned?
+                       unpin-cleared?
+                       all-tier-a-kept?
+                       tier-b-bounded?
+                       tier-b-order-bijection?))))
+
+;; =============================================================================
+;; 2. Finding A: Full-Node :alias-registry Rotated Principal Correlation
+;; =============================================================================
+
+(defspec ^{:doc "Finding A (Vector 1937): server-shared/resolve-server-shadow-pin-policy forwards :alias-registry from live-st / relay-state / cfg so rotated ML-DSA-65 v2 pins correlate with v1 frames across 64-hex, 88-hex, ech1, and echp1 aliases."}
+  prop-finding-a-full-node-rotated-alias-correlation 25
+  (prop/for-all [seed-n (gen/choose 1 10000)
+                 alias-kind (gen/elements [:ed-spki :ed-raw :v0-pid :v1-pid])
+                 reg-source (gen/elements [:live-st :relay-state :cfg])]
+                (let [{:keys [ed-spki ed-raw v0-pid v1-pid rot-reg]} (make-rotated-identity (str "fa-" seed-n))
+                      v1-alias (case alias-kind
+                                 :ed-spki ed-spki
+                                 :ed-raw ed-raw
+                                 :v0-pid v0-pid
+                                 :v1-pid v1-pid)
+                      base-cfg {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true :state-dir "/tmp/w45-fa"}
+                      policy-ctx (case reg-source
+                                   :live-st {:config base-cfg}
+                                   :relay-state {:config base-cfg :relay-state {:rotation-registry rot-reg :epoch 500}}
+                                   :cfg {:config (assoc base-cfg :rotation-registry rot-reg)})
+                      live-st (case reg-source
+                                :live-st {:last-executed-finalized-epoch 500 :rotation-registry rot-reg}
+                                {:last-executed-finalized-epoch 500})
+                      pol (server-shared/resolve-server-shadow-pin-policy policy-ctx live-st)
+                      m0 (server-shared/init-server-env2-metrics)
+          ;; Pin rotated principal via authenticated :v2 under v1-pid
+                      m1 (server-shared/record-server-env2-metric
+                          m0 {:type :rx-v2 :peer-id v1-pid :authenticated? true} pol)
+          ;; Unauthenticated :v1 under rotated alias MUST NOT bump would_reject
+                      m1-unauth (server-shared/record-server-env2-metric
+                                 m1 {:type :rx-v1 :peer-id v1-alias :authenticated? false} pol)
+          ;; Authenticated unicast :v1 under ANY rotated alias MUST bump would_reject (+1)
+                      m2 (server-shared/record-server-env2-metric
+                          m1-unauth {:type :rx-v1 :peer-id v1-alias :authenticated? true} pol)
+                      s1 (server-shared/server-env2-metrics->statusz-map m1-unauth)
+                      s2 (server-shared/server-env2-metrics->statusz-map m2)]
+                  (and (map? (:alias-registry pol))
+                       (= 1 (get s1 "env2_pin_persisted_count"))
+                       (= 0 (get s1 "env2_would_reject_downgrade_count"))
+                       (= 1 (get s2 "env2_would_reject_downgrade_count"))
+                       (= 0 (get s2 "env2_unpinned_v1_rx_count"))
+                       (string? (get s2 "last_downgrade_peer_hash"))))))
+
+;; =============================================================================
+;; 3. Finding B: D5 Mixed-Subnet :v1 Gossip Allowance vs Unicast/RPC/v2-Only Fail-Closed
+;; =============================================================================
+
+(defspec ^{:doc "Finding B (Vector 1937 / Lumen 727): D5 mixed-subnet :v1 gossip from a pinned :v2 peer is allowed with counted Rule-5 :env2-mixed-subnet-v1-gossip-allowed diagnostic (zero false downgrade), while unicast/RPC/offer/signaling (even with forged :p2p-broadcast? true) and v2-only subnets (subnet-min-version >= 2) strictly fail closed."}
+  prop-finding-b-d5-mixed-subnet-gossip-vs-unicast-pin 25
+  (prop/for-all [seed-n (gen/choose 1 10000)
+                 gossip-type (gen/elements [:receive-gossip :broadcast :p2p-broadcast :p2p-encrypted-broadcast])
+                 unicast-type (gen/elements [:rpc-req :rpc-res :storage-rpc :offer :answer :p2p-offer :p2p-answer :p2p-ice :sealed-message])]
+                (let [{:keys [ed-spki v1-pid rot-reg]} (make-rotated-identity (str "fb-" seed-n))
+                      gossip-frame {:type gossip-type :subnet-id "bitecho.org/welcome-01" :p2p-broadcast? true}
+                      wrapped-gossip {:agent-pubkey ed-spki :event {:type gossip-type :subnet-id "bitecho.org/welcome-01"}}
+                      forged-unicast {:type unicast-type :p2p-broadcast? true :subnet-id "bitecho.org/welcome-01"}
+                      wrapped-unicast {:agent-pubkey ed-spki :event {:type unicast-type}}
+          ;; 1. Single-source predicate strictness (incl. Lumen 728 M1 shadowing & discriminator guards)
+                      pred-ok? (and (true? (env2/v1-mixed-subnet-gossip-frame? gossip-frame))
+                                    (true? (env2/v1-mixed-subnet-gossip-frame? wrapped-gossip))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? forged-unicast))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? wrapped-unicast))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :bitecho/type unicast-type}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "type" (name unicast-type)}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "bitecho/type" (name unicast-type)}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :event {:type unicast-type}}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :message {:bitecho/type unicast-type}}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :bitecho/type 42}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :transfer {:amount 10}}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :validator-pubkey "aa"}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "validator_pubkey" "aa"}))
+                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "cmd" "status"})))
+          ;; 2. Shadow mode (record-shadow-pin-observation)
+                      st0 (env2/init-peer-wire-caps {:pin-persist? true})
+                      [st1 _] (env2/record-shadow-pin-observation
+                               st0 {:peer-id v1-pid :wire-version :v2 :authenticated? true
+                                    :epoch 500 :alias-registry rot-reg :pin-persist? true})
+          ;; Mixed-subnet :v1 gossip -> allowed + counted, ZERO would-reject!
+                      [st2 fx-gossip] (env2/record-shadow-pin-observation
+                                       st1 {:peer-id ed-spki :wire-version :v1 :authenticated? true
+                                            :epoch 501 :alias-registry rot-reg :pin-persist? true
+                                            :v1-mixed-subnet-gossip? true})
+                      sh2 (env2/shadow-pin-status-summary st2)
+                      shadow-gossip-ok? (and (= 0 (:would-reject-downgrade-count sh2))
+                                             (= 1 (:mixed-subnet-v1-gossip-allowed-count sh2))
+                                             (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-gossip))
+          ;; v2-only subnet (subnet-min-version 2) -> MUST bump would-reject even for gossip!
+                      [st3 fx-v2only] (env2/record-shadow-pin-observation
+                                       st2 {:peer-id ed-spki :wire-version :v1 :authenticated? true
+                                            :epoch 502 :alias-registry rot-reg :pin-persist? true
+                                            :v1-mixed-subnet-gossip? true :subnet-min-version 2})
+                      shadow-v2only-ok? (and (= 1 (:would-reject-downgrade-count (env2/shadow-pin-status-summary st3)))
+                                             (some #(= :env2-would-reject-downgrade (:code %)) fx-v2only))
+          ;; 3. Enforce mode (transition-peer-wire-cap with :pin-enforce? true)
+                      enf0 (assoc st1 :pin-enforce? true)
+                      [_ fx-enf-gossip] (env2/transition-peer-wire-cap
+                                         enf0 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
+                                               :authenticated? true :epoch 501 :alias-registry rot-reg
+                                               :v1-mixed-subnet-gossip? true})
+                      [_ fx-enf-unicast] (env2/transition-peer-wire-cap
+                                          enf0 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
+                                                :authenticated? true :epoch 501 :alias-registry rot-reg
+                                                :v1-mixed-subnet-gossip? false})
+                      [_ fx-enf-v2only] (env2/transition-peer-wire-cap
+                                         enf0 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
+                                               :authenticated? true :epoch 501 :alias-registry rot-reg
+                                               :v1-mixed-subnet-gossip? true :subnet-min-version 2})
+                      enforce-ok? (and (not (some #(= :env2-downgrade-rejected (:code %)) fx-enf-gossip))
+                                       (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-enf-gossip)
+                                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-unicast)
+                                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-v2only))]
+                  (and pred-ok? shadow-gossip-ok? shadow-v2only-ok? enforce-ok?))))
+
+;; =============================================================================
+;; 4. G2-SIM-2: Cross-Shell Parity Matrix (server_shared + wire_ingress + browser + ops)
+;; =============================================================================
+
+(deftest g2-sim-2-cross-shell-findings-a-and-b-parity-test
+  (let [{:keys [ed-kp ed-spki v1-pid rot-reg]} (make-rotated-identity "g2-sim-2-cross-shell")
+        inner-bcast {:type :broadcast
+                     :subnet-id "bitecho.org/welcome-01"
+                     :from ed-spki
+                     :seq 1
+                     :text "hello mixed subnet"}
+        inner-bs (fressian/encode-canonical inner-bcast)
+        sieve-msg (sieve/wrap-message inner-bs (:private ed-kp) (:public ed-kp) 0)
+        gossip-ev {:type :receive-gossip
+                   :subnet-id "bitecho.org/welcome-01"
+                   :message (assoc sieve-msg :message-id (basalt/bytes->hex (crypto/sha256 inner-bs)))}
+        unicast-ev {:type :receive-offer-header :session-id "s-w45-u1" :seq 1}
+        signed-gossip (core-mesh/wrap-agent-event gossip-ev ed-spki (:private ed-kp) nil)
+        signed-unicast (core-mesh/wrap-agent-event unicast-ev ed-spki (:private ed-kp) nil)]
+
+    (testing "Full-node server_shared + relay/extract-authenticated-relay-send-source classify mixed-subnet v1 gossip vs unicast RPC"
+      (let [src-gossip (relay/extract-authenticated-relay-send-source signed-gossip "127.0.0.1")
+            src-unicast (relay/extract-authenticated-relay-send-source signed-unicast "127.0.0.1")
+            ev-gossip (server-shared/auth-src->v1-metric-event src-gossip)
+            ev-unicast (server-shared/auth-src->v1-metric-event src-unicast)
+            pol (server-shared/resolve-server-shadow-pin-policy
+                 {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}}
+                 {:last-executed-finalized-epoch 600 :rotation-registry rot-reg})
+            m0 (-> (server-shared/init-server-env2-metrics)
+                   (server-shared/record-server-env2-metric {:type :rx-v2 :peer-id v1-pid :authenticated? true} pol))
+            m1 (server-shared/record-server-env2-metric m0 ev-gossip pol)
+            m2 (server-shared/record-server-env2-metric m1 ev-unicast pol)
+            s1 (server-shared/server-env2-metrics->statusz-map m1)
+            s2 (server-shared/server-env2-metrics->statusz-map m2)]
+        (is (true? (:v1-mixed-subnet-gossip? src-gossip)))
+        (is (false? (:v1-mixed-subnet-gossip? src-unicast)))
+        (is (true? (:v1-mixed-subnet-gossip? ev-gossip)))
+        (is (false? (:v1-mixed-subnet-gossip? ev-unicast)))
+        (is (= 0 (get s1 "env2_would_reject_downgrade_count")))
+        (is (= 1 (get s1 "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 1 (get s2 "env2_would_reject_downgrade_count")))
+        (is (= 1 (get s2 "env2_mixed_subnet_v1_gossip_allowed_count")))))
+
+    (testing "Light-node hub/wire_ingress + hub/ops allow D5 mixed-subnet v1 gossip without false downgrade while flagging unicast v1 downgrade"
+      (let [st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
+                 :epoch 600
+                 :envelope-v2-pin-persist? true
+                 :rotation-registry rot-reg
+                 :env2-state (first (env2/record-shadow-pin-observation
+                                     (env2/init-peer-wire-caps {:pin-persist? true})
+                                     {:peer-id v1-pid :wire-version :v2 :authenticated? true
+                                      :epoch 600 :alias-registry rot-reg :pin-persist? true}))}
+            r1 (wire-ingress/handle-wire-payload st0 (fressian/encode-wire signed-gossip) 1798213001000 {:transport :wire})
+            r2 (wire-ingress/handle-wire-payload (:state r1) (fressian/encode-wire signed-unicast) 1798213002000 {:transport :wire})
+            st1-resp (get (:response (hub-ops/exec-status (:state r1) 1798213000000)) "envelope_v2")
+            st2-resp (get (:response (hub-ops/exec-status (:state r2) 1798213000000)) "envelope_v2")]
+        (is (= 0 (get st1-resp "env2_would_reject_downgrade_count")))
+        (is (= 1 (get st1-resp "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 1 (get st2-resp "env2_would_reject_downgrade_count")))
+        (is (= 1 (get st2-resp "env2_mixed_subnet_v1_gossip_allowed_count")))))
+
+    (testing "Browser shell/browser (both delegated shadow-pin-obs-fn and pure fallback) allows D5 mixed-subnet v1 gossip and flags unicast v1 downgrade"
+      (let [e2-pinned (first (env2/record-shadow-pin-observation
+                              (env2/init-peer-wire-caps {:pin-persist? true})
+                              {:peer-id v1-pid :wire-version :v2 :authenticated? true
+                               :epoch 600 :alias-registry rot-reg :pin-persist? true}))
+            node0 {:light-state {:epoch 600
+                                 :envelope-v2-pin-persist? true
+                                 :rotation-registry rot-reg
+                                 :env2-state e2-pinned}}
+            b-gossip {:type :p2p-broadcast :p2p-broadcast? true :from ed-spki :subnet-id "bitecho.org/welcome-01"}
+            b-unicast {:type :sealed-message :from ed-spki}
+            ;; Delegated mode
+            n1 (browser/record-browser-inbound-env2-event
+                node0 b-gossip :v1 env2/record-shadow-pin-observation {:authenticated? true})
+            n2 (browser/record-browser-inbound-env2-event
+                n1 b-unicast :v1 env2/record-shadow-pin-observation {:authenticated? true})
+            c1 (browser/build-browser-env2-counters (:light-state n1))
+            c2 (browser/build-browser-env2-counters (:light-state n2))
+            ;; Pure fallback mode (nil shadow-pin-obs-fn)
+            f1 (browser/record-browser-inbound-env2-event node0 b-gossip :v1 nil {:authenticated? true})
+            f2 (browser/record-browser-inbound-env2-event f1 b-unicast :v1 nil {:authenticated? true})
+            fc1 (browser/build-browser-env2-counters (:light-state f1))
+            fc2 (browser/build-browser-env2-counters (:light-state f2))]
+        (is (= 0 (get c1 "env2_would_reject_downgrade_count")))
+        (is (= 1 (get c1 "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 1 (get c2 "env2_would_reject_downgrade_count")))
+        (is (= 0 (get fc1 "env2_would_reject_downgrade_count")))
+        (is (= 1 (get fc1 "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 1 (get fc2 "env2_would_reject_downgrade_count")))
+        ;; Lumen 728 M1: browser pure fallback MUST reject shadowed :bitecho/type & :transfer frames
+        (let [fb-shadow (browser/record-browser-inbound-env2-event
+                         node0 {:type :broadcast :bitecho/type :rpc-req :from ed-spki} :v1 nil {:authenticated? true})
+              fb-disc (browser/record-browser-inbound-env2-event
+                       node0 {:type :broadcast :transfer {:amount 1} :from ed-spki} :v1 nil {:authenticated? true})
+              ;; Prism M1 / Lumen L1: v2-only subnet-policies {:min-wire-version 2} MUST fail closed!
+              node-v2only (assoc-in node0 [:light-state :subnet-policies "bitecho.org/welcome-01" :min-wire-version] 2)
+              fb-v2only (browser/record-browser-inbound-env2-event
+                         node-v2only b-gossip :v1 nil {:authenticated? true})]
+          (is (= 1 (get (browser/build-browser-env2-counters (:light-state fb-shadow)) "env2_would_reject_downgrade_count")))
+          (is (= 1 (get (browser/build-browser-env2-counters (:light-state fb-disc)) "env2_would_reject_downgrade_count")))
+          (is (= 1 (get (browser/build-browser-env2-counters (:light-state fb-v2only)) "env2_would_reject_downgrade_count"))))))
+
+    (testing "Lumen 728 L2 + Prism M1: empty {} :rotation-registry in live-st falls through to relay-st, and v2-only :subnet-policies fail closed across full-node & wire-ingress"
+      (let [pol-empty-live (server-shared/resolve-server-shadow-pin-policy
+                            {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}
+                             :relay-state {:rotation-registry rot-reg :epoch 610}}
+                            {:last-executed-finalized-epoch 610 :rotation-registry {}})
+            pol-v2only (server-shared/resolve-server-shadow-pin-policy
+                        {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}}
+                        {:last-executed-finalized-epoch 610
+                         :rotation-registry rot-reg
+                         :subnet-policies {"bitecho.org/welcome-01" {:min-wire-version 2}}})
+            src-gossip (relay/extract-authenticated-relay-send-source signed-gossip "127.0.0.1")
+            m0 (-> (server-shared/init-server-env2-metrics)
+                   (server-shared/record-server-env2-metric {:type :rx-v2 :peer-id v1-pid :authenticated? true} pol-v2only))
+            m1 (server-shared/record-server-env2-metric m0 (server-shared/auth-src->v1-metric-event src-gossip) pol-v2only)
+            st0-v2only {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
+                        :epoch 610
+                        :envelope-v2-pin-persist? true
+                        :rotation-registry rot-reg
+                        :subnet-policies {"bitecho.org/welcome-01" {:min-wire-version 2}}
+                        :env2-state (first (env2/record-shadow-pin-observation
+                                            (env2/init-peer-wire-caps {:pin-persist? true})
+                                            {:peer-id v1-pid :wire-version :v2 :authenticated? true
+                                             :epoch 610 :alias-registry rot-reg :pin-persist? true}))}
+            wi-res (wire-ingress/handle-wire-payload st0-v2only (fressian/encode-wire signed-gossip) 1798213005000 {:transport :wire})]
+        (is (= rot-reg (:alias-registry pol-empty-live))
+            "Empty {} :rotation-registry in live-st must not shadow populated relay-st registry")
+        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m1) "env2_would_reject_downgrade_count"))
+            "Full-node v2-only subnet-policy (:min-wire-version 2) must fail closed on :v1 gossip")
+        (is (= 1 (get-in (hub-ops/exec-status (:state wi-res) 1798213006000) [:response "envelope_v2" "env2_would_reject_downgrade_count"]))
+            "Light-node wire_ingress v2-only subnet-policy (:min-wire-version 2) must fail closed on :v1 gossip")))
+
+    (testing "Vector 1942 M1: real hub-common/build-gossip-envelope frozen :payload thaws inner map across full-node relay, server_shared, wire_ingress, and browser"
+      (let [inner-enc-bcast {:bitecho/type :p2p-encrypted-broadcast
+                             :subnet-id "chat/simon-nexus-axiom"
+                             :sender ed-spki
+                             :ciphertext "aabb"
+                             :nonce "ccdd"
+                             :key-epoch 2
+                             :seq 7}
+            inner-sealed {:bitecho/type :sealed-message
+                          :type :sealed-message
+                          :session-id "s-bypass"
+                          :seq 1
+                          :recipient ed-spki}
+            inner-transfer {:bitecho/type :transfer
+                            :transfer {:amount 10 :from ed-spki :to v1-pid}}
+            env-bcast (hub-common/build-gossip-envelope
+                       ed-spki (:private ed-kp) (hub-common/freeze-payload inner-enc-bcast) 620 "devnet.bitecho.org")
+            env-sealed (hub-common/build-gossip-envelope
+                        ed-spki (:private ed-kp) (hub-common/freeze-payload inner-sealed) 621 "devnet.bitecho.org")
+            env-transfer (hub-common/build-gossip-envelope
+                          ed-spki (:private ed-kp) (hub-common/freeze-payload inner-transfer) 622 "devnet.bitecho.org")
+            corrupt-env (assoc-in env-bcast [:event :message :payload] (fressian/utf8->bytes "not-fressian-bytes"))
+            w-bcast (fressian/encode-wire env-bcast)
+            w-sealed (fressian/encode-wire env-sealed)
+            w-transfer (fressian/encode-wire env-transfer)
+            ;; 1. Full-node HTTP relay extract-authenticated-relay-send-source
+            r-bcast (relay/extract-authenticated-relay-send-source w-bcast "127.0.0.1")
+            r-sealed (relay/extract-authenticated-relay-send-source w-sealed "127.0.0.1")
+            r-transfer (relay/extract-authenticated-relay-send-source w-transfer "127.0.0.1")
+            ;; 2. Full-node TCP/WebRTC server-shared/unwrap-server-agent-event-and-track
+            u-bcast (:metric-event (server-shared/unwrap-server-agent-event-and-track w-bcast {:envelope-v2-read? true}))
+            u-sealed (:metric-event (server-shared/unwrap-server-agent-event-and-track w-sealed {:envelope-v2-read? true}))
+            u-transfer (:metric-event (server-shared/unwrap-server-agent-event-and-track w-transfer {:envelope-v2-read? true}))
+            ;; 3. Inner subnet-id ("chat/simon-nexus-axiom") fails closed under :min-wire-version 2 even when outer-sub is "devnet.bitecho.org"!
+            pol-inner-v2 (server-shared/resolve-server-shadow-pin-policy
+                          {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}}
+                          {:last-executed-finalized-epoch 620
+                           :rotation-registry rot-reg
+                           :subnet-policies {"chat/simon-nexus-axiom" {:min-wire-version 2}}})
+            m-pin (-> (server-shared/init-server-env2-metrics)
+                      (server-shared/record-server-env2-metric {:type :rx-v2 :peer-id v1-pid :authenticated? true} pol-inner-v2))
+            m-bcast-v2only (server-shared/record-server-env2-metric m-pin (server-shared/auth-src->v1-metric-event r-bcast) pol-inner-v2)
+            m-sealed-mixed (server-shared/record-server-env2-metric
+                            (-> (server-shared/init-server-env2-metrics)
+                                (server-shared/record-server-env2-metric {:type :rx-v2 :peer-id v1-pid :authenticated? true}
+                                                                         (dissoc pol-inner-v2 :subnet-policies)))
+                            (server-shared/auth-src->v1-metric-event r-sealed)
+                            (dissoc pol-inner-v2 :subnet-policies))
+            ;; 4. Browser pure fallback with frozen :payload envelopes
+            e2-pin (first (env2/record-shadow-pin-observation
+                           (env2/init-peer-wire-caps {:pin-persist? true})
+                           {:peer-id v1-pid :wire-version :v2 :authenticated? true
+                            :epoch 620 :alias-registry rot-reg :pin-persist? true}))
+            b-node {:light-state {:epoch 620 :envelope-v2-pin-persist? true :rotation-registry rot-reg :env2-state e2-pin}}
+            b-bcast-res (browser/record-browser-inbound-env2-event b-node (assoc env-bcast :sender ed-spki) :v1 nil {:authenticated? true})
+            b-sealed-res (browser/record-browser-inbound-env2-event b-node (assoc env-sealed :sender ed-spki) :v1 nil {:authenticated? true})
+            b-v2only-res (browser/record-browser-inbound-env2-event
+                          (assoc-in b-node [:light-state :subnet-policies "chat/simon-nexus-axiom" :min-wire-version] 2)
+                          (assoc env-bcast :sender ed-spki) :v1 nil {:authenticated? true})]
+        (is (false? (env2/v1-mixed-subnet-gossip-frame? corrupt-env))
+            "Corrupt/non-Fressian :payload bytes inside :receive-gossip MUST fail closed")
+        (is (true? (:v1-mixed-subnet-gossip? r-bcast)))
+        (is (= "chat/simon-nexus-axiom" (:subnet-id r-bcast))
+            "Inner thawed :subnet-id MUST override outer devnet.bitecho.org")
+        (is (false? (:v1-mixed-subnet-gossip? r-sealed))
+            "Frozen :sealed-message inside build-gossip-envelope MUST NOT classify as mixed-subnet gossip")
+        (is (false? (:v1-mixed-subnet-gossip? r-transfer))
+            "Frozen :transfer inside build-gossip-envelope MUST NOT classify as mixed-subnet gossip")
+        (is (true? (:v1-mixed-subnet-gossip? u-bcast)))
+        (is (= "chat/simon-nexus-axiom" (:subnet-id u-bcast)))
+        (is (false? (:v1-mixed-subnet-gossip? u-sealed)))
+        (is (false? (:v1-mixed-subnet-gossip? u-transfer)))
+        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-bcast-v2only) "env2_would_reject_downgrade_count"))
+            "Inner subnet :min-wire-version 2 MUST fail closed even with outer devnet.bitecho.org")
+        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-sealed-mixed) "env2_would_reject_downgrade_count"))
+            "Frozen :sealed-message MUST bump would_reject_downgrade on full-node")
+        (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-bcast-res)) "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-sealed-res)) "env2_would_reject_downgrade_count")))
+        (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-v2only-res)) "env2_would_reject_downgrade_count")))))
+
+    #?(:clj
+       (testing "Static wiring parity & S5 §5.7 acyclicity: shell/http.clj & full_node_main.cljs forward live state, and shell/browser.cljc remains free of envelope-v2 requires"
+         (let [http-src (slurp (io/file "src/bitecho/shell/http.clj"))
+               full-src (slurp (io/file "src/bitecho/full_node_main.cljs"))
+               browser-src (slurp (io/file "src/bitecho/shell/browser.cljc"))]
+           (is (not (str/includes? http-src "(server-shared/resolve-server-shadow-pin-policy config nil)"))
+               "shell/http.clj must never pass nil live-st to resolve-server-shadow-pin-policy (Finding A)")
+           (is (str/includes? full-src ":relay-state")
+               "full_node_main.cljs resolve-shadow-pin-policy must forward :relay-state for standalone relays")
+           (is (not (re-find #"\[bitecho\.rpc\.envelope-v2\b" browser-src))
+               "S5 §5.7 acyclicity: shell/browser.cljc must not require bitecho.rpc.envelope-v2"))))))

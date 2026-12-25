@@ -38,6 +38,9 @@
 ;; 1. Single-Authority Atom Cursors & Pure State-Pair Stepper
 ;; =============================================================================
 
+(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
+(defn- map-get [m sk kk] (or (get m sk) (kk m)))
+
 (defn make-atom-cursor
   "Zero-atom `IDeref`/`IAtom` (JVM) or `IDeref`/`IReset`/`ISwap` (CLJS) lens into a
    single-authority root atom at nested `path`."
@@ -187,7 +190,7 @@
             (let [ptr (core-infra/normalize-artifact-pointer
                        (or (:pointer unwrapped) (get unwrapped "pointer") unwrapped))
                   blob-res (core-infra/normalize-artifact-blob
-                            (or (:blob unwrapped) (get unwrapped "blob")))
+                            (map-get unwrapped "blob" :blob))
                   sender (or (:pointer/authority ptr)
                              (:sender unwrapped)
                              (get unwrapped "sender")
@@ -222,7 +225,7 @@
   [state-dir effects]
   (let [wal-recs (keep #(when (= :wal-append-fsync (:effect %)) (:record %)) effects)]
     (when (seq wal-recs)
-      (when-not (and (string? state-dir) (not (str/blank? state-dir)))
+      (when-not (non-blank-str? state-dir)
         (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
                         {:error :service-gateway-wal-invalid-state-dir
                          :state-dir state-dir})))
@@ -236,7 +239,7 @@
   (let [pol (service-gw/resolve-native-datalog-gateway-policy cfg)]
     (when (:enabled? pol)
       (let [raw-sd (if (contains? cfg :state-dir) (:state-dir cfg) default-state-dir)
-            _ (when-not (and (string? raw-sd) (not (str/blank? raw-sd)))
+            _ (when-not (non-blank-str? raw-sd)
                 (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
                                 {:error :service-gateway-invalid-state-dir
                                  :state-dir raw-sd})))
@@ -351,7 +354,7 @@
      (and (some? tls-secret) (fressian/bytes? tls-secret) (pos? (fressian/count-bytes tls-secret)))
      tls-secret
 
-     (and (string? tls-secret) (not (str/blank? tls-secret)))
+     (non-blank-str? tls-secret)
      (decode-secret-string tls-secret preserve-utf8-string?)
 
      (and (some? tls-secret-file) read-file-fn)
@@ -370,7 +373,7 @@
     (and (some? secret) (fressian/bytes? secret) (pos? (fressian/count-bytes secret)))
     (crypto/sha256 secret)
 
-    (and (string? secret) (not (str/blank? secret)))
+    (non-blank-str? secret)
     (crypto/sha256 (fressian/utf8->bytes secret))
 
     :else
@@ -440,8 +443,8 @@
                    (try (edn/read-string s)
                         (catch #?(:clj Exception :cljs :default) _ nil)))]
     (when (map? parsed)
-      (let [rel (or (:release parsed) (get parsed "release"))
-            env (or (:envelope parsed) (get parsed "envelope"))]
+      (let [rel (map-get parsed "release" :release)
+            env (map-get parsed "envelope" :envelope)]
         (when (and (map? rel) (map? env))
           {:release rel :envelope env})))))
 
@@ -450,7 +453,7 @@
   [rt release now-ms resolve-cid-fn]
   (let [hdr-cid (or (:headers-config-cid release) (get release "headers_config_cid") (get release "headers-config-cid"))
         assets (or (:assets release) (get release "assets") {})
-        asset-cids (keep (fn [[_ v]] (when (map? v) (or (:cid v) (get v "cid")))) assets)
+        asset-cids (keep (fn [[_ v]] (when (map? v) (map-get v "cid" :cid))) assets)
         all-cids (distinct (remove nil? (cons hdr-cid asset-cids)))]
     (reduce (fn [acc cid]
               (let [res (resolve-cid-fn rt cid now-ms)]
@@ -1131,7 +1134,7 @@
         raw-subs (or (get body-json "subnets") (get query-params "subnets") (hdr "x-bitecho-subnets"))
         subs (let [v (cond
                        (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
-                       (and (string? raw-subs) (not (str/blank? raw-subs)))
+                       (non-blank-str? raw-subs)
                        (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
                        :else nil)]
                (when (seq v) v))
@@ -1284,7 +1287,7 @@
          :auth-pub auth-pub
          :blob blob
          :desc-wire desc-wire
-         :pubkey (or (get pop-map "pubkey") (:pubkey pop-map))
+         :pubkey (map-get pop-map "pubkey" :pubkey)
          :ptr-res ptr-res
          :pointer (when (:ok? ptr-res) (assoc (:pointer ptr-res) :pointer/timestamp now-ms))}))))
 
@@ -1392,7 +1395,7 @@
     (when (and rel-path (not (str/blank? rel-path)))
       (let [eff-query (or query-str inline-query)
             qcid (some-> (get (core-infra/parse-query-params eff-query) "cid") str str/trim)
-            im-cid (when (and (string? if-match) (not (str/blank? if-match)))
+            im-cid (when (non-blank-str? if-match)
                      (-> if-match str/trim (str/replace #"^\"|\"$" "") str/lower-case))
             pinned-cid (or (when (and qcid (core-infra/valid-cid? qcid)) (core-infra/normalize-cid qcid))
                            (when (and im-cid (core-infra/valid-cid? im-cid)) (core-infra/normalize-cid im-cid)))
@@ -1444,7 +1447,7 @@
                   (let [[d seg] (str/split raw #"/" 2)] [(or domain d d0) seg])
                   [(or domain d0) raw])]
     {:net-uri net :path p
-     :candidates (when (and (string? p) (not (str/blank? p)))
+     :candidates (when (non-blank-str? p)
                    [(str "dir/" net "/" p) (str "dir/" p) (str "directory/" p ".json")])}))
 
 (defn rpc-pointer-get
@@ -1510,9 +1513,9 @@
 (defn prepare-rpc-directory-register
   "Validates RPC directory register request and builds signed fressian blob + record pointer."
   [{:keys [rt inst pop domain rotation-record current-epoch now-ms resolve-existing-fn]}]
-  (let [net-uri (str/lower-case (str/trim (str (or domain (when (map? pop) (or (:domain pop) (get pop "domain")))
+  (let [net-uri (str/lower-case (str/trim (str (or domain (when (map? pop) (map-get pop "domain" :domain))
                                                    (get-in rt [:config :domain]) "bitecho.org"))))
-        raw-p (when (map? pop) (or (:nickname pop) (get pop "nickname")))
+        raw-p (when (map? pop) (map-get pop "nickname" :nickname))
         norm-p (when (and (string? raw-p) (hub-identity/valid-directory-path? raw-p))
                  (hub-identity/normalize-directory-path raw-p))
         ptr-path (when norm-p (str "dir/" net-uri "/" norm-p))
@@ -1583,7 +1586,7 @@
 (defn build-app-redirect-response
   "Canonical `/app` (301) and `/onboard`/`/onboarding`/`/chat` (302) redirect descriptor preserving `?query`."
   [raw-path query-str]
-  (let [loc (if (and (string? query-str) (not (str/blank? query-str))) (str "/app/?" query-str) "/app/")]
+  (let [loc (if (non-blank-str? query-str) (str "/app/?" query-str) "/app/")]
     (cond
       (= raw-path "/app")
       {:status 301 :headers {"Location" loc "Cache-Control" "public, max-age=86400" "Content-Type" "text/plain; charset=utf-8"}
@@ -1743,7 +1746,7 @@
         path-ct (core-infra/content-type-for-file fallback-name)
         ct (cond (and (string? raw-ct) (not (str/blank? raw-ct)) (not (contains? core-infra/default-extension-media-types raw-ct))) raw-ct
                  (not= path-ct "application/octet-stream") path-ct
-                 (and (string? raw-ct) (not (str/blank? raw-ct))) raw-ct
+                 (non-blank-str? raw-ct) raw-ct
                  :else "application/octet-stream")
         etag (str "\"" cid "\"")
         auth-hdrs (cond-> (merge {} extra-headers)
@@ -1796,8 +1799,8 @@
        :diagnose {:type :diagnose :reason :validator-epoch-quorum-failed :detail (:error q-res) :responses (count snaps)}}
       (let [q-thresh (max 1 (long (Math/ceil (/ (* 2.0 (count t-ep)) 3.0))))
             agreed-set (set (:validators q-res))
-            sorted-eps (->> snaps (filter #(contains? agreed-set (or (:validator-pubkey %) (get % "validator_pubkey"))))
-                            (keep #(or (:finalized-epoch %) (get % "finalized_epoch"))) (map long) sort vec)
+            sorted-eps (->> snaps (filter #(contains? agreed-set (map-get % "validator_pubkey" :validator-pubkey)))
+                            (keep #(map-get % "finalized_epoch" :finalized-epoch)) (map long) sort vec)
             agreed (if (seq sorted-eps) (nth sorted-eps (max 0 (- (count sorted-eps) q-thresh)))
                        (long (or (get-in q-res [:snapshot :finalized-epoch]) 0)))]
         (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
@@ -1811,8 +1814,8 @@
   (let [fressian? (str/includes? (str/lower-case (str (or content-type ""))) "fressian")
         parsed (try (if fressian? (fressian/decode-wire body-bytes) (parse-json-fn body-bytes))
                     (catch #?(:clj Exception :cljs :default) _ nil))
-        pop-map (if (and (map? parsed) (map? (or (get parsed "pop") (:pop parsed))))
-                  (or (get parsed "pop") (:pop parsed))
+        pop-map (if (and (map? parsed) (map? (map-get parsed "pop" :pop)))
+                  (map-get parsed "pop" :pop)
                   parsed)]
     {:fressian? fressian?
      :pop-map pop-map
@@ -1853,7 +1856,7 @@
                   (get-in ident [:peer-identity :principal-id]))]
       (when (and pk sk)
         (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
-          (and (string? pid) (not (str/blank? pid))) (assoc :principal-id pid))))))
+          (non-blank-str? pid) (assoc :principal-id pid))))))
 
 (defn init-server-env2-metrics
   "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map (zero pin persist)."
@@ -1878,22 +1881,30 @@
       :else nil)))
 
 (defn- apply-server-shadow-pin-obs
-  [metrics-map wire-version peer-id authenticated? policy]
-  (if-not (and (map? policy) (true? (:pin-persist? policy)))
-    metrics-map
-    (let [prev-e2 (:env2-state metrics-map)
-          [next-e2 _fx] (env2/record-shadow-pin-observation
-                         prev-e2
-                         {:peer-id peer-id
-                          :wire-version wire-version
-                          :authenticated? (true? authenticated?)
-                          :epoch (:epoch policy)
-                          :alias-registry (:alias-registry policy)
-                          :pin-persist? true
-                          :unpin-epoch (:unpin-epoch policy)
-                          :transport-tag (or (:transport-tag policy) :server)})]
-      (cond-> (assoc metrics-map :env2-state next-e2)
-        (not= prev-e2 next-e2) (assoc :shadow-pins-dirty? true)))))
+  ([metrics-map wire-version peer-id authenticated? policy]
+   (apply-server-shadow-pin-obs metrics-map wire-version peer-id authenticated? policy nil))
+  ([metrics-map wire-version peer-id authenticated? policy extra]
+   (if-not (and (map? policy) (true? (:pin-persist? policy)))
+     metrics-map
+     (let [prev-e2 (:env2-state metrics-map)
+           sub-id (:subnet-id extra)
+           eff-sub-min-v (or (:subnet-min-version extra)
+                             (when (string? sub-id)
+                               (get-in policy [:subnet-policies sub-id :min-wire-version])))
+           [next-e2 _fx] (env2/record-shadow-pin-observation
+                          prev-e2
+                          (cond-> {:peer-id peer-id
+                                   :wire-version wire-version
+                                   :authenticated? (true? authenticated?)
+                                   :epoch (:epoch policy)
+                                   :alias-registry (:alias-registry policy)
+                                   :pin-persist? true
+                                   :unpin-epoch (:unpin-epoch policy)
+                                   :transport-tag (or (:transport-tag policy) :server)}
+                            (true? (:v1-mixed-subnet-gossip? extra)) (assoc :v1-mixed-subnet-gossip? true)
+                            (some? eff-sub-min-v) (assoc :subnet-min-version eff-sub-min-v)))]
+       (cond-> (assoc metrics-map :env2-state next-e2)
+         (not= prev-e2 next-e2) (assoc :shadow-pins-dirty? true))))))
 
 (defn record-server-env2-metric
   "Pure reducer applying a Wave 30A/39 metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`, `:fallback-v1`, `:rejected-v2`)
@@ -1909,7 +1920,7 @@
 
          :rx-v2
          (let [pid (:peer-id evt)
-               root (when (and (string? pid) (not (str/blank? pid)))
+               root (when (non-blank-str? pid)
                       (str/lower-case (str/trim pid)))
                caps (or (:env2-peer-caps base) {})
                caps' (cond
@@ -1924,7 +1935,7 @@
            (apply-server-shadow-pin-obs next-base :v2 root (if (contains? evt :authenticated?) (:authenticated? evt) (some? root)) policy))
 
          :rx-v1
-         (apply-server-shadow-pin-obs base :v1 (:peer-id evt) (:authenticated? evt) policy)
+         (apply-server-shadow-pin-obs base :v1 (:peer-id evt) (:authenticated? evt) policy evt)
 
          :fallback-v1
          (let [spec (classify-env2-wire-error (:reason evt))]
@@ -1958,29 +1969,48 @@
     (assoc base :env2-state (:env2-state hyd) :shadow-pins-dirty? false)))
 
 (defn resolve-server-shadow-pin-policy
-  "Pure Wave 39 policy resolver for full-node shadow pin persistence (`full_node_main.cljs` & `shell/http.clj`)."
+  "Pure Wave 39/45 policy resolver for full-node shadow pin persistence (`full_node_main.cljs` & `shell/http.clj`).
+   Correlates rotated ML-DSA-65 principals via `:alias-registry` sourced from the first non-empty
+   `:rotation-registry` across `live-st`, `:relay-state`, `cfg`, or `policy-ctx` (Lumen 728 L2)."
   [policy-ctx live-st]
   (when (map? policy-ctx)
     (let [cfg (or (:config policy-ctx) policy-ctx)
-          pol (core-infra/resolve-full-node-effective-env2-policy policy-ctx live-st cfg)]
-      {:pin-persist? (boolean (and (:ok? pol) (:envelope-v2-pin-persist? pol)))
-       :unpin-epoch (:envelope-v2-unpin-epoch pol)
-       :epoch (long (or (:last-executed-finalized-epoch live-st)
-                        (get-in live-st [:streamlet :finalized-epoch])
-                        (:epoch live-st)
-                        0))
-       :state-dir (or (:state-dir cfg) (:infra-state-dir cfg) (:state-dir policy-ctx))})))
+          relay-st (:relay-state policy-ctx)
+          pol (core-infra/resolve-full-node-effective-env2-policy policy-ctx live-st cfg)
+          non-empty-map (fn [m] (when (and (map? m) (seq m)) m))
+          alias-reg (or (non-empty-map (:rotation-registry live-st))
+                        (non-empty-map (:rotation-registry relay-st))
+                        (non-empty-map (:rotation-registry cfg))
+                        (non-empty-map (:rotation-registry policy-ctx)))
+          sub-pols (or (non-empty-map (:subnet-policies live-st))
+                       (non-empty-map (:subnet-policies relay-st))
+                       (non-empty-map (:subnet-policies cfg)))]
+      (cond-> {:pin-persist? (boolean (and (:ok? pol) (:envelope-v2-pin-persist? pol)))
+               :unpin-epoch (:envelope-v2-unpin-epoch pol)
+               :epoch (long (or (:last-executed-finalized-epoch live-st)
+                                (get-in live-st [:streamlet :finalized-epoch])
+                                (:epoch live-st)
+                                (:epoch relay-st)
+                                0))
+               :state-dir (or (:state-dir cfg) (:infra-state-dir cfg) (:state-dir policy-ctx))}
+        alias-reg (assoc :alias-registry alias-reg)
+        sub-pols (assoc :subnet-policies sub-pols)))))
 
 (defn auth-src->v1-metric-event
-  "Pure Wave 39 H2 helper: converts an authenticated `:v 1` `extract-authenticated-relay-send-source`
-   result into a `:rx-v1` shadow-pin metric event (`nil` for `:v 2` or unauthenticated sources)."
+  "Pure Wave 39 H2 / Wave 45 Finding B helper: converts an authenticated `:v 1`
+   `extract-authenticated-relay-send-source` result into a `:rx-v1` shadow-pin metric event
+   (preserving `:v1-mixed-subnet-gossip?` and `:subnet-id` for `D5` mixed-subnet gossip)."
   [auth-src]
   (when (and (map? auth-src)
              (true? (:authenticated? auth-src))
              (= 1 (:wire-version auth-src))
              (string? (:source-pubkey auth-src))
              (not (str/blank? (:source-pubkey auth-src))))
-    {:type :rx-v1 :peer-id (:source-pubkey auth-src) :authenticated? true}))
+    (cond-> {:type :rx-v1
+             :peer-id (:source-pubkey auth-src)
+             :authenticated? true
+             :v1-mixed-subnet-gossip? (true? (:v1-mixed-subnet-gossip? auth-src))}
+      (string? (:subnet-id auth-src)) (assoc :subnet-id (:subnet-id auth-src)))))
 
 (defn plan-server-shadow-pin-persist
   "Pure Wave 39 debounced/flush planner for `<state-dir>/env2-shadow-pins.edn`.
@@ -2052,6 +2082,7 @@
      "env2_pin_persisted_count" (:persisted-count sh)
      "env2_would_reject_downgrade_count" (:would-reject-downgrade-count sh)
      "env2_unpinned_v1_rx_count" (:unpinned-v1-rx-count sh)
+     "env2_mixed_subnet_v1_gossip_allowed_count" (:mixed-subnet-v1-gossip-allowed-count sh)
      "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh)}))
 
 (defn format-validator-env2-statusz-suffix
@@ -2068,7 +2099,7 @@
 
 (defn- normalize-peer-host
   [raw]
-  (when (and (string? raw) (not (str/blank? raw)))
+  (when (non-blank-str? raw)
     (-> (str/lower-case (str/trim raw))
         (str/replace #"^https?://" "")
         (str/split #"/" 2)
@@ -2078,7 +2109,7 @@
 
 (defn- strip-ed25519-spki-prefix
   [pk]
-  (when (and (string? pk) (not (str/blank? pk)))
+  (when (non-blank-str? pk)
     (let [s (str/lower-case (str/trim pk))]
       (if (and (= 88 (count s)) (str/starts-with? s "302a300506032b6570032100"))
         (subs s 24)
@@ -2088,9 +2119,9 @@
   [entry val-keys-maps]
   (let [direct (cond
                  (string? entry) entry
-                 (map? entry) (or (:principal-id entry) (get entry "principal_id"))
+                 (map? entry) (map-get entry "principal_id" :principal-id)
                  :else nil)]
-    (if (and (string? direct) (not (str/blank? direct)))
+    (if (non-blank-str? direct)
       (str/trim direct)
       (when (map? entry)
         (when-let [pk (or (:pubkey entry) (:pubkey-hex entry) (get entry "pubkey"))]
@@ -2099,8 +2130,8 @@
             (some (fn [vm]
                     (when (map? vm)
                       (when-let [ve (or (get vm pk-lc) (get vm raw64))]
-                        (let [pid (if (string? ve) ve (or (:principal-id ve) (get ve "principal_id")))]
-                          (when (and (string? pid) (not (str/blank? pid)))
+                        (let [pid (if (string? ve) ve (map-get ve "principal_id" :principal-id))]
+                          (when (non-blank-str? pid)
                             (str/trim pid))))))
                   val-keys-maps)))))))
 
@@ -2111,7 +2142,7 @@
    2-hop `:cluster :nodes :pubkey` SPKI -> raw-64 `:validator-keys` join) so outbound
    `select-outbound-wire-version` matches `:env2-peer-caps` learned via authenticated `:rx-v2`."
   [raw-peer-id cfg live-state env2-metrics]
-  (when (and (string? raw-peer-id) (not (str/blank? raw-peer-id)))
+  (when (non-blank-str? raw-peer-id)
     (let [raw-norm (str/lower-case (str/trim raw-peer-id))
           caps (or (:env2-peer-caps env2-metrics) {})]
       (if (contains? caps raw-norm)
@@ -2171,9 +2202,9 @@
              :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? pol false))}
       signer (assoc :mldsa65-signer signer)
       (seq caps) (assoc :env2-state {:emit-v2? emit? :peer-caps caps})
-      (and (string? eff-peer-id) (not (str/blank? eff-peer-id))) (assoc :peer-id eff-peer-id)
+      (non-blank-str? eff-peer-id) (assoc :peer-id eff-peer-id)
       (some? peer-supports-v2?) (assoc :peer-supports-v2? (boolean peer-supports-v2?))
-      (and (string? eff-net) (not (str/blank? eff-net))) (assoc :net-uri eff-net)
+      (non-blank-str? eff-net) (assoc :net-uri eff-net)
       (integer? epoch) (assoc :epoch (long epoch))
       (true? skip-wire-bytes?) (assoc :skip-wire-bytes? true))))
 
@@ -2223,7 +2254,7 @@
                (catch #?(:clj Exception :cljs :default) _ nil))]
     (if (map? u)
       (let [snd (:sender u)
-            auth-snd? (boolean (and (string? snd) (not (str/blank? snd))))]
+            auth-snd? (boolean (non-blank-str? snd))]
         (if (= 2 (:envelope-version u))
           {:unwrapped u
            :wire-version :v2
@@ -2231,7 +2262,13 @@
           {:unwrapped u
            :wire-version :v1
            :metric-event (when auth-snd?
-                           {:type :rx-v1 :peer-id snd :authenticated? true})}))
+                           (let [mixed? (env2/v1-mixed-subnet-gossip-frame? u)
+                                 sub-id (when mixed? (env2/extract-v1-mixed-gossip-subnet-id u))]
+                             (cond-> {:type :rx-v1
+                                      :peer-id snd
+                                      :authenticated? true
+                                      :v1-mixed-subnet-gossip? mixed?}
+                               (string? sub-id) (assoc :subnet-id sub-id))))}))
       (let [probe (when (or (fressian/bytes? raw-msg) (env2/envelope-v2-candidate-map? raw-msg))
                     (try (env2/decode-inbound-wire-v1-or-v2 raw-msg unwrap-opts)
                          (catch #?(:clj Exception :cljs :default) _ nil)))

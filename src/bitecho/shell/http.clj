@@ -1353,7 +1353,9 @@
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
                  _ (when-not replicated?
-                     (let [pol (server-shared/resolve-server-shadow-pin-policy config nil)
+                     (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
+                           pol (server-shared/resolve-server-shadow-pin-policy
+                                (assoc config :relay-state @relay-atom) live-st)
                            rec! #(swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric % pol)
                            auth-src (relay/extract-authenticated-relay-send-source
                                      env (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")
@@ -2503,8 +2505,10 @@
                                                        (let [env2-opts (server-shared/build-agent-unwrap-opts config)
                                                              u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
                                                              _ (when-let [me (:metric-event u-res)]
-                                                                 (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me
-                                                                        (server-shared/resolve-server-shadow-pin-policy config nil)))
+                                                                 (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)]
+                                                                   (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me
+                                                                          (server-shared/resolve-server-shadow-pin-policy
+                                                                           (assoc config :relay-state @relay-atom) live-st))))
                                                              _ (when-let [d (:diagnose u-res)]
                                                                  (infra/apply-shell-event! shell-atom d))
                                                              unwrapped (:unwrapped u-res)

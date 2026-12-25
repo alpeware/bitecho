@@ -34,6 +34,7 @@
 ;; =============================================================================
 
 (declare decode-browser-wire-bounded)
+(defn- non-blank-str? [v] (and (string? v) (not (str/blank? v))))
 
 (def max-diagnostic-events
   "Maximum number of diagnostic lifecycle events retained in bounded ring buffers."
@@ -2685,7 +2686,7 @@
       (pos? open-n) (or tr-name "webrtc")
       (true? relay-fallback-active?) "http-relay"
       (some? tr-name) tr-name
-      (and (string? relay-url) (not (str/blank? relay-url))) "http-relay"
+      (non-blank-str? relay-url) "http-relay"
       :else "webrtc")))
 
 (defn disconnect-sessions-p2p
@@ -3007,7 +3008,7 @@
 
 (defn- parse-semver-tuple
   [v]
-  (when (and (string? v) (not (str/blank? v)))
+  (when (non-blank-str? v)
     (let [clean (-> (str/trim v)
                     (str/replace #"^v" "")
                     (str/split #"[-+]")
@@ -3113,15 +3114,15 @@
                       (get offer-or-id "caller_x25519")
                       (get offer-or-id "caller-ephemeral-pub")
                       (get offer-or-id "caller_ephemeral_pub"))
-            has-x? (and (string? raw-x) (not (str/blank? raw-x)))]
+            has-x? (non-blank-str? raw-x)]
         (cond
-          (and (string? sid) (not (str/blank? sid)) (contains? pending sid))
+          (and (non-blank-str? sid) (contains? pending sid))
           {:mode :mesh-channel :session-id sid}
 
           has-x?
           {:mode :p2p-direct :offer offer-or-id :caller-x25519 raw-x}
 
-          (and (string? sid) (not (str/blank? sid)))
+          (non-blank-str? sid)
           {:mode :invalid :error "missing-x25519-key" :session-id sid}
 
           :else
@@ -3170,7 +3171,7 @@
 (defn select-browser-relay-urls
   "Pure helper selecting the ordered relay URLs for browser broadcast/envelope polling (BIP-027 S6.7)."
   [explicit-relay-url]
-  (if (and (string? explicit-relay-url) (not (str/blank? explicit-relay-url)))
+  (if (non-blank-str? explicit-relay-url)
     [(str/trim explicit-relay-url)]
     default-browser-relay-urls))
 
@@ -3759,7 +3760,7 @@
     (let [origin (when-let [[_ m] (re-find #"^(https?://[^/?#]+)" norm)]
                    (str/lower-case m))
           eff-allowed (into (or allowed-origins trusted-directory-origins)
-                            (when (and (string? self-origin) (not (str/blank? self-origin)))
+                            (when (non-blank-str? self-origin)
                               [(str/lower-case (str/replace (str/trim self-origin) #"/+$" ""))]))]
       (boolean
        (and origin
@@ -3769,7 +3770,7 @@
 (defn- ordered-directory-bases
   [primary-raw {:keys [self-origin allowed-origins]}]
   (let [norm-primary (normalize-valid-http-base-url primary-raw)
-        norm-self (when (and (string? self-origin) (not (str/blank? self-origin)))
+        norm-self (when (non-blank-str? self-origin)
                     (normalize-valid-http-base-url self-origin))
         cands [norm-primary
                norm-self
@@ -4225,7 +4226,7 @@
                               (str/lower-case (str/trim (str r)))))
                           (when (map? alias-reg)
                             (when-let [r (principal/resolve-authoritative-id alias-reg norm)]
-                              (when (and (string? r) (not (str/blank? r)))
+                              (when (non-blank-str? r)
                                 (str/lower-case (str/trim r))))))
           aliases (cond-> (conj (set (or (principal/identity-alias-set norm alias-reg) #{})) norm)
                     mapped-root (into (conj (set (or (principal/identity-alias-set mapped-root alias-reg) #{}))
@@ -4233,6 +4234,78 @@
           ta (or (:tier-a-pins e2) {})
           tb (or (:tier-b-pins e2) {})]
       (boolean (some #(or (contains? ta %) (contains? tb %)) aliases)))))
+
+(def ^:private browser-v1-gossip-types
+  #{:receive-gossip :broadcast :p2p-broadcast :p2p-encrypted-broadcast})
+
+(def ^:private browser-v1-inner-broadcast-types
+  #{:broadcast :p2p-broadcast :p2p-encrypted-broadcast})
+
+(def ^:private browser-v1-type-tag-keys
+  [:bitecho/type :type "bitecho/type" "type"])
+
+(def ^:private browser-v1-non-gossip-discriminators
+  [:transfer "transfer" :validator-pubkey "validator-pubkey" "validator_pubkey"
+   :rpc-req "rpc_req" :cmd "cmd" :op "op"])
+
+(defn- browser-v1-envelope-layers
+  [m]
+  (let [ev (when (map? (:event m)) (:event m))
+        msg (or (when (map? (:message m)) (:message m))
+                (when (and ev (map? (:message ev))) (:message ev)))
+        p-entry (some (fn [mp]
+                        (when (map? mp)
+                          (cond
+                            (contains? mp :payload) [:present (:payload mp)]
+                            (contains? mp "payload") [:present (get mp "payload")]
+                            :else nil)))
+                      [msg ev m])
+        raw-p (when p-entry (second p-entry))
+        inner (cond
+                (map? raw-p) raw-p
+                (fressian/bytes? raw-p)
+                (let [r (try (fressian/decode-wire-bounded raw-p fressian/default-v1-compat-decode-opts)
+                             (catch #?(:clj Exception :cljs :default) _ nil))]
+                  (when (and (map? r) (true? (:ok? r)) (map? (:value r)))
+                    (:value r)))
+                :else nil)]
+    {:ev ev :msg msg :has-payload? (some? p-entry) :inner inner}))
+
+(defn- browser-v1-mixed-subnet-gossip-frame?
+  "Pure S5 §5.7-acyclic mirror of `env2/v1-mixed-subnet-gossip-frame?` (Lumen 728 M1 + Vector 1942 M1)."
+  [m]
+  (boolean
+   (when (map? m)
+     (let [{:keys [ev msg has-payload? inner]} (browser-v1-envelope-layers m)
+           has-disc? (fn [mp] (and (map? mp) (some #(contains? mp %) browser-v1-non-gossip-discriminators)))
+           coerce-tag (fn [v]
+                        (cond
+                          (keyword? v) v
+                          (non-blank-str? v) (keyword (str/trim v))
+                          :else :invalid/non-tag))
+           tags-of (fn [mp] (when (map? mp) (keep #(when (contains? mp %) (coerce-tag (get mp %))) browser-v1-type-tag-keys)))]
+       (when-not (or (has-disc? m) (has-disc? ev) (has-disc? msg))
+         (let [outer-tags (concat (tags-of m) (tags-of ev) (tags-of msg))]
+           (when (and (seq outer-tags) (every? browser-v1-gossip-types outer-tags))
+             (if-not has-payload?
+               true
+               (and (map? inner)
+                    (not (has-disc? inner))
+                    (let [inner-tags (tags-of inner)]
+                      (and (seq inner-tags)
+                           (every? browser-v1-inner-broadcast-types inner-tags))))))))))))
+
+(defn- browser-v1-gossip-subnet-id
+  [m]
+  (when (map? m)
+    (let [{:keys [ev msg inner]} (browser-v1-envelope-layers m)
+          pick (fn [mp]
+                 (when (map? mp)
+                   (some (fn [k]
+                           (let [v (get mp k)]
+                             (when (non-blank-str? v) v)))
+                         [:subnet-id "subnet-id" "subnet_id"])))]
+      (some pick [inner msg ev m]))))
 
 (defn record-browser-inbound-env2-event
   "Wave 41 D2 (`Lumen 711 L2`) + Wave 42 D1b (`Lumen 715 L2`): Pure browser inbound Envelope v2
@@ -4281,26 +4354,37 @@
        (if-not authenticated?
          (bump-browser-env2-counter node :env2-unauthenticated-v1-ignored)
          (let [e2 (:env2-state ls)
-               sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))]
+               sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
+               mixed-gossip? (browser-v1-mixed-subnet-gossip-frame? env)
+               sub-id (when mixed-gossip? (browser-v1-gossip-subnet-id env))
+               sub-min-v (or (:subnet-min-version opts-m)
+                             (when (string? sub-id) (get-in ls [:subnet-policies sub-id :min-wire-version])))
+               mixed-allowed? (and mixed-gossip? (not (and (integer? sub-min-v) (>= (long sub-min-v) 2))))]
            (if (and (fn? shadow-pin-obs-fn)
                     (true? (:envelope-v2-pin-persist? pol))
                     (string? sender)
                     (not (str/blank? sender)))
              (let [[e2' fx] (shadow-pin-obs-fn
                              e2
-                             {:peer-id sender :wire-version :v1 :authenticated? true
-                              :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
-                              :alias-registry alias-reg
-                              :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
-                              :transport-tag :browser})
-                   downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))]
+                             (cond-> {:peer-id sender :wire-version :v1 :authenticated? true
+                                      :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
+                                      :alias-registry alias-reg
+                                      :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
+                                      :v1-mixed-subnet-gossip? mixed-gossip?
+                                      :transport-tag :browser}
+                               (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))
+                   downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
+                   gossip-ok? (boolean (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx))]
                (-> node
-                   (bump-browser-env2-counter (if downgrade?
-                                                :env2-would-reject-downgrade-count
-                                                :env2-unpinned-v1-rx-count))
+                   (bump-browser-env2-counter (cond
+                                                downgrade? :env2-would-reject-downgrade-count
+                                                gossip-ok? :env2-mixed-subnet-v1-gossip-allowed
+                                                :else :env2-unpinned-v1-rx-count))
                    (assoc-in [:light-state :env2-state] e2')))
              (bump-browser-env2-counter node (if (browser-sender-pinned? e2 sender alias-reg)
-                                               :env2-would-reject-downgrade-count
+                                               (if mixed-allowed?
+                                                 :env2-mixed-subnet-v1-gossip-allowed
+                                                 :env2-would-reject-downgrade-count)
                                                :env2-unpinned-v1-rx-count)))))))))
 
 (defn build-browser-env2-counters
@@ -4315,6 +4399,8 @@
                  (long (or (:env2-would-reject-downgrade-count diag) 0)))
         unp (max (long (or (:unpinned-v1-rx-count sh-stats) 0))
                  (long (or (:env2-unpinned-v1-rx-count diag) 0)))
+        mxg (max (long (or (:mixed-subnet-v1-gossip-allowed-count sh-stats) 0))
+                 (long (or (:env2-mixed-subnet-v1-gossip-allowed diag) 0)))
         explicit (set (or (:envelope-v2-explicit-cli-keys light-st) #{}))
         ptr-ov (:config-pointer-env2-override light-st)
         pin-per? (if (and (map? ptr-ov)
@@ -4332,6 +4418,7 @@
      "env2_pin_persisted_count" pin-cnt
      "env2_would_reject_downgrade_count" wrc
      "env2_unpinned_v1_rx_count" unp
+     "env2_mixed_subnet_v1_gossip_allowed_count" mxg
      "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
      "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}))
 
@@ -4536,7 +4623,7 @@
 (defn effective-dev-subnet
   "Returns non-blank `subnet-id` or defaults to `bitecho.org/dev`."
   [subnet-id]
-  (str (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
+  (str (or (when (non-blank-str? subnet-id) subnet-id)
            "bitecho.org/dev")))
 
 (defn backup-list-match->pointer-map

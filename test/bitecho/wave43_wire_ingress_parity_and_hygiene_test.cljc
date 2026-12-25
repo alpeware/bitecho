@@ -62,7 +62,8 @@
 (defn- make-v1-wire
   [seat seq-n]
   (let [w (core-mesh/wrap-agent-event-detailed
-           (make-gossip-event seat seq-n) (:ed-pk-hex seat) (:ed-sk seat) nil
+           {:type :receive-offer-header :session-id (str "s-w43-" seq-n) :seq seq-n}
+           (:ed-pk-hex seat) (:ed-sk seat) nil
            {:envelope-v2-emit? false :epoch (+ 360600 seq-n)})]
     {:envelope (:envelope w)
      :bytes (fressian/encode-wire (:envelope w))}))

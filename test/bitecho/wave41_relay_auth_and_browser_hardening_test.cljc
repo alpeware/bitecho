@@ -233,8 +233,8 @@
                                             :tier-b-pins {pinned-pk {:version :v2 :first-v2-epoch 360000 :last-v2-epoch 360050}}}}}
           ;; Unpinned v1 -> bumps :env2-unpinned-v1-rx-count, NOT downgrade
           node1 (browser/record-browser-inbound-env2-event node0 {:sender unpinned-pk :type :broadcast} nil nil {:authenticated? true})
-          ;; Pinned v2 -> v1 -> bumps :env2-would-reject-downgrade-count, NOT unpinned
-          node2 (browser/record-browser-inbound-env2-event node1 {:sender pinned-pk :type :broadcast} nil nil {:authenticated? true})
+          ;; Pinned v2 -> unicast v1 -> bumps :env2-would-reject-downgrade-count, NOT unpinned
+          node2 (browser/record-browser-inbound-env2-event node1 {:sender pinned-pk :type :sealed-message} nil nil {:authenticated? true})
           ;; Native v2 -> bumps :env2-rx-count
           node3 (browser/record-browser-inbound-env2-event node2 {:from pinned-pk :v 2} :v2 nil {:authenticated? true})
           ;; Rejected -> bumps :env2-rejected-count
@@ -256,7 +256,7 @@
           node1 (browser/record-browser-inbound-env2-event
                  node0 {:from peer-pk :v 2} :v2 env2/record-shadow-pin-observation {:authenticated? true})
           node2 (browser/record-browser-inbound-env2-event
-                 node1 {:sender peer-pk :type :broadcast} nil env2/record-shadow-pin-observation {:authenticated? true})
+                 node1 {:sender peer-pk :type :sealed-message} nil env2/record-shadow-pin-observation {:authenticated? true})
           counters (browser/build-browser-env2-counters (:light-state node2))]
       (is (= "shadow-active" (get counters "env2_pin_status")))
       (is (= 1 (get counters "env2_pin_persisted_count")))
