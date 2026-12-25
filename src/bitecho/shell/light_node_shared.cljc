@@ -3793,18 +3793,6 @@
                #(step! next-pos)))))]
     (step! initial-pos)))
 
-(defn handle-mcp-jsonrpc-line!
-  "Shared single-line MCP JSON-RPC 2.0 dispatcher used by `run-mcp!` on JVM & Node.js."
-  [line parse-json write-json exec-cmd-fn]
-  (let [trimmed (str/trim (str line))]
-    (when-not (str/blank? trimmed)
-      (let [req-map (parse-json trimmed)]
-        (if (map? req-map)
-          (mcp/handle-jsonrpc-request req-map exec-cmd-fn write-json)
-          {"jsonrpc" "2.0"
-           "id" nil
-           "error" {"code" -32700 "message" "Parse error"}})))))
-
 (defn handle-mcp-jsonrpc-line-async!
   "Async shared single-line MCP JSON-RPC 2.0 dispatcher calling `(on-done resp-map-or-nil)`."
   [line parse-json write-json exec-cmd-async-fn on-done]

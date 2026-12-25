@@ -65,7 +65,6 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
-            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl]
             [cljs.reader :as edn]
@@ -7821,39 +7820,6 @@
       require-pqc? (assoc :require-pqc? true)
       require-pqc-validator-qc? (assoc :require-pqc-validator-qc? true)
       enable-peer-devops-admin? (assoc :enable-peer-devops-admin? true))))
-
-(defn execute-devops-admin-host-op!
-  "BIP-053 PR 2 structured `:devops-admin` host executor for full-nodes.
-   Strictly opt-in via `:enable-peer-devops-admin? true` (`--enable-peer-devops-admin`),
-   uses `peer-rpc/build-devops-admin-argv` + `child_process.execFileSync` with fixed
-   binary paths, array argv, bounded timeout & maxBuffer (ZERO `sh -c`!)."
-  [cfg op-map]
-  (if-not (true? (:enable-peer-devops-admin? cfg))
-    {:ok? false :error :devops-admin-disabled}
-    (let [spec (peer-rpc/build-devops-admin-argv op-map)]
-      (if-not (:ok? spec)
-        spec
-        (if (= :in-process-blob-gc (:bin spec))
-          {:ok? true :op :blob-gc :idempotency-key (:idempotency-key spec) :status "scheduled"}
-          (try
-            (let [cp (js/require "node:child_process")
-                  out (.execFileSync cp
-                                     (:bin spec)
-                                     (clj->js (:argv spec))
-                                     #js {"encoding" "utf8"
-                                          "timeout" (:timeout-ms spec)
-                                          "maxBuffer" (:max-bytes spec)
-                                          "shell" false})]
-              {:ok? true
-               :verb (:verb spec)
-               :idempotency-key (:idempotency-key spec)
-               :output (peer-rpc/redact-string-secrets (str out))})
-            (catch :default e
-              {:ok? false
-               :verb (:verb spec)
-               :error :devops-admin-exec-failed
-               :detail (peer-rpc/sanitize-error-detail
-                        (peer-rpc/redact-string-secrets (or (.-message e) (str e))))})))))))
 
 (defn- parse-infra-cli-config
   [argv]

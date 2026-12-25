@@ -13,7 +13,6 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
-            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.deploy.core :as deploy]
@@ -1715,13 +1714,6 @@
 (def apply-conn-event!
   "Canonical alias for `ln-shared/apply-conn-event!` bound to `:jvm-light-node` & `api/close!`."
   (partial ln-shared/apply-conn-event! :jvm-light-node #(api/close! %)))
-
-(defn select-jvm-transports
-  "BIP-042 §2.4: Selects peer transports for the JVM runtime via pure `disco/select-transports`."
-  [conn-atom peer-pk opts]
-  (let [{:keys [transports effects]} (disco/select-transports (:disco @conn-atom) peer-pk :jvm)]
-    (ln-shared/execute-conn-effects! effects (assoc (or opts {}) :close-node! api/close!))
-    transports))
 
 (defn fetch-transport-descriptors-from-relays!
   "BIP-042 Stage 1: Fetches `bitecho.org/infra @ capability/<peer-pk>/transport` signed pointer

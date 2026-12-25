@@ -757,21 +757,6 @@
   ([rt path now-ms]
    (server-shared/resolve-path-blob! rt path now-ms resolve-cid-blob!)))
 
-(defn apply-app-release!
-  "Atomically applies a BIP-017b release transition to `(:app-release-atom rt)`
-   and forwards any `:diagnose` effects to `(:shell-atom rt)`."
-  [rt event]
-  (if-let [ar-atom (:app-release-atom rt)]
-    (let [effs (server-shared/step-atom-pair! ar-atom #(app-release/transition % event))]
-      (doseq [eff effs]
-        (when (= :diagnose (:type eff))
-          (apply-shell-event! (:shell-atom rt)
-                              {:type :diagnose
-                               :reason (or (:kind eff) :app-release-diagnose)
-                               :detail (:reason eff)})))
-      {:state @ar-atom :effects effs})
-    {:state nil :effects []}))
-
 (defn resolve-app-release-asset!
   "Resolves `/app/*` requests atomically against the `web/app/release` pointer when present.
    Returns `{:ok? false :fallback? true}` when no `web/app/release` pointer exists yet."

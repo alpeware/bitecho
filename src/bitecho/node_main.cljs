@@ -16,7 +16,6 @@
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
-            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.deploy.core :as deploy]
@@ -36,7 +35,6 @@
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.identity-shared :as id-shared]
@@ -2749,13 +2747,6 @@
   "Canonical alias for `ln-shared/apply-conn-event!` bound to `:node-light-node` & `api/close!`."
   (partial ln-shared/apply-conn-event! :node-light-node #(api/close! %)))
 
-(defn select-node-transports
-  "BIP-042 §2.4: Selects peer transports for the Node.js runtime via pure `disco/select-transports`."
-  [conn-atom peer-pk opts]
-  (let [{:keys [transports effects]} (disco/select-transports (:disco @conn-atom) peer-pk :node)]
-    (ln-shared/execute-conn-effects! effects (assoc (or opts {}) :close-node! api/close!))
-    transports))
-
 (def discover-peer-transports!
   "Canonical alias for `bitecho.shell.light-node-shared/discover-peer-transports!` (`BIP-042` Stage 1)."
   (partial ln-shared/discover-peer-transports! apply-conn-event!))
@@ -5226,52 +5217,6 @@
           (let [dfd (.openSync ^js node-fs (.dirname ^js node-path mp) "r")]
             (try (.fsyncSync ^js node-fs dfd) (finally (.closeSync ^js node-fs dfd))))
           (catch :default _ nil)))})))
-
-(defn store-node-archival-keybox!
-  "BIP-050 Wave 2 (`W2.5`): Stores an archival epoch master key into `<state-dir>/identity/keystore.enc.edn`
-   (`0600` + `fsync` + parent dir `fsync`) STRICTLY BEFORE invoking `on-receipt-saved!` for `state.fressian`."
-  [state-dir passphrase {:keys [subnet-id key-epoch epoch-master-key bundle-cid settled-epoch
-                                on-keystore-saved! on-receipt-saved! now-ms]}]
-  (let [identity-dir (.join ^js node-path (str state-dir) "identity")
-        enc-file (.join ^js node-path identity-dir "keystore.enc.edn")
-        plan (tarchive/plan-keybox-first-write {:subnet-id subnet-id :key-epoch key-epoch :charges 1})]
-    (cond
-      (not (.existsSync ^js node-fs enc-file))
-      {:ok? false :error :encrypted-keystore-required}
-
-      (str/blank? (str passphrase))
-      {:ok? false :error :keystore-passphrase-required}
-
-      :else
-      (let [cur-ks (edn/read-string (.readFileSync ^js node-fs enc-file "utf8"))
-            store-res (kp/store-archival-keybox
-                       cur-ks passphrase
-                       {:subnet-id subnet-id
-                        :key-epoch key-epoch
-                        :epoch-master-key epoch-master-key
-                        :bundle-cid bundle-cid
-                        :now-ms now-ms})]
-        (if-not (:ok? store-res)
-          store-res
-          (do
-            (node-shell/atomic-write-file! (str enc-file) (pr-str (:keystore store-res)) 0600)
-            (try
-              (let [dfd (.openSync ^js node-fs identity-dir "r")]
-                (try (.fsyncSync ^js node-fs dfd) (finally (.closeSync ^js node-fs dfd))))
-              (catch :default _ nil))
-            (when (fn? on-keystore-saved!) (on-keystore-saved!))
-            (let [receipt {:bundle-cid (when (string? bundle-cid)
-                                         (str/lower-case (str/trim bundle-cid)))
-                           :settled-epoch (long (or settled-epoch 0))
-                           :key-epoch (:key-epoch store-res)
-                           :subnet-id (:subnet-id store-res)}]
-              (when (fn? on-receipt-saved!) (on-receipt-saved! receipt))
-              {:ok? true
-               :write-order (:write-order plan)
-               :subnet-id (:subnet-id store-res)
-               :key-epoch (:key-epoch store-res)
-               :archival-keyboxes (:archival-keyboxes store-res)
-               :receipt receipt})))))))
 
 (def reconcile-archival-startup!
   "Canonical alias for `bitecho.shell.light-node-shared/reconcile-archival-startup!` (`BIP-050` W2.5)."

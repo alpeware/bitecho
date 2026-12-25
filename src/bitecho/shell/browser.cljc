@@ -1747,10 +1747,6 @@
                   (update-in st [:light-state :diagnostics reason] (fnil inc 0))
                   (update-in st [:diagnostics reason] (fnil inc 0)))))))))
 
-(def idb-schema-version
-  "BIP-025 §2.5 (V3): Atomic IndexedDB schema version (v1 -> v2) adding lossy `\"bitecho-blob-cache\"`."
-  2)
-
 #?(:cljs
    (defn- idb-has-store?
      "Closure `:advanced`-safe `db.objectStoreNames.contains(name)` check (V3)."
@@ -1778,32 +1774,6 @@
            (idb-create-store! db "bitecho-state"))
          (when-not (idb-has-store? db "bitecho-blob-cache")
            (idb-create-store! db "bitecho-blob-cache"))))))
-
-(defn estimate-browser-cache-budget!
-  "BIP-025 §2.5 & §3.2 (V3): Queries `navigator.storage.estimate()` via Closure `:advanced`-safe
-   `gobj/get` accessors, invoking `(cb budget-bytes)` with `min(512 MiB, 50% quota)`.
-   Gracefully falls back to `512 MiB` in restricted/private contexts or JVM."
-  [cb]
-  (let [fallback cache/default-browser-max-cache-bytes]
-    #?(:cljs
-       (try
-         (let [nav (when (exists? js/navigator) js/navigator)
-               storage (when nav (gobj/get nav "storage"))
-               est-fn (when storage (gobj/get storage "estimate"))]
-           (if (fn? est-fn)
-             (-> (.call est-fn storage)
-                 (.then (fn [res]
-                          (let [quota (when res (gobj/get res "quota"))
-                                budget (if (and (number? quota) (pos? quota))
-                                         (min fallback (long (* 0.5 (double quota))))
-                                         fallback)]
-                            (when cb (cb budget)))))
-                 (.catch (fn [_] (when cb (cb fallback)))))
-             (when cb (cb fallback))))
-         (catch :default _
-           (when cb (cb fallback))))
-       :clj
-       (do (when cb (cb fallback)) fallback))))
 
 (defn persist-blob-cache-entry!
   "BIP-025 §2.5 (V3, A4): Persists a lossy/reconstructible blob `{:bytes u8 :meta m}` under CID
@@ -2118,25 +2088,6 @@
 ;; =============================================================================
 ;; HTTPS Bootstrap & Directory Fetch (CORS)
 ;; =============================================================================
-
-(defn fetch-descriptor
-  "Fetches bootstrap or directory descriptor from HTTPS endpoint with CORS mode."
-  [url cb]
-  #?(:cljs
-     (if (and (exists? js/fetch) (some? js/fetch))
-       (-> (.fetch js/globalThis url (clj->js {:mode "cors"}))
-           (.then (fn [res] (.text res)))
-           (.then (fn [txt] (cb nil txt)))
-           (.catch (fn [err] (cb err nil))))
-       (cb (js/Error. "fetch-unavailable") nil))
-     :clj
-     (try
-       (let [txt (slurp url)]
-         (cb nil txt))
-       (catch Exception e
-         (cb e nil)))))
-
-;; =============================================================================
 ;; Async WebCrypto Boundary
 ;; =============================================================================
 
@@ -2158,14 +2109,6 @@
   []
   #?(:cljs (and (exists? js/RTCPeerConnection) (some? js/RTCPeerConnection))
      :clj false))
-
-(defn create-mock-channel
-  "Creates a mock channel pair for deterministic multi-peer testing."
-  [target-callback-atom]
-  {:send (fn [data]
-           (when-let [cb @target-callback-atom]
-             (cb data)))
-   :close (fn [] nil)})
 
 (defn dispatch-conn-event!
   "Applies a connection lifecycle event to conn-atom via pure transition-conn reducer,

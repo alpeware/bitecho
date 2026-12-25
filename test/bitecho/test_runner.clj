@@ -190,6 +190,7 @@
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
             [bitecho.governance.core-test]
+            [bitecho.homoiconic-compression-ratchet-test]
             [bitecho.http-compression-test]
             [bitecho.hub-persistence-test]
             [bitecho.hub-wire-ingress-test]
