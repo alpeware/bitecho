@@ -32,12 +32,13 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Wave 39 monotonic structural compression ratchets (post-Gate-1 + 0-caller offset).
+  "Wave 40 monotonic structural compression ratchets (browser backup async-sign + WebRTC +
+   env2 readiness + browser_main monolith shave + 21 verified 0-caller deletions).
    Tighten monotonically at the exit of every unification wave (floor up, max-* down)."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9693.5
-   :min-cljc-share 0.7661
-   :max-ns-sexprs 17010
+   :max-sexprs-per-cap 9692.5
+   :min-cljc-share 0.7664
+   :max-ns-sexprs 16850
    :min-live-capabilities 35})
 
 (def ^:private parse-opts
@@ -52,7 +53,7 @@
    :readers (fn [_tag] identity)})
 
 (def ^:private deleted-zero-caller-defs
-  "Confirmed 0-prod-caller, 0-test-caller definitions removed in Waves 38-39."
+  "Confirmed 0-prod-caller, 0-test-caller definitions removed in Waves 38-40."
   #{"execute-devops-admin-host-op!"
     "store-node-archival-keybox!"
     "select-node-transports"
@@ -72,7 +73,29 @@
     "build-auto-sync-result-event"
     "build-off-heap-attribution"
     "prune-stale-buckets"
-    "has-disk-blob?"})
+    "has-disk-blob?"
+    ;; Wave 40 deletions
+    "lifecycle-cancel-service"
+    "validate-mode-config"
+    "status-diagnostics"
+    "verify-quote-escrow"
+    "validate-circle-discipline"
+    "pin-checkpoint-descriptors"
+    "pin-checkpoints"
+    "build-default-p2p-candidates"
+    "pause-agent"
+    "resume-agent"
+    "collector-enabled-for-node-type?"
+    "retract-bip"
+    "retract-directory-entry"
+    "retract-session-meta"
+    "remove-subnet-instance"
+    "noble-mlkem768-available?"
+    "noble-mldsa65-available?"
+    "persistable-head-record"
+    "large-network-config"
+    "collector-node-type-matrix"
+    "default-fleet-nodes"})
 
 (defn count-compound
   "Counts compound AST forms deterministically across Clojure/CLJC/CLJS forms.

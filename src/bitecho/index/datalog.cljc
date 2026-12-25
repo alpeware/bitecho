@@ -1128,12 +1128,6 @@
              (sort-by :bounty/key cmp/compare-values)
              vec)))))
 
-(defn retract-bip
-  "Monotonically retracts all datoms for governance BIP `[subnet bip-id]`."
-  [ri subnet bip-id]
-  (let [ri0 (or ri (init-read-index))]
-    (update ri0 :db retract-entity (bip-eid subnet bip-id))))
-
 (defn upsert-bip
   "BIP-034 PR 3: Atomically retracts prior datoms for `[subnet bip-id]` and asserts
    normalized scalar governance BIP attributes."
@@ -1193,15 +1187,6 @@
                      row))))
          (sort-by :bip/key cmp/compare-values)
          vec)))
-
-(defn retract-directory-entry
-  "Monotonically retracts all datoms for directory cache URI `uri`."
-  [ri uri]
-  (let [ri0 (or ri (init-read-index))
-        u (norm-lower uri)]
-    (if (or (nil? u) (str/blank? u))
-      ri0
-      (update ri0 :db retract-entity (dir-eid u)))))
 
 (defn upsert-directory-entry
   "BIP-034 PR 3: Atomically retracts prior datoms for `uri` and asserts normalized
@@ -1272,15 +1257,6 @@
                      row))))
          (sort-by :dir/uri cmp/compare-values)
          vec)))
-
-(defn retract-session-meta
-  "Monotonically retracts all metadata datoms for session `session-id`."
-  [ri session-id]
-  (let [ri0 (or ri (init-read-index))
-        sid (norm-str session-id)]
-    (if (or (nil? sid) (str/blank? sid))
-      ri0
-      (update ri0 :db retract-entity (session-eid sid)))))
 
 (defn upsert-session-meta
   "BIP-034 PR 3: Metadata-only session projection with a hard secrets boundary.

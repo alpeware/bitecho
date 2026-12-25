@@ -8,8 +8,10 @@
      (durable-subnet-policy-only per `S3-internal` and `Prism 147`).
    - 0 atoms, 0 wall-clock calls, 0 I/O, 0 `pr-str`, 0 direct `:diagnostics` updates,
      0 static SCI/Edamame/puzzle requires."
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.data :as data]
             [bitecho.core.record :as record]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
@@ -186,16 +188,11 @@
             (fail-record (:error norm-res))
             {:ok? true :pointer ptr :effects []}))))))
 
-(defn sign-record-pointer
-  "Canonical Phase-1 signed Record writer helper (`BIP-059-S5b r2` §2.3.1):
-   1. Strips any `:pointer/retention-policy` / `:retention-policy` so v1 signed bytes
-      (`bitecho-pointer-v1` / `bitecho-pointer-v2`) NEVER include retention metadata (`Prism 147`).
-   2. Stamps explicit `:pointer/leader-term` (default `0` for non-leader writes, rejecting
-      negative or non-integer values fail-closed).
-   3. Validates via `record/normalize-record` (path traversal, CID, seq, mode, delta depth).
-   4. Signs via `data/sign-pointer` so 100% of `924152e`/`e658f4e` readers verify unchanged."
-  ([authority-privkey ptr] (sign-record-pointer authority-privkey ptr {}))
-  ([authority-privkey ptr opts]
+(defn prepare-record-pointer-unsigned
+  "Wave 40 M1: Pure unsigned Record pointer preparation returning `{:ok? true :canon ... :signing-bytes ...}`
+   or fail-closed `{:ok? false :error ... :effects [...]}` for sync & async signers."
+  ([ptr] (prepare-record-pointer-unsigned ptr {}))
+  ([ptr opts]
    (if-not (map? ptr)
      (fail-record :malformed-pointer)
      (let [raw-term (cond
@@ -204,18 +201,37 @@
                       (contains? ptr :leader-term) (:leader-term ptr)
                       :else 0)
            term-res (parse-optional-safe-int raw-term)]
-       (cond
-         (not (and (:ok? term-res) (some? (:value term-res)) (>= (:value term-res) 0)))
+       (if-not (and (:ok? term-res) (some? (:value term-res)) (>= (:value term-res) 0))
          (fail-record :invalid-leader-term {:leader-term raw-term})
-
-         :else
          (let [sanitized (-> ptr
                              (dissoc :pointer/retention-policy :retention-policy :leader-term)
                              (assoc :pointer/leader-term (:value term-res)))
                norm-res (record/normalize-record sanitized)]
            (if-not (:ok? norm-res)
              (fail-record (:error norm-res))
-             (let [signed (data/sign-pointer authority-privkey sanitized)]
+             (let [canon (data/canonical-pointer-map sanitized)
+                   payload (data/canonical-pointer-signing-payload canon)]
                {:ok? true
-                :pointer signed
+                :canon canon
+                :sanitized sanitized
+                :signing-bytes (crypto/canonical-signing-bytes payload)
                 :effects []}))))))))
+
+(defn finalize-record-pointer-with-sig
+  "Wave 40 M1: Attaches hex/bytes signature `sig` to `prepare-record-pointer-unsigned`."
+  [prep sig]
+  (let [sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+    {:ok? true
+     :pointer (assoc (:canon prep) :pointer/sig (str/lower-case sig-hex))
+     :effects []}))
+
+(defn sign-record-pointer
+  "Canonical Phase-1 signed Record writer helper (`BIP-059-S5b r2` §2.3.1)."
+  ([authority-privkey ptr] (sign-record-pointer authority-privkey ptr {}))
+  ([authority-privkey ptr opts]
+   (let [prep (prepare-record-pointer-unsigned ptr opts)]
+     (if-not (:ok? prep)
+       prep
+       {:ok? true
+        :pointer (data/sign-pointer authority-privkey (:sanitized prep))
+        :effects []}))))

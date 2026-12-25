@@ -278,6 +278,7 @@
             [bitecho.wave16c-light-node-hub-migration-and-l1-test]
             [bitecho.wave37-e2-micro-cpu-resilience-test]
             [bitecho.wave39-gate1-pin-parity-and-fresh-probe-test]
+            [bitecho.wave40-browser-backup-async-webrtc-and-env2-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

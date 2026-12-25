@@ -38,12 +38,6 @@
         inst (or (:instance instance-state) instance-state)]
     (assoc-in mux [:subnets sid] (assoc inst :subnet-id sid))))
 
-(defn remove-subnet-instance
-  "Removes a subnet state machine instance from the multiplexer."
-  [mux subnet-id]
-  (let [sid (str (or subnet-id "global"))]
-    (update mux :subnets dissoc sid)))
-
 (defn- handle-multiplexed-anchor-effects
   "Propagates any child-to-parent :anchor-to-parent effects across registered subnets in `mux`."
   [mux effects now-ms]
@@ -789,20 +783,6 @@
     (update-in state [:supervised-agents agent-id :activity-log]
                (fnil conj [])
                (assoc event :logged-at (or (:epoch state) 0)))
-    state))
-
-(defn pause-agent
-  "Pauses an agent's delegated authority."
-  [state agent-id]
-  (if (get-in state [:supervised-agents agent-id])
-    (assoc-in state [:supervised-agents agent-id :status] :paused)
-    state))
-
-(defn resume-agent
-  "Resumes an agent's delegated authority."
-  [state agent-id]
-  (if (get-in state [:supervised-agents agent-id])
-    (assoc-in state [:supervised-agents agent-id :status] :active)
     state))
 
 (def revoke-agent-dac

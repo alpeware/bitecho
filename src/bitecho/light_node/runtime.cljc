@@ -591,16 +591,6 @@
             "locked_pid" (:locked-pid lock-res)
             "diagnose" "duplicate-serve-instance-rejected"})))
 
-(defn build-default-p2p-candidates
-  "Builds default LAN/mDNS P2P candidate URIs when `ingress-port` is positive."
-  [mdns-host lan-ip ingress-port]
-  (let [p (int (or ingress-port 0))]
-    (if (pos? p)
-      [(str "udp://" mdns-host ":" p)
-       (str "udp://" lan-ip ":" p)
-       (str "tcp://" lan-ip ":" p)]
-      [])))
-
 (defn build-serve-ready-event
   "Builds the canonical `ready` or `connection-failed` event emitted at `run-serve!` startup."
   [conn-res opts]

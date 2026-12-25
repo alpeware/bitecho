@@ -8,12 +8,6 @@
   "Canonical schema identifier for summarized Bitecho statusz telemetry."
   "bitecho/statusz-dashboard-v1")
 
-(def default-fleet-nodes
-  "Default ordered infra relay endpoints displayed in the Fleet Statusz Dashboard."
-  [{:id "ns1" :label "ns1.bitecho.org" :url "https://ns1.bitecho.org/statusz"}
-   {:id "ns2" :label "ns2.bitecho.org" :url "https://ns2.bitecho.org/statusz"}
-   {:id "ns3" :label "ns3.bitecho.org" :url "https://ns3.bitecho.org/statusz"}])
-
 (def default-alert-thresholds
   "Default operational warning thresholds mirrored across UI and pure Sans-IO evaluators."
   {:lag-p95-warn-ms 500

@@ -254,32 +254,6 @@
       :dropped 0
       :diagnostics-count 0})))
 
-(defn persistable-head-record
-  "Returns only the persistable Pointer CAS head record (never runtime liveness)."
-  [rolodex]
-  (select-keys (:head rolodex) [:seq :head-cid :gen :memory-head-cid]))
-
-(defn status-diagnostics
-  "Surfaces counted diagnostics and generation-tagged lifecycle status (Rule 4 & Rule 5)."
-  [rolodex]
-  {:phase (:phase rolodex)
-   :generation (:generation rolodex)
-   :node-role (:node-role rolodex)
-   :owner-pubkeys (:owner-pubkeys rolodex)
-   :retention-policy (:retention-policy rolodex)
-   :effective-caps (or (:effective-caps rolodex) mc/default-cap-ceilings)
-   :rotation-grace-epochs (or (:rotation-grace-epochs rolodex) mc/min-rotation-grace-epochs)
-   :persistent-session-count (count (:open-sessions rolodex))
-   :ephemeral-socket-count (count (:ephemeral-sockets rolodex))
-   :total-bytes-at-rest (:total-bytes-at-rest rolodex)
-   :rotation-epoch (:rotation-epoch rolodex)
-   :entries-since-rotation (:entries-since-rotation rolodex)
-   :last-error (:last-error rolodex)
-   :dropped (:dropped rolodex)
-   :diagnostics-count (:diagnostics-count rolodex)
-   :head (persistable-head-record rolodex)
-   :burned-seqs (:burned-seqs rolodex)})
-
 (defn- halt-with-diagnose
   [rolodex code detail]
   (let [next-count (inc (:diagnostics-count rolodex))

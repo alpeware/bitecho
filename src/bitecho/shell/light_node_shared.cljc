@@ -884,16 +884,50 @@
                                                                      (assoc outcome :now-ms (now-ms)))]
                                                       (reset! state-atom (:state committed))
                                                       (:response committed))
-                                                    (:response res-map)))]
+                                                    (:response res-map)))
+                                                sync-and-save!
+                                                (fn []
+                                                  ((:sync-conn-diagnostics! io) state-atom conn-atom)
+                                                  (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
+                                                    ((:save-state-async! io) state-file @state-atom)))
+                                                route-cp-fail!
+                                                (fn [env err]
+                                                  (swap! state-atom
+                                                         (fn [st]
+                                                           (:state (deploy/route-control-plane-envelope
+                                                                    (assoc st :connected? false :connection-error err)
+                                                                    env
+                                                                    (light-rt/build-control-plane-failure-channels relay-url))))))
+                                                finish-send-err!
+                                                (fn [err kind {:keys [commit-intent? keep-connected? mark-disconnected?]}]
+                                                  (if (= verb "send")
+                                                    (do
+                                                      (when commit-intent?
+                                                        (when-let [intent (:fanout-intent res)]
+                                                          (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome
+                                                                                      % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)})))))
+                                                      (when keep-connected?
+                                                        (swap! state-atom assoc :connected? true :connection-error nil))
+                                                      (sync-and-save!)
+                                                      (finish-immediate! (light-rt/build-send-failure-response verb res err kind)))
+                                                    (do
+                                                      (swap! state-atom
+                                                             (fn [st]
+                                                               (let [rolled (if (some? mark-disconnected?)
+                                                                              (light-rt/merge-p2p-sessions-on-rollback prev-state st err {:mark-disconnected? mark-disconnected?})
+                                                                              (light-rt/merge-p2p-sessions-on-rollback prev-state st err))]
+                                                                 (if keep-connected?
+                                                                   (assoc rolled :connected? true :connection-error nil)
+                                                                   rolled))))
+                                                      ((:sync-conn-diagnostics! io) state-atom conn-atom)
+                                                      (finish-immediate! (light-rt/build-send-failure-response verb res err kind)))))]
                                             (if-not needs-net?
                                               (let [final-resp (if deferred-forward?
                                                                  (do
                                                                    (swap! state-atom update-in [:diagnostics :shuttle-import-forward-deferred] (fnil inc 0))
                                                                    (assoc (:response res) "pending_forward_count" (count (:net-envelopes res))))
                                                                  (:response res))]
-                                                ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                  ((:save-state-async! io) state-file @state-atom))
+                                                (sync-and-save!)
                                                 (finish-resp! final-resp))
                                               (let [replay-envs (when (= verb "register-home-set")
                                                                   (hub-session/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity)))
@@ -916,9 +950,7 @@
                                                                                                   :mesh-submitted? mesh-ok?
                                                                                                   :mesh-peers-targeted (max (long (or (:mesh-peers-targeted route-res) 0))
                                                                                                                             (if mirror-ok? 1 0))))]
-                                                                       ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                       (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                         ((:save-state-async! io) state-file @state-atom))
+                                                                       (sync-and-save!)
                                                                        (finish-resp! committed-resp)))))]
                                                             (if-let [route-async! (:send-routed-envelopes-async! io)]
                                                               (route-async! live-envs (when live-now? @conn-atom) p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity) after-route!)
@@ -960,9 +992,7 @@
                                                                                         :mesh-peers-targeted (if mesh-ok? 1 0)
                                                                                         :p2p-peers-targeted (if sent-ingress? 1 0)})]
                                                                    (swap! state-atom assoc :connected? true :connection-error nil)
-                                                                   ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                   (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                     ((:save-state-async! io) state-file @state-atom))
+                                                                   (sync-and-save!)
                                                                    (finish-resp! committed-resp))
 
                                                                  perm-err
@@ -973,18 +1003,7 @@
                                                                       (cond-> {:type :send-rejected :error perm-err}
                                                                         (some? perm-status) (assoc :status perm-status))
                                                                       conn-opts))
-                                                                   (if (= verb "send")
-                                                                     (do
-                                                                       (when-let [intent (:fanout-intent res)]
-                                                                         (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error perm-err :now-ms (now-ms)}))))
-                                                                       ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                       (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                         ((:save-state-async! io) state-file @state-atom))
-                                                                       (finish-immediate! (light-rt/build-send-failure-response verb res perm-err :send-failed)))
-                                                                     (do
-                                                                       (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % perm-err {:mark-disconnected? false}))
-                                                                       ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                       (finish-immediate! (light-rt/build-send-failure-response verb res perm-err :send-failed)))))
+                                                                   (finish-send-err! perm-err :send-failed {:commit-intent? true :mark-disconnected? false}))
 
                                                                  :else
                                                                  (do
@@ -1019,9 +1038,7 @@
                                                                                                           :mesh-peers-targeted 1
                                                                                                           :p2p-peers-targeted 0})]
                                                                                      (swap! state-atom assoc :connected? true :connection-error nil)
-                                                                                     ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                     (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                                       ((:save-state-async! io) state-file @state-atom))
+                                                                                     (sync-and-save!)
                                                                                      (finish-resp! committed-resp))
                                                                                    (let [perm2? (and (map? sent2-res) (true? (:permanent? sent2-res)))
                                                                                          st2 (when (map? sent2-res) (:status sent2-res))
@@ -1034,60 +1051,17 @@
                                                                                             (cond-> {:type :send-rejected :error err :generation target-gen}
                                                                                               (some? st2) (assoc :status st2))
                                                                                             conn-opts))
-                                                                                         (if (= verb "send")
-                                                                                           (do
-                                                                                             (when-let [intent (:fanout-intent res)]
-                                                                                               (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
-                                                                                             (swap! state-atom assoc :connected? true :connection-error nil)
-                                                                                             ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                             (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                                               ((:save-state-async! io) state-file @state-atom))
-                                                                                             (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed)))
-                                                                                           (do
-                                                                                             (swap! state-atom #(assoc (light-rt/merge-p2p-sessions-on-rollback prev-state % err {:mark-disconnected? false})
-                                                                                                                       :connected? true :connection-error nil))
-                                                                                             ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                             (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed)))))
+                                                                                         (finish-send-err! err :send-failed {:commit-intent? true :keep-connected? true :mark-disconnected? false}))
                                                                                        (do
-                                                                                         (swap! state-atom
-                                                                                                (fn [st]
-                                                                                                  (:state (deploy/route-control-plane-envelope
-                                                                                                           (assoc st :connected? false :connection-error err)
-                                                                                                           (first all-envs)
-                                                                                                           (light-rt/build-control-plane-failure-channels relay-url)))))
+                                                                                         (route-cp-fail! (first all-envs) err)
                                                                                          (when conn-atom
                                                                                            ((:apply-conn-event! io) conn-atom {:type :send-failed :error err :generation target-gen} conn-opts))
-                                                                                         (if (= verb "send")
-                                                                                           (do
-                                                                                             (when-let [intent (:fanout-intent res)]
-                                                                                               (swap! state-atom #(:state (hub-dispatch/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
-                                                                                             ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                             (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                                               ((:save-state-async! io) state-file @state-atom))
-                                                                                             (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed)))
-                                                                                           (do
-                                                                                             (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % err))
-                                                                                             ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                             (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed))))))))))))
+                                                                                         (finish-send-err! err :send-failed {:commit-intent? true})))))))))
                                                                           (let [err (or (:error reconn) "listener-disabled")]
                                                                             (when conn-atom
                                                                               ((:apply-conn-event! io) conn-atom {:type :dial-failed :error err :node (:node reconn) :generation target-gen} conn-opts))
-                                                                            (swap! state-atom
-                                                                                   (fn [st]
-                                                                                     (:state (deploy/route-control-plane-envelope
-                                                                                              (assoc st :connected? false :connection-error err)
-                                                                                              (first live-envs)
-                                                                                              (light-rt/build-control-plane-failure-channels relay-url)))))
-                                                                            (if (= verb "send")
-                                                                              (do
-                                                                                ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                                  ((:save-state-async! io) state-file @state-atom))
-                                                                                (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed)))
-                                                                              (do
-                                                                                (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % err))
-                                                                                ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                                (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed)))))))))))))))]
+                                                                            (route-cp-fail! (first live-envs) err)
+                                                                            (finish-send-err! err :dial-failed {}))))))))))))]
                                                     (if currently-live?
                                                       (send-async! @conn-atom live-envs on-val-result!)
                                                       (on-val-result! false))))))))]
@@ -2918,15 +2892,61 @@
           (:fallback-reason wrapped) (assoc :fallback-reason (:fallback-reason wrapped))
           (:diagnose wrapped) (assoc :diagnose (:diagnose wrapped)))))))
 
+(defn- run-async-ed25519-sign!
+  "Wave 40 D1/M1 + Lumen 710 #1: Single-call CPS wrapper around `(:sign-bytes-async! io)`
+   validating 64-byte Ed25519 signatures and failing closed on error/throw/double-callback."
+  [sign-async! sb on-sig on-fail]
+  (let [done? (volatile! false)
+        once (fn [f v] (when-not @done? (vreset! done? true) (f v)))]
+    (try
+      (sign-async!
+       sb
+       (fn [sres]
+         (let [sig (if (map? sres) (when (:ok? sres) (:sig sres)) sres)]
+           (if (and (some? sig) (fressian/bytes? sig) (= 64 (fressian/count-bytes sig)))
+             (once on-sig sig)
+             (once on-fail (or (when (map? sres) (:error sres)) :invalid-signature-bytes))))))
+      (catch #?(:clj Exception :cljs :default) _
+        (once on-fail :signer-threw)))))
+
+(defn- build-signed-storage-rpc-envelope-cps!
+  "Wave 40 D1 + Lumen 710 #1: CPS envelope builder supporting both sync `:privkey-bytes`
+   and async `(:sign-bytes-async! io)` (non-extractable WebCrypto/WebAuthn)."
+  [rpc-req {:keys [pubkey-hex privkey-bytes] :as opts} io on-built]
+  (let [sign-async! (:sign-bytes-async! io)]
+    (if (or (some? privkey-bytes) (not (fn? sign-async!)))
+      (on-built (build-signed-storage-rpc-envelope rpc-req opts))
+      (let [v (rpc/validate-rpc-req rpc-req)]
+        (cond
+          (not (:ok? v))
+          (on-built v)
+
+          (or (not (string? pubkey-hex)) (str/blank? pubkey-hex))
+          (on-built {:ok? false
+                     :error :missing-signing-credentials
+                     :diagnose {:effect :diagnose :type :diagnose :reason :missing-signing-credentials :op (:op rpc-req)}})
+
+          :else
+          (let [prep (core-mesh/prepare-agent-event-v1-unsigned rpc-req pubkey-hex nil)]
+            (run-async-ed25519-sign!
+             sign-async! (:signing-bytes prep)
+             (fn [sig]
+               (on-built {:ok? true
+                          :rpc-req rpc-req
+                          :wire-bytes (core-mesh/encode-agent-envelope-wire
+                                       (core-mesh/finalize-agent-event-v1-with-sig prep sig))
+                          :wire-version :v1}))
+             (fn [cause]
+               (on-built {:ok? false
+                          :error :storage-rpc-async-sign-failed
+                          :diagnose {:effect :diagnose :type :diagnose :reason :storage-rpc-async-sign-failed
+                                     :op (:op rpc-req) :cause cause}})))))))))
+
 (defn execute-storage-rpc-wire-first!
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Shared cross-platform CPS-capable executor
-   for signed storage RPCs (`:blob-put-chunk`, `:blob-get-chunk`, `:pointer-put`,
-   `:pointer-get`) across JVM, Node.js, and Browser shells.
-   - Prefers `:wire` (DataChannel/UDP) with zero HTTP calls when available.
-   - Transparently falls back to `:http` (`POST /relay/v1/send` carrying the exact
-     same signed binary Fressian `:rpc-req` envelope) with counted `:rpc-http-fallback`
-     diagnostic when wire is unavailable or fails.
-   - Honors explicit `--relay-only` cleanly without fallback diagnostics."
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3 + Wave 40 D1: Shared cross-platform CPS-capable executor
+   for signed storage RPCs (`:blob-put-chunk`, `:blob-get-chunk`, `:pointer-put`, `:pointer-get`)
+   across JVM, Node.js, and Browser shells (supporting both sync `:privkey-bytes` and async
+   `(:sign-bytes-async! io)` for non-extractable WebCrypto/WebAuthn)."
   [state-atom rpc-req opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (fn [diag]
@@ -2934,101 +2954,108 @@
                          (when (atom-instance? state-atom)
                            (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
                          (when (fn? emit-diag!) (emit-diag! diag))))
-        built (build-signed-storage-rpc-envelope rpc-req opts)]
-    (if-not (:ok? built)
-      (do
-        (record-diag! (:diagnose built))
-        (on-done {:ok? false :error (:error built) :diagnose (:diagnose built)}))
-      (let [_ (when (:diagnose built)
-                (record-diag! (:diagnose built)))
-            _ (when state-atom
-                (cond
-                  (= :v2 (:wire-version built))
-                  (try (swap! state-atom update-in [:diagnostics :env2-tx-count] (fnil inc 0))
-                       (catch #?(:clj Exception :cljs :default) _ nil))
+        done? (volatile! false)
+        finish-once! (fn [res]
+                       (when-not @done?
+                         (vreset! done? true)
+                         (on-done res)))]
+    (build-signed-storage-rpc-envelope-cps!
+     rpc-req opts io
+     (fn [built]
+       (if-not (:ok? built)
+         (do
+           (record-diag! (:diagnose built))
+           (finish-once! {:ok? false :error (:error built) :diagnose (:diagnose built)}))
+         (let [_ (when (:diagnose built)
+                   (record-diag! (:diagnose built)))
+               _ (when state-atom
+                   (cond
+                     (= :v2 (:wire-version built))
+                     (try (swap! state-atom update-in [:diagnostics :env2-tx-count] (fnil inc 0))
+                          (catch #?(:clj Exception :cljs :default) _ nil))
 
-                  (true? (:envelope-v2-emit? (resolve-light-node-env2-wrap-opts opts)))
-                  (try (swap! state-atom update-in [:diagnostics :env2-fallback-v1-count] (fnil inc 0))
-                       (catch #?(:clj Exception :cljs :default) _ nil))))
-            wire-bytes (:wire-bytes built)
-            http-url (or (:http-url opts) (:relay-url opts))
-            relay-endpoint (storage-rpc-relay-endpoint http-url)
-            wire-available? (boolean (and (fn? (:send-wire-rpc! io))
-                                          (if (contains? opts :wire-available?)
-                                            (:wire-available? opts)
-                                            true)))
-            plan (rpc/choose-rpc-transport-order
-                  {:op (:op rpc-req)
-                   :relay-only? (boolean (:relay-only? opts))
-                   :transport (:transport opts)
-                   :wire-available? wire-available?
-                   :http-fallback-url relay-endpoint})
-            unwrap-res (fn [transport fallback? raw-out]
-                         (let [rpc-res (:rpc-res raw-out)]
-                           (cond
-                             (not (:ok? raw-out))
-                             (let [safe-rpc-err (sanitize-http-rpc-error (:rpc-error raw-out))
-                                   safe-detail (sanitize-http-rpc-detail (:detail raw-out))]
-                               (cond-> {:ok? false
-                                        :transport transport
-                                        :fallback? (boolean fallback?)
-                                        :error (or (sanitize-http-rpc-error (:error raw-out)) :rpc-transport-failed)}
-                                 (number? (:status raw-out)) (assoc :status (:status raw-out))
-                                 (some? safe-rpc-err) (assoc :rpc-error safe-rpc-err)
-                                 (some? (:rpc-res raw-out)) (assoc :rpc-res (:rpc-res raw-out))
-                                 (some? safe-detail) (assoc :detail safe-detail)))
+                     (true? (:envelope-v2-emit? (resolve-light-node-env2-wrap-opts opts)))
+                     (try (swap! state-atom update-in [:diagnostics :env2-fallback-v1-count] (fnil inc 0))
+                          (catch #?(:clj Exception :cljs :default) _ nil))))
+               wire-bytes (:wire-bytes built)
+               http-url (or (:http-url opts) (:relay-url opts))
+               relay-endpoint (storage-rpc-relay-endpoint http-url)
+               wire-available? (boolean (and (fn? (:send-wire-rpc! io))
+                                             (if (contains? opts :wire-available?)
+                                               (:wire-available? opts)
+                                               true)))
+               plan (rpc/choose-rpc-transport-order
+                     {:op (:op rpc-req)
+                      :relay-only? (boolean (:relay-only? opts))
+                      :transport (:transport opts)
+                      :wire-available? wire-available?
+                      :http-fallback-url relay-endpoint})
+               unwrap-res (fn [transport fallback? raw-out]
+                            (let [rpc-res (:rpc-res raw-out)]
+                              (cond
+                                (not (:ok? raw-out))
+                                (let [safe-rpc-err (sanitize-http-rpc-error (:rpc-error raw-out))
+                                      safe-detail (sanitize-http-rpc-detail (:detail raw-out))]
+                                  (cond-> {:ok? false
+                                           :transport transport
+                                           :fallback? (boolean fallback?)
+                                           :error (or (sanitize-http-rpc-error (:error raw-out)) :rpc-transport-failed)}
+                                    (number? (:status raw-out)) (assoc :status (:status raw-out))
+                                    (some? safe-rpc-err) (assoc :rpc-error safe-rpc-err)
+                                    (some? (:rpc-res raw-out)) (assoc :rpc-res (:rpc-res raw-out))
+                                    (some? safe-detail) (assoc :detail safe-detail)))
 
-                             (not (:ok? (rpc/validate-rpc-res rpc-res)))
-                             {:ok? false
-                              :transport transport
-                              :fallback? (boolean fallback?)
-                              :error :invalid-rpc-response}
+                                (not (:ok? (rpc/validate-rpc-res rpc-res)))
+                                {:ok? false
+                                 :transport transport
+                                 :fallback? (boolean fallback?)
+                                 :error :invalid-rpc-response}
 
-                             (not (:ok? rpc-res))
-                             {:ok? false
-                              :transport transport
-                              :fallback? (boolean fallback?)
-                              :error (or (:error rpc-res) :rpc-failed)
-                              :data (:data rpc-res)}
+                                (not (:ok? rpc-res))
+                                {:ok? false
+                                 :transport transport
+                                 :fallback? (boolean fallback?)
+                                 :error (or (:error rpc-res) :rpc-failed)
+                                 :data (:data rpc-res)}
 
-                             :else
-                             {:ok? true
-                              :transport transport
-                              :fallback? (boolean fallback?)
-                              :data (:data rpc-res)
-                              :rpc-res rpc-res})))
-            run-http! (fn [fallback?]
-                        (if (and (fn? (:send-http-rpc! io)) relay-endpoint)
-                          ((:send-http-rpc! io)
-                           relay-endpoint wire-bytes rpc-req
-                           (fn [http-out]
-                             (on-done (unwrap-res :http fallback? http-out))))
-                          (on-done {:ok? false :error :http-rpc-adapter-missing})))]
-        (cond
-          (= [:http] (:order plan))
-          (do
-            (when-let [d (:diagnose plan)]
-              (record-diag! d))
-            (run-http! (not (:explicit-http? plan))))
+                                :else
+                                {:ok? true
+                                 :transport transport
+                                 :fallback? (boolean fallback?)
+                                 :data (:data rpc-res)
+                                 :rpc-res rpc-res})))
+               run-http! (fn [fallback?]
+                           (if (and (fn? (:send-http-rpc! io)) relay-endpoint)
+                             ((:send-http-rpc! io)
+                              relay-endpoint wire-bytes rpc-req
+                              (fn [http-out]
+                                (finish-once! (unwrap-res :http fallback? http-out))))
+                             (finish-once! {:ok? false :error :http-rpc-adapter-missing})))]
+           (cond
+             (= [:http] (:order plan))
+             (do
+               (when-let [d (:diagnose plan)]
+                 (record-diag! d))
+               (run-http! (not (:explicit-http? plan))))
 
-          (= :wire (first (:order plan)))
-          ((:send-wire-rpc! io)
-           wire-bytes rpc-req
-           (fn [wire-out]
-             (let [parsed (unwrap-res :wire false wire-out)]
-               (if (:ok? parsed)
-                 (on-done parsed)
-                 (if (and (= [:wire :http] (:order plan)) relay-endpoint (not (:rpc-res wire-out)))
-                   (do
-                     (record-diag! (rpc/make-http-fallback-diagnose (:op rpc-req) (or (:error wire-out) :wire-failed)))
-                     (run-http! true))
-                   (on-done parsed))))))
+             (= :wire (first (:order plan)))
+             ((:send-wire-rpc! io)
+              wire-bytes rpc-req
+              (fn [wire-out]
+                (let [parsed (unwrap-res :wire false wire-out)]
+                  (if (:ok? parsed)
+                    (finish-once! parsed)
+                    (if (and (= [:wire :http] (:order plan)) relay-endpoint (not (:rpc-res wire-out)))
+                      (do
+                        (record-diag! (rpc/make-http-fallback-diagnose (:op rpc-req) (or (:error wire-out) :wire-failed)))
+                        (run-http! true))
+                      (finish-once! parsed))))))
 
-          :else
-          (do
-            (when-let [d (:diagnose plan)]
-              (record-diag! d))
-            (on-done {:ok? false :error (or (:error plan) :no-transport-available)})))))))
+             :else
+             (do
+               (when-let [d (:diagnose plan)]
+                 (record-diag! d))
+               (finish-once! {:ok? false :error (or (:error plan) :no-transport-available)})))))))))
 
 (defonce ^:private storage-rpc-req-seq (atom 0))
 
@@ -3066,73 +3093,61 @@
                 ((:emit-diagnose! io) (:diagnose sel))))
             nil))))))
 
+(defn- dispatch-storage-rpc!
+  [state-atom op prefix {:keys [req-id voucher spend-dac-id]} payload opts io on-done]
+  (let [eff-req-id (or req-id (next-storage-rpc-req-id prefix))
+        eff-voucher (resolve-storage-rpc-voucher state-atom op eff-req-id voucher spend-dac-id opts io)]
+    (execute-storage-rpc-wire-first! state-atom (rpc/make-rpc-req eff-req-id op payload eff-voucher) opts io on-done)))
+
 (defn storage-rpc-put-chunk!
   "Uploads a single stateless `<= 192 KiB` content-addressed chunk via signed `:blob-put-chunk` RPC."
-  [state-atom {:keys [req-id cid bytes media-type subnet voucher spend-dac-id]} opts io on-done]
-  (let [eff-cid (or cid (when bytes (crypto/sha256-hex bytes)))
-        eff-req-id (or req-id (next-storage-rpc-req-id "blob-put"))
-        eff-voucher (resolve-storage-rpc-voucher state-atom :blob-put-chunk eff-req-id voucher spend-dac-id opts io)
-        req (rpc/make-rpc-req eff-req-id
-                              :blob-put-chunk
-                              (cond-> {:cid eff-cid :bytes bytes}
-                                media-type (assoc :media-type media-type)
-                                subnet (assoc :subnet subnet))
-                              eff-voucher)]
-    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+  [state-atom {:keys [cid bytes media-type subnet] :as params} opts io on-done]
+  (dispatch-storage-rpc!
+   state-atom :blob-put-chunk "blob-put" params
+   (cond-> {:cid (or cid (when bytes (crypto/sha256-hex bytes))) :bytes bytes}
+     media-type (assoc :media-type media-type)
+     subnet (assoc :subnet subnet))
+   opts io on-done))
 
 (defn storage-rpc-blob-get-chunk!
   "Fetches a `<= 192 KiB` blob slice via signed `:blob-get-chunk` RPC."
-  [state-atom {:keys [req-id cid offset length subnet voucher spend-dac-id]} opts io on-done]
-  (let [eff-req-id (or req-id (next-storage-rpc-req-id "blob-get"))
-        eff-voucher (resolve-storage-rpc-voucher state-atom :blob-get-chunk eff-req-id voucher spend-dac-id opts io)
-        req (rpc/make-rpc-req eff-req-id
-                              :blob-get-chunk
-                              (cond-> {:cid cid
-                                       :offset (long (or offset 0))
-                                       :length (long (or length rpc/max-blob-chunk-bytes))}
-                                subnet (assoc :subnet subnet))
-                              eff-voucher)]
-    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+  [state-atom {:keys [cid offset length subnet] :as params} opts io on-done]
+  (dispatch-storage-rpc!
+   state-atom :blob-get-chunk "blob-get" params
+   (cond-> {:cid cid :offset (long (or offset 0)) :length (long (or length rpc/max-blob-chunk-bytes))}
+     subnet (assoc :subnet subnet))
+   opts io on-done))
 
 (defn storage-rpc-pointer-put!
   "Publishes a signed pointer via signed `:pointer-put` RPC."
-  [state-atom {:keys [req-id pointer subnet path voucher spend-dac-id]} opts io on-done]
-  (let [eff-req-id (or req-id (next-storage-rpc-req-id "ptr-put"))
-        eff-voucher (resolve-storage-rpc-voucher state-atom :pointer-put eff-req-id voucher spend-dac-id opts io)
-        req (rpc/make-rpc-req eff-req-id
-                              :pointer-put
-                              (cond-> {:pointer pointer}
-                                subnet (assoc :subnet-id subnet)
-                                path (assoc :path path))
-                              eff-voucher)]
-    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+  [state-atom {:keys [pointer subnet path] :as params} opts io on-done]
+  (dispatch-storage-rpc!
+   state-atom :pointer-put "ptr-put" params
+   (cond-> {:pointer pointer}
+     subnet (assoc :subnet-id subnet)
+     path (assoc :path path))
+   opts io on-done))
 
 (defn storage-rpc-pointer-get!
   "Fetches a signed pointer via signed `:pointer-get` RPC."
-  [state-atom {:keys [req-id subnet path voucher spend-dac-id]} opts io on-done]
-  (let [eff-req-id (or req-id (next-storage-rpc-req-id "ptr-get"))
-        eff-voucher (resolve-storage-rpc-voucher state-atom :pointer-get eff-req-id voucher spend-dac-id opts io)
-        req (rpc/make-rpc-req eff-req-id
-                              :pointer-get
-                              (cond-> {:path path}
-                                subnet (assoc :subnet-id subnet))
-                              eff-voucher)]
-    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+  [state-atom {:keys [subnet path] :as params} opts io on-done]
+  (dispatch-storage-rpc!
+   state-atom :pointer-get "ptr-get" params
+   (cond-> {:path path}
+     subnet (assoc :subnet-id subnet))
+   opts io on-done))
 
 (defn storage-rpc-datalog-query!
   "Executes a Mode B or indexed `:datalog-query` RPC request over wire/HTTP with optional Spend-DAC voucher (`W2.3`)."
-  [state-atom {:keys [req-id datalog query subnet voucher spend-dac-id]} opts io on-done]
-  (let [eff-req-id (or req-id (next-storage-rpc-req-id "dl-q"))
-        eff-voucher (resolve-storage-rpc-voucher state-atom :datalog-query eff-req-id voucher spend-dac-id opts io)
-        q-payload (or query datalog)
-        req (rpc/make-rpc-req eff-req-id
-                              :datalog-query
-                              (cond-> {}
-                                (some? datalog) (assoc :datalog datalog)
-                                (some? q-payload) (assoc :query q-payload)
-                                subnet (assoc :subnet-id subnet))
-                              eff-voucher)]
-    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+  [state-atom {:keys [datalog query subnet] :as params} opts io on-done]
+  (let [q-payload (or query datalog)]
+    (dispatch-storage-rpc!
+     state-atom :datalog-query "dl-q" params
+     (cond-> {}
+       (some? datalog) (assoc :datalog datalog)
+       (some? q-payload) (assoc :query q-payload)
+       subnet (assoc :subnet-id subnet))
+     opts io on-done)))
 
 (defn emit-legacy-artifact-rep-envelopes?
   "Pure helper (L2 Storage-RPC parity): returns true only when an artifact/storage put
@@ -3187,24 +3202,40 @@
              (contains? direct-refusal-errors err)
              (contains? storage-semantic-errors rpc-err)))))
 
-(defn- retarget-and-resign-pointer
-  "Re-targets `pointer` to `target-cid` and re-signs via `rc/sign-record-pointer` when
-   `privkey-bytes` is supplied, preserving `:pointer/timestamp` and `:pointer/replicas`.
-   Returns `{:ok? true :pointer ptr}` or fail-closed `{:ok? false :error ... :effects ...}`."
-  [pointer target-cid privkey-bytes]
+(defn- retarget-and-resign-pointer-cps!
+  "Wave 40 M1: CPS pointer re-target & re-sign supporting both sync `privkey-bytes`
+   and async `(:sign-bytes-async! io)` (non-extractable WebCrypto/WebAuthn > 192 KiB)."
+  [pointer target-cid privkey-bytes io on-res]
   (let [retargeted (cond-> (assoc pointer :pointer/target target-cid)
                      (contains? pointer :pointer/cid) (assoc :pointer/cid target-cid)
                      (nil? (:pointer/proof pointer)) (assoc :pointer/proof {:proof/type :self})
-                     (nil? (:pointer/leader-term pointer)) (assoc :pointer/leader-term 1))]
-    (if privkey-bytes
+                     (nil? (:pointer/leader-term pointer)) (assoc :pointer/leader-term 1))
+        attach-meta (fn [p]
+                      (cond-> p
+                        (:pointer/timestamp pointer) (assoc :pointer/timestamp (:pointer/timestamp pointer))
+                        (seq (:pointer/replicas pointer)) (assoc :pointer/replicas (:pointer/replicas pointer))))
+        sign-async! (:sign-bytes-async! io)]
+    (cond
+      privkey-bytes
       (let [res (rc/sign-record-pointer privkey-bytes retargeted)]
-        (if-not (:ok? res)
-          res
-          {:ok? true
-           :pointer (cond-> (:pointer res)
-                      (:pointer/timestamp pointer) (assoc :pointer/timestamp (:pointer/timestamp pointer))
-                      (seq (:pointer/replicas pointer)) (assoc :pointer/replicas (:pointer/replicas pointer)))}))
-      {:ok? true :pointer retargeted})))
+        (on-res (if-not (:ok? res) res {:ok? true :pointer (attach-meta (:pointer res))})))
+
+      (fn? sign-async!)
+      (let [prep (rc/prepare-record-pointer-unsigned retargeted)]
+        (if-not (:ok? prep)
+          (on-res prep)
+          (run-async-ed25519-sign!
+           sign-async! (:signing-bytes prep)
+           (fn [sig]
+             (on-res {:ok? true :pointer (attach-meta (:pointer (rc/finalize-record-pointer-with-sig prep sig)))}))
+           (fn [cause]
+             (on-res {:ok? false
+                      :error :storage-rpc-async-sign-failed
+                      :effects [{:effect :diagnose :type :diagnose :reason :storage-rpc-async-sign-failed
+                                 :stage :pointer-resign :cause cause}]})))))
+
+      :else
+      (on-res {:ok? true :pointer retargeted}))))
 
 (defn storage-rpc-put-artifact!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b + FIX-STORAGE-RPC-MULTICHUNK-PUT:
@@ -3254,38 +3285,25 @@
                                           :storage-rpc? true
                                           :transport (:transport blob-res)
                                           :blob-res blob-res}
-                                         extra-res))))]
+                                         extra-res))))
+        fail-diag! (fn [reason diag-extra base-res res-extra]
+                     (let [diag (merge {:effect :diagnose :type :diagnose :reason reason :op :blob-put-chunk} diag-extra)]
+                       (record-diag! diag)
+                       (on-done (merge base-res res-extra {:diagnose diag}))))]
     (cond
       (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes) (true? (:single-chunk-only? opts)))
-      (let [diag {:effect :diagnose
-                  :type :diagnose
-                  :reason :chunk-length-exceeds-mtu
-                  :op :blob-put-chunk
-                  :size-bytes (byte-len raw-bytes)
-                  :max-bytes rpc/max-blob-chunk-bytes}]
-        (record-diag! diag)
-        (on-done {:ok? false
-                  :error :chunk-length-exceeds-mtu
-                  :fallback-required? true
-                  :diagnose diag}))
+      (fail-diag! :chunk-length-exceeds-mtu
+                  {:size-bytes (byte-len raw-bytes) :max-bytes rpc/max-blob-chunk-bytes}
+                  {:ok? false :error :chunk-length-exceeds-mtu :fallback-required? true} nil)
 
       (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes))
       (let [total-bytes (byte-len raw-bytes)
             plan (chunk-const/plan-rpc-chunk-slices total-bytes chunk-size)]
         (doseq [eff (:effects plan)] (record-diag! eff))
         (if-not (:ok? plan)
-          (let [diag {:effect :diagnose
-                      :type :diagnose
-                      :reason (or (:error plan) :chunk-plan-failed)
-                      :op :blob-put-chunk
-                      :detail (:reason plan)
-                      :size-bytes total-bytes}]
-            (record-diag! diag)
-            (on-done {:ok? false
-                      :stage :plan-chunks
-                      :error (or (:error plan) :chunk-plan-failed)
-                      :detail (:reason plan)
-                      :diagnose diag}))
+          (let [err (or (:error plan) :chunk-plan-failed)]
+            (fail-diag! err {:detail (:reason plan) :size-bytes total-bytes}
+                        {:ok? false :stage :plan-chunks :error err :detail (:reason plan)} nil))
           (let [slices (:slices plan)
                 eff-cs (:chunk-size plan)
                 owner-pk (str/lower-case (str (or (:pubkey-hex opts)
@@ -3308,33 +3326,16 @@
                                       :max-bytes max-bytes
                                       :chunks acc})]
                           (if-not (:ok? built)
-                            (let [diag {:effect :diagnose
-                                        :type :diagnose
-                                        :reason (or (:error built) :invalid-manifest)
-                                        :op :blob-put-chunk
-                                        :detail (:reason built)}]
-                              (record-diag! diag)
-                              (on-done {:ok? false
-                                        :stage :build-manifest
-                                        :error (or (:error built) :invalid-manifest)
-                                        :detail (:reason built)
-                                        :diagnose diag}))
+                            (let [err (or (:error built) :invalid-manifest)]
+                              (fail-diag! err {:detail (:reason built)}
+                                          {:ok? false :stage :build-manifest :error err :detail (:reason built)} nil))
                             (let [manifest-bytes (fressian/utf8->bytes (:jcs-json built))
                                   manifest-blob-cid (:blob-cid built)
                                   manifest-cid (:manifest-cid built)]
                               (if (> (byte-len manifest-bytes) rpc/max-blob-chunk-bytes)
-                                (let [diag {:effect :diagnose
-                                            :type :diagnose
-                                            :reason :chunk-length-exceeds-mtu
-                                            :op :blob-put-chunk
-                                            :stage :manifest-put
-                                            :size-bytes (byte-len manifest-bytes)
-                                            :max-bytes rpc/max-blob-chunk-bytes}]
-                                  (record-diag! diag)
-                                  (on-done {:ok? false
-                                            :stage :manifest-put
-                                            :error :chunk-length-exceeds-mtu
-                                            :diagnose diag}))
+                                (fail-diag! :chunk-length-exceeds-mtu
+                                            {:stage :manifest-put :size-bytes (byte-len manifest-bytes) :max-bytes rpc/max-blob-chunk-bytes}
+                                            {:ok? false :stage :manifest-put :error :chunk-length-exceeds-mtu} nil)
                                 (storage-rpc-put-chunk!
                                  state-atom
                                  {:cid manifest-blob-cid
@@ -3347,40 +3348,35 @@
                                  io
                                  (fn [mres]
                                    (if-not (:ok? mres)
-                                     (let [diag {:effect :diagnose
-                                                 :type :diagnose
-                                                 :reason :manifest-upload-failed
-                                                 :op :blob-put-chunk
-                                                 :manifest-cid manifest-cid
-                                                 :error (:error mres)}]
-                                       (record-diag! diag)
-                                       (on-done (assoc mres
-                                                       :stage :manifest-put
-                                                       :manifest-cid manifest-cid
-                                                       :diagnose diag)))
-                                     (let [ptr-res (when pointer
-                                                     (retarget-and-resign-pointer
-                                                      pointer manifest-blob-cid (:privkey-bytes opts)))]
-                                       (if (and ptr-res (not (:ok? ptr-res)))
-                                         (do
-                                           (doseq [fx (:effects ptr-res)] (record-diag! fx))
-                                           (on-done (assoc ptr-res
-                                                           :stage :pointer-resign
-                                                           :manifest-cid manifest-cid)))
-                                         (let [eff-ptr (:pointer ptr-res)
-                                               mblob (data/make-blob manifest-bytes "application/json")
-                                               extra (cond-> {:chunked? true
-                                                              :cid manifest-blob-cid
-                                                              :manifest-cid manifest-cid
-                                                              :total-bytes total-bytes
-                                                              :total-sha256 cid
-                                                              :chunk-size eff-cs
-                                                              :chunks-count (count acc)
-                                                              :manifest-blob mblob}
-                                                       eff-ptr (assoc :pointer eff-ptr))]
-                                           (put-pointer! eff-ptr
-                                                         (assoc mres :transport (or (:transport mres) last-transport))
-                                                         extra)))))))))))
+                                     (fail-diag! :manifest-upload-failed
+                                                 {:manifest-cid manifest-cid :error (:error mres)}
+                                                 mres {:stage :manifest-put :manifest-cid manifest-cid})
+                                     (let [finish-manifest-put!
+                                           (fn [ptr-res]
+                                             (if (and ptr-res (not (:ok? ptr-res)))
+                                               (do
+                                                 (doseq [fx (:effects ptr-res)] (record-diag! fx))
+                                                 (on-done (assoc ptr-res
+                                                                 :stage :pointer-resign
+                                                                 :manifest-cid manifest-cid)))
+                                               (let [eff-ptr (:pointer ptr-res)
+                                                     mblob (data/make-blob manifest-bytes "application/json")
+                                                     extra (cond-> {:chunked? true
+                                                                    :cid manifest-blob-cid
+                                                                    :manifest-cid manifest-cid
+                                                                    :total-bytes total-bytes
+                                                                    :total-sha256 cid
+                                                                    :chunk-size eff-cs
+                                                                    :chunks-count (count acc)
+                                                                    :manifest-blob mblob}
+                                                             eff-ptr (assoc :pointer eff-ptr))]
+                                                 (put-pointer! eff-ptr
+                                                               (assoc mres :transport (or (:transport mres) last-transport))
+                                                               extra))))]
+                                       (if pointer
+                                         (retarget-and-resign-pointer-cps!
+                                          pointer manifest-blob-cid (:privkey-bytes opts) io finish-manifest-put!)
+                                         (finish-manifest-put! nil))))))))))
                         (let [{:keys [index offset size]} (nth slices idx)
                               ch-bytes (slice-bytes raw-bytes offset (+ offset size))
                               ch-cid (crypto/sha256-hex ch-bytes)]
@@ -3396,19 +3392,9 @@
                            io
                            (fn [cres]
                              (if-not (:ok? cres)
-                               (let [diag {:effect :diagnose
-                                           :type :diagnose
-                                           :reason :chunk-upload-failed
-                                           :op :blob-put-chunk
-                                           :chunk-index index
-                                           :chunk-cid ch-cid
-                                           :error (:error cres)}]
-                                 (record-diag! diag)
-                                 (on-done (assoc cres
-                                                 :stage :blob-put-chunk
-                                                 :chunk-index index
-                                                 :chunk-cid ch-cid
-                                                 :diagnose diag)))
+                               (fail-diag! :chunk-upload-failed
+                                           {:chunk-index index :chunk-cid ch-cid :error (:error cres)}
+                                           cres {:stage :blob-put-chunk :chunk-index index :chunk-cid ch-cid})
                                (upload-slice! (inc idx)
                                               (conj acc {"index" index "cid" ch-cid "size" size})
                                               (or (:transport cres) last-transport))))))))]

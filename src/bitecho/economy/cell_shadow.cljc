@@ -168,31 +168,6 @@
 ;; Lifecycle & Mode Config Validation
 ;; =============================================================================
 
-(defn validate-mode-config
-  "Validates Cell-Shadow lifecycle configuration fail-closed:
-   - `:active-cutover` requires `:snapshot-schema-version >= 2` AND `:bip058-genesis-locked? true`."
-  [{:keys [cell-shadow-mode snapshot-schema-version bip058-genesis-locked?]}]
-  (let [mode (or cell-shadow-mode :disabled)
-        sv (long (or snapshot-schema-version 1))]
-    (cond
-      (not (contains? valid-modes mode))
-      {:ok? false
-       :error :cell-invalid-mode
-       :effects [(diag-fx :cell-invalid-mode {:mode mode})]}
-
-      (and (= :active-cutover mode) (< sv 2))
-      {:ok? false
-       :error :cell-cutover-requires-schema-v2
-       :effects [(diag-fx :cell-cutover-requires-schema-v2 {:snapshot-schema-version sv})]}
-
-      (and (= :active-cutover mode) (not (true? bip058-genesis-locked?)))
-      {:ok? false
-       :error :cell-cutover-blocked-pre-bip058
-       :effects [(diag-fx :cell-cutover-blocked-pre-bip058 {})]}
-
-      :else
-      {:ok? true :mode mode :effects []})))
-
 (defn init-shadow-state
   "Initializes an ephemeral `[:cell-shadow]` state slice (`0` atoms, `0` I/O)."
   ([] (init-shadow-state {}))

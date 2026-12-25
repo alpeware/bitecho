@@ -487,16 +487,6 @@
         (sort-by first)
         (mapv second))))
 
-(defn pin-checkpoints
-  "Adds normalized 64-hex genesis/checkpoint descriptor CIDs exempt from GC."
-  [table cids]
-  (reduce (fn [t cid]
-            (if-let [ncid (normalize-cid64 cid)]
-              (update t :pinned-checkpoints (fnil conj #{}) ncid)
-              t))
-          table
-          (or cids [])))
-
 (defn pinned-cids
   "Returns the complete set of protected CIDs in `table`: direct heads + active delta chains +
    archived chain units + `:pinned-checkpoints` + `:grace-queue` entries within `min-grace-epochs`

@@ -639,12 +639,6 @@
      (when (and (exists? js/globalThis) (some? (.-__BITECHO_NOBLE_MLKEM768__ js/globalThis)))
        (.-__BITECHO_NOBLE_MLKEM768__ js/globalThis))))
 
-(defn noble-mlkem768-available?
-  "Returns true iff the vendored @noble/post-quantum ML-KEM-768 bundle is loaded in CLJS."
-  []
-  #?(:clj false
-     :cljs (boolean (get-noble-mlkem768-api))))
-
 (defn make-noble-mlkem768-provider
   "Returns an `IPqcKem` provider backed by Cure53-audited @noble/post-quantum ML-KEM-768
    for Node.js and Browser CLJS runtimes."
@@ -1127,12 +1121,6 @@
    (defn- get-noble-mldsa65-api []
      (when (and (exists? js/globalThis) (some? (.-__BITECHO_NOBLE_MLDSA65__ js/globalThis)))
        (.-__BITECHO_NOBLE_MLDSA65__ js/globalThis))))
-
-(defn noble-mldsa65-available?
-  "Returns true iff the vendored @noble/post-quantum ML-DSA-65 bundle is loaded in CLJS."
-  []
-  #?(:clj false
-     :cljs (boolean (get-noble-mldsa65-api))))
 
 (defn make-noble-mldsa65-provider
   "Returns an `IPqcDsa` provider backed by Cure53-audited @noble/post-quantum ML-DSA-65

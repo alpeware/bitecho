@@ -188,9 +188,11 @@
              nm (slurp (io/file "src/bitecho/node_main.cljs"))
              ln (slurp (io/file "src/bitecho/shell/light_node.clj"))
              pub (slurp (io/file "scripts/publish-dist-bundle.sh"))]
-         ;; T0-1: shared helper called in fetch-artifact-raw-blob!, browser-backup-put-v1, and browser-backup-restore-v1
+         ;; T0-1 + Wave 40: shared sync/async voucher helper wired in fetch-artifact-raw-blob! + run-browser-backup-storage-rpc! (put + restore)
          (is (str/includes? bm "(defn- ensure-browser-storage-voucher-snapshot!"))
-         (is (>= (count (re-seq #"ensure-browser-storage-voucher-snapshot!" bm)) 4))
+         (is (str/includes? bm "(defn- ensure-browser-storage-voucher-snapshot-async!"))
+         (is (>= (count (re-seq #"ensure-browser-storage-voucher-snapshot(?:-async)?!" bm)) 5))
+         (is (>= (count (re-seq #"run-browser-backup-storage-rpc!" bm)) 3))
          ;; T0-2: both shells inject :binary-sha256 into runtime-ctx
          (is (str/includes? nm ":binary-sha256"))
          (is (str/includes? ln ":binary-sha256"))

@@ -4224,6 +4224,8 @@
         sh-stats (or (:shadow-pin-stats e2-st) {})
         wrc (max (long (or (:would-reject-downgrade-count sh-stats) 0))
                  (long (or (:env2-would-reject-downgrade-count diag) 0)))
+        unp (max (long (or (:unpinned-v1-rx-count sh-stats) 0))
+                 (long (or (:env2-unpinned-v1-rx-count diag) 0)))
         explicit (set (or (:envelope-v2-explicit-cli-keys light-st) #{}))
         ptr-ov (:config-pointer-env2-override light-st)
         pin-per? (if (and (map? ptr-ov)
@@ -4240,6 +4242,7 @@
      "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded diag) 0))
      "env2_pin_persisted_count" pin-cnt
      "env2_would_reject_downgrade_count" wrc
+     "env2_unpinned_v1_rx_count" unp
      "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
      "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}))
 
@@ -4353,3 +4356,249 @@
               :value v
               :env2-kind kind
               :stats (:stats dr)})))))))
+
+;; =============================================================================
+;; Wave 40: Pure Browser Backup/Storage-RPC Helpers, Peer Selection & Env2 Caps
+;; (Extracted from `browser_main.cljs` to reduce monolith size & boost `.cljc`)
+;; =============================================================================
+
+(def ^:private storage-rpc-relay-peer-order ["ns1" "ns2" "ns3"])
+
+(defn normalize-browser-env2-peer-key
+  "Normalizes a relay URL or peer ID to the canonical peer capability key matching
+   `light-node-shared/normalize-env2-peer-key`."
+  [peer-id]
+  (when (some? peer-id)
+    (let [s (str/trim (if (keyword? peer-id) (name peer-id) (str peer-id)))
+          no-slash (str/replace s #"/+$" "")]
+      (when-not (str/blank? no-slash)
+        (if-let [[_ scheme host rest-path] (re-matches #"(?i)^(https?)://([^/]+)(.*)$" no-slash)]
+          (str (str/lower-case scheme) "://" (str/lower-case host) rest-path)
+          no-slash)))))
+
+(defn statusz-supports-env2-read?
+  "Returns true iff parsed `/statusz` map explicitly advertises `env2_read == true`."
+  [statusz]
+  (when (map? statusz)
+    (let [sf (or (:security_flags statusz)
+                 (get statusz "security_flags")
+                 (:security-flags statusz)
+                 (get statusz "security-flags"))]
+      (boolean
+       (and (map? sf)
+            (or (true? (:env2_read sf))
+                (true? (get sf "env2_read"))
+                (true? (:envelope-v2-read? sf))))))))
+
+(defn record-browser-peer-env2-cap-from-statusz
+  "Pure Wave 40 D2 reducer: updates `[:light-state :env2-state :peer-caps peer-key]`
+   when `/statusz` advertises `env2_read == true`. Leaves unknown/v1-only peers absent."
+  [node peer-id statusz]
+  (if-not (and (map? node) (statusz-supports-env2-read? statusz))
+    node
+    (if-let [nk (normalize-browser-env2-peer-key peer-id)]
+      (assoc-in node [:light-state :env2-state :peer-caps nk] {:min-v 1 :max-v 2})
+      node)))
+
+(defn select-open-storage-rpc-peer
+  "Pure Wave 40 D1 helper: chooses an open relay peer (`ns1..ns3`) for WebRTC-first
+   Storage RPC, preferring the peer derived from `:relay-url` if open, else deterministic
+   order `ns1 -> ns2 -> ns3`. Returns `nil` when `:relay-only?` is true or none are open."
+  [open-peers opts]
+  (when-not (boolean (or (:relay-only? opts) (:relayOnly opts)))
+    (let [open-set (set (map #(if (keyword? %) (name %) (str %)) open-peers))
+          pref (when-let [ru (or (:relay-url opts) (:relay_url opts) (:relayUrl opts))]
+                 (relay-url->peer-id ru))]
+      (cond
+        (and pref (contains? open-set pref) (some #{pref} storage-rpc-relay-peer-order))
+        pref
+
+        :else
+        (some #(when (contains? open-set %) %) storage-rpc-relay-peer-order)))))
+
+(defn browser-artifact-base-url
+  "Normalizes a browser relay URL to its artifact/storage root origin."
+  [relay-url]
+  (-> (if (str/blank? (str (or relay-url "")))
+        "https://bitecho.org"
+        (str/trim (str relay-url)))
+      (str/replace #"/relay/v1/?$" "")
+      (str/replace #"/+$" "")))
+
+(defn resolve-backup-endpoint
+  "Extracts canonical `{:sub-id :relay-base}` for browser backup put/restore."
+  [opts node]
+  {:sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
+   :relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))})
+
+(defn format-statusz-node-entry
+  "Normalizes a raw CLJ/JS `query-statusz!` response map into a canonical CLI statusz entry."
+  [peer rj]
+  (let [ok? (true? (get rj "ok"))
+        cause (get rj "fallback_cause")]
+    (cond-> {:ok ok?
+             :peer peer
+             :transport (get rj "transport")
+             :fallback (boolean (get rj "fallback"))}
+      (some? cause) (assoc :fallback_cause cause)
+      ok? (assoc :statusz rj)
+      (not ok?) (assoc :error (or (get rj "error") "statusz-failed")))))
+
+(defn effective-dev-subnet
+  "Returns non-blank `subnet-id` or defaults to `bitecho.org/dev`."
+  [subnet-id]
+  (str (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
+           "bitecho.org/dev")))
+
+(defn backup-list-match->pointer-map
+  "Converts a matched `/artifact/v1/list` pointer entry map into canonical `:pointer/*` map."
+  [matched sub-id]
+  (let [cid (or (get matched "cid") (:cid matched))]
+    {:cid cid
+     :pointer {:pointer/subnet (or (get matched "subnet") (:subnet matched) sub-id)
+               :pointer/path (or (get matched "path") (:path matched))
+               :pointer/authority (or (get matched "authority") (:authority matched))
+               :pointer/seq (long (or (get matched "seq") (:seq matched) 1))
+               :pointer/leader-term (long (or (get matched "leader_term") (:leader_term matched) 1))
+               :pointer/target cid
+               :pointer/proof {:proof/type :self}
+               :pointer/sig (or (get matched "sig") (:sig matched))}}))
+
+(defn format-backup-restore-payment-error
+  "Builds canonical fail-closed wire payload for a `402`/payment-refused backup restore RPC."
+  [rpc-res]
+  (let [st-code (or (:status rpc-res) 402)
+        eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+    {:status st-code
+     :error-name (when eff-rpc-err (name eff-rpc-err))
+     :wire (cond-> {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}
+             eff-rpc-err (assoc "rpc_error" (name eff-rpc-err)))}))
+
+(defn format-backup-put-success
+  "Builds canonical wire payload for a succeeded backup put."
+  [next-seq packed transport]
+  (cond-> {"ok" true
+           "seq" next-seq
+           "cid" (:cid packed)
+           "path" (:path packed)}
+    transport (assoc "transport" (name transport))))
+
+(defn format-backup-restore-success
+  "Builds canonical wire payload for a succeeded backup restore."
+  [unpacked merged]
+  {"ok" true
+   "restored" true
+   "seq" (:seq unpacked)
+   "cid" (:cid unpacked)
+   "path" (:path unpacked)
+   "summary" (:summary merged)})
+
+(defn build-legacy-backup-pointer-body
+  "Builds canonical wire map for legacy HTTP `POST /artifact/v1/pointer` backup fallback."
+  [ptr]
+  {"subnet" (:pointer/subnet ptr)
+   "path" (:pointer/path ptr)
+   "authority" (:pointer/authority ptr)
+   "seq" (:pointer/seq ptr)
+   "leader_term" (:pointer/leader-term ptr)
+   "target" (:pointer/target ptr)
+   "proof" {"type" "self"}
+   "sig" (:pointer/sig ptr)})
+
+(def ^:private mcp-policy-set-fields
+  [[:allowed-tools [:allowedTools :allowed-tools :allowed_tools]]
+   [:allowed-origins [:allowedOrigins :allowed-origins :allowed_origins]]
+   [:allowed-subnets [:allowedSubnets :allowed-subnets :allowed_subnets]]
+   [:allowed-peers [:allowedPeers :allowed-peers :allowed_peers]]
+   [:allowed-ops [:allowedOps :allowed-ops :allowed_ops]]])
+
+(def ^:private mcp-policy-str-fields
+  [[:app-origin [:appOrigin :app-origin :app_origin]]
+   [:app-cid [:appCid :app-cid :app_cid]]
+   [:capability-scope [:capabilityScope :capability-scope :capability_scope]]
+   [:mount-nonce [:mountNonce :mount-nonce :mount_nonce]]])
+
+(defn parse-mcp-bridge-policy
+  "Pure data-driven MCP App Bridge policy normalizer (extracted from `browser_main.cljs`)."
+  [m]
+  (let [m (if (map? m) m {})
+        pick (fn [ks] (some #(get m %) ks))
+        mut-raw (pick [:mutationPolicy :mutation-policy :mutation_policy])
+        base {:mutation-policy (if (#{"allow-with-confirm" :allow-with-confirm} mut-raw) :allow-with-confirm :deny)
+              :allow-sandboxed-null-origin? (boolean (pick [:sandboxedNullOrigin :allowSandboxedNullOrigin :allow-sandboxed-null-origin?]))
+              :allow-same-origin-sandbox? (boolean (pick [:allowSameOriginSandbox :allow-same-origin-sandbox?]))
+              :allow-broadcast-channel-mutations? (boolean (pick [:allowBroadcastChannelMutations :allow-broadcast-channel-mutations?]))}
+        with-sets (reduce (fn [acc [tk ks]]
+                            (if-some [v (pick ks)] (assoc acc tk (set (map str v))) acc))
+                          base mcp-policy-set-fields)
+        with-strs (reduce (fn [acc [tk ks]]
+                            (if-some [v (pick ks)] (assoc acc tk (str v)) acc))
+                          with-sets mcp-policy-str-fields)
+        bid (pick [:bridgeId :bridge-id])]
+    (cond-> with-strs
+      (contains? m :allowLoopback) (assoc :allow-loopback? (boolean (:allowLoopback m)))
+      (contains? m :allow-loopback?) (assoc :allow-loopback? (boolean (:allow-loopback? m)))
+      (contains? m :requireScopedBcReply) (assoc :require-scoped-bc-reply? (boolean (:requireScopedBcReply m)))
+      (contains? m :require-scoped-bc-reply?) (assoc :require-scoped-bc-reply? (boolean (:require-scoped-bc-reply? m)))
+      (or (contains? m :bridgeId) (contains? m :bridge-id))
+      (assoc :bridge-id (some-> bid str str/trim not-empty)))))
+
+(defn match-attributed-app-pointer
+  "Pure host pointer resolver for attributed artifact apps (extracted from `browser_main.cljs`)."
+  [parsed norm-cid all-ptrs cached verify-ptr-fn]
+  (let [live-matches
+        (when (:ok? parsed)
+          (keep (fn [p]
+                  (when (and (map? p)
+                             (= (:path parsed) (:pointer/path p))
+                             (= (str/lower-case (:authority parsed))
+                                (str/lower-case (str (or (:pointer/authority p) ""))))
+                             (true? (:ok? (verify-ptr-fn p))))
+                    {:authority (:pointer/authority p)
+                     :path (:pointer/path p)
+                     :target-cid (str/lower-case (str (or (:pointer/target p) "")))
+                     :sig-ok? true}))
+                all-ptrs))
+        live-exact (some #(when (= norm-cid (:target-cid %)) %) live-matches)]
+    (cond
+      live-exact live-exact
+      (seq live-matches) nil
+      :else cached)))
+
+(defn format-app-grant-modal-body
+  "Pure modal permission prompt text formatter (extracted from `browser_main.cljs`)."
+  [{:keys [app-origin cid authority scope tool cmd op peer paid-summary]}]
+  (let [paid? (= :paid-mutation scope)]
+    (str "App Origin: " app-origin "\n"
+         "Author: " authority "\n"
+         "Verified CID: " cid "\n"
+         "Scope: " (name scope) "\n"
+         "Tool: " tool (when-not (str/blank? (str cmd)) (str " / " cmd))
+         (when-not (str/blank? (str op)) (str " (" op ")"))
+         (when-not (str/blank? (str peer)) (str "\nTarget Peer: " peer))
+         (when (and paid? (map? paid-summary))
+           (str "\nService ID: " (or (:service-id paid-summary) "unknown")
+                "\nOp: " (or (:op paid-summary) op)
+                "\nMax Price (ECH): " (or (:max-price-ech paid-summary) "unspecified")
+                "\nSettlement Mode: " (or (:settlement-mode paid-summary) "unspecified")
+                "\nRecipient Principal: "
+                (or (:recipient-principal paid-summary)
+                    (if (= "burn" (str (:settlement-mode paid-summary)))
+                      "burn"
+                      "UNSPECIFIED (INVALID)")))))))
+
+(defn prepare-attributed-app-rpc
+  "Pure request normalizer for attributed artifact-app BroadcastChannel RPCs."
+  [raw-req safe-params tool-name cmd id-chk]
+  (let [force-peek? (or (#{"bitecho_inbox" "bitecho_wait"} tool-name)
+                        (and (= tool-name "bitecho_ctl")
+                             (#{"inbox" "wait" "wait-event"} cmd)))
+        base-req (if (some? (get raw-req "params"))
+                   (assoc raw-req "params" safe-params)
+                   raw-req)]
+    (cond-> base-req
+      force-peek? (assoc-in ["params" "arguments" "peek"] true)
+      (and force-peek? (= tool-name "bitecho_ctl")) (assoc-in ["params" "arguments" "args" "peek"] true)
+      (and (= tool-name "bitecho_ctl") (= cmd "rpc"))
+      (-> (assoc-in ["params" "arguments" "args" "app_origin"] (:app-origin id-chk))
+          (assoc-in ["params" "arguments" "args" "app_cid"] (:cid id-chk))))))

@@ -106,9 +106,10 @@
       (conj base [:allowed-ops (vec (sort (map name (normalize-allowed-ops allowed-ops))))])
       base)))
 
-(defn issue-spend-dac
-  "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`."
-  [issuer-pubkey issuer-privkey {:keys [dac-id holder cap issued-epoch expiry-epoch spent allowed-ops]}]
+(defn prepare-spend-dac-unsigned
+  "Pure Wave 40 helper: constructs unsigned `:spend-dac` record and canonical signing bytes
+   for both synchronous (`issue-spend-dac`) and async (`kp/sign-async`) signers."
+  [issuer-pubkey {:keys [dac-id holder cap issued-epoch expiry-epoch spent allowed-ops]}]
   (let [norm-issuer (normalize-pubkey-hex issuer-pubkey)
         norm-holder (normalize-pubkey-hex holder)
         iss-ep (long (or issued-epoch 0))
@@ -133,10 +134,22 @@
                       :spent spent-ech
                       :revoked? false}
                (some? norm-ops) (assoc :allowed-ops norm-ops))
-        payload (canonical-spend-dac-signing-payload base)
-        sig (crypto/sign-canonical issuer-privkey payload)
-        sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
-    (assoc base :signature sig-hex)))
+        payload (canonical-spend-dac-signing-payload base)]
+    {:base base
+     :payload payload
+     :signing-bytes (crypto/canonical-signing-bytes payload)}))
+
+(defn finalize-spend-dac-with-sig
+  "Pure Wave 40 helper: attaches signature `sig` (bytes or hex) to `prepare-spend-dac-unsigned`."
+  [prep sig]
+  (let [sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
+    (assoc (:base prep) :signature sig-hex)))
+
+(defn issue-spend-dac
+  "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`."
+  [issuer-pubkey issuer-privkey opts]
+  (let [prep (prepare-spend-dac-unsigned issuer-pubkey opts)]
+    (finalize-spend-dac-with-sig prep (crypto/sign-canonical issuer-privkey (:payload prep)))))
 
 (defn verify-spend-dac-signature
   "Verifies the issuer's Ed25519 signature on a `:spend-dac` record."

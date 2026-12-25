@@ -350,20 +350,6 @@
                    (assoc-in [:escrow [norm-maker norm-asset]] (- esc amount))
                    (assoc-in [:balances [norm-maker norm-asset]] (+ bal amount)))})))
 
-(defn verify-quote-escrow
-  "Verifies that `maker` has enough locked escrow to back `convert(max-amt)` (`BIP-051 §2.3`)."
-  [ledger quote]
-  (let [norm-maker (normalize-hex (:maker quote))
-        norm-out (normalize-asset-id (:asset-out quote))
-        conv (convert-amount (:max-amt quote) (:rate-num quote) (:rate-den quote))]
-    (if-not (:ok? conv)
-      conv
-      (let [esc (long (get-in ledger [:escrow [norm-maker norm-out]] 0))
-            req (:out-amt conv)]
-        (if (< esc req)
-          {:ok? false :error :fx-escrow-insufficient :escrow esc :required req}
-          {:ok? true :escrow esc :required req})))))
-
 (defn execute-atomic-swap
   "Executes an atomic same-ledger `:bridge/swap` (`BIP-051 §3.1`, `Axiom M1`):
    - Rejects duplicate `quote-id` (`:fx-quote-already-consumed`) and self-swap (`:fx-self-swap-rejected`).

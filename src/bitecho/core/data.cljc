@@ -1719,19 +1719,6 @@
                             (update :pointer-chains dissoc k))]
                 {:ok? true :applied? true :pointer valid-ptr :state st' :effects []}))))))))
 
-(defn pin-checkpoint-descriptors
-  "BIP-024 §2.2 item 4: Pins verified genesis/checkpoint descriptor CIDs for `dir/root` and
-   `root/validators` exempt from rolling retention eviction so offline nodes can always restore."
-  [state cids]
-  (reduce (fn [st cid]
-            (if-let [ncid (normalize-hex cid)]
-              (-> st
-                  (update :blobs pin-blob ncid)
-                  (update :pinned-checkpoint-cids (fnil conj #{}) ncid))
-              st))
-          state
-          cids))
-
 (defn resolve-pointer
   "Resolves the active Pointer at `(subnet, path)`. Returns `nil` if absent, tombstoned (`:pointer/target nil`),
    or expired relative to optional `now-ms` + skew tolerance or `{:anchor-epoch ...}`."

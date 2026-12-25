@@ -884,34 +884,6 @@
                :lease-id lease-id
                :record wal-rec}]]))))))
 
-(defn lifecycle-cancel-service
-  "Atomically disables `service-id` (bumping ONLY its per-service generation), cancels ONLY
-   its active leases (leaving sibling services untouched), releases S1 Bucket leases, and emits
-   WAL `:release` records for paid leases."
-  [state service-id reason now-ms]
-  (let [[reg' reg-fx] (registry/disable-service (:registry state) service-id)
-        sid (norm-str service-id)
-        t (if (schema/safe-long-int? now-ms) (long now-ms) 0)
-        matching (filter (fn [[_ l]]
-                           (and (= sid (:service-id l))
-                                (not= :wal-commit-pending (:phase l))))
-                         (:active-leases state))]
-    (reduce (fn [[st fx] [lid lease]]
-              (let [paid? (not= :free (:settlement-mode lease))
-                    st1 (release-lease-and-bucket st lid)
-                    st2 (if paid? (update st1 :wal-record-count (fnil inc 0)) st1)
-                    fx1 (cond-> (conj fx (diag-fx :rpc-reserve-released
-                                                  {:lease-id lid :service-id sid :reason (or reason :service-disabled)}))
-                          paid? (conj {:fx/type :fx/persist
-                                       :op :wal-append-fsync
-                                       :lease-id lid
-                                       :record {:kind :release :lease-id lid
-                                                :reason (or reason :service-disabled)
-                                                :now-ms t}}))]
-                [st2 fx1]))
-            [(assoc state :registry reg') reg-fx]
-            matching)))
-
 (defn tick-and-prune
   "Sweeps expired active leases, auto-unpins `:wal-pinned` escrows strictly past BOTH
    `:claim-deadline-epoch` AND `:replay-window-epochs` (`Axiom 2847 M1`), and prunes expired

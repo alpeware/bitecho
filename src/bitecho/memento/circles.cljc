@@ -62,17 +62,6 @@
                 (string? (:governance-pointer circle))
                 (seq (:governance-pointer circle)))))
 
-(defn validate-circle-discipline
-  "Validates BIP-016 state discipline (:owner-pubkeys, :retention-policy, :storage-accounting)
-   on a Circle descriptor, emitting a counted :diagnose on violation."
-  [circle]
-  (let [res (mc/validate-pointer-discipline circle)]
-    (if (:ok? res)
-      {:ok? true}
-      {:ok? false
-       :diagnose (merge {:type :diagnose :code (:code res) :subnet-id (:subnet-id circle) :count 1}
-                        (:detail res))})))
-
 (defn resolve-circle-members
   "Resolves circle :members petnames against a Rolodex :state map.
    Returns petname -> {:petname :verified? :pubkey :allowed-actions :advisory-twin?}."

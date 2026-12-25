@@ -248,21 +248,6 @@
 ;; Large-network preset (N ≈ 1000, up to 25 % Byzantine)
 ;; ---------------------------------------------------------------------------
 
-(def large-network-config
-  "Protocol parameters tuned for N ≈ 1000 per the Contagion paper.
-   Sample sizes ≈ 3 · ln(1000) ≈ 21.
-   Thresholds derived from recommended ratios in Section 5."
-  (merge default-config
-         {:murmur-k              10
-          :basalt-max-view-size   40
-          :gossip-ttl-epochs      20
-          :echo-sample-size       21
-          :echo-threshold         15
-          :ready-sample-size      21
-          :ready-threshold        7
-          :delivery-sample-size   21
-          :delivery-threshold     17}))
-
 ;; ---------------------------------------------------------------------------
 ;; Genesis Devnet preset (3-node cluster, N = 3)
 ;; ---------------------------------------------------------------------------

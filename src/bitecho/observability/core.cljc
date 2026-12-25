@@ -441,19 +441,6 @@
 ;; 3. P-OBS-3: Host & Service Collector Schema Constructors
 ;; =============================================================================
 
-(def collector-node-type-matrix
-  "Config-gated collector defaults per node type (`P-OBS-3`)."
-  {:infra #{:nodejs-runtime :dns :http :relay :disk :supervisor}
-   :validator #{:nodejs-runtime :jvm-runtime :disk :supervisor}
-   :light #{:nodejs-runtime :disk}
-   :browser #{:browser-runtime}
-   :faucet #{:nodejs-runtime :http :disk :supervisor}})
-
-(defn collector-enabled-for-node-type?
-  "Returns true if `collector-kw` is enabled for `node-type`."
-  [node-type collector-kw]
-  (contains? (get collector-node-type-matrix (keyword node-type) #{}) (keyword collector-kw)))
-
 (defn collect-nodejs-runtime
   "Builds a P-OBS-3 Node.js runtime telemetry record."
   [{:keys [node-id rss-bytes heap-used-bytes heap-total-bytes external-bytes event-loop-lag-ms gc-pause-ms]}]

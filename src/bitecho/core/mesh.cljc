@@ -603,21 +603,33 @@
     (env2/canonical-envelope-v2-bytes env)
     (fressian/encode-wire env)))
 
-(defn- wrap-agent-event-v1
-  [event agent-pubkey-hex agent-privkey-bytes dac]
+(defn prepare-agent-event-v1-unsigned
+  "Pure Wave 40 helper: prepares canonical `:v1` signing bytes and unsigned envelope base
+   for both synchronous (`wrap-agent-event-v1`) and async (`kp/sign-async`) signers."
+  [event agent-pubkey-hex dac]
   (let [clean-event (dissoc event :sender :sender-pubkey-bytes :rng)
         sub-id (str (or (:subnet-id event) "global"))
         sb (agent-event-signing-bytes agent-pubkey-hex clean-event)
-        sig (crypto/sign agent-privkey-bytes sb)
-        sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
         effective-dac (or dac (:dac event))]
-    (cond-> {:protocol-version current-wire-version
-             :wire-format current-wire-format
-             :subnet-id sub-id
-             :agent-pubkey agent-pubkey-hex
-             :event clean-event
-             :signature sig-hex}
-      effective-dac (assoc :dac effective-dac))))
+    {:signing-bytes sb
+     :envelope-base (cond-> {:protocol-version current-wire-version
+                             :wire-format current-wire-format
+                             :subnet-id sub-id
+                             :agent-pubkey agent-pubkey-hex
+                             :event clean-event}
+                      effective-dac (assoc :dac effective-dac))}))
+
+(defn finalize-agent-event-v1-with-sig
+  "Pure Wave 40 helper: attaches signature `sig` (bytes or hex string) to a map returned
+   by `prepare-agent-event-v1-unsigned`, producing a canonical signed `:v1` envelope."
+  [prep sig]
+  (let [sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+    (assoc (:envelope-base prep) :signature sig-hex)))
+
+(defn- wrap-agent-event-v1
+  [event agent-pubkey-hex agent-privkey-bytes dac]
+  (let [prep (prepare-agent-event-v1-unsigned event agent-pubkey-hex dac)]
+    (finalize-agent-event-v1-with-sig prep (crypto/sign agent-privkey-bytes (:signing-bytes prep)))))
 
 (defn wrap-agent-event-detailed
   "Pure Wave 17B outbound wrapper returning `{:envelope ... :wire-version (:v1 | :v2)}`

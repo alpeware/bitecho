@@ -1234,23 +1234,11 @@
         pk-tag (subs (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canon-pk)))) 0 12)]
     (str prefix "-" ep "-" pk-tag)))
 
-(defn ensure-self-signed-storage-voucher
-  "lumen-0173 (BIP-UNIFIED-STORAGE-RPC-PHASE2): Pure Sans-IO helper that ensures a
-   client state map has an eligible signed `:spend-dac` voucher for storage RPC `op`
-   (e.g., `:blob-get-chunk` on Browser Tracker / `get-artifact-v1` / MCP bridge).
-   - Computes `eff-epoch` as the max of `:current-epoch`, `(:epoch state)`, and
-     `(:finalized-epoch state)` so stale `:epoch 0` never masks a synced `:finalized-epoch`.
-   - If `select-storage-rpc-voucher` already finds an eligible voucher in `state`,
-     returns `{:ok? true :provisioned? false :state state :voucher ... :dac-id ...}`.
-   - Otherwise, when `pubkey-hex` and `privkey-bytes` are present and `eff-epoch > 0`,
-     mints a bounded self-signed `:spend-dac` via `spend-dac/issue-spend-dac` with
-     `spend-dac/default-faucet-allowed-ops`, stores it at `[:spend-dacs dac-id]`,
-     and returns `{:ok? true :provisioned? true :state next-state :voucher stamped :dac-id dac-id}`.
-   - Never weakens server-side `verify-storage-rpc-voucher-balance`: servers still
-     enforce Ed25519 signature + `:trusted-dac-anchors` + cap/expiry/nonce fail-closed.
-   - Fails closed with counted `:diagnose` (`:storage-voucher-auto-provision-skipped`)
-     when keys are missing or `eff-epoch <= 0` (Rule 5)."
-  [state {:keys [op pubkey-hex privkey-bytes current-epoch req-id cap expiry-epochs dac-id-prefix]}]
+(defn prepare-self-signed-storage-voucher-unsigned
+  "Wave 40 D1: Pure Sans-IO unsigned preparation for self-signed storage Spend-DAC vouchers
+   (supports both synchronous `ensure-self-signed-storage-voucher` and async WebCrypto/WebAuthn
+   providers where `:privkey-bytes` is `nil`)."
+  [state {:keys [op pubkey-hex current-epoch req-id cap expiry-epochs dac-id-prefix]}]
   (let [base-st (if (map? state) state {})
         eff-ep (long (max (long (or current-epoch 0))
                           (long (or (:epoch base-st) 0))
@@ -1264,15 +1252,17 @@
     (if (:ok? existing)
       {:ok? true
        :provisioned? false
+       :needs-sign? false
        :state base-st
        :voucher (:voucher existing)
        :dac-id (:dac-id existing)
        :effective-epoch eff-ep}
       (let [norm-pk (norm-identity-str pubkey-hex)]
         (cond
-          (or (nil? norm-pk) (nil? privkey-bytes))
+          (nil? norm-pk)
           {:ok? false
            :provisioned? false
+           :needs-sign? false
            :state base-st
            :error :storage-voucher-auto-provision-skipped
            :diagnose {:effect :diagnose
@@ -1284,6 +1274,7 @@
           (not (pos? eff-ep))
           {:ok? false
            :provisioned? false
+           :needs-sign? false
            :state base-st
            :error :storage-voucher-auto-provision-skipped
            :diagnose {:effect :diagnose
@@ -1297,25 +1288,69 @@
           (let [eff-cap (long (max 1 (long (or cap default-auto-storage-voucher-cap-ech))))
                 eff-ttl (long (max 1 (long (or expiry-epochs default-auto-storage-voucher-expiry-epochs))))
                 dac-id (auto-storage-voucher-dac-id dac-id-prefix eff-ep norm-pk)
-                rec (spend-dac/issue-spend-dac
-                     norm-pk
-                     privkey-bytes
-                     {:dac-id dac-id
-                      :holder norm-pk
-                      :cap eff-cap
-                      :issued-epoch eff-ep
-                      :expiry-epoch (+ eff-ep eff-ttl)
-                      :allowed-ops spend-dac/default-faucet-allowed-ops})
-                next-st (assoc-in base-st [:spend-dacs dac-id] rec)
-                stamped (if (and (some? req-id) (not (str/blank? (str req-id))))
-                          (assoc rec :nonce (str req-id))
-                          rec)]
+                prep (spend-dac/prepare-spend-dac-unsigned
+                      norm-pk
+                      {:dac-id dac-id
+                       :holder norm-pk
+                       :cap eff-cap
+                       :issued-epoch eff-ep
+                       :expiry-epoch (+ eff-ep eff-ttl)
+                       :allowed-ops spend-dac/default-faucet-allowed-ops})]
             {:ok? true
-             :provisioned? true
-             :state next-st
-             :voucher stamped
+             :provisioned? false
+             :needs-sign? true
+             :state base-st
              :dac-id dac-id
-             :effective-epoch eff-ep}))))))
+             :effective-epoch eff-ep
+             :prep prep
+             :signing-bytes (:signing-bytes prep)}))))))
+
+(defn finalize-self-signed-storage-voucher
+  "Wave 40 D1: Pure finalizer attaching signature `sig` to `prepare-self-signed-storage-voucher-unsigned`."
+  [state prep-res sig req-id]
+  (let [base-st (if (map? state) state {})
+        dac-id (:dac-id prep-res)
+        rec (spend-dac/finalize-spend-dac-with-sig (:prep prep-res) sig)
+        next-st (assoc-in base-st [:spend-dacs dac-id] rec)
+        stamped (if (and (some? req-id) (not (str/blank? (str req-id))))
+                  (assoc rec :nonce (str req-id))
+                  rec)]
+    {:ok? true
+     :provisioned? true
+     :state next-st
+     :voucher stamped
+     :dac-id dac-id
+     :effective-epoch (:effective-epoch prep-res)}))
+
+(defn ensure-self-signed-storage-voucher
+  "lumen-0173 (BIP-UNIFIED-STORAGE-RPC-PHASE2): Pure Sans-IO helper that ensures a
+   client state map has an eligible signed `:spend-dac` voucher for storage RPC `op`."
+  [state {:keys [op privkey-bytes req-id] :as opts}]
+  (let [prep-res (prepare-self-signed-storage-voucher-unsigned state opts)]
+    (cond
+      (not (:ok? prep-res))
+      (dissoc prep-res :needs-sign?)
+
+      (not (:needs-sign? prep-res))
+      (dissoc prep-res :needs-sign?)
+
+      (nil? privkey-bytes)
+      {:ok? false
+       :provisioned? false
+       :state (:state prep-res)
+       :error :storage-voucher-auto-provision-skipped
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :storage-voucher-auto-provision-skipped
+                  :cause :missing-signing-key
+                  :op (when op (if (keyword? op) op (keyword (str op))))}}
+
+      :else
+      (finalize-self-signed-storage-voucher
+       (:state prep-res)
+       prep-res
+       (crypto/sign privkey-bytes (:signing-bytes prep-res))
+       req-id))))
 
 (defn resolve-trusted-dac-anchors
   "Pure Sans-IO resolver for trusted Spend-DAC issuer pubkeys on full-node/infra RPC servers.
