@@ -1275,6 +1275,10 @@
   light-runtime-telemetry-atom
   (cursor process-runtime-atom [:telemetry :runtime]))
 
+(defn- inc-diag!
+  ([k] (inc-diag! light-runtime-telemetry-atom k))
+  ([a k] (when a (swap! a update-in [:diagnostics k] (fnil inc 0)))))
+
 (defn- start-light-event-loop-lag-sampler!
   "BIP-025 §5.3: Starts a lightweight 1s `.unref()`'d event-loop lag probe for light-node `serve`."
   [warn-ms]
@@ -1473,8 +1477,7 @@
                            (:unattributed-ab-pct mem-acct))]
                  (reset! light-attr-gap-hysteresis-high-atom (:high? hyst))
                  (when (:emit-diag? hyst)
-                   (swap! light-runtime-telemetry-atom
-                          update-in [:diagnostics :offheap-attribution-gap-high] (fnil inc 0)))))
+                   (inc-diag! :offheap-attribution-gap-high))))
            heap-spaces (sample-light-heap-spaces)
            os-fd (sample-light-os-fd-telemetry)
            base-ctx (ln-shared/build-base-storage-telemetry
@@ -1597,7 +1600,7 @@
   (when (and (some? state-file) (not (str/blank? (str state-file))))
     (if (true? (:migration-deferred? state))
       (do
-        (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
+        (inc-diag! :state-save-deferred-pending-migration)
         false)
       (let [path-key (str state-file)
             _ (when-not (contains? @light-state-writers-atom path-key)
@@ -1618,7 +1621,7 @@
   (fn [state-file state]
     (ln-shared/save-light-state-sync!
      state-file state
-     {:on-deferred! #(swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
+     {:on-deferred! #(inc-diag! :state-save-deferred-pending-migration)
       :write-atomic! #(node-shell/atomic-write-file! %1 %2 0600)})))
 
 (def ^:private light-state-barrier-chains-atom (cursor process-runtime-atom [:barrier-chains]))
@@ -1723,7 +1726,7 @@
    :read-bytes! #(crypto/compact-u8 (.readFileSync node-fs %))
    :write-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)
    :delete-file! (fn [p] (when (.existsSync node-fs p) (.unlinkSync node-fs p) true))
-   :on-error! (fn [_] (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-unlink-failed] (fnil inc 0)))})
+   :on-error! (fn [_] (inc-diag! :cache-blob-unlink-failed))})
 
 (def write-cache-blob!
   "BIP-025 §2.1: Atomically writes raw blob bytes to `<state-dir>/cache/blobs/<2>/<cid>` (`0600`)
@@ -1746,7 +1749,7 @@
       (-> (node-shell/atomic-write-file-async! (str dest) bs 0600)
           (.then (fn [_] {:ok? true :cid norm-cid :path dest}))
           (.catch (fn [e]
-                    (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-write-failed] (fnil inc 0))
+                    (inc-diag! :cache-blob-write-failed)
                     {:ok? false :cid norm-cid :error (or (.-message e) (str e))}))))
     (js/Promise.resolve {:ok? false :error "invalid-cid"})))
 
@@ -1758,7 +1761,7 @@
     (-> (node-shell/atomic-write-file-async! (str idx-path) encoded 0600)
         (.then (fn [_] {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
         (.catch (fn [e]
-                  (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-index-write-failed] (fnil inc 0))
+                  (inc-diag! :cache-index-write-failed)
                   {:ok? false :error (or (.-message e) (str e))})))))
 
 (defn delete-cache-blob-async!
@@ -1770,7 +1773,7 @@
           (.then (fn [_] true))
           (.catch (fn [e]
                     (when (not= "ENOENT" (.-code e))
-                      (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-unlink-failed] (fnil inc 0)))
+                      (inc-diag! :cache-blob-unlink-failed))
                     false))))
     (js/Promise.resolve false)))
 
@@ -1815,7 +1818,7 @@
                (if (string? cid)
                  (do
                    (delete-blob! state-dir cid)
-                   (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-evicted] (fnil inc 0))
+                   (inc-diag! :cache-blob-evicted)
                    [(cache/record-evict idx cid)
                     (update-in st [:diagnostics :cache-blob-evicted] (fnil inc 0))])
                  [idx st]))
@@ -1840,7 +1843,7 @@
                  :diagnose
                  (if-let [r (:reason eff)]
                    (do
-                     (swap! light-runtime-telemetry-atom update-in [:diagnostics r] (fnil inc 0))
+                     (inc-diag! r)
                      (update-in st [:diagnostics r] (fnil inc 0)))
                    st)
 
@@ -1878,7 +1881,7 @@
                         (when (every? #(true? (:ok? %)) (array-seq results))
                           (swap! state-atom cache/prune-inline-hot-blobs max-hot))))
                (.catch (fn [_]
-                         (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-write-failed] (fnil inc 0)))))
+                         (inc-diag! :cache-blob-write-failed))))
            st2)
          (cache/prune-inline-hot-blobs st2 max-hot))))))
 
@@ -1925,7 +1928,7 @@
               :bytes (:bytes disk)
               :state (update-in state [:diagnostics :cache-hydrate] (fnil inc 0))})
            (do
-             (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-miss] (fnil inc 0))
+             (inc-diag! :cache-miss)
              {:hit? false
               :reason :cache-miss
               :state (update-in state [:diagnostics :cache-miss] (fnil inc 0))})))))))
@@ -1942,11 +1945,11 @@
                      (if (:hit? hyd)
                        (do
                          (when-let [sa (:state-atom opts)]
-                           (swap! sa update-in [:diagnostics :cache-hydrate] (fnil inc 0)))
+                           (inc-diag! sa :cache-hydrate))
                          (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
                        (do
                          (when-let [sa (:state-atom opts)]
-                           (swap! sa update-in [:diagnostics :cache-miss] (fnil inc 0)))
+                           (inc-diag! sa :cache-miss))
                          (:state hyd)))))
                  state
                  needed-cids)
@@ -2814,7 +2817,7 @@
                  (catch :default e
                    (let [msg (or (ex-message e) (str e))]
                      (when state-atom
-                       (swap! state-atom update-in [:diagnostics :wire-rpc-dispatch-error] (fnil inc 0)))
+                       (inc-diag! state-atom :wire-rpc-dispatch-error))
                      (when event-out
                        (event-out {"event" "diagnose"
                                    "reason" "wire-rpc-dispatch-error"
@@ -2832,7 +2835,7 @@
                  (catch :default e
                    (let [msg (or (ex-message e) (str e))]
                      (when state-atom
-                       (swap! state-atom update-in [:diagnostics :mesh-chunk-dispatch-error] (fnil inc 0)))
+                       (inc-diag! state-atom :mesh-chunk-dispatch-error))
                      (when event-out
                        (event-out {"event" "auto-update-diagnose"
                                    "reason" "mesh-chunk-dispatch-error"
@@ -3305,9 +3308,9 @@
          (when (and (pos? cur-size) (> (+ cur-size line-bytes) max-bytes))
            (let [rot-path (str p ".1")]
              (.renameSync node-fs p rot-path)
-             (swap! light-runtime-telemetry-atom update-in [:diagnostics :events-log-rotated] (fnil inc 0))
+             (inc-diag! :events-log-rotated)
              (when-let [st-atom (:state-atom opts)]
-               (swap! st-atom update-in [:diagnostics :events-log-rotated] (fnil inc 0)))
+               (inc-diag! st-atom :events-log-rotated))
              (try (emit-stderr-diagnose! {:reason :events-log-rotated :path rot-path})
                   (catch :default _ nil))))
          (.appendFileSync node-fs p line "utf8")
@@ -4072,7 +4075,7 @@
                                          (if (= actual norm-cid)
                                            (cb {:ok? true :bytes u8})
                                            (do
-                                             (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                             (inc-diag! state-atom :remote-blob-cid-mismatch)
                                              (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
                                                   :detail {:cid norm-cid :actual actual}}))))
 
@@ -4416,7 +4419,7 @@
           ctrl-file (.join node-path state-dir "control.json")
           record-ctl-sock-err! (fn [err]
                                  (when-let [st-atom (:state-atom ctx)]
-                                   (swap! st-atom update-in [:diagnostics :ctl-socket-error] (fnil inc 0)))
+                                   (inc-diag! st-atom :ctl-socket-error))
                                  (emit-json-line! {"event" "diagnostic"
                                                    "reason" "ctl-socket-error"
                                                    "code" (or (when err (.-code err)) "unknown")
@@ -4476,7 +4479,7 @@
                  (let [code (.-code err)
                        st-atom (:state-atom ctx)]
                    (when (and st-atom (= code "EADDRINUSE"))
-                     (swap! st-atom update-in [:diagnostics :control-port-bind-failed] (fnil inc 0)))
+                     (inc-diag! st-atom :control-port-bind-failed))
                    (try
                      (binding [*print-fn* *print-err-fn*]
                        (println (str "WARN: Control port " req-port " unavailable (" code "), falling back to ephemeral port")))
@@ -4971,7 +4974,7 @@
                                                     pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
                                                 (if-not (:ok? pupd-res)
                                                   (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
-                                                    (swap! light-runtime-telemetry-atom update-in [:diagnostics err-k] (fnil inc 0))
+                                                    (inc-diag! err-k)
                                                     (emit-json-line! {"event" "auto-update-diagnose"
                                                                       "reason" (name err-k)
                                                                       "preserve_active" true
@@ -6305,7 +6308,7 @@
     (cond
       (not (:ok? tr-boot))
       (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
-        (swap! light-runtime-telemetry-atom update-in [:diagnostics err-k] (fnil inc 0))
+        (inc-diag! err-k)
         (emit-json-line! {"ok" false
                           "event" "diagnose"
                           "reason" (name err-k)
@@ -6373,7 +6376,7 @@
                        floor-rec (reconcile-boot-mode-b-floors! state-file state-dir initial-state0 active-gen opts)
                        _ (when-not (:ok? floor-rec)
                            (let [ferr (or (:error floor-rec) :mode-b-floor-release-generation-mismatch)]
-                             (swap! light-runtime-telemetry-atom update-in [:diagnostics ferr] (fnil inc 0))
+                             (inc-diag! ferr)
                              (emit-json-line! {"ok" false
                                                "event" "diagnose"
                                                "reason" (name ferr)
@@ -6991,7 +6994,7 @@
     (let [tr-boot (verify-node-boot-trusted-root! opts)]
       (if-not (:ok? tr-boot)
         (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
-          (swap! light-runtime-telemetry-atom update-in [:diagnostics err-k] (fnil inc 0))
+          (inc-diag! err-k)
           (emit-json-line! (ln-shared/trusted-root-boot-error-payload err-k tr-boot))
           (if (:embedded? opts)
             {:ok? false :error err-k}

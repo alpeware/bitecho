@@ -2475,9 +2475,11 @@
    signature of a `/relay/v1/send` envelope (bytes, hex string, or map) BEFORE ingress defense
    bucketing so authenticated principals behind a shared NAT IP get isolated per-principal
    `:zero-burn-relay-authenticated` rate buckets.
-   - Wave 17A `r2` (`Vector 1676 M1`): uses strictly bounded `fressian/decode-wire-bounded` with
-     `fressian/default-v1-compat-decode-opts` so unauthenticated billion-laughs / deeply nested /
-     oversized Fressian payloads fail closed BEFORE rate-limiting without unbounded decode.
+   - Wave 17A `r2` (`Vector 1676 M1`) + Wave 41 D1 (`BUG-RELAY-SEND-AUTH-64K-CAP`): uses strictly
+     bounded `fressian/decode-wire-bounded` with `fressian/default-v1-compat-decode-opts` bumped
+     to `:class :cas-chunk` (`262,144 B`) so authenticated `<= 192 KiB` Storage RPC `:blob-put-chunk`
+     envelopes classify into `:zero-burn-relay-authenticated` while keeping all depth/node/collection/tag
+     safety bounds intact and failing closed above `262,144 B`.
    - Wave 17A `r2` (`Vector 1676 L1`): optional 3rd arg `opts` supports `:verify-v2-fn` (keeping
      `relay.cljc` free of transitive `bitecho.rpc.envelope-v2` requires per BIP-059-S5 §5.7) so
      verified `:v 2` frames also classify into `:zero-burn-relay-authenticated` by verified sender.
@@ -2488,8 +2490,12 @@
   ([raw-env remote-ip opts]
    (let [fallback-ip (let [s (str/trim (str (or remote-ip "unknown")))]
                        (if (str/blank? s) "unknown" s))
-         decode-opts (or (:decode-opts opts) fressian/default-v1-compat-decode-opts)
-         max-bytes (long (or (:max-bytes decode-opts) 262144))
+         decode-opts (or (:decode-opts opts)
+                         (assoc fressian/default-v1-compat-decode-opts :class :cas-chunk))
+         max-bytes (long (or (:max-bytes decode-opts)
+                             (:max-raw-bytes decode-opts)
+                             (get fressian/wire-class-max-bytes (:class decode-opts))
+                             (:cas-chunk fressian/wire-class-max-bytes)))
          wire-bytes (cond
                       (bytes? raw-env) raw-env
                       (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes)))

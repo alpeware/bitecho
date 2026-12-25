@@ -32,13 +32,13 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Wave 40 monotonic structural compression ratchets (browser backup async-sign + WebRTC +
-   env2 readiness + browser_main monolith shave + 21 verified 0-caller deletions).
-   Tighten monotonically at the exit of every unification wave (floor up, max-* down)."
+  "Wave 41 monotonic structural compression ratchets (`BUG-RELAY-SEND-AUTH-64K-CAP` +
+   Vector 1924 M1/L1 + Lumen 711 L1-L3 + `.cljs`/`.clj` `inc-diag!` compression + 9 verified
+   0-caller deletions). Tighten monotonically at the exit of every unification wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9692.5
-   :min-cljc-share 0.7664
-   :max-ns-sexprs 16850
+   :max-sexprs-per-cap 9692.2
+   :min-cljc-share 0.7670
+   :max-ns-sexprs 16800
    :min-live-capabilities 35})
 
 (def ^:private parse-opts
@@ -95,7 +95,17 @@
     "persistable-head-record"
     "large-network-config"
     "collector-node-type-matrix"
-    "default-fleet-nodes"})
+    "default-fleet-nodes"
+    ;; Wave 41 deletions
+    "default-constrained-max-cache-bytes"
+    "envelope-v2-pin-wiring-status"
+    "security-relevant-flags"
+    "canonical-digest-format"
+    "valid-services"
+    "valid-kinds"
+    "paid-rpc-validator-bps"
+    "default-max-persisted-pins"
+    "builtin-peer-rpc-ops"})
 
 (defn count-compound
   "Counts compound AST forms deterministically across Clojure/CLJC/CLJS forms.

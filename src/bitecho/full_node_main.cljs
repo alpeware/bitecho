@@ -139,6 +139,10 @@
   ([root path-or-k]
    (server-shared/make-atom-cursor root (if (vector? path-or-k) path-or-k [path-or-k]))))
 
+(defn- inc-diag!
+  ([k] (inc-diag! runtime-metrics-atom k))
+  ([a k] (when a (swap! a update-in [:diagnostics k] (fnil inc 0)))))
+
 (defn- resolve-shadow-pin-policy
   [policy-ctx]
   (when (map? policy-ctx)
@@ -644,7 +648,7 @@
       :diagnose
       (do
         (when (= :cold-blob-write-queue-full (:reason eff))
-          (swap! runtime-metrics-atom update-in [:diagnostics :cold-blob-write-queue-full] (fnil inc 0)))
+          (inc-diag! :cold-blob-write-queue-full))
         (log-diagnostic! eff))
 
       nil)))
@@ -1382,7 +1386,7 @@
       :diagnose
       (do
         (when (= :peer-artifact-replicate-perm-rejected (:reason eff))
-          (swap! runtime-metrics-atom update-in [:diagnostics :peer-artifact-replicate-perm-rejected] (fnil inc 0)))
+          (inc-diag! :peer-artifact-replicate-perm-rejected))
         (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose)))
 
       :dispatch-peer-replication
@@ -2823,7 +2827,7 @@
 
              :else
              (when-let [ra (:relay-atom rt)]
-               (swap! ra update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0)))))
+               (inc-diag! ra :relay-forward-unrecognized-envelope))))
          (catch :default _ nil))
 
        :upstream-http
@@ -2831,7 +2835,7 @@
          (let [body-buf (.from js/Buffer wb)
                record-fail! (fn [target-url detail]
                               (when-let [ra (:relay-atom rt)]
-                                (swap! ra update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0)))
+                                (inc-diag! ra :peer-relay-validator-forward-failed))
                               (when-let [sa (:shell-atom rt)]
                                 (apply-shell-event! sa {:effect :diagnose
                                                         :type :diagnose
@@ -2861,7 +2865,7 @@
 
        (when-let [diag (:diagnose plan)]
          (when-let [ra (:relay-atom rt)]
-           (swap! ra update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+           (inc-diag! ra (:reason diag)))
          (when-let [sa (:shell-atom rt)]
            (apply-shell-event! sa diag)))))))
 
@@ -2934,11 +2938,11 @@
                            (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
           (cond
             (not (:ok? rep-auth))
-            (do (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
+            (do (inc-diag! relay-atom :unauthorized-replication)
                 (send-json! res 403 {:ok false :error "unauthorized-replication"}))
 
             (contains? #{:ban :drop} def-action)
-            (do (swap! relay-atom update-in [:diagnostics :rate-limited] (fnil inc 0))
+            (do (inc-diag! relay-atom :rate-limited)
                 (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)}))
 
             :else
@@ -3063,7 +3067,7 @@
       (fn [body-buf]
         (let [rep-auth (verify-node-relay-rep-auth req rt "/relay/v1/ack" body-buf)]
           (if-not (:ok? rep-auth)
-            (do (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
+            (do (inc-diag! relay-atom :unauthorized-replication)
                 (send-json! res 403 {:ok false :error "unauthorized-replication"}))
             (let [{:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature]}
                   (server-shared/parse-relay-ack-inputs
@@ -4755,7 +4759,7 @@
                               :current-epoch curr-fin-ep})]
                (if (:skip? skip-res)
                  (do
-                   (swap! runtime-metrics-atom update-in [:diagnostics :snapshot-shutdown-flush-skipped-fresh] (fnil inc 0))
+                   (inc-diag! :snapshot-shutdown-flush-skipped-fresh)
                    (doseq [eff (:effects skip-res)]
                      (log-diagnostic! eff))
                    true)
@@ -4822,7 +4826,7 @@
                                    _ (doseq [tmp-name orphans]
                                        (try
                                          (.unlinkSync node-fs (.join node-path state-dir tmp-name))
-                                         (swap! runtime-metrics-atom update-in [:diagnostics :snapshot-orphan-tmp-cleaned] (fnil inc 0))
+                                         (inc-diag! :snapshot-orphan-tmp-cleaned)
                                          (log-diagnostic! {:effect :diagnose
                                                            :reason :snapshot-orphan-tmp-cleaned
                                                            :node-id (snap/sanitize-node-id node-id)
@@ -6202,7 +6206,7 @@
                                                     pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
                                                 (if-not (:ok? pupd-res)
                                                   (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
-                                                    (swap! runtime-metrics-atom update-in [:diagnostics err-k] (fnil inc 0))
+                                                    (inc-diag! err-k)
                                                     (log-diagnostic! {:effect :diagnose :reason err-k :node-id nid :preserve_active true :preserve_lkg true})
                                                     (dispatch! {:type :health-check-result :healthy? false :generation gen}))
                                                   (.execFile node-child-process
@@ -7050,7 +7054,7 @@
     (cond
       (not (:ok? tr-boot))
       (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
-        (swap! runtime-metrics-atom update-in [:diagnostics err-k] (fnil inc 0))
+        (inc-diag! err-k)
         (log-diagnostic! {:effect :diagnose
                           :reason err-k
                           :lkg_recovery_action (:lkg-recovery-action tr-boot)
@@ -7640,7 +7644,7 @@
          tr-boot (verify-full-node-boot-trusted-root! cfg)
          _ (when-not (:ok? tr-boot)
              (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
-               (swap! runtime-metrics-atom update-in [:diagnostics err-k] (fnil inc 0))
+               (inc-diag! err-k)
                (log-diagnostic! {:effect :diagnose
                                  :reason err-k
                                  :lkg_recovery_action (:lkg-recovery-action tr-boot)

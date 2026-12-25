@@ -3162,11 +3162,12 @@
        (not (contains? #{:http :wire} (:transport net-receipt)))))
 
 (defn storage-rpc-payment-or-enforce-error?
-  "Returns true when a Storage-RPC failure map represents HTTP 402, a decoded
-   Storage-RPC `:rpc-res` 4xx refusal (400/402/403/409/413/422), or a canonical
-   payment / Spend-DAC / enforcement / storage-pointer semantic refusal (e.g.
-   `:unauthorized-pointer-path`, `:pointer-seq-stale`) that callers must fail closed
-   on rather than masking behind a legacy HTTP 402 upload fallback."
+  "Returns true when a Storage-RPC failure map represents HTTP 402/429, a decoded
+   Storage-RPC `:rpc-res` 4xx refusal (400/402/403/409/413/422/429), a cancelled/failed
+   async signer (`:storage-rpc-async-sign-failed`), or a canonical payment / Spend-DAC /
+   rate-limit / enforcement / storage-pointer semantic refusal (e.g.
+   `:unauthorized-pointer-path`, `:pointer-seq-stale`, `:rate-limited`) that callers must
+   fail closed on rather than masking behind a legacy HTTP 402 upload fallback."
   [rpc-res]
   (let [status (:status rpc-res)
         err (:error rpc-res)
@@ -3192,13 +3193,15 @@
                                   :cid-mismatch
                                   :blob-too-large
                                   :payload-too-large
+                                  :rate-limited
                                   :forbidden}
-        direct-refusal-errors (conj storage-semantic-errors :insufficient-burn)]
+        direct-refusal-errors (into storage-semantic-errors
+                                    [:insufficient-burn :storage-rpc-async-sign-failed])]
     (and (map? rpc-res)
          (false? (:ok? rpc-res))
-         (or (= 402 status)
+         (or (contains? #{402 429} status)
              (and has-decoded-rpc-res?
-                  (contains? #{400 402 403 409 413 422} status))
+                  (contains? #{400 402 403 409 413 422 429} status))
              (contains? direct-refusal-errors err)
              (contains? storage-semantic-errors rpc-err)))))
 

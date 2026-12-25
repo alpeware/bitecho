@@ -208,6 +208,10 @@
   [error-str]
   #js {"ok" false "error" error-str})
 
+(defn- inc-ls-diag!
+  [a k]
+  (when a (swap! a update-in [:light-state :diagnostics k] (fnil inc 0))))
+
 (def ^:private effective-dev-subnet browser/effective-dev-subnet)
 
 (def default-authority-pubkey
@@ -723,56 +727,55 @@
 
 (declare accept-channel-offer)
 
+(defn- current-anchor-state []
+  (or @anchor-state-atom (hub-dispatch/init-anchor-state)))
+
+(defn- commit-anchor-res!
+  [new-state extra]
+  (reset! anchor-state-atom new-state)
+  (clj->js (assoc extra :ok true :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state)))))
+
 (defn approve-offer-cmd
   "Approves a pending offer in the Human Anchor queue and accepts any matching live channel offer."
   [offer-id & [opts]]
   (let [id (str offer-id)
         opts-map (when opts (js->clj opts :keywordize-keys true))
         na @active-node-atom
-        live-offer? (and na (some? (get-in @na [:light-state :pending-offers id])))
-        hw-locked? (and na (nil? (get-in @na [:keypair :private-key])))]
-    (if (and live-offer? hw-locked?)
+        live-offer? (and na (some? (get-in @na [:light-state :pending-offers id])))]
+    (if (and live-offer? (nil? (get-in @na [:keypair :private-key])))
       (clj->js {:ok false
                 :error "hardware-unlock-required"
-                :dashboard (redact-for-js (hub-fed/anchor-dashboard-view (or @anchor-state-atom (hub-dispatch/init-anchor-state))))})
-      (let [[new-state effects] (hub-fed/approve-offer (or @anchor-state-atom (hub-dispatch/init-anchor-state)) id opts-map)]
-        (reset! anchor-state-atom new-state)
+                :dashboard (redact-for-js (hub-fed/anchor-dashboard-view (current-anchor-state)))})
+      (let [[new-state effects] (hub-fed/approve-offer (current-anchor-state) id opts-map)]
         (when live-offer?
           (accept-channel-offer na id))
-        (clj->js {:ok true :effects effects :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))))
+        (commit-anchor-res! new-state {:effects effects})))))
 
 (defn deny-offer-cmd
   "Denies a pending offer in the Human Anchor queue with an explicit reason."
   [offer-id & [reason]]
   (let [id (str offer-id)
-        rej-reason (or reason "denied-by-human-anchor")
-        [new-state effects] (hub-fed/deny-offer (or @anchor-state-atom (hub-dispatch/init-anchor-state)) id rej-reason)]
-    (reset! anchor-state-atom new-state)
+        [new-state effects] (hub-fed/deny-offer (current-anchor-state) id (or reason "denied-by-human-anchor"))]
     (when-let [na @active-node-atom]
       (swap! na update-in [:light-state :pending-offers] dissoc id))
-    (clj->js {:ok true :effects effects :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))
+    (commit-anchor-res! new-state {:effects effects})))
 
 (defn supervise-agent-cmd
   "Registers an autonomous agent under human anchor supervision with an issued DAC."
   [agent-id hot-pubkey & [perms]]
   (let [aid (str agent-id)
-        pub-str (str hot-pubkey)
-        perms-vec (when perms (js->clj perms :keywordize-keys true))
-        new-state (hub-fed/register-supervised-agent (or @anchor-state-atom (hub-dispatch/init-anchor-state))
+        new-state (hub-fed/register-supervised-agent (current-anchor-state)
                                                      {:agent-id aid
-                                                      :hot-pubkey pub-str
-                                                      :permissions perms-vec})]
-    (reset! anchor-state-atom new-state)
-    (clj->js {:ok true :agentId aid :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))
+                                                      :hot-pubkey (str hot-pubkey)
+                                                      :permissions (when perms (js->clj perms :keywordize-keys true))})]
+    (commit-anchor-res! new-state {:agentId aid})))
 
 (defn revoke-agent-dac-cmd
   "Emergency revocation of a supervised agent's DAC."
   [agent-id & [reason]]
-  (let [aid (str agent-id)
-        rej-reason (or reason "emergency-human-anchor-revocation")
-        [new-state effects] (hub-fed/revoke-agent-dac (or @anchor-state-atom (hub-dispatch/init-anchor-state)) aid rej-reason)]
-    (reset! anchor-state-atom new-state)
-    (clj->js {:ok true :effects effects :dashboard (redact-for-js (hub-fed/anchor-dashboard-view new-state))})))
+  (let [[new-state effects] (hub-fed/revoke-agent-dac (current-anchor-state) (str agent-id)
+                                                      (or reason "emergency-human-anchor-revocation"))]
+    (commit-anchor-res! new-state {:effects effects})))
 
 (defn encode-bech32m-cmd
   "Encodes raw bytes or hex into a Bech32m address."
@@ -1027,7 +1030,7 @@
                       (when (:force-boot-catchup? cur-node)
                         (swap! node-atom dissoc :force-boot-catchup?))))
                   (when-let [diag (:diagnose gate-res)]
-                    (swap! node-atom update-in [:light-state :diagnostics :webrtc-to-http-fallback] (fnil inc 0))
+                    (inc-ls-diag! node-atom :webrtc-to-http-fallback)
                     (emit-diagnose-event! node-atom (assoc diag :kind :webrtc-to-http-fallback)))
                   (when (:poll? gate-res)
                     (let [prev-box (volatile! nil)
@@ -1428,7 +1431,7 @@
                             (not= expected-pk stored-pk))
                      (do
                        (when node-atom
-                         (swap! node-atom update-in [:light-state :diagnostics :webcrypto-idb-pubkey-mismatch] (fnil inc 0)))
+                         (inc-ls-diag! node-atom :webcrypto-idb-pubkey-mismatch))
                        {:ok? false
                         :error :webcrypto-idb-pubkey-mismatch
                         :expected-pubkey expected-pk
@@ -1448,7 +1451,7 @@
                                                              (.then #(js/Uint8Array. %))
                                                              (.catch (fn [_]
                                                                        (when node-atom
-                                                                         (swap! node-atom update-in [:light-state :diagnostics :webcrypto-domain-sec-unwrap-failed] (fnil inc 0)))
+                                                                         (inc-ls-diag! node-atom :webcrypto-domain-sec-unwrap-failed))
                                                                        nil)))
                                                          (js/Promise.resolve nil))]
                                           (.then dom-prom
@@ -1505,7 +1508,7 @@
     (if-not (and (fn? gen-fn) (fn? exp-fn))
       (do
         (when node-atom
-          (swap! node-atom update-in [:light-state :diagnostics :webcrypto-ed25519-unavailable] (fnil inc 0)))
+          (inc-ls-diag! node-atom :webcrypto-ed25519-unavailable))
         (js/Promise.resolve {:ok? false :error :webcrypto-ed25519-unavailable :tier :ephemeral-memory}))
       (-> (.call gen-fn subtle #js {:name "Ed25519"} false #js ["sign" "verify"])
           (.then (fn [kp-js]
@@ -1541,7 +1544,7 @@
                                                   :persisted-idb? persisted?}))))))))))
           (.catch (fn [e]
                     (when node-atom
-                      (swap! node-atom update-in [:light-state :diagnostics :webcrypto-ed25519-unavailable] (fnil inc 0)))
+                      (inc-ls-diag! node-atom :webcrypto-ed25519-unavailable))
                     {:ok? false
                      :error :webcrypto-ed25519-unavailable
                      :detail (or (when e (gobj/get e "message")) (str e))
@@ -1876,7 +1879,7 @@
   [node-atom env]
   (let [record-p2p-send-failed!
         (fn [reason peer-id]
-          (swap! node-atom update-in [:light-state :diagnostics :p2p-send-failed] (fnil inc 0))
+          (inc-ls-diag! node-atom :p2p-send-failed)
           (emit-browser-event! node-atom (cond-> {:type "diagnose" :kind :p2p-send-failed :reason reason :timestamp-ms (.now js/Date)}
                                            peer-id (assoc :peer-id peer-id))))
         mesh-fallback! #(assoc (send-to-all-channels! node-atom env) :p2p-direct? false :p2p-peers-targeted 0)]
@@ -1981,7 +1984,7 @@
 
           :diagnose
           (let [reason (or (:reason eff) :p2p-liveness-diagnose)]
-            (swap! node-atom update-in [:light-state :diagnostics reason] (fnil inc 0))
+            (inc-ls-diag! node-atom reason)
             (emit-browser-event! node-atom {:type "diagnose"
                                             :kind reason
                                             :peer-id (:peer-pk eff)
@@ -2145,7 +2148,7 @@
           :error (:error env)
           :rpc-res env}))
       (when (and node-atom @node-atom)
-        (swap! node-atom update-in [:light-state :diagnostics :stale-rpc-res] (fnil inc 0))))))
+        (inc-ls-diag! node-atom :stale-rpc-res)))))
 
 (defn- send-wire-rpc-bytes!
   "Sends pre-encoded `wire-bytes` for `rpc-req` over open WebRTC DataChannel `peer-id`."
@@ -2163,7 +2166,7 @@
                       (when (get-in @browser-runtime-atom [:pending-wire-rpcs :pending req-id])
                         (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                         (when (and node-atom @node-atom)
-                          (swap! node-atom update-in [:light-state :diagnostics :wire-rpc-timeout] (fnil inc 0))
+                          (inc-ls-diag! node-atom :wire-rpc-timeout)
                           (let [redial-box (volatile! false)]
                             (swap! browser-runtime-atom
                                    (fn [rt]
@@ -2175,7 +2178,7 @@
                             (when (and @redial-box
                                        (not (:user-disconnected? @node-atom))
                                        (= :open (get-in @node-atom [:mesh-conns :peers peer-id :phase])))
-                              (swap! node-atom update-in [:light-state :diagnostics :rpc-timeout-redial-triggered] (fnil inc 0))
+                              (inc-ls-diag! node-atom :rpc-timeout-redial-triggered)
                               (let [cur-gen (long (or (get-in @node-atom [:mesh-conns :peers peer-id :generation]) 0))]
                                 (dispatch-mesh-peer-event!
                                  node-atom
@@ -2243,7 +2246,7 @@
         (cond
           (not (map? mkeys))
           (do
-            (swap! node-atom update-in [:light-state :diagnostics :keybox-fetch-skipped-no-member-keys] (fnil inc 0))
+            (inc-ls-diag! node-atom :keybox-fetch-skipped-no-member-keys)
             (emit-diagnose-event! node-atom {:kind :keybox-fetch-skipped-no-member-keys
                                              :reason "keybox-fetch-skipped-no-member-keys"
                                              :subnet-id (:subnet-id (first keybox-effs))})
@@ -2393,11 +2396,8 @@
           nil)
         (let [env env-val
               env2-kind (:env2-kind decode-res)]
-          (swap! node-atom browser/bump-browser-env2-counter
-                 (case env2-kind
-                   :v2 :env2-rx-count
-                   :rejected :env2-rejected-count
-                   :env2-unpinned-v1-rx-count))
+          (swap! node-atom browser/record-browser-inbound-env2-event
+                 env env2-kind core-mesh/record-shadow-pin-observation)
           (cond
             (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
             (resolve-wire-rpc! node-atom env)
@@ -2419,7 +2419,7 @@
                                                         :peer sender-pk
                                                         :now-ms (.now js/Date)})
                   (set-p2p-channel-state node-atom sid true nil))
-                (swap! node-atom update-in [:light-state :diagnostics :p2p-signaling-rejected] (fnil inc 0))))
+                (inc-ls-diag! node-atom :p2p-signaling-rejected)))
 
             :else
             (let [node @node-atom
@@ -2829,7 +2829,7 @@
              dial-validator!
              (fn dial-validator! [nid-str ncfg]
                (if (browser-hardware-locked? @node-atom)
-                 (swap! node-atom update-in [:light-state :diagnostics :dtls-dial-deferred-hardware-locked] (fnil inc 0))
+                 (inc-ls-diag! node-atom :dtls-dial-deferred-hardware-locked)
                  (let [sdp (browser/format-validator-sdp-answer ncfg)
                        target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))]
                    (browser/connect-webrtc!
@@ -2898,7 +2898,7 @@
                            (try
                              (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
                              (catch :default err
-                               (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
+                               (inc-ls-diag! node-atom :relay-fallback-error)
                                (emit-diagnose-event! node-atom {:kind :relay-fallback-error :reason (str err)} now-ms))))))))
                  2000))
          (notify-ui-listeners!)
@@ -3391,7 +3391,7 @@
     (case (:effect eff)
       :diagnose
       (when (and node-atom @node-atom)
-        (swap! node-atom update-in [:light-state :diagnostics (or (:reason eff) :tab-lock-diagnostic)] (fnil inc 0)))
+        (inc-ls-diag! node-atom (or (:reason eff) :tab-lock-diagnostic)))
 
       :broadcast-channel
       (when-let [ch (get-in @browser-runtime-atom [:tab-lock :channel])]
@@ -4186,7 +4186,7 @@
   (let [reason (or err-kw :rotation-failed)
         reason-str (name reason)]
     (when (and node-atom @node-atom)
-      (swap! node-atom update-in [:light-state :diagnostics reason] (fnil inc 0)))
+      (inc-ls-diag! node-atom reason))
     #js {"ok" false
          "error" reason-str
          "message" (or message reason-str)
@@ -4500,7 +4500,7 @@
             record-diag!
             (fn [diag]
               (when (and diag node-atom @node-atom)
-                (swap! node-atom update-in [:light-state :diagnostics (:reason diag)] (fnil inc 0))))
+                (inc-ls-diag! node-atom (:reason diag))))
             do-http!
             (fn [diag]
               (record-diag! diag)
@@ -7300,7 +7300,7 @@
 (defn- record-browser-backup-diag!
   [na reason detail]
   (when na
-    (swap! na update-in [:light-state :diagnostics reason] (fnil inc 0))
+    (inc-ls-diag! na reason)
     (swap! na update-in [:diagnostics reason] (fnil inc 0)))
   {:effect :diagnose :reason reason :detail detail})
 
@@ -7347,7 +7347,7 @@
               res)
             (do
               (when-let [diag (:diagnose res)]
-                (swap! na update-in [:light-state :diagnostics (or (:reason diag) :kem-hydrate-failed)] (fnil inc 0)))
+                (inc-ls-diag! na (or (:reason diag) :kem-hydrate-failed)))
               ;; Self-heal stale ephemeral/mismatched [:light-state :kem-keys] on an unlocked provider
               ;; while preserving the counted :kem-keys-mismatch diagnostic (Rule 5).
               (if (and unlocked? (= :kem-keys-mismatch (:error res)))
@@ -7401,7 +7401,7 @@
                      (some? parsed-seq) (assoc :kem-seq parsed-seq))))]
         (if-not (:ok? res)
           (let [reason (or (get-in res [:diagnose :reason]) (:error res) :kem-provision-failed)]
-            (swap! na update-in [:light-state :diagnostics reason] (fnil inc 0))
+            (inc-ls-diag! na reason)
             (js/Promise.resolve
              (clj->js {"ok" false
                        "cmd" verb
@@ -7495,7 +7495,10 @@
                       (commit-browser-storage-voucher! na ls eff-ep nil))]
       (if-not (and (:ok? prep) (:needs-sign? prep))
         (js/Promise.resolve (commit-browser-storage-voucher! na ls eff-ep prep))
-        (-> (js/Promise.resolve (kp/sign-async provider (:signing-bytes prep)))
+        (-> (try
+              (js/Promise.resolve (kp/sign-async provider (:signing-bytes prep)))
+              (catch :default _
+                (js/Promise.resolve nil)))
             (.then (fn [sig]
                      (if (and (some? sig) (fressian/bytes? sig) (= 64 (fressian/count-bytes sig)))
                        (commit-browser-storage-voucher!
@@ -7652,8 +7655,10 @@
                                      :on-ok (fn [rpc-res] (when (:ok? rpc-res) (finish-ok! (:transport rpc-res))))
                                      :on-payment-err (fn [rpc-res]
                                                        (let [stage (or (:stage rpc-res) :storage-rpc)
-                                                             status (or (:status rpc-res) 402)
                                                              eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
+                                                             status (or (:status rpc-res)
+                                                                        (when (= :storage-rpc-async-sign-failed eff-rpc-err) 401)
+                                                                        402)
                                                              err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
                                                          (record-browser-backup-diag! na :backup-publish-failed
                                                                                       {:stage stage :status status :error (when eff-rpc-err (name eff-rpc-err))})
@@ -7838,90 +7843,82 @@
                 (fn [& [params opts]]
                   (exec-light-node-verb verb params opts))))
     ;; Attach additive BIP-017a v1.1.0 + backup + PQC top-level camelCase facade methods
-    (doseq [[k v] {"subscribeSubnets" subscribe-subnets-v1
-                   "openChannel" open-channel-v11
-                   "openSession" open-session-v11
-                   "acceptOffer" accept-offer-v11
-                   "approveOffer" approve-offer-v11
-                   "denyOffer" deny-offer-v11
-                   "listPendingOffers" list-pending-offers-v11
-                   "registerYubiKey" register-yubikey-v11
-                   "recoverYubiKey" recover-yubikey-v11
-                   "recoverFromWebCrypto" recover-from-webcrypto
-                   "rotatePrincipal" rotate-principal!
-                   "saveIdentity" save-identity-v11
-                   "getChunkedArtifact" get-chunked-artifact-v11
-                   "queryStatusz" query-statusz!
-                   "backupPut" browser-backup-put-v1
-                   "backupRestore" browser-backup-restore-v1
-                   "backupStatus" browser-backup-status-v1
-                   "provisionKemKeys" provision-kem-keys!
-                   "rotateKemKeys" rotate-kem-keys!}]
-      (gobj/set obj k v))
-    (gobj/set obj "keyProviderStatus"
-              (fn []
-                (let [na @active-node-atom]
-                  (if-not na
-                    (node-not-initialized-promise)
-                    (let [node @na
-                          provider (active-browser-key-provider node)
-                          tier (kp/security-tier provider)]
-                      (js/Promise.resolve
-                       (clj->js {"ok" true
-                                 "pubkey" (kp/public-key provider)
-                                 "keystore_security_tier" (name tier)
-                                 "non_extractable" (boolean (contains? #{:webcrypto-non-extractable :webauthn-prf-non-extractable} tier))
-                                 "webcrypto_available" (browser-webcrypto-available?)
-                                 "webauthn_available" (browser-webauthn-available?)
-                                 "async_sign_supported" (boolean (satisfies? kp/IAsyncKeyProvider provider))})))))))
-    (gobj/set obj "initWebCryptoKeyProvider"
-              (fn []
-                (let [na @active-node-atom]
-                  (if-not na
-                    (node-not-initialized-promise)
-                    (-> (create-browser-webcrypto-key-provider! na)
-                        (.then (fn [res]
-                                 (clj->js {"ok" (boolean (:ok? res))
-                                           "pubkey" (:pubkey res)
-                                           "keystore_security_tier" (name (or (:tier res) :ephemeral-memory))
-                                           "persisted_idb" (boolean (:persisted-idb? res))
-                                           "error" (when (:error res) (name (:error res)))}))))))))
-    (gobj/set obj "signAsync"
-              (fn [msg]
-                (let [na @active-node-atom]
-                  (if-not na
-                    (node-not-initialized-promise)
-                    (let [provider (active-browser-key-provider @na)
-                          msg-u8 (cond
-                                   (instance? js/Uint8Array msg) msg
-                                   (string? msg) (fressian/utf8->bytes msg)
-                                   :else (fressian/utf8->bytes (str (or msg ""))))]
-                      (-> (kp/sign-async provider msg-u8)
-                          (.then (fn [sig-or-err]
-                                   (format-sign-async-result-js provider sig-or-err)))))))))
-    (gobj/set obj "signQuorumPointer"
-              (fn [req]
-                (let [na @active-node-atom]
-                  (if-not na
-                    (node-not-initialized-promise)
-                    (let [m (opts-obj->clj req)
-                          subnet (str (or (:subnet m) (:subnet-id m) ""))
-                          path (str (or (:path m) ""))
-                          seq-num (long (or (:seq m) 0))
-                          target-cid (or (:targetCid m) (:target-cid m) (:target_cid m))
-                          provider (active-browser-key-provider @na)
-                          msg-u8 (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)]
-                      (if (or (str/blank? subnet) (str/blank? path) (not (pos? seq-num)))
-                        (js/Promise.resolve (clj->js {"ok" false "error" "invalid-quorum-pointer-params"}))
-                        (-> (kp/sign-async provider msg-u8)
-                            (.then (fn [sig-or-err]
-                                     (format-sign-async-result-js
-                                      provider sig-or-err
-                                      {"subnet" subnet
-                                       "path" path
-                                       "seq" seq-num
-                                       "target_cid" (or target-cid "tombstone")
-                                       "signing_bytes_hex" (fressian/bytes->hex msg-u8)}))))))))))
+    (let [with-node! (fn [f] (if-let [na @active-node-atom] (f na) (node-not-initialized-promise)))]
+      (doseq [[k v] {"subscribeSubnets" subscribe-subnets-v1
+                     "openChannel" open-channel-v11
+                     "openSession" open-session-v11
+                     "acceptOffer" accept-offer-v11
+                     "approveOffer" approve-offer-v11
+                     "denyOffer" deny-offer-v11
+                     "listPendingOffers" list-pending-offers-v11
+                     "registerYubiKey" register-yubikey-v11
+                     "recoverYubiKey" recover-yubikey-v11
+                     "recoverFromWebCrypto" recover-from-webcrypto
+                     "rotatePrincipal" rotate-principal!
+                     "saveIdentity" save-identity-v11
+                     "getChunkedArtifact" get-chunked-artifact-v11
+                     "queryStatusz" query-statusz!
+                     "backupPut" browser-backup-put-v1
+                     "backupRestore" browser-backup-restore-v1
+                     "backupStatus" browser-backup-status-v1
+                     "provisionKemKeys" provision-kem-keys!
+                     "rotateKemKeys" rotate-kem-keys!
+                     "keyProviderStatus"
+                     (fn []
+                       (with-node!
+                         (fn [na]
+                           (let [provider (active-browser-key-provider @na)
+                                 tier (kp/security-tier provider)]
+                             (js/Promise.resolve
+                              (clj->js {"ok" true
+                                        "pubkey" (kp/public-key provider)
+                                        "keystore_security_tier" (name tier)
+                                        "non_extractable" (boolean (contains? #{:webcrypto-non-extractable :webauthn-prf-non-extractable} tier))
+                                        "webcrypto_available" (browser-webcrypto-available?)
+                                        "webauthn_available" (browser-webauthn-available?)
+                                        "async_sign_supported" (boolean (satisfies? kp/IAsyncKeyProvider provider))}))))))
+                     "initWebCryptoKeyProvider"
+                     (fn []
+                       (with-node!
+                         (fn [na]
+                           (-> (create-browser-webcrypto-key-provider! na)
+                               (.then (fn [res]
+                                        (clj->js {"ok" (boolean (:ok? res))
+                                                  "pubkey" (:pubkey res)
+                                                  "keystore_security_tier" (name (or (:tier res) :ephemeral-memory))
+                                                  "persisted_idb" (boolean (:persisted-idb? res))
+                                                  "error" (when (:error res) (name (:error res)))})))))))
+                     "signAsync"
+                     (fn [msg]
+                       (with-node!
+                         (fn [na]
+                           (let [provider (active-browser-key-provider @na)
+                                 msg-u8 (cond
+                                          (instance? js/Uint8Array msg) msg
+                                          (string? msg) (fressian/utf8->bytes msg)
+                                          :else (fressian/utf8->bytes (str (or msg ""))))]
+                             (-> (kp/sign-async provider msg-u8)
+                                 (.then #(format-sign-async-result-js provider %)))))))
+                     "signQuorumPointer"
+                     (fn [req]
+                       (with-node!
+                         (fn [na]
+                           (let [m (opts-obj->clj req)
+                                 subnet (str (or (:subnet m) (:subnet-id m) ""))
+                                 path (str (or (:path m) ""))
+                                 seq-num (long (or (:seq m) 0))
+                                 target-cid (or (:targetCid m) (:target-cid m) (:target_cid m))
+                                 provider (active-browser-key-provider @na)
+                                 msg-u8 (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)]
+                             (if (or (str/blank? subnet) (str/blank? path) (not (pos? seq-num)))
+                               (js/Promise.resolve (clj->js {"ok" false "error" "invalid-quorum-pointer-params"}))
+                               (-> (kp/sign-async provider msg-u8)
+                                   (.then #(format-sign-async-result-js
+                                            provider %
+                                            {"subnet" subnet "path" path "seq" seq-num
+                                             "target_cid" (or target-cid "tombstone")
+                                             "signing_bytes_hex" (fressian/bytes->hex msg-u8)}))))))))}]
+        (gobj/set obj k v)))
     obj))
 
 (def light-node-api

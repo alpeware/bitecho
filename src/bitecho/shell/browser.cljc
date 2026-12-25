@@ -4214,6 +4214,64 @@
   [node counter-k]
   (update-in node [:light-state :diagnostics counter-k] (fnil inc 0)))
 
+(defn record-browser-inbound-env2-event
+  "Wave 41 D2 (`Lumen 711 L2`): Pure browser inbound Envelope v2 counter & shadow-pin
+   downgrade splitter. Distinguishes pinned `:v2 -> :v1` downgrades
+   (`:env2-would-reject-downgrade-count`) from unpinned `:v1` (`:env2-unpinned-v1-rx-count`).
+   Accepts optional `shadow-pin-obs-fn` (`(f env2-state obs) -> [next-state fx]`) to keep
+   `bitecho.shell.browser` free of transitive `bitecho.rpc.envelope-v2` requires (S5 §5.7)."
+  ([node env env2-kind]
+   (record-browser-inbound-env2-event node env env2-kind nil))
+  ([node env env2-kind shadow-pin-obs-fn]
+   (case env2-kind
+     :v2
+     (let [n1 (bump-browser-env2-counter node :env2-rx-count)
+           pol (resolve-browser-env2-policy n1)
+           sender (when (map? env) (or (:from env) (:sender env) (:agent-pubkey env)))]
+       (if (and (fn? shadow-pin-obs-fn)
+                (true? (:envelope-v2-pin-persist? pol))
+                (string? sender)
+                (not (str/blank? sender)))
+         (let [ls (:light-state n1)
+               [e2' _] (shadow-pin-obs-fn
+                        (:env2-state ls)
+                        {:peer-id sender :wire-version :v2 :authenticated? true
+                         :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
+                         :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
+                         :transport-tag :browser})]
+           (assoc-in n1 [:light-state :env2-state] e2'))
+         n1))
+
+     :rejected
+     (bump-browser-env2-counter node :env2-rejected-count)
+
+     (let [ls (:light-state node)
+           e2 (:env2-state ls)
+           sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
+           norm (when (and (string? sender) (not (str/blank? sender)))
+                  (str/lower-case (str/trim sender)))
+           pinned? (boolean (and norm
+                                 (or (contains? (:tier-a-pins e2) norm)
+                                     (contains? (:tier-b-pins e2) norm))))
+           pol (resolve-browser-env2-policy node)]
+       (cond
+         (and pinned? (fn? shadow-pin-obs-fn) (true? (:envelope-v2-pin-persist? pol)))
+         (let [[e2' _] (shadow-pin-obs-fn
+                        e2
+                        {:peer-id norm :wire-version :v1 :authenticated? true
+                         :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
+                         :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
+                         :transport-tag :browser})]
+           (-> node
+               (bump-browser-env2-counter :env2-would-reject-downgrade-count)
+               (assoc-in [:light-state :env2-state] e2')))
+
+         pinned?
+         (bump-browser-env2-counter node :env2-would-reject-downgrade-count)
+
+         :else
+         (bump-browser-env2-counter node :env2-unpinned-v1-rx-count))))))
+
 (defn build-browser-env2-counters
   "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (aligned with 30B/31B)."
   [light-st]
@@ -4465,10 +4523,12 @@
                :pointer/sig (or (get matched "sig") (:sig matched))}}))
 
 (defn format-backup-restore-payment-error
-  "Builds canonical fail-closed wire payload for a `402`/payment-refused backup restore RPC."
+  "Builds canonical fail-closed wire payload for a `402`/rate-limit/async-sign-refused backup restore RPC."
   [rpc-res]
-  (let [st-code (or (:status rpc-res) 402)
-        eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+  (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
+        st-code (or (:status rpc-res)
+                    (when (= :storage-rpc-async-sign-failed eff-rpc-err) 401)
+                    402)]
     {:status st-code
      :error-name (when eff-rpc-err (name eff-rpc-err))
      :wire (cond-> {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}

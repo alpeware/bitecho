@@ -6,10 +6,6 @@
   (:require [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]))
 
-(def valid-services
-  "Canonical metered service domains for `:economy/voucher` channels."
-  receipt/valid-voucher-services)
-
 (def day-zero-exempt-ops
   "Day-zero unauthenticated/bootstrap ops that NEVER gate on Spend-DAC escrow (`BIP-049 §3.4.5`, `Prism L3`)."
   #{:chain-state :faucet-claim :directory-get :register-home-set :discovery :identity-init})

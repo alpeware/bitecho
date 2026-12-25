@@ -41,11 +41,6 @@
 (def ^:const ^{:doc "Default browser-diag ephemeral grant TTL in ms (30 min)."} default-browser-diag-ttl-ms 1800000)
 (def ^:const ^{:doc "Max browser-diag ephemeral grant TTL in ms (2 hours)."} max-browser-diag-ttl-ms 7200000)
 
-(def builtin-peer-rpc-ops
-  "Built-in BIP-053 peer-RPC ops. Policy allowlists remain op-extensible for namespaced
-   ops (e.g. `:mealy/launch`, `:mealy/chat`, `:mealy/traces`, `:mealy/stop`)."
-  #{:statusz :peer-diag :sci-eval})
-
 (defn- utf8-bytes
   [s]
   #?(:clj (.getBytes ^String s "UTF-8")

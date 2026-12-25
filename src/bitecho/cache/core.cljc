@@ -24,10 +24,6 @@
   "Default local cache budget on desktop/server light nodes: 2 GiB."
   (* 2 1024 1024 1024))
 
-(def default-constrained-max-cache-bytes
-  "Default local cache budget on memory/disk-constrained hosts (e2-micro): 256 MiB."
-  (* 256 1024 1024))
-
 (def default-browser-max-cache-bytes
   "Upper bound for browser IndexedDB blob cache: 512 MiB."
   (* 512 1024 1024))

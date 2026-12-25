@@ -47,10 +47,6 @@
    are preserved and surfaced via warning diagnostics, never coerced/dropped."
   #{:bip :issue :gap :followup :wave})
 
-(def valid-kinds
-  "Backwards-compatible alias for `known-kinds`."
-  known-kinds)
-
 (def canonical-snapshot-edn-path
   "Canonical pointer path for the compiled steward EDN snapshot on `bitecho.org/dev`."
   "plans/tracker.edn")

@@ -287,18 +287,9 @@
     :wired? true
     :status :shadow-wired}])
 
-(def envelope-v2-pin-wiring-status
-  "Wave 36 (Rule 6): Default pin-persist shadow wiring status when default-OFF (`shadow-disabled`).
-   Note: `--envelope-v2-pin-enforce` remains strictly `:unwired-disabled`."
-  :shadow-disabled)
-
 (def unwired-envelope-v2-pin-flags
   "Wave 36 (Rule 6): Pin flags currently unwired and hidden from active CLI help."
   #{"--envelope-v2-pin-enforce"})
-
-(def security-relevant-flags
-  "Filtered vector of all `:security-relevant? true` flag specs."
-  (filterv :security-relevant? flag-registry))
 
 (def registry-flag-names
   "Vector of flag strings registered in `flag-registry`."

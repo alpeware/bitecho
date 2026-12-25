@@ -1118,6 +1118,19 @@
             :else
             (recur rest-stack next-nodes payload-bytes)))))))
 
+(defn cas-chunk-wire-budget-envelope?
+  "Wave 41 M1: Returns true when a `:v 2` envelope map is eligible for the `:cas-chunk`
+   (`262,144 B`) wire budget: `:t :cas/chunk`, `:t :rpc/call` carrying `:blob-put-chunk` /
+   `:blob-put`, or `:t :rpc/reply` carrying `:blob-get-chunk` / `:blob-get`. All other
+   `:v 2` envelopes remain strictly capped at `:standard` (`65,536 B`)."
+  [env]
+  (when (map? env)
+    (let [t (get env :t)
+          op (when (map? (get env :body)) (get-in env [:body :op]))]
+      (or (= :cas/chunk t)
+          (and (= :rpc/call t) (contains? #{:blob-put-chunk :blob-put} op))
+          (and (= :rpc/reply t) (contains? #{:blob-get-chunk :blob-get} op))))))
+
 (defn decode-inbound-wire-v1-or-v2
   "Pure single-entry dual-read inbound adapter (`BIP-059 S5-1b r2` + hygiene `L2`):
    - Accepts raw Fressian bytes (PREFERRED for all wire ingress callers) OR a pre-decoded map.
@@ -1167,7 +1180,7 @@
                    {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
 
                    (= 2 (get val :v))
-                   (let [v2-cls (if (= :cas/chunk (get val :t)) :cas-chunk :standard)
+                   (let [v2-cls (if (cas-chunk-wire-budget-envelope? val) :cas-chunk :standard)
                          strict-res (decode-envelope-v2-wire raw-or-map {:class v2-cls})]
                      (if (:ok? strict-res)
                        {:ok? true :wire-version :v2 :envelope (:envelope strict-res) :stats (:stats strict-res)}
@@ -1183,7 +1196,7 @@
              {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
 
              (= 2 (get raw-or-map :v))
-             (let [v2-budget (if (= :cas/chunk (get raw-or-map :t))
+             (let [v2-budget (if (cas-chunk-wire-budget-envelope? raw-or-map)
                                (:cas-chunk fressian/wire-class-max-bytes)
                                (:standard fressian/wire-class-max-bytes))
                    b-res (check-predecoded-map-bounds
@@ -1509,10 +1522,6 @@
 (def default-pin-ttl-epochs
   "Default sliding TTL for shadow v2 peer pins (~28h at 10s/epoch)."
   10080)
-
-(def default-max-persisted-pins
-  "Upper bound on persisted Tier B shadow peer pins in `state.fressian`."
-  1024)
 
 (defn hash-peer-prefix
   "Returns a 16-char lowercase SHA-256 hex prefix of `peer-id` for zero-PII shadow diagnostics."

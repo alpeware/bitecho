@@ -15,10 +15,6 @@
   "Hard protocol burn floor (`2500 bps` = 25%) making self-dealing strictly net-negative."
   2500)
 
-(def paid-rpc-validator-bps
-  "BIP-058 §4: Paid-RPC validator fee diversion is strictly 0 bps (`25/0` split; `20/5` rejected)."
-  0)
-
 (def paid-rpc-max-operator-bps
   "BIP-058 §4: Paid-RPC operator share ceiling (`<= 7500 bps` = 75%)."
   7500)

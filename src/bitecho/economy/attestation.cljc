@@ -57,10 +57,6 @@
                         message-roles)))
     :else []))
 
-(def canonical-digest-format
-  "Canonical format for exchange digest byte concatenation per v2.1 §4."
-  "SHA-256(epoch_e || peer_a || peer_b || pr-str(sorted_vec_of_[message_id, role]))")
-
 (defn compute-exchange-digest
   "Computes a deterministic SHA-256 hex digest over a bilateral exchange transcript
    using raw UTF-8 byte concatenation per v2.1 §4:
