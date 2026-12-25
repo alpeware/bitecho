@@ -350,13 +350,16 @@
              "POST /artifact/v1/blob must return 500 blob-persist-failed on disk write failure")
          (is (str/includes? src "classify-peer-replication-response")
              "post-to-peer! must classify non-2xx HTTP status codes via core-infra/classify-peer-replication-response")))
-     (testing "node_main.cljs sends raw binary blobs and fails closed on artifact blob upload errors"
-       (let [src (slurp (io/file "src/bitecho/node_main.cljs"))]
-         (is (str/includes? src "evaluate-artifact-blob-upload-response")
-             "node_main.cljs must validate POST /artifact/v1/blob responses via core-infra/evaluate-artifact-blob-upload-response")
-         (is (str/includes? src "X-Bitecho-Blob-Cid")
+     (testing "node_main.cljs and light_node_shared.cljc send raw binary blobs and fail closed on artifact blob upload errors"
+       (let [node-src (slurp (io/file "src/bitecho/node_main.cljs"))
+             shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))]
+         (is (str/includes? shared-src "evaluate-artifact-blob-upload-response")
+             "post-artifact-to-relay! must validate POST /artifact/v1/blob responses via core-infra/evaluate-artifact-blob-upload-response")
+         (is (str/includes? node-src "ln-shared/post-artifact-to-relay!")
+             "node_main.cljs must delegate artifact uploads to ln-shared/post-artifact-to-relay!")
+         (is (str/includes? node-src "X-Bitecho-Blob-Cid")
              "post-artifact-to-relay! must upload raw binary blobs with X-Bitecho-Blob-Cid header instead of 2x JSON hex")
-         (is (str/includes? src "artifact-blob-upload-failed")
+         (is (str/includes? node-src "artifact-blob-upload-failed")
              "one-shot/serve artifact-put must fail closed with artifact-blob-upload-failed instead of returning ok=true")))))
 
 ;; =============================================================================
@@ -496,12 +499,15 @@
                   (str/includes? src ":put-blob-rejected"))
              "POST /artifact/v1/blob must fail closed with 403/503 if submit-subnet-event! does not apply")))
      (testing "node_main.cljs awaits post-artifact-to-relay! in serve/ctl mode and validates pointer uploads fail-closed"
-       (let [src (slurp (io/file "src/bitecho/node_main.cljs"))]
+       (let [src (slurp (io/file "src/bitecho/node_main.cljs"))
+             shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))]
          (is (not (str/includes? src "(post-artifact-to-relay! art-relay eff-domain-verb (:response res) nil)"))
              "handle-serve-line! must never call post-artifact-to-relay! fire-and-forget with nil callback (SOAK-F4)")
-         (is (str/includes? src "evaluate-artifact-pointer-upload-response")
+         (is (str/includes? src "ln-shared/post-artifact-to-relay!")
+             "node_main.cljs must delegate artifact pointer uploads to ln-shared/post-artifact-to-relay!")
+         (is (str/includes? shared-src "evaluate-artifact-pointer-upload-response")
              "post-artifact-to-relay! must validate POST /artifact/v1/pointer via core-infra/evaluate-artifact-pointer-upload-response")
-         (is (str/includes? src "artifact-pointer-upload-failed")
+         (is (str/includes? shared-src "artifact-pointer-upload-failed")
              "post-artifact-to-relay! must fail closed with artifact-pointer-upload-failed on pointer upload failure")))
      (testing "run-infra-node.sh and full_node_main.cljs wire throttled off-heap V8 GC for Node 26 ArrayBuffer pressure"
        (let [sh-src (slurp (io/file "scripts/run-infra-node.sh"))

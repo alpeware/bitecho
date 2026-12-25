@@ -31,9 +31,9 @@
          ;; Atom ceilings strictly unchanged
          (is (<= (count (re-seq #"\(atom\b" bm)) 2))
          (is (<= (count (re-seq #"\(atom\b" sb)) 1))
-         ;; Consolidated Wave 29C helpers
+         ;; Consolidated Wave 29C helpers (derefable-arg? single-sourced via deref-ref?)
          (is (str/includes? bm "(defn- derefable-arg?"))
-         (is (= 12 (count (re-seq #"\(derefable-arg\? " bm))))
+         (is (= 12 (count (re-seq #"\(deref-ref\? " bm))))
          (is (str/includes? bm "(defn- current-hostname"))
          (is (= 5 (count (re-seq #"\(current-hostname\)" bm))))
          (is (str/includes? bm "(defn- js-opts->map"))

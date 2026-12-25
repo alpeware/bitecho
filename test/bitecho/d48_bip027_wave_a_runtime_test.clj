@@ -402,12 +402,16 @@
 (deftest test-bip028-phase0-static-audit
   (testing "BIP-028 Phase 0: Node Buffer.prototype.slice true-copy, fail-closed :staged-unhashed-bytes-atom, telemetry :conn_dropped/:conn_stale, and (:config rt) security flags"
     (let [fressian-src (slurp "src/bitecho/fressian.cljc")
-          full-src (slurp "src/bitecho/full_node_main.cljs")]
+          full-src (slurp "src/bitecho/full_node_main.cljs")
+          srv-shared-src (slurp "src/bitecho/shell/server_shared.cljc")]
       (is (str/includes? fressian-src "(let [out (js/Uint8Array. (.-byteLength x))]")
           "compact-decoded-bytes must allocate a fresh js/Uint8Array (never Buffer.prototype.slice)")
-      (is (str/includes? full-src ":staged-unhashed-bytes-atom (atom 0)")
-          "rt must initialize :staged-unhashed-bytes-atom")
-      (is (str/includes? full-src "admission-control-source-missing")
+      (is (or (str/includes? full-src ":staged-unhashed-bytes-atom (atom 0)")
+              (str/includes? full-src ":staged-unhashed-bytes-atom (init-cursor! infra-root-atom :staged-unhashed-bytes 0)"))
+          "rt must initialize :staged-unhashed-bytes-atom (single-authority cursor or atom)")
+      (is (or (str/includes? full-src "admission-control-source-missing")
+              (and (str/includes? srv-shared-src "admission-control-source-missing")
+                   (str/includes? full-src "server-shared/plan-artifact-blob-post-gates")))
           "artifact admission control must fail closed when :staged-unhashed-bytes-atom is missing")
       (is (str/includes? full-src "(:conn_dropped conn-diag)")
           "telemetry publishers must read :conn_dropped from conn-diag")

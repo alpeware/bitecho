@@ -241,7 +241,7 @@
        (let [http-src (slurp "src/bitecho/shell/http.clj")]
          (is (str/includes? http-src "defer-peer-pressure?")
              "http.clj must defer peer pressure check until HMAC is verified")
-         (is (str/includes? http-src ":peer-auth-verified? peer-auth-ok?")
+         (is (re-find #":peer-auth-verified\?\s+peer-(?:auth-)?ok\?" http-src)
              "http.clj must pass verified :peer-auth-verified? to evaluate-artifact-http-pressure")
          (is (str/includes? http-src ":public-read-tier? public-read-tier?")
              "http.clj must pass :public-read-tier? post-enf-gate on GET /artifact/v1/blob/*")))

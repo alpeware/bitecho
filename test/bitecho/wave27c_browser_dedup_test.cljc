@@ -33,8 +33,10 @@
          (is (= 3 (count (re-seq #"\(safe-local-storage-get " bm))))
          (is (str/includes? bm "(defn- safe-local-storage-set!"))
          (is (= 3 (count (re-seq #"\(safe-local-storage-set! " bm))))
-         ;; 2. Default dev subnet coercion
-         (is (str/includes? bm "(defn- effective-dev-subnet"))
+         ;; 2. Default dev subnet coercion (delegated to portable shell/browser.cljc)
+         (is (or (str/includes? bm "(defn- effective-dev-subnet")
+                 (and (str/includes? bm "(def ^:private effective-dev-subnet browser/effective-dev-subnet)")
+                      (str/includes? sb "(defn effective-dev-subnet"))))
          (is (= 4 (count (re-seq #"\(effective-dev-subnet " bm))))
          ;; 3. Timestamped diagnose event emission (1 self-delegation + 11 call sites)
          (is (str/includes? bm "(defn- emit-diagnose-event!"))

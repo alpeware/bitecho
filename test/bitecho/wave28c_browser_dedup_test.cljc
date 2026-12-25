@@ -42,7 +42,7 @@
          (is (= 2 (count (re-seq #"\(normalize-js-arg1 " bm))))
          (is (= 4 (count (re-seq #"\(prf-error-js " bm))))
          (is (= 2 (count (re-seq #"\(fail-fetch-unavail!\)" bm))))
-         (is (= 2 (count (re-seq #"\(resolve-backup-endpoint " bm))))
+         (is (= 2 (count (re-seq #"\((?:browser/)?resolve-backup-endpoint " bm))))
          (is (= 2 (count (re-seq #"\(make-bundle " bm))))
          (is (= 2 (count (re-seq #"\(async-fail! " bm))))
          (is (= 2 (count (re-seq #"\(bad-sig\? " bm))))

@@ -55,15 +55,63 @@
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]))
 
-(declare emit-legacy-artifact-rep-envelopes?)
-(declare close-p2p-peer-entry!)
+(declare atom-instance? emit-legacy-artifact-rep-envelopes? close-p2p-peer-entry!)
 
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
 
+(defn inc-diag!
+  "Increments diagnostic counter `k` on atom `a` when present."
+  [a k]
+  (when a (swap! a update-in [:diagnostics k] (fnil inc 0))))
+
 (defn- safe-parse-json [parse-json body]
   (try (parse-json body) (catch #?(:clj Exception :cljs :default) _ nil)))
+
+(defn- safe-read-edn [body]
+  (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil)))
+
+(defn- resp-ok? [resp]
+  (if (map? resp)
+    (true? (cond
+             (contains? resp :ok?) (:ok? resp)
+             (contains? resp :ok) (:ok resp)
+             :else (get resp "ok")))
+    (true? resp)))
+
+(defn- conn-live? [io conn-atom state-atom]
+  (and conn-atom ((:connection-live? io) @conn-atom @state-atom)))
+
+(defn- make-diag-recorder [state-atom emit-diag!]
+  (fn [diag]
+    (when diag
+      (when-let [reason (or (:reason diag) (:kind diag))]
+        (when (atom-instance? state-atom)
+          (swap! state-atom core-infra/bump-diagnostic-counter reason)))
+      (when (fn? emit-diag!) (emit-diag! diag)))))
+
+(defn- record-plan-diag! [record-diag! plan]
+  (when-let [d (:diagnose plan)] (record-diag! d)))
+
+(defn- record-wire-fallback! [record-diag! op res]
+  (record-diag! (rpc/make-http-fallback-diagnose op (or (:error res) :wire-failed))))
+
+(defn- plan-fail-res [plan]
+  {:ok? false :error (or (:error plan) :no-transport-available)})
+
+(defn- err-or [m fallback]
+  (or (:error m) fallback))
+
+(defn- done-state! [on-done state-atom] (on-done @state-atom))
+(defn- state-subnet [state-atom] (:subnet-id @state-atom))
+(defn- safe-deref-state [state-atom] (when (atom-instance? state-atom) @state-atom))
+
+(defn- finalize-publish-commit [committed net-receipt prep]
+  (assoc (dissoc committed :ok?)
+         :net-envelopes (if (and (:ok? committed) (emit-legacy-artifact-rep-envelopes? net-receipt))
+                          (:net-envelopes prep)
+                          [])))
 
 (defn- close-entry! [entry]
   (when-let [cf (when (map? entry) (:close-fn entry))]
@@ -108,7 +156,7 @@
   "Attaches signing identity, `:storage-rpc-state-snapshot` (for client Spend-DAC voucher
    selection), and optional explicit `:voucher` / `:spend-dac-id` onto a publish intent."
   [intent identity state-atom cmd-map]
-  (let [st (when (atom-instance? state-atom) @state-atom)
+  (let [st (safe-deref-state state-atom)
         snap (when (map? st)
                (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))
         voucher (or (get cmd-map "voucher") (:voucher cmd-map))
@@ -163,7 +211,7 @@
                     parsed-q)
             req-sub (or sub-clean
                         (when (map? eff-q) (:subnet-id eff-q))
-                        (:subnet-id @state-atom))
+                        (state-subnet state-atom))
             explicit-cmd-relay (or (get cmd-map "relay_url")
                                    (get cmd-map "relay-url")
                                    (:relay-url cmd-map))
@@ -506,16 +554,12 @@
               :source-markers []}
    :fx/diagnose {:executors ["bitecho.kernel/fold-diagnostics"]
                  :source-markers [{:path "src/bitecho/kernel.cljc" :contains "fold-diagnostics"}]}
-   :http/post-directory {:executors ["node_main.cljs execute-planned-effects-async!"
-                                     "shell/light_node.clj execute-planned-effects!"
+   :http/post-directory {:executors ["shell/light_node_shared.cljc execute-planned-effects-async!"
                                      "browser_main.cljs :http/post-directory handler"]
-                         :source-markers [{:path "src/bitecho/node_main.cljs" :contains ":http/post-directory"}
-                                          {:path "src/bitecho/shell/light_node.clj" :contains ":http/post-directory"}
+                         :source-markers [{:path "src/bitecho/shell/light_node_shared.cljc" :contains ":http/post-directory"}
                                           {:path "src/bitecho/browser_main.cljs" :contains ":http/post-directory"}]}
-   :http/replicate-pointer {:executors ["node_main.cljs execute-planned-effects-async!"
-                                        "shell/light_node.clj execute-planned-effects!"]
-                            :source-markers [{:path "src/bitecho/node_main.cljs" :contains ":http/replicate-pointer"}
-                                             {:path "src/bitecho/shell/light_node.clj" :contains ":http/replicate-pointer"}]}})
+   :http/replicate-pointer {:executors ["shell/light_node_shared.cljc execute-planned-effects-async!"]
+                            :source-markers [{:path "src/bitecho/shell/light_node_shared.cljc" :contains ":http/replicate-pointer"}]}})
 
 (defn dispatch-wire-effects!
   "Drains bounded wire-ingress effects (e.g. `:http/fetch-keybox-bundle`) when `io`
@@ -773,7 +817,7 @@
   (let [sub-str (str (or (get cmd-map "subnet_id")
                          (get cmd-map "subnet-id")
                          (:subnet-id cmd-map)
-                         (:subnet-id @state-atom)
+                         (state-subnet state-atom)
                          "global"))
         raw-path (or (get cmd-map "path") (:path cmd-map))
         norm-path (when (and (some? raw-path) (not (str/blank? (str raw-path))))
@@ -792,11 +836,7 @@
               (on-done (dissoc prep :ok?))
               (let [finish-art! (fn [net-receipt]
                                   (let [committed (hub-storage/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
-                                    (on-done (assoc (dissoc committed :ok?)
-                                                    :net-envelopes (if (and (:ok? committed)
-                                                                            (emit-legacy-artifact-rep-envelopes? net-receipt))
-                                                                     (:net-envelopes prep)
-                                                                     [])))))]
+                                    (on-done (finalize-publish-commit committed net-receipt prep))))]
                 (if art-relay
                   ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom eff-cmd) finish-art!)
                   (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []}))))))]
@@ -899,7 +939,7 @@
                                                                   (get-in res [:response "session_id"]))]
                                                       ((:maybe-wait-open! io) resp sid wait-ms state-atom conn-opts relay-url emit! on-done))
                                                     (finish-immediate! resp)))
-                                                currently-live? (boolean (and conn-atom ((:connection-live? io) @conn-atom @state-atom)))
+                                                currently-live? (boolean (conn-live? io conn-atom state-atom))
                                                 has-live-peers? (boolean (or (and p2p-peers-atom (seq @p2p-peers-atom))
                                                                              (and ingress-peers-atom (seq @ingress-peers-atom))))
                                                 {:keys [needs-net? deferred-forward? has-p2p-env?]}
@@ -966,7 +1006,7 @@
                                                 (if has-p2p-env?
                                                   (let [do-p2p-route!
                                                         (fn []
-                                                          (let [live-now? (boolean (and conn-atom ((:connection-live? io) @conn-atom @state-atom)))
+                                                          (let [live-now? (boolean (conn-live? io conn-atom state-atom))
                                                                 after-route!
                                                                 (fn [route-res]
                                                                   ((:mirror-to-relay! io)
@@ -1138,11 +1178,7 @@
                                            (let [committed (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                  committed (cond-> committed
                                                              (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                                             (after-cmd! (assoc (dissoc committed :ok?)
-                                                                :net-envelopes (if (and (:ok? committed)
-                                                                                        (emit-legacy-artifact-rep-envelopes? net-receipt))
-                                                                                 (:net-envelopes prep)
-                                                                                 [])))))))))]
+                                             (after-cmd! (finalize-publish-commit committed net-receipt prep))))))))]
                               (if hyd?
                                 ((:hydrate-state-for-read! io) state-file state-atom "storage-put" effective-map-with-now art-relay-urls run-prep!)
                                 (run-prep! st0)))
@@ -1630,11 +1666,7 @@
                                                  (let [committed (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                        committed (cond-> committed
                                                                    (and hyd-read? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                                                   (done-one! (assoc (dissoc committed :ok?)
-                                                                     :net-envelopes (if (and (:ok? committed)
-                                                                                             (emit-legacy-artifact-rep-envelopes? net-receipt))
-                                                                                      (:net-envelopes prep)
-                                                                                      [])))))))))]
+                                                   (done-one! (finalize-publish-commit committed net-receipt prep))))))))]
                                     (if hyd-read?
                                       ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map net-urls run-prep!)
                                       (run-prep! st0)))
@@ -1690,6 +1722,9 @@
                                   (fn [res]
                                     (when (:state res) (reset! state-atom (:state res)))
                                     (let [new-state (or (:state res) @state-atom)
+                                          save-fin! (fn [] (save-state! new-state) (finish! (:response res)))
+                                          fail-fin! (fn [err] (finish! {"ok" false "error" err}))
+                                          rollback-fin! (fn [err] (reset! state-atom prev-state) (fail-fin! err))
                                           all-envs (into (vec (or accumulated-poll-envs []))
                                                          (:net-envelopes res))
                                           connect-wanted? (if (contains? opts :connect?)
@@ -1698,54 +1733,31 @@
                                           needs-network? (and (seq all-envs) connect-wanted?)]
                                       (if relay-submit-only?
                                         (if (empty? all-envs)
-                                          (do
-                                            (save-state! new-state)
-                                            (finish! (:response res)))
+                                          (save-fin!)
                                           (if-let [submit-fn (:submit-relay-envelopes-async! io)]
                                             (if (str/blank? (str effective-relay-url))
-                                              (do
-                                                (reset! state-atom prev-state)
-                                                (finish! {"ok" false "error" "missing-relay-url"}))
+                                              (rollback-fin! "missing-relay-url")
                                               (submit-fn
                                                effective-relay-url all-envs
                                                (fn [sub-res]
-                                                 (let [ok? (if (map? sub-res)
-                                                             (cond
-                                                               (contains? sub-res :ok?) (true? (:ok? sub-res))
-                                                               (contains? sub-res :ok) (true? (:ok sub-res))
-                                                               (contains? sub-res "ok") (true? (get sub-res "ok"))
-                                                               :else false)
-                                                             (true? sub-res))]
-                                                   (if ok?
-                                                     (do
-                                                       (save-state! new-state)
-                                                       (finish! (:response res)))
-                                                     (do
-                                                       (reset! state-atom prev-state)
-                                                       (finish! {"ok" false
-                                                                 "error" (str (or (when (map? sub-res)
-                                                                                    (or (:error sub-res) (get sub-res "error")))
-                                                                                  "relay-send-failed"))})))))))
-                                            (do
-                                              (save-state! new-state)
-                                              (finish! (:response res)))))
+                                                 (if (resp-ok? sub-res)
+                                                   (save-fin!)
+                                                   (rollback-fin!
+                                                    (str (or (when (map? sub-res)
+                                                               (or (:error sub-res) (get sub-res "error")))
+                                                             "relay-send-failed")))))))
+                                            (save-fin!)))
                                         (if-not needs-network?
-                                          (do
-                                            (save-state! new-state)
-                                            (finish! (:response res)))
+                                          (save-fin!)
                                           ((:connect-validators! io)
                                            identity bootstrap opts
                                            (fn [conn-res]
                                              (if-not (:ok? conn-res)
-                                               (finish! {"ok" false "error" (or (:error conn-res) "listener-disabled")})
+                                               (fail-fin! (or (:error conn-res) "listener-disabled"))
                                                ((:send-and-close! io)
                                                 conn-res all-envs
                                                 (fn [sent?]
-                                                  (if sent?
-                                                    (do
-                                                      (save-state! new-state)
-                                                      (finish! (:response res)))
-                                                    (finish! {"ok" false "error" "connection-closed"})))))))))))]
+                                                  (if sent? (save-fin!) (fail-fin! "connection-closed")))))))))))]
                               (when (and (= "artifact-revoke" eff-domain-verb) art-relay (:post-artifact-fire-and-forget! io))
                                 ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
                               (if-let [exec-planned! (:execute-planned-effects! io)]
@@ -2455,11 +2467,7 @@
   (let [gen-nonce! (:gen-nonce! io)
         fetch-relay! (:fetch-relay-chain-state! io)
         emit-diag! (:emit-diagnose! io)
-        record-diag! (fn [diag]
-                       (when diag
-                         (when (atom-instance? state-atom)
-                           (swap! state-atom core-infra/bump-diagnostic-counter (:reason diag)))
-                         (when (fn? emit-diag!) (emit-diag! diag))))
+        record-diag! (make-diag-recorder state-atom emit-diag!)
         record-fail! (fn [err]
                        (when (atom-instance? state-atom)
                          (swap! state-atom core-infra/bump-diagnostic-counter :chain-state-sync-failed))
@@ -2501,7 +2509,7 @@
 
                  (and allow-http-fallback? fallback-url)
                  (let [nonce (gen-nonce!)]
-                   (record-diag! (rpc/make-http-fallback-diagnose :chain-state (or (:error inband-res) :wire-failed)))
+                   (record-wire-fallback! record-diag! :chain-state inband-res)
                    (fetch-relay!
                     fallback-url {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)}
                     (fn [relay-resp]
@@ -2572,8 +2580,7 @@
 
       (= [:http] (:order plan))
       (do
-        (when-let [d (:diagnose plan)]
-          (record-diag! d))
+        (record-plan-diag! record-diag! plan)
         (run-http! fallback-url (not (:explicit-http? plan)) false))
 
       (= :wire (first (:order plan)))
@@ -2581,8 +2588,7 @@
 
       :else
       (do
-        (when-let [d (:diagnose plan)]
-          (record-diag! d))
+        (record-plan-diag! record-diag! plan)
         (record-fail! (or (:error plan) :no-transport-available))))))
 
 (defn query-statusz-wire-first!
@@ -2592,11 +2598,7 @@
    diagnostic when wire fails or is unavailable (honoring explicit `--relay-only` cleanly)."
   [state-atom opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
-        record-diag! (fn [diag]
-                       (when diag
-                         (when (atom-instance? state-atom)
-                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
-                         (when (fn? emit-diag!) (emit-diag! diag))))
+        record-diag! (make-diag-recorder state-atom emit-diag!)
         http-url (or (:http-url opts) (:relay-url opts))
         peer-keys (env2-peer-keys (or http-url (:peer-id opts)))
         deliver! (fn [res]
@@ -2638,8 +2640,7 @@
     (cond
       (= [:http] (:order plan))
       (do
-        (when-let [d (:diagnose plan)]
-          (record-diag! d))
+        (record-plan-diag! record-diag! plan)
         (run-http! (not (:explicit-http? plan))))
 
       (= :wire (first (:order plan)))
@@ -2653,7 +2654,7 @@
                       :statusz (or (:data wire-res) (:statusz wire-res))})
            (if (and (= [:wire :http] (:order plan)) http-url)
              (do
-               (record-diag! (rpc/make-http-fallback-diagnose :statusz (or (:error wire-res) :wire-failed)))
+               (record-wire-fallback! record-diag! :statusz wire-res)
                (run-http! true))
              (deliver! {:ok? false
                         :transport :wire
@@ -2661,9 +2662,8 @@
 
       :else
       (do
-        (when-let [d (:diagnose plan)]
-          (record-diag! d))
-        (on-done {:ok? false :error (or (:error plan) :no-transport-available)})))))
+        (record-plan-diag! record-diag! plan)
+        (on-done (plan-fail-res plan))))))
 
 ;; =============================================================================
 ;; 5b. BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Transport-Agnostic Client Storage RPC
@@ -2968,11 +2968,7 @@
    `(:sign-bytes-async! io)` for non-extractable WebCrypto/WebAuthn)."
   [state-atom rpc-req opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
-        record-diag! (fn [diag]
-                       (when diag
-                         (when (atom-instance? state-atom)
-                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
-                         (when (fn? emit-diag!) (emit-diag! diag))))
+        record-diag! (make-diag-recorder state-atom emit-diag!)
         done? (volatile! false)
         finish-once! (fn [res]
                        (when-not @done?
@@ -3053,8 +3049,7 @@
            (cond
              (= [:http] (:order plan))
              (do
-               (when-let [d (:diagnose plan)]
-                 (record-diag! d))
+               (record-plan-diag! record-diag! plan)
                (run-http! (not (:explicit-http? plan))))
 
              (= :wire (first (:order plan)))
@@ -3066,15 +3061,14 @@
                     (finish-once! parsed)
                     (if (and (= [:wire :http] (:order plan)) relay-endpoint (not (:rpc-res wire-out)))
                       (do
-                        (record-diag! (rpc/make-http-fallback-diagnose (:op rpc-req) (or (:error wire-out) :wire-failed)))
+                        (record-wire-fallback! record-diag! (:op rpc-req) wire-out)
                         (run-http! true))
                       (finish-once! parsed))))))
 
              :else
              (do
-               (when-let [d (:diagnose plan)]
-                 (record-diag! d))
-               (finish-once! {:ok? false :error (or (:error plan) :no-transport-available)})))))))))
+               (record-plan-diag! record-diag! plan)
+               (finish-once! (plan-fail-res plan))))))))))
 
 (defonce ^:private storage-rpc-req-seq (atom 0))
 
@@ -3272,12 +3266,7 @@
      with counted `:diagnose` and never publish a dangling pointer (Rule 5)."
   [state-atom {:keys [blob pointer subnet voucher spend-dac-id chunk-size grace-epochs max-bytes]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
-        record-diag! (fn [diag]
-                       (when diag
-                         (let [reason (or (:reason diag) (:kind diag))]
-                           (when (and reason (atom-instance? state-atom))
-                             (swap! state-atom update-in [:diagnostics reason] (fnil inc 0)))
-                           (when (fn? emit-diag!) (emit-diag! diag)))))
+        record-diag! (make-diag-recorder state-atom emit-diag!)
         raw-bytes (when (map? blob) (:blob/bytes blob))
         cid (when (map? blob) (or (:blob/cid blob) (when raw-bytes (crypto/sha256-hex raw-bytes))))
         media-type (when (map? blob) (or (:blob/media-type blob) "application/octet-stream"))
@@ -3448,11 +3437,7 @@
    (Rule 5)."
   [state-atom {:keys [cid subnet voucher spend-dac-id max-slices max-bytes]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
-        record-diag! (fn [diag]
-                       (when diag
-                         (when (atom-instance? state-atom)
-                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
-                         (when (fn? emit-diag!) (emit-diag! diag))))
+        record-diag! (make-diag-recorder state-atom emit-diag!)
         expected-cid (when (string? cid) (str/lower-case (str/trim cid)))
         slice-limit (long (or max-slices 512))
         max-b (when (some? max-bytes) (long max-bytes))]
@@ -3573,11 +3558,7 @@
    fail-closed with counted `:diagnose` (Rule 5)."
   [state-atom manifest-val {:keys [subnet voucher spend-dac-id]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
-        record-diag! (fn [diag]
-                       (when diag
-                         (when (atom-instance? state-atom)
-                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
-                         (when (fn? emit-diag!) (emit-diag! diag))))
+        record-diag! (make-diag-recorder state-atom emit-diag!)
         manifest (or (:manifest manifest-val) manifest-val)
         chunks (vec (or (get manifest "chunks") []))
         total-bytes (long (or (get manifest "total_bytes") 0))
@@ -4083,7 +4064,7 @@
                           ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out dial-info))
                         (when (seq (:net-envelopes res))
                           ((:send-routed-envelopes! io) (:net-envelopes res)
-                                                        (when (and conn-atom ((:connection-live? io) @conn-atom @state-atom))
+                                                        (when (conn-live? io conn-atom state-atom)
                                                           (:send-fn @conn-atom))
                                                         p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))))))))))
           :on-close on-close-fn})))))
@@ -4550,7 +4531,7 @@
             local-only? (boolean (:local-only? parsed))
             sub-id (str (or (:subnet-id parsed)
                             (get cmd-map "subnet_id")
-                            (:subnet-id @state-atom)
+                            (state-subnet state-atom)
                             config/default-network-uri))
             art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
             art-relay-urls (vec (remove str/blank? (concat (light-rt/extract-cmd-relay-urls cmd-map relay-url)
@@ -4840,20 +4821,15 @@
                              :max-file-bytes vcs-patch/default-max-file-bytes
                              :max-tree-entries vcs-patch/default-max-tree-entries})]
               (if-not (:ok? walk-res)
-                (finish-fail! (or (:error walk-res) :vcs-invalid-source-dir) (:detail walk-res) "import")
+                (finish-fail! (err-or walk-res :vcs-invalid-source-dir) (:detail walk-res) "import")
                 (let [built (vcs-checkout/build-vcs-tree-from-files
                              (:entries walk-res)
                              {:max-checkout-bytes (:max-checkout-bytes parsed)})]
                   (if-not (:ok? built)
-                    (finish-fail! (or (:error built) :vcs-import-failed) (:detail built) "import")
+                    (finish-fail! (err-or built :vcs-import-failed) (:detail built) "import")
                     (run-write-flow!
-                     {:op :vcs/import
-                      :tree (:tree built)
-                      :tree-cid (:tree-cid built)
-                      :tree-blob (:tree-blob built)
-                      :file-blobs (:file-blobs built)
-                      :files-count (:files-count built)
-                      :total-bytes (:total-bytes built)}))))))
+                     (assoc (select-keys built [:tree :tree-cid :tree-blob :file-blobs :files-count :total-bytes])
+                            :op :vcs/import)))))))
 
           :vcs/apply
           (let [btcid (:base-tree-cid parsed)
@@ -4869,7 +4845,7 @@
                             :else
                             {:ok? false :error :vcs-shell-io-required :detail {:op "apply"}})]
             (if-not (:ok? patch-res)
-              (finish-fail! (or (:error patch-res) :vcs-patch-read-failed) (:detail patch-res) "apply")
+              (finish-fail! (err-or patch-res :vcs-patch-read-failed) (:detail patch-res) "apply")
               (let [diff-str (:diff patch-res)]
                 (ensure-blob!
                  {} btcid true tree-cap
@@ -4882,14 +4858,14 @@
                                    "apply")
                      (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree (:bytes bt-res))]
                        (if-not (:ok? tree-res)
-                         (finish-fail! (or (:error tree-res) :vcs-invalid-tree-blob)
+                         (finish-fail! (err-or tree-res :vcs-invalid-tree-blob)
                                        (merge {:base-tree-cid btcid} (:detail tree-res))
                                        "apply")
                          (let [base-tree (:tree tree-res)
                                tree-bytes (fressian/count-bytes (:bytes bt-res))
                                plan (vcs-patch/collect-patch-target-paths base-tree diff-str)]
                            (if-not (:ok? plan)
-                             (finish-fail! (or (:error plan) :vcs-invalid-diff) (:detail plan) "apply")
+                             (finish-fail! (err-or plan :vcs-invalid-diff) (:detail plan) "apply")
                              (ensure-cids!
                               (:blobs bt-res) (:required-cids plan) true eff-cap tree-bytes
                               (fn [b-res]
@@ -4933,7 +4909,7 @@
     (cond
       (and (= eff-verb "vcs")
            (map? resp)
-           (true? (or (get resp "ok") (:ok resp)))
+           (resp-ok? resp)
            (= "export-git" (get resp "op"))
            (string? (get resp "out"))
            (not (str/blank? (get resp "out")))
@@ -4954,7 +4930,7 @@
 
       (and (= eff-verb "vcs")
            (map? resp)
-           (true? (or (get resp "ok") (:ok resp)))
+           (resp-ok? resp)
            (= "checkout" (get resp "op"))
            (map? (get resp "_vcs_plan"))
            (string? (get resp "out_dir")))
@@ -4983,7 +4959,7 @@
 
       (and (= eff-verb "artifact-get")
            (map? resp)
-           (true? (or (get resp "ok") (:ok resp)))
+           (resp-ok? resp)
            (string? out-file)
            (not (str/blank? out-file))
            (string? (get resp "hex")))
@@ -6417,7 +6393,7 @@
   (let [base-url (artifact-endpoint-base-url raw-relay-url)
         is-put? (contains? #{"artifact-put" "put" "storage-put"} (str verb))]
     (cond
-      (and (:require-resp-ok? io) (not (and (map? resp) (true? (or (get resp "ok") (:ok resp))))))
+      (and (:require-resp-ok? io) (not (and (map? resp) (resp-ok? resp))))
       (on-done {:ok? true})
 
       (nil? base-url)
@@ -6815,7 +6791,7 @@
    shared across Node.js and JVM light-node shells."
   [cmd-map state-atom id-map relay-url io on-done]
   (let [file-path (or (get cmd-map "file") (:file cmd-map))
-        sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
+        sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
         path-str (or (get cmd-map "path") (:path cmd-map))
         req-chunk (or (get cmd-map "chunk_size") (:chunk-size cmd-map))
         req-conc (or (get cmd-map "concurrency") (:concurrency cmd-map) chunk-const/default-fetch-concurrency)
@@ -6968,7 +6944,7 @@
    shared across Node.js and JVM light-node shells."
   [cmd-map state-atom _identity relay-url io on-done]
   (let [raw-cid (or (get cmd-map "cid") (:cid cmd-map))
-        sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
+        sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
         path-str (or (get cmd-map "path") (:path cmd-map))
         out-file (or (get cmd-map "out_file") (:out-file cmd-map) (get cmd-map "out"))
         req-conc (or (get cmd-map "concurrency") (:concurrency cmd-map) chunk-const/default-fetch-concurrency)
@@ -7075,10 +7051,10 @@
   [body parse-json prefer-edn?]
   (when (and (string? body) (not (str/blank? body)))
     (if prefer-edn?
-      (or (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil))
+      (or (safe-read-edn body)
           (safe-parse-json parse-json body))
       (or (safe-parse-json parse-json body)
-          (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil))))))
+          (safe-read-edn body)))))
 
 (defn- extract-list-entries
   [parsed]
@@ -7105,7 +7081,7 @@
         compact (or compact-bytes identity)
         bpred (or bytes-pred fressian/bytes?)]
     (if-not (and (:needed? plan) (seq bases))
-      (on-done @state-atom)
+      (done-state! on-done state-atom)
       (let [kind (:kind plan)
             sub (:subnet plan)
             primary-path (:path plan)
@@ -7251,11 +7227,11 @@
                   (fetch-ptr! primary-path true))))]
         (letfn [(try-bases [rem-b]
                   (if (empty? rem-b)
-                    (on-done @state-atom)
+                    (done-state! on-done state-atom)
                     (run-on-base! (first rem-b)
                                   (fn [ok?]
                                     (if ok?
-                                      (on-done @state-atom)
+                                      (done-state! on-done state-atom)
                                       (try-bases (rest rem-b)))))))]
           (try-bases bases))))))
 
@@ -7551,7 +7527,7 @@
 
 (defn- parse-remote-pointer-body [body parse-json]
   (when (and (string? body) (not (str/blank? body)))
-    (let [parsed (or (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil))
+    (let [parsed (or (safe-read-edn body)
                      (when parse-json (safe-parse-json parse-json body)))]
       (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed)))))
 
@@ -7847,7 +7823,7 @@
                                transport (assoc :transport transport)))))))
             legacy-get!
             (fn []
-              (let [sub-for-auth (or (:subnet rpc-opts) (when state-atom (:subnet-id @state-atom)))
+              (let [sub-for-auth (or (:subnet rpc-opts) (when state-atom (state-subnet state-atom)))
                     enc (or url-encode identity)
                     blob-path (str "/artifact/v1/blob/" cid)
                     url (str base blob-path
@@ -7960,7 +7936,7 @@
         norm-path (when (and (string? req-path) (not (str/blank? (str req-path))))
                     (str/replace (str/trim (str req-path)) #"^/+" ""))
         req-sub (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
-                    (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)
+                    (:subnet-id cmd-map) (state-subnet state-atom) config/default-network-uri)
         cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
                          (get-in @state-atom [:artifact-pointers [(str req-sub) norm-path] :pointer/target]))
         fallback-cid (or (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map) cached-ptr-cid)
@@ -7972,7 +7948,7 @@
         fetch-blob!
         (fn [target-cid sync-mark?]
           (if-not (and target-cid (string? target-cid) (not (str/blank? target-cid)))
-            (on-done @state-atom)
+            (done-state! on-done state-atom)
             (let [done-cb (if sync-mark?
                             (fn [st]
                               (if (or (get-in st [:artifact-blobs target-cid])
@@ -7980,7 +7956,7 @@
                                 (on-done (vary-meta st assoc :bitecho/sync-completed? true))
                                 (on-done st)))
                             on-done)
-                  sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
+                  sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (state-subnet state-atom))
                   resolved-env2 (build-outbound-env2-opts state-atom (:identity opts) opts {:relay-url base})
                   blob-rpc-opts (merge resolved-env2
                                        {:identity (:identity opts)
@@ -8037,9 +8013,9 @@
                        (fn [res]
                          (if (:ok? res)
                            (maybe-hydrate-manifest! (cache/inject-hydrated-blob @state-atom target-cid (:bytes res)) (:bytes res))
-                           (on-done @state-atom)))))))))))]
+                           (done-state! on-done state-atom)))))))))))]
     (cond
-      (and explicit-cid norm-path) (on-done @state-atom)
+      (and explicit-cid norm-path) (done-state! on-done state-atom)
 
       explicit-cid
       (if-let [hot (or (get-in @state-atom [:artifact-blobs explicit-cid])
@@ -8049,8 +8025,8 @@
 
       (not (:sync-pointer? sync-plan))
       (if fallback-cid
-        (if hot-blob? (on-done @state-atom) (fetch-blob! fallback-cid false))
-        (on-done @state-atom))
+        (if hot-blob? (done-state! on-done state-atom) (fetch-blob! fallback-cid false))
+        (done-state! on-done state-atom))
 
       :else
       (fetch-and-hydrate-artifact-pointer!
@@ -8072,8 +8048,8 @@
            (and (not (:fail-closed? sync-plan)) fallback-cid)
            (do (swap! state-atom update-in [:diagnostics :artifact-get-pointer-sync-fallback] (fnil inc 0))
                (fetch-blob! fallback-cid true))
-           fallback-cid (if hot-blob? (on-done @state-atom) (fetch-blob! fallback-cid false))
-           :else (on-done @state-atom)))))))
+           fallback-cid (if hot-blob? (done-state! on-done state-atom) (fetch-blob! fallback-cid false))
+           :else (done-state! on-done state-atom)))))))
 
 (defn handle-faucet-claim!
   "CPS cross-platform BIP-038 `faucet-claim` orchestrator (`POST /faucet/v1/challenge` ->

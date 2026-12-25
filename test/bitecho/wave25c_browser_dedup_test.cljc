@@ -28,9 +28,9 @@
          ;; Atom ceilings strictly unchanged
          (is (<= (count (re-seq #"\(atom\b" bm)) 2))
          (is (<= (count (re-seq #"\(atom\b" sb)) 1))
-         ;; 1. resolve-direct-node-atom replaces all 4 inline deref-check lookups
+         ;; 1. resolve-direct-node-atom replaces all 4 inline deref-check lookups (via single-sourced deref-ref?)
          (is (str/includes? bm "(defn- resolve-direct-node-atom"))
-         (is (= 1 (count (re-seq #"\(satisfies\? IAtom node-atom\)" bm))))
+         (is (= 1 (count (re-seq #"\(satisfies\? IAtom " bm))))
          (is (= 4 (count (re-seq #"\(resolve-direct-node-atom node-atom\)" bm))))
          ;; 2. send-error-promise replaces all 9 failed send/broadcast Promise literals
          (is (str/includes? bm "(defn- send-error-promise"))

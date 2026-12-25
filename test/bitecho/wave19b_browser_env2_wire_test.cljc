@@ -119,14 +119,17 @@
              bad-shell (re-seq raw-pat browser-shell-src)
              bad-main (re-seq raw-pat browser-main-src)
              canon-shell (re-seq #"core-mesh/encode-agent-envelope-wire" browser-shell-src)
-             canon-main (re-seq #"core-mesh/encode-agent-envelope-wire" browser-main-src)]
+             canon-main (re-seq #"core-mesh/encode-agent-envelope-wire" browser-main-src)
+             single-auth-main (re-seq #"\(encode-browser-wire-envelope!\s" browser-main-src)]
          (is (empty? bad-shell)
              (str "Found raw outbound fressian/encode-wire in shell/browser.cljc: " (vec bad-shell)))
          (is (empty? bad-main)
              (str "Found raw outbound fressian/encode-wire in browser_main.cljs: " (vec bad-main)))
          (is (>= (count canon-shell) 1)
              (str "Expected >= 1 core-mesh/encode-agent-envelope-wire in shell/browser.cljc, got " (count canon-shell)))
-         (is (>= (count canon-main) 7)
-             (str "Expected >= 7 core-mesh/encode-agent-envelope-wire in browser_main.cljs, got " (count canon-main)))
+         (is (and (>= (count canon-main) 1)
+                  (>= (+ (count canon-main) (count single-auth-main)) 7))
+             (str "Expected single-authority encode-browser-wire-envelope! + core-mesh/encode-agent-envelope-wire >= 7 in browser_main.cljs, got "
+                  (count canon-main) "+" (count single-auth-main)))
          (is (str/includes? browser-shell-src "(fressian/encode-wire clean-state)")
              "Local persistence serialization (clean-state) must remain untouched")))))

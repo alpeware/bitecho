@@ -44,15 +44,15 @@
 (defn- make-signed-broadcast-gossip
   [sender-id subnet-id burn-amt text]
   (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
-                                             {:subnet-id subnet-id
-                                              :epoch 10
-                                              :economy-enabled? false})
+                                           {:subnet-id subnet-id
+                                            :epoch 10
+                                            :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
         res (hub-msg/prepare-broadcast st0
-                                          {"subnet_id" subnet-id
-                                           "text" text
-                                           "burn" burn-amt}
-                                          (:privkey-bytes sender-id))]
+                                       {"subnet_id" subnet-id
+                                        "text" text
+                                        "burn" burn-amt}
+                                       (:privkey-bytes sender-id))]
     (first (:net-envelopes res))))
 
 (defn- make-signed-p2p-offer
@@ -406,7 +406,8 @@
              "POST /relay/v1/send MUST call defense/evaluate-request (directly or via eval-http-defense!)")
          (is (some? statusz-block))
          (is (or (str/includes? (str statusz-block) "defense/evaluate-request")
-                 (str/includes? (str statusz-block) "check-status-rate-limit"))
+                 (str/includes? (str statusz-block) "check-status-rate-limit")
+                 (str/includes? (str statusz-block) "check-node-status-rate-limit!"))
              "GET /statusz MUST be rate-limited")))))
 
 (deftest prop-u6-lobby-flood-never-evicts-circle-broadcasts

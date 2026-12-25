@@ -91,34 +91,26 @@
   "Current Node.js Full / Infra Node release version."
   config/version)
 
-(def ^:private peer-http-agent
-  "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer heartbeats & control plane."
-  (let [AgentCtor (.-Agent ^js node-http)
-        cfg core-infra/default-peer-http-agent-config]
+(defn- make-peer-agent [mod cfg]
+  (let [AgentCtor (.-Agent ^js mod)]
     (new AgentCtor #js {:keepAlive (:keep-alive? cfg)
                         :maxSockets (:max-sockets cfg)
                         :maxFreeSockets (:max-free-sockets cfg)
                         :timeout (:timeout-ms cfg)})))
+
+(def ^:private peer-http-agent
+  "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer heartbeats & control plane."
+  (make-peer-agent node-http core-infra/default-peer-http-agent-config))
 
 (def ^:private peer-replication-http-agent
   "BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE: Dedicated bounded outbound `http.Agent`
    (`maxSockets: 2`) for bulk peer artifact replication, strictly isolated from `peer-http-agent`
    so 1 MiB blob replication can never starve peer heartbeats."
-  (let [AgentCtor (.-Agent ^js node-http)
-        cfg core-infra/default-peer-replication-http-agent-config]
-    (new AgentCtor #js {:keepAlive (:keep-alive? cfg)
-                        :maxSockets (:max-sockets cfg)
-                        :maxFreeSockets (:max-free-sockets cfg)
-                        :timeout (:timeout-ms cfg)})))
+  (make-peer-agent node-http core-infra/default-peer-replication-http-agent-config))
 
 (def ^:private peer-https-agent
   "BIP-028 Phase 1: Dedicated bounded outbound `https.Agent` (replaces unbounded `https.globalAgent`)."
-  (let [AgentCtor (.-Agent ^js node-https)
-        cfg core-infra/default-peer-http-agent-config]
-    (new AgentCtor #js {:keepAlive (:keep-alive? cfg)
-                        :maxSockets (:max-sockets cfg)
-                        :maxFreeSockets (:max-free-sockets cfg)
-                        :timeout (:timeout-ms cfg)})))
+  (make-peer-agent node-https core-infra/default-peer-http-agent-config))
 
 (defonce ^:private runtime-metrics-atom
   (atom (status-core/init-full-node-runtime-metrics
@@ -236,6 +228,11 @@
   "Non-nil `IDeref`/`IReset`/`ISwap` cursor backed by `(get @runtime-metrics-atom k)` (zero extra atoms)."
   [k]
   (root-path-cursor [k]))
+
+(defn- err-msg [e] (or (.-message e) (str e)))
+(defn- subnet-st [rt] @(:subnet-atom rt))
+(defn- pos-parsed? [parsed] (and (not (js/isNaN parsed)) (> (long parsed) 0)))
+(defn- cb-not-found! [cb] (cb {:ok? false :error :not-found}))
 
 (defn- running-bundle-sha256
   "Computes and caches the SHA-256 hex digest of the currently executing Node.js bundle once."
@@ -630,7 +627,7 @@
         (.then (fn [_]
                  (complete-queue! {:ok? true :cid ncid :path dest})))
         (.catch (fn [e]
-                  (let [msg (or (.-message e) (str e))]
+                  (let [msg (err-msg e)]
                     (apply-shell-event! shell-atom
                                         {:type :diagnose
                                          :reason :blob-fs-async-write-failed
@@ -724,7 +721,7 @@
          paths (vec (keep #(node-shell/blob-file-path % ncid) dirs))]
      (cond
        (empty? paths)
-       (cb {:ok? false :error :not-found})
+       (cb-not-found! cb)
 
        (>= (long (or (:mesh-chunk-read-active @runtime-metrics-atom) 0)) max-concurrent-mesh-chunk-reads)
        (do
@@ -744,7 +741,7 @@
                            (if (>= idx (count paths))
                              (do
                                (release!)
-                               (cb {:ok? false :error :not-found}))
+                               (cb-not-found! cb))
                              (let [fpath (nth paths idx)
                                    fh-box (volatile! nil)]
                                (-> (.open node-fsp fpath "r")
@@ -822,7 +819,7 @@
                     (if (= "ENOENT" (.-code e))
                       (cb {:ok? false :error :blob-not-found})
                       (do
-                        (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-io-error :cid ncid :detail (or (.-message e) (str e))})
+                        (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-io-error :cid ncid :detail (err-msg e)})
                         (cb {:ok? false :error :blob-io-error})))))))))
 
 (defn- read-disk-blob!
@@ -865,7 +862,7 @@
                     (apply-shell-event! shell-atom
                                         {:type :diagnose
                                          :reason :snapshot-save-failed
-                                         :detail (or (.-message e) (str e))})))))
+                                         :detail (err-msg e)})))))
     (catch :default e
       (apply-shell-event! shell-atom {:type :diagnose :reason :snapshot-save-failed :detail (.-message e)})
       (js/Promise.resolve nil))))
@@ -1177,9 +1174,9 @@
   "Zero-Sync-IO async CID blob resolver: hits in-memory cache synchronously, offloads disk reads to `read-disk-blob-async!`."
   [rt cid now-ms cb]
   (if (or (nil? cid) (str/blank? (str cid)))
-    (cb {:ok? false :error :not-found})
+    (cb-not-found! cb)
     (let [ncid (core-infra/normalize-cid cid)
-          inst @(:subnet-atom rt)
+          inst (subnet-st rt)
           sid (:subnet-id inst)
           denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
       (if (contains? denied ncid)
@@ -1338,7 +1335,7 @@
          (.write req body-buf)
          (.end req))
        (catch :default e
-         (let [msg (or (.-message e) (str e))]
+         (let [msg (err-msg e)]
            (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
                                        {:error msg
                                         :peer (:node-id peer)
@@ -1479,7 +1476,7 @@
 
         :replicate-pointer
         (let [ptr (:pointer eff)]
-          (save-pointers-snapshot! (:state-dir rt) @(:subnet-atom rt) (:shell-atom rt)
+          (save-pointers-snapshot! (:state-dir rt) (subnet-st rt) (:shell-atom rt)
                                    {:subnet-atom (:subnet-atom rt)})
           (when (:tls-ctx-atom rt)
             (server-shared/maybe-hot-reload-tls!
@@ -1496,7 +1493,7 @@
                                           {"Content-Type" "application/edn"})))
 
         :policy-updated
-        (save-pointers-snapshot! (:state-dir rt) @(:subnet-atom rt) (:shell-atom rt)
+        (save-pointers-snapshot! (:state-dir rt) (subnet-st rt) (:shell-atom rt)
                                  {:force? true :subnet-atom (:subnet-atom rt)})
 
         nil))
@@ -1508,7 +1505,7 @@
 
 (defn- hydrate-cold-dns-blobs!
   [rt now-ms]
-  (let [inst @(:subnet-atom rt)
+  (let [inst (subnet-st rt)
         sid (:subnet-id inst)
         ptrs (get-in inst [:data :pointers] {})
         blobs (get-in inst [:data :blobs :entries] {})]
@@ -1546,7 +1543,7 @@
                (try
                  (let [q-pkt (dns-proto/decode-packet (buf->u8 msg))
                        _ (hydrate-cold-dns-blobs! rt now-ms)
-                       resp-pkt (dns-proto/resolve-query config @(:subnet-atom rt) q-pkt now-ms)
+                       resp-pkt (dns-proto/resolve-query config (subnet-st rt) q-pkt now-ms)
                        resp-bytes (dns-proto/encode-packet resp-pkt {:max-bytes 512})]
                    (.send sock (u8->buf resp-bytes) client-port client-ip))
                  (catch :default e
@@ -1684,6 +1681,10 @@
                                 "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"})
     (.end res buf)))
 
+(defn- send-405! [res] (send-json! res 405 {:ok false :error "method-not-allowed"}))
+(defn- send-429-action! [res def-action] (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)}))
+(defn- send-404-blob! [res cid] (send-json! res 404 {:ok false :error "blob-not-found" :cid cid}))
+
 (defn- parse-node-json-buf
   [body-buf]
   (when (and body-buf (pos? (.-length body-buf)))
@@ -1757,7 +1758,7 @@
 
 (defn- build-statusz-payload
   [rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom]
-  (let [sub @(:subnet-atom rt)
+  (let [sub (subnet-st rt)
         le (:leader-election sub)
         fin-ep (current-finalized-epoch rt)
         egress (long (get-in @limiter-atom [:egress-by-month (current-month-key)] 0))
@@ -2084,7 +2085,7 @@
   "Zero-Sync-IO async static content-root file resolver via `fs.promises`, invoking `(cb result-map)`."
   [content-root req-path cb]
   (if-not (and (string? content-root) (not (str/blank? content-root)))
-    (cb {:ok? false :error :not-found})
+    (cb-not-found! cb)
     (let [subpath (core-infra/sanitize-web-subpath req-path)]
       (if (nil? subpath)
         (cb {:ok? false :error :forbidden})
@@ -2126,7 +2127,7 @@
                                                                               :blob/media-type ct
                                                                               :blob/bytes (buf->u8 buf)}}))))))))))))))))
             (.then (fn [res] (cb res)))
-            (.catch (fn [_] (cb {:ok? false :error :not-found}))))))))
+            (.catch (fn [_] (cb-not-found! cb))))))))
 
 (defn- resolve-web-blob-async!
   "Zero-Sync-IO async web blob resolver: checks subnet pointers first, then falls back to `resolve-safe-content-root-async!`."
@@ -2439,7 +2440,7 @@
     (cond
       (= clean-path "/artifact/v1/blob")
       (if (not= method "POST")
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
         (let [peer-auth-hdr (get-header req "x-bitecho-artifact-auth")
               {:keys [gate defer-peer-pressure?]}
               (server-shared/evaluate-artifact-blob-pre-enforcement
@@ -2470,7 +2471,7 @@
                            (send-json! res 400 {:ok false :error (name (or (:error blob-res) :invalid-blob))})
                            (let [blob (:blob blob-res)
                                  blob-len (fressian/count-bytes (:blob/bytes blob))
-                                 inst @(:subnet-atom rt)
+                                 inst (subnet-st rt)
                                  staged-atom (:staged-unhashed-bytes-atom rt)
                                  quota-res (when staged-atom
                                              (server-shared/evaluate-chunk-store-quota
@@ -2551,19 +2552,19 @@
                                        (.catch (fn [e]
                                                  (release-peer-slot!)
                                                  (send-json! res 503 {:ok false :error "blob-persist-failed"
-                                                                      :detail (or (.-message e) (str e))})))))))))))))))))))
+                                                                      :detail (err-msg e)})))))))))))))))))))
 
       (str/starts-with? clean-path "/artifact/v1/blob/")
       (if-not (contains? #{"GET" "HEAD"} method)
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
         (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
               def-action (eval-http-defense! remote-ip "/artifact/v1/blob" now-ms)]
           (if (contains? #{:ban :drop} def-action)
-            (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+            (send-429-action! res def-action)
             (let [qparams (core-infra/parse-query-params query-str)
                   cid (subs clean-path (count "/artifact/v1/blob/"))
                   ncid (core-infra/normalize-cid cid)
-                  inst @(:subnet-atom rt)
+                  inst (subnet-st rt)
                   matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst ncid)
                   q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
                   read-auth (gate-http-read-auth-with-nonce! rt req method clean-path (or q-subnet "") now-ms)
@@ -2617,14 +2618,14 @@
                             (let [sid (:subnet-id inst)
                                   denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
                               (if (or (nil? ncid) (contains? denied ncid))
-                                (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
+                                (send-404-blob! res cid)
                                 (let [r1 (get-mem-blob! rt ncid sid now-ms)]
                                   (if (:hit? r1)
                                     (serve-full-or-range-from-mem! (:blob r1))
                                     (let [fpath (node-shell/blob-file-path (:state-dir rt) ncid)
                                           mpath (node-shell/blob-meta-path (:state-dir rt) ncid)]
                                       (if-not fpath
-                                        (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
+                                        (send-404-blob! res cid)
                                         (-> (.stat node-fsp fpath)
                                             (.then (fn [^js st]
                                                      (let [total-size (long (gobj/get st "size"))]
@@ -2653,20 +2654,20 @@
                                                                                (stream-buf-response! res slice-buf))
                                                                              (send-json! res (if (= :busy (:error sres)) 503 500)
                                                                                          {:ok false :error (name (or (:error sres) :blob-read-failed))}))))))))))))
-                                            (.catch (fn [_] (send-json! res 404 {:ok false :error "blob-not-found" :cid cid}))))))))))
+                                            (.catch (fn [_] (send-404-blob! res cid))))))))))
                             (resolve-cid-blob-async!
                              rt cid now-ms
                              (fn [r]
                                (if (:ok? r)
                                  (serve-full-or-range-from-mem! (:blob r))
-                                 (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})))))))))))))))
+                                 (send-404-blob! res cid)))))))))))))))
 
       (= clean-path "/artifact/v1/pointer")
       (cond
         (contains? #{"GET" "HEAD"} method)
         (let [qparams (core-infra/parse-query-params query-str)
               req-path (or (get qparams "path") "")
-              inst @(:subnet-atom rt)
+              inst (subnet-st rt)
               req-subnet (or (get qparams "subnet") (get qparams "subnet_id") (:subnet-id inst))
               read-acl (check-artifact-read-acl! rt req method clean-path req-subnet req-path nil nil now-ms)]
           (if-not (:admitted? read-acl)
@@ -2681,7 +2682,7 @@
                   (if (= method "HEAD") (.end res) (.end res (:body-edn pr))))))))
 
         (not= method "POST")
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
 
         :else
         (read-req-body-bounded!
@@ -2704,10 +2705,10 @@
                                                                  :now-ms now-ms
                                                                  :from-peer? replicated?})
                                resp (server-shared/build-pointer-publish-response
-                                     {:ptr ptr :sub-res sub-res :inst @(:subnet-atom rt)})]
+                                     {:ptr ptr :sub-res sub-res :inst (subnet-st rt)})]
                            (send-json! res (:status resp) (:body resp))))]
                    (if (core-infra/pointer-requires-target-blob-hydration? ptr)
-                     (let [prev-target (server-shared/resolve-anchor-prev-target @(:subnet-atom rt) ptr false)]
+                     (let [prev-target (server-shared/resolve-anchor-prev-target (subnet-st rt) ptr false)]
                        (resolve-cid-blob-async!
                         rt (:pointer/target ptr) now-ms
                         (fn [_]
@@ -2718,7 +2719,7 @@
 
       (= clean-path "/artifact/v1/list")
       (if-not (contains? #{"GET" "HEAD"} method)
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
         (let [qparams (core-infra/parse-query-params query-str)
               prefix (or (get qparams "prefix") (get qparams "path_prefix") "")
               subnet-filter (or (get qparams "subnet") (get qparams "subnet_id"))]
@@ -2735,7 +2736,7 @@
                   (do (.writeHead res 200 #js {"Content-Type" "application/json; charset=utf-8"}) (.end res))
                   (send-json! res 200
                               (server-shared/build-artifact-list-payload
-                               @(:subnet-atom rt)
+                               (subnet-st rt)
                                {:subnet-filter subnet-filter :prefix prefix :include-legacy-tombstones? false}))))))))
 
       :else
@@ -2856,12 +2857,12 @@
                                      (let [st (long (or (.-statusCode resp) 500))]
                                        (when (>= st 400)
                                          (record-fail! target-url (str "http-" st))))))]
-                 (.on req "error" (fn [e] (record-fail! target-url (or (.-message e) (str e)))))
+                 (.on req "error" (fn [e] (record-fail! target-url (err-msg e))))
                  (.on req "timeout" (fn [] (.destroy req) (record-fail! target-url "timeout")))
                  (.write req body-buf)
                  (.end req))
                (catch :default e
-                 (record-fail! target-url (or (.-message e) (str e))))))))
+                 (record-fail! target-url (err-msg e)))))))
 
        (when-let [diag (:diagnose plan)]
          (when-let [ra (:relay-atom rt)]
@@ -2943,7 +2944,7 @@
 
             (contains? #{:ban :drop} def-action)
             (do (inc-diag! relay-atom :rate-limited)
-                (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)}))
+                (send-429-action! res def-action))
 
             :else
             (let [_ (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
@@ -3015,7 +3016,7 @@
                     auth-src (relay/extract-authenticated-relay-poll-source @relay-atom poll-ev remote-ip)
                     def-action (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
                 (if (contains? #{:ban :drop} def-action)
-                  (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+                  (send-429-action! res def-action)
                   (let [r (reduce-relay-atom! relay-atom poll-ev)]
                     (if-not (:ok? r)
                       (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
@@ -3155,7 +3156,7 @@
             def-action (eval-http-defense! remote-ip "/directory/v1" now-ms)]
         (cond
           (contains? #{:ban :drop} def-action)
-          (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+          (send-429-action! res def-action)
 
           (not (and dir-path (hub-identity/valid-directory-path? dir-path)))
           (send-json! res 400 {:ok false :error "invalid-directory-path" :path dir-path})
@@ -3183,7 +3184,7 @@
                   (send-json! res (or (:status val-res) 400)
                               {:ok false :error (name (or (:error val-res) :invalid-directory-pop)) :path norm-dir-path})
                   (let [built (server-shared/build-directory-signed-blob-and-pointer
-                               {:rt rt :inst @(:subnet-atom rt) :net-uri net-uri :ptr-path ptr-path
+                               {:rt rt :inst (subnet-st rt) :net-uri net-uri :ptr-path ptr-path
                                 :pop-map pop-map :current-epoch cur-ep :now-ms now-ms :fressian? fressian?
                                 :encode-json-bytes-fn #(fressian/utf8->bytes (js/JSON.stringify (clj->js %)))})
                         sub-res (server-shared/submit-directory-registration!
@@ -3206,7 +3207,7 @@
           (send-json! res 404 {:ok false :error "nickname-not-found" :nickname dir-path :path dir-path :network_uri net-uri})))
 
       :else
-      (send-json! res 405 {:ok false :error "method-not-allowed"}))))
+      (send-405! res))))
 
 (defn- decode-directory-blob
   "Decodes a resolved directory descriptor blob (Fressian or JSON) into a map."
@@ -3541,7 +3542,7 @@
                                           :type :diagnose
                                           :reason :faucet-validator-forward-failed
                                           :url url
-                                          :error (or (.-message e) (str e))})))
+                                          :error (err-msg e)})))
               (.on req "timeout"
                    (fn []
                      (.destroy req)
@@ -3559,7 +3560,7 @@
                                    :type :diagnose
                                    :reason :faucet-validator-forward-failed
                                    :url url
-                                   :error (or (.-message e) (str e))}))))
+                                   :error (err-msg e)}))))
         targets))))
 
 (defn- handle-faucet-endpoint!
@@ -3586,7 +3587,7 @@
 
       (= clean-path "/faucet/v1/claim")
       (if (not= method "POST")
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
         (with-node-bounded-body!
           req res 65536
           (fn [body-buf]
@@ -3601,7 +3602,7 @@
 
       (= clean-path "/faucet/v1/spend-dac")
       (if (not= method "POST")
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
         (do
           (when (<= (current-finalized-epoch rt) 1) (poll-standalone-faucet-epoch! rt))
           (with-node-bounded-body!
@@ -3702,11 +3703,11 @@
 
       (= clean-path "/config/v1/stage")
       (if (not= method "POST")
-        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (send-405! res)
         (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
               def-action (eval-http-defense! remote-ip "/config/v1/stage" now-ms)]
           (if (contains? #{:ban :drop} def-action)
-            (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+            (send-429-action! res def-action)
             (read-req-body-bounded!
              req 65536
              (fn [body-buf exceeded?]
@@ -3778,7 +3779,7 @@
           (let [cached (:status-snapshot-cache @runtime-metrics-atom)
                 fresh-json (if (and (:json cached) (< (- now-ms (long (:updated-at-ms cached 0))) 5000))
                              (:json cached)
-                             (let [sub @(:subnet-atom rt)
+                             (let [sub (subnet-st rt)
                                    le (:leader-election sub)
                                    peers (get-in (:config rt) [:cluster :nodes] {})
                                    fin-ep (current-finalized-epoch rt)
@@ -3823,7 +3824,7 @@
       (and (contains? #{"GET" "HEAD"} method)
            (or (str/starts-with? clean-path "/incidents/")
                (str/starts-with? clean-path "/infra/incidents/")))
-      (let [inc-res (server-shared/resolve-incident-request clean-path @(:subnet-atom rt))]
+      (let [inc-res (server-shared/resolve-incident-request clean-path (subnet-st rt))]
         (if-not (:ok? inc-res)
           (send-text! res (:status inc-res) (:body inc-res) method)
           (let [{:keys [cid content-type]} inc-res]
@@ -4209,7 +4210,7 @@
         _ (-> (node-shell/atomic-write-file-async! (.join node-path mail-dir (str now-ms "-" msg-id ".eml")) full-eml 0600)
               (.catch (fn [e]
                         (apply-shell-event! (:shell-atom rt)
-                                            {:type :diagnose :reason :smtp-disk-write-failed :detail (or (.-message e) (str e))}))))
+                                            {:type :diagnose :reason :smtp-disk-write-failed :detail (err-msg e)}))))
         blob (data/make-blob (fressian/utf8->bytes full-eml) "message/rfc822")
         cid8 (subs (:blob/cid blob) 0 8)
         auth-pub (:default-sender rt)
@@ -4220,7 +4221,7 @@
         (let [path (str "mail/" rcpt "/" now-ms "-" cid8)
               s (inc (long @seq-counter))
               ptr-res (rc/sign-record-pointer auth-priv {:pointer/authority auth-pub
-                                                         :pointer/subnet (:subnet-id @(:subnet-atom rt))
+                                                         :pointer/subnet (:subnet-id (subnet-st rt))
                                                          :pointer/path path
                                                          :pointer/seq s
                                                          :pointer/target (:blob/cid blob)
@@ -4318,7 +4319,7 @@
                                                                                :secureContext cur-ctx})]
                                                         (attach-stream! tls-sock))
                                                       (catch :default e
-                                                        (apply-shell-event! shell-atom {:type :drop :reason :smtp-starttls-upgrade-failed :detail (or (.-message e) (str e))})
+                                                        (apply-shell-event! shell-atom {:type :drop :reason :smtp-starttls-upgrade-failed :detail (err-msg e)})
                                                         (try (.destroy stream) (catch :default _ nil))))))
 
                                                 :else
@@ -4396,7 +4397,7 @@
                              writer-atom
                              #(snap/transition-writer % {:type :prune-failed
                                                          :generation gen
-                                                         :error (or (.-message e) (str e))}))]
+                                                         :error (err-msg e)}))]
                     (when (= :diagnose (:effect d))
                       (log-diagnostic! d))))))))
 
@@ -4698,17 +4699,17 @@
                                   (execute-validator-writer-effects! state-dir path-key writer-atom next-effs)))))
                      (.catch (fn [e]
                                (release-scratch!)
-                               (fail-writer! (or (.-message e) (str e))))))))
+                               (fail-writer! (err-msg e)))))))
              (fn [reason]
                (release-scratch!)
                (log-diagnostic! {:effect :diagnose :reason :snapshot-encode-aborted :abort-reason reason :generation gen :epoch ep})
                (fail-writer! (name (or reason :aborted))))
              (fn [e]
                (release-scratch!)
-               (fail-writer! (or (.-message e) (str e))))))
+               (fail-writer! (err-msg e)))))
           (catch :default e
             (release-scratch!)
-            (fail-writer! (or (.-message e) (str e))))))
+            (fail-writer! (err-msg e)))))
 
       nil)))
 
@@ -6281,7 +6282,7 @@
                             (log-diagnostic! {:effect :diagnose
                                               :reason :sc4-vote-floor-corrupt-halt
                                               :file vote-floor-file
-                                              :detail (or (.-message e) (str e))})
+                                              :detail (err-msg e)})
                             (throw e))))
          vote-barrier-shell (when persist?
                               (node-shell/create-node-shell
@@ -6635,7 +6636,7 @@
   [node-id rt waiters-atom]
   (let [read-epochs!
         (fn []
-          (let [inst @(:subnet-atom rt)
+          (let [inst (subnet-st rt)
                 vst (when-let [sa (get-in rt [:validator-node :state-atom])] @sa)]
             {:head-epoch (long (or (:epoch vst) (:epoch inst) 0))
              :finalized-epoch (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))}))]
@@ -6650,7 +6651,7 @@
       :auth-fn (fn [] {:auth-pub (:default-sender rt) :auth-priv (:node-privkey rt)})
       :build-metrics-fn
       (fn [rtm]
-        (let [inst @(:subnet-atom rt)
+        (let [inst (subnet-st rt)
               vnode (:validator-node rt)
               vst (when-let [sa (:state-atom vnode)] @sa)
               v-peer-conns (when-let [pc (:peer-conns vnode)] @pc)
@@ -6702,7 +6703,7 @@
                           (apply-shell-event! (:shell-atom rt)
                                               {:type :diagnose :reason diag-reason :error (:error res) :path (:path art-pub)})))))))]
           (publish-artifact! inst pub :seq :telemetry-digest-publish-rejected)
-          (let [fresh-inst @(:subnet-atom rt)
+          (let [fresh-inst (subnet-st rt)
                 leader-id (get-in fresh-inst [:leader-election :leader-id])
                 digests (when (or (nil? leader-id)
                                   (= (if (keyword? leader-id) (name leader-id) (str leader-id)) nid))
@@ -6782,7 +6783,7 @@
                                              (let [ok? (= 200 (.-statusCode res))]
                                                (record-outcome! ok?)
                                                (when ok?
-                                                 (let [le (get @(:subnet-atom rt) :leader-election)]
+                                                 (let [le (get (subnet-st rt) :leader-election)]
                                                    (submit-subnet-event! rt {:type :leader-heartbeat
                                                                              :from pid
                                                                              :term (long (or (:term le) 1))
@@ -7481,12 +7482,12 @@
       ;; Graceful shutdown on SIGTERM / SIGINT / exit with BIP-025 §4.4 5s hard exit watchdog (V4)
           (let [watchdog-ms (let [raw (aget (.-env js/process) "BITECHO_SHUTDOWN_WATCHDOG_MS")
                                   parsed (if raw (js/parseInt raw 10) 0)]
-                              (if (and (not (js/isNaN parsed)) (> (long parsed) 0))
+                              (if (pos-parsed? parsed)
                                 (long parsed)
                                 5000))
                 hang-ms (let [raw (aget (.-env js/process) "BITECHO_TEST_HANG_SHUTDOWN_MS")
                               parsed (if raw (js/parseInt raw 10) 0)]
-                          (if (and (not (js/isNaN parsed)) (> (long parsed) 0))
+                          (if (pos-parsed? parsed)
                             (long parsed)
                             0))
                 shutting-down? (make-io-cell false)
@@ -7674,12 +7675,12 @@
                    (.exit js/process 1)))))
          watchdog-ms (let [raw (aget (.-env js/process) "BITECHO_SHUTDOWN_WATCHDOG_MS")
                            parsed (if raw (js/parseInt raw 10) 0)]
-                       (if (and (not (js/isNaN parsed)) (> (long parsed) 0))
+                       (if (pos-parsed? parsed)
                          (long parsed)
                          5000))
          hang-ms (let [raw (aget (.-env js/process) "BITECHO_TEST_HANG_SHUTDOWN_MS")
                        parsed (if raw (js/parseInt raw 10) 0)]
-                   (if (and (not (js/isNaN parsed)) (> (long parsed) 0))
+                   (if (pos-parsed? parsed)
                      (long parsed)
                      0))
          shutting-down? (make-io-cell false)
@@ -7994,7 +7995,7 @@
                       cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]
           (cmd-run! (second argv) (when (seq extra) extra)))
         (catch :default e
-          (println (js/JSON.stringify (clj->js {:ok false :error (or (.-message e) (str e))})))
+          (println (js/JSON.stringify (clj->js {:ok false :error (err-msg e)})))
           (.exit js/process 1)))
 
       (= first-arg "infra-node")
@@ -8003,7 +8004,7 @@
                     cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]
           (start-infra-node! cfg))
         (catch :default e
-          (println (js/JSON.stringify (clj->js {:ok false :error (or (.-message e) (str e))})))
+          (println (js/JSON.stringify (clj->js {:ok false :error (err-msg e)})))
           (.exit js/process 1)))
 
       (or (= first-arg "print-identity") (= first-arg "print-fingerprint"))

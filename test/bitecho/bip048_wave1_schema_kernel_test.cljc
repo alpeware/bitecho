@@ -435,9 +435,12 @@
       (is (= ["-x"] (:ctl-pre-args p-short-ctl))))
     (is (true? (:ok? (cli/validate-ctl-flags "status" ["--seq" "-1e5" "--amount" "-3.14e-2"]))))
     #?(:clj
-       (do
-         (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") ":invalid-cli-flags"))
-         (is (str/includes? (slurp "src/bitecho/node_main.cljs") ":invalid-cli-flags"))))))
+       (let [shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
+             jvm-src (slurp "src/bitecho/shell/light_node.clj")
+             node-src (slurp "src/bitecho/node_main.cljs")]
+         (is (str/includes? shared-src ":invalid-cli-flags"))
+         (is (str/includes? jvm-src "ln-shared/run-light-node-cli!"))
+         (is (str/includes? node-src "ln-shared/run-light-node-cli!"))))))
 
 (deftest w2-p7-jvm-exit1-and-bool-sentinel-test
   (testing "W2 Patch 7 (Axiom M1 + Lumen L1): args/has-bool-flag? honors '--' sentinel and --flag=true/false, empty --state-dir= falls back to default, and JVM main exits 1 on unknown-cli-flag"

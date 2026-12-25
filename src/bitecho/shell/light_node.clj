@@ -66,10 +66,6 @@
 
 (declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
 
-(defn- inc-diag!
-  [a k]
-  (when a (swap! a update-in [:diagnostics k] (fnil inc 0))))
-
 (defonce ^{:doc "BIP-048 §5.2 Slice B1: Single-authority JVM light-node process runtime root atom
   consolidating mesh-chunk handlers, async snapshot writers, storage/latency telemetry,
   state-load diagnostics, and events-out error counts (5 top-level atoms -> 1)."}
@@ -308,7 +304,7 @@
               (cond-> (assoc m :state-save-ms next-ring :state-bytes (long (or state-bytes 0)))
                 (seq effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
      (when (and state-atom (seq effs))
-       (inc-diag! state-atom :state-save-slow))
+       (ln-shared/inc-diag! state-atom :state-save-slow))
      effs)))
 
 (def record-ctl-latency!
@@ -720,7 +716,7 @@
              :diagnose (let [r (:reason eff)]
                          (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics r] (fnil inc 0))
                          (when state-atom
-                           (inc-diag! state-atom r)))
+                           (ln-shared/inc-diag! state-atom r)))
              nil))
          (try (save-cache-index! state-dir (:cache-index ev-res)) (catch Exception _ nil))
          (when state-atom
@@ -737,7 +733,7 @@
           hot-blob (when (and norm-cid state-atom) (get-in @state-atom [:blobs norm-cid]))
           miss! (fn [c]
                   (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
-                  (when state-atom (inc-diag! state-atom :cache-miss))
+                  (when state-atom (ln-shared/inc-diag! state-atom :cache-miss))
                   {:ok? false :error :cache-miss :cid c})]
       (cond
         (nil? norm-cid) (miss! cid)
@@ -800,7 +796,7 @@
 
              (and (not (:fail-closed? sync-plan)) cached-ptr-cid)
              (do
-               (inc-diag! state-atom :artifact-get-pointer-sync-fallback)
+               (ln-shared/inc-diag! state-atom :artifact-get-pointer-sync-fallback)
                (vreset! sync-attempted? true))
 
              :else
@@ -1043,7 +1039,7 @@
                    (swap! jvm-light-runtime-atom update-in [:load-diagnostics :legacy-nippy-snapshot-rejected] (fnil inc 0))
                    (when-let [st-atom (:state-atom opts)]
                      (when (instance? clojure.lang.IAtom st-atom)
-                       (inc-diag! st-atom :legacy-nippy-snapshot-rejected)))
+                       (ln-shared/inc-diag! st-atom :legacy-nippy-snapshot-rejected)))
                    (if-let [c-atom (:conn-atom opts)]
                      (apply-conn-event! c-atom {:type :legacy-nippy-snapshot-rejected :error "legacy-nippy-snapshot-rejected"} opts)
                      (ln-shared/execute-conn-effects! [eff] (assoc (or opts {}) :close-node! api/close!)))
@@ -1056,7 +1052,7 @@
                                     (when (instance? clojure.lang.IAtom d-atom) (swap! d-atom conj eff)))
                                   (when-let [st-atom (:state-atom opts)]
                                     (when (instance? clojure.lang.IAtom st-atom)
-                                      (inc-diag! st-atom :local-state-corrupt-fallback)))
+                                      (ln-shared/inc-diag! st-atom :local-state-corrupt-fallback)))
                                   (binding [*out* *err*]
                                     (println (json/write-str {"event" "diagnose"
                                                               "reason" "local-state-corrupt-fallback"
@@ -1930,7 +1926,7 @@
                                  (let [res (submit-relay-envelope! rurl env o)
                                        classified (hub-storage/classify-relay-send-result res)]
                                    (when (and (not (:ok? classified)) sa)
-                                     (inc-diag! sa :validator-relay-send-failed))
+                                     (ln-shared/inc-diag! sa :validator-relay-send-failed))
                                    (when send-cb (send-cb classified))
                                    (:ok? classified))))))
       :validate-node-fingerprints ln-shared/validate-node-fingerprints
@@ -2176,7 +2172,7 @@
                  pwds')))
       (doseq [d @diags-ref]
         (when (and state-atom (:reason d))
-          (inc-diag! state-atom (:reason d)))))))
+          (ln-shared/inc-diag! state-atom (:reason d)))))))
 
 (defn sanitize-p2p-diagnostic-info
   "Pure Wave 14A sanitizer ensuring zero raw IPv4/IPv6 addresses enter JVM P2P/STUN diagnostics."
@@ -3023,14 +3019,14 @@
                      (binding [*out* *err*]
                        (println (str "WARN: Failed to bind control server to 127.0.0.1:" req-port " (" (.getMessage e) "). Falling back to ephemeral port.")))
                      (when-let [st (:state-atom ctx)]
-                       (inc-diag! st :control-port-bind-failed))
+                       (ln-shared/inc-diag! st :control-port-bind-failed))
                      (try
                        (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
                        (catch Exception e2
                          (binding [*out* *err*]
                            (println (str "ERROR: Failed to bind control server to ephemeral port: " (.getMessage e2))))
                          (when-let [st (:state-atom ctx)]
-                           (inc-diag! st :control-server-bind-fatal))
+                           (ln-shared/inc-diag! st :control-server-bind-fatal))
                          (throw e2)))))
           actual-port (.getPort (.getAddress server))
           token (basalt/bytes->hex (crypto/random-bytes 32))
@@ -3098,7 +3094,7 @@
                                   (send-resp! exchange 200 res))))))
                         (catch Exception e
                           (when state-atom
-                            (inc-diag! state-atom :control-server-error))
+                            (ln-shared/inc-diag! state-atom :control-server-error))
                           (try
                             (send-resp! exchange 500 {"ok" false "error" "internal-server-error" "message" (or (.getMessage e) (str (class e)))})
                             (catch Exception _ nil))))))]
@@ -3747,7 +3743,7 @@
                 ctrl-svc (try (start-control-server! state-dir ctx conn-opts)
                               (catch Exception e
                                 (binding [*out* *err*] (println (str "ERROR: Could not start control server: " (.getMessage e))))
-                                (inc-diag! state-atom :control-server-fatal)
+                                (ln-shared/inc-diag! state-atom :control-server-fatal)
                                 nil))
                 _ (when ctrl-svc (vswap! started-res assoc :ctrl-svc ctrl-svc))
                 _ (when (and effective-relay-url

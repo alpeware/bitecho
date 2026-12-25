@@ -165,7 +165,8 @@
 
 (deftest wave21b-relay-builder-and-atom-ceiling-ratchet-test
   (let [ln-src (slurp (io/file "src/bitecho/shell/light_node.clj"))
-        nm-src (slurp (io/file "src/bitecho/node_main.cljs"))]
+        nm-src (slurp (io/file "src/bitecho/node_main.cljs"))
+        sh-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))]
     (testing "shell/light_node.clj atom count collapsed from 27 -> <= 8 via server-shared/make-atom-cursor"
       (let [atom-count (count (re-seq #"\(atom\b" ln-src))]
         (is (<= atom-count 8)
@@ -179,14 +180,20 @@
           "node_main.cljs must require bitecho.shell.server-shared")
       (is (not (re-find #"(?m)^\(defn-?\s+cursor\b" nm-src))
           "node_main.cljs must delete hand-rolled defn- cursor in favor of server-shared/make-atom-cursor"))
-    (testing "Both node_main.cljs and shell/light_node.clj use all 4 canonical relay/build-relay-*-request builders"
+    (testing "Both node_main.cljs and shell/light_node.clj use all 4 canonical relay/build-relay-*-request builders (directly or via light_node_shared.cljc)"
+      (doseq [sym ["relay/build-relay-submit-request"
+                   "relay/build-relay-poll-request"
+                   "relay/build-relay-ack-request"
+                   "relay/build-relay-chain-state-request"]]
+        (is (str/includes? sh-src sym) (str "light_node_shared.cljc must delegate to " sym)))
       (doseq [[label src] [["node_main.cljs" nm-src]
                            ["shell/light_node.clj" ln-src]]]
-        (doseq [sym ["relay/build-relay-submit-request"
-                     "relay/build-relay-poll-request"
-                     "relay/build-relay-ack-request"
-                     "relay/build-relay-chain-state-request"]]
-          (is (str/includes? src sym) (str label " must delegate to " sym)))
+        (doseq [sym ["ln-shared/submit-relay-envelope!"
+                     "ln-shared/poll-relay-envelopes!"
+                     "ln-shared/ack-relay-envelopes!"
+                     "ln-shared/fetch-relay-chain-state!"]]
+          (is (str/includes? src sym)
+              (str label " must delegate relay transport to " sym)))
         (doseq [raw-url ["\"/relay/v1/send\""
                          "\"/relay/v1/poll\""
                          "\"/relay/v1/ack\""

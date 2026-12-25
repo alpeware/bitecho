@@ -126,11 +126,14 @@
          (is (not (str/includes? jvm-src "bitecho-p2p-link-bind-v1|"))
              "shell/light_node.clj must not duplicate bitecho-p2p-link-bind-v1| signing/verification")
          (doseq [sym ["send-routed-envelopes!" "admit-bounded-peer-entry!"
-                      "execute-conn-effects!" "record-conn-diagnostic!"
-                      "connection-live?" "sync-conn-diagnostics!" "record-ctl-latency!"]]
+                      "record-conn-diagnostic!"
+                      "connection-live?" "sync-conn-diagnostics!" "record-ctl-latency!"
+                      "apply-conn-event!"]]
            (is (str/includes? shared-src (str "(defn " sym))
                (str "Expected canonical defn " sym " in light_node_shared.cljc"))
            (is (str/includes? node-src (str "ln-shared/" sym))
                (str "Expected node_main.cljs to delegate " sym " to ln-shared"))
            (is (str/includes? jvm-src (str "ln-shared/" sym))
-               (str "Expected shell/light_node.clj to delegate " sym " to ln-shared")))))))
+               (str "Expected shell/light_node.clj to delegate " sym " to ln-shared")))
+         (is (str/includes? shared-src "(defn execute-conn-effects!")
+             "Expected canonical defn execute-conn-effects! in light_node_shared.cljc (invoked by apply-conn-event!)")))))

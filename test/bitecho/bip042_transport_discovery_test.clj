@@ -223,12 +223,12 @@
     (let [kp (make-kp "h1a-pub")
           st0 {:pubkey (:pubkey kp) :balance 1000 :spendable 1000 :epoch 10 :pointers {} :blobs {} :capabilities {}}
           res (hub-dispatch/handle-command st0
-                                         {"cmd" "capability-publish"
-                                          "subnet_id" "bitecho.org/infra"
-                                          "capability_id" "bad"
-                                          "capability_type" "unknown/bogus"
-                                          "burn" 50}
-                                         (:privkey kp))]
+                                           {"cmd" "capability-publish"
+                                            "subnet_id" "bitecho.org/infra"
+                                            "capability_id" "bad"
+                                            "capability_type" "unknown/bogus"
+                                            "burn" 50}
+                                           (:privkey kp))]
       (is (false? (get-in res [:response "ok"]))
           "H1a: exec-capability-publish must fail closed on unsupported capability type")
       (is (= "unsupported-capability-type" (get-in res [:response "error"])))
@@ -246,14 +246,17 @@
       (is (false? (:ok? res))
           "H1b: unpack-capability-descriptor must reject authority mismatch even when :expected-path is omitted")
       (is (= :capability-authority-mismatch (:error res))))
-    ;; H1c: runtime shell callers wired across node_main.cljs, shell/light_node.clj, browser_main.cljs
-    (let [node-src (slurp "src/bitecho/node_main.cljs")
+    ;; H1c: runtime shell callers wired across light_node_shared.cljc, node_main.cljs, shell/light_node.clj, browser_main.cljs
+    (let [shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
+          node-src (slurp "src/bitecho/node_main.cljs")
           jvm-src (slurp "src/bitecho/shell/light_node.clj")
           browser-src (slurp "src/bitecho/browser_main.cljs")]
-      (is (str/includes? node-src "disco/build-floor-snapshot"))
-      (is (str/includes? node-src ":disco/floor-loaded"))
-      (is (str/includes? jvm-src "disco/build-floor-snapshot"))
-      (is (str/includes? jvm-src ":disco/floor-loaded"))
+      (is (str/includes? shared-src "disco/build-floor-snapshot"))
+      (is (str/includes? shared-src ":disco/floor-loaded"))
+      (is (str/includes? node-src "ln-shared/load-transport-floor!"))
+      (is (str/includes? node-src "ln-shared/save-transport-floor!"))
+      (is (str/includes? jvm-src "ln-shared/load-transport-floor!"))
+      (is (str/includes? jvm-src "ln-shared/save-transport-floor!"))
       (is (str/includes? browser-src "selectBrowserTransports")))))
 
 ;; =============================================================================
@@ -365,10 +368,11 @@
           browser-src (slurp "src/bitecho/browser_main.cljs")]
       (is (str/includes? shared-src ":plan-dial-targets"))
       (is (str/includes? shared-src ":dial-plan-failed"))
-      (is (str/includes? jvm-src "disco/plan-dial-targets"))
+      (is (str/includes? shared-src "disco/plan-dial-targets"))
+      (is (str/includes? jvm-src "ln-shared/plan-p2p-dial-targets!"))
       (is (str/includes? jvm-src "fetch-transport-descriptors-from-relays!"))
       (is (str/includes? jvm-src "discover-peer-transports!"))
-      (is (str/includes? node-src "disco/plan-dial-targets"))
+      (is (str/includes? node-src "ln-shared/plan-p2p-dial-targets!"))
       (is (str/includes? node-src "fetch-and-discover-peer-transports!"))
       (is (str/includes? node-src "discover-peer-transports!"))
       (is (str/includes? browser-src "disco/select-transports"))

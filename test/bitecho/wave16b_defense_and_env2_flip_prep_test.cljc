@@ -177,10 +177,13 @@
    (deftest wave16b-jvm-http-public-read-tier-parity-test
      (testing "shell/http.clj aligns public-read-tier? with full_node_main.cljs (including :public read-acl policy)"
        (let [http-src (slurp "src/bitecho/shell/http.clj")
+             srv-shared-src (slurp "src/bitecho/shell/server_shared.cljc")
              get-idx (str/index-of http-src "(str/starts-with? clean-path \"/artifact/v1/blob/\")")
              get-slice (when get-idx (subs http-src get-idx (min (count http-src) (+ get-idx 10000))))]
          (is (some? get-slice))
-         (is (str/includes? get-slice "(= :public (:policy")
-             "shell/http.clj must include (= :public (:policy ...)) in public-read-tier? for exact Node parity")
+         (is (or (str/includes? get-slice "(= :public (:policy")
+                 (and (str/includes? get-slice "server-shared/evaluate-blob-get-enforcement")
+                      (str/includes? srv-shared-src "(= :public policy)")))
+             "shell/http.clj must include (= :public policy) in public-read-tier? (directly or via server-shared/evaluate-blob-get-enforcement)")
          (is (str/includes? get-slice ":public-read-tier? public-read-tier?")
              "shell/http.clj must pass :public-read-tier? to evaluate-artifact-http-pressure")))))

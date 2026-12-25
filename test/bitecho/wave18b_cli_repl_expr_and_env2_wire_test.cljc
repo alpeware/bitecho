@@ -138,9 +138,12 @@
          (is (pos? (count parsed-flags)))
          (is (empty? missing) (str "Flags parsed in cli.cljc missing from ctl-allowed-flags-set: " missing))))
 
-     (testing "Wave 18B L1 ratchet: src/bitecho/node_main.cljs has 0 raw (fressian/encode-wire ...) calls and routes outbound envelopes through core-mesh/encode-agent-envelope-wire"
+     (testing "Wave 18B L1 ratchet: src/bitecho/node_main.cljs has 0 raw (fressian/encode-wire ...) calls and routes outbound envelopes through core-mesh/encode-agent-envelope-wire (directly + via light_node_shared.cljc)"
        (let [src (slurp (io/file "src/bitecho/node_main.cljs"))
+             shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))
              raw-encode-wire (re-seq #"\(fressian/encode-wire\s" src)
-             canon-encode-wire (re-seq #"core-mesh/encode-agent-envelope-wire" src)]
+             canon-encode-wire (re-seq #"core-mesh/encode-agent-envelope-wire" src)
+             shared-canon (re-seq #"core-mesh/encode-agent-envelope-wire" shared-src)]
          (is (empty? raw-encode-wire) (str "Found raw fressian/encode-wire calls in node_main.cljs: " (count raw-encode-wire)))
-         (is (>= (count canon-encode-wire) 3) (str "Expected >= 3 core-mesh/encode-agent-envelope-wire sites, got " (count canon-encode-wire)))))))
+         (is (>= (count canon-encode-wire) 2) (str "Expected >= 2 core-mesh/encode-agent-envelope-wire sites in node_main.cljs, got " (count canon-encode-wire)))
+         (is (>= (count shared-canon) 3) (str "Expected >= 3 core-mesh/encode-agent-envelope-wire sites in light_node_shared.cljc, got " (count shared-canon)))))))

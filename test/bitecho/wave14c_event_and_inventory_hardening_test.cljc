@@ -294,16 +294,22 @@
                  (let [s-bumped (record-atom-start stack nil discarding?)
                        parent (peek s-bumped)
                        kind (case c \( :list \[ :vec \{ :map)
+                       io-merge-arg? (and (not discarding?)
+                                          (= :list kind)
+                                          (some? parent)
+                                          (:is-call? parent)
+                                          (= 4 (:child-idx parent)))
                        target-io? (and (not discarding?)
                                        (= :map kind)
                                        (some? parent)
-                                       (:is-call? parent)
-                                       (= 4 (:child-idx parent)))
+                                       (or (and (:is-call? parent) (= 4 (:child-idx parent)))
+                                           (and (:is-io-merge-arg? parent) (= "merge" (:head parent)))))
                        frame {:kind kind
                               :open-idx k
                               :child-idx 0
                               :head nil
                               :is-call? false
+                              :is-io-merge-arg? io-merge-arg?
                               :is-target-io? target-io?
                               :io-keys (when target-io? #{})
                               :captured-io nil
@@ -319,9 +325,13 @@
                          calls1 (if (and (:is-call? frame) (not (:discarded? frame)))
                                   (conj calls {:offset (:open-idx frame) :io-keys (:captured-io frame)})
                                   calls)
-                         rest-stack1 (if (and (:is-target-io? frame) (seq rest-stack))
+                         propagated-io (cond
+                                         (:is-target-io? frame) (:io-keys frame)
+                                         (and (:is-io-merge-arg? frame) (= "merge" (:head frame))) (:captured-io frame)
+                                         :else nil)
+                         rest-stack1 (if (and (set? propagated-io) (seq rest-stack))
                                        (conj (pop rest-stack)
-                                             (assoc (peek rest-stack) :captured-io (:io-keys frame)))
+                                             (update (peek rest-stack) :captured-io #(into (or % #{}) propagated-io)))
                                        rest-stack)
                          ds1 (if (and (seq dstack) (= (peek dstack) (count rest-stack)))
                                (pop dstack)
@@ -366,6 +376,6 @@
            (is (seq calls) (str "Expected at least one ln-shared/handle-serve-line! call in " path))
            (doseq [{:keys [offset io-keys]} calls]
              (is (set? io-keys)
-                 (str path " call at offset " offset " must pass an io map literal"))
+                 (str path " call at offset " offset " must pass an io map literal or (merge ... {...})"))
              (is (contains? io-keys ":fetch-keybox-bundle!")
                  (str path " call at offset " offset " io map is missing top-level :fetch-keybox-bundle!"))))))))
