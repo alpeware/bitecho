@@ -329,6 +329,7 @@
                                                "wire_bounds_exceeded" (long (or (get combined-diags :wire-bounds-exceeded) 0))
                                                "env2_pin_persisted_count" pin-cnt
                                                "env2_would_reject_downgrade_count" wrc
+                                               "env2_unpinned_v1_rx_count" (long (or (:unpinned-v1-rx-count sh-stats) 0))
                                                "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)})})
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))

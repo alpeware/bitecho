@@ -1609,7 +1609,7 @@
                                {:peer-hash ph
                                 :epoch ep
                                 :transport (or transport-tag :unknown)})]])
-              [st0 []])))
+              [(update-in st0 [:shadow-pin-stats :unpinned-v1-rx-count] (fnil inc 0)) []])))
 
         :else
         [st0 []]))))
@@ -1622,6 +1622,7 @@
         stats (or (:shadow-pin-stats env2-state) {})]
     {:persisted-count (+ ta tb)
      :would-reject-downgrade-count (long (or (:would-reject-downgrade-count stats) 0))
+     :unpinned-v1-rx-count (long (or (:unpinned-v1-rx-count stats) 0))
      :last-downgrade-peer-hash (:last-downgrade-peer-hash stats)}))
 
 (defn select-outbound-wire-version

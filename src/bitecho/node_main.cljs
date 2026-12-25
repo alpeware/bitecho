@@ -6562,10 +6562,20 @@
                                                   (js/clearTimeout t)
                                                   (swap! process-runtime-atom update :rpc-wire-callbacks dissoc rid)
                                                   (done! (transport-rpc/make-rpc-res rid false {} :wire-send-failed)))))))))
+                       probe-relay-cap-async! (fn [probe-url cb]
+                                                (query-statusz!
+                                                 state-atom
+                                                 {:relay-url probe-url
+                                                  :relay-only? (boolean (:relay-only? opts))}
+                                                 cb))
+                       _ (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
+                           (ln-shared/maybe-probe-relay-env2-cap!
+                            state-atom opts rurl (.now js/Date) probe-relay-cap-async!))
                        conn-opts (assoc opts
                                         :runtime-atom runtime-atom
                                         :wire-open? wire-open-fn
                                         :wire-send! wire-send-fn
+                                        :probe-relay-env2-cap! probe-relay-cap-async!
                                         :state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
                                         :sync-atom sync-atom :event-out event-out :reconnect-fn reconnect-fn
                                         :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom

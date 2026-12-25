@@ -3217,25 +3217,6 @@
          [(assoc m2 :order kept) effs])
        [(assoc m1 :order order1) []]))))
 
-(defn build-off-heap-attribution
-  "BIP-027 S6.4: Normalizes off-heap attribution metrics into canonical snake_case wire map
-   so every off-heap retention class is explicitly named and observable in `/statusz`."
-  [raw]
-  (let [r (or raw {})
-        nn (fn [& ks]
-             (max 0 (long (or (some (fn [k]
-                                      (let [v (get r k)]
-                                        (when (number? v) v)))
-                                    ks)
-                              0))))]
-    {"agent_conns_count" (nn :agent-conns-count "agent_conns_count")
-     "peer_ice_pwds_count" (nn :peer-ice-pwds-count "peer_ice_pwds_count")
-     "passthrough_active_pairs" (nn :passthrough-active-pairs "passthrough_active_pairs")
-     "hot_blob_cache_bytes" (nn :hot-blob-cache-bytes "hot_blob_cache_bytes")
-     "relay_queue_bytes" (nn :relay-queue-bytes "relay_queue_bytes")
-     "array_buffers_bytes" (nn :array-buffers-bytes "array_buffers_bytes")
-     "external_bytes" (nn :external-bytes "external_bytes")}))
-
 (defn resolve-directory-authority
   "Resolves the signing authority `{:auth-priv bytes :auth-pub hex}` for a
    `POST /directory/v1/` submission from runtime map `rt`.

@@ -1352,6 +1352,14 @@
                  env (if (map? parsed-json)
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
+                 _ (when-not replicated?
+                     (let [pol (server-shared/resolve-server-shadow-pin-policy config nil)
+                           rec! #(swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric % pol)
+                           auth-src (relay/extract-authenticated-relay-send-source
+                                     env (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")
+                                     {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
+                       (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
+                         (rec! v1-ev))))
                  async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                  rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
                              (assoc :trusted-socket-addr (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")))
@@ -2495,7 +2503,8 @@
                                                        (let [env2-opts (server-shared/build-agent-unwrap-opts config)
                                                              u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
                                                              _ (when-let [me (:metric-event u-res)]
-                                                                 (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
+                                                                 (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me
+                                                                        (server-shared/resolve-server-shadow-pin-policy config nil)))
                                                              _ (when-let [d (:diagnose u-res)]
                                                                  (infra/apply-shell-event! shell-atom d))
                                                              unwrapped (:unwrapped u-res)

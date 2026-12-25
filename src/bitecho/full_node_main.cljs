@@ -139,11 +139,50 @@
   ([root path-or-k]
    (server-shared/make-atom-cursor root (if (vector? path-or-k) path-or-k [path-or-k]))))
 
+(defn- resolve-shadow-pin-policy
+  [policy-ctx]
+  (when (map? policy-ctx)
+    (let [vnode (:validator-node policy-ctx)
+          sa (or (when vnode (:state-atom vnode)) (:state-atom policy-ctx))]
+      (server-shared/resolve-server-shadow-pin-policy policy-ctx (when sa @sa)))))
+
+(defn- persist-env2-shadow-pins!
+  [policy force?]
+  (when-let [state-dir (:state-dir policy)]
+    (let [now-ms (.now js/Date)
+          plan (server-shared/plan-server-shadow-pin-persist @runtime-metrics-atom policy now-ms force?)]
+      (when (:write? plan)
+        (let [dest (.join node-path state-dir "env2-shadow-pins.edn")
+              body (pr-str (:payload plan))]
+          (swap! runtime-metrics-atom
+                 #(-> % (assoc :shadow-pins-last-saved-ms now-ms)
+                      (assoc-in [:env2-metrics :shadow-pins-dirty?] false)))
+          (if force?
+            (try (node-shell/atomic-write-file! dest body 0600) (catch :default _ nil))
+            (-> (node-shell/atomic-write-file-async! dest body 0600)
+                (.catch (fn [_] nil)))))))))
+
+(defn- hydrate-env2-shadow-pins-on-boot!
+  [policy]
+  (let [state-dir (:state-dir policy)
+        fpath (when (string? state-dir) (.join node-path state-dir "env2-shadow-pins.edn"))
+        persisted (when (and (true? (:pin-persist? policy)) fpath (.existsSync node-fs fpath))
+                    (try (edn/read-string (.readFileSync node-fs fpath "utf8"))
+                         (catch :default _ nil)))]
+    (swap! runtime-metrics-atom update :env2-metrics
+           server-shared/hydrate-server-env2-pins
+           persisted
+           (assoc (or policy {}) :current-epoch (:epoch policy)))))
+
 (defn- record-node-env2-metric!
-  "Records a Wave 30A Envelope v2 metric event into `runtime-metrics-atom` (0 new atoms)."
-  [metric-event]
-  (when (map? metric-event)
-    (swap! runtime-metrics-atom update :env2-metrics server-shared/record-server-env2-metric metric-event)))
+  "Records a Wave 30A/39 Envelope v2 metric event & shadow pin into `runtime-metrics-atom` (0 new atoms)."
+  ([metric-event] (record-node-env2-metric! metric-event nil))
+  ([metric-event policy-ctx]
+   (when (map? metric-event)
+     (let [pol (resolve-shadow-pin-policy policy-ctx)]
+       (swap! runtime-metrics-atom update :env2-metrics server-shared/record-server-env2-metric metric-event pol)
+       (when (true? (:pin-persist? pol))
+         (persist-env2-shadow-pins! pol false))))))
 
 (defn- init-cursor!
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
@@ -1927,11 +1966,12 @@
                             :tcp_socket_wraps (count-tcp-socket-wraps)
                             :open_fds (count-proc-self-fds)}
               :security_flags (let [cfg (:config rt)
-                                    sid (or (:subnet-id cfg) (:subnet-id rt) (:subnet-id sub) "devnet.bitecho.org")
-                                    dac-anchors (or (:trusted-dac-anchors cfg) (:trusted-dac-anchors rt))
-                                    deploy-auths (or (:trusted-deploy-authorities cfg) (:trusted-deploy-authorities rt))
-                                    pin-ver (or (:pin-version cfg) (:pin-version rt))
-                                    auto-upd (or (:auto-update-pointer cfg) (:auto-update-pointer rt))]
+                                    opt #(or (get cfg %) (get rt %))
+                                    sid (or (opt :subnet-id) (:subnet-id sub) "devnet.bitecho.org")
+                                    dac-anchors (opt :trusted-dac-anchors)
+                                    live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                              @sa)
+                                    env2-pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
                                 (flags/security-flags->wire
                                  (flags/build-security-flags-echo
                                   {:subnet-id sid
@@ -1939,14 +1979,14 @@
                                                                         (not= (:subnet-id cfg) "devnet.bitecho.org")))
                                    :trusted-dac-anchors dac-anchors
                                    :trusted-dac-anchors-provenance (if (seq dac-anchors) :config :default)
-                                   :trusted-deploy-authorities deploy-auths
-                                   :pin-version pin-ver
-                                   :auto-update-pointer auto-upd
+                                   :trusted-deploy-authorities (opt :trusted-deploy-authorities)
+                                   :pin-version (opt :pin-version)
+                                   :auto-update-pointer (opt :auto-update-pointer)
                                    :keystore-security-tier (or (:keystore-security-tier rt) :legacy-file-0600)
-                                   :principal-id (or (:principal-id cfg) (:principal-id rt))
-                                   :sig-alg (or (:sig-alg cfg) (:sig-alg rt))
-                                   :require-pqc-identity? (boolean (or (:require-pqc-identity? cfg) (:require-pqc-identity? rt)))
-                                   :require-pqc? (boolean (or (:require-pqc? cfg) (:require-pqc? rt)))
+                                   :principal-id (opt :principal-id)
+                                   :sig-alg (opt :sig-alg)
+                                   :require-pqc-identity? (boolean (opt :require-pqc-identity?))
+                                   :require-pqc? (boolean (opt :require-pqc?))
                                    :require-pqc-validator-qc? (boolean (or (:require-pqc-validator-qc? cfg)
                                                                            (get-in cfg [:validator :require-pqc-validator-qc?])
                                                                            (:require-pqc-validator-qc? rt)))
@@ -1956,58 +1996,45 @@
                                                                            (get-in cfg [:validator :validator-keys])
                                                                            (when-let [sa (get-in rt [:validator-node :state-atom])]
                                                                              (:validator-keys @sa))))))
-                                   :envelope-v2-read? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                                                      @sa)
-                                                            pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
-                                                        (boolean (:envelope-v2-read? pol true)))
-                                   :envelope-v2-emit? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                                                      @sa)
-                                                            pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
-                                                        (boolean (:envelope-v2-emit? pol false)))
-                                   :envelope-v2-pin-enforce? (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                                                             @sa)
-                                                                   pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
-                                                               (boolean (:envelope-v2-pin-enforce? pol false)))
-                                   ;; Wave 36 M2 (Rule 6): shadow pin wiring is scoped to light-node/browser;
-                                   ;; keep full-node /statusz truthfully shadow-disabled until full-node ingress is wired.
-                                   :envelope-v2-pin-persist? false})))
+                                   :envelope-v2-read? (boolean (:envelope-v2-read? env2-pol true))
+                                   :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol false))
+                                   :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol false))
+                                   :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-pol false))})))
               :envelope_v2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
               :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                 (deploy/statusz-config-pointer-summary @sa))
-              :diagnostics (merge
-                            {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
-                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
-                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
-                             :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
-                             :event_loop_lag_high (long (get-in rt-metrics [:diagnostics :event-loop-lag-high] 0))
-                             :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
-                             :snapshot_encode_backoff_shedding (long (get-in rt-metrics [:diagnostics :snapshot-encode-backoff-shedding] 0))
-                             :pointer_snapshot_backoff_shedding (long (get-in rt-metrics [:diagnostics :pointer-snapshot-backoff-shedding] 0))
-                             :pointer_snapshot_shutdown_flushed (long (get-in rt-metrics [:diagnostics :pointer-snapshot-shutdown-flushed] 0))
-                             :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
-                             :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
-                             :snapshot_encode_cpu_wall_ratio (:snapshot-encode-cpu-wall-ratio rt-metrics)
-                             :cpu_throttle_suspected (boolean (:cpu-throttle-suspected? rt-metrics))
-                             :host_cpu_throttle_detected (long (get-in rt-metrics [:diagnostics :host-cpu-throttle-detected] 0))
-                             :peer_heartbeat_probe_backed_off (long (get-in rt-metrics [:diagnostics :peer-heartbeat-probe-backed-off] 0))
-                             :peer_artifact_replicate_perm_rejected (long (get-in rt-metrics [:diagnostics :peer-artifact-replicate-perm-rejected] 0))
-                             :artifact_http_shed_peer_replication_paced (long (get-in rt-metrics [:diagnostics :artifact-http-shed-peer-replication-paced] 0))
-                             :cold_blob_write_queue_full (long (get-in rt-metrics [:diagnostics :cold-blob-write-queue-full] 0))
-                             :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
-                             :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
-                             :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))
-                             :ab_dedup_cache_hits (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-hits] 0))
-                             :ab_dedup_cache_misses (long (get-in @runtime-metrics-atom [:diagnostics :ab-dedup-cache-misses] 0))
-                             :telemetry_source_missing telem-missing-cnt
-                             :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}
-                            (let [e2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))]
-                              {:env2_tx_count (get e2 "env2_tx_count")
-                               :env2_rx_count (get e2 "env2_rx_count")
-                               :env2_fallback_v1_count (get e2 "env2_fallback_v1_count")
-                               :env2_rejected_count (get e2 "env2_rejected_count")
-                               :env2_forbidden_wire_backref (get e2 "env2_forbidden_wire_backref")
-                               :env2_sign_failed (get e2 "env2_sign_failed")
-                               :wire_bounds_exceeded (get e2 "wire_bounds_exceeded")}))}]
+              :diagnostics (let [dm (:diagnostics rt-metrics)
+                                 dg #(long (get dm % 0))
+                                 ab-dm (:diagnostics @runtime-metrics-atom)]
+                             (merge
+                              {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
+                               :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
+                               :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
+                               :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
+                               :event_loop_lag_high (dg :event-loop-lag-high)
+                               :snapshot_encode_slow (dg :snapshot-encode-slow)
+                               :snapshot_encode_backoff_shedding (dg :snapshot-encode-backoff-shedding)
+                               :pointer_snapshot_backoff_shedding (dg :pointer-snapshot-backoff-shedding)
+                               :pointer_snapshot_shutdown_flushed (dg :pointer-snapshot-shutdown-flushed)
+                               :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
+                               :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
+                               :snapshot_encode_cpu_wall_ratio (:snapshot-encode-cpu-wall-ratio rt-metrics)
+                               :cpu_throttle_suspected (boolean (:cpu-throttle-suspected? rt-metrics))
+                               :host_cpu_throttle_detected (dg :host-cpu-throttle-detected)
+                               :peer_heartbeat_probe_backed_off (dg :peer-heartbeat-probe-backed-off)
+                               :peer_artifact_replicate_perm_rejected (dg :peer-artifact-replicate-perm-rejected)
+                               :artifact_http_shed_peer_replication_paced (dg :artifact-http-shed-peer-replication-paced)
+                               :cold_blob_write_queue_full (dg :cold-blob-write-queue-full)
+                               :snapshot_shutdown_flush_skipped_fresh (dg :snapshot-shutdown-flush-skipped-fresh)
+                               :snapshot_orphan_tmp_cleaned (dg :snapshot-orphan-tmp-cleaned)
+                               :agent_conn_idle_reaped (dg :agent-conn-idle-reaped)
+                               :ab_dedup_cache_hits (long (get ab-dm :ab-dedup-cache-hits 0))
+                               :ab_dedup_cache_misses (long (get ab-dm :ab-dedup-cache-misses 0))
+                               :telemetry_source_missing telem-missing-cnt
+                               :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}
+                              (into {}
+                                    (map (fn [[k v]] [(keyword k) v]))
+                                    (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics)))))}]
     (status-core/merge-full-node-statusz-contract
      base
      {:runtime :full-node
@@ -2782,7 +2809,7 @@
              (let [rt-cfg (:config rt)
                    env2-opts (server-shared/build-agent-unwrap-opts rt-cfg)
                    u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
-                   _ (record-node-env2-metric! (:metric-event u-res))
+                   _ (record-node-env2-metric! (:metric-event u-res) rt)
                    _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
                    unwrapped (:unwrapped u-res)
                    inner-ev (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env))
@@ -2900,15 +2927,8 @@
               auth-src (when-not (:replicated? rep-auth)
                          (relay/extract-authenticated-relay-send-source
                           env remote-ip
-                          {:verify-v2-fn
-                           (fn [raw-v2]
-                             (let [u-res (server-shared/unwrap-server-agent-event-and-track
-                                          raw-v2 (assoc (server-shared/build-agent-unwrap-opts rt-cfg) :channel :http))
-                                   _ (record-node-env2-metric! (:metric-event u-res))
-                                   _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
-                                   u (:unwrapped u-res)]
-                               (when (and (map? u) (= 2 (:envelope-version u)))
-                                 {:ok? true :wire-version 2 :verified-sender (or (:sender u) (:agent-pubkey u) (:from u))})))}))
+                          {:verify-v2-fn (server-shared/make-relay-send-v2-verifier
+                                          rt-cfg #(record-node-env2-metric! % rt) log-diagnostic!)}))
               def-action (if (:replicated? rep-auth)
                            :allow
                            (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
@@ -2922,7 +2942,9 @@
                 (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)}))
 
             :else
-            (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
+            (let [_ (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
+                      (record-node-env2-metric! v1-ev rt))
+                  async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                   rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
                   rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
                            env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts rt-cfg async-rpc?))]
@@ -5133,7 +5155,7 @@
                                   (try (api/close! agent-node) (catch :default _ nil))))
                               (let [unwrap-opts (server-shared/build-agent-unwrap-opts (:config ctx))
                                     u-res (server-shared/unwrap-server-agent-event-and-track payload unwrap-opts)
-                                    _ (record-node-env2-metric! (:metric-event u-res))
+                                    _ (record-node-env2-metric! (:metric-event u-res) ctx)
                                     _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
                                     unwrapped (:unwrapped u-res)]
                                 (if-not unwrapped
@@ -6447,7 +6469,11 @@
                     snapshot-file @state-atom true
                     {:node-id node-id
                      :keep-epochs (:snapshot-keep-epochs config)
-                     :min-keep (:snapshot-min-keep config)})))
+                     :min-keep (:snapshot-min-keep config)}))
+                 (when-not (:embedded? opts)
+                   (persist-env2-shadow-pins! (resolve-shadow-pin-policy ctx) true)))
+         _ (when-not (:embedded? opts)
+             (hydrate-env2-shadow-pins-on-boot! (resolve-shadow-pin-policy ctx)))
          _ (when (and (not (:embedded? opts)) (:auto-update-pointer config))
              (swap! val-aux-atom assoc :stop-updater
                     (start-full-node-auto-updater!
@@ -7299,6 +7325,7 @@
             (swap! rt-atom assoc :validator-node vnode)
             (swap! stop-fns conj (:stop! vnode))))
         (let [rt @rt-atom]
+          (hydrate-env2-shadow-pins-on-boot! (resolve-shadow-pin-policy rt))
       ;; Heartbeat loop
           (when-let [hb-timer (start-peer-heartbeat-loop! config rt)]
             (swap! stop-fns conj #(js/clearInterval hb-timer)))
@@ -7480,6 +7507,7 @@
                                                   (js/Promise.resolve true))]
                                 (-> pre-flush-p
                                     (.then (fn [_]
+                                             (persist-env2-shadow-pins! (resolve-shadow-pin-policy @rt-atom) true)
                                              (-> (flush-pending-pointer-snapshot!)
                                                  (.catch (fn [_] nil)))))
                                     (.then (fn [_]
@@ -7777,49 +7805,9 @@
                             :keystore_path enc-file
                             :keystore_security_tier "encrypted-keystore-0600"})))))))
 
-(defn parse-window1-pqc-cli-flags
-  "Pure helper extracting Step 3 Ceremony Window 1 PQC flags (`--principal-id`,
-   `--sig-alg`, `--require-pqc-identity`, `--require-pqc`, `--require-pqc-validator-qc`)
-   from full-node CLI `argv` so both `run` and `infra-node` populate `cfg` -> `/statusz` JSON
-   `security_flags` (Axiom `seq 1983` M1 + Step 2b)."
-  [argv]
-  (let [v (vec (or argv []))
-        flag-val (fn [flag]
-                   (let [idx (.indexOf v flag)]
-                     (when (and (>= idx 0) (< (inc idx) (count v)))
-                       (nth v (inc idx)))))
-        principal-id (flag-val "--principal-id")
-        sig-alg (flag-val "--sig-alg")
-        require-pqc-identity? (boolean (some #{"--require-pqc-identity"} v))
-        require-pqc? (boolean (some #{"--require-pqc"} v))
-        require-pqc-validator-qc? (boolean (some #{"--require-pqc-validator-qc"} v))
-        enable-peer-devops-admin? (boolean (some #{"--enable-peer-devops-admin"} v))
-        env2-flags (flags/parse-envelope-v2-flags v)
-        explicit-env2-keys (set (keep (fn [[flag k]]
-                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v)
-                                          k))
-                                      [["--envelope-v2-read" :envelope-v2-read?]
-                                       ["--envelope-v2-emit" :envelope-v2-emit?]
-                                       ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
-                                       ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]
-                                       ["--envelope-v2-unpin-epoch" :envelope-v2-unpin-epoch]]))]
-    (when-not (:ok? env2-flags)
-      (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags)))
-                      env2-flags)))
-    (cond-> {:envelope-v2-read? (boolean (:envelope-v2-read? env2-flags))
-             :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-flags))
-             :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-flags))
-             :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags))}
-      (seq explicit-env2-keys)
-      (assoc :explicit-cli-keys explicit-env2-keys)
-      (some? (:envelope-v2-unpin-epoch env2-flags))
-      (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
-      principal-id (assoc :principal-id principal-id)
-      sig-alg (assoc :sig-alg sig-alg)
-      require-pqc-identity? (assoc :require-pqc-identity? true)
-      require-pqc? (assoc :require-pqc? true)
-      require-pqc-validator-qc? (assoc :require-pqc-validator-qc? true)
-      enable-peer-devops-admin? (assoc :enable-peer-devops-admin? true))))
+(def parse-window1-pqc-cli-flags
+  "Pure helper extracting Step 3 Ceremony Window 1 PQC & Envelope v2 flags from full-node CLI `argv`."
+  server-shared/parse-window1-pqc-cli-flags)
 
 (defn- parse-infra-cli-config
   [argv]

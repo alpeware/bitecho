@@ -1165,6 +1165,12 @@
                                                                          (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
                                   run-handle!
                                   (fn [st-for-cmd]
+                                    (when-let [pf (:probe-relay-env2-cap! conn-opts)]
+                                      (when relay-url
+                                        (maybe-probe-relay-env2-cap!
+                                         state-atom conn-opts relay-url
+                                         (or (get effective-map-with-now "now_ms") ((:now-ms io)))
+                                         pf)))
                                     (let [cmd-opts (merge (identity->pqc-cmd-opts identity)
                                                           (build-outbound-env2-opts st-for-cmd identity conn-opts {:peer-id relay-url}))
                                           cmd-res (hub-dispatch/handle-command

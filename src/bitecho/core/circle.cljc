@@ -488,16 +488,6 @@
       :else
       (diag-fail :unauthorized-org-revocation {:org org-path :target target-path}))))
 
-(defn human-anchor-active?
-  "Returns true iff `:human-anchor` is configured AND `current-epoch < sunset-epoch`
-   (default `2027-06-30`). After sunset, pure sociocratic double-linked consent applies
-   with zero founder veto."
-  [descriptor current-epoch]
-  (let [anchor (get-in descriptor [:policy :human-anchor])
-        sunset (long (or (get-in descriptor [:policy :human-anchor-sunset-epoch])
-                         default-human-anchor-sunset-epoch))]
-    (boolean (and (some? anchor) (< (long current-epoch) sunset)))))
-
 (defn consent-ballot-signing-tuple
   "Domain-separated canonical signing tuple for a sociocratic consent ballot (BIP-026 §1.5 P5.1, B7)."
   [proposal-cid voter-pubkey vote]
@@ -676,21 +666,6 @@
       {:ok? true
        :pending-recovery (assoc pending-recovery :status :cancelled)
        :effects []})))
-
-(defn execute-recovery
-  "Executes a pending recovery once `current-epoch >= executable-epoch` and not cancelled."
-  [descriptor pending-recovery current-epoch]
-  (cond
-    (not= :pending (:status pending-recovery))
-    (diag-fail :recovery-not-pending)
-
-    (< (long current-epoch) (long (:executable-epoch pending-recovery)))
-    (diag-fail :recovery-timelock-active {:current-epoch current-epoch
-                                          :executable-epoch (:executable-epoch pending-recovery)})
-
-    :else
-    {:ok? true
-     :descriptor (assoc descriptor :owner-multisig (:new-owner-multisig pending-recovery))}))
 
 ;; =============================================================================
 ;; 5. Two-Mode Privacy: `:shared-encrypted` AEAD + Blinded Subpath (Blocker 6, INV-C5)
@@ -1136,56 +1111,6 @@
                     (config/root-subnet-id? root-uri)
                     (string? sym)
                     (re-matches #"[A-Z0-9]{2,16}" sym))))))
-
-(defn build-supply-commitment
-  "Constructs a deterministic epoch-anchored `:supply-commitment` for cross-root anchoring (§8.2 G2)."
-  [{:keys [asset-id genesis-cid anchor-epoch ledger-merkle-root circulating-supply total-minted total-burned locked-bridge-out]}]
-  {:bitecho/type :supply-commitment
-   :asset-id (str asset-id)
-   :genesis-cid (str/lower-case (str genesis-cid))
-   :anchor-epoch (long anchor-epoch)
-   :ledger-merkle-root (str/lower-case (str ledger-merkle-root))
-   :circulating-supply (long circulating-supply)
-   :total-minted (long total-minted)
-   :total-burned (long total-burned)
-   :locked-bridge-out (long (or locked-bridge-out 0))})
-
-(defn verify-3chain-qc
-  "Verifies a 3-chain Streamlet Quorum Certificate (`[b1 b2 b3]` with consecutive epochs
-   and valid quorum vote proofs against epoch-indexed `validator-set-history`, §8.2 G3)."
-  [chain-blocks validator-set-history]
-  (if (not= 3 (count chain-blocks))
-    (diag-fail :invalid-3chain-length)
-    (let [[b1 b2 b3] chain-blocks
-          e1 (long (or (:epoch b1) -1))
-          e2 (long (or (:epoch b2) -1))
-          e3 (long (or (:epoch b3) -1))
-          consecutive? (and (= e2 (inc e1))
-                            (= e3 (inc e2))
-                            (= (:block-hash b1) (:parent-hash b2))
-                            (= (:block-hash b2) (:parent-hash b3)))
-          committee-for (fn [ep]
-                          (let [ks (filter #(<= (long %) (long ep)) (keys validator-set-history))]
-                            (when (seq ks)
-                              (get validator-set-history (apply max ks)))))
-          block-qc-ok? (fn [b]
-                         (if-let [entry (committee-for (:epoch b))]
-                           (let [comm (set (dedup-spki-pubkeys (:committee entry)))
-                                 th (long (or (:quorum-threshold entry) 1))
-                                 votes (or (:votes b) {})
-                                 valid-v (keep (fn [[pk sig]]
-                                                 (let [spki (normalize-spki-pubkey pk)]
-                                                   (when (and spki
-                                                              (contains? comm spki)
-                                                              (crypto/verify-canonical spki ["streamlet-vote" (:epoch b) (:block-hash b)] sig))
-                                                     spki)))
-                                               votes)]
-                             (>= (count (distinct valid-v)) th))
-                           false))]
-      (cond
-        (not consecutive?) (diag-fail :non-consecutive-3chain)
-        (not (every? block-qc-ok? chain-blocks)) (diag-fail :invalid-3chain-qc-signatures)
-        :else {:ok? true :finalized-block b1}))))
 
 (defn apply-bridge-transfer
   "Enforces §8.2 G4 per-root, per-asset bridge caps and global conservation:

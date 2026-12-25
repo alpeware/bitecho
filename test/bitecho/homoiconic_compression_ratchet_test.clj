@@ -32,10 +32,10 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Wave 38 monotonic structural compression ratchets (post-0-caller cleanup on `fe7a5641`).
+  "Wave 39 monotonic structural compression ratchets (post-Gate-1 + 0-caller offset).
    Tighten monotonically at the exit of every unification wave (floor up, max-* down)."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9694.0
+   :max-sexprs-per-cap 9693.5
    :min-cljc-share 0.7661
    :max-ns-sexprs 17010
    :min-live-capabilities 35})
@@ -51,8 +51,8 @@
    :auto-resolve (fn [alias] (symbol (str "alias." (name alias))))
    :readers (fn [_tag] identity)})
 
-(def ^:private wave38-deleted-zero-caller-defs
-  "Confirmed 0-prod-caller, 0-test-caller definitions removed in Wave 38."
+(def ^:private deleted-zero-caller-defs
+  "Confirmed 0-prod-caller, 0-test-caller definitions removed in Waves 38-39."
   #{"execute-devops-admin-host-op!"
     "store-node-archival-keybox!"
     "select-node-transports"
@@ -62,7 +62,17 @@
     "estimate-browser-cache-budget!"
     "fetch-descriptor"
     "create-mock-channel"
-    "idb-schema-version"})
+    "idb-schema-version"
+    "verify-3chain-qc"
+    "build-supply-commitment"
+    "execute-recovery"
+    "human-anchor-active?"
+    "verify-epoch-sla-checkpoint"
+    "control-plane-envelope?"
+    "build-auto-sync-result-event"
+    "build-off-heap-attribution"
+    "prune-stale-buckets"
+    "has-disk-blob?"})
 
 (defn count-compound
   "Counts compound AST forms deterministically across Clojure/CLJC/CLJS forms.
@@ -92,15 +102,38 @@
     (persistent! acc)))
 
 (defn collect-defined-names
-  "Extracts top-level `def`/`defn`/`defn-` unqualified symbol names from parsed forms."
+  "Extracts `def`/`defn`/`defn-` unqualified symbol names from top-level forms,
+   recursing into `ReaderConditional` (`#?` / `#?@`) and `(do ...)` wrappers (Wave 38 L1)."
   [forms]
-  (into #{}
-        (keep (fn [f]
-                (when (and (seq? f)
-                           (#{'def 'defn 'defn-} (first f))
-                           (symbol? (second f)))
-                  (name (second f)))))
-        forms))
+  (let [acc (transient #{})]
+    (letfn [(step [f]
+              (cond
+                (reader-conditional? f)
+                (doseq [branch (take-nth 2 (rest (:form f)))]
+                  (step branch))
+
+                (and (seq? f) (= 'do (first f)))
+                (doseq [sub (rest f)]
+                  (step sub))
+
+                (and (seq? f)
+                     (#{'def 'defn 'defn-} (first f))
+                     (symbol? (second f)))
+                (conj! acc (name (second f)))))]
+      (doseq [f forms] (step f)))
+    (persistent! acc)))
+
+(defn collect-keyword-form-counts
+  "Counts in how many distinct top-level forms each parsed keyword appears in `forms`
+   (Wave 38 Lumen 699 L1: prevents a single registry `def` repeating a key twice from
+   satisfying the live-dispatcher `>= 2` check)."
+  [forms]
+  (reduce (fn [acc form]
+            (reduce (fn [m kw] (update m kw (fnil inc 0)))
+                    acc
+                    (set (collect-keywords form))))
+          {}
+          forms))
 
 (defn select-heaviest-file
   "Deterministically selects the heaviest file by `:sexprs`, breaking ties by `:path`."
@@ -134,18 +167,18 @@
           (pmap (fn [p]
                   (let [forms (e/parse-string-all (slurp p) parse-opts)
                         sexprs (reduce + 0 (map count-compound forms))
-                        kw-freqs (frequencies (mapcat collect-keywords forms))
+                        kw-form-counts (collect-keyword-form-counts forms)
                         defined (collect-defined-names forms)]
                     {:path p
                      :cljc? (str/ends-with? p ".cljc")
                      :ns? (boolean (some #(and (seq? %) (= 'ns (first %))) forms))
                      :sexprs sexprs
-                     :kw-freqs kw-freqs
+                     :kw-form-counts kw-form-counts
                      :defined defined})))
           vec))))
 
 (defn compute-ratchet-metrics
-  "Computes the full Wave 38 Homoiconic Compression Ratchet snapshot."
+  "Computes the full Homoiconic Compression Ratchet snapshot."
   ([] (compute-ratchet-metrics (scan-prod-files)))
   ([files]
    (let [ns-cnt (count (filter :ns? files))
@@ -156,9 +189,9 @@
          env2-keys (set (keys env2/envelope-v2-type-table))
          cap-keys (into verb-keys env2-keys)
          cap-cnt (count cap-keys)
-         merged-kw-freqs (apply merge-with + (map :kw-freqs files))
+         merged-kw-form-counts (apply merge-with + (map :kw-form-counts files))
          under-referenced (->> cap-keys
-                               (filter #(< (get merged-kw-freqs % 0) 2))
+                               (filter #(< (get merged-kw-form-counts % 0) 2))
                                sort
                                vec)
          all-defined (reduce into #{} (map :defined files))]
@@ -173,7 +206,7 @@
       :sexprs-per-cap (/ (double total-e) (max 1 cap-cnt))
       :heaviest (select-keys heaviest [:path :sexprs :cljc? :ns?])
       :under-referenced-capabilities under-referenced
-      :resurrected-dead-defs (vec (sort (filter all-defined wave38-deleted-zero-caller-defs)))})))
+      :resurrected-dead-defs (vec (sort (filter all-defined deleted-zero-caller-defs)))})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Invariants (clojure.test.check)

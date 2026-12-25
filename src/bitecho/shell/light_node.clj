@@ -3548,6 +3548,17 @@
                          :runtime-ctx {:runtime :jvm :lock-state lock-state :sync-state @sync-atom})
                 mdns-svc (try (mdns/start-mdns-service! {:initial-hosts {mdns-host lan-ip}}) (catch Exception _ nil))
                 _ (when mdns-svc (vswap! started-res assoc :stop-mdns! #(mdns/stop-mdns-service! mdns-svc)))
+                probe-relay-cap-async! (fn [probe-url cb]
+                                         (future
+                                           (try
+                                             (cb (query-statusz!
+                                                  state-atom
+                                                  {:relay-url probe-url
+                                                   :relay-only? (boolean (:relay-only? opts))}))
+                                             (catch Exception _ (cb {:ok? false})))))
+                _ (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
+                    (ln-shared/maybe-probe-relay-env2-cap!
+                     state-atom opts rurl (System/currentTimeMillis) probe-relay-cap-async!))
                 stop-updater! (when (:auto-update-pointer opts)
                                 (updater/start-jvm-auto-updater!
                                  (cond-> {:node-id (or (:peer-id identity) "jvm-light-node")
@@ -3565,15 +3576,7 @@
                                                                  (ln-shared/apply-config-pointer-env2-override! state-atom ptr)
                                                                  (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
                                                                    (ln-shared/maybe-probe-relay-env2-cap!
-                                                                    state-atom opts rurl (System/currentTimeMillis)
-                                                                    (fn [probe-url cb]
-                                                                      (future
-                                                                        (try
-                                                                          (cb (query-statusz!
-                                                                               state-atom
-                                                                               {:relay-url probe-url
-                                                                                :relay-only? (boolean (:relay-only? opts))}))
-                                                                          (catch Exception _ (cb {:ok? false}))))))))
+                                                                    state-atom opts rurl (System/currentTimeMillis) probe-relay-cap-async!)))
                                           :stop-node-fn! (fn [] (try (save-light-state! state-file @state-atom) (catch Exception _ nil)))}
                                    (contains? opts :trusted-deploy-authorities)
                                    (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
@@ -3606,6 +3609,7 @@
                                  :conn-atom conn-atom :sync-atom sync-atom :event-out event-out :reconnect-fn reconnect-fn
                                  :state-file state-file :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
                                  :peer-ice-pwds peer-ice-pwds :mdns-atom mdns-atom :mdns-svc mdns-svc
+                                 :probe-relay-env2-cap! probe-relay-cap-async!
                                  :cmd-lock serve-cmd-lock :async-reconnect? true)
                 _ (vreset! conn-opts-atom conn-opts)
                 _ (vswap! started-res assoc :conn-opts conn-opts)

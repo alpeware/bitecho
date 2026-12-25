@@ -47,13 +47,6 @@
     (when (valid-cid? ncid)
       (io/file store-dir "blobs" (subs ncid 0 2) (str ncid ".meta.edn")))))
 
-(defn has-disk-blob?
-  "Returns true if `<store-dir>/blobs/<2-char>/<cid>` exists on disk."
-  [store-dir cid]
-  (if-let [^File f (blob-file store-dir cid)]
-    (.exists f)
-    false))
-
 (defn write-blob!
   "Verifies `sha256(:blob/bytes) == :blob/cid` and atomically persists raw bytes + media-type metadata to disk.
    Idempotent if already present on disk. Returns `{:ok? boolean :file File :cid cid :effects [...]}`."

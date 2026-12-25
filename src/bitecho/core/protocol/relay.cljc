@@ -2528,6 +2528,7 @@
          verified-principal (or v2-verified-sender norm-v1-sender)]
      (if verified-principal
        {:authenticated? true
+        :wire-version (if v2-verified-sender 2 1)
         :traffic-class :zero-burn-relay-authenticated
         :source-id (str "principal:" verified-principal)
         :source-pubkey verified-principal}

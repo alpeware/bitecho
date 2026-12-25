@@ -1212,22 +1212,6 @@
                 (str (str/join ":" hextets) "::/64"))
               cleaned)))))))
 
-(defn prune-stale-buckets
-  "Purely evicts token buckets idle for `>= max-idle-ms` and keeps `:lru-index` synchronized."
-  [state now-ms max-idle-ms]
-  (let [now-l (long now-ms)
-        idle-l (long max-idle-ms)
-        old-lru (or (:lru-index state) (sorted-map))
-        [active lru']
-        (reduce-kv
-         (fn [[acc lru] k b]
-           (if (>= (- now-l (long (or (:last-refill-ms b) 0))) idle-l)
-             [acc (if-let [s (:lru-seq b)] (dissoc lru s) lru)]
-             [(assoc acc k b) lru]))
-         [{} old-lru]
-         (:buckets state {}))]
-    (assoc state :buckets active :lru-index lru')))
-
 (defn- put-bucket-lru
   "O(log N) bounded LRU update for `:buckets` + `:lru-index` (keys strictly monotonic longs)."
   [state bucket-key updated-bucket max-b]

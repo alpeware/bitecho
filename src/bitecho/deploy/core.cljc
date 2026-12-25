@@ -9,7 +9,7 @@
    - `P-DEPLOY-5`: Full Hash-Chained On-Network Audit Trail (`append-audit-record`, `reconstruct-cluster-history-from-audit-trail`)
    - `P-DEPLOY-6`: Runtime Diversity (`order-rollout-stages-mixed-runtime`)
    - `P-DEPLOY-7`: Control-Plane Transport Redundancy (`route-control-plane-envelope`)
-   - `P-DEPLOY-8`: Six-Nines SLA & Release Velocity Instrumentation (`compute-sla-and-velocity-report`, `verify-epoch-sla-checkpoint`)
+   - `P-DEPLOY-8`: Six-Nines SLA & Release Velocity Instrumentation (`compute-sla-and-velocity-report`)
    - `P-DEPLOY-9`: Monte Carlo Tokenomics v2.1 `theta*` & Balance-Preserving Genesis Reset (`execute-balance-preserving-genesis-reset`)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
@@ -1731,17 +1731,6 @@
     :config-pointer-updated
     :code-pointer-updated})
 
-(defn control-plane-envelope?
-  "Returns true if `envelope` is a control-plane message requiring dual-transport redundancy."
-  [envelope]
-  (when (map? envelope)
-    (let [t (or (:bitecho/type envelope)
-                (:type envelope)
-                (get-in envelope [:event :bitecho/type])
-                (get-in envelope [:event :type]))]
-      (or (contains? control-plane-envelope-types t)
-          (not (true? (:p2p-direct? envelope)))))))
-
 (defn route-control-plane-envelope
   "Pure control-plane transport router (`P-DEPLOY-7`, `Rule 5`):
    Mirrors a control-plane `envelope` across all available independent `transports`
@@ -1842,34 +1831,6 @@
                  :sim-verified-to-rollout-start-ms sim->rollout
                  :rollout-duration-ms rollout-dur
                  :total-ratified-to-live-ms total-cycle}})))
-
-(defn verify-epoch-sla-checkpoint
-  "Verifies a 2f+1 quorum-attested per-epoch SLA checkpoint (`P-DEPLOY-8`)."
-  [checkpoint trusted-validators]
-  (let [trusted (set (map normalize-hex trusted-validators))
-        n (count trusted)
-        quorum (max 1 (math-ceil (/ (* 2.0 (double (max 1 n))) 3.0)))
-        ep (long (or (:epoch checkpoint) 0))
-        avail (double (or (:availability checkpoint) 1.0))
-        payload ["bitecho-sla-checkpoint-v1" ep avail]
-        valid-signers
-        (reduce-kv
-         (fn [acc pk sig]
-           (let [norm-pk (normalize-hex pk)]
-             (if (and (contains? trusted norm-pk)
-                      (try
-                        (crypto/verify-canonical
-                         (basalt/hex->bytes norm-pk)
-                         payload
-                         (basalt/hex->bytes sig))
-                        (catch #?(:clj Exception :cljs :default) _ false)))
-               (conj acc norm-pk)
-               acc)))
-         #{}
-         (or (:signatures checkpoint) {}))]
-    {:ok? (>= (count valid-signers) quorum)
-     :quorum-count (count valid-signers)
-     :required-quorum quorum}))
 
 ;; =============================================================================
 ;; 8. P-DEPLOY-9: Balance-Preserving Genesis Reset & Network Generation Guard

@@ -397,25 +397,6 @@
 ;; 4. Auto-Sync Event Builder (`run-auto-sync-tick!`)
 ;; =============================================================================
 
-(defn build-auto-sync-result-event
-  "Constructs the canonical `auto-sync` JSONL event map from a sync outcome."
-  [res stalled? stall-duration-ms]
-  (if (:ok? res)
-    {"event" "auto-sync"
-     "ok" true
-     "synced" true
-     "stalled" (boolean stalled?)
-     "stall_duration_ms" (long (or stall-duration-ms 0))
-     "finalized_epoch" (long (or (:finalized-epoch res) 0))
-     "balance" (long (or (:balance res) 0))
-     "spendable" (long (or (:spendable res) (:balance res) 0))}
-    {"event" "auto-sync"
-     "ok" false
-     "synced" false
-     "stalled" (boolean stalled?)
-     "stall_duration_ms" (long (or stall-duration-ms 0))
-     "error" (or (:error res) "auto-sync-failed")}))
-
 (defn apply-auto-sync-fetch-ok
   "Pure transition for a successful auto-sync tick (`run-auto-sync-tick!`).
    Returns `{:sync-state sync-st' :state state' :effects effs :finalized-epoch fin-ep}`."

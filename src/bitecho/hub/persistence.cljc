@@ -91,24 +91,28 @@
         (boolean (:envelope-v2-pin-persist? ptr-ov))
         (boolean (:envelope-v2-pin-persist? state))))))
 
-(defn- export-persisted-env2-pins
-  [state]
-  (when (effective-pin-persist? state nil)
-    (let [e2 (or (:env2-state state) {})
-          ta (sanitize-pin-map (:tier-a-pins e2) default-max-persisted-env2-pins nil nil nil)
-          tb (sanitize-pin-map (:tier-b-pins e2) default-max-persisted-env2-pins nil nil nil)
-          ord (into [] (filter #(contains? tb %)) (or (:tier-b-order e2) (keys tb)))
-          stats (or (:shadow-pin-stats e2) {})
-          wrc (max 0 (long (or (:would-reject-downgrade-count stats) 0)))
-          lh (when (and (string? (:last-downgrade-peer-hash stats))
-                        (<= (count (:last-downgrade-peer-hash stats)) 16))
-               (:last-downgrade-peer-hash stats))]
-      {:schema :env2-peer-pins/v1
-       :tier-a-pins ta
-       :tier-b-pins tb
-       :tier-b-order ord
-       :would-reject-downgrade-count wrc
-       :last-downgrade-peer-hash lh})))
+(defn export-persisted-env2-pins
+  "Pure Wave 36/39 exporter producing bounded `:env2-peer-pins/v1` payload when effective `pin-persist?` is true, else `nil`."
+  ([state] (export-persisted-env2-pins state nil))
+  ([state opts]
+   (when (effective-pin-persist? state opts)
+     (let [e2 (or (:env2-state state) {})
+           ta (sanitize-pin-map (:tier-a-pins e2) default-max-persisted-env2-pins nil nil nil)
+           tb (sanitize-pin-map (:tier-b-pins e2) default-max-persisted-env2-pins nil nil nil)
+           ord (into [] (filter #(contains? tb %)) (or (:tier-b-order e2) (keys tb)))
+           stats (or (:shadow-pin-stats e2) {})
+           wrc (max 0 (long (or (:would-reject-downgrade-count stats) 0)))
+           uv1 (max 0 (long (or (:unpinned-v1-rx-count stats) 0)))
+           lh (when (and (string? (:last-downgrade-peer-hash stats))
+                         (<= (count (:last-downgrade-peer-hash stats)) 16))
+                (:last-downgrade-peer-hash stats))]
+       {:schema :env2-peer-pins/v1
+        :tier-a-pins ta
+        :tier-b-pins tb
+        :tier-b-order ord
+        :would-reject-downgrade-count wrc
+        :unpinned-v1-rx-count uv1
+        :last-downgrade-peer-hash lh}))))
 
 (defn hydrate-persisted-env2-pins
   "Wave 36 pure hydrator: validates additive optional `:env2-persisted-pins` from `state.fressian`,
@@ -130,6 +134,7 @@
                tb (sanitize-pin-map (:tier-b-pins raw) max-entries eff-ep ttl-epochs eff-unp)
                ord (into [] (filter #(contains? tb %)) (or (:tier-b-order raw) (keys tb)))
                wrc (max 0 (long (or (:would-reject-downgrade-count raw) 0)))
+               uv1 (max 0 (long (or (:unpinned-v1-rx-count raw) 0)))
                lh (when (and (string? (:last-downgrade-peer-hash raw))
                              (<= (count (:last-downgrade-peer-hash raw)) 16))
                     (:last-downgrade-peer-hash raw))]
@@ -140,13 +145,17 @@
                                 :tier-b-pins tb
                                 :tier-b-order ord
                                 :shadow-pin-stats {:would-reject-downgrade-count wrc
+                                                   :unpinned-v1-rx-count uv1
                                                    :last-downgrade-peer-hash lh})))))
          (update state :env2-state
                  (fn [e2]
                    (-> (if (map? e2) e2 {})
                        (assoc :tier-a-pins {}
                               :tier-b-pins {}
-                              :tier-b-order [])))))))))
+                              :tier-b-order []
+                              :shadow-pin-stats {:would-reject-downgrade-count 0
+                                                 :unpinned-v1-rx-count 0
+                                                 :last-downgrade-peer-hash nil})))))))))
 
 (defn sanitize-core-state-for-persistence
   "BIP-025 §2.2: Strips sensitive/transient runtime keys AND enforces the hard Core State invariant
