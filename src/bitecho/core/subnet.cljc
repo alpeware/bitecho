@@ -29,6 +29,7 @@
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
+(def ^:private inc0 (fnil inc 0))
 
 (defn- normalize-hex
   [s]
@@ -311,7 +312,7 @@
                            :term new-term
                            :adopted-incumbent? adopted-incumbent?)
               adopt-higher? (-> (assoc :last-heartbeat-ms t)
-                                (update-in [:diagnostics :adopted-higher-term-leader] (fnil inc 0))))
+                                (update-in [:diagnostics :adopted-higher-term-leader] inc0)))
      :effects effects}))
 
 ;; =============================================================================
@@ -378,83 +379,89 @@
                           (update-in [:data :blobs :entries] dissoc cid)
                           (update-in [:data :blobs :unpinned-bytes] #(max 0 (- (long (or % 0)) sz)))
                           (cond-> hot? (update-in [:data :blobs :hot-bytes] #(max 0 (- (long (or % 0)) sz))))
-                          (update-in [:diagnostics :self-path-owner-blob-gc-evicted] (fnil inc 0)))))
+                          (update-in [:diagnostics :self-path-owner-blob-gc-evicted] inc0))))
                   state
                   expired-cids))))))
 
+(defn- principal-match?
+  [a b rot-reg]
+  (boolean (and a b (or (= a b) (principal/principal-equal? a b rot-reg)))))
+
+(defn- principal-in-set?
+  [id id-set rot-reg]
+  (boolean (and id (seq id-set)
+                (or (contains? id-set id)
+                    (some #(principal/principal-equal? id % rot-reg) id-set)))))
+
 (defn- check-self-path-owner-admission
-  "Pure helper (BIP-022 Stage C §3.3 + F8): evaluates `:self-path-owner` admission for non-allowlisted
-   senders on `:allowlist` subnets.
-   - `:publish-pointer`: admits ONLY if `:pointer/path` matches a `:self-path-owner` ACL rule AND
-     `(normalize-pubkey-hex (:pointer/authority ptr)) == (normalize-pubkey-hex (:owner match-info))`
-     (matching `sender` when supplied). Rejects cross-owner writes with `:unauthorized-pointer-authority`.
-   - `:put-blob`: admits ONLY if policy declares `:self-path-owner`, blob is encrypted self-storage
-     (`application/x-bitecho-e2ee-fressian`), verifies `SHA-256 == CID`, is within `max-chunk-bytes`
-     (512 KiB), fits unpinned quota, and sender has not exceeded per-sender unreferenced blob cap."
+  "Pure helper (BIP-022 Stage C §3.3 + F8 + Wave 45c Finding D): evaluates `:self-path-owner`
+   admission for non-allowlisted senders on `:allowlist` subnets, correlating rotated `echp1...`
+   principals via `rot-reg` + `principal/principal-equal?`."
   [policy state event sender]
-  (case (:type event)
-    :publish-pointer
-    (let [ptr (:pointer event)
-          path (:pointer/path ptr)
-          matched (some (fn [rule]
-                          (when (= :self-path-owner (get-in rule [:principal :type]))
-                            (let [m (data/match-path-pattern (:pattern rule) path)]
-                              (when (:matched? m) m))))
-                        (:subnet/path-acl policy))]
-      (when matched
-        (let [owner (normalize-pubkey-hex (:owner matched))
-              ptr-auth (normalize-pubkey-hex (:pointer/authority ptr))
-              norm-sender (normalize-pubkey-hex sender)]
-          (if (and owner ptr-auth (= ptr-auth owner)
-                   (or (nil? norm-sender) (= norm-sender owner)))
-            {:admitted? true :member ptr-auth :admission-via :self-path-owner}
-            {:admitted? false :error :unauthorized-pointer-authority}))))
+  (let [rot-reg (or (:rotation-registry state) (:rotation-registry event))]
+    (case (:type event)
+      :publish-pointer
+      (let [ptr (:pointer event)
+            path (:pointer/path ptr)
+            matched (some (fn [rule]
+                            (when (= :self-path-owner (get-in rule [:principal :type]))
+                              (let [m (data/match-path-pattern (:pattern rule) path)]
+                                (when (:matched? m) m))))
+                          (:subnet/path-acl policy))]
+        (when matched
+          (let [owner (normalize-pubkey-hex (:owner matched))
+                ptr-auth (normalize-pubkey-hex (:pointer/authority ptr))
+                norm-sender (normalize-pubkey-hex sender)]
+            (if (and owner ptr-auth (principal-match? ptr-auth owner rot-reg)
+                     (or (nil? norm-sender) (principal-match? norm-sender owner rot-reg)))
+              {:admitted? true :member ptr-auth :admission-via :self-path-owner}
+              {:admitted? false :error :unauthorized-pointer-authority}))))
 
-    :put-blob
-    (when (policy-has-self-path-owner? policy)
-      (let [blob (:blob event)
-            media-type (:blob/media-type blob)
-            self-storage-blob? (or (= "application/x-bitecho-e2ee-fressian" media-type)
-                                   (= "application/x-bitecho-capability" media-type)
-                                   (true? (:self-path-owner? event)))
-            max-bytes (long (or (get-in policy [:subnet/storage :max-chunk-bytes])
-                                default-self-owner-max-blob-bytes))
-            max-per-sender (long (or (get-in policy [:subnet/storage :max-unreferenced-blobs-per-sender])
-                                     default-self-owner-max-unreferenced-per-sender))
-            blob-len (if (and (map? blob) (:blob/bytes blob))
-                       (fressian/count-bytes (:blob/bytes blob))
-                       -1)
-            norm-sender (or (normalize-pubkey-hex sender) :self-storage)
-            now-ms (long (or (:now-ms event) 0))
-            cleaned-st (gc-expired-self-owner-blobs state policy now-ms)
-            unpinned-cur (long (or (get-in cleaned-st [:data :blobs :unpinned-bytes]) 0))
-            unpinned-max (long (or (get-in cleaned-st [:data :blobs :max-unpinned-bytes])
-                                   data/default-max-unpinned-bytes))
-            sender-unpinned-cnt (count (filter (fn [[cid rec]]
-                                                 (and (= (:sender rec) norm-sender)
-                                                      (not= cid (:blob/cid blob))
-                                                      (not (data/blob-pinned? (get-in cleaned-st [:data :blobs]) cid))))
-                                               (:self-owner-blobs cleaned-st)))]
-        (when self-storage-blob?
-          (cond
-            (not (data/verify-blob blob))
-            {:admitted? false :error :invalid-blob-cid}
+      :put-blob
+      (when (policy-has-self-path-owner? policy)
+        (let [blob (:blob event)
+              media-type (:blob/media-type blob)
+              self-storage-blob? (or (= "application/x-bitecho-e2ee-fressian" media-type)
+                                     (= "application/x-bitecho-capability" media-type)
+                                     (true? (:self-path-owner? event)))
+              max-bytes (long (or (get-in policy [:subnet/storage :max-chunk-bytes])
+                                  default-self-owner-max-blob-bytes))
+              max-per-sender (long (or (get-in policy [:subnet/storage :max-unreferenced-blobs-per-sender])
+                                       default-self-owner-max-unreferenced-per-sender))
+              blob-len (if (and (map? blob) (:blob/bytes blob))
+                         (fressian/count-bytes (:blob/bytes blob))
+                         -1)
+              norm-sender (or (normalize-pubkey-hex sender) :self-storage)
+              now-ms (long (or (:now-ms event) 0))
+              cleaned-st (gc-expired-self-owner-blobs state policy now-ms)
+              unpinned-cur (long (or (get-in cleaned-st [:data :blobs :unpinned-bytes]) 0))
+              unpinned-max (long (or (get-in cleaned-st [:data :blobs :max-unpinned-bytes])
+                                     data/default-max-unpinned-bytes))
+              sender-unpinned-cnt (count (filter (fn [[cid rec]]
+                                                   (and (principal-match? (:sender rec) norm-sender rot-reg)
+                                                        (not= cid (:blob/cid blob))
+                                                        (not (data/blob-pinned? (get-in cleaned-st [:data :blobs]) cid))))
+                                                 (:self-owner-blobs cleaned-st)))]
+          (when self-storage-blob?
+            (cond
+              (not (data/verify-blob blob))
+              {:admitted? false :error :invalid-blob-cid}
 
-            (> blob-len max-bytes)
-            {:admitted? false :error :payload-too-large}
+              (> blob-len max-bytes)
+              {:admitted? false :error :payload-too-large}
 
-            (>= sender-unpinned-cnt max-per-sender)
-            {:admitted? false :error :self-path-owner-blob-rate-limited}
+              (>= sender-unpinned-cnt max-per-sender)
+              {:admitted? false :error :self-path-owner-blob-rate-limited}
 
-            (> (+ unpinned-cur blob-len) unpinned-max)
-            {:admitted? false :error :chunk-store-quota-exceeded}
+              (> (+ unpinned-cur blob-len) unpinned-max)
+              {:admitted? false :error :chunk-store-quota-exceeded}
 
-            :else
-            {:admitted? true
-             :member norm-sender
-             :admission-via :self-path-owner-blob}))))
+              :else
+              {:admitted? true
+               :member norm-sender
+               :admission-via :self-path-owner-blob}))))
 
-    nil))
+      nil)))
 
 (defn- check-anchor-dac-admission
   "Lock 1 (#15): Admits a `:put-blob` or `:publish-pointer` event on an `:allowlist`
@@ -523,6 +530,7 @@
         acl-signers (path-acl-signers policy)
         gov (:gate/governance gate)
         cold-pk (normalize-hex (:cold-pubkey gov))
+        rot-reg (or (:rotation-registry state) (:rotation-registry event))
         sender (normalize-hex (or (:sender event)
                                   (get-in event [:pointer :pointer/authority])
                                   (:from event)))]
@@ -532,7 +540,7 @@
       {:admitted? true :member (or sender :system)}
 
       ;; Cold governance key is always admitted for policy administration
-      (and cold-pk sender (= sender cold-pk))
+      (principal-match? sender cold-pk rot-reg)
       {:admitted? true :member sender}
 
       (= mode :permissionless)
@@ -553,24 +561,24 @@
                                                      (keep normalize-hex (:signers v)))))
                                    (resolve-circle-signers-map state))
               norm-sender (normalize-pubkey-hex sender)]
-          (if (and sender (or (contains? anchors sender)
-                              (contains? acl-signers sender)
-                              (contains? circle-signers sender)
-                              (and norm-sender (contains? circle-signers norm-sender))))
+          (if (and sender (or (principal-in-set? sender anchors rot-reg)
+                              (principal-in-set? sender acl-signers rot-reg)
+                              (principal-in-set? sender circle-signers rot-reg)
+                              (and norm-sender (principal-in-set? norm-sender circle-signers rot-reg))))
             {:admitted? true :member sender}
             (or (check-self-path-owner-admission policy state event sender)
                 (check-anchor-dac-admission policy state event sender anchors)
                 {:admitted? false :error :not-in-allowlist})))
 
         :dac
-        (if (and sender (or (contains? anchors sender)
+        (if (and sender (or (principal-in-set? sender anchors rot-reg)
                             (verify-dac-credential (:dac event) sender anchors (:epoch event) (:revoked-dac-ids state))))
           {:admitted? true :member sender}
           {:admitted? false :error :invalid-or-missing-dac})
 
         :mtls-cert
         (let [cert-pub (normalize-hex (or (:mtls-client-pubkey event) sender))]
-          (if (and cert-pub (or (contains? anchors cert-pub)
+          (if (and cert-pub (or (principal-in-set? cert-pub anchors rot-reg)
                                 (verify-dac-credential (:dac event) cert-pub anchors (:epoch event) (:revoked-dac-ids state))))
             {:admitted? true :member cert-pub}
             {:admitted? false :error :mtls-admission-denied}))
@@ -638,6 +646,7 @@
          dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
          cur-ep (or (:epoch event) (:current-epoch event))
          revoked (:revoked-dac-ids instance)
+         rot-reg (or (:rotation-registry instance) (:rotation-registry event))
          circle-signers (resolve-circle-signers-map instance)]
      (cond-> {:subnet (:subnet/id policy)
               :path-acl (or (:subnet/path-acl policy) [])
@@ -649,6 +658,7 @@
               :min-leader-term (when le (:term le))
               :blobs (get-in instance [:data :blobs])
               :now-ms now-ms}
+       (map? rot-reg) (assoc :rotation-registry rot-reg)
        (seq circle-signers)
        (assoc :circle-signers circle-signers)
        (get-in policy [:subnet/gate :gate/acme-thumbprint])
@@ -859,8 +869,8 @@
                       :reason (if rate-limited? :self-path-owner-blob-rate-limited :subnet-gate-rejected)
                       :error err
                       :subnet sid}
-                st' (cond-> (update-in instance [:diagnostics :gate-rejected] (fnil inc 0))
-                      rate-limited? (update-in [:diagnostics :self-path-owner-blob-rate-limited] (fnil inc 0)))]
+                st' (cond-> (update-in instance [:diagnostics :gate-rejected] inc0)
+                      rate-limited? (update-in [:diagnostics :self-path-owner-blob-rate-limited] inc0))]
             {:state st'
              :applied? false
              :error err
@@ -891,7 +901,7 @@
                           :subnet sid
                           :required burn-floor
                           :provided provided-burn}]
-                {:state (update-in instance [:diagnostics diag-key] (fnil inc 0))
+                {:state (update-in instance [:diagnostics diag-key] inc0)
                  :applied? false
                  :error err
                  :effects [diag]})
@@ -902,10 +912,10 @@
                             instance)
                     inst1 (cond-> inst0
                             (and paid-op? (= :legacy-receipt-shimmed tel))
-                            (update-in [:diagnostics :legacy-receipt-shimmed] (fnil inc 0))
+                            (update-in [:diagnostics :legacy-receipt-shimmed] inc0)
 
                             (and paid-op? (= :physics-receipt-admitted tel))
-                            (update-in [:diagnostics :physics-receipt-admitted] (fnil inc 0))
+                            (update-in [:diagnostics :physics-receipt-admitted] inc0)
 
                             (and paid-op? (map? (:ledger pay-res)))
                             (assoc :rollup-ledger (:ledger pay-res))
@@ -985,15 +995,15 @@
                                    :else
                                    {:effect :diagnose :reason :missing-target-blob :subnet sid :target target-cid})]
                         {:state (cond-> (assoc-in inst1 [:data :blobs] (:store pre-blob-read))
-                                  is-anchor-path? (update-in [:diagnostics :anchor-rejected] (fnil inc 0))
-                                  is-witness-path? (update-in [:diagnostics :forbidden-witness-descriptor-publish] (fnil inc 0)))
+                                  is-anchor-path? (update-in [:diagnostics :anchor-rejected] inc0)
+                                  is-witness-path? (update-in [:diagnostics :forbidden-witness-descriptor-publish] inc0))
                          :applied? false
                          :error (if is-witness-path? :forbidden-witness-descriptor-publish :missing-target-blob)
                          :effects (conj (vec (:effects pre-blob-read)) diag)})
 
                       (and is-witness-path? (not (:ok? witness-v)))
                       (let [werr (or (:error witness-v) :forbidden-witness-descriptor-publish)]
-                        {:state (update-in inst1 [:diagnostics werr] (fnil inc 0))
+                        {:state (update-in inst1 [:diagnostics werr] inc0)
                          :applied? false
                          :error werr
                          :effects (vec (:effects witness-v))})
@@ -1017,7 +1027,7 @@
                                          (verify-subnet-anchor ptr (:blob pre-blob-read) ctx prev-entry)))]
                         (if (and is-anchor-path? (not (:ok? anchor-v)))
                           (let [diag {:effect :diagnose :reason :anchor-rejected :error (:error anchor-v) :subnet sid :pointer ptr}]
-                            {:state (update-in inst1 [:diagnostics :anchor-rejected] (fnil inc 0))
+                            {:state (update-in inst1 [:diagnostics :anchor-rejected] inc0)
                              :applied? false
                              :error (:error anchor-v)
                              :effects [diag]})
@@ -1083,7 +1093,7 @@
                                   ;; "subnet/policy" cannot be tombstoned and must have its target Blob present & valid BEFORE recording Pointer!
                                   (if (nil? (:pointer/target valid-ptr))
                                     (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
-                                      {:state (update-in inst1 [:diagnostics :policy-rejected] (fnil inc 0))
+                                      {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
                                        :applied? false
                                        :error :invalid-policy-update
                                        :effects [diag]})
@@ -1092,7 +1102,7 @@
                                                                    :policy-cid (:policy-cid inst1)}
                                                                   valid-ptr)]
                                       (if (seq floor-effs)
-                                        {:state (update-in inst1 [:diagnostics :policy-rejected] (fnil inc 0))
+                                        {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
                                          :applied? false
                                          :error (:last-error new-floor)
                                          :effects floor-effs}
@@ -1113,7 +1123,7 @@
                                                   v-pol (validate-subnet-policy merged-pol)]
                                               (if-not (and (:ok? v-pol) (= sid (:subnet/id merged-pol)))
                                                 (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
-                                                  {:state (update-in inst1 [:diagnostics :policy-rejected] (fnil inc 0))
+                                                  {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
                                                    :applied? false
                                                    :error :invalid-policy-update
                                                    :effects [diag]})

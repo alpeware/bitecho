@@ -13,8 +13,11 @@
    - `G2-SIM-1` & `G2-SIM-2`: Accelerated epoch/TTL/unpin/Tier-A-B saturation + cross-shell
      alias & mixed-subnet matrix."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.data :as core-data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -23,6 +26,7 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
@@ -726,3 +730,183 @@
         (is (= :register-home-set (get-in m1 [:last-downgrade-diag :event-type])))
         (is (= 1 (get-in m1 [:last-downgrade-diag :count])))
         (is (string? (get-in m1 [:last-downgrade-diag :peer-hash])))))))
+
+;; =============================================================================
+;; Wave 45c (Finding D — Strict TDD RED-first):
+;; Correlate rotated ML-DSA-65 `echp1...` `:v 2` Storage-RPC senders & readers
+;; against allowlisted / `:self-path-owner` Ed25519 SPKI entries via
+;; `:rotation-registry` + `principal/principal-equal?` across `core/subnet`,
+;; `core/data`, `core/protocol/relay`, `core/infra`, `rpc/server_ctx`, and
+;; `shell/server_shared` (including standalone infra relays where `:validator-node`
+;; is nil!).
+;; =============================================================================
+
+(defspec ^{:doc "Wave 45c Finding D: rotated ML-DSA-65 echp1... senders & readers correlate via :rotation-registry across subnet gate, reduce-subnet, and read ACLs while rogue echp1... fails closed."}
+  prop-finding-d-v2-rotated-principal-subnet-gate-and-acl 20
+  (prop/for-all [seed-id (gen/such-that #(>= (count %) 4) gen/string-alphanumeric 50)
+                 rogue-id (gen/such-that #(>= (count %) 4) gen/string-alphanumeric 50)
+                 payload-str (gen/such-that #(>= (count %) 2) gen/string-alphanumeric 50)]
+                (let [{:keys [ed-kp ed-spki v1-pid rot-reg]} (make-rotated-identity (str "w45c-" seed-id))
+                      rot-pid v1-pid
+                      rogue-pid (:v1-pid (make-rotated-identity (str "w45c-rogue-" seed-id "-" rogue-id)))
+                      policy (-> (core-infra/default-infra-policy {:subnet-id "bitecho.org/dev" :trust-anchors #{ed-spki}})
+                                 (dissoc :subnet/genesis-policy-cid)
+                                 (assoc :subnet/path-acl [{:pattern "reports/*"
+                                                           :principal {:type :allowlist :signers #{ed-spki}}}
+                                                          {:pattern "storage/<pubkey>/*"
+                                                           :principal {:type :self-path-owner}}]))
+                      init-res (subnet/init-subnet-instance policy)
+                      inst (:instance init-res)
+                      bs (fressian/utf8->bytes payload-str)
+                      cid (basalt/bytes->hex (crypto/sha256 bs))
+                      blob {:blob/cid cid :blob/bytes bs :blob/media-type "application/edn"}
+                      ptr (core-data/sign-pointer
+                           (:private ed-kp)
+                           {:pointer/subnet "bitecho.org/dev"
+                            :pointer/path (str "reports/" seed-id ".edn")
+                            :pointer/seq 1
+                            :pointer/target cid
+                            :pointer/authority ed-spki
+                            :pointer/timestamp 1798225000000})
+          ;; 1. Gate admission admits rotated echp1... sender when rot-reg is threaded, rejects rogue echp1...
+                      adm-ok (subnet/check-gate-admission
+                              policy inst {:type :put-blob :blob blob :sender rot-pid :rotation-registry rot-reg})
+                      adm-rogue (subnet/check-gate-admission
+                                 policy inst {:type :put-blob :blob blob :sender rogue-pid :rotation-registry rot-reg})
+          ;; 2. Full subnet/reduce-subnet :put-blob + :publish-pointer with rotated echp1... sender
+                      r-blob (subnet/reduce-subnet inst {:type :put-blob :blob blob :sender rot-pid :rotation-registry rot-reg :now-ms 1798225000000})
+                      r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender rot-pid :rotation-registry rot-reg :now-ms 1798225000000})
+          ;; 3. Read ACL admits rotated echp1... reader on private allowlist subnet, rejects rogue echp1...
+                      read-ok (core-infra/evaluate-artifact-read-acl
+                               {:subnet-id "bitecho.org/dev"
+                                :artifact-path (str "reports/" seed-id ".edn")
+                                :cid cid
+                                :subnet-policies {"bitecho.org/dev" {:read-policy :allowlist :allowlist #{ed-spki}}}
+                                :reader-pubkey rot-pid
+                                :read-auth-ok? true
+                                :rotation-registry rot-reg
+                                :current-epoch 362850
+                                :enforce-read-acl? true})
+                      read-rogue (core-infra/evaluate-artifact-read-acl
+                                  {:subnet-id "bitecho.org/dev"
+                                   :artifact-path (str "reports/" seed-id ".edn")
+                                   :cid cid
+                                   :subnet-policies {"bitecho.org/dev" {:read-policy :allowlist :allowlist #{ed-spki}}}
+                                   :reader-pubkey rogue-pid
+                                   :read-auth-ok? true
+                                   :rotation-registry rot-reg
+                                   :current-epoch 362850
+                                   :enforce-read-acl? true})]
+                  (and (:admitted? adm-ok)
+                       (not (:admitted? adm-rogue))
+                       (= :not-in-allowlist (:error adm-rogue))
+                       (:applied? r-blob)
+                       (:applied? r-ptr)
+                       (:admitted? read-ok)
+                       (not (:admitted? read-rogue))))))
+
+(deftest wave45c-finding-d-v2-storage-rpc-self-owner-and-relay-rot-reg-test
+  (let [{:keys [ed-kp ed-spki ed-raw v1-pid rot-reg]} (make-rotated-identity "w45c-vector")
+        rot-pid v1-pid
+        other-spki (:ed-spki (make-rotated-identity "w45c-other"))
+        rogue-pid (:v1-pid (make-rotated-identity "w45c-rogue"))
+        ;; Policy where ONLY other-spki is allowlisted; ed-spki must enter via :self-path-owner
+        self-policy (-> (core-infra/default-infra-policy {:subnet-id "bitecho.org/infra" :trust-anchors #{other-spki}})
+                        (dissoc :subnet/genesis-policy-cid)
+                        (assoc :subnet/path-acl [{:pattern "reports/*"
+                                                  :principal {:type :allowlist :signers #{other-spki}}}
+                                                 {:pattern "storage/<pubkey>/*"
+                                                  :principal {:type :self-path-owner}}]))
+        dev-policy (-> (core-infra/default-infra-policy {:subnet-id "bitecho.org/dev" :trust-anchors #{ed-spki}})
+                       (dissoc :subnet/genesis-policy-cid)
+                       (assoc :subnet/path-acl [{:pattern "reports/*"
+                                                 :principal {:type :allowlist :signers #{ed-spki}}}]))]
+    (testing "Finding D1: :self-path-owner write & read admit rotated echp1... owner and reject cross-owner"
+      (let [inst (:instance (subnet/init-subnet-instance self-policy))
+            bs (fressian/utf8->bytes "encrypted-backup-payload")
+            cid (basalt/bytes->hex (crypto/sha256 bs))
+            blob {:blob/cid cid :blob/bytes bs :blob/media-type "application/x-bitecho-e2ee-fressian"}
+            self-path (str "storage/" ed-raw "/backup.enc")
+            ptr (core-data/sign-pointer
+                 (:private ed-kp)
+                 {:pointer/subnet "bitecho.org/infra"
+                  :pointer/path self-path
+                  :pointer/seq 1
+                  :pointer/target cid
+                  :pointer/authority ed-spki
+                  :pointer/timestamp 1798225000000})
+            r-blob (subnet/reduce-subnet inst {:type :put-blob :blob blob :sender rot-pid :rotation-registry rot-reg :now-ms 1798225000000})
+            r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender rot-pid :rotation-registry rot-reg :now-ms 1798225000000})
+            r-cross (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender rogue-pid :rotation-registry rot-reg :now-ms 1798225000000})
+            read-self (core-infra/evaluate-blob-read-acl
+                       {:cid cid
+                        :matching-ptrs [{:subnet "bitecho.org/infra" :path self-path}]
+                        :default-subnet "bitecho.org/infra"
+                        :subnet-policies {"bitecho.org/infra" {:read-policy :allowlist :allowlist #{other-spki}}}
+                        :reader-pubkey rot-pid
+                        :read-auth-ok? true
+                        :rotation-registry rot-reg
+                        :current-epoch 362850
+                        :enforce-read-acl? true})
+            read-cross (core-infra/evaluate-blob-read-acl
+                        {:cid cid
+                         :matching-ptrs [{:subnet "bitecho.org/infra" :path self-path}]
+                         :default-subnet "bitecho.org/infra"
+                         :subnet-policies {"bitecho.org/infra" {:read-policy :allowlist :allowlist #{other-spki}}}
+                         :reader-pubkey rogue-pid
+                         :read-auth-ok? true
+                         :rotation-registry rot-reg
+                         :current-epoch 362850
+                         :enforce-read-acl? true})]
+        (is (:applied? r-blob) "Rotated echp1... owner MUST be admitted for :self-path-owner :put-blob")
+        (is (:applied? r-ptr) "Rotated echp1... owner MUST be admitted for :self-path-owner :publish-pointer")
+        (is (not (:applied? r-cross)) "Unrelated echp1... MUST be rejected on cross-owner :self-path-owner pointer")
+        (is (:admitted? read-self) "Rotated echp1... owner MUST be admitted for :self-path-owner blob read")
+        (is (not (:admitted? read-cross)) "Unrelated echp1... MUST be rejected for :self-path-owner blob read")))
+
+    (testing "Finding D2: server_ctx :blob-put + :pointer-put with :v 2 echp1... sender succeeds end-to-end"
+      (let [sub-atom (atom (:instance (subnet/init-subnet-instance dev-policy)))
+            meter-atom (atom {})
+            handlers (:handlers
+                      (server-ctx/build-server-rpc-ctx
+                       {:runtime-name "test-ns1"
+                        :config {:subnet-id "bitecho.org/dev"}
+                        :subnet-read-fn #(deref sub-atom)
+                        :rotation-registry-fn (constantly rot-reg)
+                        :current-epoch-fn (constantly 362850)
+                        :now-ms-fn (constantly 1798225000000)
+                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+                        :meter-read-fn #(deref meter-atom)
+                        :submit-event-fn (fn [ev]
+                                           (let [ev' (if (= :publish-blob (:type ev)) (assoc ev :type :put-blob) ev)
+                                                 r (subnet/reduce-subnet @sub-atom ev')]
+                                             (when (:applied? r) (reset! sub-atom (:state r)))
+                                             r))}))
+            bs (fressian/utf8->bytes "{:soak :green}")
+            cid (basalt/bytes->hex (crypto/sha256 bs))
+            ptr (core-data/sign-pointer
+                 (:private ed-kp)
+                 {:pointer/subnet "bitecho.org/dev"
+                  :pointer/path "reports/wave45b-soak-suite-v1-14.edn"
+                  :pointer/seq 1
+                  :pointer/target cid
+                  :pointer/authority ed-spki
+                  :pointer/timestamp 1798225000000})
+            b-res ((:blob-put handlers) {:bytes bs :media-type "application/edn" :subnet "bitecho.org/dev"} {:sender rot-pid})
+            p-res ((:pointer-put handlers) {:pointer ptr :subnet-id "bitecho.org/dev" :path "reports/wave45b-soak-suite-v1-14.edn"} {:sender rot-pid})]
+        (is (:ok? b-res) (str "server_ctx :blob-put with rotated echp1... MUST succeed: " b-res))
+        (is (:ok? p-res) (str "server_ctx :pointer-put with rotated echp1... MUST succeed: " p-res))))
+
+    (testing "Finding D3: server_shared/resolve-rotation-registry & verified state precedence over event :rotation-registry"
+      (is (= rot-reg (server-shared/resolve-rotation-registry nil {:rotation-registry rot-reg} nil nil)))
+      (is (= rot-reg (server-shared/resolve-rotation-registry nil nil nil {:rotation-registry rot-reg})))
+      (is (nil? (server-shared/resolve-rotation-registry nil {} {} {})))
+      (let [inst-with-reg (assoc (:instance (subnet/init-subnet-instance dev-policy)) :rotation-registry rot-reg)
+            forged-reg (assoc (principal/init-rotation-registry)
+                              :prev->new {ed-spki {:v1-id rogue-pid :epoch 10}}
+                              :new->prev {rogue-pid ed-spki})
+            adm-forged (subnet/check-gate-admission
+                        dev-policy inst-with-reg
+                        {:type :put-blob :sender rogue-pid :rotation-registry forged-reg})]
+        (is (not (:admitted? adm-forged))
+            "Forged event :rotation-registry MUST NOT override verified server (:rotation-registry state)")))))

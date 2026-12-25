@@ -63,6 +63,16 @@
            [javax.crypto.spec SecretKeySpec]
            [javax.net.ssl KeyManager SSLContext SSLEngine SSLPeerUnverifiedException TrustManager X509ExtendedKeyManager X509TrustManager]))
 
+(def ^:private inc0 (fnil inc 0))
+
+(defn- resolve-http-rot-reg
+  [rt relay-atom inst cfg]
+  (server-shared/resolve-rotation-registry
+   (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
+   (when-let [ra (or relay-atom (:relay-atom rt))] @ra)
+   (or inst (when-let [sa (:subnet-atom rt)] @sa))
+   cfg))
+
 ;; =============================================================================
 ;; 1. X.509 Certificate Generation, PEM Codec, & Dynamic mTLS SSLContext
 ;; =============================================================================
@@ -1148,10 +1158,7 @@
                    :relay)
       :trusted-socket-addr-default (:trusted-socket-addr config)
       :subnet-read-fn subnet-st-fn
-      :rotation-registry-fn (fn []
-                              (when-let [vn (:validator-node subnet-runtime)]
-                                (when-let [sa (:state-atom vn)]
-                                  (:rotation-registry @sa))))
+      :rotation-registry-fn #(resolve-http-rot-reg subnet-runtime relay-atom nil config)
       :current-epoch-fn cur-ep-fn
       :now-ms-fn #(System/currentTimeMillis)
       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
@@ -1275,10 +1282,10 @@
               resp (.send client hreq (java.net.http.HttpResponse$BodyHandlers/discarding))]
           (when (>= (.statusCode resp) 400)
             (when relay-atom
-              (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0)))))
+              (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] inc0))))
         (catch Exception _
           (when relay-atom
-            (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0))))))))
+            (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] inc0)))))))
 
 (defn- send-http-json!
   ([exchange status body]
@@ -1330,7 +1337,7 @@
   [^HttpExchange exchange req relay-atom config endpoint body-bytes f]
   (let [rep-auth (verify-jvm-relay-replication-auth req config endpoint (or body-bytes (byte-array 0)))]
     (if-not (:ok? rep-auth)
-      (do (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
+      (do (swap! relay-atom update-in [:diagnostics :unauthorized-replication] inc0)
           (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
       (f rep-auth))))
 
@@ -1379,9 +1386,7 @@
                  (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
                    (send-http-json! exchange status body)))
                (let [now-ms (System/currentTimeMillis)
-                     rot-reg (when-let [vn (:validator-node subnet-runtime)]
-                               (when-let [sa (:state-atom vn)]
-                                 (:rotation-registry @sa)))
+                     rot-reg (resolve-http-rot-reg subnet-runtime relay-atom nil config)
                      r (swap-state-result! relay-atom
                                            #(relay/reduce-relay
                                              % (cond-> {:type :relay-submit :envelope env :now-ms now-ms}
@@ -1403,7 +1408,7 @@
                                  :upstream-http (when-let [^bytes wb (:wire-bytes plan)]
                                                   (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
                                  (when-let [diag (:diagnose plan)]
-                                   (swap! relay-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))))))))
+                                   (swap! relay-atom update-in [:diagnostics (:reason diag)] inc0))))))))
                      (when-let [agent-forwarder (:on-agent-forward config)]
                        (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
                          (try (agent-forwarder eff) (catch Exception _ nil))))
@@ -1737,7 +1742,7 @@
                             :now-ms now-ms :submit-event! #(infra/submit-event! target-rt %)})]
                   (when (= 403 (:status res))
                     (when-let [da (:diagnostics-atom target-rt)]
-                      (swap! da update :http-directory-rejected (fnil inc 0))))
+                      (swap! da update :http-directory-rejected inc0)))
                   (send-http-json! exchange (:status res) (:body res))))))))
 
       (or (= method :GET) (= method :HEAD))
@@ -1766,7 +1771,7 @@
   [exchange target-rt kind gate]
   (let [{:keys [status headers body diagnose]} (server-shared/build-artifact-gate-rejection kind gate)]
     (when (and (:diagnostics-atom target-rt) diagnose)
-      (swap! (:diagnostics-atom target-rt) update (:reason diagnose) (fnil inc 0)))
+      (swap! (:diagnostics-atom target-rt) update (:reason diagnose) inc0))
     (send-http-json! exchange status headers body)))
 
 (defn handle-artifact-endpoint
@@ -1848,22 +1853,22 @@
                                              :quota-res quota-res :auth-res auth-res})]
                               (when-let [pd (:admitted-pressure-diag gate-res)]
                                 (when-let [da (:diagnostics-atom target-rt)]
-                                  (swap! da update (:reason pd) (fnil inc 0))))
+                                  (swap! da update (:reason pd) inc0)))
                               (if-not (:ok? gate-res)
                                 (case (:kind gate-res)
                                   (:enforcement :pressure) (send-http-artifact-gate-rejected! exchange target-rt (:kind gate-res) (:gate gate-res))
                                   (do
                                     (when (and (= :auth (:kind gate-res)) (:diagnostics-atom target-rt))
-                                      (swap! (:diagnostics-atom target-rt) update :http-blob-auth-failed (fnil inc 0)))
+                                      (swap! (:diagnostics-atom target-rt) update :http-blob-auth-failed inc0))
                                     (send-http-json! exchange (:status gate-res) (:headers gate-res) (:body gate-res))))
                                 (let [_ (when (and (:legacy-wallclock? gate-res) (:diagnostics-atom target-rt))
-                                          (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-blob-auth (fnil inc 0)))
+                                          (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-blob-auth inc0))
                                       sub-res (infra/submit-event! target-rt
                                                                    {:type :put-blob :blob blob :sender (:sender gate-res) :now-ms now-ms})]
                                   (if-not (:applied? sub-res)
                                     (let [err-kw (or (:error sub-res) :put-blob-rejected)]
                                       (when-let [da (:diagnostics-atom target-rt)]
-                                        (swap! da update :http-blob-rejected (fnil inc 0)))
+                                        (swap! da update :http-blob-rejected inc0))
                                       (send-http-json! exchange (server-shared/classify-blob-put-error-status err-kw)
                                                        {"ok" false "error" (name err-kw)}))
                                     (send-http-json! exchange 200 {"ok" true "cid" (:blob/cid blob) "size_bytes" blob-len}))))))))))))))
@@ -1887,14 +1892,16 @@
                               :nonce-atom (:diagnostics-atom target-rt)
                               :on-diagnose-fn (when-let [da (:diagnostics-atom target-rt)]
                                                 #(when (= :legacy-wallclock-read-auth (:reason %))
-                                                   (swap! da update :legacy-wallclock-read-auth (fnil inc 0))))
-                              :record-nonce-diag-fn #(update %1 (get-in %2 [:diagnose :reason] :http-read-nonce-replayed) (fnil inc 0))})
+                                                   (swap! da update :legacy-wallclock-read-auth inc0)))
+                              :record-nonce-diag-fn #(update %1 (get-in %2 [:diagnose :reason] :http-read-nonce-replayed) inc0)})
+                  rot-reg (resolve-http-rot-reg target-rt nil inst config)
                   kb-read-acl (when (:ok? read-auth)
                                 (core-infra/evaluate-blob-read-acl
                                  {:cid req-cid :matching-ptrs matching-ptrs :requested-subnet q-subnet
                                   :default-subnet (:subnet-id inst)
                                   :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
                                   :reader-pubkey (:reader read-auth) :read-auth-ok? true
+                                  :rotation-registry rot-reg
                                   :current-epoch 0 :enforce-read-acl? true}))
                   admitted-kb-sub (when (and (:admitted? kb-read-acl) (= :allowlist (:policy kb-read-acl)))
                                     (:subnet kb-read-acl))
@@ -1907,6 +1914,7 @@
                                  :requested-subnet q-subnet :default-subnet (:subnet-id inst)
                                  :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
                                  :reader-pubkey (:reader read-auth) :read-auth-ok? (boolean (:ok? read-auth))
+                                 :rotation-registry rot-reg
                                  :public-blob-cids pub-blob-cids :current-epoch srv-ep :enforce-read-acl? true})
                   {:keys [enf-gate public-read-tier?]}
                   (server-shared/evaluate-blob-get-enforcement
@@ -1922,7 +1930,7 @@
                                :method :GET :replicated? replicated? :public-read-tier? public-read-tier?})]
                   (when (and (:admitted? p-gate) (:diagnose p-gate))
                     (when-let [da (:diagnostics-atom target-rt)]
-                      (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0))))
+                      (swap! da update (get-in p-gate [:diagnose :reason]) inc0)))
                   (if-not (:admitted? p-gate)
                     (send-http-artifact-gate-rejected! exchange target-rt :pressure p-gate)
                     (let [res (infra/resolve-cid-blob! target-rt req-cid)]
@@ -2523,7 +2531,7 @@
                                                              (async/put! net-in (assoc inner-ev :sender sender-pk)))))
 
                                                        :else
-                                                       (swap! relay-atom update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0))))
+                                                       (swap! relay-atom update-in [:diagnostics :relay-forward-unrecognized-envelope] inc0)))
                                                  payload-to-send (if (and edge-pk edge-priv gossip-msg)
                                                                    (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
                                                                          env2-opts (server-shared/build-server-env2-wrap-opts

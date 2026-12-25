@@ -1980,6 +1980,17 @@
              (assoc (or opts {}) :pin-persist? (true? (:pin-persist? opts))))]
     (assoc base :env2-state (:env2-state hyd) :shadow-pins-dirty? false)))
 
+(defn resolve-rotation-registry
+  "Pure Wave 45c (Finding D) single-authority `:rotation-registry` resolver across
+   validator state, relay state, subnet state, and static config (including standalone
+   infra relays where `:validator-node` is nil)."
+  [live-st relay-st subnet-st cfg]
+  (let [non-empty-map (fn [m] (when (and (map? m) (seq m)) m))]
+    (or (non-empty-map (:rotation-registry live-st))
+        (non-empty-map (:rotation-registry relay-st))
+        (non-empty-map (:rotation-registry subnet-st))
+        (non-empty-map (:rotation-registry cfg)))))
+
 (defn resolve-server-shadow-pin-policy
   "Pure Wave 39/45 policy resolver for full-node shadow pin persistence (`full_node_main.cljs` & `shell/http.clj`).
    Correlates rotated ML-DSA-65 principals via `:alias-registry` sourced from the first non-empty
@@ -1990,9 +2001,7 @@
           relay-st (:relay-state policy-ctx)
           pol (core-infra/resolve-full-node-effective-env2-policy policy-ctx live-st cfg)
           non-empty-map (fn [m] (when (and (map? m) (seq m)) m))
-          alias-reg (or (non-empty-map (:rotation-registry live-st))
-                        (non-empty-map (:rotation-registry relay-st))
-                        (non-empty-map (:rotation-registry cfg))
+          alias-reg (or (resolve-rotation-registry live-st relay-st nil cfg)
                         (non-empty-map (:rotation-registry policy-ctx)))
           sub-pols (or (non-empty-map (:subnet-policies live-st))
                        (non-empty-map (:subnet-policies relay-st))

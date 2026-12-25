@@ -4101,12 +4101,13 @@
                              state-atom
                              (cond-> {:cid norm-cid :subnet sub-id}
                                max-b (assoc :max-bytes max-b))
-                             {:pubkey-hex rpc-pk
-                              :privkey-bytes rpc-sk
-                              :relay-url base
-                              :relay-only? true
-                              :wire-available? false
-                              :state-snapshot (select-keys @state-atom ln-shared/env2-snapshot-keys)}
+                             (merge {:pubkey-hex rpc-pk
+                                     :privkey-bytes rpc-sk
+                                     :relay-url base
+                                     :relay-only? true
+                                     :wire-available? false
+                                     :state-snapshot (select-keys @state-atom ln-shared/env2-snapshot-keys)}
+                                    (ln-shared/build-outbound-env2-opts @state-atom identity nil {:relay-url base}))
                              {:send-http-rpc! node-http-rpc-sender!}
                              (fn [rpc-res]
                                (cond

@@ -1468,12 +1468,25 @@
         (doseq [peer peers]
           (post-to-peer! peer endpoint hdrs body-buf (:shell-atom rt) :peer-relay-replicate-failed))))))
 
+(defn- live-rotation-registry
+  "Resolves the active `:rotation-registry` across validator, relay, subnet, and static config."
+  [rt]
+  (server-shared/resolve-rotation-registry
+   (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
+   (when-let [ra (:relay-atom rt)] @ra)
+   (when-let [sa (:subnet-atom rt)] @sa)
+   (:config rt)))
+
 (defn- submit-subnet-event!
   [rt event]
-  (let [res (state-root/swap-transition!
+  (let [rot-reg (live-rotation-registry rt)
+        eff-ev (if (map? rot-reg)
+                 (assoc event :rotation-registry rot-reg)
+                 (dissoc event :rotation-registry))
+        res (state-root/swap-transition!
              (:subnet-atom rt)
              (fn [inst]
-               (let [r (subnet/reduce-subnet inst event)]
+               (let [r (subnet/reduce-subnet inst eff-ev)]
                  [(:state r) r])))
         skip-disk? (boolean (:skip-disk-write? event))
         written-cids (volatile! #{})]
@@ -2432,6 +2445,7 @@
                    :read-auth-ok? (:ok? read-auth)
                    :read-auth-error (:error read-auth)
                    :public-blob-cids public-blob-cids
+                   :rotation-registry (live-rotation-registry rt)
                    :current-epoch (current-finalized-epoch rt)
                    :enforce-read-acl? (get-in rt [:config :enforce-read-acl?] true)})]
     (when (and (:shell-atom rt) (:diagnose read-acl))
@@ -2550,7 +2564,10 @@
                                (let [_ (when (and (:shell-atom rt) (:legacy-wallclock? gate-res) (:auth-diagnose gate-res))
                                          (apply-shell-event! (:shell-atom rt) (:auth-diagnose gate-res)))
                                      sender (:sender gate-res)
-                                     adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob :blob blob :sender sender})]
+                                     adm (subnet/check-gate-admission
+                                          (:policy inst) inst
+                                          (cond-> {:type :put-blob :blob blob :sender sender}
+                                            (live-rotation-registry rt) (assoc :rotation-registry (live-rotation-registry rt))))]
                                  (if-not (:admitted? adm)
                                    (let [err-kw (err-or adm :not-in-allowlist)]
                                      (release-peer-slot!)
@@ -2603,6 +2620,7 @@
                              :subnet-policies (when (:relay-atom rt) (:subnet-policies @(:relay-atom rt)))
                              :reader-pubkey (:reader read-auth) :read-auth-ok? (:ok? read-auth)
                              :read-auth-error (:error read-auth) :public-blob-cids pub-blob-cids
+                             :rotation-registry (live-rotation-registry rt)
                              :current-epoch (current-finalized-epoch rt)
                              :enforce-read-acl? (get-in rt [:config :enforce-read-acl?] true)})]
               (when (and (:shell-atom rt) (:diagnose read-acl))
@@ -2990,9 +3008,7 @@
                   (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
                     (send-json! res status body)))
                 (let [now-ms (.now js/Date)
-                      rot-reg (when-let [vn (:validator-node rt)]
-                                (when-let [sa (:state-atom vn)]
-                                  (:rotation-registry @sa)))
+                      rot-reg (live-rotation-registry rt)
                       r (reduce-relay-atom! relay-atom (cond-> {:type :relay-submit :envelope env
                                                                 :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
                                                          (map? rot-reg) (assoc :rotation-registry rot-reg)))]
@@ -3282,10 +3298,7 @@
                    :relay)
       :trusted-socket-addr-default (:trusted-socket-addr base-cfg)
       :subnet-read-fn subnet-st-fn
-      :rotation-registry-fn (fn []
-                              (when-let [vn (:validator-node rt)]
-                                (when-let [sa (:state-atom vn)]
-                                  (:rotation-registry @sa))))
+      :rotation-registry-fn #(live-rotation-registry rt)
       :current-epoch-fn #(current-finalized-epoch rt)
       :now-ms-fn #(.now js/Date)
       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)

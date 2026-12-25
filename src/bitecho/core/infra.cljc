@@ -15,6 +15,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -22,6 +23,10 @@
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
                    [java.nio.charset StandardCharsets])))
+
+(def ^:private inc0 (fnil inc 0))
+(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
+(defn- norm-lower-str [x] (when (and (some? x) (not (str/blank? (str x)))) (str/lower-case (str/trim (str x)))))
 
 ;; =============================================================================
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
@@ -46,10 +51,10 @@
   [state diag]
   (let [reason (or (:reason diag) (:error diag) :unknown)]
     (-> state
-        (update-in [:diagnostics-counts reason] (fnil inc 0))
+        (update-in [:diagnostics-counts reason] inc0)
         (update :diagnostics (fn [ds]
                                (if (map? ds)
-                                 (update-in ds [reason :count] (fnil inc 0))
+                                 (update-in ds [reason :count] inc0)
                                  (vec (take-last 64 (conj (vec ds) diag)))))))))
 
 (defn transition-shell
@@ -69,7 +74,7 @@
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
             st' (-> st
-                    (update :ignored-stale (fnil inc 0))
+                    (update :ignored-stale inc0)
                     (record-shell-diagnostic diag))]
         [st' [diag]])
 
@@ -126,7 +131,7 @@
                           :generation cur-gen}
                    (:detail event) (assoc :detail (:detail event)))
             st' (-> st
-                    (update :dropped (fnil inc 0))
+                    (update :dropped inc0)
                     (record-shell-diagnostic diag))]
         [st' [diag]])
 
@@ -226,9 +231,9 @@
   (let [sid (or subnet-id "bitecho.org/infra")
         hosted (into #{(str sid)} (map str (or hosted-subnets default-hosted-subnets)))
         anchors (set (map #(str/lower-case (str/trim (str %))) trust-anchors))
-        cold-pk (when (and (string? cold-pubkey) (not (str/blank? cold-pubkey)))
+        cold-pk (when (non-blank-str? cold-pubkey)
                   (str/lower-case (str/trim cold-pubkey)))
-        dom-pk (when (and (string? domain-pubkey) (not (str/blank? domain-pubkey)))
+        dom-pk (when (non-blank-str? domain-pubkey)
                  (str/lower-case (str/trim domain-pubkey)))
         k-cold (str/lower-case (str/trim k-cold-root-pubkey))
         k-nexus (str/lower-case (str/trim k-nexus-builder-pubkey))
@@ -254,7 +259,7 @@
                       :gate/admission :allowlist
                       :gate/trust-anchors anchors
                       :gate/governance gov}
-               (and (string? acme-thumbprint) (not (str/blank? acme-thumbprint)))
+               (non-blank-str? acme-thumbprint)
                (assoc :gate/acme-thumbprint (str/trim acme-thumbprint)))
         dns-record-principal (if dom-pk
                                {:type :pubkey :pubkey dom-pk}
@@ -333,9 +338,9 @@
   "Pure lookup of a hosted pointer at `[subnet path]` in a subnet runtime instance `inst`.
    Normalizes leading `/` on `path`. Enforces strict subnet isolation when `subnet` is provided."
   [inst subnet path]
-  (when (and (map? inst) (string? path) (not (str/blank? path)))
+  (when (and (map? inst) (non-blank-str? path))
     (let [norm-path (str/replace (str/trim path) #"^/+" "")
-          eff-sub (if (and (string? subnet) (not (str/blank? subnet)))
+          eff-sub (if (non-blank-str? subnet)
                     (str/trim subnet)
                     (str (or (:subnet-id inst) (get-in inst [:policy :subnet/id]) "bitecho.org/infra")))
           k [eff-sub norm-path]]
@@ -356,7 +361,7 @@
    (let [norm-ptr (normalize-artifact-pointer raw-ptr)
          norm-path (when (string? expected-path)
                      (str/replace (str/trim expected-path) #"^/+" ""))
-         norm-sub (when (and (string? expected-subnet) (not (str/blank? expected-subnet)))
+         norm-sub (when (non-blank-str? expected-subnet)
                     (str/trim expected-subnet))]
      (cond
        (nil? norm-ptr)
@@ -531,7 +536,7 @@
 (defn- parse-accept-encoding
   "Parses an `Accept-Encoding` header into `{coding-str q-double}` (fail-closed on malformed tokens)."
   [accept-encoding]
-  (when (and (string? accept-encoding) (not (str/blank? accept-encoding)))
+  (when (non-blank-str? accept-encoding)
     (reduce
      (fn [acc part]
        (let [trimmed (str/trim part)]
@@ -1011,8 +1016,7 @@
                              (:target p) (get p "target")
                              (:cid p) (get p "cid"))
                          nil)
-            target (when (and (some? raw-target) (not (str/blank? (str raw-target))))
-                     (str/lower-case (str/trim (str raw-target))))
+            target (norm-lower-str raw-target)
             sig (or (:pointer/sig p) (get p "pointer/sig") (:sig p) (get p "sig")
                     (:pointer/signature p) (get p "signature"))
             proof (normalize-artifact-proof
@@ -1023,14 +1027,10 @@
                                                                 (name mode-raw)
                                                                 (str mode-raw)))))]
                      m))
-            prev-cid-raw (or (:pointer/prev-cid p) (get p "pointer/prev-cid")
-                             (:prev-cid p) (get p "prev-cid"))
-            prev-cid (when (and (some? prev-cid-raw) (not (str/blank? (str prev-cid-raw))))
-                       (str/lower-case (str/trim (str prev-cid-raw))))
-            anchor-cid-raw (or (:pointer/anchor-cid p) (get p "pointer/anchor-cid")
-                               (:anchor-cid p) (get p "anchor-cid"))
-            anchor-cid (when (and (some? anchor-cid-raw) (not (str/blank? (str anchor-cid-raw))))
-                         (str/lower-case (str/trim (str anchor-cid-raw))))
+            prev-cid (norm-lower-str (or (:pointer/prev-cid p) (get p "pointer/prev-cid")
+                                         (:prev-cid p) (get p "prev-cid")))
+            anchor-cid (norm-lower-str (or (:pointer/anchor-cid p) (get p "pointer/anchor-cid")
+                                           (:anchor-cid p) (get p "anchor-cid")))
             depth-raw (or (:pointer/chain-depth p) (get p "pointer/chain-depth")
                           (:chain-depth p) (get p "chain-depth"))
             has-depth? (or (contains? p :pointer/chain-depth)
@@ -1044,18 +1044,12 @@
                                                           (name sig-alg-raw)
                                                           (str/replace (str sig-alg-raw) #"^:+" ""))))]
                         (when-not (str/blank? s) (keyword s))))
-            dsa-pk-raw (or (:pointer/mldsa65-pk p) (get p "pointer/mldsa65-pk")
-                           (:mldsa65-pk p) (get p "mldsa65_pk") (get p "mldsa65-pk"))
-            dsa-pk (when (and (some? dsa-pk-raw) (not (str/blank? (str dsa-pk-raw))))
-                     (str/lower-case (str/trim (str dsa-pk-raw))))
-            dsa-sig-raw (or (:pointer/mldsa65-sig p) (get p "pointer/mldsa65-sig")
-                            (:mldsa65-sig p) (get p "mldsa65_sig") (get p "mldsa65-sig"))
-            dsa-sig (when (and (some? dsa-sig-raw) (not (str/blank? (str dsa-sig-raw))))
-                      (str/lower-case (str/trim (str dsa-sig-raw))))
-            dsa-pk-sig-raw (or (:pointer/mldsa65-pk-sig p) (get p "pointer/mldsa65-pk-sig")
-                               (:mldsa65-pk-sig p) (get p "mldsa65_pk_sig") (get p "mldsa65-pk-sig"))
-            dsa-pk-sig (when (and (some? dsa-pk-sig-raw) (not (str/blank? (str dsa-pk-sig-raw))))
-                         (str/lower-case (str/trim (str dsa-pk-sig-raw))))]
+            dsa-pk (norm-lower-str (or (:pointer/mldsa65-pk p) (get p "pointer/mldsa65-pk")
+                                       (:mldsa65-pk p) (get p "mldsa65_pk") (get p "mldsa65-pk")))
+            dsa-sig (norm-lower-str (or (:pointer/mldsa65-sig p) (get p "pointer/mldsa65-sig")
+                                        (:mldsa65-sig p) (get p "mldsa65_sig") (get p "mldsa65-sig")))
+            dsa-pk-sig (norm-lower-str (or (:pointer/mldsa65-pk-sig p) (get p "pointer/mldsa65-pk-sig")
+                                           (:mldsa65-pk-sig p) (get p "mldsa65_pk_sig") (get p "mldsa65-pk-sig")))]
         (cond-> {:pointer/authority (when auth (str/lower-case (str/trim (str auth))))
                  :pointer/subnet (str sub)
                  :pointer/path (when path (str/replace (str/trim (str path)) #"^/+" ""))
@@ -1376,9 +1370,9 @@
                        :effective-cooldown-ms next-cd
                        :last-gc-pause-ms pause
                        :consecutive-ineffective (if ineffective? (inc (long (:consecutive-ineffective st 0))) 0))
-                (update :triggered-count (fnil inc 0))
+                (update :triggered-count inc0)
                 (cond-> ineffective?
-                  (update :ineffective-backoff-count (fnil inc 0))))
+                  (update :ineffective-backoff-count inc0)))
         trig-diag {:effect :diagnose
                    :reason :offheap-gc-triggered
                    :array-buffers-bytes (:array-buffers-bytes pre-m)
@@ -1497,7 +1491,7 @@
                   :event-type (:type event)
                   :event-generation ev-gen
                   :current-generation curr-gen}]
-        [(update st :ignored-stale (fnil inc 0)) [diag]])
+        [(update st :ignored-stale inc0) [diag]])
       (let [side (if (= :backend (:side event)) :backend :client)
             peer (other-passthrough-side side)
             side-ck (side-closed-key side)
@@ -2422,8 +2416,8 @@
    `bitecho.org/observability`, `chat/*`) are NEVER public web paths."
   [subnet-id artifact-path]
   (boolean
-   (when (and (string? artifact-path) (not (str/blank? artifact-path)))
-     (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+   (when (non-blank-str? artifact-path)
+     (let [norm-sub (when (non-blank-str? subnet-id)
                       (str/lower-case (str/trim subnet-id)))
            clean (sanitize-web-subpath artifact-path)]
        (and (some? clean)
@@ -2496,7 +2490,7 @@
    valid BIP-017a v1 chunk manifest JSON string (`raw-str`). Returns `#{}` for nil,
    non-manifest text, or malformed/invalid manifests without throwing."
   [raw-str]
-  (if-not (and (string? raw-str) (not (str/blank? raw-str)))
+  (if-not (non-blank-str? raw-str)
     #{}
     (try
       (if-let [parsed (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes raw-str))]
@@ -2595,7 +2589,7 @@
                    (let [parsed-entry
                          (try
                            (let [raw (read-blob-utf8-fn cfg-cid)]
-                             (when (and (string? raw) (not (str/blank? raw)))
+                             (when (non-blank-str? raw)
                                (let [m (edn/read-string raw)]
                                  (when (map? m)
                                    {:cids (extract-config-pointer-public-cids m)
@@ -2638,7 +2632,7 @@
    bundle path (`keys/<32-hex>/<positive-epoch>/bundle.edn`), sanitized against traversal."
   [artifact-path]
   (boolean
-   (when (and (string? artifact-path) (not (str/blank? artifact-path)))
+   (when (non-blank-str? artifact-path)
      (when-let [clean (sanitize-web-subpath artifact-path)]
        (re-matches #"^keys/[0-9a-f]{32}/[1-9][0-9]*/bundle\.edn$" clean)))))
 
@@ -2888,7 +2882,7 @@
 
 (defn- extract-json-str-field
   [s field-name]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (non-blank-str? s)
     (let [pat (re-pattern (str "\"" field-name "\"\\s*:\\s*\"([^\"]+)\""))]
       (second (re-find pat s)))))
 
@@ -2921,8 +2915,8 @@
                                     (re-find #"\"auth_v2\"\s*:\s*true" body-str)))
         w10-server? (boolean (or (true? auth-v2?)
                                  body-auth-v2?
-                                 (and (string? reason-s) (not (str/blank? reason-s)))
-                                 (and (string? auth-err-s) (not (str/blank? auth-err-s)))))]
+                                 (non-blank-str? reason-s)
+                                 (non-blank-str? auth-err-s)))]
     (and (= 403 st)
          (case kind
            :read (or (= "invalid-read-timestamp" err-s)
@@ -2936,23 +2930,28 @@
   [state diag-key]
   (if (map? state)
     (let [diags (if (map? (:diagnostics state)) (:diagnostics state) {})]
-      (assoc state :diagnostics (update diags diag-key (fnil inc 0))))
+      (assoc state :diagnostics (update diags diag-key inc0)))
     state))
 
 (defn self-storage-path-owner?
   "Pure predicate returning true iff `artifact-path` is a traversal-free `storage/<owner-pk>/...`
-   path whose `<owner-pk>` matches `reader-pubkey` under canonical 64-char raw Ed25519 key
-   comparison (supporting both 64-char raw and 88-char SPKI hex formats)."
-  [artifact-path reader-pubkey]
-  (boolean
-   (when-let [reader-raw (relay/canonical-raw32-pubkey-hex reader-pubkey)]
-     (when-let [clean (sanitize-web-subpath artifact-path)]
-       (when (str/starts-with? clean "storage/")
-         (let [rest-path (subs clean (count "storage/"))
-               slash-idx (str/index-of rest-path "/")
-               owner-seg (if slash-idx (subs rest-path 0 slash-idx) rest-path)
-               owner-raw (relay/canonical-raw32-pubkey-hex owner-seg)]
-           (and (some? owner-raw) (= owner-raw reader-raw))))))))
+   path whose `<owner-pk>` matches `reader-pubkey` under canonical key or `rotation-registry`
+   `principal/principal-equal?` comparison (supporting raw64, SPKI88, and rotated `echp1...`)."
+  ([artifact-path reader-pubkey]
+   (self-storage-path-owner? artifact-path reader-pubkey nil))
+  ([artifact-path reader-pubkey rot-reg]
+   (boolean
+    (when (non-blank-str? reader-pubkey)
+      (when-let [clean (sanitize-web-subpath artifact-path)]
+        (when (str/starts-with? clean "storage/")
+          (let [rest-path (subs clean (count "storage/"))
+                slash-idx (str/index-of rest-path "/")
+                owner-seg (if slash-idx (subs rest-path 0 slash-idx) rest-path)
+                owner-raw (relay/canonical-raw32-pubkey-hex owner-seg)
+                reader-raw (relay/canonical-raw32-pubkey-hex reader-pubkey)]
+            (or (and (some? owner-raw) (some? reader-raw) (= owner-raw reader-raw))
+                (and (not (str/blank? owner-seg))
+                     (principal/principal-equal? owner-seg reader-pubkey rot-reg))))))))))
 
 (defn evaluate-artifact-read-acl
   "Pure Sans-IO BIP A Wave 2 (U5) read-ACL evaluator for `/artifact/v1/{list,pointer,blob}`.
@@ -2967,7 +2966,7 @@
    - When `:enforce-read-acl?` is explicitly `false`, logs shadow `:diagnose` and admits (for Wave 2a
      compat/rollback only; defaults to `true` fail-closed)."
   [{:keys [subnet-id artifact-path cid subnet-policies reader-pubkey read-auth-ok? read-auth-error
-           public-blob-cids dac current-epoch revoked-dac-ids enforce-read-acl?]}]
+           public-blob-cids dac current-epoch revoked-dac-ids enforce-read-acl? rotation-registry]}]
   (let [norm-cid (normalize-cid cid)
         pub-cids (when (seq public-blob-cids)
                    (into #{} (keep normalize-cid) public-blob-cids))
@@ -2980,15 +2979,16 @@
       {:admitted? true :policy :public-blob-cid}
 
       :else
-      (let [relay-st {:subnet-policies (or subnet-policies {})
-                      :current-epoch (long (or current-epoch 0))
-                      :revoked-dac-ids (or revoked-dac-ids #{})}
+      (let [relay-st (cond-> {:subnet-policies (or subnet-policies {})
+                              :current-epoch (long (or current-epoch 0))
+                              :revoked-dac-ids (or revoked-dac-ids #{})}
+                       (map? rotation-registry) (assoc :rotation-registry rotation-registry))
             ;; Probe public-vs-private first (with nil reader): if :public, no auth needed.
             pub-probe (relay/check-subnet-read-admission relay-st subnet-id nil nil current-epoch)]
         (if (:admitted? pub-probe)
           {:admitted? true :policy (:policy pub-probe)}
           (let [self-owner? (and (true? read-auth-ok?)
-                                 (self-storage-path-owner? artifact-path reader-pubkey))
+                                 (self-storage-path-owner? artifact-path reader-pubkey rotation-registry))
                 adm (when (and (not self-owner?) (true? read-auth-ok?))
                       (relay/check-subnet-read-admission relay-st subnet-id reader-pubkey dac current-epoch))]
             (cond
@@ -3034,29 +3034,29 @@
       fails closed against `default-subnet` (never short-circuits to `:public-web`)."
   [{:keys [cid matching-ptrs requested-subnet default-subnet subnet-policies
            reader-pubkey read-auth-ok? read-auth-error public-blob-cids
-           dac current-epoch revoked-dac-ids enforce-read-acl?]}]
+           dac current-epoch revoked-dac-ids enforce-read-acl? rotation-registry]}]
   (let [norm-cid (normalize-cid cid)
         pub-cids (when (seq public-blob-cids)
                    (into #{} (keep normalize-cid) public-blob-cids))
         enforce? (if (nil? enforce-read-acl?) true (boolean enforce-read-acl?))
         ptrs (vec (or matching-ptrs []))
         public-ptr? (boolean (some #(public-web-artifact-path? (:subnet %) (:path %)) ptrs))
-        relay-st {:subnet-policies (or subnet-policies {})
-                  :current-epoch (long (or current-epoch 0))
-                  :revoked-dac-ids (or revoked-dac-ids #{})}
+        relay-st (cond-> {:subnet-policies (or subnet-policies {})
+                          :current-epoch (long (or current-epoch 0))
+                          :revoked-dac-ids (or revoked-dac-ids #{})}
+                   (map? rotation-registry) (assoc :rotation-registry rotation-registry))
         public-subnet-ptr? (boolean
                             (some (fn [{:keys [subnet]}]
-                                    (and (string? subnet)
-                                         (not (str/blank? subnet))
+                                    (and (non-blank-str? subnet)
                                          (:admitted? (relay/check-subnet-read-admission
                                                       relay-st subnet nil nil current-epoch))))
                                   ptrs))
-        norm-req-sub (when (and (string? requested-subnet) (not (str/blank? requested-subnet)))
+        norm-req-sub (when (non-blank-str? requested-subnet)
                        (str/lower-case (str/trim requested-subnet)))
         candidate-subnets (if (seq ptrs)
                             (let [ptr-subs (into #{}
                                                  (keep (fn [{:keys [subnet]}]
-                                                         (when (and (string? subnet) (not (str/blank? subnet)))
+                                                         (when (non-blank-str? subnet)
                                                            (str/lower-case (str/trim subnet)))))
                                                  ptrs)]
                               (if norm-req-sub
@@ -3064,7 +3064,7 @@
                                   #{norm-req-sub}
                                   #{})
                                 ptr-subs))
-                            (let [dsub (or (when (and (string? default-subnet) (not (str/blank? default-subnet)))
+                            (let [dsub (or (when (non-blank-str? default-subnet)
                                              (str/lower-case (str/trim default-subnet)))
                                            "bitecho.org/infra")]
                               #{dsub}))]
@@ -3082,11 +3082,11 @@
       (let [self-owner-ptr? (boolean
                              (and (true? read-auth-ok?)
                                   (some (fn [{:keys [subnet path]}]
-                                          (let [s (when (and (string? subnet) (not (str/blank? subnet)))
+                                          (let [s (when (non-blank-str? subnet)
                                                     (str/lower-case (str/trim subnet)))]
                                             (and s
                                                  (contains? candidate-subnets s)
-                                                 (self-storage-path-owner? path reader-pubkey))))
+                                                 (self-storage-path-owner? path reader-pubkey rotation-registry))))
                                         ptrs)))
             admitted-sub (when (and (not self-owner-ptr?) (true? read-auth-ok?))
                            (some (fn [sub]
@@ -3226,7 +3226,7 @@
   (let [peer-id (:peer-identity rt)
         priv (or (:privkey-bytes peer-id) (:node-privkey rt))
         pub (or (:pubkey-hex peer-id) (:default-sender rt))]
-    (when (and priv (string? pub) (not (str/blank? pub)))
+    (when (and priv (non-blank-str? pub))
       {:auth-priv priv
        :auth-pub (str/lower-case (str/trim pub))})))
 

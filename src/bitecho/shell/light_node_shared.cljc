@@ -6864,9 +6864,10 @@
         voucher (or (get cmd-map "voucher") (:voucher cmd-map))
         spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
         rpc-opts (when can-rpc?
-                   {:pubkey-hex owner-pk :privkey-bytes rpc-sk :relay-url base-url
-                    :relay-only? true :wire-available? false
-                    :state-snapshot (select-keys @state-atom env2-snapshot-keys)})
+                   (merge {:pubkey-hex owner-pk :privkey-bytes rpc-sk :relay-url base-url
+                           :relay-only? true :wire-available? false
+                           :state-snapshot (select-keys @state-atom env2-snapshot-keys)}
+                          (build-outbound-env2-opts @state-atom id-map (:conn-opts io) {:relay-url base-url})))
         rpc-io {:send-http-rpc! (:send-http-rpc! io)}
         fail! (fn [err detail & [extra]]
                 (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))
@@ -7367,9 +7368,10 @@
               :subnet (or (:subnet pub-art) (get-in pub-art [:pointer :pointer/subnet]))
               :voucher (or (:voucher resp) (get resp "voucher"))
               :spend-dac-id (or (:spend-dac-id resp) (get resp "spend_dac_id"))}
-             {:pubkey-hex blob-pk :privkey-bytes rpc-sk :relay-url base
-              :relay-only? true :wire-available? false
-              :state-snapshot (select-keys st env2-snapshot-keys)}
+             (merge {:pubkey-hex blob-pk :privkey-bytes rpc-sk :relay-url base
+                     :relay-only? true :wire-available? false
+                     :state-snapshot (select-keys st env2-snapshot-keys)}
+                    (build-outbound-env2-opts st identity nil {:relay-url base}))
              {:send-http-rpc! send-http-rpc!}
              (fn [rpc-res]
                (cond

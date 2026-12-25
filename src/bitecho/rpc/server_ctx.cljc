@@ -554,10 +554,11 @@
                    :voucher-opts v-opts
                    :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
                    :write-fn #(submit-event-fn
-                               {:type :publish-blob
-                                :sender verified-sender
-                                :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
-                                :now-ms (now-fn)})
+                               (cond-> {:type :publish-blob
+                                        :sender verified-sender
+                                        :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
+                                        :now-ms (now-fn)}
+                                 (map? rot-reg) (assoc :rotation-registry rot-reg)))
                    :on-success-fn (fn [wres]
                                     (if (fn? blob-put-success-fn)
                                       (blob-put-success-fn cid sz wres)
@@ -605,10 +606,11 @@
                    :voucher-opts v-opts
                    :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
                    :write-fn #(submit-event-fn
-                               {:type :publish-blob
-                                :sender verified-sender
-                                :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
-                                :now-ms (now-fn)})
+                               (cond-> {:type :publish-blob
+                                        :sender verified-sender
+                                        :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
+                                        :now-ms (now-fn)}
+                                 (map? rot-reg) (assoc :rotation-registry rot-reg)))
                    :on-success-fn (fn [_]
                                     {:ok? true :data {:cid cid :stored? true :bytes_received sz}})
                    :on-failure-fn (fn [wres]
@@ -730,10 +732,11 @@
                                      (when (and (fn? hydrate-pointer-fn)
                                                 (core-infra/pointer-requires-target-blob-hydration? ptr))
                                        (hydrate-pointer-fn ptr now-ms))
-                                     (submit-event-fn {:type :publish-pointer
-                                                       :pointer ptr
-                                                       :sender verified-sender
-                                                       :now-ms now-ms})))
+                                     (submit-event-fn (cond-> {:type :publish-pointer
+                                                               :pointer ptr
+                                                               :sender verified-sender
+                                                               :now-ms now-ms}
+                                                        (map? rot-reg) (assoc :rotation-registry rot-reg)))))
                        :on-success-fn (fn [wres]
                                         (if (fn? pointer-put-success-fn)
                                           (pointer-put-success-fn sid p ptr wres)

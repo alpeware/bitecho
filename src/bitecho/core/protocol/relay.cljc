@@ -633,7 +633,8 @@
             trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
-            allowlisted? (boolean (and norm-reader (some #(principal/principal-equal? norm-reader %) allowlist)))
+            rot-reg (:rotation-registry state)
+            allowlisted? (boolean (and norm-reader (some #(principal/principal-equal? norm-reader % rot-reg) allowlist)))
             dac-ok? (boolean
                      (and (not allowlisted?)
                           norm-reader

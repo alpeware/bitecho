@@ -575,12 +575,19 @@
 
 (defn submit-event!
   "Atomically runs `subnet/reduce-subnet` on `(:subnet-atom rt)` (attaching authoritative runtime `:epoch`
-   when present and not overridden) and executes all resulting effects."
+   and live `:rotation-registry` when present and not overridden) and executes all resulting effects."
   [rt event]
   (let [rt-ep (current-runtime-epoch rt)
-        ev (cond-> event
+        rot-reg (server-shared/resolve-rotation-registry
+                 (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
+                 (when-let [ra (:relay-atom rt)] @ra)
+                 (when-let [sa (:subnet-atom rt)] @sa)
+                 (:config rt))
+        ev (cond-> (dissoc event :rotation-registry)
              (and (nil? (:epoch event)) (some? rt-ep))
-             (assoc :epoch rt-ep))
+             (assoc :epoch rt-ep)
+             (map? rot-reg)
+             (assoc :rotation-registry rot-reg))
         res (server-shared/step-atom-pair!
              (:subnet-atom rt)
              (fn [inst]

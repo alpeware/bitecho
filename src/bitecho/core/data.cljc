@@ -24,6 +24,7 @@
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
+(def ^:private inc0 (fnil inc 0))
 
 (def default-max-hot-bytes
   "Default maximum hot in-memory Blob byte budget (128 MiB general default)."
@@ -155,7 +156,7 @@
                          (update :unpinned-bytes #(max 0 (- (long (or % 0)) sz)))
                          (cond-> was-hot?
                            (update :hot-bytes #(max 0 (- (long (or % 0)) sz))))
-                         (update-in [:diagnostics :evicted-unpinned] (fnil inc 0)))))
+                         (update-in [:diagnostics :evicted-unpinned] inc0))))
             st))))))
 
 (defn evict-hot-lru
@@ -205,8 +206,8 @@
                             (update :hot-bytes #(max 0 (- (long (or % 0)) sz)))
                             (cond-> was-app-pinned?
                               (update :pinned-app-bytes #(max 0 (- (long (or % 0)) sz))))
-                            (update-in [:diagnostics :evicted-hot] (fnil inc 0))
-                            (update-in [:diagnostics :blob-hot-evicted] (fnil inc 0)))
+                            (update-in [:diagnostics :evicted-hot] inc0)
+                            (update-in [:diagnostics :blob-hot-evicted] inc0))
                         (conj effs diag)))
                [st effs]))))))))
 
@@ -238,7 +239,7 @@
                      (update :hot-bytes #(max 0 (- (long (or % 0)) sz)))
                      (cond-> was-app-pinned?
                        (update :pinned-app-bytes #(max 0 (- (long (or % 0)) sz))))
-                     (update-in [:diagnostics :blob-demoted-cold] (fnil inc 0)))]
+                     (update-in [:diagnostics :blob-demoted-cold] inc0))]
          {:demoted? true :cid cid :freed-bytes sz :store st'})))))
 
 (defn put-blob
@@ -253,7 +254,7 @@
          media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
      (if (or (not (string? raw-cid)) (str/blank? raw-cid) (not (bytes? bs)))
        (let [diag {:effect :diagnose :reason :malformed-blob}
-             st' (update-in store [:diagnostics :cid-mismatch] (fnil inc 0))]
+             st' (update-in store [:diagnostics :cid-mismatch] inc0)]
          {:ok? false :error :malformed-blob :store st' :effects [diag]})
        (let [norm-cid (str/lower-case (str/trim raw-cid))
              actual-cid (compute-cid bs)]
@@ -262,7 +263,7 @@
                        :reason :blob-cid-mismatch
                        :expected norm-cid
                        :actual actual-cid}
-                 st' (update-in store [:diagnostics :cid-mismatch] (fnil inc 0))]
+                 st' (update-in store [:diagnostics :cid-mismatch] inc0)]
              {:ok? false :error :blob-cid-mismatch :store st' :effects [diag]})
            (let [existing (get-in store [:entries norm-cid])
                  sz (fressian/count-bytes bs)
@@ -333,7 +334,7 @@
                                    (update :committed-bytes #(max 0 (+ (long (or % 0)) delta-sz)))
                                    (cond-> (zero? pins)
                                      (update :unpinned-bytes #(max 0 (+ (long (or % 0)) delta-sz))))
-                                   (update-in [:diagnostics :blob-stored-cold] (fnil inc 0)))
+                                   (update-in [:diagnostics :blob-stored-cold] inc0))
                            st2 (evict-unpinned-lru st1 norm-cid)]
                        {:ok? true :cid norm-cid :store st2 :effects [diag]}))
                    (let [entry {:cid norm-cid
@@ -381,7 +382,7 @@
                     :size sz
                     :pinned-app-bytes curr-app
                     :max-pinned-app-bytes max-app}
-              st' (update-in store [:diagnostics :pinned-app-cap-exceeded] (fnil inc 0))]
+              st' (update-in store [:diagnostics :pinned-app-cap-exceeded] inc0)]
           {:ok? false :error :pinned-app-cap-exceeded :cid norm-cid :store st' :effects [diag]})
 
         :else
@@ -471,7 +472,7 @@
                           :cid norm-cid
                           :pinned? pinned?}
                    (:subnet opts) (assoc :subnet (:subnet opts)))
-             st' (update-in store [:diagnostics :cache-misses] (fnil inc 0))]
+             st' (update-in store [:diagnostics :cache-misses] inc0)]
          {:hit? false
           :blob nil
           :store st'
@@ -834,12 +835,14 @@
                                 path-acl)]
         (if-not matched-entry
           {:ok? false :error :unauthorized-pointer-path}
-          (let [principal (:principal matched-entry)
-                ptype (:type principal)
-                match-info (:match matched-entry)]
+          (let [p-entry (:principal matched-entry)
+                ptype (:type p-entry)
+                match-info (:match matched-entry)
+                rot-reg (:rotation-registry ctx)
+                match-id? #(or (= %1 %2) (principal/principal-equal? %1 %2 rot-reg))]
             (case ptype
               :pubkey
-              (if (= auth (normalize-hex (:pubkey principal)))
+              (if (match-id? auth (normalize-hex (:pubkey p-entry)))
                 {:ok? true :principal-type :pubkey}
                 {:ok? false :error :unauthorized-pointer-authority})
 
@@ -847,10 +850,10 @@
               (let [owner (normalize-pubkey-hex (:owner match-info))
                     norm-auth (normalize-pubkey-hex auth)
                     admitted (:admitted-members ctx)]
-                (if (and owner
-                         (= norm-auth owner)
+                (if (and owner norm-auth
+                         (match-id? norm-auth owner)
                          (or (nil? admitted)
-                             (contains? (set (map normalize-pubkey-hex admitted)) norm-auth)))
+                             (some #(match-id? norm-auth (normalize-pubkey-hex %)) admitted)))
                   {:ok? true :principal-type :self-path-owner}
                   {:ok? false :error :unauthorized-pointer-authority}))
 
@@ -881,7 +884,7 @@
                   {:ok? true :principal-type :leader}))
 
               :allowlist
-              (let [explicit-signers (or (:signers principal) (:pubkeys principal))
+              (let [explicit-signers (or (:signers p-entry) (:pubkeys p-entry))
                     allowed (set (map normalize-hex (or explicit-signers #{})))
                     allowed-spki (set (keep normalize-spki-hex allowed))
                     norm-auth-spki (normalize-spki-hex auth)]
@@ -892,11 +895,12 @@
                    :diagnose {:effect :diagnose :reason :missing-allowlist-signers :path path}}
 
                   (or (contains? allowed auth)
-                      (and norm-auth-spki (contains? allowed-spki norm-auth-spki)))
+                      (and norm-auth-spki (contains? allowed-spki norm-auth-spki))
+                      (some #(match-id? auth %) allowed))
                   {:ok? true
                    :principal-type :allowlist
                    :signers allowed-spki
-                   :threshold (max 1 (long (or (:threshold principal) 1)))}
+                   :threshold (max 1 (long (or (:threshold p-entry) 1)))}
 
                   :else
                   {:ok? false :error :unauthorized-pointer-authority}))
@@ -904,11 +908,12 @@
               :anchor-authority-or-dac
               (let [anchors (set (map normalize-hex
                                       (into (set (or (:trust-anchors ctx) #{}))
-                                            (or (:signers principal) #{}))))
+                                            (or (:signers p-entry) #{}))))
                     anchors-spki (set (keep normalize-spki-hex anchors))
                     norm-auth-spki (normalize-spki-hex auth)
                     direct-authority? (or (contains? anchors auth)
-                                          (and norm-auth-spki (contains? anchors-spki norm-auth-spki)))
+                                          (and norm-auth-spki (contains? anchors-spki norm-auth-spki))
+                                          (some #(match-id? auth %) anchors))
                     dac (or (:dac ctx) (:dac proof))
                     dac-authorized? (and (not direct-authority?)
                                          (verify-anchor-dac dac auth anchors (:current-epoch ctx) (:revoked-dac-ids ctx)))]
@@ -924,12 +929,12 @@
                                 (let [r (principal/normalize-id pk {:allow-v0? false})]
                                   (when (:ok? r) (:principal-id r)))
                                 :else (normalize-spki-hex pk)))
-                    circle-entry (when-let [spath (:signers-path principal)]
+                    circle-entry (when-let [spath (:signers-path p-entry)]
                                    (get (:circle-signers ctx) spath))
-                    raw-signers (or (:signers circle-entry) (:signers principal) #{})
+                    raw-signers (or (:signers circle-entry) (:signers p-entry) #{})
                     signers (set (keep norm-id raw-signers))
                     norm-auth (norm-id auth)
-                    threshold (long (or (:threshold circle-entry) (:threshold principal) 2))]
+                    threshold (long (or (:threshold circle-entry) (:threshold p-entry) 2))]
                 (cond
                   (empty? signers)
                   {:ok? false
@@ -952,10 +957,10 @@
                                 (let [r (principal/normalize-id pk {:allow-v0? false})]
                                   (when (:ok? r) (:principal-id r)))
                                 :else (normalize-spki-hex pk)))
-                    expected-auth (when (:authority principal) (norm-id (:authority principal)))
+                    expected-auth (when (:authority p-entry) (norm-id (:authority p-entry)))
                     norm-auth (norm-id auth)
                     ;; F7: NEVER fall back to untrusted proof-claimed owners; require prior :owner-multisig from principal or ctx
-                    ms (or (:owner-multisig principal) (:owner-multisig ctx))
+                    ms (or (:owner-multisig p-entry) (:owner-multisig ctx))
                     owners (when (map? ms) (set (keep norm-id (:pubkeys ms))))
                     threshold (when (map? ms) (long (or (:threshold ms) 0)))]
                 (cond
@@ -979,10 +984,10 @@
                    :incoming-pubkeys (set (keep norm-id (or (:incoming-pubkeys ctx) [])))}))
 
               :governance
-              (let [gov (or (:governance principal) (:governance ctx) {})
+              (let [gov (or (:governance p-entry) (:governance ctx) {})
                     gtype (:governance/type gov)
                     cold-pk (normalize-hex (:cold-pubkey gov))
-                    anchors (set (map normalize-hex (or (:signers gov) (:signers principal) #{})))
+                    anchors (set (map normalize-hex (or (:signers gov) (:signers p-entry) #{})))
                     threshold (long (or (:threshold gov) 2))]
                 (case gtype
                   :cold-key
@@ -1616,7 +1621,7 @@
 
 (defn- bump-data-diag
   [state k]
-  (assoc state :diagnostics (update (or (:diagnostics state) {}) k (fnil inc 0))))
+  (assoc state :diagnostics (update (or (:diagnostics state) {}) k inc0)))
 
 (defn pointer-order-tuple
   "Returns `[leader-term seq]` for deterministic supersession comparison (never includes `:target`
