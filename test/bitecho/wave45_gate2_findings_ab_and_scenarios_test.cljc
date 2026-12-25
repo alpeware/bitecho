@@ -17,6 +17,7 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -28,6 +29,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.wire-ingress :as wire-ingress]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.shell.browser :as browser]
@@ -1153,3 +1155,95 @@
             "Concurrent sibling counter increment MUST NOT be overwritten")
         (is (= 12 (get-in @sa [:diagnostics :env2-tx-count]))
             "Delta (+1) MUST compose cleanly with concurrent increment (+1) => 12")))))
+
+;; =============================================================================
+;; Wave 45e (Finding F — Strict TDD RED-first):
+;; Storage-RPC reads/writes (`:pointer-get`, `:blob-get-chunk`, `:blob-put-chunk`,
+;; `:pointer-put`, `fetch-relay-pointer-seq-result`) MUST honor state-hydrated
+;; startup CLI `:envelope-v2-*` flags (preserving `CLI > config-pointer > default-OFF`
+;; precedence!) and match `peer-caps` across full URL (`/relay/v1`) and origin URL.
+;; =============================================================================
+
+(defspec ^{:doc "Wave 45e Finding F: Storage-RPC reads/writes honor state-hydrated CLI --envelope-v2-emit=true and match full/origin relay peer-caps while preserving CLI > config-pointer > default-OFF precedence."}
+  prop-finding-f-storage-rpc-honors-state-hydrated-cli-policy-and-origin-caps 20
+  (prop/for-all [seed-n gen/nat]
+                (let [origin-url (str "https://ns" (inc (mod seed-n 3)) ".bitecho.org")
+                      relay-url (str origin-url "/relay/v1")
+                      {:keys [alice-identity]} (make-finding-e-session-fixture (str "w45e-f-" seed-n) relay-url)
+                      ;; Hydrate startup state with CLI --envelope-v2-emit=true and NO config-pointer-env2-override
+                      hyd (light-rt/hydrate-startup-state
+                           nil alice-identity {:nodes [] :economy-enabled? false}
+                           {:envelope-v2-read? true
+                            :envelope-v2-emit? true
+                            :envelope-v2-pin-persist? true
+                            :envelope-v2-pin-enforce? false
+                            :envelope-v2-explicit-cli-keys #{:envelope-v2-emit? :envelope-v2-pin-persist?}
+                            :relay-url relay-url})
+                      ;; Record peer capability ONLY on full /relay/v1 URL (as /statusz probe does)
+                      st-emit (ln-shared/record-peer-env2-capability (:state hyd) relay-url true)
+                      sa (atom st-emit)
+                      captured-vers (atom [])
+                      capture-http-rpc! (fn [_ep wire-bytes _opts on-res]
+                                          (let [d (env2/decode-inbound-wire-v1-or-v2
+                                                   wire-bytes {:envelope-v2-read? true :channel :http :allow-v0? false})]
+                                            (swap! captured-vers conj (:wire-version d))
+                                            (on-res {:ok? false :status 404 :error :not-found})))
+                      bare-rpc-opts {:identity alice-identity
+                                     :pubkey-hex (:pubkey-hex alice-identity)
+                                     :privkey-bytes (:privkey-bytes alice-identity)}
+                      ;; 1. fetch-and-hydrate-artifact-pointer! with origin URL + bare rpc-opts (no CLI env2 flags!)
+                      _ (ln-shared/fetch-and-hydrate-artifact-pointer!
+                         sa [origin-url] "bitecho.org/dev" "reviews/probe.edn" bare-rpc-opts
+                         {:bytes-pred fressian/bytes? :send-http-rpc! capture-http-rpc!
+                          :legacy-get-pointer! (fn [_ _ cb] (cb nil))}
+                         (fn [_] nil))
+                      ;; 2. fetch-and-hydrate-artifact-blob! with origin URL + bare rpc-opts
+                      dummy-bytes (fressian/utf8->bytes (str "blob-" seed-n))
+                      dummy-cid (basalt/bytes->hex (crypto/sha256 dummy-bytes))
+                      _ (ln-shared/fetch-and-hydrate-artifact-blob!
+                         nil sa origin-url dummy-cid bare-rpc-opts
+                         {:bytes-pred fressian/bytes? :send-http-rpc! capture-http-rpc!
+                          :legacy-get-blob! (fn [_ _ cb] (cb {:ok? false}))}
+                         (fn [_] nil))
+                      ;; 3. post-artifact-to-relay! with :storage-rpc-state-snapshot (no :conn-opts!)
+                      ptr (:pointer (rc/sign-record-pointer
+                                     (:privkey-bytes alice-identity)
+                                     {:pointer/authority (:pubkey-hex alice-identity)
+                                      :pointer/subnet "bitecho.org/dev"
+                                      :pointer/path "reviews/probe.edn"
+                                      :pointer/seq 1
+                                      :pointer/target dummy-cid
+                                      :pointer/leader-term 1
+                                      :pointer/proof {:proof/type :self}}))
+                      snap (select-keys @sa ln-shared/env2-snapshot-keys)
+                      _ (ln-shared/post-artifact-to-relay!
+                         origin-url "artifact-put"
+                         {"ok" true
+                          "blob" {:blob/cid dummy-cid :blob/bytes dummy-bytes :blob/media-type "application/edn"}
+                          "pointer" ptr
+                          "subnet_id" "bitecho.org/dev"
+                          :blob-auth-identity alice-identity
+                          :storage-rpc-state-snapshot snap}
+                         {:bytes-pred fressian/bytes? :send-http-rpc! capture-http-rpc!
+                          :legacy-upload! (fn [_ cb] (cb {:ok? false}))}
+                         (fn [_] nil))
+                      ;; 4. Precedence invariants: default-OFF stays v1; explicit CLI false beats config-pointer true;
+                      ;;    config-pointer true beats non-explicit default false.
+                      st-default-off (:state (light-rt/hydrate-startup-state
+                                              nil alice-identity {:nodes [] :economy-enabled? false}
+                                              {:envelope-v2-read? true :envelope-v2-emit? false
+                                               :envelope-v2-explicit-cli-keys #{}}))
+                      st-cli-false-vs-ptr (assoc (:state (light-rt/hydrate-startup-state
+                                                          nil alice-identity {:nodes [] :economy-enabled? false}
+                                                          {:envelope-v2-read? true :envelope-v2-emit? false
+                                                           :envelope-v2-explicit-cli-keys #{:envelope-v2-emit?}}))
+                                                 :config-pointer-env2-override {:envelope-v2-emit? true})
+                      st-ptr-true (assoc st-default-off :config-pointer-env2-override {:envelope-v2-emit? true})
+                      pol-default (ln-shared/resolve-light-node-effective-env2-policy st-default-off nil)
+                      pol-cli-false (ln-shared/resolve-light-node-effective-env2-policy st-cli-false-vs-ptr nil)
+                      pol-ptr-true (ln-shared/resolve-light-node-effective-env2-policy st-ptr-true nil)]
+                  (and (= 3 (count @captured-vers))
+                       (every? #(= 2 %) @captured-vers)
+                       (false? (:envelope-v2-emit? pol-default))
+                       (false? (:envelope-v2-emit? pol-cli-false))
+                       (true? (:envelope-v2-emit? pol-ptr-true))))))

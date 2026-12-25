@@ -95,7 +95,7 @@
   [payload]
   (let [handlers (:mesh-chunk-handlers @jvm-light-runtime-atom)]
     (when (seq handlers)
-      (let [decoded (try (hub-pers/thaw-payload payload) (catch Exception _ nil))]
+      (let [decoded (ln-shared/try-nil hub-pers/thaw-payload payload)]
         (when (and (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
           (when-let [req-id (:req-id decoded)]
             (when-let [^LinkedBlockingQueue q (get handlers req-id)]
@@ -241,9 +241,9 @@
   (fn [verb args]
     (light-args/build-one-shot-cmd-map
      verb args
-     {:parse-json #(try (json/read-str %) (catch Exception _ nil))
+     {:parse-json (partial ln-shared/try-nil json/read-str)
       :file-exists? #(.exists (io/file %))
-      :read-utf8! #(try (slurp %) (catch Exception _ nil))
+      :read-utf8! (partial ln-shared/try-nil slurp)
       :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))})))
 
 (def resolve-proxy-url
@@ -400,7 +400,7 @@
                   (.build))
           resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
           st (.statusCode resp)
-          body-map (try (json/read-str (.body resp)) (catch Exception _ nil))]
+          body-map (ln-shared/try-nil json/read-str (.body resp))]
       (on-done (ln-shared/decode-http-rpc-response {:status st :body-map body-map})))
     (catch Exception e
       (on-done (ln-shared/decode-http-rpc-response {:error (.getMessage e)})))))
@@ -2415,46 +2415,49 @@
 
 (def ^:private post-artifact-to-relay!
   "Uploads blob + pointer to `raw-relay-url` via `ln-shared/post-artifact-to-relay!` (fail-closed, Rule 5)."
-  (fn [raw-relay-url verb resp]
-    (try
-      (call-sync-cb!
-       (fn [on-final]
-         (ln-shared/post-artifact-to-relay!
-          raw-relay-url verb resp
-          {:bytes-pred bytes?
-           :include-confirmed-replicas? true
-           :kp-sign-fn kp/sign
-           :kp-pk-fn kp/public-key
-           :send-http-rpc! jvm-http-rpc-sender!
-           :format-rpc-error (fn [base-url rpc-res _r]
-                               {:ok? false :status (or (:status rpc-res) 402) :error "artifact-storage-rpc-failed"
-                                :detail {:endpoint base-url :stage (:stage rpc-res)
-                                         :rpc_error (when-let [re (or (:rpc-error rpc-res) (:error rpc-res))] (name re))}})
-           :legacy-upload!
-           (fn [ctx on-done]
-             (let [client (default-http-client)]
-               (ln-shared/legacy-http-upload-artifact!
-                (assoc ctx
-                       :blob-epoch (synced-epoch-from-state (:storage-rpc-state-snapshot resp))
-                       :include-confirmed-replicas? true
-                       :parse-json json/read-str
-                       :post-http!
-                       (fn [url body content-type timeout-ms extra-hdrs done]
-                         (let [pub (if (bytes? body)
-                                     (HttpRequest$BodyPublishers/ofByteArray ^bytes body)
-                                     (HttpRequest$BodyPublishers/ofString (str body) StandardCharsets/UTF_8))
-                               bldr (-> (HttpRequest/newBuilder) (.uri (URI/create url))
-                                        (.timeout (Duration/ofMillis (long timeout-ms)))
-                                        (.header "Content-Type" content-type))
-                               _ (doseq [[k v] extra-hdrs] (.header bldr k v))
-                               r (.send client (-> bldr (.POST pub) (.build))
-                                        (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
-                           (done {:status (.statusCode r) :body (.body r)}))))
-                on-done)))}
-          on-final)))
-      (catch Exception e
-        {:ok? false :error "relay-upload-exception"
-         :detail {:endpoint (ln-shared/artifact-endpoint-base-url raw-relay-url) :message (.getMessage e)}}))))
+  (fn
+    ([raw-relay-url verb resp] (post-artifact-to-relay! raw-relay-url verb resp nil))
+    ([raw-relay-url verb resp extra-io]
+     (try
+       (call-sync-cb!
+        (fn [on-final]
+          (ln-shared/post-artifact-to-relay!
+           raw-relay-url verb resp
+           (merge {:bytes-pred bytes?
+                   :include-confirmed-replicas? true
+                   :kp-sign-fn kp/sign
+                   :kp-pk-fn kp/public-key
+                   :send-http-rpc! jvm-http-rpc-sender!
+                   :format-rpc-error (fn [base-url rpc-res _r]
+                                       {:ok? false :status (or (:status rpc-res) 402) :error "artifact-storage-rpc-failed"
+                                        :detail {:endpoint base-url :stage (:stage rpc-res)
+                                                 :rpc_error (when-let [re (or (:rpc-error rpc-res) (:error rpc-res))] (name re))}})
+                   :legacy-upload!
+                   (fn [ctx on-done]
+                     (let [client (default-http-client)]
+                       (ln-shared/legacy-http-upload-artifact!
+                        (assoc ctx
+                               :blob-epoch (synced-epoch-from-state (:storage-rpc-state-snapshot resp))
+                               :include-confirmed-replicas? true
+                               :parse-json json/read-str
+                               :post-http!
+                               (fn [url body content-type timeout-ms extra-hdrs done]
+                                 (let [pub (if (bytes? body)
+                                             (HttpRequest$BodyPublishers/ofByteArray ^bytes body)
+                                             (HttpRequest$BodyPublishers/ofString (str body) StandardCharsets/UTF_8))
+                                       bldr (-> (HttpRequest/newBuilder) (.uri (URI/create url))
+                                                (.timeout (Duration/ofMillis (long timeout-ms)))
+                                                (.header "Content-Type" content-type))
+                                       _ (doseq [[k v] extra-hdrs] (.header bldr k v))
+                                       r (.send client (-> bldr (.POST pub) (.build))
+                                                (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
+                                   (done {:status (.statusCode r) :body (.body r)}))))
+                        on-done)))}
+                  extra-io)
+           on-final)))
+       (catch Exception e
+         {:ok? false :error "relay-upload-exception"
+          :detail {:endpoint (ln-shared/artifact-endpoint-base-url raw-relay-url) :message (.getMessage e)}})))))
 
 (def ^:private maybe-write-artifact-out-file!
   (fn [verb cmd-map resp state-atom]
@@ -2864,8 +2867,10 @@
                                                  (select-keys ident [:pubkey-hex :privkey-bytes]))))))
    :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
                                    (on-done (hydrate-pointer-readthrough! sa verb m urls {:identity (:id (get-ctx-fn))})))
-   :post-artifact! (fn [rurl verb intent on-done] (on-done (post-artifact-to-relay! rurl verb intent)))
-   :post-artifact-fire-and-forget! post-artifact-to-relay!
+   :post-artifact! (fn [rurl verb intent on-done]
+                     (on-done (post-artifact-to-relay! rurl verb intent {:state-atom (:state-atom (get-ctx-fn))})))
+   :post-artifact-fire-and-forget! (fn [rurl verb resp]
+                                     (post-artifact-to-relay! rurl verb resp {:state-atom (:state-atom (get-ctx-fn))}))
    :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
    :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
    :execute-planned-effects! (fn [sa verb m res rurl on-done]

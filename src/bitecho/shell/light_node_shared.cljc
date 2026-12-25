@@ -165,6 +165,7 @@
   [:epoch :finalized-epoch :spend-dacs :faucet-spend-dacs
    :env2-state :envelope-v2-emit? :envelope-v2-read?
    :envelope-v2-pin-persist? :envelope-v2-pin-enforce?
+   :envelope-v2-unpin-epoch :envelope-v2-explicit-cli-keys
    :config-pointer-env2-override :runtime-ctx])
 
 (defn attach-publish-rpc-context
@@ -413,16 +414,24 @@
   (when state-atom
     (try-nil #(swap! state-atom apply-config-pointer-env2-override ptr))))
 
+(def ^:private env2-cli-flag-keys
+  [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?
+   :envelope-v2-pin-persist? :envelope-v2-unpin-epoch])
+
 (defn resolve-light-node-effective-env2-policy
-  "Wave 30B (W4): Resolves effective Envelope v2 policy with strict precedence:
-   explicit CLI flag > verified `:config-pointer-env2-override` > defaults (`:envelope-v2-emit? false`)."
+  "Wave 30B (W4) + Wave 45e (Finding F): Resolves effective Envelope v2 policy with strict
+   precedence: explicit CLI flag (call-site `cli-opts` over state-hydrated startup CLI flags)
+   > verified `:config-pointer-env2-override` > defaults (`:envelope-v2-emit? false`)."
   [state cli-opts]
-  (let [cli (if (map? cli-opts) cli-opts {})
-        explicit-keys (set (or (:envelope-v2-explicit-cli-keys cli) #{}))
-        ptr-ov (when (map? state) (:config-pointer-env2-override state))]
+  (let [st (if (map? state) state {})
+        cli (if (map? cli-opts) cli-opts {})
+        eff-cli (merge (select-keys st env2-cli-flag-keys)
+                       (select-keys cli env2-cli-flag-keys))
+        explicit-keys (into (set (or (:envelope-v2-explicit-cli-keys st) #{}))
+                            (or (:envelope-v2-explicit-cli-keys cli) #{}))
+        ptr-ov (:config-pointer-env2-override st)]
     (flags/resolve-effective-envelope-v2-policy
-     (select-keys cli [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?
-                       :envelope-v2-pin-persist? :envelope-v2-unpin-epoch])
+     eff-cli
      (cond-> {:explicit-cli-keys explicit-keys}
        (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))))
 
@@ -469,12 +478,13 @@
                 (true? (get sf :envelope-v2-read?))))))))
 
 (defn record-peer-env2-capability
-  "Wave 30B (W2) + Wave 34A: Records in-memory peer v2 read capability (`{:min-v 1 :max-v 2}`) in
-   `[:env2-state :peer-caps peer-key]` when `supports-v2?` is strictly `true`.
+  "Wave 30B (W2) + Wave 34A + Wave 45e (Finding F): Records in-memory peer v2 read capability
+   (`{:min-v 1 :max-v 2}`) in `[:env2-state :peer-caps k]` across all canonical `env2-peer-keys`
+   (full URL plus `<scheme>://<host>` origin) when `supports-v2?` is strictly `true`.
    Leaves unknown/v1-only peers absent (N-1 safe); NEVER touches pin tables."
   [state peer-id supports-v2?]
-  (if-let [norm-key (when (true? supports-v2?) (normalize-env2-peer-key peer-id))]
-    (assoc-in (or state {}) [:env2-state :peer-caps norm-key] {:min-v 1 :max-v 2})
+  (if-let [pks (when (true? supports-v2?) (seq (env2-peer-keys peer-id)))]
+    (reduce #(assoc-in %1 [:env2-state :peer-caps %2] {:min-v 1 :max-v 2}) (or state {}) pks)
     (or state {})))
 
 (defn record-peer-env2-capability!
@@ -535,9 +545,9 @@
                              (when (map? (:env2-state extra-opts)) (:env2-state extra-opts))
                              (when (map? (:env2-state cli-opts)) (:env2-state cli-opts)))
          peer-caps (:peer-caps base-env2-state)
-         cand-keys (keep normalize-env2-peer-key
-                         [(:peer-id extra-opts) (:relay-url extra-opts) (:http-url extra-opts)
-                          (:peer-id cli-opts) (:relay-url cli-opts) (:http-url cli-opts)])
+         cand-keys (distinct (mapcat env2-peer-keys
+                                     [(:peer-id extra-opts) (:relay-url extra-opts) (:http-url extra-opts)
+                                      (:peer-id cli-opts) (:relay-url cli-opts) (:http-url cli-opts)]))
          peer-id (or (when (map? peer-caps) (some #(when (contains? peer-caps %) %) cand-keys))
                      (first cand-keys))
          peer-v2? (or (true? (:peer-supports-v2? extra-opts)) (true? (:peer-supports-v2? cli-opts)))
@@ -3590,17 +3600,21 @@
         expected-cid (when (string? cid) (str/lower-case (str/trim cid)))
         slice-limit (long (or max-slices 512))
         max-b (when (some? max-bytes) (long max-bytes))]
-    (if (or (nil? expected-cid) (str/blank? expected-cid) (and max-b (neg? max-b)))
-      (if (or (nil? expected-cid) (str/blank? expected-cid))
-        (on-done {:ok? false :error :invalid-cid})
-        (let [diag {:reason :vcs-invalid-checkout-cap
-                    :cid expected-cid
-                    :max-bytes max-b}]
-          (record-diag! diag)
-          (on-done {:ok? false
-                    :error :vcs-invalid-checkout-cap
-                    :max-bytes max-b
-                    :diagnose diag})))
+    (cond
+      (not (non-blank-str? expected-cid))
+      (on-done {:ok? false :error :invalid-cid})
+
+      (and max-b (neg? max-b))
+      (let [diag {:reason :vcs-invalid-checkout-cap
+                  :cid expected-cid
+                  :max-bytes max-b}]
+        (record-diag! diag)
+        (on-done {:ok? false
+                  :error :vcs-invalid-checkout-cap
+                  :max-bytes max-b
+                  :diagnose diag}))
+
+      :else
       (letfn [(fetch-next! [offset chunks slices-seen last-transport last-mt]
                 (if (>= slices-seen slice-limit)
                   (let [diag {:effect :diagnose
@@ -5928,7 +5942,7 @@
 (defn build-directory-fallback-urls
   "Returns canonical ordered HTTPS fallback URLs for directory descriptor lookup."
   [domain network-uri nickname]
-  (let [dom (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/trim domain))
+  (let [dom (if (non-blank-str? domain) (str/trim domain) "bitecho.org")
         net-uri (or network-uri "bitecho.org")]
     [(str "https://" dom "/directory/v1/" net-uri "/" nickname)
      (str "https://" dom "/directory/" nickname ".json")
@@ -7027,7 +7041,7 @@
                         (fn [mres]
                           (if-not (:ok? mres)
                             (fail! "manifest-blob-upload-failed" (:error mres))
-                            (if (or (nil? path-str) (str/blank? (str path-str)))
+                            (if-not (non-blank-str? path-str)
                               (on-done {:response base-resp})
                               (let [seq-res ((or (:resolve-pointer-seq io) chunk-const/resolve-chunked-pointer-seq) @state-atom sub-str path-str req-seq)]
                                 (if-not (:ok? seq-res)
@@ -7208,7 +7222,7 @@
    on-done]
   (let [plan (hub-storage/plan-pointer-readthrough @state-atom eff-verb cmd-map)
         bases (->> relay-urls
-                   (remove #(or (nil? %) (str/blank? (str %))))
+                   (filter non-blank-str?)
                    (keep (fn [u] (or (relay/normalize-relay-base-url u)
                                      (let [t (str/replace (str/trim (str u)) #"/+$" "")]
                                        (when-not (str/blank? t) t)))))

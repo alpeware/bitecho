@@ -108,6 +108,7 @@
                                  (contains? opts :envelope-v2-emit?) (assoc :envelope-v2-emit? (boolean (:envelope-v2-emit? opts)))
                                  (contains? opts :envelope-v2-pin-enforce?) (assoc :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? opts)))
                                  (contains? opts :envelope-v2-pin-persist?) (assoc :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? opts)))
+                                 (some? (:envelope-v2-unpin-epoch opts)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch opts))
                                  (contains? opts :envelope-v2-explicit-cli-keys) (assoc :envelope-v2-explicit-cli-keys (set (:envelope-v2-explicit-cli-keys opts))))
              dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                           (:trusted-dac-anchors-spec opts)
