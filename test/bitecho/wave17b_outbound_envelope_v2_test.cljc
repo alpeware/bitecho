@@ -238,7 +238,7 @@
         (is (= :env2-outbound-fallback-v1 (get-in det [:diagnose :reason])))))
 
     (testing "emit enabled on unsupported legacy event type falls back cleanly to v1"
-      (let [legacy-ev {:type :query-chain-state :subnet-id "devnet.bitecho.org"}
+      (let [legacy-ev {:type :legacy-unsupported-event :subnet-id "devnet.bitecho.org"}
             det (core-mesh/wrap-agent-event-detailed
                  legacy-ev test-ed-pub-hex test-ed-priv-bytes nil
                  {:envelope-v2-emit? true

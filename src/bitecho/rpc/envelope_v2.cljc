@@ -441,6 +441,44 @@
     (when bs
       (str/lower-case (basalt/bytes->hex (crypto/sha256 bs))))))
 
+(def v2-generic-agent-event-types
+  "Allowlisted Phase-A external agent event types losslessly wrapped inside `:rpc/call`
+   `:op :bitecho.env2/agent-event` (Wave 45b Finding C). Excludes internal consensus/wire-only
+   events so unauthorized event injection fails closed."
+  #{:register-home-set
+    :query-chain-state
+    :artifact-blob-chunk-req
+    :principal-rotate
+    :receive-offer-header
+    :receive-receipt
+    :receive-summary
+    :receive-pull-request
+    :on-deliver
+    :submit-vouchers
+    :signaling-burn
+    :settle-intent
+    :lock-intent
+    :release-intent
+    :refund-intent
+    :reconfigure-membership
+    :vault-create
+    :vault-spend
+    :vault-spend-dac-issue
+    :vault-spend-dac-spend
+    :vault-spend-dac-revoke
+    :bounty-create
+    :bounty-settle
+    :anchor-to-parent
+    :anchor-subnet
+    :register-entity-descriptor
+    :register-advisory-twin
+    :artifact-publish
+    :publish-pointer
+    :put-blob
+    :faucet-claim
+    :voucher
+    :submit-transcript})
+
 (defn- validate-family-body
   [t outer-id body]
   (let [spec (get envelope-v2-type-table t)
@@ -465,6 +503,10 @@
           (not (keyword? (:op body))) {:ok? false :error :env2-invalid-body :detail {:field :op}}
           (not (map? (:payload body))) {:ok? false :error :env2-invalid-body :detail {:field :payload}}
           (not= outer-id (:id body)) {:ok? false :error :env2-id-mismatch :detail {:outer outer-id :inner (:id body)}}
+          (and (= :bitecho.env2/agent-event (:op body))
+               (let [ev (get-in body [:payload :event])]
+                 (not (and (map? ev) (contains? v2-generic-agent-event-types (:type ev))))))
+          {:ok? false :error :env2-invalid-body :detail {:field :event}}
           :else {:ok? true})
 
         :rpc/reply
@@ -927,12 +969,18 @@
           sender (:from env)]
       (case t
         :rpc/call
-        (let [base (internal-call->v1-req (assoc body :t :rpc/call))]
-          (cond-> (assoc base :envelope-version 2)
-            (string? sender) (assoc :sender sender)
-            (and (nil? (:ts-ms base)) (some? (:ts-ms env))) (assoc :ts-ms (:ts-ms env))
-            (some? (:epoch env)) (assoc :epoch (:epoch env))
-            (some? (:subnet env)) (assoc :subnet-id (:subnet env))))
+        (if (= :bitecho.env2/agent-event (:op body))
+          (let [inner-ev (get-in body [:payload :event])]
+            (when (and (map? inner-ev) (contains? v2-generic-agent-event-types (:type inner-ev)))
+              (cond-> (assoc inner-ev :envelope-version 2)
+                (string? sender) (assoc :sender sender)
+                (and (nil? (:subnet-id inner-ev)) (some? (:subnet env))) (assoc :subnet-id (:subnet env)))))
+          (let [base (internal-call->v1-req (assoc body :t :rpc/call))]
+            (cond-> (assoc base :envelope-version 2)
+              (string? sender) (assoc :sender sender)
+              (and (nil? (:ts-ms base)) (some? (:ts-ms env))) (assoc :ts-ms (:ts-ms env))
+              (some? (:epoch env)) (assoc :epoch (:epoch env))
+              (some? (:subnet env)) (assoc :subnet-id (:subnet env)))))
 
         :rpc/reply
         (let [base (internal-reply->v1-res (assoc body :t :rpc/reply))]
@@ -1766,7 +1814,7 @@
    - For `:gossip/msg` on mixed subnets (`D5`), emits `:v1` unless ALL active
      `subnet-subscriber-ids` are pinned/advertising `:v2` (or `subnet-min-version >= 2`).
    - For unicast peers, emits `:v2` only when peer is pinned `:v2` or advertises `:max-v >= 2`."
-  [state {:keys [family peer-id subnet-subscriber-ids subnet-min-version alias-registry]}]
+  [state {:keys [family peer-id subnet-subscriber-ids subnet-min-version alias-registry unicast-gossip?]}]
   (let [peer-v2? (fn [pid]
                    (let [r (resolve-canonical-peer-root pid alias-registry)]
                      (or (= :v2 (peer-pin-version state pid alias-registry))
@@ -1774,7 +1822,7 @@
     (cond
       (not (true? (:emit-v2? state))) :v1
 
-      (= :gossip/msg family)
+      (and (= :gossip/msg family) (not (true? unicast-gossip?)))
       (cond
         (and (schema/nat-int-val? subnet-min-version) (>= (long subnet-min-version) 2)) :v2
         (and (seq subnet-subscriber-ids) (every? peer-v2? subnet-subscriber-ids)) :v2
@@ -1960,6 +2008,21 @@
                {:ok? true :family :tx/intent :envelope outer})
              {:ok? false :error :env2-unsupported-v1-event}))
 
+         (contains? v2-generic-agent-event-types ev-type)
+         (let [clean-ev (dissoc event :rng :sender-pubkey-bytes)
+               req-id (or (when (and (string? (:id event)) (not (str/blank? (:id event)))) (:id event))
+                          (when (and (string? (:req-id event)) (not (str/blank? (:req-id event)))) (:req-id event))
+                          (when (and (string? (:nonce event)) (not (str/blank? (:nonce event)))) (:nonce event))
+                          (canonical-gossip-content-id clean-ev))
+               body {:id req-id
+                     :op :bitecho.env2/agent-event
+                     :payload {:event clean-ev}}
+               outer (assoc (base-outer :rpc/call req-id
+                                        {:kind :validator :id (or peer-id "any")}
+                                        (:subnet-id event))
+                            :body body)]
+           {:ok? true :family :rpc/call :envelope outer})
+
          :else
          {:ok? false :error :env2-unsupported-v1-event})))))
 
@@ -2005,7 +2068,9 @@
                          :peer-id (:peer-id opts)
                          :subnet-subscriber-ids (:subnet-subscriber-ids opts)
                          :subnet-min-version (:subnet-min-version opts)
-                         :alias-registry (:alias-registry opts)})]
+                         :alias-registry (:alias-registry opts)
+                         :unicast-gossip? (and (= :receive-gossip (:type event))
+                                               (not (v1-mixed-subnet-gossip-frame? event)))})]
             (if-not (= :v2 chosen)
               {:ok? false :wire-version :v1 :reason :env2-peer-v1-only}
               (cond

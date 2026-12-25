@@ -183,13 +183,20 @@
            persisted
            (assoc (or policy {}) :current-epoch (:epoch policy)))))
 
+(declare log-diagnostic!)
+
 (defn- record-node-env2-metric!
   "Records a Wave 30A/39 Envelope v2 metric event & shadow pin into `runtime-metrics-atom` (0 new atoms)."
   ([metric-event] (record-node-env2-metric! metric-event nil))
   ([metric-event policy-ctx]
    (when (map? metric-event)
-     (let [pol (resolve-shadow-pin-policy policy-ctx)]
-       (swap! runtime-metrics-atom update :env2-metrics server-shared/record-server-env2-metric metric-event pol)
+     (let [pol (resolve-shadow-pin-policy policy-ctx)
+           prev-wr (long (or (get-in @runtime-metrics-atom [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]) 0))
+           next-rt (swap! runtime-metrics-atom update :env2-metrics server-shared/record-server-env2-metric metric-event pol)
+           next-wr (long (or (get-in next-rt [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]) 0))]
+       (when (and (> next-wr prev-wr) (or (<= next-wr 20) (zero? (mod next-wr 10))))
+         (when-let [d (get-in next-rt [:env2-metrics :last-downgrade-diag])]
+           (log-diagnostic! d)))
        (when (true? (:pin-persist? pol))
          (persist-env2-shadow-pins! pol false))))))
 

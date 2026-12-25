@@ -76,6 +76,8 @@
 (def ^:private node-v8 (try (js/require "node:v8") (catch :default _ nil)))
 
 (def ^:private cursor server-shared/make-atom-cursor)
+(def ^:private inc0 (fnil inc 0))
+(def ^:private non-blank-str? ln-shared/non-blank-str?)
 
 (defn- make-io-cell
   "BIP-039 Wave A: Ephemeral single-request IO callback cell (IDeref/IReset/ISwap).
@@ -1277,7 +1279,7 @@
 
 (defn- inc-diag!
   ([k] (inc-diag! light-runtime-telemetry-atom k))
-  ([a k] (when a (swap! a update-in [:diagnostics k] (fnil inc 0)))))
+  ([a k] (when a (swap! a update-in [:diagnostics k] inc0))))
 
 (defn- start-light-event-loop-lag-sampler!
   "BIP-025 §5.3: Starts a lightweight 1s `.unref()`'d event-loop lag probe for light-node `serve`."
@@ -1300,7 +1302,7 @@
                     (swap! light-runtime-telemetry-atom
                            (fn [m]
                              (cond-> (assoc m :event-loop-lag-ms next-ring)
-                               (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0))))))))
+                               (seq effs) (update-in [:diagnostics :event-loop-lag-high] inc0)))))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -1564,7 +1566,7 @@
                                     _ (swap! light-runtime-telemetry-atom
                                              (fn [m]
                                                (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
-                                                 (seq slow-effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
+                                                 (seq slow-effs) (update-in [:diagnostics :state-save-slow] inc0))))
                                     next-effs (state-root/swap-transition!
                                                writer-atom
                                                #(snap/transition-writer % {:type :write-succeeded :generation gen :epoch ep}))]
@@ -1699,7 +1701,7 @@
         tier (or (:keystore-security-tier identity) (:keystore-security-tier state) :legacy-file-0600)
         st-with-diags (reduce (fn [st d]
                                 (if-let [r (:reason d)]
-                                  (update-in st [:diagnostics r] (fnil inc 0))
+                                  (update-in st [:diagnostics r] inc0)
                                   st))
                               (assoc state :keystore-security-tier tier)
                               all-diags)]
@@ -1820,7 +1822,7 @@
                    (delete-blob! state-dir cid)
                    (inc-diag! :cache-blob-evicted)
                    [(cache/record-evict idx cid)
-                    (update-in st [:diagnostics :cache-blob-evicted] (fnil inc 0))])
+                    (update-in st [:diagnostics :cache-blob-evicted] inc0)])
                  [idx st]))
 
              [idx st]))
@@ -1844,7 +1846,7 @@
                  (if-let [r (:reason eff)]
                    (do
                      (inc-diag! r)
-                     (update-in st [:diagnostics r] (fnil inc 0)))
+                     (update-in st [:diagnostics r] inc0))
                    st)
 
                  st))
@@ -1919,19 +1921,19 @@
              (swap! light-runtime-telemetry-atom
                     #(-> %
                          (assoc :cache-index idx1)
-                         (update-in [:diagnostics :cache-hydrate] (fnil inc 0))))
+                         (update-in [:diagnostics :cache-hydrate] inc0)))
              (if (true? (:sync? opts))
                (try (save-cache-index! state-dir idx1) (catch :default _ nil))
                (save-cache-index-async! state-dir idx1))
              {:hit? true
               :source :disk
               :bytes (:bytes disk)
-              :state (update-in state [:diagnostics :cache-hydrate] (fnil inc 0))})
+              :state (update-in state [:diagnostics :cache-hydrate] inc0)})
            (do
              (inc-diag! :cache-miss)
              {:hit? false
               :reason :cache-miss
-              :state (update-in state [:diagnostics :cache-miss] (fnil inc 0))})))))))
+              :state (update-in state [:diagnostics :cache-miss] inc0)})))))))
 
 (def maybe-hydrate-state-for-read!
   "BIP-025 F7 + BIP-035: Production read-through hydration wrapper for `storage-get` / `artifact-get`."
@@ -1967,7 +1969,7 @@
      {"Content-Type" "application/octet-stream"}
      30000
      (fn [{:keys [status body error]}]
-       (let [body-map (when (and (string? body) (not (str/blank? body)))
+       (let [body-map (when (non-blank-str? body)
                         (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))]
          (on-done (ln-shared/decode-http-rpc-response {:status status
                                                        :body-map body-map
@@ -2201,10 +2203,10 @@
   [{:keys [passphrase passphrase-file keystore-passphrase-file]}]
   (let [pw-file (or passphrase-file keystore-passphrase-file)]
     (cond
-      (and (string? passphrase) (not (str/blank? passphrase)))
+      (non-blank-str? passphrase)
       {:passphrase passphrase :diagnostics []}
 
-      (and (string? pw-file) (not (str/blank? pw-file)))
+      (non-blank-str? pw-file)
       (if-not (.existsSync node-fs pw-file)
         {:passphrase nil
          :diagnostics [{:effect :diagnose
@@ -2223,7 +2225,7 @@
 
       :else
       (let [env-pw (aget (.-env js/process) "BITECHO_KEYSTORE_PASSPHRASE")]
-        {:passphrase (when (and (string? env-pw) (not (str/blank? env-pw))) env-pw)
+        {:passphrase (when (non-blank-str? env-pw) env-pw)
          :diagnostics []}))))
 
 (defn- write-sealed-keystore!
@@ -2660,7 +2662,7 @@
                  :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "migration-verify-failed"}))})
             (let [st' (-> @state-atom
                           (assoc :keystore-security-tier :encrypted-keystore-0600)
-                          (update-in [:diagnostics :keystore-migrated-to-encrypted] (fnil inc 0)))]
+                          (update-in [:diagnostics :keystore-migrated-to-encrypted] inc0))]
               (emit-stderr-diagnose! {:reason :keystore-migrated-to-encrypted :path enc-file})
               (reset! state-atom st')
               (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
@@ -2760,7 +2762,7 @@
   [conn-atom relay-urls peer-pk opts]
   (let [norm-path (str "capability/" peer-pk "/transport")]
     (doseq [rurl relay-urls]
-      (when (and (string? rurl) (not (str/blank? rurl)))
+      (when (non-blank-str? rurl)
         (let [base (str/replace (str/trim rurl) #"/+$" "")
               base (if (str/ends-with? base "/relay/v1")
                      (subs base 0 (- (count base) (count "/relay/v1")))
@@ -2984,7 +2986,10 @@
         (fn [client-node settle!]
           (ln-shared/make-chain-state-query-callbacks
            client-node identity pubkey privkey-bytes nonce settle!
-           {:api-send! api/send! :bytes-pred #(instance? js/Uint8Array %)})))
+           {:api-send! api/send! :bytes-pred #(instance? js/Uint8Array %)
+            :env2-wrap-opts (ln-shared/build-outbound-env2-opts
+                             (:state-atom opts) identity opts
+                             {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
        cb))))
 
 (def fetch-inband-chain-state-quorum!
@@ -3036,7 +3041,10 @@
       (fn [client-node settle!]
         (ln-shared/make-statusz-query-callbacks
          client-node identity req settle!
-         {:api-send! api/send! :bytes-pred #(instance? js/Uint8Array %)})))
+         {:api-send! api/send! :bytes-pred #(instance? js/Uint8Array %)
+          :env2-wrap-opts (ln-shared/build-outbound-env2-opts
+                           (:state-atom opts) identity opts
+                           {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
      cb)))
 
 (def query-statusz!
@@ -4060,7 +4068,7 @@
                               legacy-get!
                               (fn []
                                 (let [bpath (str "/artifact/v1/blob/" norm-cid)
-                                      q (when (and (string? sub-id) (not (str/blank? sub-id)))
+                                      q (when (non-blank-str? sub-id)
                                           (str "?subnet=" (js/encodeURIComponent sub-id)))
                                       get-opts (when max-b {:max-bytes max-b})]
                                   (node-http-get-bytes-signed!
@@ -4098,7 +4106,7 @@
                               :relay-url base
                               :relay-only? true
                               :wire-available? false
-                              :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])}
+                              :state-snapshot (select-keys @state-atom ln-shared/env2-snapshot-keys)}
                              {:send-http-rpc! node-http-rpc-sender!}
                              (fn [rpc-res]
                                (cond
@@ -4154,7 +4162,7 @@
          "pointer" ptr
          "subnet_id" sub-id
          :blob-auth-identity id-map
-         :storage-rpc-state-snapshot (select-keys st-snap [:epoch :spend-dacs :faucet-spend-dacs])}
+         :storage-rpc-state-snapshot (select-keys st-snap ln-shared/env2-snapshot-keys)}
         cb))
      :fetch-remote-pointer-seq!
      (fn [rurl sub-id ptr-path cb]
@@ -4410,7 +4418,7 @@
   (fn [state-dir ctx conn-opts]
     (let [req-port (int (or (:control-port conn-opts) 5020))
           raw-events-out (or (:events-out conn-opts) (:events-out ctx))
-          canon-events-out (when (and (string? raw-events-out) (not (str/blank? raw-events-out)))
+          canon-events-out (when (non-blank-str? raw-events-out)
                              (.resolve node-path raw-events-out))
           _ (when-let [st-atom (:state-atom ctx)]
               (swap! st-atom assoc :events-out canon-events-out))
@@ -4630,7 +4638,7 @@
                            (:trusted-deploy-authorities opts)
                            config/default-trusted-deploy-authorities)
            state-dir (:state-dir opts)
-           policy-path (when (and (string? state-dir) (not (str/blank? state-dir)))
+           policy-path (when (non-blank-str? state-dir)
                          (.join node-path state-dir "updater-policy.edn"))
            persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
                            (try
@@ -4738,7 +4746,7 @@
                              (let [gen (:generation eff)
                                    from-poll? (boolean (:from-poll? eff))
                                    crl-url (:crl-url eff)]
-                               (when (and (string? crl-url) (not (str/blank? crl-url)))
+                               (when (non-blank-str? crl-url)
                                  (http-get-bytes!
                                   crl-url (:proxy-url eff) 15000
                                   (fn [res]
@@ -4838,7 +4846,7 @@
                                                              pk-hex (or (:pubkey-hex identity) (:pubkey identity))
                                                              wire (hub-dispatch/wrap-agent-event-with-opts
                                                                    core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
-                                                                   (ln-shared/build-outbound-env2-opts (:state-atom opts) identity opts))]
+                                                                   (ln-shared/build-outbound-env2-opts (:state-atom opts) identity opts opts))]
                                                          (send-fn wire))
                                                        (catch :default _
                                                          (fail! :mesh-send-failed))))
@@ -5142,7 +5150,7 @@
       (contains? opts :trusted-root-manifest)
       {:source :config :manifest (:trusted-root-manifest opts) :has-lkg? has-lkg?}
 
-      (and (string? explicit-path) (not (str/blank? explicit-path)))
+      (non-blank-str? explicit-path)
       {:source :override
        :manifest (when (.existsSync node-fs explicit-path) (parse-edn-file explicit-path))
        :has-lkg? has-lkg?}
@@ -5163,7 +5171,7 @@
          exp-dig (or (:expected-trust-root-digest opts)
                      (:expected-digest opts)
                      (let [ev (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
-                       (when (and (string? ev) (not (str/blank? ev))) ev)))
+                       (when (non-blank-str? ev) ev)))
          allow-ovr? (boolean (or (:allow-unpinned-override? opts)
                                  (= "1" (aget (.-env js/process) "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
          res (state-root/verify-boot-trusted-root
@@ -5250,7 +5258,7 @@
 (defn- persist-plugin-pins-node!
   "Atomically persists non-secret durable plugin pins (`plugins-pins.edn`, `0600`) in `state-dir` (`Prism L2`)."
   [state-dir pins]
-  (when (and (string? state-dir) (not (str/blank? state-dir)))
+  (when (non-blank-str? state-dir)
     (try
       (let [pfile (.join ^js node-path state-dir "plugins-pins.edn")]
         (node-shell/atomic-write-file! pfile (pr-str (or pins {})) 0600))
@@ -5303,7 +5311,7 @@
                     acc
                     (do
                       (when runtime-atom
-                        (swap! runtime-atom update-in [:service-gateway :diagnostics :rpc-wal-write-failed] (fnil inc 0)))
+                        (swap! runtime-atom update-in [:service-gateway :diagnostics :rpc-wal-write-failed] inc0))
                       wres)))
                 acc)))
           {:ok? true}
@@ -5316,7 +5324,7 @@
   [state-dir provider-pk provider-sk]
   (let [init-opts {:provider-principal provider-pk
                    :signing-configured? (some? provider-sk)}
-        wfile (when (and (string? state-dir) (not (str/blank? state-dir)))
+        wfile (when (non-blank-str? state-dir)
                 (.join ^js node-path state-dir "rpc-receipts.wal.edn"))]
     (if-not (and wfile (.existsSync ^js node-fs wfile))
       (service-gw/init-gateway-state init-opts)
@@ -5328,7 +5336,7 @@
         (catch :default _
           (-> (service-gw/init-gateway-state init-opts)
               (assoc :paid-admission-halted? true)
-              (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0))))))))
+              (update-in [:diagnostics :rpc-receipts-load-failed] inc0)))))))
 
 (defn- load-plugin-pins-node!
   "Reloads durable `plugins-pins.edn` + content-addressed plugin blobs on boot (`Lumen M1`).
@@ -5336,7 +5344,7 @@
   [state-dir opts]
   (let [init-opts {:allow-describe? (true? (:plugin-allow-describe? opts))
                    :allow-paid-billing? true}
-        pfile (when (and (string? state-dir) (not (str/blank? state-dir)))
+        pfile (when (non-blank-str? state-dir)
                 (.join ^js node-path state-dir "plugins-pins.edn"))]
     (if-not (and pfile (.existsSync ^js node-fs pfile))
       {:registry (plugin-rpc/init-plugin-registry init-opts) :sources {} :reply-routes {}}
@@ -5356,7 +5364,7 @@
 
 (defn- parse-caps-csv
   [raw]
-  (if (and (string? raw) (not (str/blank? raw)))
+  (if (non-blank-str? raw)
     (into #{}
           (keep (fn [tok]
                   (let [t (str/trim tok)
@@ -5554,7 +5562,7 @@
                                                             (assoc-in [:core :blobs (:cid pack-res)] (:blob pack-res)))
 
                                                         (and pack-res (not (:ok? pack-res)))
-                                                        (update-in rt1 [:service-gateway :diagnostics (or (:error pack-res) :capability-pack-failed)] (fnil inc 0))
+                                                        (update-in rt1 [:service-gateway :diagnostics (or (:error pack-res) :capability-pack-failed)] inc0)
 
                                                         :else rt1))))))
                                   fx @fx-cell
@@ -6084,7 +6092,7 @@
                                             (:data resp)
                                             (:error resp)
                                             (:settlement-receipt gw-send-fx)))
-                              (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] (fnil inc 0))))
+                              (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] inc0)))
                           (recur next-exec false)))))
 
                   diag-fx
@@ -6130,7 +6138,7 @@
         (if (= op-kw :mealy/launch)
           (let [minted-sid (.toString (.randomBytes node-crypto 16) "hex")
                 raw-ws (or (:workspace-dir raw-payload) (get raw-payload "workspace_dir") (get raw-payload "workspace-dir"))
-                real-ws (when (and (string? raw-ws) (not (str/blank? raw-ws)))
+                real-ws (when (non-blank-str? raw-ws)
                           (try
                             (let [rp (.realpathSync node-fs (str/trim raw-ws))]
                               (when (.isDirectory (.statSync node-fs rp)) rp))
@@ -6466,7 +6474,9 @@
                                                res-cell (make-io-cell nil)]
                                            (swap! state-atom
                                                   (fn [st]
-                                                    (let [r (hub-dispatch/handle-command st cmd-map skey)]
+                                                    (let [r (hub-dispatch/handle-command
+                                                             st cmd-map skey
+                                                             (ln-shared/build-cmd-opts st identity opts))]
                                                       (reset! res-cell r)
                                                       (:state r))))
                                            (when-let [r @res-cell]
@@ -6568,8 +6578,10 @@
                        probe-relay-cap-async! (fn [probe-url cb]
                                                 (query-statusz!
                                                  state-atom
-                                                 {:relay-url probe-url
-                                                  :relay-only? (boolean (:relay-only? opts))}
+                                                 (assoc opts
+                                                        :identity identity
+                                                        :relay-url probe-url
+                                                        :relay-only? (boolean (:relay-only? opts)))
                                                  cb))
                        _ (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
                            (ln-shared/maybe-probe-relay-env2-cap!
@@ -6868,7 +6880,7 @@
          10000
          {:pk id-pk :sk id-sk :method "GET" :path "/artifact/v1/pointer" :subnet sub}
          (fn [body]
-           (let [parsed (when (and (string? body) (not (str/blank? body)))
+           (let [parsed (when (non-blank-str? body)
                           (or (try (edn/read-string body) (catch :default _ nil))
                               (try (js->clj (js/JSON.parse body)) (catch :default _ nil))))
                  raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))

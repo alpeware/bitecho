@@ -16,6 +16,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -23,8 +24,11 @@
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sieve.core :as sieve]
+            [bitecho.sync.core :as sync-core]
+            [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
@@ -474,3 +478,251 @@
                "full_node_main.cljs resolve-shadow-pin-policy must forward :relay-state for standalone relays")
            (is (not (re-find #"\[bitecho\.rpc\.envelope-v2\b" browser-src))
                "S5 §5.7 acyclicity: shell/browser.cljc must not require bitecho.rpc.envelope-v2"))))))
+
+;; =============================================================================
+;; Wave 45b (Finding C — Leaks #1-#8): End-to-End :v 2 Emission Across All Light-Node
+;; Shell Paths & Generic External Agent Events + Non-PII Server Downgrade Forensics
+;; =============================================================================
+
+(def ^:private finding-c-test-mldsa-kp
+  (delay
+    (let [seed (crypto/sha256 (fressian/utf8->bytes "wave45b-finding-c-mldsa65-seed-v1"))
+          kp (pqc/mldsa65-keygen-deterministic seed)
+          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+      {:pk (:public-key kp)
+       :sk (:private-key kp)
+       :pid pid
+       :signer {:signer-alg :mldsa65
+                :signer-pk (:public-key kp)
+                :signer-sk (:private-key kp)
+                :principal-id pid}})))
+
+(defspec ^{:doc "Wave 45b Finding C (Leak #7): Allowlisted external agent events round-trip losslessly over Envelope v2 (:rpc/call :op :bitecho.env2/agent-event) with unspoofable outer :sender and fall through try-dispatch-relay-rpc-envelope, while internal consensus/unknown events fail closed."}
+  prop-finding-c-generic-agent-event-v2-roundtrip-and-fail-closed 20
+  (let [dsa @finding-c-test-mldsa-kp
+        relay-url "https://ns1.bitecho.org/relay/v1"
+        e2-st (assoc-in (env2/init-peer-wire-caps {:emit-v2? true})
+                        [:peer-caps relay-url] {:min-v 1 :max-v 2})]
+    (prop/for-all
+     [ev-type (gen/elements [:register-home-set :query-chain-state :artifact-blob-chunk-req
+                             :principal-rotate :submit-vouchers :lock-intent :release-intent
+                             :refund-intent :settle-intent :receive-offer-header :signaling-burn])
+      bad-type (gen/elements [:propose-block :cast-vote :tick :deliver-block :evil-internal])
+      nonce (gen/choose 1 100000)
+      epoch (gen/choose 100 900000)]
+     (let [ed-kp (crypto/generate-keypair)
+           ed-hex (basalt/bytes->hex (:public ed-kp))
+           ev {:type ev-type
+               :nonce (str "fc-" nonce)
+               :epoch epoch
+               :sender "spoofed-inner-sender"
+               :price 10
+               :subnet-id "devnet.bitecho.org"}
+           wrap-opts {:envelope-v2-emit? true
+                      :mldsa65-signer (:signer dsa)
+                      :env2-state e2-st
+                      :peer-id relay-url
+                      :epoch epoch}
+           w-res (core-mesh/wrap-agent-event-detailed ev ed-hex (:private ed-kp) nil wrap-opts)
+           wire (core-mesh/encode-agent-envelope-wire (:envelope w-res))
+           in-res (env2/decode-inbound-wire-v1-or-v2 wire {:envelope-v2-read? true :channel :http})
+           projected (:v1-message in-res)
+           rpc-probe (transport-rpc/try-dispatch-relay-rpc-envelope wire {:envelope-v2-read? true})
+           ;; Negative: forbidden/internal consensus event MUST fail closed on encode AND validate
+           bad-conv (env2/v1-event->envelope-v2 {:type bad-type :epoch epoch} {:peer-id relay-url})
+           forged-v2 {:v 2 :t :rpc/call :id "forged-1" :net env2/default-net-uri
+                      :from (:pid dsa) :to {:kind :validator :id "ns1"} :cap {:min-v 1 :max-v 2}
+                      :body {:id "forged-1" :op :bitecho.env2/agent-event
+                             :payload {:event {:type bad-type :epoch epoch}}}}
+           bad-val (env2/validate-envelope-v2 forged-v2 {:from-wire? false})]
+       (and (= :v2 (:wire-version w-res))
+            (true? (:ok? in-res))
+            (= 2 (:wire-version in-res))
+            (= ev-type (:type projected))
+            (= (:pid dsa) (:sender projected))
+            (= 2 (:envelope-version projected))
+            (= (str "fc-" nonce) (:nonce projected))
+            (false? (:handled? rpc-probe))
+            (false? (:ok? bad-conv))
+            (false? (:ok? bad-val)))))))
+
+(defspec ^{:doc "Wave 45b Finding C (Leak #7b): Unicast :receive-gossip frames (e.g. build-gossip-envelope :sealed-message / :p2p-offer) select :v2 whenever peer-id is v2-capable without requiring subnet-subscriber-ids, while mixed-subnet broadcasts continue honoring D5."}
+  prop-finding-c-unicast-gossip-selects-v2-without-subscribers 15
+  (let [dsa @finding-c-test-mldsa-kp
+        relay-url "https://ns1.bitecho.org/relay/v1"
+        e2-st (assoc-in (env2/init-peer-wire-caps {:emit-v2? true})
+                        [:peer-caps relay-url] {:min-v 1 :max-v 2})]
+    (prop/for-all
+     [unicast-kind (gen/elements [:sealed-message :p2p-offer :channel-offer :transfer])
+      seq-n (gen/choose 1 5000)]
+     (let [ed-kp (crypto/generate-keypair)
+           ed-hex (basalt/bytes->hex (:public ed-kp))
+           u-env (hub-common/build-gossip-envelope
+                  ed-hex (:private ed-kp)
+                  (fressian/encode-wire {:type unicast-kind :session-id (str "s-" seq-n) :seq seq-n})
+                  0 "devnet.bitecho.org")
+           b-env (hub-common/build-gossip-envelope
+                  ed-hex (:private ed-kp)
+                  (fressian/encode-wire {:bitecho/type :p2p-encrypted-broadcast :subnet-id "chat/simon-nexus-axiom" :seq seq-n})
+                  0 "devnet.bitecho.org")
+           opts-no-subs {:envelope-v2-emit? true
+                         :mldsa65-signer (:signer dsa)
+                         :env2-state e2-st
+                         :peer-id relay-url
+                         :subnet-subscriber-ids nil
+                         :epoch 650}
+           u-res (core-mesh/wrap-agent-event-detailed (:event u-env) ed-hex (:private ed-kp) nil opts-no-subs)
+           b-res (core-mesh/wrap-agent-event-detailed (:event b-env) ed-hex (:private ed-kp) nil opts-no-subs)]
+       (and (= :v2 (:wire-version u-res))
+            (= :v1 (:wire-version b-res)))))))
+
+(deftest wave45b-finding-c-light-node-shell-leaks-and-server-forensics-test
+  (let [dsa @finding-c-test-mldsa-kp
+        ed-kp (crypto/generate-keypair)
+        ed-hex (basalt/bytes->hex (:public ed-kp))
+        ed-priv (:private ed-kp)
+        ident {:pubkey ed-hex
+               :pubkey-hex ed-hex
+               :privkey-bytes ed-priv
+               :mldsa65-pk-hex (basalt/bytes->hex (:pk dsa))
+               :mldsa65-privkey-bytes (:sk dsa)
+               :principal-id (:pid dsa)}
+        relay-url "https://ns1.bitecho.org/relay/v1"
+        relay-origin "https://ns1.bitecho.org"
+        base-st (-> {:pubkey ed-hex
+                     :finalized-epoch 362400
+                     :epoch 362400
+                     :envelope-v2-emit? true
+                     :env2-state (env2/init-peer-wire-caps {:emit-v2? true :pin-persist? true})}
+                    (ln-shared/record-peer-env2-capability relay-url true)
+                    (ln-shared/record-peer-env2-capability relay-origin true))
+        cli-opts {:envelope-v2-emit? true :relay-url relay-url}]
+
+    (testing "Leak #8: build-outbound-env2-opts resolves :http-url in extra-opts & cli-opts"
+      (let [o1 (ln-shared/build-outbound-env2-opts base-st ident {:envelope-v2-emit? true} {:http-url "https://ns1.bitecho.org/"})
+            o2 (ln-shared/build-outbound-env2-opts base-st ident {:envelope-v2-emit? true :http-url "https://ns1.bitecho.org/"})]
+        (is (= "https://ns1.bitecho.org" (:peer-id o1)))
+        (is (= "https://ns1.bitecho.org" (:peer-id o2)))))
+
+    (testing "Leak #6: run-auto-sync-tick! upgrades :register-home-set AND unacked :sealed-message replays to :v 2"
+      (let [st-atom (atom (assoc base-st
+                                 :sessions {"sess-1" {:session-id "sess-1"
+                                                      :peer ed-hex
+                                                      :unacked-outbound {1 {:payload-bytes (fressian/encode-wire {:type :sealed-message :session-id "sess-1" :seq 1})
+                                                                            :burn 0
+                                                                            :subnet-id "devnet.bitecho.org"}}}}))
+            sync-atom (atom (sync-core/init-sync-state {:interval-ms 1000 :stall-threshold-ms 60000}))
+            sent-envs (atom [])
+            conn-atom (atom {:phase :open :send-fn (fn [e] (swap! sent-envs conj e) true)})
+            done-p (atom nil)]
+        (ln-shared/run-auto-sync-tick!
+         st-atom {:nodes {}} ident nil
+         {:conn-atom conn-atom
+          :relay-url relay-url
+          :envelope-v2-emit? true
+          :auto-register-home-set? true
+          :home-set-price 10
+          :now-ms-fn (constantly 100000)}
+         sync-atom
+         {:sync-account! (fn [_ _ _ _ _ cb] (cb {:ok? true :finalized-epoch 362401}))
+          :connection-live? (fn [_ _] true)
+          :send-all-envelopes! (fn [sfn envs] (doseq [e envs] (sfn e)) true)
+          :sync-conn-diagnostics! (fn [_ _] nil)
+          :save-state-async! (fn [_ _] nil)
+          :on-done #(reset! done-p %)})
+        (is (pos? (count @sent-envs)) "run-auto-sync-tick! should send home-set + replay envelopes")
+        (is (every? #(= 2 (:v %)) @sent-envs)
+            (str "ALL auto-sync home-set & replay envelopes MUST be :v 2 when relay is v2-capable; got: "
+                 (mapv #(select-keys % [:v :t :event]) @sent-envs)))))
+
+    (testing "Leaks #1 & #2: make-chain-state-query-callbacks & make-statusz-query-callbacks emit :v 2 wire bytes"
+      (let [env2-wrap (ln-shared/build-outbound-env2-opts base-st ident cli-opts {:peer-id relay-origin})
+            q-sent (atom nil)
+            s-sent (atom nil)
+            q-cbs (ln-shared/make-chain-state-query-callbacks
+                   :client ident ed-hex ed-priv "nonce-1" (fn [_] nil)
+                   {:api-send! (fn [_ bs _] (reset! q-sent bs))
+                    :bytes-pred fressian/bytes?
+                    :env2-wrap-opts env2-wrap})
+            s-cbs (ln-shared/make-statusz-query-callbacks
+                   :client ident (transport-rpc/make-rpc-req "st-1" :statusz {}) (fn [_] nil)
+                   {:api-send! (fn [_ bs _] (reset! s-sent bs))
+                    :bytes-pred fressian/bytes?
+                    :env2-wrap-opts env2-wrap})]
+        ((:on-open q-cbs) {:channel-id 1})
+        ((:on-open s-cbs) {:channel-id 1})
+        (is (= 2 (:v (fressian/decode-wire @q-sent))) "WebRTC :query-chain-state MUST emit :v 2 when peer is v2-capable")
+        (is (= 2 (:v (fressian/decode-wire @s-sent))) "WebRTC :statusz MUST emit :v 2 when peer is v2-capable")))
+
+    (testing "Leak #3: post-artifact-to-relay! & fetch-remote-pointer-seq! emit :v 2 Storage RPC wire bytes"
+      (let [st-atom (atom base-st)
+            ptr-sent (atom nil)
+            put-sent (atom nil)]
+        (ln-shared/fetch-remote-pointer-seq!
+         st-atom ident relay-url "bitecho.org/dev" "patches/test.txt"
+         {:bytes-pred fressian/bytes?
+          :conn-opts cli-opts
+          :send-http-rpc! (fn [_ wb _ cb]
+                            (reset! ptr-sent wb)
+                            (cb {:ok? true :rpc-res (transport-rpc/make-rpc-res "r1" true {:found false})}))
+          :url-encode identity
+          :parse-json identity
+          :http-get-pointer! (fn [_ _ cb] (cb {:status 404}))}
+         (fn [_] nil))
+        (let [hello-bs (fressian/utf8->bytes "hello")
+              hello-cid (basalt/bytes->hex (crypto/sha256 hello-bs))]
+          (ln-shared/post-artifact-to-relay!
+           relay-url "artifact-put"
+           {"ok" true
+            "subnet_id" "bitecho.org/dev"
+            :blob {:blob/cid hello-cid
+                   :blob/bytes hello-bs}
+            :pointer {:pointer/subnet "bitecho.org/dev" :pointer/path "patches/test.txt" :pointer/seq 1
+                      :pointer/target hello-cid :pointer/authority ed-hex :pointer/sig "aa"}
+            :blob-auth-identity ident
+            :storage-rpc-state-snapshot base-st
+            :env2-cli-opts cli-opts}
+           {:bytes-pred fressian/bytes?
+            :state-atom st-atom
+            :conn-opts cli-opts
+            :send-http-rpc! (fn [_ wb _ cb]
+                              (swap! put-sent (fnil conj []) wb)
+                              (cb {:ok? true :rpc-res (transport-rpc/make-rpc-res "r2" true {:stored true})}))
+            :legacy-upload! (fn [_ cb] (cb {:ok? true}))}
+           (fn [_] nil)))
+        (is (= 2 (:v (fressian/decode-wire @ptr-sent))) "fetch-remote-pointer-seq! MUST emit :v 2 Storage RPC")
+        (is (pos? (count @put-sent)))
+        (is (every? #(= 2 (:v (fressian/decode-wire %))) @put-sent)
+            "post-artifact-to-relay! MUST emit :v 2 Storage RPC")))
+
+    (testing "Leak #6c: run-serve-reconnect! upgrades recovery home-set envelopes to :v 2"
+      (let [st-atom (atom (assoc base-st :home-set ["ns1"]))
+            conn-opts-atom (atom cli-opts)
+            sent (atom [])]
+        (ln-shared/run-serve-reconnect!
+         st-atom nil conn-opts-atom ident {:nodes [{:id "ns1"}]}
+         {:apply-conn-event! (fn [_ _ _] nil)
+          :connect-validators! (fn [_ _ _ cb] (cb {:ok? true :node {:id "ns1"} :send-fn :mock-send}))
+          :sync-conn-diagnostics! (fn [_ _] nil)
+          :build-recovery-envelopes ln-shared/build-reconnect-recovery-envelopes
+          :send-all-envelopes! (fn [_ envs] (swap! sent into envs) true)}
+         (fn [_] nil))
+        (is (= 2 (count @sent)))
+        (is (every? #(= 2 (:v %)) @sent)
+            "run-serve-reconnect! MUST upgrade recovery home-set envelopes to :v 2")))
+
+    (testing "Leak #5: server_shared surfaces non-PII last_downgrade_event_type & bounded :last-downgrade-diag"
+      (let [pol (server-shared/resolve-server-shadow-pin-policy
+                 {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}}
+                 {:last-executed-finalized-epoch 362400})
+            m0 (-> (server-shared/init-server-env2-metrics)
+                   (server-shared/record-server-env2-metric {:type :rx-v2 :peer-id (:pid dsa) :authenticated? true} pol))
+            m1 (server-shared/record-server-env2-metric
+                m0 {:type :rx-v1 :peer-id (:pid dsa) :authenticated? true :event-type :register-home-set} pol)
+            sz (server-shared/server-env2-metrics->statusz-map m1)]
+        (is (= 1 (get sz "env2_would_reject_downgrade_count")))
+        (is (= "register-home-set" (get sz "last_downgrade_event_type")))
+        (is (= :env2-would-reject-downgrade (get-in m1 [:last-downgrade-diag :reason])))
+        (is (= :register-home-set (get-in m1 [:last-downgrade-diag :event-type])))
+        (is (= 1 (get-in m1 [:last-downgrade-diag :count])))
+        (is (string? (get-in m1 [:last-downgrade-diag :peer-hash])))))))

@@ -65,6 +65,8 @@
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
 
 (declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
+(def ^:private inc0 (fnil inc 0))
+(def ^:private non-blank-str? ln-shared/non-blank-str?)
 
 (defonce ^{:doc "BIP-048 §5.2 Slice B1: Single-authority JVM light-node process runtime root atom
   consolidating mesh-chunk handlers, async snapshot writers, storage/latency telemetry,
@@ -302,7 +304,7 @@
             update :telemetry
             (fn [m]
               (cond-> (assoc m :state-save-ms next-ring :state-bytes (long (or state-bytes 0)))
-                (seq effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
+                (seq effs) (update-in [:diagnostics :state-save-slow] inc0))))
      (when (and state-atom (seq effs))
        (ln-shared/inc-diag! state-atom :state-save-slow))
      effs)))
@@ -573,7 +575,7 @@
   (fn [state-file state]
     (ln-shared/save-light-state-sync!
      state-file state
-     {:on-deferred! #(swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
+     {:on-deferred! #(swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :state-save-deferred-pending-migration] inc0)
       :write-atomic! (fn [sf ^bytes encoded]
                        (locking light-state-save-lock
                          (let [t0 (System/currentTimeMillis)]
@@ -714,7 +716,7 @@
            (case (:effect eff)
              :cache-delete (delete-cache-blob! state-dir (:cid eff))
              :diagnose (let [r (:reason eff)]
-                         (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics r] (fnil inc 0))
+                         (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics r] inc0)
                          (when state-atom
                            (ln-shared/inc-diag! state-atom r)))
              nil))
@@ -732,7 +734,7 @@
     (let [norm-cid (cache/normalize-cid cid)
           hot-blob (when (and norm-cid state-atom) (get-in @state-atom [:blobs norm-cid]))
           miss! (fn [c]
-                  (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
+                  (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] inc0)
                   (when state-atom (ln-shared/inc-diag! state-atom :cache-miss))
                   {:ok? false :error :cache-miss :cid c})]
       (cond
@@ -1018,7 +1020,7 @@
        :write-cache-blob! write-cache-blob!
        :save-cache-index! save-cache-index!
        :write-state-atomic! (fn [sf bs] (jvm-shell/write-atomic-fsync! (str sf) bs))
-       :inc-diag! (fn [k] (swap! jvm-light-runtime-atom update-in [:load-diagnostics k] (fnil inc 0)))}))))
+       :inc-diag! (fn [k] (swap! jvm-light-runtime-atom update-in [:load-diagnostics k] inc0))}))))
 
 (def load-light-state!
   "Loads persisted light-node state strictly from `state.fressian`, rejecting legacy Nippy
@@ -1036,7 +1038,7 @@
                             :reason :legacy-nippy-snapshot-rejected
                             :error "legacy-nippy-snapshot-rejected"
                             :state-file (str f)}]
-                   (swap! jvm-light-runtime-atom update-in [:load-diagnostics :legacy-nippy-snapshot-rejected] (fnil inc 0))
+                   (swap! jvm-light-runtime-atom update-in [:load-diagnostics :legacy-nippy-snapshot-rejected] inc0)
                    (when-let [st-atom (:state-atom opts)]
                      (when (instance? clojure.lang.IAtom st-atom)
                        (ln-shared/inc-diag! st-atom :legacy-nippy-snapshot-rejected)))
@@ -1047,7 +1049,7 @@
                  (ln-shared/decode-and-migrate-light-state!
                   (.getAbsolutePath f) b opts
                   {:on-corrupt! (fn [eff]
-                                  (swap! jvm-light-runtime-atom update-in [:load-diagnostics :local-state-corrupt-fallback] (fnil inc 0))
+                                  (swap! jvm-light-runtime-atom update-in [:load-diagnostics :local-state-corrupt-fallback] inc0)
                                   (when-let [d-atom (:diagnostics-atom opts)]
                                     (when (instance? clojure.lang.IAtom d-atom) (swap! d-atom conj eff)))
                                   (when-let [st-atom (:state-atom opts)]
@@ -1243,7 +1245,7 @@
                                             :relay-url art-relay
                                             :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
                                             :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
-                                            :storage-rpc-state-snapshot (select-keys state [:epoch :spend-dacs :faucet-spend-dacs])})]
+                                            :storage-rpc-state-snapshot (select-keys state ln-shared/env2-snapshot-keys)})]
         (if (:ok? res)
           {:state (:state res)
            :response (cond-> {"ok" true
@@ -1305,7 +1307,7 @@
         (if (and (not= false (:ok? mig))
                  (= :encrypted-keystore-0600 (:keystore-security-tier mig)))
           (let [st' (cond-> (assoc state :keystore-security-tier :encrypted-keystore-0600)
-                      migrated? (update-in [:diagnostics :keystore-migrated-to-encrypted] (fnil inc 0)))]
+                      migrated? (update-in [:diagnostics :keystore-migrated-to-encrypted] inc0))]
             {:state st'
              :response {"ok" true
                         "cmd" "identity-migrate"
@@ -1364,7 +1366,7 @@
         corrupt-fallback? (boolean (some #(= :local-state-corrupt-fallback (:reason %)) load-diags))
         st-with-diags (reduce (fn [acc d]
                                 (if-let [r (:reason d)]
-                                  (update-in acc [:diagnostics r] (fnil inc 0))
+                                  (update-in acc [:diagnostics r] inc0)
                                   acc))
                               initial-state
                               all-diags)]
@@ -1579,7 +1581,10 @@
         (fn [client-node deliver-fn]
           (ln-shared/make-chain-state-query-callbacks
            client-node identity pubkey privkey-bytes nonce deliver-fn
-           {:api-send! api/send! :bytes-pred bytes?})))
+           {:api-send! api/send! :bytes-pred bytes?
+            :env2-wrap-opts (ln-shared/build-outbound-env2-opts
+                             (:state-atom opts) identity opts
+                             {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
        #(vreset! out %))
       @out)))
 
@@ -1635,7 +1640,7 @@
                 (when (some #(contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} (:ip %))
                             (vals (:nodes bootstrap)))
                   "https://ns1.bitecho.org"))]
-      (when (and (string? u) (not (str/blank? u)))
+      (when (non-blank-str? u)
         u))))
 
 (def maybe-sync-account-state!
@@ -1661,7 +1666,10 @@
         (fn [client-node deliver-fn]
           (ln-shared/make-statusz-query-callbacks
            client-node identity req deliver-fn
-           {:api-send! api/send! :bytes-pred bytes?})))
+           {:api-send! api/send! :bytes-pred bytes?
+            :env2-wrap-opts (ln-shared/build-outbound-env2-opts
+                             (:state-atom opts) identity opts
+                             {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
        #(vreset! out %))
       @out)))
 
@@ -1726,7 +1734,7 @@
         q-path (java.net.URLEncoder/encode norm-path "UTF-8")]
     (vec
      (keep (fn [rurl]
-             (when (and (string? rurl) (not (str/blank? rurl)))
+             (when (non-blank-str? rurl)
                (let [base (str/replace (str/trim rurl) #"/+$" "")
                      base (if (str/ends-with? base "/relay/v1")
                             (subs base 0 (- (count base) (count "/relay/v1")))
@@ -1967,7 +1975,7 @@
        (.flush writer))
      (ln-shared/emit-events-out-with-diagnostics!
       events-out-path data append-event-jsonl!
-      #(swap! jvm-light-runtime-atom update :events-out-error-count (fnil inc 0))
+      #(swap! jvm-light-runtime-atom update :events-out-error-count inc0)
       state-atom
       (fn [^Exception e]
         (binding [*out* *err*]
@@ -2330,6 +2338,7 @@
       #(ln-shared/fetch-remote-pointer-seq!
         st-atom id raw-relay-url subnet-id raw-path
         {:bytes-pred bytes?
+         :conn-opts opts
          :voucher (:voucher opts)
          :spend-dac-id (:spend-dac-id opts)
          :send-http-rpc! jvm-http-rpc-sender!
@@ -2722,7 +2731,7 @@
              "pointer" ptr
              "subnet_id" sub-id
              :blob-auth-identity id-map
-             :storage-rpc-state-snapshot (select-keys st-snap [:epoch :spend-dacs :faucet-spend-dacs])})))
+             :storage-rpc-state-snapshot (select-keys st-snap ln-shared/env2-snapshot-keys)})))
      :fetch-remote-pointer-seq!
      (fn [rurl sub-id ptr-path cb]
        (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom state-atom :identity identity})))
@@ -3032,7 +3041,7 @@
           token (basalt/bytes->hex (crypto/random-bytes 32))
           ctrl-file (io/file state-dir "control.json")
           raw-events-out (or (:events-out conn-opts) (:events-out ctx))
-          canon-events-out (when (and (string? raw-events-out) (not (str/blank? raw-events-out)))
+          canon-events-out (when (non-blank-str? raw-events-out)
                              (.getCanonicalPath (io/file raw-events-out)))
           state-atom (:state-atom ctx)
           _ (when state-atom (swap! state-atom assoc :events-out canon-events-out))
@@ -3363,7 +3372,7 @@
     (cond
       (not (:ok? tr-boot))
       (let [err-code (or (:error tr-boot) :trusted-root-manifest-unavailable)]
-        (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] (fnil inc 0))
+        (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] inc0)
         (emit-json-line! out-writer
                          {"ok" false
                           "event" "diagnose"
@@ -3428,7 +3437,7 @@
             floor-rec (reconcile-boot-mode-b-floors! state-file state-dir initial-state0 active-gen opts)
             _ (when-not (:ok? floor-rec)
                 (let [ferr (or (:error floor-rec) :mode-b-floor-release-generation-mismatch)]
-                  (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics ferr] (fnil inc 0))
+                  (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics ferr] inc0)
                   (emit-json-line! out-writer
                                    {"ok" false
                                     "event" "diagnose"
@@ -3481,7 +3490,9 @@
                                          res-ref (volatile! nil)]
                                      (swap! state-atom
                                             (fn [st]
-                                              (let [r (hub-dispatch/handle-command st cmd-map skey)]
+                                              (let [r (hub-dispatch/handle-command
+                                                       st cmd-map skey
+                                                       (ln-shared/build-cmd-opts st identity opts))]
                                                 (vreset! res-ref r)
                                                 (:state r))))
                                      (when-let [r @res-ref]
@@ -3553,8 +3564,10 @@
                                            (try
                                              (cb (query-statusz!
                                                   state-atom
-                                                  {:relay-url probe-url
-                                                   :relay-only? (boolean (:relay-only? opts))}))
+                                                  (assoc opts
+                                                         :identity identity
+                                                         :relay-url probe-url
+                                                         :relay-only? (boolean (:relay-only? opts)))))
                                              (catch Exception _ (cb {:ok? false})))))
                 _ (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
                     (ln-shared/maybe-probe-relay-env2-cap!
@@ -3568,7 +3581,7 @@
                                           :force-http? (boolean (:auto-update-force-http? opts))
                                           :prefer-manifest-first? true
                                           :mesh-connected-fn (fn [] (fn? (:send-fn @conn-atom)))
-                                          :mesh-chunk-fetch-fn (fn [cid eff] (fetch-mesh-chunks-jvm! conn-atom identity cid eff))
+                                          :mesh-chunk-fetch-fn (fn [cid eff] (fetch-mesh-chunks-jvm! conn-atom identity cid (merge opts eff {:state-atom state-atom :identity identity})))
                                           :state-dir state-dir
                                           :current-epoch-fn (fn [] (:finalized-epoch @state-atom))
                                           :on-event event-out
@@ -3935,7 +3948,7 @@
                    :lkg-recovery-action (:lkg-recovery-action tr-boot)
                    :lkg-available? (boolean (:lkg-available? tr-boot))
                    :effects (:effects tr-boot)}]
-          (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] (fnil inc 0))
+          (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] inc0)
           (emit-json-line! out-writer (ln-shared/trusted-root-boot-error-payload err-code tr-boot))
           res)
         (ln-shared/run-daemon!

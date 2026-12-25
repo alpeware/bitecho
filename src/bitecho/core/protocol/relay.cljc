@@ -23,11 +23,13 @@
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
+(def ^:private inc0 (fnil inc 0))
+(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 
 (defn normalize-pubkey-hex
   "Returns lowercase trimmed pubkey hex string (64 or 88 hex chars), else nil."
   [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (non-blank-str? s)
     (let [t (str/lower-case (str/trim s))]
       (when (or (re-matches #"[0-9a-f]{64}" t)
                 (and (= 88 (count t))
@@ -44,7 +46,7 @@
 (defn normalize-chain-state-pubkey
   "Returns canonical lowercase trimmed pubkey string (64/88 hex chars or checksum-verified `echp1...` principal), else nil."
   [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (non-blank-str? s)
     (let [t (str/lower-case (str/trim s))]
       (or (normalize-pubkey-hex t)
           (when (true? (:ok? (bech32m/bech32m->principal t)))
@@ -60,7 +62,7 @@
   "Normalizes a relay URL by trimming whitespace, stripping trailing slashes,
    and stripping any trailing `/relay/v1` or `/relay/v1/*` suffix so callers can safely append `/relay/v1/<endpoint>`."
   [relay-url]
-  (when (and (string? relay-url) (not (str/blank? relay-url)))
+  (when (non-blank-str? relay-url)
     (-> relay-url
         str/trim
         (str/replace #"/+$" "")
@@ -180,7 +182,7 @@
             new-st (-> (if (empty? remaining)
                          (update state :inboxes dissoc recip)
                          (assoc-in state [:inboxes recip] remaining))
-                       (update-in [:diagnostics :evicted] (fnil inc 0)))]
+                       (update-in [:diagnostics :evicted] inc0))]
         [new-st evicted-entry]))))
 
 (defn- enforce-inbox-byte-cap
@@ -321,7 +323,7 @@
    - Public subnets (e.g. `bitecho.org/welcome-01`) default to `:public`.
    - Unknown policy modes fail closed."
   [state subnet-id sender-pubkey dac current-epoch]
-  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+  (let [norm-sub (when (non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         norm-sender (or (principal/canonical-principal-id sender-pubkey {:allow-v0? true})
                         (normalize-pubkey-hex sender-pubkey))
@@ -419,7 +421,7 @@
    - Bounds `:welcome-rate-windows` to `:max-tracked-senders` by pruning expired buckets first
      and evicting oldest-seen senders FIFO/LRU (`[:diagnostics :welcome-rate-windows-evicted]`)."
   [state subnet-id sender-pubkey now-ms]
-  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+  (let [norm-sub (when (non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
@@ -447,8 +449,8 @@
                       :sender sender-key
                       :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] (fnil inc 0))
-                           (update-in [:diagnostics :welcome-sender-muted] (fnil inc 0)))]
+                           (update-in [:diagnostics :rejected] inc0)
+                           (update-in [:diagnostics :welcome-sender-muted] inc0))]
             {:admitted? false
              :error :welcome-sender-muted
              :state new-st
@@ -482,8 +484,8 @@
                           :now-ms eff-now}
                     new-st (-> st-clock
                                (assoc-in [:welcome-rate-windows sender-key] cur-ts)
-                               (update-in [:diagnostics :rejected] (fnil inc 0))
-                               (update-in [:diagnostics :welcome-rate-limited] (fnil inc 0)))]
+                               (update-in [:diagnostics :rejected] inc0)
+                               (update-in [:diagnostics :welcome-rate-limited] inc0))]
                 {:admitted? false
                  :error :welcome-rate-limited
                  :retry-after-ms retry-after
@@ -529,7 +531,7 @@
      (`:cleartext-rejected-on-encrypted-subnet`), while public subnets (`bitecho.org/welcome-01`,
      `devnet.bitecho.org`) allow cleartext."
   [state subnet-id inner-type inner-msg]
-  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+  (let [norm-sub (when (non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         policies (get state :subnet-policies {})
         policy (when norm-sub
@@ -599,7 +601,7 @@
      subnets default to `:public`.
    - Unknown policy modes fail closed."
   [state subnet-id reader-pubkey dac current-epoch]
-  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+  (let [norm-sub (when (non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         norm-reader (or (principal/canonical-principal-id reader-pubkey {:allow-v0? true})
                         (normalize-pubkey-hex reader-pubkey))
@@ -755,7 +757,7 @@
                                (re-find #"\"auth_v2\"\s*:\s*true" body-str)))
         v2-server? (boolean (or (true? auth-v2?)
                                 body-v2?
-                                (and (string? reason-s) (not (str/blank? reason-s)))))]
+                                (non-blank-str? reason-s)))]
     (boolean
      (and status-ok?
           (not v2-server?)
@@ -1484,15 +1486,15 @@
           (nil? wire-bytes)
           (let [diag {:effect :diagnose :reason :malformed-envelope :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] (fnil inc 0))
-                           (update-in [:diagnostics :malformed] (fnil inc 0)))]
+                           (update-in [:diagnostics :rejected] inc0)
+                           (update-in [:diagnostics :malformed] inc0))]
             {:state new-st :ok? false :error :malformed-envelope :response {"ok" false "error" "malformed-envelope"} :effects [diag]})
 
           (or (> payload-size max-payload) (> payload-size max-total))
           (let [diag {:effect :diagnose :reason :payload-too-large :size payload-size :max (min max-payload max-total) :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] (fnil inc 0))
-                           (update-in [:diagnostics :too-large] (fnil inc 0)))]
+                           (update-in [:diagnostics :rejected] inc0)
+                           (update-in [:diagnostics :too-large] inc0))]
             {:state new-st :ok? false :error :payload-too-large :response {"ok" false "error" "payload-too-large"} :effects [diag]})
 
           :else
@@ -1523,16 +1525,16 @@
               (not (map? decoded))
               (let [diag {:effect :diagnose :reason :malformed-envelope :now-ms now-ms}
                     new-st (-> state
-                               (update-in [:diagnostics :rejected] (fnil inc 0))
-                               (update-in [:diagnostics :malformed] (fnil inc 0)))]
+                               (update-in [:diagnostics :rejected] inc0)
+                               (update-in [:diagnostics :malformed] inc0))]
                 {:state new-st :ok? false :error :malformed-envelope :response {"ok" false "error" "malformed-envelope"} :effects [diag]})
 
               (not sig-ok?)
               (let [sender (or (:sender decoded) (:agent-pubkey decoded))
                     diag {:effect :diagnose :reason :invalid-signature :sender sender :now-ms now-ms}
                     new-st (-> state
-                               (update-in [:diagnostics :rejected] (fnil inc 0))
-                               (update-in [:diagnostics :invalid-sig] (fnil inc 0)))]
+                               (update-in [:diagnostics :rejected] inc0)
+                               (update-in [:diagnostics :invalid-sig] inc0))]
                 {:state new-st :ok? false :error :invalid-signature :response {"ok" false "error" "invalid-signature"} :effects [diag]})
 
               :else
@@ -1631,8 +1633,8 @@
                               :event-type (keyword ev-type)
                               :now-ms now-ms}
                         new-st (-> state
-                                   (update-in [:diagnostics :rejected] (fnil inc 0))
-                                   (update-in [:diagnostics :unsupported-event-type] (fnil inc 0)))]
+                                   (update-in [:diagnostics :rejected] inc0)
+                                   (update-in [:diagnostics :unsupported-event-type] inc0))]
                     {:state new-st
                      :ok? false
                      :error :unsupported-relay-event-type
@@ -1648,8 +1650,8 @@
                               :policy (:policy speak-admission)
                               :now-ms now-ms}
                         new-st (-> state
-                                   (update-in [:diagnostics :rejected] (fnil inc 0))
-                                   (update-in [:diagnostics :subnet-speak-denied] (fnil inc 0)))]
+                                   (update-in [:diagnostics :rejected] inc0)
+                                   (update-in [:diagnostics :subnet-speak-denied] inc0))]
                     {:state new-st
                      :ok? false
                      :error :subnet-speak-denied
@@ -1667,8 +1669,8 @@
                                     (when (map? (:diagnose conf-admission))
                                       (:diagnose conf-admission)))
                         new-st (-> state
-                                   (update-in [:diagnostics :rejected] (fnil inc 0))
-                                   (update-in [:diagnostics err-kw] (fnil inc 0)))]
+                                   (update-in [:diagnostics :rejected] inc0)
+                                   (update-in [:diagnostics err-kw] inc0))]
                     {:state new-st
                      :ok? false
                      :error err-kw
@@ -1685,8 +1687,8 @@
                               :provided burn-amt
                               :now-ms now-ms}
                         new-st (-> state
-                                   (update-in [:diagnostics :rejected] (fnil inc 0))
-                                   (update-in [:diagnostics :insufficient-burn] (fnil inc 0)))]
+                                   (update-in [:diagnostics :rejected] inc0)
+                                   (update-in [:diagnostics :insufficient-burn] inc0))]
                     {:state new-st
                      :ok? false
                      :error :insufficient-burn
@@ -1695,7 +1697,7 @@
 
                   dup-id
                   (let [diag {:effect :diagnose :reason :duplicate-envelope :envelope-id dup-id :now-ms now-ms}]
-                    {:state (update-in state [:diagnostics :duplicates] (fnil inc 0))
+                    {:state (update-in state [:diagnostics :duplicates] inc0)
                      :ok? true
                      :duplicate? true
                      :envelope-id dup-id
@@ -1815,8 +1817,8 @@
                                       :reserved (:reserved bal-chk)
                                       :now-ms now-ms}
                                 new-st (-> state
-                                           (update-in [:diagnostics :rejected] (fnil inc 0))
-                                           (update-in [:diagnostics :insufficient-balance] (fnil inc 0)))]
+                                           (update-in [:diagnostics :rejected] inc0)
+                                           (update-in [:diagnostics :insufficient-balance] inc0))]
                             {:state new-st
                              :ok? false
                              :error :insufficient-balance-at-relay
@@ -1834,8 +1836,8 @@
                                       :limit (:limit p2p-chk)
                                       :now-ms now-ms}
                                 new-st (-> state
-                                           (update-in [:diagnostics :rejected] (fnil inc 0))
-                                           (update-in [:diagnostics :unsolicited-p2p-limited] (fnil inc 0)))]
+                                           (update-in [:diagnostics :rejected] inc0)
+                                           (update-in [:diagnostics :unsolicited-p2p-limited] inc0))]
                             {:state new-st
                              :ok? false
                              :error :unsolicited-p2p-rate-limited
@@ -1856,8 +1858,8 @@
                                       :validator-pubkey sender
                                       :now-ms now-ms}
                                 new-st (-> state'
-                                           (update-in [:diagnostics :rejected] (fnil inc 0))
-                                           (update-in [:diagnostics :unknown-validator] (fnil inc 0)))]
+                                           (update-in [:diagnostics :rejected] inc0)
+                                           (update-in [:diagnostics :unknown-validator] inc0))]
                             {:state new-st
                              :ok? false
                              :error :unknown-validator
@@ -1871,7 +1873,7 @@
                                      :envelope-id envelope-id
                                      :broadcast? false}]
                             {:state (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
-                                        (update-in [:diagnostics :submitted] (fnil inc 0)))
+                                        (update-in [:diagnostics :submitted] inc0))
                              :ok? true
                              :duplicate? false
                              :envelope-id envelope-id
@@ -1905,8 +1907,8 @@
                                           :max max-lobby-bytes
                                           :now-ms now-ms}
                                     new-st (-> state'
-                                               (update-in [:diagnostics :rejected] (fnil inc 0))
-                                               (update-in [:diagnostics :lobby-too-large] (fnil inc 0)))]
+                                               (update-in [:diagnostics :rejected] inc0)
+                                               (update-in [:diagnostics :lobby-too-large] inc0))]
                                 {:state new-st
                                  :ok? false
                                  :error :lobby-payload-too-large
@@ -1969,8 +1971,8 @@
                                                       :broadcasts-ts-monotonic? ts-mono?
                                                       :last-broadcast-received-at (max now-ms prev-ts)
                                                       :next-broadcast-seq next-bseq)
-                                               (update-in [:diagnostics :submitted] (fnil inc 0))
-                                               (update-in [:diagnostics :broadcast] (fnil inc 0))
+                                               (update-in [:diagnostics :submitted] inc0)
+                                               (update-in [:diagnostics :broadcast] inc0)
                                                (cond-> (pos? total-evicted) (update-in [:diagnostics :evicted] (fnil + 0) total-evicted)))
                                     eff {:effect :forward-to-validators
                                          :envelope decoded
@@ -2040,9 +2042,9 @@
                                            (assoc-in [:inboxes] (assoc pruned-inboxes recipient trimmed-inbox))
                                            (assoc-in [:mailboxes] (assoc pruned-inboxes recipient trimmed-inbox))
                                            (assoc-in [:inbox-seqs recipient] next-seq)
-                                           (update-in [:diagnostics :submitted] (fnil inc 0))
-                                           (update-in [:diagnostics :delivered] (fnil inc 0))
-                                           (cond-> inboxes-full? (update-in [:diagnostics :evicted-recipient-inboxes] (fnil inc 0)))
+                                           (update-in [:diagnostics :submitted] inc0)
+                                           (update-in [:diagnostics :delivered] inc0)
+                                           (cond-> inboxes-full? (update-in [:diagnostics :evicted-recipient-inboxes] inc0))
                                            (cond-> (pos? evicted-count) (update-in [:diagnostics :evicted] (fnil + 0) evicted-count)))
                                 eff {:effect :forward-to-validators
                                      :envelope decoded
@@ -2072,13 +2074,13 @@
         (if-not (:ok? v)
           (let [diag {:effect :diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] (fnil inc 0))
+                           (update-in [:diagnostics :rejected] inc0)
                            (cond->
-                            (= :poll-auth-failed (:error v)) (update-in [:diagnostics :auth-failed] (fnil inc 0))
-                            (= :poll-skew-exceeded (:error v)) (update-in [:diagnostics :skew-exceeded] (fnil inc 0))
-                            (= :poll-replay-rejected (:error v)) (update-in [:diagnostics :replay-rejected] (fnil inc 0))
-                            (= :poll-rate-limited (:error v)) (update-in [:diagnostics :rate-limited] (fnil inc 0))
-                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced (fnil inc 0))))]
+                            (= :poll-auth-failed (:error v)) (update-in [:diagnostics :auth-failed] inc0)
+                            (= :poll-skew-exceeded (:error v)) (update-in [:diagnostics :skew-exceeded] inc0)
+                            (= :poll-replay-rejected (:error v)) (update-in [:diagnostics :replay-rejected] inc0)
+                            (= :poll-rate-limited (:error v)) (update-in [:diagnostics :rate-limited] inc0)
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)))]
             {:state new-st
              :ok? false
              :error (:error v)
@@ -2100,7 +2102,7 @@
                 state-with-nonce (if v2?
                                    (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
                                    (-> (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms) (:pruned-nonces v))
-                                       (update :diagnostics update :legacy-wallclock-poll-auth (fnil inc 0))))
+                                       (update :diagnostics update :legacy-wallclock-poll-auth inc0)))
                 raw-since-seq (long (or (:since-seq event) 0))
                 raw-since-bseq (long (or (:since-broadcast-seq event) 0))
                 max-inbox-seq (long (get-in state [:inbox-seqs norm-pk] 0))
@@ -2152,9 +2154,9 @@
                                denied-bcast-count
                                (count explicit-denied-subs))
                 watermark-reset? (or reset-seq? reset-bseq?)
-                new-st (cond-> (update-in state-with-nonce [:diagnostics :polled] (fnil inc 0))
+                new-st (cond-> (update-in state-with-nonce [:diagnostics :polled] inc0)
                          watermark-reset?
-                         (update-in [:diagnostics :watermark-reset] (fnil inc 0))
+                         (update-in [:diagnostics :watermark-reset] inc0)
                          (pos? denied-count)
                          (update-in [:diagnostics :subnet-read-denied] (fnil + 0) denied-count))
                 effs (cond-> []
@@ -2192,13 +2194,13 @@
         (if-not (:ok? v)
           (let [diag {:effect :diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
-                           (update :diagnostics update :rejected (fnil inc 0))
+                           (update :diagnostics update :rejected inc0)
                            (cond->
-                            (= :poll-auth-failed (:error v)) (update :diagnostics update :auth-failed (fnil inc 0))
-                            (= :poll-skew-exceeded (:error v)) (update :diagnostics update :skew-exceeded (fnil inc 0))
-                            (= :poll-replay-rejected (:error v)) (update :diagnostics update :replay-rejected (fnil inc 0))
-                            (= :poll-rate-limited (:error v)) (update :diagnostics update :rate-limited (fnil inc 0))
-                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced (fnil inc 0))))]
+                            (= :poll-auth-failed (:error v)) (update :diagnostics update :auth-failed inc0)
+                            (= :poll-skew-exceeded (:error v)) (update :diagnostics update :skew-exceeded inc0)
+                            (= :poll-replay-rejected (:error v)) (update :diagnostics update :replay-rejected inc0)
+                            (= :poll-rate-limited (:error v)) (update :diagnostics update :rate-limited inc0)
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)))]
             {:state new-st
              :ok? false
              :error (:error v)
@@ -2220,13 +2222,13 @@
                 state-with-nonce (if v2?
                                    (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
                                    (-> (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms) (:pruned-nonces v))
-                                       (update :diagnostics update :legacy-wallclock-poll-auth (fnil inc 0))))
+                                       (update :diagnostics update :legacy-wallclock-poll-auth inc0)))
                 existing-inbox (get-in state [:inboxes norm-pk] [])
                 new-inbox (filterv (fn [e] (> (long (:relay-seq e)) ack-seq)) existing-inbox)
                 pruned-count (- (count existing-inbox) (count new-inbox))
                 new-st (-> state-with-nonce
                            (assoc-in [:inboxes norm-pk] new-inbox)
-                           (update :diagnostics update :acked (fnil inc 0)))]
+                           (update :diagnostics update :acked inc0))]
             {:state new-st
              :ok? true
              :response (cond-> {"ok" true
@@ -2237,7 +2239,7 @@
              :effects []})))
 
       (let [diag {:effect :diagnose :reason :unknown-relay-event :event-type (:type event) :now-ms now-ms}
-            new-st (update-in state [:diagnostics :rejected] (fnil inc 0))]
+            new-st (update-in state [:diagnostics :rejected] inc0)]
         {:state new-st
          :ok? false
          :error :unknown-relay-event
@@ -2286,7 +2288,7 @@
                    (assoc-in [:inboxes recipient] trimmed)
                    (assoc-in [:mailboxes recipient] trimmed)
                    (assoc-in [:inbox-seqs recipient] next-seq)
-                   (update-in [:diagnostics :delivered] (fnil inc 0)))]
+                   (update-in [:diagnostics :delivered] inc0))]
     {:state new-st
      :recipient recipient
      :relay-seq next-seq}))
@@ -2394,13 +2396,13 @@
                           sig
                           {:dsa-provider dsa-provider
                            :require-pqc-identity? require-pqc-identity?})))
-        has-socket-ip? (and (string? trusted-socket-addr) (not (str/blank? trusted-socket-addr)))]
+        has-socket-ip? (non-blank-str? trusted-socket-addr)]
     (cond
       (and (not sig-valid?) (not has-socket-ip?))
       {:ok? false
        :status 400
        :error :missing-trusted-socket-addr
-       :defense-state (update-in def0 [:diagnostics :missing-trusted-socket-addr] (fnil inc 0))
+       :defense-state (update-in def0 [:diagnostics :missing-trusted-socket-addr] inc0)
        :effects [{:fx/type :fx/diagnose
                   :code :missing-trusted-socket-addr
                   :phase :chain-state-http}]}
@@ -2430,7 +2432,7 @@
           {:ok? false
            :status 403
            :error :unauthorized-chain-state-cosign
-           :defense-state (update-in def1 [:diagnostics :unauthorized-chain-state-cosign] (fnil inc 0))
+           :defense-state (update-in def1 [:diagnostics :unauthorized-chain-state-cosign] inc0)
            :effects (conj (vec effs1)
                           {:fx/type :fx/diagnose
                            :code :unauthorized-chain-state-cosign
@@ -2521,13 +2523,16 @@
                                   (let [s (or (:verified-sender v2-res)
                                               (get-in v2-res [:envelope :from])
                                               (:from v2-res))]
-                                    (when (and (string? s) (not (str/blank? s)))
+                                    (when (non-blank-str? s)
                                       (str/lower-case (str/trim s)))))))
          valid-v1-sig? (boolean (and (map? decoded)
                                      (not v2-candidate?)
                                      (verify-envelope-signature decoded)))
          v1-mixed-gossip? (boolean (and valid-v1-sig? (env2/v1-mixed-subnet-gossip-frame? decoded)))
          v1-sub-id (when v1-mixed-gossip? (env2/extract-v1-mixed-gossip-subnet-id decoded))
+         v1-ev-type (when valid-v1-sig?
+                      (let [et (or (get-in decoded [:event :type]) (:type decoded) (:bitecho/type decoded))]
+                        (when (keyword? et) et)))
          norm-v1-sender (when valid-v1-sig?
                           (normalize-pubkey-hex (or (:sender decoded)
                                                     (:agent-pubkey decoded)
@@ -2541,7 +2546,8 @@
                 :source-id (str "principal:" verified-principal)
                 :source-pubkey verified-principal}
          (not v2-verified-sender) (assoc :v1-mixed-subnet-gossip? v1-mixed-gossip?)
-         (and (not v2-verified-sender) (string? v1-sub-id)) (assoc :subnet-id v1-sub-id))
+         (and (not v2-verified-sender) (string? v1-sub-id)) (assoc :subnet-id v1-sub-id)
+         (and (not v2-verified-sender) (keyword? v1-ev-type)) (assoc :event-type v1-ev-type))
        {:authenticated? false
         :traffic-class :unauthenticated-ingress
         :source-id fallback-ip

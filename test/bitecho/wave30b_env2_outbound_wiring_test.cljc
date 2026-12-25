@@ -180,7 +180,9 @@
                               :net-uri env2/default-net-uri
                               :epoch 344700})
                       res (if (= mode :opt-in-v1-only-event)
-                            (hub-dispatch/handle-command state {"cmd" "query-chain-state" "epoch" 344700} privkey-bytes opts)
+                            (hub-dispatch/maybe-upgrade-command-envelopes
+                             state [(assoc rpc-env :event {:type :legacy-unsupported-event :subnet-id "devnet.bitecho.org"})]
+                             privkey-bytes opts)
                             (hub-dispatch/maybe-upgrade-command-envelopes state [rpc-env] privkey-bytes opts))
                       env (first (:net-envelopes res))
                       st' (:state res)

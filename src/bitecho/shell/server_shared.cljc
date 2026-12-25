@@ -1891,20 +1891,32 @@
            eff-sub-min-v (or (:subnet-min-version extra)
                              (when (string? sub-id)
                                (get-in policy [:subnet-policies sub-id :min-wire-version])))
-           [next-e2 _fx] (env2/record-shadow-pin-observation
-                          prev-e2
-                          (cond-> {:peer-id peer-id
-                                   :wire-version wire-version
-                                   :authenticated? (true? authenticated?)
-                                   :epoch (:epoch policy)
-                                   :alias-registry (:alias-registry policy)
-                                   :pin-persist? true
-                                   :unpin-epoch (:unpin-epoch policy)
-                                   :transport-tag (or (:transport-tag policy) :server)}
-                            (true? (:v1-mixed-subnet-gossip? extra)) (assoc :v1-mixed-subnet-gossip? true)
-                            (some? eff-sub-min-v) (assoc :subnet-min-version eff-sub-min-v)))]
+           [next-e2 fx] (env2/record-shadow-pin-observation
+                         prev-e2
+                         (cond-> {:peer-id peer-id
+                                  :wire-version wire-version
+                                  :authenticated? (true? authenticated?)
+                                  :epoch (:epoch policy)
+                                  :alias-registry (:alias-registry policy)
+                                  :pin-persist? true
+                                  :unpin-epoch (:unpin-epoch policy)
+                                  :transport-tag (or (:transport-tag policy) :server)}
+                           (true? (:v1-mixed-subnet-gossip? extra)) (assoc :v1-mixed-subnet-gossip? true)
+                           (some? eff-sub-min-v) (assoc :subnet-min-version eff-sub-min-v)))
+           dg-fx (some #(when (= :env2-would-reject-downgrade (:code %)) %) fx)
+           ev-t (when (keyword? (:event-type extra)) (:event-type extra))
+           dg-stats (:shadow-pin-stats next-e2)
+           dg-diag (when dg-fx
+                     (cond-> {:effect :diagnose
+                              :reason :env2-would-reject-downgrade
+                              :peer-hash (:last-downgrade-peer-hash dg-stats)
+                              :count (:would-reject-downgrade-count dg-stats)}
+                       ev-t (assoc :event-type ev-t)
+                       (keyword? (:op extra)) (assoc :op (:op extra))))]
        (cond-> (assoc metrics-map :env2-state next-e2)
-         (not= prev-e2 next-e2) (assoc :shadow-pins-dirty? true))))))
+         (not= prev-e2 next-e2) (assoc :shadow-pins-dirty? true)
+         dg-diag (assoc :last-downgrade-diag dg-diag)
+         (and dg-fx ev-t) (assoc :last-downgrade-event-type ev-t))))))
 
 (defn record-server-env2-metric
   "Pure reducer applying a Wave 30A/39 metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`, `:fallback-v1`, `:rejected-v2`)
@@ -2010,7 +2022,8 @@
              :peer-id (:source-pubkey auth-src)
              :authenticated? true
              :v1-mixed-subnet-gossip? (true? (:v1-mixed-subnet-gossip? auth-src))}
-      (string? (:subnet-id auth-src)) (assoc :subnet-id (:subnet-id auth-src)))))
+      (string? (:subnet-id auth-src)) (assoc :subnet-id (:subnet-id auth-src))
+      (keyword? (:event-type auth-src)) (assoc :event-type (:event-type auth-src)))))
 
 (defn plan-server-shadow-pin-persist
   "Pure Wave 39 debounced/flush planner for `<state-dir>/env2-shadow-pins.edn`.
@@ -2083,7 +2096,9 @@
      "env2_would_reject_downgrade_count" (:would-reject-downgrade-count sh)
      "env2_unpinned_v1_rx_count" (:unpinned-v1-rx-count sh)
      "env2_mixed_subnet_v1_gossip_allowed_count" (:mixed-subnet-v1-gossip-allowed-count sh)
-     "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh)}))
+     "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh)
+     "last_downgrade_event_type" (when (keyword? (:last-downgrade-event-type m))
+                                   (name (:last-downgrade-event-type m)))}))
 
 (defn format-validator-env2-statusz-suffix
   "Formats canonical Wave 30 key=value counter tokens for validator text `/statusz`."
@@ -2268,7 +2283,9 @@
                                       :peer-id snd
                                       :authenticated? true
                                       :v1-mixed-subnet-gossip? mixed?}
-                               (string? sub-id) (assoc :subnet-id sub-id))))}))
+                               (string? sub-id) (assoc :subnet-id sub-id)
+                               (keyword? (:type u)) (assoc :event-type (:type u))
+                               (keyword? (:op u)) (assoc :op (:op u)))))}))
       (let [probe (when (or (fressian/bytes? raw-msg) (env2/envelope-v2-candidate-map? raw-msg))
                     (try (env2/decode-inbound-wire-v1-or-v2 raw-msg unwrap-opts)
                          (catch #?(:clj Exception :cljs :default) _ nil)))

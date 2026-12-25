@@ -394,10 +394,11 @@
    (let [sub-id (str (or (:subnet-id event) "global"))
          clean (dissoc event :sender :sender-pubkey-bytes :rng)
          effective-dac (or dac (:dac event))
-         v2-candidate (when (and (map? opts)
-                                 (true? (:envelope-v2-emit? opts))
-                                 (fn? (:envelope-v2-encoder opts)))
-                        ((:envelope-v2-encoder opts) clean pubkey privkey effective-dac opts))]
+         v2-raw (when (and (map? opts)
+                           (true? (:envelope-v2-emit? opts))
+                           (fn? (:envelope-v2-encoder opts)))
+                  ((:envelope-v2-encoder opts) clean pubkey privkey effective-dac opts))
+         v2-candidate (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)]
      (if (and (map? v2-candidate)
               (= 2 (:v v2-candidate))
               (map? (:proof v2-candidate)))
