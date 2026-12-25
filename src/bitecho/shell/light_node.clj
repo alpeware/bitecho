@@ -423,7 +423,7 @@
   ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet epoch]
    (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk method path subnet epoch false))
   ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet epoch force-v1?]
-   (when (and (string? rpc-pk) (not (str/blank? rpc-pk)) (bytes? rpc-sk))
+   (when (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
      (let [ts (System/currentTimeMillis)
            nonce (str ts "-" (java.util.UUID/randomUUID))
            hdrs (core-infra/sign-http-read-auth
@@ -458,7 +458,7 @@
    counted Rule 5 `:http-auth-v1-n1-fallback` and retries ONCE with legacy v1."
   [^HttpClient client state-atom url rpc-pk rpc-sk path subnet timeout-ms body-handler]
   (let [ep (synced-epoch-from-state state-atom)
-        has-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (bytes? rpc-sk))
+        has-creds? (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
         send-once (fn [force-v1?]
                     (let [bldr (-> (HttpRequest/newBuilder (URI/create url))
                                    (.timeout (Duration/ofMillis (long timeout-ms)))
@@ -2117,7 +2117,7 @@
                                              b (ln-shared/ingest-p2p-https-poll-batch!
                                                 state-atom poll-res relay-base-url privkey-bytes emit-event!
                                                 send-routed-envelopes! p2p-peers-atom ingress-peers-atom
-                                                since-mseq since-bseq basalt/hex->bytes nil)]
+                                                since-mseq since-bseq basalt/hex->bytes nil (:env2-ctx dial-info))]
                                          (try (Thread/sleep 250) (catch InterruptedException _ (reset! on-close-fired? true)))
                                          (recur (:since-mseq b) (:since-bseq b)))))))
                             (.setDaemon true)
@@ -3739,6 +3739,7 @@
                                   poll-res since-mseq since-bseq state-atom state-file identity
                                   p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url
                                   {:hex->bytes basalt/hex->bytes
+                                   :opts opts
                                    :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
                                    :fetch-keybox-bundle! fetch-keybox-bundle-jvm!
                                    :save-state-async! save-light-state-async!

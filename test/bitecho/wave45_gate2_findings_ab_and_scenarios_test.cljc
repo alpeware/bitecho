@@ -23,7 +23,10 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as server-ctx]
@@ -910,3 +913,243 @@
                         {:type :put-blob :sender rogue-pid :rotation-registry forged-reg})]
         (is (not (:admitted? adm-forged))
             "Forged event :rotation-registry MUST NOT override verified server (:rotation-registry state)")))))
+
+;; =============================================================================
+;; Wave 45d (Finding E): Reactive & RTO Maintenance Emit Paths Upgrade to Envelope v2
+;; =============================================================================
+
+(defn- make-finding-e-session-fixture
+  "Builds a real open two-party session (`alice` = rotated ML-DSA-65 light-node under test,
+   `bob` = peer) via `offer -> accept -> send`, yielding:
+   - `alice-st`: `:connected? true`, `:envelope-v2-emit? true`, `:peer-caps` recording `:v2`
+     for `relay-url`, and an authentic unacked `:outbox` entry (`:last-sent-ms 0`) eligible
+     for 30s RTO retransmit.
+   - `bob-wire`: a real signed `:v 1` `:sealed-message` from `bob` to `alice` that triggers
+     an automatic `:session-ack` reply inside `handle-wire-payload`."
+  [seed-str relay-url]
+  (let [alice-id (make-rotated-identity (str seed-str "-alice"))
+        bob-id (make-rotated-identity (str seed-str "-bob"))
+        alice-dsa (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "dsa-a-" seed-str))))
+        alice-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key alice-dsa)))
+        alice-pub (:ed-spki alice-id)
+        alice-sk (:private (:ed-kp alice-id))
+        alice-rot-reg (assoc (principal/init-rotation-registry)
+                             :prev->new {alice-pub {:v1-id alice-pid :epoch 10}
+                                         (:v0-pid alice-id) {:v1-id alice-pid :epoch 10}}
+                             :new->prev {alice-pid alice-pub})
+        bob-pub (:ed-spki bob-id)
+        bob-sk (:private (:ed-kp bob-id))
+        a0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pub}
+                                          {:epoch 363500 :economy-enabled? false :subnet-id "devnet.bitecho.org"})
+               (assoc :connected? true :finalized-epoch 363500 :balance 500000 :relay-url relay-url))
+        b0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pub}
+                                          {:epoch 363500 :economy-enabled? false :subnet-id "devnet.bitecho.org"})
+               (assoc :connected? true :finalized-epoch 363500 :balance 500000 :relay-url relay-url))
+        extract-gossip-msg (fn [envs]
+                             (some (fn [e]
+                                     (when-let [p (get-in e [:event :message :payload])]
+                                       (fressian/decode-wire p)))
+                                   envs))
+        off (hub-dispatch/handle-command a0 {"cmd" "offer" "callee" bob-pub "price" 0 "burn" 0} alice-sk)
+        sid (get-in off [:response "session_id"])
+        b1 (:state (hub-session/handle-wire-offer b0 (extract-gossip-msg (:net-envelopes off)) bob-sk))
+        acc (hub-dispatch/handle-command b1 {"cmd" "accept" "session_id" sid} bob-sk)
+        a1 (:state (hub-session/handle-wire-accept (:state off) (extract-gossip-msg (:net-envelopes acc)) alice-sk))
+        a2-send (hub-dispatch/handle-command a1 {"cmd" "send" "session_id" sid "text" (str "rto-" seed-str)} alice-sk)
+        alice-st (-> (:state a2-send)
+                     (update-in [:sessions sid :outbox]
+                                (fn [ob] (into {} (map (fn [[k v]] [k (assoc v :last-sent-ms 0 :sent-at 0)]) ob))))
+                     (assoc :security-flags {:envelope-v2-emit? true :envelope-v2-pin-persist? true}
+                            :env2-state (-> (env2/init-peer-wire-caps {:pin-persist? true})
+                                            (assoc-in [:peer-caps (ln-shared/normalize-env2-peer-key relay-url)]
+                                                      {:max-v 2 :supports-v2? true :source :probe}))))
+        bob-send (hub-dispatch/handle-command (:state acc) {"cmd" "send" "session_id" sid "text" (str "hi-alice-" seed-str)} bob-sk)
+        bob-env (first (:net-envelopes bob-send))
+        bob-wire (fressian/encode-wire (extract-gossip-msg (:net-envelopes bob-send)))
+        alice-identity {:pubkey-hex alice-pub
+                        :privkey-bytes alice-sk
+                        :principal-id alice-pid
+                        :mldsa65-pk-hex (basalt/bytes->hex (:public-key alice-dsa))
+                        :mldsa65-privkey-bytes (:private-key alice-dsa)}]
+    {:alice-id (assoc alice-id :v1-pid alice-pid :rot-reg alice-rot-reg)
+     :bob-id bob-id
+     :sid sid
+     :alice-st alice-st
+     :alice-identity alice-identity
+     :bob-env bob-env
+     :bob-wire bob-wire
+     :bob-hex (basalt/bytes->hex bob-wire)}))
+
+(defspec ^{:doc "Wave 45d Finding E: verifies all reactive & RTO maintenance emit paths upgrade outbound unicast :receive-gossip envelopes to Envelope v2 with zero relay downgrades."}
+  prop-finding-e-reactive-and-rto-envelopes-upgrade-to-v2-zero-downgrade 15
+  (prop/for-all [seed-id (gen/fmap #(str "w45d-e-" %) gen/nat)]
+                (let [relay-url "https://ns2.bitecho.org/relay/v1"
+                      {:keys [alice-id alice-st alice-identity bob-hex bob-wire]}
+                      (make-finding-e-session-fixture seed-id relay-url)
+                      cli-opts {:envelope-v2-emit? true :envelope-v2-pin-persist? true :relay-url relay-url}
+                      ;; Relay pinned to alice :v2 (so ANY raw :v1 unicast increments downgrade!)
+                      relay-pins0 (first (env2/record-shadow-pin-observation
+                                          (env2/init-peer-wire-caps {:pin-persist? true})
+                                          {:peer-id (:v1-pid alice-id)
+                                           :wire-version :v2
+                                           :authenticated? true
+                                           :epoch 363500
+                                           :alias-registry (:rot-reg alice-id)
+                                           :pin-persist? true}))
+                      verify-no-downgrade (fn [emitted-envs]
+                                            (and (seq emitted-envs)
+                                                 (every? #(= 2 (:v %)) emitted-envs)
+                                                 (every?
+                                                  (fn [e]
+                                                    (let [wb (core-mesh/encode-agent-envelope-wire e)
+                                                          res (env2/decode-inbound-wire-v1-or-v2
+                                                               wb {:envelope-v2-read? true :channel :http :allow-v0? false})
+                                                          [pins1 _] (env2/record-shadow-pin-observation
+                                                                     relay-pins0
+                                                                     {:peer-id (:verified-sender res)
+                                                                      :wire-version :v2
+                                                                      :authenticated? (true? (:ok? res))
+                                                                      :epoch 363500
+                                                                      :alias-registry (:rot-reg alice-id)
+                                                                      :pin-persist? true})]
+                                                      (and (:ok? res)
+                                                           (= 2 (:wire-version res))
+                                                           (zero? (:would-reject-downgrade-count
+                                                                   (env2/shadow-pin-status-summary pins1))))))
+                                                  emitted-envs)))
+                      ;; 1. run-serve-maintenance-tick! (30s RTO retransmit-unacked-outbox)
+                      sa1 (atom alice-st)
+                      rto-sent (atom [])
+                      _ (ln-shared/run-serve-maintenance-tick!
+                         sa1 (atom {:transport :http-relay :relay-url relay-url :send-fn (constantly true)})
+                         (atom {}) (atom {}) alice-identity nil cli-opts
+                         {:save-state-async! (fn [_ _] nil)
+                          :send-routed-envelopes! (fn [envs _ _ _ _ _] (swap! rto-sent into envs))
+                          :emit! (fn [_] nil)
+                          :dispatch-cmd! (fn [_] nil)})
+                      ;; 2. ingest-relay-poll-batch! (inbound :sealed-message -> auto :session-ack)
+                      sa2 (atom alice-st)
+                      poll-routed (atom [])
+                      poll-sub (atom [])
+                      _ (ln-shared/ingest-relay-poll-batch!
+                         {"messages" [{"seq" 1 "envelope_hex" bob-hex}] "broadcasts" []}
+                         0 0 sa2 nil alice-identity (atom {}) (atom {}) (atom {})
+                         {:transport :validator-dc :send-fn (constantly true)} relay-url
+                         {:hex->bytes basalt/hex->bytes
+                          :event-out (fn [_] nil)
+                          :opts cli-opts
+                          :send-routed-envelopes! (fn [envs _ _ _ _ _] (swap! poll-routed into envs))
+                          :submit-relay! (fn [_ env] (swap! poll-sub conj env))})
+                      ;; 3. poll-and-ingest-relay-once! (auto-envs returned to run-ctl!)
+                      sa3 (atom alice-st)
+                      once-envs (atom nil)
+                      _ (ln-shared/poll-and-ingest-relay-once!
+                         relay-url alice-identity sa3 nil cli-opts
+                         {:poll-relay! (fn [_ _ _ _ cb] (cb {"messages" [{"seq" 1 "envelope_hex" bob-hex}] "broadcasts" []}))
+                          :hex->bytes basalt/hex->bytes
+                          :ack-relay! (fn [_ _ _ _ _] nil)}
+                         (fn [envs] (reset! once-envs envs)))
+                      ;; 4. make-client-callbacks :on-message (validator DataChannel inbound)
+                      sa4 (atom alice-st)
+                      dc-sent (atom [])
+                      cbs (ln-shared/make-client-callbacks
+                           :fake-node (atom 1) (fn [_] nil) (atom (constantly true))
+                           (assoc cli-opts :identity alice-identity :state-atom sa4 :peer-id relay-url
+                                  :p2p-peers-atom (atom {}) :ingress-peers-atom (atom {}))
+                           {:with-state-lock! (fn [_ f] (f))
+                            :node-transport-ip (constantly "127.0.0.1")
+                            :send-routed-envelopes! (fn [envs _ _ _ _ _] (swap! dc-sent into envs))
+                            :dispatch-auto-reply! (fn [envs _ _ _ _ _ _] (swap! dc-sent into envs))})
+                      _ ((:on-message cbs) {:payload bob-wire})]
+                  (and (verify-no-downgrade @rto-sent)
+                       (pos? (long (or (get-in @sa1 [:diagnostics :env2-tx-count]) 0)))
+                       (verify-no-downgrade @poll-routed)
+                       (verify-no-downgrade @poll-sub)
+                       (verify-no-downgrade @once-envs)
+                       (verify-no-downgrade @dc-sent)))))
+
+(deftest wave45d-finding-e-p2p-ingress-direct-n1-and-d5-preservation-test
+  (let [relay-url "https://ns3.bitecho.org/relay/v1"
+        {:keys [alice-id bob-id alice-st alice-identity bob-wire bob-hex]}
+        (make-finding-e-session-fixture "w45d-unit" relay-url)
+        cli-opts {:envelope-v2-emit? true :envelope-v2-pin-persist? true :relay-url relay-url}
+        env2-ctx {:identity alice-identity :opts cli-opts :peer-id relay-url}]
+    (testing "Finding E5 (M1): ingest-p2p-https-poll-batch! and make-p2p-dc-peer-handlers thread :env2-ctx to upgrade mesh-routed auto-replies to :v 2"
+      (let [sa-https (atom alice-st)
+            sent-https (atom [])
+            _ (ln-shared/ingest-p2p-https-poll-batch!
+               sa-https {"messages" [{"seq" 1 "envelope_hex" bob-hex}] "broadcasts" []}
+               relay-url (:privkey-bytes alice-identity) nil
+               (fn [envs _ _ _ _ _] (swap! sent-https into envs))
+               (atom {}) (atom {}) 0 0 basalt/hex->bytes nil env2-ctx)
+            sa-dc (atom alice-st)
+            sent-dc (atom [])
+            dc-h (ln-shared/make-p2p-dc-peer-handlers
+                  {:state-atom sa-dc :p2p-peers-atom (atom {}) :ingress-peers-atom (atom {})
+                   :peer-pk (:ed-spki bob-id) :sid "s-dc" :privkey-bytes (:privkey-bytes alice-identity)
+                   :send-routed-envelopes! (fn [envs _ _ _ _ _] (swap! sent-dc into envs))
+                   :cand {:host "127.0.0.1" :port 9000}
+                   :dial-info {:peer-pk (:ed-spki bob-id) :env2-ctx env2-ctx}
+                   :normalize-fingerprint identity :client-node nil
+                   :get-channel-id (constantly 1) :assigned-gen (atom 1)
+                   :on-close-fired? (atom false) :bytes-pred (constantly false)
+                   :api-send! (constantly true) :api-close! (constantly nil)})
+            _ ((:on-message dc-h) {:payload bob-wire})]
+        (is (and (seq @sent-https) (every? #(= 2 (:v %)) @sent-https))
+            "HTTPS P2P poll caller MUST upgrade mesh-routed :session-ack to Envelope v2")
+        (is (and (seq @sent-dc) (every? #(= 2 (:v %)) @sent-dc))
+            "DataChannel P2P handler caller MUST upgrade mesh-routed :session-ack via (:env2-ctx dial-info)")))
+
+    (testing "Finding E6 + L2: direct P2P N-1 preservation on open leg, AND automatic :v 2 upgrade if direct-send fails mid-flight onto mesh"
+      (let [sa (atom alice-st)
+            bob-norm (hub-common/normalize-pubkey-hex (:ed-spki bob-id))
+            p2p-peers (atom {bob-norm {:send-fn (constantly false)}})
+            direct-env (assoc (hub-common/build-gossip-envelope
+                               (:ed-spki alice-id) (:private (:ed-kp alice-id))
+                               (hub-common/freeze-payload {:bitecho/type :session-ack :session-id "s1"})
+                               0 "devnet.bitecho.org")
+                              :p2p-direct? true :p2p-peer bob-norm)
+            out-with-leg (ln-shared/upgrade-reactive-envelopes!
+                          sa [direct-env] alice-identity cli-opts relay-url p2p-peers (atom {}))
+            out-no-leg (ln-shared/upgrade-reactive-envelopes!
+                        sa [direct-env] alice-identity cli-opts relay-url (atom {}) (atom {}))
+            mesh-captured (atom [])
+            _ (ln-shared/route-net-envelope!
+               (first out-with-leg) (fn [e] (swap! mesh-captured conj e) true)
+               p2p-peers (atom {}) sa (:privkey-bytes alice-identity))]
+        (is (true? (:p2p-direct? (first out-with-leg)))
+            "Open direct P2P leg MUST preserve :p2p-direct? N-1 envelope for direct leg")
+        (is (= 2 (:v (first out-no-leg)))
+            "When NO direct P2P leg is open, envelope falls back to mesh and MUST upgrade to :v 2")
+        (is (= 2 (:v (first @mesh-captured)))
+            "L2: When direct-send returns false and route-net-envelope! falls back to mesh, mesh submission MUST upgrade to :v 2")))
+
+    (testing "Finding E7: D5 mixed-subnet broadcast stays :v 1 when subnet has unpinned v1 subscriber"
+      (let [sa (atom alice-st)
+            bcast-env (hub-common/build-gossip-envelope
+                       (:ed-spki alice-id) (:private (:ed-kp alice-id))
+                       (hub-common/freeze-payload {:bitecho/type :p2p-broadcast
+                                                   :type :p2p-broadcast
+                                                   :subnet-id "chat/simon-nexus-axiom"
+                                                   :sender (:ed-spki alice-id)
+                                                   :seq 1 :text "mixed" :epoch 363500})
+                       0 "chat/simon-nexus-axiom")
+            out (ln-shared/upgrade-reactive-envelopes!
+                 sa [bcast-env] alice-identity
+                 (assoc cli-opts :subnet-subscriber-ids ["unpinned-browser-v1"])
+                 relay-url (atom {}) (atom {}))]
+        (is (not= 2 (:v (first out)))
+            "D5 mixed-subnet broadcast with unpinned v1 subscriber MUST stay :v 1")))
+
+    (testing "Finding E8 (M2): merge-diagnostics-deltas! preserves concurrent sibling diagnostic increments without full-map clobber"
+      (let [sa (atom (assoc alice-st :diagnostics {:env2-tx-count 10 :auto-sync-failed 3}))
+            ;; Simulate a concurrent thread incrementing :auto-sync-failed and :env2-tx-count between snapshot and merge
+            before-diag (:diagnostics @sa)
+            _ (swap! sa #(-> % (update-in [:diagnostics :auto-sync-failed] inc)
+                             (update-in [:diagnostics :env2-tx-count] inc)))
+            after-diag (update before-diag :env2-tx-count inc)]
+        (ln-shared/merge-diagnostics-deltas! sa before-diag after-diag)
+        (is (= 4 (get-in @sa [:diagnostics :auto-sync-failed]))
+            "Concurrent sibling counter increment MUST NOT be overwritten")
+        (is (= 12 (get-in @sa [:diagnostics :env2-tx-count]))
+            "Delta (+1) MUST compose cleanly with concurrent increment (+1) => 12")))))

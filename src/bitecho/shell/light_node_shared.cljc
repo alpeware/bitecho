@@ -57,6 +57,10 @@
 
 (declare atom-instance? emit-legacy-artifact-rep-envelopes? close-p2p-peer-entry!)
 (def ^:private inc0 (fnil inc 0))
+(defn try-nil
+  "Invokes `(f)` or `(f a)` returning `nil` on exception."
+  ([f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
+  ([f a] (try (f a) (catch #?(:clj Exception :cljs :default) _ nil))))
 (defn non-blank-str?
   "Returns true iff `x` is a non-blank string."
   [x]
@@ -72,10 +76,10 @@
   (when a (swap! a update-in [:diagnostics k] inc0)))
 
 (defn- safe-parse-json [parse-json body]
-  (try (parse-json body) (catch #?(:clj Exception :cljs :default) _ nil)))
+  (try-nil parse-json body))
 
 (defn- safe-read-edn [body]
-  (try (edn/read-string body) (catch #?(:clj Exception :cljs :default) _ nil)))
+  (try-nil edn/read-string body))
 
 (defn- resp-ok? [resp]
   (if (map? resp)
@@ -120,15 +124,13 @@
 
 (defn- close-entry! [entry]
   (when-let [cf (when (map? entry) (:close-fn entry))]
-    (when (fn? cf)
-      (try (cf) (catch #?(:clj Throwable :cljs :default) _ nil)))))
+    (when (fn? cf) (try-nil cf))))
 
 (defn- sync-conn-diag! [io state-atom conn-atom]
   ((:sync-conn-diagnostics! io) state-atom conn-atom))
 
 (defn- save-state-safe! [io state-file state-atom]
-  (try ((:save-state-async! io) state-file @state-atom)
-       (catch #?(:clj Throwable :cljs :default) _ nil)))
+  (try-nil #((:save-state-async! io) state-file @state-atom)))
 
 (defn- identity-pubkey [identity]
   (or (:pubkey-hex identity) (:pubkey identity)))
@@ -353,8 +355,7 @@
           pk-hex (:mldsa65-pk-hex pqc-opts)
           sk (:mldsa65-privkey-bytes pqc-opts)
           pk-bytes (when (non-blank-str? pk-hex)
-                     (try (basalt/hex->bytes pk-hex)
-                          (catch #?(:clj Exception :cljs :default) _ nil)))]
+                     (try-nil basalt/hex->bytes pk-hex))]
       (when (and pk-bytes sk)
         (cond-> {:signer-alg :mldsa65
                  :signer-pk pk-bytes
@@ -410,8 +411,7 @@
   "Wave 30B (W4): Applies verified config-pointer `:domains :envelope-v2` override to `state-atom`."
   [state-atom ptr]
   (when state-atom
-    (try (swap! state-atom apply-config-pointer-env2-override ptr)
-         (catch #?(:clj Exception :cljs :default) _ nil))))
+    (try-nil #(swap! state-atom apply-config-pointer-env2-override ptr))))
 
 (defn resolve-light-node-effective-env2-policy
   "Wave 30B (W4): Resolves effective Envelope v2 policy with strict precedence:
@@ -481,8 +481,7 @@
   "Wave 30B (W2) + Wave 34A: Atom wrapper around `record-peer-env2-capability`."
   [state-atom peer-id supports-v2?]
   (when (and state-atom (true? supports-v2?) (normalize-env2-peer-key peer-id))
-    (try (swap! state-atom record-peer-env2-capability peer-id true)
-         (catch #?(:clj Exception :cljs :default) _ nil))))
+    (try-nil #(swap! state-atom record-peer-env2-capability peer-id true))))
 
 (defn should-probe-peer-env2-cap?
   "Wave 34A (Lumen L1): Pure cooldown guard (`0` new atoms) returning `true` iff `peer-id`
@@ -503,7 +502,7 @@
   [state-atom cli-opts relay-url now-ms probe-fn]
   (if-not (and state-atom (fn? probe-fn))
     false
-    (let [st (try @state-atom (catch #?(:clj Exception :cljs :default) _ nil))
+    (let [st (try-nil deref state-atom)
           pol (resolve-light-node-effective-env2-policy st cli-opts)
           norm-key (normalize-env2-peer-key relay-url)]
       (if (and (true? (:ok? pol))
@@ -511,10 +510,8 @@
                norm-key
                (should-probe-peer-env2-cap? st norm-key now-ms))
         (do
-          (try (swap! state-atom assoc-in [:env2-state :peer-probe-ms norm-key] (long now-ms))
-               (catch #?(:clj Exception :cljs :default) _ nil))
-          (try (probe-fn relay-url (fn [_] nil))
-               (catch #?(:clj Exception :cljs :default) _ nil))
+          (try-nil #(swap! state-atom assoc-in [:env2-state :peer-probe-ms norm-key] (long now-ms)))
+          (try-nil #(probe-fn relay-url (fn [_] nil)))
           true)
         false))))
 
@@ -528,7 +525,7 @@
    (let [st (if (map? state-or-atom)
               state-or-atom
               (when state-or-atom
-                (try @state-or-atom (catch #?(:clj Exception :cljs :default) _ nil))))
+                (try-nil deref state-or-atom)))
          pol (resolve-light-node-effective-env2-policy st cli-opts)
          emit? (and (true? (:ok? pol)) (true? (:envelope-v2-emit? pol)))
          signer (when emit? (or (identity->mldsa65-signer ident)
@@ -569,6 +566,85 @@
   ([st identity cli-opts peer-id]
    (merge (identity->pqc-cmd-opts identity)
           (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id})))))
+
+(defn- direct-p2p-leg-open?
+  [env p2p-peers-atom ingress-peers-atom]
+  (when (and (map? env) (:p2p-direct? env))
+    (when-let [norm-target (hub-common/normalize-pubkey-hex (:p2p-peer env))]
+      (let [p2p-entry (when (atom-instance? p2p-peers-atom) (get @p2p-peers-atom norm-target))
+            ing-entry (when (atom-instance? ingress-peers-atom) (get @ingress-peers-atom norm-target))
+            ing-send (if (map? ing-entry) (:send-fn ing-entry) ing-entry)]
+        (boolean (or (:send-fn p2p-entry) ing-send))))))
+
+(defn- resolve-mesh-peer-id
+  [st conn-res cli-opts explicit-peer-id]
+  (or explicit-peer-id
+      (when (map? conn-res) (or (get-in conn-res [:node :id]) (:relay-url conn-res)))
+      (:peer-id cli-opts)
+      (:relay-url cli-opts)
+      (:relay-url st)))
+
+(defn- assoc-dial-env2-ctx
+  [dial-info identity opts peer-id]
+  (if (and (map? dial-info) (map? identity))
+    (assoc dial-info :env2-ctx (cond-> {:identity identity}
+                                 (map? opts) (assoc :opts opts)
+                                 peer-id (assoc :peer-id peer-id)))
+    dial-info))
+
+(defn merge-diagnostics-deltas!
+  "Merges per-key numeric diagnostic counter deltas (and changed non-numeric entries)
+   from `before-diag` -> `after-diag` into `state-atom` without overwriting concurrent updates."
+  [state-atom before-diag after-diag]
+  (when (and (atom-instance? state-atom) (not= before-diag after-diag))
+    (when-let [changes (seq
+                        (keep (fn [[k v]]
+                                (let [prev (get before-diag k)]
+                                  (when (not= prev v)
+                                    (if (and (number? v) (or (nil? prev) (number? prev)))
+                                      [:inc k (- (long v) (long (or prev 0)))]
+                                      [:set k v]))))
+                              after-diag))]
+      (swap! state-atom
+             (fn [cur]
+               (reduce (fn [acc [op k v]]
+                         (if (= :inc op)
+                           (update-in acc [:diagnostics k] (fnil + 0) v)
+                           (assoc-in acc [:diagnostics k] v)))
+                       cur
+                       changes))))))
+
+(defn upgrade-reactive-envelopes!
+  "Wave 45d (Finding E): Upgrades reactive/maintenance `:net-envelopes` (`retransmit-unacked-outbox`,
+   `handle-wire-payload` auto-replies, and relay poll follow-ups) to Envelope v2 when `:envelope-v2-emit?`
+   is enabled, merging per-key `:diagnostics` deltas into `state-atom` while preserving `D5` mixed-subnet
+   `:v 1` broadcasts and open direct P2P N-1 legs (with automatic `:v 2` upgrade on mesh fallback)."
+  ([state-atom envs identity cli-opts peer-id]
+   (upgrade-reactive-envelopes! state-atom envs identity cli-opts peer-id nil nil))
+  ([state-atom envs identity cli-opts peer-id p2p-peers-atom ingress-peers-atom]
+   (if-not (and (seq envs) (atom-instance? state-atom) (map? identity))
+     envs
+     (let [st @state-atom
+           eff-peer (resolve-mesh-peer-id st nil cli-opts peer-id)
+           env2-opts (build-outbound-env2-opts st identity cli-opts (when eff-peer {:peer-id eff-peer}))]
+       (if-not (true? (:envelope-v2-emit? env2-opts))
+         envs
+         (let [priv (:privkey-bytes identity)
+               [st' out-envs]
+               (reduce (fn [[acc-st acc-envs] env]
+                         (if (direct-p2p-leg-open? env p2p-peers-atom ingress-peers-atom)
+                           [acc-st (conj acc-envs
+                                         (if (map? env)
+                                           (with-meta env {::mesh-fallback-upgrade
+                                                           #(first (upgrade-reactive-envelopes!
+                                                                    state-atom [%] identity cli-opts eff-peer))})
+                                           env))]
+                           (let [u (hub-dispatch/maybe-upgrade-command-envelopes acc-st [env] priv env2-opts)]
+                             [(:state u) (into acc-envs (:net-envelopes u))])))
+                       [st []]
+                       envs)]
+           (merge-diagnostics-deltas! state-atom (:diagnostics st) (:diagnostics st'))
+           out-envs))))))
 
 (defn- upgrade-raw-envelopes
   "Upgrades raw v1 session/recovery envelopes to Envelope v2 when emit is enabled."
@@ -654,10 +730,13 @@
                                        (atom-instance? send-fn-atom) @send-fn-atom
                                        (fn? send-fn-atom) send-fn-atom
                                        :else nil)]
-                          (try
-                            (not (false? (sfn env)))
-                            (catch #?(:clj Throwable :cljs :default) _
-                              false))
+                          (let [mesh-env (if-let [up (when (map? env) (::mesh-fallback-upgrade (meta env)))]
+                                           (or (try-nil up env) env)
+                                           env)]
+                            (try
+                              (not (false? (sfn mesh-env)))
+                              (catch #?(:clj Throwable :cljs :default) _
+                                false)))
                           false))]
     (cond
       (:p2p-broadcast? env)
@@ -967,9 +1046,11 @@
                                             (dispatch-wire-effects! (:effects res) io identity state-atom state-file (:event-out conn-opts) relay-url))
                                           (if (seq (:p2p-dials res))
                                             (doseq [dial-info (:p2p-dials res)]
-                                              ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info))
+                                              ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit!
+                                                                    (assoc-dial-env2-ctx dial-info identity conn-opts relay-url)))
                                             (when-let [dial-info (:p2p-dial res)]
-                                              ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info)))
+                                              ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit!
+                                                                    (assoc-dial-env2-ctx dial-info identity conn-opts relay-url))))
                                           (when-let [close-info (:p2p-close-peer res)]
                                             (close-p2p-peer-entry! state-atom p2p-peers-atom ingress-peers-atom close-info))
                                           (let [finish-resp!
@@ -1397,26 +1478,33 @@
                    privkey-bytes)]
       (reset! state-atom (:state cmd-res))
       (when (and state-file save-state!)
-        (try (save-state! state-file (:state cmd-res))
-             (catch #?(:clj Throwable :cljs :default) _ nil)))
+        (try-nil #(save-state! state-file (:state cmd-res))))
       (when emit-event!
         (doseq [ev (:stdout-events cmd-res)] (emit-event! ev)))
       cmd-res)))
 
 (defn ingest-p2p-wire-payload!
   "Shared inbound P2P wire payload handler: updates `state-atom`, emits stdout events,
-   and routes any follow-up `:net-envelopes`."
-  [state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom]
-  (when (and payload state-atom)
-    (let [r (hub-dispatch/handle-wire-payload
-             @state-atom payload privkey-bytes
-             {:transport-ip transport-ip :now-ms (now-ms)})]
-      (reset! state-atom (:state r))
-      (when emit-event!
-        (doseq [ev (:stdout-events r)] (emit-event! ev)))
-      (when (and send-routed! (seq (:net-envelopes r)))
-        (send-routed! (:net-envelopes r) nil p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))
-      r)))
+   and routes any follow-up `:net-envelopes` (upgrading mesh-bound replies to Envelope v2
+   when optional `env2-ctx` `{:identity :opts :peer-id}` is supplied)."
+  ([state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom]
+   (ingest-p2p-wire-payload! state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom nil))
+  ([state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom env2-ctx]
+   (when (and payload state-atom)
+     (let [r (hub-dispatch/handle-wire-payload
+              @state-atom payload privkey-bytes
+              {:transport-ip transport-ip :now-ms (now-ms)})]
+       (reset! state-atom (:state r))
+       (when emit-event!
+         (doseq [ev (:stdout-events r)] (emit-event! ev)))
+       (when (and send-routed! (seq (:net-envelopes r)))
+         (let [envs (if (map? (:identity env2-ctx))
+                      (upgrade-reactive-envelopes!
+                       state-atom (:net-envelopes r) (:identity env2-ctx) (:opts env2-ctx)
+                       (:peer-id env2-ctx) p2p-peers-atom ingress-peers-atom)
+                      (:net-envelopes r))]
+           (send-routed! envs nil p2p-peers-atom ingress-peers-atom state-atom privkey-bytes)))
+       r))))
 
 (defn make-p2p-on-close-fn
   "Builds a generation-guarded `on-close` callback for a P2P peer leg (Rules 4 & 5)."
@@ -1475,8 +1563,7 @@
         existing-p2p (when p2p-peers-atom (get @p2p-peers-atom peer-pk))
         save-state! (:save-state-async! io)]
     (when (and force? existing-p2p)
-      (when-let [cf (:close-fn existing-p2p)]
-        (try (cf) (catch #?(:clj Throwable :cljs :default) _ nil)))
+      (when-let [cf (:close-fn existing-p2p)] (try-nil cf))
       (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer-pk)))
     (if (and (not force?) existing-p2p (:send-fn existing-p2p))
       (emit-p2p-channel-state! state-atom privkey-bytes emit-event!
@@ -1614,8 +1701,7 @@
                 save-state! (fn [st]
                               (when (and (not peek?) state-file)
                                 (when-let [sf (or (:save-state-async! io) (:save-state! io))]
-                                  (try (sf state-file st)
-                                       (catch #?(:clj Throwable :cljs :default) _ nil)))))
+                                  (try-nil #(sf state-file st)))))
                 safe-poll-once!
                 (fn [on-polled]
                   (if-not poll-wanted?
@@ -1634,11 +1720,11 @@
                                    (fn [auto-envs] (on-polled (vec (or auto-envs [])))))
                           (catch #?(:clj Throwable :cljs :default) e
                             (when-let [diag-fn (:on-diagnose! io)]
-                              (try (diag-fn {:event "diagnose"
-                                             :reason "mcp-standalone-poll-failed"
-                                             :verb (str (or verb ""))
-                                             :error (str (or #?(:clj (.getMessage e) :cljs (.-message e)) e))})
-                                   (catch #?(:clj Throwable :cljs :default) _ nil)))
+                              (try-nil diag-fn
+                                       {:event "diagnose"
+                                        :reason "mcp-standalone-poll-failed"
+                                        :verb (str (or verb ""))
+                                        :error (str (or #?(:clj (.getMessage e) :cljs (.-message e)) e))}))
                             (on-polled [])))))))
                 after-sync!
                 (fn [sync-res]
@@ -1919,8 +2005,7 @@
                             initial-state ((:apply-startup-diagnostics! io) (:state hyd) identity)
                             _ ((:emit-stderr! io) (:security-flags-event hyd))
                             _ (when (:needs-save? hyd)
-                                (try ((:save-state! io) state-file initial-state)
-                                     (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                (try-nil #((:save-state! io) state-file initial-state)))
                             state-atom ((:make-state-atom io) initial-state)
                             effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
                         (execute-hydrated-command-async!
@@ -2020,8 +2105,7 @@
     (doseq [item all-items]
       (let [env-raw (or (get item "envelope_hex") (get item "envelope")
                         (get item :envelope_hex) (get item :envelope))
-            wire-bytes (when env-raw (try ((:hex->bytes io) (str env-raw))
-                                          (catch #?(:clj Throwable :cljs :default) _ nil)))]
+            wire-bytes (when env-raw (try-nil #((:hex->bytes io) (str env-raw))))]
         (when wire-bytes
           (let [st0 @state-atom
                 r (hub-dispatch/handle-wire-payload
@@ -2038,14 +2122,18 @@
             (when (seq (:effects r))
               (dispatch-wire-effects! (:effects r) io identity state-atom state-file (:event-out io) effective-relay-url))
             (when-let [dial-info (:p2p-dial r)]
-              ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) (:event-out io) dial-info))
+              ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) (:event-out io)
+                                    (assoc-dial-env2-ctx dial-info identity (:opts io) effective-relay-url)))
             (when (seq (:net-envelopes r))
-              ((:send-routed-envelopes! io) (:net-envelopes r) (:send-fn conn-res)
-                                            p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))
-              (when (and (not= :http-relay (:transport conn-res)) (:submit-relay! io))
-                (doseq [env (remove :p2p-direct? (:net-envelopes r))]
-                  (try ((:submit-relay! io) effective-relay-url env)
-                       (catch #?(:clj Throwable :cljs :default) _ nil)))))))))
+              (let [envs (upgrade-reactive-envelopes!
+                          state-atom (:net-envelopes r) identity (:opts io)
+                          (resolve-mesh-peer-id @state-atom conn-res (:opts io) effective-relay-url)
+                          p2p-peers-atom ingress-peers-atom)]
+                ((:send-routed-envelopes! io) envs (:send-fn conn-res)
+                                              p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))
+                (when (and (not= :http-relay (:transport conn-res)) (:submit-relay! io))
+                  (doseq [env (remove :p2p-direct? envs)]
+                    (try-nil #((:submit-relay! io) effective-relay-url env))))))))))
     {:new-mseq new-mseq
      :new-bseq new-bseq
      :had-items? (boolean (or (seq msgs) (seq bcasts) (> new-bseq since-bseq)))}))
@@ -2055,35 +2143,39 @@
    - F-5: 30s Outbox RTO retransmit across open sessions
    - F-6: Gated autonomous P2P re-offers with exponential backoff."
   [state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts io]
-  (try
-    (let [t (now-ms)
-          st @state-atom]
-      (doseq [[sid _] (:sessions st)]
-        (try
-          (let [rx-res (hub-dispatch/retransmit-unacked-outbox @state-atom sid t 30000)]
-            (when (not= @state-atom (:state rx-res))
-              (reset! state-atom (:state rx-res))
-              (when (some? state-file)
-                ((:save-state-async! io) state-file @state-atom))
-              (when (seq (:net-envelopes rx-res))
-                ((:send-routed-envelopes! io) (:net-envelopes rx-res) (:send-fn @conn-atom)
-                                              p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity)))
-              (doseq [evt (:stdout-events rx-res)]
-                ((:emit! io) evt))))
-          (catch #?(:clj Throwable :cljs :default) _ nil)))
-      (doseq [{:keys [session-id cmd]} (light-rt/plan-auto-reoffer-commands @state-atom t (:autonomous? opts))]
-        (swap! state-atom hub-dispatch/record-reoffer-attempt session-id t)
-        (when (some? state-file)
-          ((:save-state-async! io) state-file @state-atom))
-        ((:dispatch-cmd! io) cmd)))
-    (catch #?(:clj Throwable :cljs :default) _ nil)))
+  (try-nil
+   (fn []
+     (let [t (now-ms)
+           st @state-atom]
+       (doseq [[sid _] (:sessions st)]
+         (try-nil
+          #(let [rx-res (hub-dispatch/retransmit-unacked-outbox @state-atom sid t 30000)]
+             (when (not= @state-atom (:state rx-res))
+               (reset! state-atom (:state rx-res))
+               (when (some? state-file)
+                 ((:save-state-async! io) state-file @state-atom))
+               (when (seq (:net-envelopes rx-res))
+                 (let [conn-val (when (atom-instance? conn-atom) @conn-atom)
+                       envs (upgrade-reactive-envelopes!
+                             state-atom (:net-envelopes rx-res) identity opts
+                             (resolve-mesh-peer-id @state-atom conn-val opts nil)
+                             p2p-peers-atom ingress-peers-atom)]
+                   ((:send-routed-envelopes! io) envs (:send-fn conn-val)
+                                                 p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))))
+               (doseq [evt (:stdout-events rx-res)]
+                 ((:emit! io) evt))))))
+       (doseq [{:keys [session-id cmd]} (light-rt/plan-auto-reoffer-commands @state-atom t (:autonomous? opts))]
+         (swap! state-atom hub-dispatch/record-reoffer-attempt session-id t)
+         (when (some? state-file)
+           ((:save-state-async! io) state-file @state-atom))
+         ((:dispatch-cmd! io) cmd))))))
 
 (defn cleanup-serve-resources!
   "Shared graceful teardown for `run-serve!` resources."
   [{:keys [daemon-running? release-lock! p2p-peers-atom ingress-peers-atom peer-ice-pwds
            conn-atom conn-opts apply-conn-event! ctrl-svc stop-mdns! ingress-listener]}]
   (when daemon-running? (reset! daemon-running? false))
-  (when release-lock! (try (release-lock!) (catch #?(:clj Throwable :cljs :default) _ nil)))
+  (when release-lock! (try-nil release-lock!))
   (when p2p-peers-atom
     (doseq [[_ entry] @p2p-peers-atom]
       (close-entry! entry))
@@ -2096,11 +2188,11 @@
   (when (and conn-atom apply-conn-event!)
     (apply-conn-event! conn-atom {:type :shutdown :generation (long (or (:generation @conn-atom) 0))} conn-opts))
   (when (and ctrl-svc (:stop! ctrl-svc))
-    (try ((:stop! ctrl-svc)) (catch #?(:clj Throwable :cljs :default) _ nil)))
+    (try-nil (:stop! ctrl-svc)))
   (when stop-mdns!
-    (try (stop-mdns!) (catch #?(:clj Throwable :cljs :default) _ nil)))
+    (try-nil stop-mdns!))
   (when-let [stop-fn (:stop! ingress-listener)]
-    (try (stop-fn) (catch #?(:clj Throwable :cljs :default) _ nil))))
+    (try-nil stop-fn)))
 
 ;; =============================================================================
 ;; 7. Shared Client Callbacks, Relay Poll-Once, Wait-Event & Ctl (`Batch 4`)
@@ -2136,7 +2228,7 @@
            (when-let [payload (:payload evt)]
              (when-not (and (:try-dispatch-chunk-res! io) ((:try-dispatch-chunk-res! io) payload))
                (when-let [on-msg (:on-message ctx)]
-                 (try (on-msg payload) (catch #?(:clj Throwable :cljs :default) _ nil)))
+                 (try-nil #(on-msg payload)))
                (when state-atom
                  (let [res ((:with-state-lock! io)
                             ctx
@@ -2165,14 +2257,23 @@
                    (when (and event-out (seq (:stdout-events res)))
                      (doseq [ev (:stdout-events res)] (event-out ev)))
                    (when-let [dial-info (:p2p-dial res)]
-                     ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom ctx) (:ingress-peers-atom ctx)
-                                           (:mdns-atom ctx) (:privkey-bytes identity) event-out dial-info))
+                     (let [conn-val (when (atom-instance? conn-atom) @conn-atom)]
+                       ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom ctx) (:ingress-peers-atom ctx)
+                                             (:mdns-atom ctx) (:privkey-bytes identity) event-out
+                                             (assoc-dial-env2-ctx dial-info identity ctx
+                                                                  (resolve-mesh-peer-id @state-atom conn-val ctx nil)))))
                    (when (seq (:net-envelopes res))
-                     (if (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) (:net-envelopes res))
-                       ((:send-routed-envelopes! io) (:net-envelopes res) send-fn-atom
-                                                     (:p2p-peers-atom ctx) (:ingress-peers-atom ctx) state-atom (:privkey-bytes identity))
-                       ((:dispatch-auto-reply! io) (:net-envelopes res) send-fn-atom state-atom
-                                                   conn-atom event-out reconnect-fn cb-opts))))))))))
+                     (let [orig-envs (:net-envelopes res)
+                           conn-val (when (atom-instance? conn-atom) @conn-atom)
+                           envs (upgrade-reactive-envelopes!
+                                 state-atom orig-envs identity ctx
+                                 (resolve-mesh-peer-id @state-atom conn-val ctx nil)
+                                 (:p2p-peers-atom ctx) (:ingress-peers-atom ctx))]
+                       (if (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) orig-envs)
+                         ((:send-routed-envelopes! io) envs send-fn-atom
+                                                       (:p2p-peers-atom ctx) (:ingress-peers-atom ctx) state-atom (:privkey-bytes identity))
+                         ((:dispatch-auto-reply! io) envs send-fn-atom state-atom
+                                                     conn-atom event-out reconnect-fn cb-opts)))))))))))
      :on-error
      (fn [evt]
        (when (str/includes? (str (:message evt)) "Fingerprint")
@@ -2235,8 +2336,7 @@
                (reduce
                 (fn [acc item]
                   (let [env-raw (item-envelope-hex item)
-                        wire-bytes (when env-raw (try ((:hex->bytes io) (str env-raw))
-                                                      (catch #?(:clj Throwable :cljs :default) _ nil)))]
+                        wire-bytes (when env-raw (try-nil (:hex->bytes io) (str env-raw)))]
                     (if-not wire-bytes
                       acc
                       (let [r (hub-dispatch/handle-wire-payload
@@ -2250,8 +2350,11 @@
                           (dispatch-wire-effects! (:effects r) io identity state-atom state-file (:event-out opts) relay-url))
                         (when (and (:p2p-dial r) (:p2p-peers-atom opts))
                           ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom opts) (:ingress-peers-atom opts)
-                                                (:mdns-atom opts) priv-bytes (:event-out opts) (:p2p-dial r)))
-                        (into acc (:net-envelopes r))))))
+                                                (:mdns-atom opts) priv-bytes (:event-out opts)
+                                                (assoc-dial-env2-ctx (:p2p-dial r) identity opts relay-url)))
+                        (into acc (upgrade-reactive-envelopes!
+                                   state-atom (:net-envelopes r) identity opts relay-url
+                                   (:p2p-peers-atom opts) (:ingress-peers-atom opts)))))))
                 []
                 all-items)]
            (when (and (not (:peek? opts)) state-file
@@ -2261,10 +2364,9 @@
              (let [ack-ep (let [st @state-atom
                                 ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
                             (when (pos? ep) ep))]
-               (try ((:ack-relay! io) relay-url pk-hex priv-bytes new-mseq
-                                      (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
-                                        ack-ep (assoc :poll-epoch ack-ep)))
-                    (catch #?(:clj Throwable :cljs :default) _ nil))))
+               (try-nil #((:ack-relay! io) relay-url pk-hex priv-bytes new-mseq
+                                           (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
+                                             ack-ep (assoc :poll-epoch ack-ep))))))
            (on-done auto-envs)))))))
 
 (defn- parse-optional-timeout-ms
@@ -2941,7 +3043,7 @@
       (not (:ok? v))
       v
 
-      (or (not (string? pubkey-hex)) (str/blank? pubkey-hex) (nil? privkey-bytes))
+      (or (not (non-blank-str? pubkey-hex)) (nil? privkey-bytes))
       {:ok? false
        :error :missing-signing-credentials
        :diagnose {:effect :diagnose
@@ -2989,7 +3091,7 @@
           (not (:ok? v))
           (on-built v)
 
-          (or (not (string? pubkey-hex)) (str/blank? pubkey-hex))
+          (not (non-blank-str? pubkey-hex))
           (on-built {:ok? false
                      :error :missing-signing-credentials
                      :diagnose {:effect :diagnose :type :diagnose :reason :missing-signing-credentials :op (:op rpc-req)}})
@@ -3035,12 +3137,10 @@
                _ (when state-atom
                    (cond
                      (= :v2 (:wire-version built))
-                     (try (swap! state-atom update-in [:diagnostics :env2-tx-count] inc0)
-                          (catch #?(:clj Exception :cljs :default) _ nil))
+                     (try-nil #(inc-diag! state-atom :env2-tx-count))
 
                      (true? (:envelope-v2-emit? (resolve-light-node-env2-wrap-opts opts)))
-                     (try (swap! state-atom update-in [:diagnostics :env2-fallback-v1-count] inc0)
-                          (catch #?(:clj Exception :cljs :default) _ nil))))
+                     (try-nil #(inc-diag! state-atom :env2-fallback-v1-count))))
                wire-bytes (:wire-bytes built)
                http-url (or (:http-url opts) (:relay-url opts))
                relay-endpoint (storage-rpc-relay-endpoint http-url)
@@ -3903,14 +4003,13 @@
          (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
    :on-message
    (fn [evt]
-     (try
-       (let [payload (:payload evt)
+     (try-nil
+      #(let [payload (:payload evt)
              msg (if ((:bytes-pred io) payload)
                    (fressian/decode-wire payload)
                    (fressian/strip-untrusted-crypto-tags payload))]
          (when (and (map? msg) (= :chain-state-snapshot (or (:bitecho/type msg) (:type msg))))
-           (settle! msg)))
-       (catch #?(:clj Throwable :cljs :default) _ nil)))
+           (settle! msg)))))
    :on-error (fn [_] (settle! nil))
    :on-close (fn [_] (settle! nil))})
 
@@ -3934,8 +4033,8 @@
            (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
      :on-message
      (fn [evt]
-       (try
-         (let [payload (:payload evt)
+       (try-nil
+        #(let [payload (:payload evt)
                decoded (if ((:bytes-pred io) payload)
                          (fressian/decode-wire payload)
                          (fressian/strip-untrusted-crypto-tags payload))
@@ -3944,8 +4043,7 @@
                       (= :rpc-res (:type inner))
                       (= req-id (:req-id inner))
                       (:ok? (rpc/validate-rpc-res inner)))
-             (settle! inner)))
-         (catch #?(:clj Throwable :cljs :default) _ nil)))
+             (settle! inner)))))
      :on-error (fn [_] (settle! nil))
      :on-close (fn [_] (settle! nil))}))
 
@@ -3955,11 +4053,11 @@
   [res client-node channel-id send-fn close-node!]
   (cond
     (= res :bad-fingerprint)
-    (do (try (close-node! client-node) (catch #?(:clj Throwable :cljs :default) _ nil))
+    (do (try-nil #(close-node! client-node))
         {:ok? false :error "bad-fingerprint"})
 
     (or (= res :timeout) (= res :connect-failed) (not res))
-    (do (try (close-node! client-node) (catch #?(:clj Throwable :cljs :default) _ nil))
+    (do (try-nil #(close-node! client-node))
         {:ok? false :error "listener-disabled"})
 
     :else
@@ -3979,16 +4077,14 @@
   (let [{:keys [state-atom conn-atom event-out state-file p2p-peers-atom mdns-atom]} opts]
     (fn [peer-node]
       (when-let [prep! (:prepare-peer-node! io)] (prep! peer-node))
-      (try ((:set-max-message-size! io) peer-node) (catch #?(:clj Throwable :cljs :default) _ nil))
+      (try-nil #((:set-max-message-size! io) peer-node))
       (let [peer-key ((:peer-node-key io) peer-node)
             ingress-peer-state (atom {:peer-cid 0
                                       :bound-sender nil
                                       :bound-gen nil
                                       :on-close-fired? false})
             peer-send! (fn [env]
-                         (let [payload (try
-                                         (if ((:bytes-pred io) env) env (core-mesh/encode-agent-envelope-wire env))
-                                         (catch #?(:clj Throwable :cljs :default) _ nil))]
+                         (let [payload (try-nil #(if ((:bytes-pred io) env) env (core-mesh/encode-agent-envelope-wire env)))]
                            (if (nil? payload)
                              false
                              (try ((:api-send! io) peer-node payload (int (or (:peer-cid @ingress-peer-state) 0))) true
@@ -4017,12 +4113,11 @@
                                            (cond-> {:error "channel-closed"}
                                              (and my-gen (pos? (long my-gen))) (assoc :generation (long my-gen)))
                                            nil nil))))))))))
-            peer-close! (fn []
-                          (try
+            peer-close! #(try-nil
+                          (fn []
                             (when-let [close-extra! (:close-peer-extra! io)] (close-extra! peer-node))
                             ((:api-close! io) peer-node)
-                            (on-close-fn {:type :on-close})
-                            (catch #?(:clj Throwable :cljs :default) _ nil)))]
+                            (on-close-fn {:type :on-close})))]
         ((:admit-bounded-peer! io) ingress-peers-atom peer-key
                                    {:send-fn peer-send! :close-fn peer-close!}
                                    state-root/default-max-ingress-peers :shell/ingress-peers state-atom)
@@ -4035,8 +4130,7 @@
             (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) (:peer-cid @ingress-peer-state) 0)]
               (swap! ingress-peer-state assoc :peer-cid cid)
               (when-let [payload (:payload evt)]
-                (let [decoded (try (if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload)
-                                   (catch #?(:clj Throwable :cljs :default) _ nil))
+                (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
                       inner-ev (if (and (map? decoded) (map? (:event decoded))) (:event decoded) decoded)]
                   (cond
                     (and (map? inner-ev) (= :p2p-link-bind (or (:type inner-ev) (:bitecho/type inner-ev))))
@@ -4113,12 +4207,20 @@
                           (dispatch-wire-effects! (:effects res) io identity state-atom state-file event-out
                                                   (or (:relay-url opts) (:relay-url @state-atom))))
                         (when-let [dial-info (:p2p-dial res)]
-                          ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out dial-info))
+                          (let [conn-val (when (atom-instance? conn-atom) @conn-atom)]
+                            ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out
+                                                  (assoc-dial-env2-ctx dial-info identity opts
+                                                                       (resolve-mesh-peer-id @state-atom conn-val opts nil)))))
                         (when (seq (:net-envelopes res))
-                          ((:send-routed-envelopes! io) (:net-envelopes res)
-                                                        (when (conn-live? io conn-atom state-atom)
-                                                          (:send-fn @conn-atom))
-                                                        p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))))))))))
+                          (let [conn-val (when (atom-instance? conn-atom) @conn-atom)
+                                envs (upgrade-reactive-envelopes!
+                                      state-atom (:net-envelopes res) identity opts
+                                      (resolve-mesh-peer-id @state-atom conn-val opts nil)
+                                      p2p-peers-atom ingress-peers-atom)]
+                            ((:send-routed-envelopes! io) envs
+                                                          (when (conn-live? io conn-atom state-atom)
+                                                            (:send-fn conn-val))
+                                                          p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity)))))))))))
           :on-close on-close-fn})))))
 
 ;; =============================================================================
@@ -4285,7 +4387,7 @@
                (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
                                       (update-in [:diagnostics :local-state-corrupt-auto-restored] inc0)))
                (when-let [save! (:save-state-async! io)]
-                 (try (save! @state-atom) (catch #?(:clj Throwable :cljs :default) _ nil)))
+                 (try-nil #(save! @state-atom)))
                (let [cid (or (:cid res) (get-in res [:response "cid"]) "restored")]
                  ((:emit-stderr-diagnose! io) {:reason :local-state-corrupt-auto-restored :detail cid})
                  (cond-> {:ok? true :reason :local-state-corrupt-auto-restored :cid cid}
@@ -4492,35 +4594,20 @@
    (enrich-artifact-cmd-map verb cmd-map nil io))
   ([verb cmd-map default-relay-url {:keys [file-exists? read-hex! read-utf8! fetch-relay-pointer-seq]}]
    (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
+         read-opt-file (fn [m k fk]
+                         (let [f (get m fk)]
+                           (if (and (nil? (get m k)) (non-blank-str? f))
+                             (assoc m k (if (and file-exists? read-utf8! (file-exists? f)) (read-utf8! f) ""))
+                             m)))
          m1 (if (and (= eff-verb "artifact-put")
-                     (nil? (get cmd-map "hex"))
-                     (nil? (get cmd-map "data_hex"))
-                     (nil? (get cmd-map "text"))
-                     (nil? (get cmd-map "data"))
-                     (string? (get cmd-map "file"))
-                     (not (str/blank? (get cmd-map "file"))))
+                     (not-any? #(some? (get cmd-map %)) ["hex" "data_hex" "text" "data"])
+                     (non-blank-str? (get cmd-map "file")))
               (let [f (get cmd-map "file")]
                 (if (and file-exists? read-hex! (file-exists? f))
-                  (let [h (read-hex! f)]
-                    (assoc cmd-map "hex" h "data_hex" h))
+                  (let [h (read-hex! f)] (assoc cmd-map "hex" h "data_hex" h))
                   cmd-map))
               cmd-map)
-         m2 (if (and (nil? (get m1 "dac"))
-                     (string? (get m1 "dac_file"))
-                     (not (str/blank? (get m1 "dac_file"))))
-              (let [f (get m1 "dac_file")]
-                (if (and file-exists? read-utf8! (file-exists? f))
-                  (assoc m1 "dac" (read-utf8! f))
-                  (assoc m1 "dac" "")))
-              m1)
-         m3 (if (and (nil? (get m2 "revocation"))
-                     (string? (get m2 "revocation_file"))
-                     (not (str/blank? (get m2 "revocation_file"))))
-              (let [f (get m2 "revocation_file")]
-                (if (and file-exists? read-utf8! (file-exists? f))
-                  (assoc m2 "revocation" (read-utf8! f))
-                  (assoc m2 "revocation" "")))
-              m2)
+         m3 (-> m1 (read-opt-file "dac" "dac_file") (read-opt-file "revocation" "revocation_file"))
          art-relay (or (get m3 "relay_url") (get m3 "relay-url") (:relay-url m3) default-relay-url)
          sub-id (or (get m3 "subnet_id") (get m3 "subnet-id") (:subnet-id m3))
          local-only? (boolean (or (true? (get m3 "local_only"))
@@ -4651,8 +4738,7 @@
                                     :else
                                     (do
                                       (when (and state-file (fn? (:write-cache-blob! vcs-io)))
-                                        (try ((:write-cache-blob! vcs-io) norm-cid bs)
-                                             (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                        (try-nil #((:write-cache-blob! vcs-io) norm-cid bs)))
                                       (cb {:ok? true
                                            :bytes bs
                                            :source :fetched
@@ -4710,8 +4796,7 @@
               (when (and state-file (fn? (:write-cache-blob! vcs-io)))
                 (doseq [b blobs]
                   (when (and (:blob/cid b) (:blob/bytes b))
-                    (try ((:write-cache-blob! vcs-io) (:blob/cid b) (:blob/bytes b))
-                         (catch #?(:clj Throwable :cljs :default) _ nil))))))
+                    (try-nil #((:write-cache-blob! vcs-io) (:blob/cid b) (:blob/bytes b)))))))
             run-write-flow!
             (fn [write-spec]
               (let [st0 @state-atom
@@ -5153,8 +5238,7 @@
          (case (:effect eff)
            :close-peer
            (when-let [close-fn (when (map? (:entry eff)) (:close-fn (:entry eff)))]
-             (when (fn? close-fn)
-               (try (close-fn) (catch #?(:clj Exception :cljs :default) _ nil))))
+             (when (fn? close-fn) (try-nil close-fn)))
 
            :diagnose
            (when (and state-atom (:reason eff))
@@ -5647,8 +5731,7 @@
                               (-> st
                                   (update-in [:diagnostics :events-out-write-failed] inc0)
                                   (update-in [:diagnostics :dropped] inc0)))))
-        (when warn-fn!
-          (try (warn-fn! err) (catch #?(:clj Exception :cljs :default) _ nil)))))))
+        (when warn-fn! (try-nil #(warn-fn! err)))))))
 
 (defn cleanup-partial-serve-startup!
   "Idempotent serve teardown helper (Wave 22B L1): dissocs serve-conn registry, stops
@@ -5667,12 +5750,9 @@
                            (vreset! cleaned-flag true)
                            true))]
     (when proceed?
-      (when on-dissoc-serve-conn!
-        (try (on-dissoc-serve-conn!) (catch #?(:clj Throwable :cljs :default) _ nil)))
-      (when save-floor!
-        (try (save-floor!) (catch #?(:clj Throwable :cljs :default) _ nil)))
-      (when stop-updater!
-        (try (stop-updater!) (catch #?(:clj Throwable :cljs :default) _ nil)))
+      (when on-dissoc-serve-conn! (try-nil on-dissoc-serve-conn!))
+      (when save-floor! (try-nil save-floor!))
+      (when stop-updater! (try-nil stop-updater!))
       (cleanup-serve-resources! res-map))))
 
 ;; =============================================================================
@@ -5868,8 +5948,7 @@
                    (if-let [parsed (when body (hub-identity/parse-directory-descriptor-text body))]
                      (on-done parsed)
                      (step (rest rem-urls)))))
-                (let [local-body (when-let [rf (:read-local-file io)]
-                                   (try (rf nickname) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                (let [local-body (when-let [rf (:read-local-file io)] (try-nil #(rf nickname)))]
                   (on-done (when local-body
                              (hub-identity/parse-directory-descriptor-text local-body))))))]
       (step urls))))
@@ -5925,8 +6004,7 @@
       (doseq [ev (:stdout-events c)]
         (when event-out (event-out ev)))
       (when (and state-file save-state-async!)
-        (try (save-state-async! state-file @state-atom)
-             (catch #?(:clj Exception :cljs :default) _ nil))))
+        (try-nil #(save-state-async! state-file @state-atom))))
     @res-cell))
 
 (defn submit-relay-envelopes-sequential!
@@ -6644,42 +6722,45 @@
 
 (defn ingest-p2p-https-poll-batch!
   "Extracts messages/broadcasts from an HTTPS P2P poll response, ingests each valid
-   wire envelope, and returns updated `{:since-mseq :since-bseq :count}`."
-  [state-atom poll-res active-url privkey-bytes emit-event! send-routed-envelopes!
-   p2p-peers-atom ingress-peers-atom since-mseq since-bseq hex->bytes-fn on-ingested!]
-  (let [msgs (or (get poll-res "messages") (get poll-res :messages) [])
-        bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
-        new-mseq (last-relay-seq msgs since-mseq)
-        new-bseq (long (or (get poll-res "last_broadcast_seq") (get poll-res :last_broadcast_seq) since-bseq))
-        cnt (volatile! 0)]
-    (doseq [item (concat msgs bcasts)]
-      (let [env-raw (item-envelope-hex item)
-            wire-bytes (when env-raw
-                         (try (hex->bytes-fn (str env-raw))
-                              (catch #?(:clj Throwable :cljs :default) _ nil)))]
-        (when wire-bytes
-          (ingest-p2p-wire-payload!
-           state-atom wire-bytes privkey-bytes (str "relay:" active-url)
-           emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom)
-          (vswap! cnt inc)
-          (when on-ingested! (on-ingested!)))))
-    {:since-mseq new-mseq :since-bseq new-bseq :count @cnt}))
+   wire envelope (upgrading mesh-bound replies to Envelope v2 when optional `env2-ctx`
+   is provided), and returns updated `{:since-mseq :since-bseq :count}`."
+  ([state-atom poll-res active-url privkey-bytes emit-event! send-routed-envelopes!
+    p2p-peers-atom ingress-peers-atom since-mseq since-bseq hex->bytes-fn on-ingested!]
+   (ingest-p2p-https-poll-batch!
+    state-atom poll-res active-url privkey-bytes emit-event! send-routed-envelopes!
+    p2p-peers-atom ingress-peers-atom since-mseq since-bseq hex->bytes-fn on-ingested! nil))
+  ([state-atom poll-res active-url privkey-bytes emit-event! send-routed-envelopes!
+    p2p-peers-atom ingress-peers-atom since-mseq since-bseq hex->bytes-fn on-ingested! env2-ctx]
+   (let [msgs (or (get poll-res "messages") (get poll-res :messages) [])
+         bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
+         new-mseq (last-relay-seq msgs since-mseq)
+         new-bseq (long (or (get poll-res "last_broadcast_seq") (get poll-res :last_broadcast_seq) since-bseq))
+         eff-ctx (when (map? env2-ctx)
+                   (cond-> env2-ctx (not (:peer-id env2-ctx)) (assoc :peer-id active-url)))
+         cnt (volatile! 0)]
+     (doseq [item (concat msgs bcasts)]
+       (let [env-raw (item-envelope-hex item)
+             wire-bytes (when env-raw (try-nil #(hex->bytes-fn (str env-raw))))]
+         (when wire-bytes
+           (ingest-p2p-wire-payload!
+            state-atom wire-bytes privkey-bytes (str "relay:" active-url)
+            emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom eff-ctx)
+           (vswap! cnt inc)
+           (when on-ingested! (on-ingested!)))))
+     {:since-mseq new-mseq :since-bseq new-bseq :count @cnt})))
 
 (defn make-p2p-dc-peer-handlers
   "Builds shared DataChannel P2P leg handlers (`:peer-send!`, `:on-close-fn`,
    `:peer-close!`, `:on-message`, `:remote-sdp`) across Node.js and JVM."
   [{:keys [state-atom p2p-peers-atom ingress-peers-atom peer-pk sid privkey-bytes
            emit-event! send-routed-envelopes! state-file save-state-async!
-           cand dial-info normalize-fingerprint proxy-url client-node
+           cand dial-info env2-ctx normalize-fingerprint proxy-url client-node
            get-channel-id assigned-gen on-close-fired? bytes-pred api-send! api-close!]}]
   (let [host (:host cand)
+        eff-ctx (or env2-ctx (:env2-ctx dial-info))
         peer-send! (fn [env]
                      (if-let [cid (get-channel-id)]
-                       (if-let [payload (try
-                                          (if (bytes-pred env)
-                                            env
-                                            (core-mesh/encode-agent-envelope-wire env))
-                                          (catch #?(:clj Throwable :cljs :default) _ nil))]
+                       (if-let [payload (try-nil #(if (bytes-pred env) env (core-mesh/encode-agent-envelope-wire env)))]
                          (try (api-send! client-node payload cid) true
                               (catch #?(:clj Throwable :cljs :default) _ false))
                          false)
@@ -6687,8 +6768,7 @@
         on-close-fn (make-p2p-on-close-fn
                      state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
                      assigned-gen on-close-fired? state-file save-state-async!)
-        peer-close! #(try (api-close! client-node) (on-close-fn {:type :on-close})
-                          (catch #?(:clj Throwable :cljs :default) _ nil))
+        peer-close! #(try-nil (fn [] (api-close! client-node) (on-close-fn {:type :on-close})))
         remote-sdp (light-rt/build-p2p-remote-sdp cand dial-info normalize-fingerprint proxy-url)
         on-message (fn [evt]
                      (let [nip (node-transport-ip client-node)
@@ -6697,10 +6777,9 @@
                                     nip)]
                        (ingest-p2p-wire-payload!
                         state-atom (:payload evt) privkey-bytes eff-ip
-                        emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom)
+                        emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom eff-ctx)
                        (when (and state-file save-state-async!)
-                         (try (save-state-async! state-file @state-atom)
-                              (catch #?(:clj Throwable :cljs :default) _ nil)))))]
+                         (try-nil #(save-state-async! state-file @state-atom)))))]
     {:peer-send! peer-send!
      :on-close-fn on-close-fn
      :peer-close! peer-close!
@@ -6730,8 +6809,8 @@
      :ingress-peers-atom ingress-peers-atom
      :p2p-peers-atom (:p2p-peers-atom opts)
      :stop! (fn []
-              (when listener (try (close! listener) (catch #?(:clj Exception :cljs :default) _ nil)))
-              (when udp-listener (try (close! udp-listener) (catch #?(:clj Exception :cljs :default) _ nil))))}))
+              (when listener (try-nil #(close! listener)))
+              (when udp-listener (try-nil #(close! udp-listener))))}))
 
 (defn write-cache-blob-sync!
   "Synchronous CID-idempotent Tier-2 cache blob writer shared across Node.js & JVM."
@@ -7020,8 +7099,7 @@
              (fn [{:keys [status bytes error]}]
                (if (or error (not= 200 status) (nil? bytes))
                  (fail! "manifest-fetch-failed" (or error (str "http-" status)))
-                 (let [parsed (try ((:parse-json-bytes io) bytes)
-                                   (catch #?(:clj Exception :cljs :default) _ nil))
+                 (let [parsed (try-nil #((:parse-json-bytes io) bytes))
                        val-res (chunk-const/validate-manifest
                                 parsed (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
                    (if-not (:ok? val-res)
@@ -7064,8 +7142,7 @@
        (fn [{:keys [status bytes error]}]
          (if (or error (not= 200 status) (nil? bytes))
            (fail! (or (:pointer-lookup-err io) "pointer-lookup-failed") (or error (str "http-" status)))
-           (let [parsed (try (edn/read-string ((:bytes->utf8 io) bytes))
-                             (catch #?(:clj Exception :cljs :default) _ nil))
+           (let [parsed (try-nil #(edn/read-string ((:bytes->utf8 io) bytes)))
                  target-cid (or (:cid parsed) (get-in parsed [:pointer :pointer/target]))]
              (if (and (string? target-cid) (re-matches #"^[0-9a-fA-F]{64}$" target-cid))
                (fetch-manifest! (str/lower-case target-cid))
@@ -7313,7 +7390,7 @@
                         (when-let [kprov (:key-provider id-map)] (kp/public-key kprov)))
             rpc-sk (:privkey-bytes id-map)
             bpred (or bytes-pred fressian/bytes?)
-            can-rpc? (and (string? blob-pk) (not (str/blank? blob-pk)) (bpred rpc-sk))
+            can-rpc? (and (non-blank-str? blob-pk) (bpred rpc-sk))
             legacy-replicate!
             (fn [fallback-reason]
               (swap! state-atom update-in [:diagnostics :capability-publish-legacy-http-fallback] inc0)
@@ -7407,8 +7484,7 @@
       (let [enc-file (ensure-enc-file!)
             enc-exists? (file-exists? enc-file)
             existing-open (when enc-exists?
-                            (try (kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase)
-                                 (catch #?(:clj Exception :cljs :default) _ nil)))
+                            (try-nil #(kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase)))
             existing-meta (when (:ok? existing-open) (:metadata existing-open))
             existing-mldsa (when (:ok? existing-open) (kp/open-keystore-mldsa65 existing-open))
             ed-pub (or (:pubkey-hex id-map) (when-let [p (:key-provider id-map)] (kp/public-key p)))
@@ -7537,8 +7613,7 @@
                            "detail" "missing-passphrase"}})
 
       :else
-      (let [existing-ks (try (edn/read-string (read-utf8! enc-file))
-                             (catch #?(:clj Exception :cljs :default) _ nil))
+      (let [existing-ks (try-nil #(edn/read-string (read-utf8! enc-file)))
             kem-seq-num (parse-positive-kem-seq (or (get cmd-map "kem_seq") (get cmd-map "kem-seq")
                                                     (:kem-seq cmd-map) (:kem_seq cmd-map)))
             prov (cond
@@ -7557,8 +7632,7 @@
                   true
                   (do
                     (write-utf8-atomic! enc-file (pr-str (:keystore-map prov)))
-                    (let [reopen (try (kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase)
-                                      (catch #?(:clj Exception :cljs :default) _ nil))
+                    (let [reopen (try-nil #(kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase))
                           rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
                       (boolean (and (:ok? reopen) (:ok? rekem) (:present? rekem)
                                     (= (:kem-keys prov) (:kem-keys rekem)))))))]
@@ -7604,7 +7678,7 @@
         eff-sub (or (when (non-blank-str? sub-id) (str/trim sub-id)) config/default-network-uri)
         rpc-pk (or (:pubkey-hex ident) (:pubkey ident))
         rpc-sk (:privkey-bytes ident)
-        has-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) ((or bytes-pred some?) rpc-sk))]
+        has-creds? (and (non-blank-str? rpc-pk) ((or bytes-pred some?) rpc-sk))]
     (if-not (and base (string? clean-path) (not (str/blank? clean-path)))
       (on-done {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :detail {:reason "invalid-endpoint-or-path" :path ptr-path}})
       (let [legacy-get!
@@ -7754,7 +7828,7 @@
                 (post-blob!
                  url raw-bytes hdrs
                  (fn [{:keys [status body error retry-after]}]
-                   (let [parsed (when (and (string? body) (not (str/blank? body)) parse-json)
+                   (let [parsed (when (and (non-blank-str? body) parse-json)
                                   (safe-parse-json parse-json body))
                          got-cid (some-> (or (get parsed "cid") (:cid parsed)) str str/lower-case)
                          retry-val (or retry-after
@@ -7800,7 +7874,7 @@
         rpc-pk (or (:pubkey-hex rpc-opts) (:pubkey rpc-opts))
         rpc-sk (:privkey-bytes rpc-opts)
         bpred (or bytes-pred some?)
-        has-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (bpred rpc-sk))
+        has-creds? (and (non-blank-str? rpc-pk) (bpred rpc-sk))
         enc (or url-encode identity)]
     (if-not (and (not (str/blank? (str norm-path))) (seq urls))
       (on-done {:ok? false :error :missing-pointer-params})
@@ -7861,13 +7935,13 @@
         bpred (or bytes-pred some?)
         blen (or byte-len fressian/count-bytes)
         compact (or compact-bytes identity)
-        has-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (bpred rpc-sk))]
+        has-creds? (and (non-blank-str? rpc-pk) (bpred rpc-sk))]
     (if-not (and base (string? cid) (not (str/blank? cid)))
       (on-done {:ok? false :error "missing-artifact" :attempted (if base [base] [])})
       (let [commit-verified!
             (fn [raw-bs media-type src transport]
-              (let [bs (when raw-bs (try (compact raw-bs) (catch #?(:clj Exception :cljs :default) _ nil)))
-                    actual-cid (when bs (try (data/compute-cid bs) (catch #?(:clj Exception :cljs :default) _ nil)))
+              (let [bs (when raw-bs (try-nil compact raw-bs))
+                    actual-cid (when bs (try-nil data/compute-cid bs))
                     norm-cid (str/lower-case (str/trim cid))]
                 (if-not (and bs actual-cid (= actual-cid norm-cid))
                   (do
@@ -7877,7 +7951,7 @@
                               :expected-cid cid :actual-cid actual-cid :attempted [src]}))
                   (let [blob (data/make-blob bs (or media-type "application/octet-stream"))]
                     (when (and state-dir write-cache-blob!)
-                      (try (write-cache-blob! state-dir cid bs) (catch #?(:clj Exception :cljs :default) _ nil)))
+                      (try-nil #(write-cache-blob! state-dir cid bs)))
                     (when state-atom
                       (swap! state-atom assoc-in [:artifact-blobs cid] blob))
                     (on-done (cond-> {:ok? true :cid cid :bytes bs :blob blob :source src}
@@ -7888,7 +7962,7 @@
                     enc (or url-encode identity)
                     blob-path (str "/artifact/v1/blob/" cid)
                     url (str base blob-path
-                             (when (and (string? sub-for-auth) (not (str/blank? (str sub-for-auth))))
+                             (when (non-blank-str? sub-for-auth)
                                (str "?subnet=" (enc (str sub-for-auth)))))]
                 (legacy-get-blob!
                  url {:pk rpc-pk :sk rpc-sk :blob-path blob-path :subnet sub-for-auth :max-bytes max-b}
@@ -7936,7 +8010,7 @@
    on-done]
   (let [compact (or compact-bytes identity)
         raw-bs (if (map? raw-blob-bytes) (:blob/bytes raw-blob-bytes) raw-blob-bytes)
-        u8 (when raw-bs (try (compact raw-bs) (catch #?(:clj Exception :cljs :default) _ nil)))
+        u8 (when raw-bs (try-nil compact raw-bs))
         mval (when u8 (chunk-const/try-parse-chunk-manifest-bytes u8))]
     (if-not mval
       (on-done cur-st)
@@ -7953,8 +8027,7 @@
                  state-atom mval req-ctx rpc-opts {:fetch-chunk! fetch-chunk!}
                  (fn [rres]
                    (let [merged-st
-                         (if-let [live (when state-atom
-                                         (try @state-atom (catch #?(:clj Exception :cljs :default) _ nil)))]
+                         (if-let [live (when state-atom (try-nil deref state-atom))]
                            (cond-> (merge cur-st live)
                              (or (:diagnostics cur-st) (:diagnostics live))
                              (assoc :diagnostics
@@ -7971,8 +8044,7 @@
                        (on-done merged-st)
                        (let [assembled (compact (:bytes rres))]
                          (when write-cache-blob!
-                           (try (write-cache-blob! total-sha assembled)
-                                (catch #?(:clj Exception :cljs :default) _ nil)))
+                           (try-nil #(write-cache-blob! total-sha assembled)))
                          (let [injected-val (if on-assembled! (on-assembled! total-sha assembled) assembled)]
                            (on-done (cache/inject-hydrated-blob merged-st total-sha injected-val))))))))))))))))
 
@@ -7994,7 +8066,7 @@
         explicit-cid (when (non-blank-str? raw-cid)
                        (str/lower-case (str/trim raw-cid)))
         req-path (or (get cmd-map "path") (:path cmd-map))
-        norm-path (when (and (string? req-path) (not (str/blank? (str req-path))))
+        norm-path (when (non-blank-str? req-path)
                     (str/replace (str/trim (str req-path)) #"^/+" ""))
         req-sub (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
                     (:subnet-id cmd-map) (state-subnet state-atom) config/default-network-uri)
@@ -8226,8 +8298,7 @@
            max-retries include-confirmed-replicas? parse-json post-http! schedule!]}
    on-done]
   (let [max-r (long (or max-retries 0))
-        parse-body (fn [b] (when (and (string? b) (not (str/blank? b)) parse-json)
-                             (try (parse-json b) (catch #?(:clj Exception :cljs :default) _ nil))))
+        parse-body (fn [b] (when (and (non-blank-str? b) parse-json) (try-nil parse-json b)))
         eval-resp (fn [{:keys [status body error]} eval-fn extra]
                     (let [parsed (parse-body body)]
                       (if (or (map? parsed) (pos? max-r))

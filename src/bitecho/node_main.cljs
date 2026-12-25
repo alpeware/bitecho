@@ -486,6 +486,10 @@
        (catch :default _
          (done! nil))))))
 
+(defn- destroy-quiet!
+  [s]
+  (when s (try (.destroy ^js s) (catch :default _ nil))))
+
 (defn- open-https-proxy-tls-socket!
   "Opens an HTTP CONNECT tunnel through `proxy-url-str` to `target-host`:`target-port`
    and upgrades the socket via `node:tls`, invoking `(cb tls-socket-or-nil err-or-nil)`."
@@ -513,8 +517,7 @@
                   (if (cas! settled? false true)
                     (cb tls-sock err)
                     ;; Late settlement race after timeout/error: destroy leaked socket immediately
-                    (when tls-sock
-                      (try (.destroy tls-sock) (catch :default _ nil)))))
+                    (destroy-quiet! tls-sock)))
           connect-req (.request node-http
                                 #js {:hostname p-host
                                      :port p-port
@@ -526,10 +529,10 @@
            (fn [res sock _head]
              (cond
                @settled?
-               (try (.destroy sock) (catch :default _ nil))
+               (destroy-quiet! sock)
 
                (not= 200 (.-statusCode res))
-               (do (try (.destroy sock) (catch :default _ nil))
+               (do (destroy-quiet! sock)
                    (done! nil (str "proxy-connect-status-" (.-statusCode res))))
 
                :else
@@ -538,14 +541,14 @@
                    ;; Bound TLS handshake duration so stalled proxy tunnels cannot leak FDs
                    (.setTimeout tls-sock eff-timeout
                                 (fn []
-                                  (try (.destroy tls-sock) (catch :default _ nil))
-                                  (try (.destroy sock) (catch :default _ nil))
+                                  (destroy-quiet! tls-sock)
+                                  (destroy-quiet! sock)
                                   (done! nil "proxy-tls-timeout")))
                    ;; BIP-026 S6.3 (B11): .once error guard on proxy TLS socket
                    (.once tls-sock "error"
                           (fn [e]
-                            (try (.destroy tls-sock) (catch :default _ nil))
-                            (try (.destroy sock) (catch :default _ nil))
+                            (destroy-quiet! tls-sock)
+                            (destroy-quiet! sock)
                             (done! nil (str e))))
                    (.once tls-sock "secureConnect"
                           (fn []
@@ -553,10 +556,10 @@
                             (try (.setTimeout sock 0) (catch :default _ nil))
                             (done! tls-sock nil))))
                  (catch :default e
-                   (try (.destroy sock) (catch :default _ nil))
+                   (destroy-quiet! sock)
                    (done! nil (str e)))))))
-      (.on connect-req "timeout" (fn [] (try (.destroy connect-req) (catch :default _ nil)) (done! nil "proxy-connect-timeout")))
-      (.on connect-req "error" (fn [e] (try (.destroy connect-req) (catch :default _ nil)) (done! nil (str e))))
+      (.on connect-req "timeout" (fn [] (destroy-quiet! connect-req) (done! nil "proxy-connect-timeout")))
+      (.on connect-req "error" (fn [e] (destroy-quiet! connect-req) (done! nil (str e))))
       (.end connect-req))
     (catch :default e
       (cb nil (str e)))))
@@ -583,9 +586,9 @@
          active-tls-sock (make-io-cell nil)
          done! (fn [res]
                  (when (cas! settled? false true)
-                   (when-let [^js ts @active-tls-sock]
+                   (when-let [ts @active-tls-sock]
                      (reset! active-tls-sock nil)
-                     (try (.destroy ts) (catch :default _ nil)))
+                     (destroy-quiet! ts))
                    (cb res)))]
      (try
        (let [https? (str/starts-with? (str/lower-case url-str) "https://")
@@ -639,7 +642,7 @@
             (fn [tls-sock err]
               (if tls-sock
                 (if @settled?
-                  (try (.destroy tls-sock) (catch :default _ nil))
+                  (destroy-quiet! tls-sock)
                   (do
                     (reset! active-tls-sock tls-sock)
                     (run-get! tls-sock)))
@@ -665,9 +668,9 @@
                    (when-let [t @total-timer]
                      (js/clearTimeout t)
                      (reset! total-timer nil))
-                   (when-let [^js ts @active-tls-sock]
+                   (when-let [ts @active-tls-sock]
                      (reset! active-tls-sock nil)
-                     (try (.destroy ts) (catch :default _ nil)))
+                     (destroy-quiet! ts))
                    (cb res)))
          total-deadline-ms (long (or (:total-timeout-ms extra-opts) timeout-ms 30000))
          inactivity-ms (long (min 15000 (or timeout-ms 15000)))
@@ -726,8 +729,8 @@
                                                                 (crypto/compact-u8 (js/Buffer.concat chunks))))]
                                              (if (and max-b (number? expected-len) (> (long expected-len) max-b))
                                                (do
-                                                 (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
-                                                 (try (.destroy res) (catch :default _ nil))
+                                                 (destroy-quiet! @active-req)
+                                                 (destroy-quiet! res)
                                                  (done! {:ok? false
                                                          :status status-code
                                                          :aborted-mid-body? false
@@ -743,8 +746,8 @@
                                                           (let [next-len (+ @received-len (.-length c))]
                                                             (if (and max-b (> next-len max-b))
                                                               (do
-                                                                (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
-                                                                (try (.destroy res) (catch :default _ nil))
+                                                                (destroy-quiet! @active-req)
+                                                                (destroy-quiet! res)
                                                                 (done! {:ok? false
                                                                         :status status-code
                                                                         :aborted-mid-body? true
@@ -815,7 +818,7 @@
                                                                   :etag etag
                                                                   :error (str err)})))))))))]
                             (reset! active-req req)
-                            (.on req "timeout" (fn [] (done! {:ok? false :status 408 :error "timeout"}) (try (.destroy req) (catch :default _ nil))))
+                            (.on req "timeout" (fn [] (done! {:ok? false :status 408 :error "timeout"}) (destroy-quiet! req)))
                             (.on req "error" (fn [err] (done! {:ok? false :status 500 :error (str err)})))
                             ;; BIP-026 S6.3 (B11): Defensive .once socket ECONNRESET guard
                             (.once req "socket"
@@ -840,8 +843,7 @@
              (reset! total-timer
                      (js/setTimeout (fn []
                                       (done! {:ok? false :status 408 :error "total-transfer-timeout"})
-                                      (when-let [^js r @active-req]
-                                        (try (.destroy r) (catch :default _ nil))))
+                                      (destroy-quiet! @active-req))
                                     total-deadline-ms))
              (if eff-proxy
                (open-https-proxy-tls-socket!
@@ -849,7 +851,7 @@
                 (fn [tls-sock err]
                   (if tls-sock
                     (if @settled?
-                      (try (.destroy tls-sock) (catch :default _ nil))
+                      (destroy-quiet! tls-sock)
                       (do
                         (reset! active-tls-sock tls-sock)
                         (run-get! tls-sock)))
@@ -868,9 +870,9 @@
          active-tls-sock (make-io-cell nil)
          done! (fn [res]
                  (when (cas! settled? false true)
-                   (when-let [^js ts @active-tls-sock]
+                   (when-let [ts @active-tls-sock]
                      (reset! active-tls-sock nil)
-                     (try (.destroy ts) (catch :default _ nil)))
+                     (destroy-quiet! ts))
                    (cb res)))]
      (try
        (let [https? (str/starts-with? (str/lower-case url-str) "https://")
@@ -924,7 +926,7 @@
             (fn [tls-sock _err]
               (if tls-sock
                 (if @settled?
-                  (try (.destroy tls-sock) (catch :default _ nil))
+                  (destroy-quiet! tls-sock)
                   (do
                     (reset! active-tls-sock tls-sock)
                     (run-post! tls-sock)))
@@ -941,9 +943,9 @@
         active-tls-sock (make-io-cell nil)
         done! (fn [res]
                 (when (cas! settled? false true)
-                  (when-let [^js ts @active-tls-sock]
+                  (when-let [ts @active-tls-sock]
                     (reset! active-tls-sock nil)
-                    (try (.destroy ts) (catch :default _ nil)))
+                    (destroy-quiet! ts))
                   (cb res)))]
     (try
       (let [https? (str/starts-with? (str/lower-case url-str) "https://")
@@ -1025,7 +1027,7 @@
            (fn [tls-sock err]
              (if tls-sock
                (if @settled?
-                 (try (.destroy tls-sock) (catch :default _ nil))
+                 (destroy-quiet! tls-sock)
                  (do
                    (reset! active-tls-sock tls-sock)
                    (run-post! tls-sock)))
@@ -1093,7 +1095,7 @@
           relay-url envelope opts
           {:bytes-pred fressian/bytes?
            :bytes->hex fressian/bytes->hex
-           :encode-map fressian/encode-canonical
+           :encode-map core-mesh/encode-agent-envelope-wire
            :post-json! (fn [spec timeout-ms on-res]
                          (http-post-json!
                           (:url spec) (js/JSON.stringify (clj->js (:body-map spec))) timeout-ms
@@ -1390,7 +1392,7 @@
   (delay
     (try
       (let [entry (aget (.-argv js/process) 1)]
-        (when (and (string? entry) (not (str/blank? entry)) (.existsSync node-fs entry))
+        (when (and (ln-shared/non-blank-str? entry) (.existsSync node-fs entry))
           (.digest (.update (.createHash node-crypto "sha256") (.readFileSync node-fs entry)) "hex")))
       (catch :default _ nil))))
 
@@ -1969,8 +1971,7 @@
      {"Content-Type" "application/octet-stream"}
      30000
      (fn [{:keys [status body error]}]
-       (let [body-map (when (non-blank-str? body)
-                        (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))]
+       (let [body-map (when (non-blank-str? body) (parse-json-safe body))]
          (on-done (ln-shared/decode-http-rpc-response {:status status
                                                        :body-map body-map
                                                        :error error})))))))
@@ -1993,7 +1994,7 @@
   ([pubkey-hex privkey-or-provider method path subnet epoch]
    (node-read-auth-headers pubkey-hex privkey-or-provider method path subnet epoch false))
   ([pubkey-hex privkey-or-provider method path subnet epoch force-v1?]
-   (when (and (string? pubkey-hex) (not (str/blank? pubkey-hex)) (some? privkey-or-provider))
+   (when (and (ln-shared/non-blank-str? pubkey-hex) (some? privkey-or-provider))
      (let [signer (cond
                     (fn? privkey-or-provider) privkey-or-provider
                     (instance? js/Uint8Array privkey-or-provider) privkey-or-provider
@@ -2034,7 +2035,7 @@
   [state-atom url proxy-url timeout-ms extra-opts {:keys [pk sk method path subnet]} cb]
   (let [m (or method "GET")
         ep (node-synced-epoch state-atom)
-        has-creds? (and (string? pk) (not (str/blank? pk)) (some? sk))
+        has-creds? (and (ln-shared/non-blank-str? pk) (some? sk))
         run-once!
         (fn [force-v1? on-res]
           (let [hdrs (when has-creds?
@@ -3195,8 +3196,7 @@
              endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
              (fn [resp-body]
                (let [final-res (if (string? resp-body)
-                                 (let [parsed (try (js->clj (js/JSON.parse resp-body))
-                                                   (catch :default _ nil))
+                                 (let [parsed (parse-json-safe resp-body)
                                        res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
                                        decoded (when (string? res-hex)
                                                  (try (fressian/decode-wire (basalt/hex->bytes res-hex))
@@ -3482,7 +3482,7 @@
                 (let [peer-send! (fn [env]
                                    (if @on-close-fired?
                                      false
-                                     (try (submit-relay-envelope! active-url env (fn [_] nil) {:timeout-ms 5000}) true
+                                     (try (submit-relay-envelope! active-url env {:timeout-ms 5000} (fn [_] nil)) true
                                           (catch :default _ false))))
                       peer-close! #(try (on-close-fn {:type :on-close}) (catch :default _ nil))
                       my-gen (ln-shared/register-p2p-peer-and-bind!
@@ -3505,7 +3505,8 @@
                                         state-atom poll-res active-url privkey-bytes emit-event!
                                         send-routed-envelopes! p2p-peers-atom ingress-peers-atom
                                         @since-mseq @since-bseq fressian/hex->bytes
-                                        #(when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))]
+                                        #(when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil)))
+                                        (:env2-ctx dial-info))]
                                  (reset! since-mseq (:since-mseq b))
                                  (reset! since-bseq (:since-bseq b)))
                                (reset! poll-timer (js/setTimeout poll-loop! 250)))))))]
@@ -4055,7 +4056,7 @@
                     (.dirname node-path (str state-file)))
         rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
         rpc-sk (:privkey-bytes identity)
-        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
+        has-rpc-creds? (and (ln-shared/non-blank-str? rpc-pk) (some? rpc-sk))
         fetch-remote!
         (fn [urls cid sub-id max-bytes cb]
           (let [norm-cid (str/lower-case (str/trim (str cid)))
@@ -5268,7 +5269,7 @@
 (defn- persist-plugin-blob-node!
   "Persists content-addressed plugin manifest/source bytes under `<state-dir>/plugins/<cid>.blob` (`0600`)."
   [state-dir cid bytes-u8]
-  (when (and (string? state-dir) (not (str/blank? state-dir)) (string? cid) bytes-u8)
+  (when (and (ln-shared/non-blank-str? state-dir) (string? cid) bytes-u8)
     (try
       (let [pdir (.join ^js node-path state-dir "plugins")
             bfile (.join ^js node-path pdir (str cid ".blob"))]
@@ -5282,7 +5283,7 @@
    to `0600` `<state-dir>/rpc-receipts.wal.edn` and calls `fsyncSync` before returning.
    Returns `{:ok? true}` or `{:ok? false :error :rpc-wal-write-failed :detail ...}` (Rule 5)."
   [state-dir record]
-  (if-not (and (string? state-dir) (not (str/blank? state-dir)) (map? record))
+  (if-not (and (ln-shared/non-blank-str? state-dir) (map? record))
     {:ok? false :error :rpc-wal-write-failed :detail "invalid-state-dir-or-record"}
     (try
       (.mkdirSync ^js node-fs state-dir #js {:recursive true :mode 0700})
@@ -6001,7 +6002,7 @@
                                           (cond
                                             (nil? bs) {:ok? false :error :artifact-not-found}
                                             (> (fressian/count-bytes bs) max-bytes) {:ok? false :error :artifact-too-large}
-                                            :else {:ok? true :text (try (fressian/bytes->utf8 bs) (catch :default _ nil))})))
+                                            :else {:ok? true :text (ln-shared/try-nil fressian/bytes->utf8 bs)})))
                             eval-res (cond
                                        (not lease-alive?)
                                        {:ok? false :error :rpc-reserve-expired :steps 0 :alloc-bytes 0 :duration-ms 0}
@@ -6233,7 +6234,7 @@
                                 nil
                                 {:harness :mock :model (:model fx) :workspace (:workspace-dir fx) :turn-seq (:turn-seq fx)})
                   (let [roots (get-in @runtime-atom [:mealy-rpc :state :workspace-roots] [])
-                        real-cwd (try (.realpathSync node-fs (:workspace-dir fx)) (catch :default _ nil))
+                        real-cwd (ln-shared/try-nil #(.realpathSync node-fs (:workspace-dir fx)))
                         ws-chk (when real-cwd (mealy-rpc/validate-workspace-dir real-cwd roots))
                         argv (:argv fx)]
                     (if-not (and (:ok? ws-chk) (:ok? argv))
@@ -6398,7 +6399,7 @@
                        initial-state (:state arch-rec)
                        _ (when (or (:needs-save? hyd)
                                    (not= (:state floor-rec) initial-state))
-                           (try (save-light-state! state-file initial-state) (catch :default _ nil)))
+                           (ln-shared/try-nil #(save-light-state! state-file initial-state)))
                        mdns-host (mdns/generate-mdns-hostname)
                        lan-ip (detect-lan-ipv4)
                        ingress-port (int (or (:ingress-tcp-port opts) 0))
@@ -6537,7 +6538,7 @@
                                         :send-all-envelopes! send-all-envelopes!}
                                        (fn [reconn] (when cb (cb reconn)))))
                        sync-atom (cursor runtime-atom [:sync])
-                       mdns-svc (try (mdns/start-mdns-service! {:initial-hosts {mdns-host lan-ip}}) (catch :default _ nil))
+                       mdns-svc (ln-shared/try-nil mdns/start-mdns-service! {:initial-hosts {mdns-host lan-ip}})
                        mdns-atom (or mdns-svc (cursor runtime-atom [:p2p :mdns]))
                        p2p-peers-atom (cursor runtime-atom [:p2p :peers])
                        ingress-peers-atom (cursor runtime-atom [:p2p :ingress])
@@ -6613,13 +6614,13 @@
                             :events-out events-out :state-dir state-dir :state-file state-file :identity identity :bootstrap bootstrap
                             :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
                             :mdns-atom mdns-atom :conn-opts conn-opts}
-                       ctrl-svc (try (start-control-server! state-dir ctx opts) (catch :default _ nil))
+                       ctrl-svc (ln-shared/try-nil #(start-control-server! state-dir ctx opts))
                        maint-timer (cursor runtime-atom [:control :maint-timer])
                        stop-updater-atom (cursor runtime-atom [:control :stop-updater])
                        stop-all! (fn []
-                                   (when-let [su @stop-updater-atom] (try (su) (catch :default _ nil)))
+                                   (when-let [su @stop-updater-atom] (ln-shared/try-nil su))
                                    (reset-rpc-transport! runtime-atom :shutdown)
-                                   (when @maint-timer (try (js/clearInterval @maint-timer) (catch :default _ nil)))
+                                   (when-let [mt @maint-timer] (ln-shared/try-nil js/clearInterval mt))
                                    (ln-shared/cleanup-serve-resources!
                                     {:release-lock! #(release-serve-lock! state-dir my-lock-pid my-lock-token)
                                      :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
@@ -6750,6 +6751,7 @@
                                                 poll-res @since-mseq @since-bseq state-atom state-file identity
                                                 p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url
                                                 {:hex->bytes basalt/hex->bytes
+                                                 :opts opts
                                                  :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
                                                  :fetch-keybox-bundle! fetch-keybox-bundle-node!
                                                  :save-state-async! save-light-state-async!
@@ -6785,7 +6787,7 @@
                                                                                                                 (or first-err err)))))))]
                                                                                        (step (vec envs) 0 nil)))
                                                                                    (cb (send-routed-envelopes! envs (:send-fn conn) p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))
-                                                 :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env (fn [_] nil) {:timeout-ms 5000}))})]
+                                                 :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env {:timeout-ms 5000} (fn [_] nil)))})]
                                            (reset! since-mseq new-mseq)
                                            (reset! since-bseq new-bseq)
                                            (when had-items?
@@ -6882,8 +6884,7 @@
          {:pk id-pk :sk id-sk :method "GET" :path "/artifact/v1/pointer" :subnet sub}
          (fn [body]
            (let [parsed (when (non-blank-str? body)
-                          (or (try (edn/read-string body) (catch :default _ nil))
-                              (try (js->clj (js/JSON.parse body)) (catch :default _ nil))))
+                          (or (ln-shared/try-nil edn/read-string body) (parse-json-safe body)))
                  raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
                  v (when raw-ptr (core-infra/verify-fetched-artifact-pointer raw-ptr sub path))]
              (if-not (:ok? v)
@@ -6899,7 +6900,7 @@
                     (if-not (:ok? res)
                       (commit! {:ok? false :error :keybox-bundle-fetch-failed})
                       (let [u8 (crypto/compact-u8 (:bytes res))
-                            actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
+                            actual-cid (ln-shared/try-nil data/compute-cid u8)]
                         (if (not= actual-cid cid)
                           (commit! {:ok? false :error :keybox-bundle-cid-mismatch})
                           (commit! {:ok? true
@@ -6986,7 +6987,7 @@
       :connect-validators! connect-validators!
       :send-and-close! (fn [conn-res envs on-done]
                          (let [close-and-done! (fn [sent?]
-                                                 (when-let [n (:node conn-res)] (try (api/close! n) (catch :default _ nil)))
+                                                 (when-let [n (:node conn-res)] (ln-shared/try-nil api/close! n))
                                                  (on-done sent?))]
                            (if (= :http-relay (:transport conn-res))
                              (send-all-envelopes! (:send-fn conn-res) envs close-and-done!)
@@ -7025,12 +7026,12 @@
                             on-st))
           :read-daemon-pid (fn [sd]
                              (let [pf (.join node-path sd "daemon.pid") cf (.join node-path sd "control.json")]
-                               (or (when (.existsSync node-fs pf) (try (js/parseInt (str/trim (.readFileSync node-fs pf "utf8")) 10) (catch :default _ nil)))
-                                   (when (.existsSync node-fs cf) (try (get (parse-json-safe (.readFileSync node-fs cf "utf8")) "pid") (catch :default _ nil))))))
+                               (or (when (.existsSync node-fs pf) (ln-shared/try-nil #(js/parseInt (str/trim (.readFileSync node-fs pf "utf8")) 10)))
+                                   (when (.existsSync node-fs cf) (ln-shared/try-nil #(get (parse-json-safe (.readFileSync node-fs cf "utf8")) "pid"))))))
           :kill-pid-and-clean! (fn [sd pid on-done]
-                                 (try (.kill js/process (long pid) "SIGTERM") (catch :default _ nil))
+                                 (ln-shared/try-nil #(.kill js/process (long pid) "SIGTERM"))
                                  (doseq [f [(.join node-path sd "daemon.pid") (.join node-path sd "control.json")]]
-                                   (when (.existsSync node-fs f) (try (.unlinkSync node-fs f) (catch :default _ nil))))
+                                   (when (.existsSync node-fs f) (ln-shared/try-nil #(.unlinkSync node-fs f))))
                                  (on-done))
           :spawn-serve! (fn [sd serve-args]
                           (let [pf (.join node-path sd "daemon.pid")
