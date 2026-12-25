@@ -6313,6 +6313,7 @@
          node-idx (into {} (map-indexed (fn [i k] [k i]) sorted-ids))
          ctx {:node-id node-id
               :config config
+              :state-dir state-dir
               :identity identity
               :transport transport
               :state-atom state-atom

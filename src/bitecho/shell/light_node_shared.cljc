@@ -1165,16 +1165,18 @@
                                                                          (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
                                   run-handle!
                                   (fn [st-for-cmd]
-                                    (when-let [pf (:probe-relay-env2-cap! conn-opts)]
-                                      (when relay-url
+                                    (when (and relay-url (not= eff-domain-verb "status"))
+                                      (when-let [pf (:probe-relay-env2-cap! conn-opts)]
                                         (maybe-probe-relay-env2-cap!
                                          state-atom conn-opts relay-url
-                                         (or (get effective-map-with-now "now_ms") ((:now-ms io)))
+                                         (or (get effective-map-with-now "now_ms")
+                                             ((or (:now-ms-fn conn-opts) now-ms)))
                                          pf)))
-                                    (let [cmd-opts (merge (identity->pqc-cmd-opts identity)
-                                                          (build-outbound-env2-opts st-for-cmd identity conn-opts {:peer-id relay-url}))
+                                    (let [st-eff (merge st-for-cmd (select-keys @state-atom [:env2-state]))
+                                          cmd-opts (merge (identity->pqc-cmd-opts identity)
+                                                          (build-outbound-env2-opts st-eff identity conn-opts {:peer-id relay-url}))
                                           cmd-res (hub-dispatch/handle-command
-                                                   st-for-cmd effective-map-with-now (:privkey-bytes identity)
+                                                   st-eff effective-map-with-now (:privkey-bytes identity)
                                                    cmd-opts)]
                                       (after-cmd! (if hydrated-from-cache?
                                                     (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))

@@ -320,4 +320,88 @@
          (is (>= (count (re-seq #"maybe-probe-relay-env2-cap!" nm-cljs)) 2)
              "axiom-210: Node node_main.cljs must probe relay cap on serve boot outside auto-update-pointer")
          (is (str/includes? ln-sh ":probe-relay-env2-cap!")
-             "axiom-210: light_node_shared.cljc must trigger non-blocking relay cap probe on outbound send")))))
+             "axiom-210: light_node_shared.cljc must trigger non-blocking relay cap probe on outbound send")
+         (is (not (str/includes? ln-sh "(or (get effective-map-with-now \"now_ms\") ((:now-ms io)))"))
+             "Wave 39a hotfix: handle-serve-line! must never invoke nonexistent ((:now-ms io))")
+         (is (str/includes? fn-src ":state-dir state-dir")
+             "Lumen 704 L-ctx-statedir: start-validator-mesh-node! ctx must carry :state-dir")))))
+
+;; =============================================================================
+;; 6. Wave 39a Hotfix Regression: Live `handle-serve-line!` Without `(:now-ms io)`
+;; =============================================================================
+
+(deftest ^:fast handle-serve-line-relay-cap-probe-without-io-now-ms-test
+  (testing "Wave 39a hotfix: handle-serve-line! with :probe-relay-env2-cap! non-nil and production io map (NO :now-ms key) never crashes on status or non-status verbs without now_ms"
+    (let [kp (crypto/generate-keypair)
+          pub-hex (basalt/bytes->hex (:public kp))
+          identity {:pubkey-hex pub-hex :pubkey pub-hex :privkey-bytes (:private kp)}
+          relay-url "https://bitecho.org/relay/v1"
+          probe-calls (atom [])
+          make-io (fn [resp-box]
+                    ;; Mirrors production node_main.cljs / light_node.clj io map: NO :now-ms key!
+                    {:emit! (fn [_] nil)
+                     :on-done (fn [r] (reset! resp-box r))
+                     :resolve-relay-url (fn [_ _] relay-url)
+                     :enrich-artifact-cmd-map (fn [_ m _] m)
+                     :build-runtime-ctx (fn [] {})
+                     :maybe-write-artifact-out-file! (fn [_ _ _ _] {:applied? false})
+                     :connection-live? (fn [_ _] true)
+                     :sync-conn-diagnostics! (fn [_ _] nil)
+                     :save-state-async! (fn [_ _] nil)})
+          base-state {:pubkey pub-hex
+                      :epoch 358900
+                      :envelope-v2-emit? true
+                      :env2-state (env2/init-peer-wire-caps {:emit-v2? true :pin-persist? true})
+                      :diagnostics {}}]
+      ;; 1. Local-only "status" verb (no "now_ms" in cmd-map): must succeed without crashing AND skip relay probe
+      (let [st-atom (atom base-state)
+            resp-box (atom nil)
+            ctx {:state-atom st-atom
+                 :identity identity
+                 :bootstrap {}
+                 :conn-opts {:envelope-v2-emit? true
+                             :probe-relay-env2-cap! (fn [url cb]
+                                                      (swap! probe-calls conj url)
+                                                      (cb {:ok? true :envelope-v2-read? true}))}}]
+        (ln-shared/handle-serve-line! {"cmd" "status"} ctx (make-io resp-box))
+        (is (true? (get @resp-box "ok"))
+            (str "ctl status must succeed without crashing; got: " @resp-box))
+        (is (= 0 (count @probe-calls))
+            "local-only ctl status must not trigger an outbound relay cap probe"))
+      ;; 2. Non-status verb lacking "now_ms" ("inbox") with default lexical (now-ms): must not crash and MUST probe once
+      (let [st-atom (atom base-state)
+            resp-box (atom nil)
+            ctx {:state-atom st-atom
+                 :identity identity
+                 :bootstrap {}
+                 :conn-opts {:envelope-v2-emit? true
+                             :probe-relay-env2-cap! (fn [url cb]
+                                                      (swap! probe-calls conj url)
+                                                      (ln-shared/record-peer-env2-capability! st-atom url true)
+                                                      (cb {:ok? true :security-flags {:env2-read? true}}))}}]
+        (ln-shared/handle-serve-line! {"cmd" "inbox"} ctx (make-io resp-box))
+        (is (true? (get @resp-box "ok"))
+            (str "ctl inbox must succeed without crashing; got: " @resp-box))
+        (is (= 1 (count @probe-calls))
+            "non-status verb must trigger relay cap probe via lexical (now-ms)")
+        (is (= {:min-v 1 :max-v 2}
+               (get-in @st-atom [:env2-state :peer-caps (ln-shared/normalize-env2-peer-key relay-url)]))
+            "relay cap probe callback must populate :peer-caps and survive handle-command state reset"))
+      ;; 3. Optional (:now-ms-fn conn-opts) override is honored when provided
+      (let [st-atom (atom base-state)
+            resp-box (atom nil)
+            clock-called (atom 0)
+            ctx {:state-atom st-atom
+                 :identity identity
+                 :bootstrap {}
+                 :conn-opts {:envelope-v2-emit? true
+                             :now-ms-fn (fn [] (swap! clock-called inc) 1798179000000)
+                             :probe-relay-env2-cap! (fn [url cb]
+                                                      (swap! probe-calls conj url)
+                                                      (ln-shared/record-peer-env2-capability! st-atom url true)
+                                                      (cb {:ok? true :security-flags {:env2-read? true}}))}}]
+        (ln-shared/handle-serve-line! {"cmd" "inbox"} ctx (make-io resp-box))
+        (is (true? (get @resp-box "ok")))
+        (is (= 1 @clock-called)
+            "optional (:now-ms-fn conn-opts) must be consulted when cmd-map omits now_ms")
+        (is (= 1798179000000 (get-in @st-atom [:env2-state :peer-probe-ms (ln-shared/normalize-env2-peer-key relay-url)])))))))
