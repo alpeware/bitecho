@@ -591,6 +591,8 @@
     (is (true? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :endpoints ["https://ns1.bitecho.org"]})))
     (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? false :endpoints ["https://ns1.bitecho.org"]}))))
   #?(:clj
-     (testing "JVM shell/infra.clj default-infra-policy includes keys/* allowlist rule for doc-blog-signers (parity with core/infra.cljc)"
-       (let [src (slurp "src/bitecho/shell/infra.clj")]
-         (is (str/includes? src "{:pattern \"keys/*\"           :principal {:type :allowlist :signers doc-blog-signers}}"))))))
+     (testing "JVM shell/infra.clj delegates default-infra-policy to core/infra.cljc which includes keys/* allowlist rule for doc-blog-signers"
+       (let [shell-src (slurp "src/bitecho/shell/infra.clj")
+             core-src (slurp "src/bitecho/core/infra.cljc")]
+         (is (str/includes? shell-src "(core-infra/default-infra-policy opts)"))
+         (is (str/includes? core-src "{:pattern \"keys/*\"           :principal {:type :allowlist :signers doc-blog-signers}}"))))))

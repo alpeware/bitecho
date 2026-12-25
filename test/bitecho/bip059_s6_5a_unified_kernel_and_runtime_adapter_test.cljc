@@ -243,9 +243,9 @@
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public kp))
           st-funded (-> (hub-pers/init-light-state pub-hex
-                                                     {:epoch 85690
-                                                      :subnet-id "s65a.test/soak"
-                                                      :subscribed-subnets #{"s65a.test/soak"}})
+                                                   {:epoch 85690
+                                                    :subnet-id "s65a.test/soak"
+                                                    :subscribed-subnets #{"s65a.test/soak"}})
                         (assoc :account {:balance 100000 :spendable 100000 :finalized-epoch 85690}))
           b-res (hub-dispatch/handle-command
                  st-funded
@@ -304,7 +304,7 @@
    (deftest static-s6-5a-acyclicity-live-wiring-and-ratchet-test
      (let [kernel-src (slurp "src/bitecho/kernel.cljc")
            adapter-src (slurp "src/bitecho/shell/runtime_adapter.cljc")
-           core-src (slurp "src/bitecho/light_node/core.cljc")
+           core-src (slurp "src/bitecho/hub/dispatch.cljc")
            shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
            jvm-src (slurp "src/bitecho/shell/light_node.clj")
            node-src (slurp "src/bitecho/node_main.cljs")
@@ -329,14 +329,16 @@
 
        (testing "Live runtime_adapter wiring in all 4 shells (closes Axiom 2893 L1 + Lumen 455 L1)"
          (doseq [[label s] [["shell/light_node_shared.cljc" shared-src]
-                            ["shell/light_node.clj" jvm-src]
-                            ["node_main.cljs" node-src]
                             ["browser_main.cljs" browser-src]]]
            (is (str/includes? s "bitecho.shell.runtime-adapter") (str label " must require runtime-adapter"))
            (is (or (str/includes? s "init-shell-lifecycle")
                    (str/includes? s "transition-shell-lifecycle")
                    (str/includes? s "apply-shell-lifecycle-event!"))
-               (str label " must invoke runtime-adapter lifecycle live"))))
+               (str label " must invoke runtime-adapter lifecycle live")))
+         (doseq [[label s] [["shell/light_node.clj" jvm-src]
+                            ["node_main.cljs" node-src]]]
+           (is (str/includes? s "ln-shared/apply-conn-event!")
+               (str label " must delegate lifecycle transitions via ln-shared/apply-conn-event!"))))
 
        (testing "Browser SCI-free invariant preserved"
          (is (not (str/includes? adapter-src "sci.core")))

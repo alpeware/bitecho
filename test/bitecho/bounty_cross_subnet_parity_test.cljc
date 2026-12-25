@@ -73,14 +73,17 @@
                        :price-echo 1000
                        :burn-floor 0
                        :target-cid "deadbeef"
-                       :seq 1})
-              res (storage/unpack-capability-descriptor
-                   {:blob (:blob packed)
-                    :pointer (:pointer packed)
-                    :min-expected-seq 0
-                    :expected-path bad-path})]
-          (is (false? (:ok? res)) (str "Expected fail-closed rejection for path: " (pr-str bad-path)))
-          (is (= :capability-authority-mismatch (:error res))))))))
+                       :seq 1})]
+          (if-not (:ok? packed)
+            (is (= :invalid-pointer-path (:error packed))
+                (str "Expected fail-closed pack rejection for path: " (pr-str bad-path)))
+            (let [res (storage/unpack-capability-descriptor
+                       {:blob (:blob packed)
+                        :pointer (:pointer packed)
+                        :min-expected-seq 0
+                        :expected-path bad-path})]
+              (is (false? (:ok? res)) (str "Expected fail-closed rejection for path: " (pr-str bad-path)))
+              (is (= :capability-authority-mismatch (:error res))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Cross-Subnet Bounty Privacy Lattice & Capability-Type Matching (Property)
@@ -199,9 +202,9 @@
   (let [payer (make-actor "payer-parity")
         claimant (make-actor "claimant-parity")
         st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)}
-                                             {:subnet-id "sub/dev"
-                                              :epoch 20
-                                              :subscribed-subnets #{"sub/dev"}})
+                                           {:subnet-id "sub/dev"
+                                            :epoch 20
+                                            :subscribed-subnets #{"sub/dev"}})
                 (assoc-in [:account :balance] 20000)
                 (assoc-in [:account :spendable] 20000))]
     (testing "Unknown non-nil :scope fails closed with :invalid-bounty-scope + counted :diagnose"

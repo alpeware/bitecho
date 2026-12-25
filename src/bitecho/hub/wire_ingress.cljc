@@ -978,22 +978,25 @@
                      st1))
                  (if (and (:ok? unwrap-res)
                           (= :v1 (:wire-version unwrap-res))
-                          eff-pin-persist?
                           (string? (:authenticated-sender unwrap-res))
                           (not (str/blank? (:authenticated-sender unwrap-res))))
-                   (let [[next-env2 fx] (core-mesh/record-shadow-pin-observation
-                                         (:env2-state state)
-                                         {:peer-id (:authenticated-sender unwrap-res)
-                                          :wire-version :v1
-                                          :authenticated? true
-                                          :epoch (or (:epoch state) (:finalized-epoch state) 0)
-                                          :alias-registry (:rotation-registry state)
-                                          :pin-persist? true
-                                          :unpin-epoch eff-unpin-epoch
-                                          :transport-tag (or (:transport transport-opts) :wire)})
-                         downgrade? (some #(= :env2-would-reject-downgrade (:code %)) fx)]
-                     (cond-> (assoc state :env2-state next-env2)
-                       downgrade? (hub-common/bump-diag :env2-would-reject-downgrade-count)))
+                   (if eff-pin-persist?
+                     (let [[next-env2 fx] (core-mesh/record-shadow-pin-observation
+                                           (:env2-state state)
+                                           {:peer-id (:authenticated-sender unwrap-res)
+                                            :wire-version :v1
+                                            :authenticated? true
+                                            :epoch (or (:epoch state) (:finalized-epoch state) 0)
+                                            :alias-registry (:rotation-registry state)
+                                            :pin-persist? true
+                                            :unpin-epoch eff-unpin-epoch
+                                            :transport-tag (or (:transport transport-opts) :wire)})
+                           downgrade? (some #(= :env2-would-reject-downgrade (:code %)) fx)]
+                       (-> (assoc state :env2-state next-env2)
+                           (hub-common/bump-diag (if downgrade?
+                                                   :env2-would-reject-downgrade-count
+                                                   :env2-unpinned-v1-rx-count))))
+                     (hub-common/bump-diag state :env2-unpinned-v1-rx-count))
                    state))]
      (if-not (map? msg)
        (let [err (or (:error unwrap-res) :wire-ingress-decode-dropped)

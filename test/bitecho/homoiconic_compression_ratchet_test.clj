@@ -32,13 +32,13 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Wave 42 monotonic structural compression ratchets (`Lumen 715 L1-L2` browser hardening +
-   `BIP-059-S5 §5.7` bootstrap-codec acyclicity + 100% GREEN CLJS suite + `browser_main.cljs`
-   compression + 7 verified 0-caller deletions). Tighten monotonically at the exit of every wave."
+  "Wave 43 monotonic structural compression ratchets (`Lumen 718 L4` wire-ingress `:env2-unpinned-v1-rx-count`
+   parity + surgical JVM `:fast` stale-test hygiene + `light_node_shared.cljc` `max-ns-sexprs` trim).
+   Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9691.5
+   :max-sexprs-per-cap 9688.0
    :min-cljc-share 0.7675
-   :max-ns-sexprs 16800
+   :max-ns-sexprs 16650
    :min-live-capabilities 35})
 
 (def ^:private parse-opts

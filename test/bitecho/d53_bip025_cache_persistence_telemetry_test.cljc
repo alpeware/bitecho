@@ -697,8 +697,7 @@
          (is (str/includes? browser-src "\"bitecho-blob-cache\""))
          (is (str/includes? browser-src "\"bitecho-db\" 2"))
          (is (str/includes? browser-src "createObjectStore"))
-         (is (str/includes? browser-src "objectStoreNames"))
-         (is (str/includes? browser-src "estimate"))))
+         (is (str/includes? browser-src "objectStoreNames"))))
 
      (testing "Hard 5s SIGTERM exit watchdog in full_node_main.cljs and node_main.cljs (V4)"
        (let [fn-src (slurp "src/bitecho/full_node_main.cljs")

@@ -266,8 +266,9 @@
          (is (not (str/includes? bridge-src "js/BroadcastChannel")))
          (is (str/includes? browser-src "[bitecho.light-node.mcp-bridge :as mcp-bridge]"))
          (is (str/includes? browser-src "defn build-browser-mcp-app-bridge"))
-         (is (str/includes? browser-src "(gobj/set light-node-api \"mcpBridge\" browser-mcp-bridge-api)"))
-         (is (str/includes? browser-src "(gobj/set api \"mcpBridge\" browser-mcp-bridge-api)"))))))
+         (is (str/includes? browser-src "\"mcpBridge\" browser-mcp-bridge-api"))
+         (is (str/includes? browser-src "(gobj/set light-node-api k v)"))
+         (is (str/includes? browser-src "(gobj/set api k v)"))))))
 
 #?(:cljs
    (deftest test-cljs-browser-mcp-app-bridge-end-to-end

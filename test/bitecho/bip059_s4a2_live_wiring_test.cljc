@@ -388,20 +388,20 @@
                :diagnostics {}}
           ;; Duplicate req_id -> MUST fail closed BEFORE exec-send (ok:false, 0 :net-envelopes, tx-seq unchanged!)
           res-dup (hub-dispatch/handle-command st0
-                                             {"cmd" "rpc"
-                                              "session_id" "s1"
-                                              "op" "status"
-                                              "req_id" "dup-1"
-                                              "now_ms" 1010}
-                                             (:private kp-a))
+                                               {"cmd" "rpc"
+                                                "session_id" "s1"
+                                                "op" "status"
+                                                "req_id" "dup-1"
+                                                "now_ms" 1010}
+                                               (:private kp-a))
           ;; Fresh req_id when max-pending=1 is full -> MUST fail closed BEFORE exec-send!
           res-full (hub-dispatch/handle-command st0
-                                              {"cmd" "rpc"
-                                               "session_id" "s1"
-                                               "op" "status"
-                                               "req_id" "fresh-over-cap"
-                                               "now_ms" 1015}
-                                              (:private kp-a))
+                                                {"cmd" "rpc"
+                                                 "session_id" "s1"
+                                                 "op" "status"
+                                                 "req_id" "fresh-over-cap"
+                                                 "now_ms" 1015}
+                                                (:private kp-a))
           ;; L1: bumping 3 idle sessions with max-peer-generations=2 evicts oldest from BOTH correlate AND :peer-rpc-session-generation!
           st-ev0 {:peer-rpc-correlate (correlate/init-correlate-state {:max-peer-generations 2})
                   :peer-rpc-session-generation {}
@@ -431,7 +431,7 @@
        (let [prpc-src (slurp (io/file "src/bitecho/transport/plugin_rpc.cljc"))
              nm-src (slurp (io/file "src/bitecho/node_main.cljs"))
              bm-src (slurp (io/file "src/bitecho/browser_main.cljs"))
-             ln-src (slurp (io/file "src/bitecho/light_node/core.cljc"))
+             ln-src (slurp (io/file "src/bitecho/hub/dispatch.cljc"))
              src-files (->> (file-seq (io/file "src/bitecho"))
                             (filter #(and (.isFile ^java.io.File %)
                                           (or (str/ends-with? (.getName ^java.io.File %) ".clj")

@@ -319,7 +319,9 @@
                                                              (count (or (:tier-b-pins e2-st) {})))
                                                   sh-stats (or (:shadow-pin-stats e2-st) {})
                                                   wrc (max (long (or (:would-reject-downgrade-count sh-stats) 0))
-                                                           (long (or (get combined-diags :env2-would-reject-downgrade-count) 0)))]
+                                                           (long (or (get combined-diags :env2-would-reject-downgrade-count) 0)))
+                                                  unp (max (long (or (:unpinned-v1-rx-count sh-stats) 0))
+                                                           (long (or (get combined-diags :env2-unpinned-v1-rx-count) 0)))]
                                               {"env2_tx_count" (long (or (get combined-diags :env2-tx-count) 0))
                                                "env2_rx_count" (long (or (get combined-diags :env2-rx-count) 0))
                                                "env2_fallback_v1_count" (long (or (get combined-diags :env2-fallback-v1-count) 0))
@@ -329,7 +331,7 @@
                                                "wire_bounds_exceeded" (long (or (get combined-diags :wire-bounds-exceeded) 0))
                                                "env2_pin_persisted_count" pin-cnt
                                                "env2_would_reject_downgrade_count" wrc
-                                               "env2_unpinned_v1_rx_count" (long (or (:unpinned-v1-rx-count sh-stats) 0))
+                                               "env2_unpinned_v1_rx_count" unp
                                                "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)})})
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))

@@ -49,8 +49,8 @@
     (let [req-hdrs @browser-headers
           node-hdrs @node-cors-headers
           jvm-hdrs @jvm-cors-headers]
-      (is (contains? req-hdrs "x-bitecho-ack-broadcast-seq"))
-      (is (contains? req-hdrs "x-bitecho-ack-seq"))
+      (is (contains? node-hdrs "x-bitecho-ack-broadcast-seq"))
+      (is (contains? node-hdrs "x-bitecho-ack-seq"))
       (is (contains? req-hdrs "x-bitecho-blob-cid"))
       (is (= #{} (set/difference req-hdrs node-hdrs))
           (str "full_node_main.cljs missing CORS headers: " (set/difference req-hdrs node-hdrs)))

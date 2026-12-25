@@ -261,7 +261,8 @@
            econ-src (slurp "src/bitecho/hub/economy.cljc")
            id-src (slurp "src/bitecho/hub/identity.cljc")
            kernel-src (slurp "src/bitecho/kernel.cljc")
-           core-lines (count (str/split-lines (slurp "src/bitecho/light_node/core.cljc")))
+           core-lines (let [f (io/file "src/bitecho/light_node/core.cljc")]
+                        (if (.exists f) (count (str/split-lines (slurp f))) 0))
            src-files (filter #(and (.isFile ^java.io.File %)
                                    (or (str/ends-with? (.getName ^java.io.File %) ".clj")
                                        (str/ends-with? (.getName ^java.io.File %) ".cljc")

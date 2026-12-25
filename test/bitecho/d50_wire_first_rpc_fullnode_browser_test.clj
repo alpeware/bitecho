@@ -238,9 +238,12 @@
       (is (re-find #"\(= \(:op unwrapped\) :chain-state\)" full-src)
           "full_node_main.cljs wire RPC handler must support async :chain-state snapshot aggregation"))
 
-    (testing "shell/http.clj registers :statusz handler in JVM RPC ctx"
-      (is (re-find #":statusz\s+\(fn" http-src)
-          "shell/http.clj build-jvm-rpc-ctx must register :statusz handler"))
+    (testing "shell/http.clj wires :statusz-fn into shared rpc/server_ctx.cljc :statusz handler"
+      (let [ctx-src (slurp "src/bitecho/rpc/server_ctx.cljc")]
+        (is (re-find #":statusz-fn\s+\(fn" http-src)
+            "shell/http.clj build-jvm-rpc-ctx must wire :statusz-fn")
+        (is (str/includes? ctx-src ":statusz")
+            "rpc/server_ctx.cljc must register :statusz handler")))
 
     (testing "browser_main.cljs wires wire-first chain-state, queryStatusz, signed :rpc-req, and :rpc-res correlation"
       (is (str/includes? browser-src "browser/sign-wire-rpc-envelope")
