@@ -29,16 +29,23 @@
                (prop/for-all [port (gen/choose 1024 65000)
                               skew (gen/choose 1 120)
                               tr (gen/elements ["udp" "tcp" "connect"])
-                              mode-verb (gen/elements ["serve" "status" "ctl" "wait-event" "help" "mcp"])]
-                             (let [args [mode-verb "--control-port" (str port) "--max-epoch-skew" (str skew)
-                                         "--transport" tr "--relay-url" "https://ns1.bitecho.org/relay/v1"
-                                         "--trusted-directory-pubkeys" "none"]
+                              mode-spec (gen/elements [["serve" :serve]
+                                                       ["get" :one-shot]
+                                                       ["ctl" :ctl]
+                                                       ["wait" :wait-event "--events-out" "/tmp/w6.jsonl"]
+                                                       ["help" :help]
+                                                       ["mcp" :mcp]])]
+                             (let [[mode-verb expected-mode & extra] mode-spec
+                                   args (into [mode-verb "--control-port" (str port) "--max-epoch-skew" (str skew)
+                                               "--transport" tr "--relay-url" "https://ns1.bitecho.org/relay/v1"
+                                               "--trusted-directory-pubkeys" "none"]
+                                              extra)
                                    parsed (light-args/parse-light-node-args
                                            args
                                            {:getenv (constantly nil)
                                             :default-state-dir "/tmp/test-ln"
-                                            :default-verb "status"})]
-                               (and (= (if (= mode-verb "status") :one-shot (keyword mode-verb)) (:mode parsed))
+                                            :default-verb "get"})]
+                               (and (= expected-mode (:mode parsed))
                                     (= port (:control-port parsed))
                                     (= skew (:max-epoch-skew parsed))
                                     (= (keyword tr) (:transport parsed))

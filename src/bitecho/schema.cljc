@@ -577,7 +577,7 @@
     "--faucet-url" "--slot" "--slot-id" "--authority" "--owner-pubkey" "--agent-pubkey"
     "--anchor-pubkey" "--principal-id" "--sig-alg" "--dac-id" "--vault-id" "--holder"
     "--holder-pubkey" "--holder-privkey-hex" "--bip-cid" "--entity-uri" "--custody-bucket"
-    "--puzzle-hash" "--capability-id" "--capability-type" "--until-event" "--mode"
+    "--puzzle-hash" "--capability-id" "--capability-type" "--until-event" "--types" "--mode"
     "--transport" "--turn-server" "--turn-username" "--turn-password" "--turn-realm"
     ;; Numeric, port, seq, cap, timeout, burn, and ops valued flags (BIP-048 Wave 2 L2)
     "--port" "--control-port" "--mcp-port" "--mcp-host" "--ingress-tcp-port" "--p2p-udp-port"

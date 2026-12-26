@@ -1022,7 +1022,8 @@
              tmp-dir (.toFile (Files/createTempDirectory "bip050-w2b-cli-e2e" (into-array java.nio.file.attribute.FileAttribute [])))
              sd (.getAbsolutePath tmp-dir)]
          (try
-           (let [id-auth (jvm-ln/load-or-create-light-identity! sd)
+           (let [ks-opts {:passphrase "w2b-cli-e2e-pass" :kdf-iterations 100}
+                 id-auth (jvm-ln/load-or-create-light-identity! sd ks-opts)
                  bs-file (io/file tmp-dir "bootstrap.edn")
                  _ (spit bs-file (pr-str {:network :devnet
                                           :treasury-pubkey (:pub-hex (make-kp))
@@ -1047,6 +1048,7 @@
                             (let [parsed (light-args/parse-light-node-args argv {})]
                               (jvm-ln/run-one-shot!
                                (merge parsed
+                                      ks-opts
                                       {:bootstrap (.getAbsolutePath bs-file)
                                        :state-dir sd
                                        :trusted-root-anchors (:anchors fix)

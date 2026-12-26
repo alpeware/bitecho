@@ -42,7 +42,7 @@
 (deftest test-scenario-s16-accountz-fallback-removal-and-fail-closed
   (testing "maybe-sync-account-state! fails closed without calling :8080 when (:accountz-fetcher opts) is nil"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           pubkey (or (:pubkey-hex id) (:pubkey id))
           privkey-bytes (:privkey-bytes id)
           state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
@@ -60,7 +60,7 @@
 
   (testing "maybe-sync-account-state! invokes (:accountz-fetcher opts) when explicitly provided"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           pubkey (or (:pubkey-hex id) (:pubkey id))
           privkey-bytes (:privkey-bytes id)
           state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
@@ -87,7 +87,7 @@
 (deftest test-scenario-s17-second-p2p-answer-preserves-open-state
   (testing "exec-p2p-answer preserves phase :open and connected? true when channel is already open"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           peer-kp (crypto/generate-keypair)
           peer-pub (basalt/bytes->hex (:public peer-kp))
           sid "test-open-session-sid-001"
@@ -122,7 +122,7 @@
 
   (testing "exec-p2p-answer allows force_dial true to re-dial even if already open"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           peer-kp (crypto/generate-keypair)
           peer-pub (basalt/bytes->hex (:public peer-kp))
           sid "test-open-session-sid-002"
@@ -209,7 +209,7 @@
 
   (testing "handle-wire-offer rejects foreign :network-uri fail-closed"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           caller-kp (crypto/generate-keypair)
           caller-pub (basalt/bytes->hex (:public caller-kp))
@@ -270,7 +270,7 @@
 
   (testing "exec-bip-submit has zero fabricated passing defaults and admits BIP-000 with explicit spec"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 10000)
                  (assoc-in [:account :spendable] 10000))
@@ -308,7 +308,7 @@
                          (:privkey-bytes id))
             rep-env (first (:net-envelopes consent-res))
             peer-dir (make-tmp-dir!)
-            peer-id (shell/load-or-create-light-identity! (str peer-dir))
+            peer-id (shell/load-or-create-light-identity! (str peer-dir) {:ephemeral-keystore? true})
             peer-st0 (-> (hub-pers/init-light-state peer-id {:subnet-id "devnet.bitecho.org"})
                          (hub-dispatch/handle-wire-payload (fressian/encode-wire (first (:net-envelopes res-charter))) (:privkey-bytes peer-id))
                          :state)
@@ -376,7 +376,7 @@
 
   (testing "handle-command enforces --min-balance pre-transition guard on burn commands"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 150)
                  (assoc-in [:account :spendable] 150))
@@ -400,7 +400,7 @@
 
   (testing "handle-command allows burn command when spendable minus burn >= min-balance"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 250)
                  (assoc-in [:account :spendable] 250))

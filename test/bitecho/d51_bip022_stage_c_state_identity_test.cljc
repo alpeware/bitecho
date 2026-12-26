@@ -515,7 +515,7 @@
     (doseq [tier [:webauthn-prf-non-extractable
                   :webcrypto-non-extractable
                   :encrypted-keystore-0600
-                  :legacy-file-0600
+                  :ephemeral-memory
                   :webauthn-locked]]
       (let [st (status-core/render-status
                 {:pubkey "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -572,13 +572,12 @@
      (testing "JVM identity supports encrypted keystore.enc.edn, seamless legacy migration, loud advisory, and fail-closed wrong passphrase"
        (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-stagec-ks-" (into-array FileAttribute [])))
              state-dir (.getAbsolutePath temp-dir)]
-         ;; 1. Legacy node-identity.edn loaded without passphrase -> :legacy-file-0600 + loud advisory
+         ;; 1. Legacy node-identity.edn loaded without passphrase -> fails closed :plaintext-keystore-retired (Gate G-B2b)
          (let [legacy-id (shell-identity/load-or-create-node-identity! state-dir "node-test-1")
                loaded-legacy (shell-identity/load-key-provider-identity! state-dir "node-test-1" {})]
-           (is (= :legacy-file-0600 (:keystore-security-tier loaded-legacy)))
-           (is (some #(= :legacy-plaintext-keystore-in-use (:reason %)) (:diagnostics loaded-legacy)))
-           (is (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
-                  (kp/public-key (:key-provider loaded-legacy))))
+           (is (false? (:ok? loaded-legacy)))
+           (is (= :plaintext-keystore-retired (:error loaded-legacy)))
+           (is (some #(= :plaintext-keystore-retired (:reason %)) (:diagnostics loaded-legacy)))
 
            ;; 2. Supply passphrase -> seamlessly migrates legacy node-identity.edn to keystore.enc.edn (0600)
            (let [migrated (shell-identity/load-key-provider-identity! state-dir "node-test-1"

@@ -126,8 +126,8 @@
 
 (deftest test-scenario-s1-p2p-answer-candidate-fallback-and-persistence
   (testing "Responder handles p2p-offer, persists state, restores, and answers with identical candidate"
-    (let [alice-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
-          bob-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+    (let [alice-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
+          bob-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
           alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -198,7 +198,7 @@
   (prop/for-all [cand (gen/elements ["connect://ns1.bitecho.org:443"
                                      "connect://nexus.ingress.bitecho.org:443"
                                      "udp://35.212.129.138:5010"])]
-                (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+                (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
                       peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
                       sid (hub-msg/compute-session-id (or (:pubkey-hex id) (:pubkey id)) peer-pk "test-eph")
                       st (-> (hub-pers/init-light-state id {})
@@ -282,8 +282,8 @@
 
 (deftest test-scenario-s3-cross-subnet-relay-and-early-sealed-buffering
   (testing "Rendezvous across global and devnet.bitecho.org over reduce-relay with out-of-order sealed message"
-    (let [alice-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
-          bob-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+    (let [alice-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
+          bob-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
           alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -291,17 +291,17 @@
           ;; Alice on "global", Bob on "devnet.bitecho.org"
           st-alice (hub-pers/init-light-state alice-id {:subnet-id "global"})
           st-bob (hub-pers/init-light-state bob-id {:subnet-id "devnet.bitecho.org"
-                                                      :rendezvous-policy {:auto-accept? true
-                                                                          :min-burn 0
-                                                                          :price 10
-                                                                          :home-node "ns1"}})
+                                                    :rendezvous-policy {:auto-accept? true
+                                                                        :min-burn 0
+                                                                        :price 10
+                                                                        :home-node "ns1"}})
           relay-st (relay/init-relay-state {:min-signaling-burn 0})
           ;; 1. Alice creates offer to Bob with initial message
           offer-res (hub-dispatch/handle-command st-alice {"cmd" "rendezvous-offer"
-                                                         "to" bob-pub
-                                                         "text" "Hello early message!"
-                                                         "home_node" "ns1"}
-                                               alice-priv)
+                                                           "to" bob-pub
+                                                           "text" "Hello early message!"
+                                                           "home_node" "ns1"}
+                                                 alice-priv)
           st-alice (:state offer-res)
           offer-env (first (:net-envelopes offer-res))
           offer-hash (get-in offer-res [:response "offer_hash"])
@@ -367,7 +367,7 @@
 
 (deftest test-scenario-s4-now-ms-injection-and-offline-shuttle
   (testing "now_ms injection on export-poll passes relay verification"
-    (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+    (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {})
           cli-map (shell/build-one-shot-cmd-map "export-poll" [])
           _ (is (pos? (get cli-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-poll")
@@ -382,7 +382,7 @@
 
   (testing "export-offer executes offline by default without dialing network"
     (let [tmp-dir (str (make-tmp-dir!))
-          _id (shell/load-or-create-light-identity! tmp-dir)
+          _id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
           start-t (System/currentTimeMillis)
           bootstrap-path (:edn-path (ensure-bootstrap-fixtures!))
@@ -458,7 +458,7 @@
   (testing "F-P0-2: 16 concurrent threads executing /ctl commands maintain strict serialization"
     (let [tmp-dir (str (make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
-          id (shell/load-or-create-light-identity! tmp-dir)
+          id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           st-atom (atom (hub-pers/init-light-state id {}))
           conn-atom (atom {:phase :disconnected})
           cmd-lock (Object.)
@@ -542,7 +542,7 @@
   (testing "Concurrent ctl wait --peek never steals events from blocking ctl wait"
     (let [tmp-dir (str (make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
-          id (shell/load-or-create-light-identity! tmp-dir)
+          id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           st-atom (atom (-> (hub-pers/init-light-state id {})
                             (assoc :event-queue [{"event" "message-received" "seq" 1 "event_id" 1}])))
           cmd-lock (Object.)

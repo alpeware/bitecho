@@ -1976,39 +1976,41 @@
              (emit! delegated)
              (finish-exit! delegated (response->exit-code delegated)))
            (let [state-file ((:state-file-path io) state-dir)
-                 identity ((:load-identity! io) state-dir opts)]
-             ((:load-bootstrap! io)
-              (:bootstrap opts)
-              (fn [b-res]
-                (if-not (:ok? b-res)
-                  (let [err {"ok" false "error" (:error b-res)}]
-                    (emit! err)
-                    (finish-exit! err (response->exit-code err)))
-                  (let [bootstrap (:descriptor b-res)
-                        _ (when-let [f (:apply-telemetry! io)] (f opts))
-                        loaded-state ((:load-state! io) state-file opts)
-                        hyd (light-rt/hydrate-startup-state
-                             loaded-state identity bootstrap opts
-                             (when (contains? opts :reset-network-state?)
-                               {:reset-network-state? (boolean (:reset-network-state? opts))}))]
-                    (if-not (:ok? hyd)
-                      (do
-                        (emit! (:blocked-event hyd))
-                        ((:on-subnet-blocked! io) (:blocked-event hyd)))
-                      (let [_ (doseq [ev (:stdout-events hyd)] (emit! ev))
-                            initial-state ((:apply-startup-diagnostics! io) (:state hyd) identity)
-                            _ ((:emit-stderr! io) (:security-flags-event hyd))
-                            _ (when (:needs-save? hyd)
-                                (try-nil #((:save-state! io) state-file initial-state)))
-                            state-atom ((:make-state-atom io) initial-state)
-                            effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
-                        (execute-hydrated-command-async!
-                         state-dir state-atom state-file identity bootstrap effective-relay-url
-                         raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true)
-                         (cond-> io (:save-state! io) (dissoc :save-state-async!))
-                         (fn [resp]
-                           (emit! resp)
-                           (finish-exit! resp (response->exit-code resp)))))))))))))))))
+                 {:keys [identity error-map]} (kp/load-identity-safe (:load-identity! io) state-dir opts)]
+             (if error-map
+               (do (emit! error-map) (finish-exit! error-map 1))
+               ((:load-bootstrap! io)
+                (:bootstrap opts)
+                (fn [b-res]
+                  (if-not (:ok? b-res)
+                    (let [err {"ok" false "error" (:error b-res)}]
+                      (emit! err)
+                      (finish-exit! err (response->exit-code err)))
+                    (let [bootstrap (:descriptor b-res)
+                          _ (when-let [f (:apply-telemetry! io)] (f opts))
+                          loaded-state ((:load-state! io) state-file opts)
+                          hyd (light-rt/hydrate-startup-state
+                               loaded-state identity bootstrap opts
+                               (when (contains? opts :reset-network-state?)
+                                 {:reset-network-state? (boolean (:reset-network-state? opts))}))]
+                      (if-not (:ok? hyd)
+                        (do
+                          (emit! (:blocked-event hyd))
+                          ((:on-subnet-blocked! io) (:blocked-event hyd)))
+                        (let [_ (doseq [ev (:stdout-events hyd)] (emit! ev))
+                              initial-state ((:apply-startup-diagnostics! io) (:state hyd) identity)
+                              _ ((:emit-stderr! io) (:security-flags-event hyd))
+                              _ (when (:needs-save? hyd)
+                                  (try-nil #((:save-state! io) state-file initial-state)))
+                              state-atom ((:make-state-atom io) initial-state)
+                              effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
+                          (execute-hydrated-command-async!
+                           state-dir state-atom state-file identity bootstrap effective-relay-url
+                           raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true)
+                           (cond-> io (:save-state! io) (dissoc :save-state-async!))
+                           (fn [resp]
+                             (emit! resp)
+                             (finish-exit! resp (response->exit-code resp))))))))))))))))))
 
 ;; =============================================================================
 ;; 6. Shared Serve-Mode Runtime Helpers (`run-serve!`)
@@ -3904,7 +3906,7 @@
             (warn-fn state-dir events-path))
         timeout-ms (long (or (:timeout-ms opts) 300000))
         poll-ms (long (or (:poll-ms opts) 50))
-        scan-from-start? (or (some? (:min-seq opts)) (some? (:min-broadcast-seq opts)) (some? (:after-ts opts)))
+        scan-from-start? (or (some? (:min-seq opts)) (some? (:min-broadcast-seq opts)) (some? (:after-ts opts)) (some? (:cursor opts)))
         cursor-mode? (fn? (:read-new-lines-with-cursor! io))
         initial-pos (if cursor-mode?
                       ((:init-cursor io) events-path scan-from-start?)
@@ -5912,7 +5914,7 @@
         (when (not= canon-target canon-daemon)
           (try
             ((:warn! io)
-             (str "WARN: events-out-mismatch: wait-event targeting " canon-target
+             (str "WARN: events-out-mismatch: wait targeting " canon-target
                   " but daemon control.json has events_out=" (pr-str canon-daemon)))
             (catch #?(:clj Exception :cljs :default) _ nil)))))))
 
@@ -6926,12 +6928,13 @@
                 ((or (:parse-chunk io) parse-cmd-file-chunk) safe-off read-n last-nl (:slice-utf8 chunk) (:utf8-len chunk))))))))))
 
 (defn normalize-keystore-opts
-  "Normalizes passphrase, passphrase-file alias, and KDF iterations for keystore loading."
+  "Normalizes passphrase, passphrase-file alias, ephemeral-keystore flag, and KDF iterations for keystore loading."
   [opts]
   (cond-> {}
     (:passphrase opts) (assoc :passphrase (:passphrase opts))
     (:keystore-passphrase-file opts) (assoc :passphrase-file (:keystore-passphrase-file opts))
     (:passphrase-file opts) (assoc :passphrase-file (:passphrase-file opts))
+    (true? (:ephemeral-keystore? opts)) (assoc :ephemeral-keystore? true)
     (:kdf-iterations opts) (assoc :kdf-iterations (:kdf-iterations opts))))
 
 (defn handle-artifact-put-chunked!

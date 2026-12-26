@@ -398,12 +398,12 @@
         (is (= ["--unknown-oneshot"] (get (first @emitted) "unknown_flags")))))))
 
 (deftest w2-serve-mcp-wait-daemon-strict-cli-prop-test
-  (testing "W2 M1 (pre-light-node-roll): unknown flags on serve, mcp, wait-event, and daemon modes fail closed with :mode :invalid-cli-flags before binding sockets or disk I/O"
+  (testing "W2 M1 (pre-light-node-roll): unknown flags on serve, mcp, wait --events-out, and daemon modes fail closed with :mode :invalid-cli-flags before binding sockets or disk I/O"
     (let [res (tc/quick-check
                40
                (prop/for-all [mode-argv (gen/elements [["serve" "--require-pqc"]
                                                        ["mcp"]
-                                                       ["wait-event" "--timeout-ms" "1000"]
+                                                       ["wait" "--events-out" "/tmp/w2-events.jsonl" "--timeout-ms" "1000"]
                                                        ["serve" "--daemon"]])
                               suffix (gen/fmap #(apply str %) (gen/vector gen/char-alpha 4 10))
                               pre? gen/boolean]
@@ -413,10 +413,10 @@
                                           (conj mode-argv bad-flag))
                                    p-bad (ln-args/parse-light-node-args
                                           argv
-                                          {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})
+                                          {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "get"})
                                    p-ok (ln-args/parse-light-node-args
                                          mode-argv
-                                         {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})]
+                                         {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "get"})]
                                (and (= :invalid-cli-flags (:mode p-bad))
                                     (= "unknown-cli-flag" (get-in p-bad [:cli-flag-error "error"]))
                                     (= [bad-flag] (get-in p-bad [:cli-flag-error "unknown_flags"]))
@@ -450,10 +450,10 @@
     (is (false? (ln-args/has-bool-flag? ["serve" "--" "--require-pqc"] "--require-pqc")))
     (let [p-sent (ln-args/parse-light-node-args
                   ["serve" "--" "--require-pqc"]
-                  {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})
+                  {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})
           p-empty (ln-args/parse-light-node-args
-                   ["status" "--state-dir="]
-                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})]
+                   ["get" "--state-dir="]
+                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})]
       (is (not (:require-pqc? p-sent)))
       (is (= "/tmp/def" (:state-dir p-empty))))
     #?(:clj
@@ -463,8 +463,8 @@
                        @r)]
          (is (str/includes? bad-res "unknown-cli-flag"))
          (is (= 1 (main/light-node-result->exit-code ["serve" "--require-pqcc"] res-map)))
-         (is (= 1 (main/light-node-result->exit-code ["wait-event"] {:ok? false})))
-         (is (= 0 (main/light-node-result->exit-code ["status"] {"ok" true})))))))
+         (is (= 1 (main/light-node-result->exit-code ["wait" "--events-out" "/tmp/e.jsonl"] {:ok? false})))
+         (is (= 0 (main/light-node-result->exit-code ["get"] {"ok" true})))))))
 
 (deftest w2-p10-strict-bool-values-last-wins-and-empty-flags-prop-test
   (testing "W2 Patch 10 (Axiom+Prism M1/L1/L2): bool flags strictly accept only true/false, last occurrence wins on duplicates, empty string flags fall back to nil/default, and JVM exit-code maps all ok=false errors to 1"
@@ -472,14 +472,14 @@
                40
                (prop/for-all [flag (gen/elements ["--autonomous" "--require-pqc" "--reset-network-state" "--auto-sync" "--relay-only"])
                               bad-val (gen/elements ["" "0" "1" "no" "off" "yes" "garbage" "tru" "fals"])
-                              mode-argv (gen/elements [["serve"] ["mcp"] ["wait-event"] ["ctl" "status"] ["status"]])]
+                              mode-argv (gen/elements [["serve"] ["mcp"] ["wait" "--events-out" "/tmp/e.jsonl"] ["ctl" "status"] ["get"]])]
                              (let [bad-tok (str flag "=" bad-val)
                                    argv-bad (conj mode-argv bad-tok)
                                    p-bad (ln-args/parse-light-node-args
                                           argv-bad
-                                          {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})
+                                          {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})
                                    ;; Value-taking flag containing a bool-looking string must NOT trigger bool rejection
-                                   v-ok (ln-args/validate-bool-flag-values "broadcast" ["--message" bad-tok])
+                                   v-ok (ln-args/validate-bool-flag-values "send" ["--message" bad-tok])
                                    ;; Post-sentinel token must NOT trigger bool rejection
                                    s-ok (ln-args/validate-bool-flag-values "serve" ["serve" "--" bad-tok])]
                                (and (false? (ln-args/has-bool-flag? argv-bad flag))
@@ -496,11 +496,11 @@
     (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc" "--require-pqc=false"] "--require-pqc")))
     (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=true" "--require-pqc=false"] "--require-pqc")))
     ;; Value-taking flag argument does not flip boolean flag
-    (is (false? (ln-args/has-bool-flag? ["broadcast" "--message" "--require-pqc"] "--require-pqc")))
+    (is (false? (ln-args/has-bool-flag? ["send" "--message" "--require-pqc"] "--require-pqc")))
     ;; L2: empty string flags do not leak "" downstream
     (let [p-empties (ln-args/parse-light-node-args
                      ["serve" "--pin-version=" "--principal-id=" "--sig-alg=" "--deploy-crl-url=" "--transport="]
-                     {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})]
+                     {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})]
       (is (= :serve (:mode p-empties)))
       (is (nil? (:pin-version p-empties)))
       (is (nil? (:principal-id p-empties)))
@@ -515,13 +515,13 @@
                              {:out s :res @r}))
              bool-bad (run-capture ["serve" "--require-pqc=0"])
              mcp-bad (run-capture ["mcp" "--unknown-mcp-flag"])
-             wait-bad (run-capture ["wait-event" "--unknown-wait-flag"])]
+             wait-bad (run-capture ["wait" "--events-out" "/tmp/e.jsonl" "--unknown-wait-flag"])]
          (is (str/includes? (:out bool-bad) "invalid-bool-flag-value"))
          (is (= 1 (main/light-node-result->exit-code ["serve" "--require-pqc=0"] (:res bool-bad))))
          (is (= 1 (main/light-node-result->exit-code ["mcp" "--unknown-mcp-flag"] (:res mcp-bad))))
-         (is (= 1 (main/light-node-result->exit-code ["wait-event" "--unknown-wait-flag"] (:res wait-bad))))
-         (is (= 1 (main/light-node-result->exit-code ["status"] {"ok" false "error" "some-other-error"})))
-         (is (= 1 (main/light-node-result->exit-code ["status"] {:ok? false})))))))
+         (is (= 1 (main/light-node-result->exit-code ["wait" "--events-out" "/tmp/e.jsonl" "--unknown-wait-flag"] (:res wait-bad))))
+         (is (= 1 (main/light-node-result->exit-code ["get"] {"ok" false "error" "some-other-error"})))
+         (is (= 1 (main/light-node-result->exit-code ["get"] {:ok? false})))))))
 
 (deftest w25-sc4c-keystore-state-desync-and-tmp-guard-prop-test
   (testing "BIP-048 Wave 2.5 SC-4c: mismatched keystore/state principal or pubkey fails closed :keystore-state-desync; /tmp prohibited for validators/relays and warned for ephemeral light-nodes; Patch 10 L1/L2 case-typo bool & --proxy= handled"

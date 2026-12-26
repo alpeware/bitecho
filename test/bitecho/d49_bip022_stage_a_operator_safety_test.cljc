@@ -67,7 +67,7 @@
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
                       persisted-set (set persisted-anchors)
                       st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
-                                                           {:subnet-id "devnet.bitecho.org"})
+                                                         {:subnet-id "devnet.bitecho.org"})
                               (assoc :trusted-dac-anchors persisted-set))
                       argv (case cli-mode
                              :omit ["serve" "--subnet-id" "devnet.bitecho.org"]
@@ -125,7 +125,7 @@
                 (let [kp (crypto/generate-keypair "bip022-row3-status-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
                       st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
-                                                          {:subnet-id sub})
+                                                        {:subnet-id sub})
                              (assoc :subnet-id-overridden? overridden?
                                     :trusted-dac-anchors-provenance :default
                                     :pin-version pin-ver
@@ -140,7 +140,7 @@
                        (= "default" (get sf "trusted_dac_anchors_provenance"))
                        (= pin-ver (get sf "pin_version"))
                        (= ptr-url (get sf "auto_update_pointer"))
-                       (= "legacy-file-0600" (get sf "keystore_security_tier"))))))
+                       (= "ephemeral-memory" (get sf "keystore_security_tier"))))))
 
 (defspec ^{:doc "Row 3 Property: artifact-get --out <file> parses cleanly and compact receipt strips hex/text bloat while preserving metadata."}
   prop-row3-artifact-get-out-compact-receipt-spec 40
@@ -225,11 +225,11 @@
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
                       st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
                       res (hub-dispatch/handle-command st0
-                                                     {"cmd" "storage-put"
-                                                      "subnet_id" sub
-                                                      "slot" slot
-                                                      "data" payload}
-                                                     (:private kp))
+                                                       {"cmd" "storage-put"
+                                                        "subnet_id" sub
+                                                        "slot" slot
+                                                        "data" payload}
+                                                       (:private kp))
                       st1 (:state res)
                       resp (:response res)]
                   (and (false? (get resp "ok"))
@@ -254,12 +254,12 @@
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
                       st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
                       prep (hub-dispatch/prepare-storage-put st0
-                                                           {"cmd" "storage-put"
-                                                            "subnet_id" sub
-                                                            "slot" slot
-                                                            "data" payload}
-                                                           (:private kp)
-                                                           sub)
+                                                             {"cmd" "storage-put"
+                                                              "subnet_id" sub
+                                                              "slot" slot
+                                                              "data" payload}
+                                                             (:private kp)
+                                                             sub)
                       ;; Prepare itself must NOT advance local pointers before network receipt
                       no-premature-commit? (and (true? (:ok? prep))
                                                 (true? (:pending-publish? prep))

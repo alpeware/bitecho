@@ -44,7 +44,7 @@
 (deftest test-scenario-s9-handle-serve-line-state-commit-and-sequential-p2p-dial
   (testing "handle-serve-line! commits state via swap! before any downstream side-effect"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
           state-file (io/file tmp-dir "state.fressian")
           p2p-peers-atom (atom {})
@@ -68,7 +68,7 @@
 
   (testing "dial-p2p-peer! sequential candidate dialing closes failed client-node"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           sid "test-session-s9"
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
           state-atom (atom (-> (hub-pers/init-light-state id {})
@@ -92,8 +92,8 @@
 (deftest test-scenario-s10-relay-poll-ingest-ordering-and-no-poll-escape-hatch
   (testing "poll-and-ingest-relay-once! follows ingest -> save -> ack ordering"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
-          sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state id {:subscribed-subnets #{"chat/simon-nexus-axiom"}}))
           state-file (io/file tmp-dir "state.fressian")
           ack-called? (atom false)
@@ -131,7 +131,7 @@
 
   (testing "poll-and-ingest-relay-once! with peek? does not mutate or save state"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state id {}))
           state-file (io/file tmp-dir "state.fressian")
           ack-called? (atom false)]
@@ -165,8 +165,8 @@
   (testing "One-shot offer -> accept -> send -> inbox across separate state.fressian round-trips"
     (let [tmp-alice (make-tmp-dir!)
           tmp-bob (make-tmp-dir!)
-          alice-id (shell/load-or-create-light-identity! (str tmp-alice))
-          bob-id (shell/load-or-create-light-identity! (str tmp-bob))
+          alice-id (shell/load-or-create-light-identity! (str tmp-alice) {:ephemeral-keystore? true})
+          bob-id (shell/load-or-create-light-identity! (str tmp-bob) {:ephemeral-keystore? true})
           _alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -240,7 +240,7 @@
 (deftest test-scenario-s12-inbox-peek-and-dual-key-broadcast-normalization
   (testing "inbox --peek performs non-destructive read without draining messages"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           initial-st (-> (hub-pers/init-light-state id {})
                          (assoc :inbox [{:session-id "s1" :sender "peer1" :text "msg1" :msg-seq 1}])
                          (assoc :broadcast-inbox [{:msg-id "b1" :sender "peer2" :text "bcast1" :subnet-id "devnet"}]))
@@ -258,7 +258,7 @@
 
   (testing "inbox selective subnet draining only drains specified subnet"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {})
                  (assoc :broadcast-inbox [{:msg-id "b1" :text "alpha" :subnet-id "chat/alpha" :subnet_id "chat/alpha"}
                                           {:msg-id "b2" :text "beta" :subnet-id "chat/beta" :subnet_id "chat/beta"}]))
@@ -270,8 +270,8 @@
 
   (testing "handle-wire-broadcast accepts string keys and normalizes dual snake/kebab keys"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
-          sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
           sender-pub (or (:pubkey-hex sender-id) (:pubkey sender-id))
           sub-id "chat/simon-nexus-axiom"
           seq-num 1
@@ -357,8 +357,8 @@
 
   (testing "handle-wire-payload filters out unsubscribed subnets"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
-          sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          sender-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
           sender-pub (or (:pubkey-hex sender-id) (:pubkey sender-id))
           sig (basalt/bytes->hex (crypto/sign (:privkey-bytes sender-id) (fressian/utf8->bytes "filtered-sub-test")))
           bcast-unsub {:bitecho/type :broadcast
@@ -376,7 +376,7 @@
 
   (testing "subscribe-subnets verb adds new subnets to subscription set"
     (let [tmp-dir (make-tmp-dir!)
-          id (shell/load-or-create-light-identity! (str tmp-dir))
+          id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/alpha" "chat/beta"]} (:privkey-bytes id))]
       (is (true? (get-in res [:response "ok"])))
@@ -452,7 +452,7 @@
   prop-inbox-peek-non-destructive-invariant 50
   (prop/for-all [num-msgs (gen/choose 1 10)
                  num-bcasts (gen/choose 1 10)]
-                (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)))
+                (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
                       inbox-items (vec (map (fn [i] {:session-id (str "s" i) :sender "alice" :text (str "msg" i) :msg-seq i}) (range num-msgs)))
                       bcast-items (vec (map (fn [i] {:msg-id (str "b" i) :msg_id (str "b" i) :sender "bob" :text (str "bcast" i) :subnet-id "devnet"}) (range num-bcasts)))
                       st (-> (hub-pers/init-light-state id {})

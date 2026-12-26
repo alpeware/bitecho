@@ -219,6 +219,7 @@
      (testing "JVM run-mcp-http! serves /healthz, OPTIONS preflight, Origin 403, 400 parse-error, 202 notification, and 200 tools/list + tools/call"
        (let [sd (.toFile (Files/createTempDirectory "bitecho-d85-http" (make-array java.nio.file.attribute.FileAttribute 0)))
              srv (light-node/run-mcp! {:state-dir (.getAbsolutePath sd)
+                                       :ephemeral-keystore? true
                                        :mcp-host "127.0.0.1"
                                        :mcp-port 0
                                        :non-blocking? true})]
@@ -321,6 +322,7 @@
              br (BufferedReader. (StringReader. input-lines))]
          (try
            (light-node/run-mcp! {:state-dir (.getAbsolutePath sd)
+                                 :ephemeral-keystore? true
                                  :in-reader br
                                  :out-writer pw})
            (let [out-lines (->> (str/split-lines (.toString sw))

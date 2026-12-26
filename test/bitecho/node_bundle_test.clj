@@ -23,15 +23,15 @@
     (let [temp-dir (Files/createTempDirectory "node-bundle-test-" (into-array FileAttribute []))
           dir-node (str (.resolve temp-dir "node-daemon"))
           dir-client (str (.resolve temp-dir "client-jvm"))
-          id-node (light-shell/load-or-create-light-identity! dir-node)
-          id-client (light-shell/load-or-create-light-identity! dir-client)
+          id-node (light-shell/load-or-create-light-identity! dir-node {:ephemeral-keystore? true})
+          id-client (light-shell/load-or-create-light-identity! dir-client {:ephemeral-keystore? true})
           events-file (str (.resolve temp-dir "events.jsonl"))
           port (let [ss (ServerSocket. 0)] (try (.getLocalPort ss) (finally (.close ss))))
           st-node (hub-pers/init-light-state id-node {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
           st-client (hub-pers/init-light-state id-client {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
           off-res (hub-dispatch/handle-command st-client
-                                             {"cmd" "offer" "callee" (:pubkey-hex id-node) "price" 0 "burn" 0}
-                                             (:privkey-bytes id-client))
+                                               {"cmd" "offer" "callee" (:pubkey-hex id-node) "price" 0 "burn" 0}
+                                               (:privkey-bytes id-client))
           sid (get-in off-res [:response "session_id"])
           node-off (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env (:privkey-bytes id-node))))
                            st-node

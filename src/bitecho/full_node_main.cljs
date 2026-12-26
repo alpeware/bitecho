@@ -989,6 +989,13 @@
   {:ufrag (.toString (.randomBytes node-crypto 4) "hex")
    :pwd (.toString (.randomBytes node-crypto 12) "hex")})
 
+(defn- resolve-full-node-ephemeral-keystore-from-argv
+  []
+  (let [pre (->> (drop 2 (array-seq (.-argv js/process)))
+                 (take-while #(not= "--" %))
+                 (map #(str/lower-case (str %))))]
+    (boolean (some #{"--ephemeral-keystore" "--ephemeral-keystore=true"} pre))))
+
 (defn- resolve-full-node-passphrase-file-from-argv
   []
   (let [argv (vec (drop 2 (array-seq (.-argv js/process))))]
@@ -1047,14 +1054,38 @@
                              (emit-diag! {:effect :diagnose :reason :identity-read-failed :file f :detail (.-message e)})
                              nil))))
          {:keys [passphrase]} (resolve-full-node-keystore-passphrase! shell-atom)
+         ephemeral-keystore? (resolve-full-node-ephemeral-keystore-from-argv)
          id-map (read-ed-map id-file)
          legacy-map (read-ed-map legacy-file)
          combined (merge id-map legacy-map)
          has-enc? (.existsSync node-fs enc-file)
-         ;; Step 1: Resolve Ed25519 keypair + security tier (Row 11 Phase 1)
+         has-legacy-pt? (boolean (and (string? (:pubkey-hex combined)) (string? (:privkey-hex combined))))
+         plan (kp/resolve-keystore-load-mode {:has-encrypted? has-enc?
+                                              :has-legacy-plaintext? has-legacy-pt?
+                                              :passphrase passphrase
+                                              :ephemeral-keystore? ephemeral-keystore?})
+         ;; Step 1: Resolve Ed25519 keypair + security tier (Row 11 Phase 1 + Gate G-B2b)
          ed-res
          (cond
-           has-enc?
+           (not (:ok? plan))
+           (do
+             (doseq [d (:diagnostics plan)] (emit-diag! d))
+             (throw (ex-info (str "Keystore load failed: " (name (:error plan))
+                                  (when (:hint plan) (str " — " (:hint plan))))
+                             {:error (:error plan) :detail (:detail plan) :hint (:hint plan)})))
+
+           (= :ephemeral-memory (:mode plan))
+           (let [kp-map (crypto/generate-keypair)
+                 pk-hex (str/lower-case (kp->pk-hex kp-map))
+                 sk-hex (str/lower-case (basalt/bytes->hex (kp->sk kp-map)))
+                 seed (kp/extract-ed25519-seed (kp->sk kp-map))]
+             {:pk-hex pk-hex
+              :sk-hex sk-hex
+              :key-provider (kp/make-memory-key-provider seed :ephemeral-memory)
+              :tier :ephemeral-memory
+              :write-plaintext? false})
+
+           (= :unlock-encrypted (:mode plan))
            (let [ks-map (read-ed-map enc-file)
                  res (id-shared/unlock-encrypted-keystore-map ks-map passphrase)]
              (when-not (:ok? res)
@@ -1075,56 +1106,40 @@
               :sig-alg (:sig-alg res)
               :write-plaintext? false})
 
-           (and (string? (:pubkey-hex combined)) (string? (:privkey-hex combined)))
+           (= :migrate-legacy-to-encrypted (:mode plan))
            (let [pk-hex (str/lower-case (str/trim (:pubkey-hex combined)))
                  sk-hex (str/lower-case (str/trim (:privkey-hex combined)))
-                 seed (kp/extract-ed25519-seed (basalt/hex->bytes sk-hex))]
-             (if-not (str/blank? (str passphrase))
-               (let [sealed-ks (kp/seal-keystore-edn {:pubkey pk-hex
-                                                      :seed-bytes seed
-                                                      :passphrase passphrase
-                                                      :created-ms (.now js/Date)})
-                     _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)
-                     verify-open (kp/open-keystore-edn (read-ed-map enc-file) passphrase)]
-                 (when-not (:ok? verify-open)
-                   (throw (ex-info "Keystore migration verification failed" {:error :keystore-unlock-failed})))
-                 (emit-diag! {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file})
-                 {:pk-hex pk-hex
-                  :sk-hex sk-hex
-                  :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-                  :tier :encrypted-keystore-0600
-                  :write-plaintext? false})
-               (do
-                 (emit-diag! {:effect :diagnose :reason :legacy-plaintext-keystore-in-use :path id-file})
-                 {:pk-hex pk-hex
-                  :sk-hex sk-hex
-                  :key-provider (kp/make-memory-key-provider seed :legacy-file-0600)
-                  :tier :legacy-file-0600
-                  :write-plaintext? false})))
+                 seed (kp/extract-ed25519-seed (basalt/hex->bytes sk-hex))
+                 sealed-ks (kp/seal-keystore-edn {:pubkey pk-hex
+                                                  :seed-bytes seed
+                                                  :passphrase passphrase
+                                                  :created-ms (.now js/Date)})
+                 _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)
+                 verify-open (kp/open-keystore-edn (read-ed-map enc-file) passphrase)]
+             (when-not (:ok? verify-open)
+               (throw (ex-info "Keystore migration verification failed" {:error :keystore-unlock-failed})))
+             (emit-diag! {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file})
+             {:pk-hex pk-hex
+              :sk-hex sk-hex
+              :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+              :tier :encrypted-keystore-0600
+              :write-plaintext? false})
 
            :else
            (let [kp-map (crypto/generate-keypair)
                  pk-hex (str/lower-case (kp->pk-hex kp-map))
                  sk-hex (str/lower-case (basalt/bytes->hex (kp->sk kp-map)))
-                 seed (kp/extract-ed25519-seed (kp->sk kp-map))]
-             (if-not (str/blank? (str passphrase))
-               (let [sealed-ks (kp/seal-keystore-edn {:pubkey pk-hex
-                                                      :seed-bytes seed
-                                                      :passphrase passphrase
-                                                      :created-ms (.now js/Date)})
-                     _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)]
-                 {:pk-hex pk-hex
-                  :sk-hex sk-hex
-                  :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-                  :tier :encrypted-keystore-0600
-                  :write-plaintext? false})
-               (do
-                 (emit-diag! {:effect :diagnose :reason :legacy-plaintext-keystore-in-use :path id-file})
-                 {:pk-hex pk-hex
-                  :sk-hex sk-hex
-                  :key-provider (kp/make-memory-key-provider seed :legacy-file-0600)
-                  :tier :legacy-file-0600
-                  :write-plaintext? true}))))
+                 seed (kp/extract-ed25519-seed (kp->sk kp-map))
+                 sealed-ks (kp/seal-keystore-edn {:pubkey pk-hex
+                                                  :seed-bytes seed
+                                                  :passphrase passphrase
+                                                  :created-ms (.now js/Date)})
+                 _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)]
+             {:pk-hex pk-hex
+              :sk-hex sk-hex
+              :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+              :tier :encrypted-keystore-0600
+              :write-plaintext? false}))
          pk-hex (:pk-hex ed-res)
          sk-hex (:sk-hex ed-res)
          pk-bytes (basalt/hex->bytes pk-hex)
@@ -2051,7 +2066,7 @@
                                    :trusted-deploy-authorities (opt :trusted-deploy-authorities)
                                    :pin-version (opt :pin-version)
                                    :auto-update-pointer (opt :auto-update-pointer)
-                                   :keystore-security-tier (or (:keystore-security-tier rt) :legacy-file-0600)
+                                   :keystore-security-tier (or (:keystore-security-tier rt) :ephemeral-memory)
                                    :principal-id (opt :principal-id)
                                    :sig-alg (opt :sig-alg)
                                    :require-pqc-identity? (boolean (opt :require-pqc-identity?))
@@ -7763,7 +7778,7 @@
     (println (str "Sig Alg: " (or (:sig-alg id-data) "ed25519")))
     (when-let [dsa-pk (get-in id-data [:mldsa65-keypair :pk-hex])]
       (println (str "ML-DSA-65 Pubkey: " dsa-pk)))
-    (println (str "Keystore tier: " (name (or (:keystore-security-tier id-data) :legacy-file-0600))))
+    (println (str "Keystore tier: " (name (or (:keystore-security-tier id-data) :ephemeral-memory))))
     (println (str "SHA-256 Fingerprint: " (:fingerprint id-data)))
     (println (str "ICE ufrag: " (get-in id-data [:ice-creds :ufrag])))
     (println (str "ICE pwd: " (get-in id-data [:ice-creds :pwd])))))

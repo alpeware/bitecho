@@ -34,25 +34,28 @@ trap 'rm -rf "${TMP_STATE_DIR}"' EXIT
 if [[ -f "dist/bitecho-light-node.cjs" ]]; then
   echo "Testing populated petnames/sessions fixture, ctl wait cursor, and --events-out mismatch..."
   POP_DIR="${TMP_STATE_DIR}/populated"
+  PW_FILE="${TMP_STATE_DIR}/smoke.pass"
   mkdir -p "${POP_DIR}"
-  INIT_STATUS=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" status --state-dir "${POP_DIR}")
+  printf 'smoke-keystore-passphrase\n' > "${PW_FILE}"
+  chmod 600 "${PW_FILE}"
+  INIT_STATUS=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" get --state-dir "${POP_DIR}" --keystore-passphrase-file "${PW_FILE}")
   if [[ "${INIT_STATUS}" != *'"ok":true'* || "${INIT_STATUS}" != *'"delivery_telemetry"'* ]]; then
-    echo "ERROR: Light node initial status missing ok:true or delivery_telemetry!" >&2
+    echo "ERROR: Light node initial get status missing ok:true or delivery_telemetry!" >&2
     exit 1
   fi
-  PET_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" petname-set --state-dir "${POP_DIR}" --petname "alice" --pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+  PET_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" put --state-dir "${POP_DIR}" --keystore-passphrase-file "${PW_FILE}" --petname "alice" --pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
   if [[ "${PET_OUT}" != *'"ok":true'* ]]; then
-    echo "ERROR: petname-set failed on populated fixture!" >&2
+    echo "ERROR: put --petname failed on populated fixture!" >&2
     exit 1
   fi
-  POP_STATUS=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" status --state-dir "${POP_DIR}")
+  POP_STATUS=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" get --state-dir "${POP_DIR}" --keystore-passphrase-file "${PW_FILE}")
   if [[ "${POP_STATUS}" != *'"alice"'* || "${POP_STATUS}" != *'"ok":true'* ]]; then
     echo "ERROR: Populated sorted-map :petnames status check failed!" >&2
     exit 1
   fi
-  # Verify wait-event warns loudly on --events-out mismatch against control.json
+  # Verify canonical `wait --events-out` skips keystore and warns loudly on --events-out mismatch against control.json
   printf '{"port":59999,"token":"smoke","pid":1,"events_out":"%s/daemon-events.jsonl"}\n' "${POP_DIR}" > "${POP_DIR}/control.json"
-  MISMATCH_ERR=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" wait-event --state-dir "${POP_DIR}" --events-out "${POP_DIR}/wrong-events.jsonl" --timeout-ms 100 2>&1 >/dev/null || true)
+  MISMATCH_ERR=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" wait --state-dir "${POP_DIR}" --events-out "${POP_DIR}/wrong-events.jsonl" --timeout-ms 100 2>&1 >/dev/null || true)
   if [[ "${MISMATCH_ERR}" != *'events-out-mismatch'* ]]; then
     echo "ERROR: Expected loud events-out-mismatch warning on stderr, got: ${MISMATCH_ERR}" >&2
     exit 1
@@ -79,9 +82,9 @@ if [[ "${BOOTSTRAP_REACHABLE}" -eq 0 ]]; then
   fi
 fi
 
-# 2. Test Node.js bundle status command against live bootstrap
-echo "Testing Node.js light-node status..."
-STATUS_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" status --state-dir "${TMP_STATE_DIR}" --bootstrap "${TMP_STATE_DIR}/bootstrap.txt")
+# 2. Test Node.js bundle canonical `get` command against live bootstrap
+echo "Testing Node.js light-node get (--ephemeral-keystore)..."
+STATUS_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" get --ephemeral-keystore --state-dir "${TMP_STATE_DIR}" --bootstrap "${TMP_STATE_DIR}/bootstrap.txt")
 echo "Status output: ${STATUS_OUT}"
 if [[ "${STATUS_OUT}" != *'"ok":true'* ]]; then
   echo "ERROR: Light node status failed against live bootstrap!" >&2

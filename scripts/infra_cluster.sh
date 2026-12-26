@@ -963,7 +963,7 @@ EOF_GIT_INDEX
         "${ROOT_DIR}/dist/bitecho-sci.js.sri" \
         "${ROOT_DIR}/resources/public/index.html" \
         "${SSH_USER}@${ip}:/var/www/clj-web/public/app/"
-      for extra_html in ceremony.html legacy.html; do
+      for extra_html in ceremony.html; do
         if [[ -f "${ROOT_DIR}/resources/public/${extra_html}" ]]; then
           rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY}" \
             "${ROOT_DIR}/resources/public/${extra_html}" \

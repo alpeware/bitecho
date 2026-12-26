@@ -48,6 +48,7 @@
     "--no-connect" "--connect" "--no-auto-register-home-set" "--auto-register-home-set"
     "--auto-update-force-http" "--enforce-deploy-quorum" "--reset-network-state"
     "--require-pqc-identity" "--require-pqc" "--turn-force-relay"
+    "--ephemeral-keystore"
     "--envelope-v2-read" "--envelope-v2-emit"
     "--envelope-v2-pin-enforce" "--envelope-v2-pin-persist"
     "--revoke" "--enable-peer-devops-admin"
@@ -316,11 +317,12 @@
                                  (not= first-non-flag "help"))
                         first-non-flag)))
         mcp? (boolean (or (has-bool-flag? clean-args "--mcp") (= first-non-flag "mcp")))
-        verb (cond help? "help" mcp? "mcp" :else (or first-non-flag default-verb))
+        verb (cond help? "help" mcp? "mcp" :else (or first-non-flag default-verb "get"))
         no-poll? (has-bool-flag? clean-args "--no-poll")
         ctl? (= verb "ctl")
         serve? (= verb "serve")
-        wait-event? (= verb "wait-event")
+        events-out (extract-non-empty-flag clean-args "--events-out" nil)
+        wait-file-tail? (and (= verb "wait") (some? events-out))
         keep-alive-eof? (has-bool-flag? clean-args "--keep-alive-eof")
         foreground? (has-bool-flag? clean-args "--foreground")
         no-stdio? (has-bool-flag? clean-args "--no-stdio")
@@ -332,7 +334,7 @@
         ctl-pre-args (when ctl?
                        (vec (concat (or (:pre-args top-sub) [])
                                     (or (:pre-args ctl-sub) []))))
-        one-shot? (not (or help? mcp? ctl? serve? wait-event? (and ctl? (= (:subverb ctl-sub) "ensure")) serve-daemon?))
+        one-shot? (not (or help? mcp? ctl? serve? wait-file-tail? (and ctl? (= (:subverb ctl-sub) "ensure")) serve-daemon?))
         one-shot-cli-args (when one-shot?
                             (if top-sub
                               (vec (concat (or (:pre-args top-sub) []) (or (:subargs top-sub) [])))
@@ -362,7 +364,13 @@
         raw-skew (extract-long-flag clean-args "--max-epoch-skew" nil)
         max-epoch-skew (when raw-skew (max 1 (long raw-skew)))
         cmd-file (extract-non-empty-flag clean-args "--cmd-file" nil)
-        events-out (extract-non-empty-flag clean-args "--events-out" nil)
+        wait-types-raw (extract-non-empty-flag clean-args "--types" nil)
+        wait-types (when wait-types-raw
+                     (let [s (into #{} (comp (map str/trim) (remove str/blank?))
+                                   (str/split wait-types-raw #","))]
+                       (when (seq s) s)))
+        wait-until-event (extract-non-empty-flag clean-args "--until-event" nil)
+        wait-cursor (extract-long-flag clean-args "--cursor" nil)
         wait-session-id (or (extract-non-empty-flag clean-args "--session-id" nil)
                             (extract-non-empty-flag clean-args "--session" nil))
         min-seq (extract-long-flag clean-args "--min-seq" nil)
@@ -418,6 +426,7 @@
                               (extract-flag-value clean-args "--subnets" nil))
         keystore-passphrase-file (or (extract-non-empty-flag clean-args "--keystore-passphrase-file" nil)
                                      (extract-non-empty-flag clean-args "--passphrase-file" nil))
+        ephemeral-keystore? (has-bool-flag? clean-args "--ephemeral-keystore")
         backup-slot (extract-non-empty-flag clean-args "--slot" nil)
         reset-network-state? (has-bool-flag? clean-args "--reset-network-state")
         principal-id (extract-non-empty-flag clean-args "--principal-id" nil)
@@ -459,23 +468,27 @@
                          :password turn-password
                          :realm turn-realm
                          :force-relay? turn-force-relay?}))
+        top-verb-check (when-not (or help? mcp?)
+                         (cli/validate-top-level-cli-verb verb))
+        invalid-top-verb? (and (map? top-verb-check) (false? (:ok? top-verb-check)))
         base-mode (cond
                     help? :help
                     mcp? :mcp
                     (or ctl-ensure? serve-daemon?) :daemon
                     ctl? :ctl
                     serve? :serve
-                    wait-event? :wait-event
+                    wait-file-tail? :wait-event
                     :else :one-shot)
-        mode-flag-check (when (contains? #{:serve :mcp :wait-event :daemon} base-mode)
+        mode-flag-check (when (and (not invalid-top-verb?)
+                                   (contains? #{:serve :mcp :wait-event :daemon} base-mode))
                           (cli/validate-ctl-flags (or verb (name base-mode)) clean-args))
         unknown-flags? (and (map? mode-flag-check) (false? (:ok? mode-flag-check)))
-        bool-flag-check (when (and (not help?) (not unknown-flags?))
+        bool-flag-check (when (and (not help?) (not invalid-top-verb?) (not unknown-flags?))
                           (validate-bool-flag-values (or verb (name base-mode)) clean-args))
         invalid-bools? (and (map? bool-flag-check) (false? (:ok? bool-flag-check)))
-        invalid-env2? (and (not help?) (not unknown-flags?) (not invalid-bools?)
+        invalid-env2? (and (not help?) (not invalid-top-verb?) (not unknown-flags?) (not invalid-bools?)
                            (false? (:ok? env2-flags)))
-        invalid-flags? (or unknown-flags? invalid-bools? invalid-env2?)
+        invalid-flags? (or invalid-top-verb? unknown-flags? invalid-bools? invalid-env2?)
         eff-mode (if invalid-flags? :invalid-cli-flags base-mode)]
     (cond-> {:mode eff-mode
              :verb verb
@@ -488,7 +501,7 @@
              :foreground? foreground?
              :no-stdio? no-stdio?
              :transport transport
-             :cmd-map (let [m (when-not (or help? mcp? ctl? serve? wait-event? ctl-ensure? serve-daemon?)
+             :cmd-map (let [m (when-not (or invalid-top-verb? help? mcp? ctl? serve? wait-file-tail? ctl-ensure? serve-daemon?)
                                 ((or build-cmd-map-fn cli/build-cmd-map)
                                  verb
                                  (if (and (string? first-tok) (str/starts-with? first-tok "--"))
@@ -497,6 +510,17 @@
                         (cond-> m
                           (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
       help-verb (assoc :help-verb help-verb)
+      invalid-top-verb? (assoc :cli-flag-error
+                               (cond-> {"ok" false
+                                        "error" (name (:error top-verb-check))
+                                        "verb" (:verb top-verb-check)
+                                        "canonical_verbs" (:canonical-verbs top-verb-check)
+                                        "hint" (:hint top-verb-check)
+                                        "diagnose" (name (:error top-verb-check))}
+                                 (:canonical-replacement top-verb-check)
+                                 (assoc "canonical_replacement" (:canonical-replacement top-verb-check)
+                                        "replacement" (:canonical-replacement top-verb-check)
+                                        "ctl_alternative" (:ctl-alternative top-verb-check))))
       unknown-flags? (assoc :cli-flag-error {"ok" false
                                              "error" "unknown-cli-flag"
                                              "verb" (:verb mode-flag-check)
@@ -549,6 +573,9 @@
       home-set-price (assoc :home-set-price home-set-price)
       cmd-file (assoc :cmd-file cmd-file)
       events-out (assoc :events-out events-out)
+      wait-types (assoc :types wait-types)
+      wait-until-event (assoc :until-event wait-until-event)
+      (some? wait-cursor) (assoc :cursor wait-cursor)
       wait-session-id (assoc :session-id wait-session-id)
       min-seq (assoc :min-seq min-seq)
       min-broadcast-seq (assoc :min-broadcast-seq min-broadcast-seq)
@@ -559,6 +586,7 @@
       subnet-id (assoc :subnet-id subnet-id)
       (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
       keystore-passphrase-file (assoc :keystore-passphrase-file keystore-passphrase-file)
+      ephemeral-keystore? (assoc :ephemeral-keystore? true)
       backup-slot (assoc :slot backup-slot)
       reset-network-state? (assoc :reset-network-state? true)
       principal-id (assoc :principal-id principal-id)

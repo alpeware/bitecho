@@ -269,7 +269,7 @@
       {:getenv getenv-fn
        :default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
        :build-cmd-map-fn build-one-shot-cmd-map
-       :default-verb nil}))))
+       :default-verb "get"}))))
 
 ;; -----------------------------------------------------------------------------
 ;; State Persistence & Identity Loading
@@ -1073,9 +1073,13 @@
     ([state-dir opts]
      (let [id-data (identity/load-key-provider-identity! state-dir :light-node (ln-shared/normalize-keystore-opts opts))]
        (when (false? (:ok? id-data))
-         (throw (ex-info (str "Keystore unlock failed: " (name (or (:error id-data) :keystore-unlock-failed)))
-                         {:error (:error id-data)
-                          :diagnostics (:diagnostics id-data)})))
+         (let [err (or (:error id-data) :keystore-unlock-failed)
+               hint (:hint id-data)]
+           (throw (ex-info (str "Keystore load failed: " (name err) (when hint (str " — " hint)))
+                           (cond-> {:error err
+                                    :diagnostics (:diagnostics id-data)}
+                             (:detail id-data) (assoc :detail (:detail id-data))
+                             hint (assoc :hint hint))))))
        (assoc id-data :privkey-bytes (if-let [kp-m (:keypair id-data)]
                                        (:private kp-m)
                                        (basalt/hex->bytes (:privkey-hex id-data))))))))
@@ -1221,7 +1225,7 @@
                (when (:privkey-bytes identity)
                  (kp/make-memory-key-provider
                   (:privkey-bytes identity)
-                  (or (:keystore-security-tier identity) :legacy-file-0600))))
+                  (or (:keystore-security-tier identity) :ephemeral-memory))))
         art-relay (or (get cmd-map "relay_url")
                       (get cmd-map "relay-url")
                       (:relay-url cmd-map)
@@ -1379,7 +1383,7 @@
                    :keystore-security-tier
                    (or (:keystore-security-tier identity)
                        (:keystore-security-tier st-with-diags)
-                       :legacy-file-0600))
+                       :ephemeral-memory))
       corrupt-fallback? (assoc :pending-corrupt-auto-restore? true))))
 
 (defn maybe-auto-restore-corrupt-state!
@@ -1390,7 +1394,7 @@
                  (when (:privkey-bytes identity)
                    (kp/make-memory-key-provider
                     (:privkey-bytes identity)
-                    (or (:keystore-security-tier identity) :legacy-file-0600))))
+                    (or (:keystore-security-tier identity) :ephemeral-memory))))
           slot (or (:slot opts) "state-backup-v1")
           fetch-fn (or (:fetch-backup-fn opts) default-http-fetch-backup-pointer-and-blob!)
           emit-diag! (fn [{:keys [reason detail]}]
@@ -2002,9 +2006,29 @@
                           :slice-utf8 #(String. buf (int %1) (int (- %2 %1)) StandardCharsets/UTF_8)
                           :utf8-len #(alength (.getBytes ^String % StandardCharsets/UTF_8))})))})))
 
+(defn- jvm-file-key-and-size
+  [path-str]
+  (let [f (io/file (str path-str))]
+    (when (.exists f)
+      (try
+        (let [^BasicFileAttributes attrs (Files/readAttributes (.toPath f)
+                                                               BasicFileAttributes
+                                                               (into-array LinkOption []))]
+          {:ino (.fileKey attrs)
+           :size (.size attrs)})
+        (catch Exception _
+          {:ino nil :size (.length f)})))))
+
+(defn- jvm-read-cmd-file-lines-with-ino!
+  [cmd-file-path cursor]
+  (cli/read-lines-with-ino-adapter!
+   cmd-file-path cursor
+   {:stat-meta jvm-file-key-and-size
+    :read-lines! read-new-cmd-file-lines!}))
+
 (def run-wait-event!
-  "Blocks until a matching incoming event appears in --events-out (or <state-dir>/events.jsonl),
-   delegating to `ln-shared/run-wait-event!`."
+  "Blocks until a matching incoming event appears in --events-out (or <state-dir>/events.jsonl)
+   with inode-aware `{:offset :ino}` tailing and `.1` rotation drain via `ln-shared/run-wait-event!`."
   (fn [opts]
     (let [out-writer (or (:out-writer opts) (PrintWriter. System/out true))]
       (ln-shared/run-wait-event!
@@ -2021,8 +2045,11 @@
                                      (try (json/read-str (slurp cf)) (catch Exception _ nil)))))
             :canonical-path #(.getCanonicalPath (io/file %))
             :warn! (fn [msg] (binding [*out* *err*] (println msg)))}))
-        :file-size (fn [p] (let [f (io/file p)] (if (.exists f) (.length f) 0)))
-        :read-new-lines! read-new-cmd-file-lines!
+        :init-cursor (fn [ep scan-from-start?]
+                       (let [meta-m (jvm-file-key-and-size ep)]
+                         {:offset (if (and (not scan-from-start?) meta-m) (long (:size meta-m)) 0)
+                          :ino (:ino meta-m)}))
+        :read-new-lines-with-cursor! jvm-read-cmd-file-lines-with-ino!
         :parse-json (fn [s] (try (json/read-str s) (catch Exception _ nil)))
         :emit! (fn [m] (emit-json-line! out-writer m))
         :schedule-next! (fn [ms f]
@@ -4022,7 +4049,7 @@
   [opts]
   (let [state-dir (:state-dir opts)
         state-file (str (io/file state-dir "state.fressian"))
-        identity (load-or-create-light-identity! state-dir)
+        identity (load-or-create-light-identity! state-dir opts)
         bootstrap (try (discovery/load-bootstrap-descriptor!
                         (:bootstrap opts)
                         (ln-shared/bootstrap-load-opts opts))

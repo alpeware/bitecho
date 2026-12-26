@@ -525,13 +525,15 @@
                    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"mock-untrusted"
                                          (run-serve! {:state-dir (.getAbsolutePath tmp-dir)
                                                       :bootstrap (.getAbsolutePath unsigned-file)
+                                                      :ephemeral-keystore? true
                                                       :require-pqc-identity? true})))
                    (is (= {:require-pqc-identity? true} @captured-opts))
                    (reset! captured-opts nil)
                    (let [res (run-one-shot! {:state-dir (.getAbsolutePath tmp-dir)
                                              :bootstrap (.getAbsolutePath unsigned-file)
+                                             :ephemeral-keystore? true
                                              :require-pqc-identity? true
-                                             :verb :status})]
+                                             :verb "get"})]
                      (is (= {:require-pqc-identity? true} @captured-opts))
                      (is (false? (get res "ok")))
                      (is (= :pqc-identity-required (get res "error"))))
@@ -539,6 +541,7 @@
                    (is (thrown? clojure.lang.ExceptionInfo
                                 (run-mcp! {:state-dir (.getAbsolutePath tmp-dir)
                                            :bootstrap (.getAbsolutePath unsigned-file)
+                                           :ephemeral-keystore? true
                                            :require-pqc-identity? true})))
                    (is (= {:require-pqc-identity? true} @captured-opts)))
                  (finally

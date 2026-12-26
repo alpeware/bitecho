@@ -87,13 +87,13 @@
             bob-id {:pubkey-hex (basalt/bytes->hex (:public-key bob-kp))
                     :privkey-bytes (:private-key bob-kp)}
             init-a (hub-pers/init-light-state alice-id {:subnet-id "test/relay-e2e"
-                                                          :economy-enabled? false
-                                                          :burn-floor 0
-                                                          :epoch 1})
-            init-b (hub-pers/init-light-state bob-id {:subnet-id "test/relay-e2e"
                                                         :economy-enabled? false
                                                         :burn-floor 0
-                                                        :epoch 1})]
+                                                        :epoch 1})
+            init-b (hub-pers/init-light-state bob-id {:subnet-id "test/relay-e2e"
+                                                      :economy-enabled? false
+                                                      :burn-floor 0
+                                                      :epoch 1})]
 
         (testing "Proof-of-possession failure returns 403 on poll"
           (let [bogus-kp (crypto/generate-keypair)
@@ -105,8 +105,8 @@
         (testing "End-to-end session offer -> poll -> accept -> ack -> sealed message"
           ;; 1. Alice creates offer
           (let [off-res (hub-dispatch/handle-command init-a
-                                                   {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
-                                                   (:privkey-bytes alice-id))
+                                                     {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
+                                                     (:privkey-bytes alice-id))
                 sid (get-in off-res [:response "session_id"])
                 off-envs (:net-envelopes off-res)]
             (is (seq off-envs))
@@ -135,8 +135,8 @@
 
                 ;; 4. Bob accepts session
                 (let [acc-res (hub-dispatch/handle-command b-off-res
-                                                         {"cmd" "accept" "session_id" sid}
-                                                         (:privkey-bytes bob-id))
+                                                           {"cmd" "accept" "session_id" sid}
+                                                           (:privkey-bytes bob-id))
                       acc-envs (:net-envelopes acc-res)]
                   (is (seq acc-envs))
 
@@ -191,8 +191,8 @@
                         (Thread/sleep 100)
                         ;; Alice sends sealed message
                         (let [send-res (hub-dispatch/handle-command state-a-open
-                                                                  {"cmd" "send" "session_id" sid "text" "relay works seamlessly!"}
-                                                                  (:privkey-bytes alice-id))
+                                                                    {"cmd" "send" "session_id" sid "text" "relay works seamlessly!"}
+                                                                    (:privkey-bytes alice-id))
                               msg-envs (:net-envelopes send-res)]
                           (is (seq msg-envs))
                           (doseq [m-env msg-envs]
@@ -266,9 +266,9 @@
 
         (testing "maybe-sync-account-state! fails closed when relay has snapshots: [] or unsigned snapshots"
           (let [state-atom (atom (hub-pers/init-light-state alice-id {:subnet-id "test/relay-sync"
-                                                                        :economy-enabled? true
-                                                                        :burn-floor 0
-                                                                        :epoch 0}))
+                                                                      :economy-enabled? true
+                                                                      :burn-floor 0
+                                                                      :epoch 0}))
                 sync-res (light-node/maybe-sync-account-state! state-atom bootstrap
                                                                (:pubkey-hex alice-id)
                                                                (:privkey-bytes alice-id)
@@ -301,9 +301,9 @@
                        :nonce nonce}
                       (:private-key v2-kp))]))
           (let [state-atom (atom (hub-pers/init-light-state alice-id {:subnet-id "test/relay-sync"
-                                                                        :economy-enabled? true
-                                                                        :burn-floor 0
-                                                                        :epoch 0}))
+                                                                      :economy-enabled? true
+                                                                      :burn-floor 0
+                                                                      :epoch 0}))
                 sync-res (light-node/maybe-sync-account-state! state-atom bootstrap
                                                                (:pubkey-hex alice-id)
                                                                (:privkey-bytes alice-id)
@@ -317,15 +317,17 @@
           (let [bob-kp (crypto/generate-keypair)
                 bob-pk (basalt/bytes->hex (:public-key bob-kp))
                 node-state-dir (doto (java.io.File. tmp-dir "node-state") (.mkdirs))
-                _ (light-node/load-or-create-light-identity! (str node-state-dir))
+                ks-opts {:passphrase "http-relay-test-pass" :kdf-iterations 100}
+                _ (light-node/load-or-create-light-identity! (str node-state-dir) ks-opts)
                 desc-file (java.io.File. tmp-dir "bootstrap.edn")
                 _ (spit desc-file (pr-str bootstrap))
                 cmd-map {"cmd" "offer" "callee" bob-pk "price" 10 "burn" 100}
-                opts {:cmd-map cmd-map
-                      :state-dir (str node-state-dir)
-                      :bootstrap (str desc-file)
-                      :relay-url (str relay-url "/relay/v1")
-                      :auto-sync? false}
+                opts (merge ks-opts
+                            {:cmd-map cmd-map
+                             :state-dir (str node-state-dir)
+                             :bootstrap (str desc-file)
+                             :relay-url (str relay-url "/relay/v1")
+                             :auto-sync? false})
                 res (light-node/run-one-shot! opts)]
             (is (true? (get res "ok")))
             (is (string? (get res "session_id")))
@@ -469,8 +471,8 @@
                     :privkey-bytes (:private-key bob-kp)}
             init-a (hub-pers/init-light-state alice-id {:subnet-id "test/repl" :economy-enabled? false :burn-floor 0 :epoch 1})
             off-res (hub-dispatch/handle-command init-a
-                                               {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
-                                               (:privkey-bytes alice-id))
+                                                 {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
+                                                 (:privkey-bytes alice-id))
             off-envs (:net-envelopes off-res)]
         (is (seq off-envs))
         ;; Submit offer to Server 1

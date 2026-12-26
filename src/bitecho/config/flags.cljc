@@ -309,7 +309,15 @@
     :shells #{:full-node}
     :security-relevant? true
     :wired? true
-    :status :shadow-wired}])
+    :status :shadow-wired}
+   {:flag "--ephemeral-keystore"
+    :config-key :ephemeral-keystore?
+    :type :boolean
+    :default false
+    :shells #{:node-light :jvm-light :full-node}
+    :security-relevant? true
+    :wired? true
+    :status :enforcing}])
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -500,7 +508,7 @@
      :trusted-deploy-authorities (if (seq dep-set) (vec (sort dep-set)) :none)
      :pin-version (when (and (string? pin-version) (not (str/blank? pin-version))) pin-version)
      :auto-update-pointer (when (and (string? auto-update-pointer) (not (str/blank? auto-update-pointer))) auto-update-pointer)
-     :keystore-security-tier (or keystore-security-tier :legacy-file-0600)
+     :keystore-security-tier (or keystore-security-tier :ephemeral-memory)
      :principal-id (when (and (string? principal-id) (not (str/blank? principal-id))) principal-id)
      :sig-alg (when (and (string? sig-alg) (not (str/blank? sig-alg))) sig-alg)
      :require-pqc-identity? (boolean require-pqc-identity?)
@@ -543,7 +551,7 @@
      "trusted_deploy_authorities" (if (= dep :none) "none" (vec dep))
      "pin_version" (:pin-version echo)
      "auto_update_pointer" (:auto-update-pointer echo)
-     "keystore_security_tier" (name (or (:keystore-security-tier echo) :legacy-file-0600))
+     "keystore_security_tier" (name (or (:keystore-security-tier echo) :ephemeral-memory))
      "principal_id" (:principal-id echo)
      "sig_alg" (:sig-alg echo)
      "require_pqc_identity" (b :require-pqc-identity?)
@@ -604,8 +612,8 @@
 (def ^:private known-cli-verbs-for-bool-guard
   "Top-level CLI verbs allowed immediately after a bare boolean flag without being
    misinterpreted as a malformed space-separated boolean value (`Lumen M2b`)."
-  #{"serve" "ctl" "run" "infra-node" "help" "mcp" "wait-event"
-    "status" "send" "broadcast" "put" "get" "list" "inbox" "wait"
+  #{"serve" "ctl" "run" "infra-node" "help" "mcp"
+    "send" "put" "get" "list" "inbox" "wait"
     "connect" "lock" "query" "spend" "transfer" "faucet-claim"})
 
 (defn- parse-strict-bool-token-step

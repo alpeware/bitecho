@@ -139,7 +139,6 @@
          (is (str/includes? infra-sh "web/app/bitecho-sci.js"))
          (is (str/includes? infra-sh "dist/bitecho-sci.js")))
        (doseq [html-path ["resources/public/index.html"
-                          "resources/public/legacy.html"
                           "resources/public/ceremony.html"]]
          (let [html (slurp (io/file html-path))]
            (is (str/includes? html "name=\"bitecho-sci-src\"")

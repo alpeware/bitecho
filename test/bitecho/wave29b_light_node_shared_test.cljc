@@ -36,7 +36,7 @@
   (let [pair (crypto/generate-keypair)
         pk (fressian/bytes->hex (:public-key pair))
         sk (:private-key pair)
-        provider (kp/make-memory-key-provider sk :legacy-file-0600)]
+        provider (kp/make-memory-key-provider sk :ephemeral-memory)]
     {:pubkey-hex pk
      :privkey-bytes sk
      :key-provider provider

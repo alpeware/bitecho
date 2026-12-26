@@ -20,14 +20,72 @@
        (try (js/require "node:crypto") (catch :default _ nil)))))
 
 (def security-tiers
-  "Ordered security tier keywords surfaced in startup logs and `security_flags.keystore_security_tier`."
+  "Ordered security tier keywords surfaced in startup logs and `security_flags.keystore_security_tier`.
+   Note (Gate G-B2b): `:legacy-file-0600` plaintext fallback has been retired fail-closed."
   #{:webauthn-prf-non-extractable
     :webcrypto-non-extractable
     :encrypted-keystore-0600
-    :legacy-file-0600
     :webauthn-locked
     :ephemeral-readonly-orphaned
     :ephemeral-memory})
+
+(def retired-plaintext-keystore-hint
+  "Canonical operator remediation guidance when plaintext keystore fallback is refused (Gate G-B2b)."
+  "Plaintext node-identity.edn (:legacy-file-0600) fallback is retired. Supply --keystore-passphrase-file <path> or BITECHO_KEYSTORE_PASSPHRASE to migrate/use encrypted keystore.enc.edn (0600), or pass --ephemeral-keystore for an in-memory throwaway probe.")
+
+(defn resolve-keystore-load-mode
+  "Pure Sans-IO keystore load-mode policy (Gate G-B2b, Rules 2 & 5).
+   Refuses `:legacy-file-0600` plaintext fallback fail-closed across all shells while preserving
+   encrypted unlock, passphrase-authenticated legacy migration, and `--ephemeral-keystore` probes."
+  [{:keys [has-encrypted? has-legacy-plaintext? passphrase ephemeral-keystore?]}]
+  (let [has-pw? (not (str/blank? (str passphrase)))
+        ok (fn [mode tier] {:ok? true :mode mode :tier tier :diagnostics []})
+        fail (fn [err detail hint]
+               {:ok? false :error err :detail detail :hint hint
+                :diagnostics [{:effect :diagnose :reason err :detail detail :hint hint}]})]
+    (cond
+      (true? ephemeral-keystore?) (ok :ephemeral-memory :ephemeral-memory)
+      (true? has-encrypted?) (if has-pw?
+                               (ok :unlock-encrypted :encrypted-keystore-0600)
+                               (fail :keystore-unlock-failed :missing-passphrase
+                                     "Encrypted keystore.enc.edn requires --keystore-passphrase-file <path> or BITECHO_KEYSTORE_PASSPHRASE (or pass --ephemeral-keystore for an in-memory probe)."))
+      has-pw? (ok (if has-legacy-plaintext? :migrate-legacy-to-encrypted :create-encrypted)
+                  :encrypted-keystore-0600)
+      :else (fail :plaintext-keystore-retired
+                  (if has-legacy-plaintext? :legacy-file-0600-refused :passphrase-or-ephemeral-required)
+                  retired-plaintext-keystore-hint))))
+
+(defn keystore-ex->wire-error
+  "Converts a fail-closed keystore `ex-info` (`:plaintext-keystore-retired` or `:keystore-unlock-failed`)
+   into a canonical JSON wire error map, or returns `nil` for unrelated exceptions."
+  [e]
+  (let [ed (ex-data e)
+        err-kw (:error ed)]
+    (when (contains? #{:plaintext-keystore-retired :keystore-unlock-failed} err-kw)
+      (cond-> {"ok" false
+               "error" (name err-kw)
+               "message" (or (ex-message e) (name err-kw))}
+        (:detail ed) (assoc "detail" (if (keyword? (:detail ed)) (name (:detail ed)) (str (:detail ed))))
+        (:hint ed) (assoc "hint" (:hint ed))))))
+
+(defn load-identity-safe
+  "Invokes `(load-fn state-dir opts)` catching fail-closed keystore errors into
+   `{:ok? false :error-map <wire-map>}` while rethrowing unrelated exceptions."
+  [load-fn state-dir opts]
+  (try
+    {:ok? true :identity (load-fn state-dir opts)}
+    (catch #?(:clj Exception :cljs :default) e
+      (if-let [err-map (keystore-ex->wire-error e)]
+        {:ok? false :error-map err-map}
+        (throw e)))))
+
+(defn- reject-retired-tier!
+  [tier]
+  (when (= tier :legacy-file-0600)
+    (throw (ex-info (str "Plaintext keystore tier retired: " retired-plaintext-keystore-hint)
+                    {:error :plaintext-keystore-retired
+                     :detail :legacy-file-0600-refused
+                     :hint retired-plaintext-keystore-hint}))))
 
 (def keystore-schema-version
   "Canonical encrypted keystore EDN schema version."
@@ -653,6 +711,7 @@
   ([seed-bytes]
    (make-memory-key-provider seed-bytes :ephemeral-memory))
   ([seed-bytes tier]
+   (reject-retired-tier! tier)
    (let [seed (extract-ed25519-seed seed-bytes)
          _ (when-not seed
              (throw (ex-info "make-memory-key-provider requires 32-byte Ed25519 seed or 48-byte PKCS#8 DER" {})))
@@ -730,6 +789,7 @@
   ([seed-bytes mldsa65-seed-bytes]
    (make-hybrid-software-key-provider seed-bytes mldsa65-seed-bytes :ephemeral-memory))
   ([seed-bytes mldsa65-seed-bytes tier]
+   (reject-retired-tier! tier)
    (let [seed (extract-ed25519-seed seed-bytes)
          _ (when-not seed
              (throw (ex-info "make-hybrid-software-key-provider requires 32-byte Ed25519 seed or 48-byte PKCS#8 DER" {})))

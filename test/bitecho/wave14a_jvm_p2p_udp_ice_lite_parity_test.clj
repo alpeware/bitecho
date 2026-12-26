@@ -89,7 +89,7 @@
 
 (defn- make-temp-identity []
   (let [dir (.toString (Files/createTempDirectory "bitecho-w14a-" (make-array FileAttribute 0)))]
-    (light-shell/load-or-create-light-identity! dir)))
+    (light-shell/load-or-create-light-identity! dir {:ephemeral-keystore? true})))
 
 (deftest test-jvm-decoupled-udp-only-listener-and-zero-burn-p2p-dm
   (testing "start-ingress-tcp-listener! binds UDP-only when :ingress-tcp-port 0 and :p2p-udp-port > 0, and dial-p2p-peer! completes direct UDP zero-burn DM with :transport \"udp\""
@@ -134,10 +134,10 @@
 
         ;; Register UDP offer candidate on A and dial from B over UDP ONLY
         (let [p2p-off (hub-dispatch/handle-command @state-atom-a
-                                                 {"cmd" "p2p-offer"
-                                                  "session_id" sid
-                                                  "candidates" [(str "udp://127.0.0.1:" port-a)]}
-                                                 (:privkey-bytes id-a))]
+                                                   {"cmd" "p2p-offer"
+                                                    "session_id" sid
+                                                    "candidates" [(str "udp://127.0.0.1:" port-a)]}
+                                                   (:privkey-bytes id-a))]
           (reset! state-atom-a (:state p2p-off)))
         (let [dial-info {:peer (:pubkey-hex id-a)
                          :session-id sid
@@ -159,8 +159,8 @@
 
           ;; Send zero-burn direct encrypted DM over UDP DataChannel
           (let [send-res (hub-dispatch/handle-command @state-atom-b
-                                                    {"cmd" "send" "session_id" sid "text" "wave14a direct udp zero burn"}
-                                                    (:privkey-bytes id-b))]
+                                                      {"cmd" "send" "session_id" sid "text" "wave14a direct udp zero burn"}
+                                                      (:privkey-bytes id-b))]
             (is (= 0 (get-in send-res [:response "burn"])))
             (is (true? (get-in send-res [:response "p2p"])))
             (reset! state-atom-b (:state send-res))

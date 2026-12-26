@@ -680,7 +680,7 @@
   (let [st {:pubkey (or (:pubkey-hex identity-pub-map) (:pubkey identity-pub-map))
             :keystore-security-tier (or (:keystore-security-tier identity-pub-map)
                                         (:keystore-security-tier opts)
-                                        :legacy-file-0600)
+                                        :ephemeral-memory)
             :fingerprint (:fingerprint identity-pub-map)
             :ice-creds (:ice-creds identity-pub-map)
             :autonomous? (boolean (:autonomous? opts false))

@@ -78,7 +78,7 @@
     (let [temp-path (Files/createTempDirectory "bitecho-ctl-test-" (into-array FileAttribute []))
           state-dir (.toFile temp-path)
           state-file (str (io/file state-dir "state.fressian"))
-          identity (shell/load-or-create-light-identity! (str state-dir))
+          identity (shell/load-or-create-light-identity! (str state-dir) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state identity {}))
           conn-atom (atom {:phase :disconnected})
           cmd-lock (Object.)
@@ -126,7 +126,7 @@
           (Thread/sleep 100)
           (locking cmd-lock
             (swap! state-atom hub-dispatch/enqueue-actionable-events [{"event" "message-received" "text" "ev1"}
-                                                                    {"event" "message-received" "text" "ev2"}]))
+                                                                      {"event" "message-received" "text" "ev2"}]))
           (let [res1 (deref waiter1 5000 {:error "timeout1"})
                 res2 (deref waiter2 5000 {:error "timeout2"})
                 evs1 (vec (or (get res1 "events") (:events res1) []))
@@ -158,7 +158,7 @@
           (is (= 1 (get-in @state-atom [:delivery-telemetry :fanout :mesh-submitted]))))
 
         ;; 7. D18: run-light-node-cli! one-shot command auto-delegates when control.json is reachable
-        (let [oneshot-res (shell/run-light-node-cli! ["petname-set" "--state-dir" (str state-dir)
+        (let [oneshot-res (shell/run-light-node-cli! ["put" "--state-dir" (str state-dir)
                                                       "--petname" "bob"
                                                       "--pubkey" "302a300506032b65700321006642f780b64b85fac5728e8f2dd4a98e6e53b1722a2c0917c0c7ef0189c19b08"
                                                       "--overwrite"])]
@@ -175,28 +175,31 @@
 ;; =============================================================================
 
 (deftest test-shuttle-verbs-inventory
-  (testing "export-poll flags"
-    (let [parsed (shell/parse-light-node-args ["export-poll" "--since-seq" "42" "--since-broadcast-seq" "17"])
-          cmd (:cmd-map parsed)]
+  (testing "export-poll flags (via ctl subverb / wire build-cmd-map)"
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-poll" "--since-seq" "42" "--since-broadcast-seq" "17"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+      (is (= :ctl (:mode parsed)))
       (is (= "export-poll" (get cmd "cmd")))
       (is (= 42 (get cmd "since_seq")))
       (is (= 17 (get cmd "since_broadcast_seq")))))
 
-  (testing "import-poll payload and file args"
-    (let [parsed (shell/parse-light-node-args ["import-poll" "--payload" "{\"messages\":[]}"])
-          cmd (:cmd-map parsed)]
+  (testing "import-poll payload and file args (via ctl subverb)"
+    (let [parsed (shell/parse-light-node-args ["ctl" "import-poll" "--payload" "{\"messages\":[]}"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+      (is (= :ctl (:mode parsed)))
       (is (= "import-poll" (get cmd "cmd")))
       (is (= "{\"messages\":[]}" (get cmd "file_content")))))
 
-  (testing "import raw hex"
-    (let [parsed (shell/parse-light-node-args ["import" "--hex" "deadbeef01020304"])
+  (testing "import raw hex (canonical inbox --hex)"
+    (let [parsed (shell/parse-light-node-args ["inbox" "--hex" "deadbeef01020304"])
           cmd (:cmd-map parsed)]
       (is (= "import" (get cmd "cmd")))
       (is (= "deadbeef01020304" (get cmd "hex")))))
 
-  (testing "export-offer flags"
-    (let [parsed (shell/parse-light-node-args ["export-offer" "--to" "bob-pubkey" "--price" "25" "--burn" "500" "--epoch" "100"])
-          cmd (:cmd-map parsed)]
+  (testing "export-offer flags (via ctl subverb)"
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-offer" "--to" "bob-pubkey" "--price" "25" "--burn" "500" "--epoch" "100"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+      (is (= :ctl (:mode parsed)))
       (is (= "export-offer" (get cmd "cmd")))
       (is (= "bob-pubkey" (get cmd "callee")))
       (is (= "bob-pubkey" (get cmd "to")))
@@ -204,18 +207,20 @@
       (is (= 500 (get cmd "burn")))
       (is (= 100 (get cmd "epoch")))))
 
-  (testing "export-send flags"
-    (let [parsed (shell/parse-light-node-args ["export-send" "--to" "carol-pubkey" "--message" "offline hello" "--burn" "500"])
-          cmd (:cmd-map parsed)]
+  (testing "export-send flags (via ctl subverb)"
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-send" "--to" "carol-pubkey" "--message" "offline hello" "--burn" "500"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+      (is (= :ctl (:mode parsed)))
       (is (= "export-send" (get cmd "cmd")))
       (is (= "carol-pubkey" (get cmd "to")))
       (is (= "carol-pubkey" (get cmd "session_id")))
       (is (= "offline hello" (get cmd "message")))
       (is (= 500 (get cmd "burn")))))
 
-  (testing "export-ack flags"
-    (let [parsed (shell/parse-light-node-args ["export-ack" "--up-to-seq" "99" "--up-to-broadcast-seq" "33"])
-          cmd (:cmd-map parsed)]
+  (testing "export-ack flags (via ctl subverb)"
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-ack" "--up-to-seq" "99" "--up-to-broadcast-seq" "33"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+      (is (= :ctl (:mode parsed)))
       (is (= "export-ack" (get cmd "cmd")))
       (is (= 99 (get cmd "up_to_seq")))
       (is (= 33 (get cmd "up_to_broadcast_seq")))))
@@ -226,9 +231,10 @@
       (is (= "wait" (get cmd "cmd")))
       (is (= 4500 (get cmd "timeout_ms")))))
 
-  (testing "retransmit-outbox flag"
-    (let [parsed (shell/parse-light-node-args ["retransmit-outbox" "--session-id" "sess-xyz"])
-          cmd (:cmd-map parsed)]
+  (testing "retransmit-outbox flag (via ctl subverb)"
+    (let [parsed (shell/parse-light-node-args ["ctl" "retransmit-outbox" "--session-id" "sess-xyz"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+      (is (= :ctl (:mode parsed)))
       (is (= "retransmit-outbox" (get cmd "cmd")))
       (is (= "sess-xyz" (get cmd "session_id"))))))
 
@@ -417,15 +423,16 @@
 ;; 5. Generative Property Checks (Rule 1 Strict TDD)
 ;; =============================================================================
 
-(defspec ^{:doc "Property: Arbitrary sequence numbers parse strictly in export-poll"}
+(defspec ^{:doc "Property: Arbitrary sequence numbers parse strictly in ctl export-poll"}
   prop-export-poll-flag-parsing 50
   (prop/for-all [sseq gen/nat
                  bseq gen/nat]
-                (let [parsed (shell/parse-light-node-args ["export-poll"
+                (let [parsed (shell/parse-light-node-args ["ctl" "export-poll"
                                                            "--since-seq" (str sseq)
                                                            "--since-broadcast-seq" (str bseq)])
-                      cmd (:cmd-map parsed)]
-                  (and (= "export-poll" (get cmd "cmd"))
+                      cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+                  (and (= :ctl (:mode parsed))
+                       (= "export-poll" (get cmd "cmd"))
                        (= (long sseq) (get cmd "since_seq"))
                        (= (long bseq) (get cmd "since_broadcast_seq"))))))
 

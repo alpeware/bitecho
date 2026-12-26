@@ -1155,7 +1155,7 @@
       {:getenv getenv-fn
        :default-state-dir (.join node-path (.homedir node-os) ".bitecho" "light-node")
        :build-cmd-map-fn build-one-shot-cmd-map
-       :default-verb "status"}))))
+       :default-verb "get"}))))
 
 ;; =============================================================================
 ;; 3. Atomic `state.fressian` & `node-identity.edn` Persistence (`0600`)
@@ -1588,7 +1588,7 @@
         _ (reset! last-load-diagnostics-atom [])
         corrupt-fallback? (boolean (some #(= :local-state-corrupt-fallback (:reason %)) load-diags))
         all-diags (into (vec (or (:diagnostics identity) [])) load-diags)
-        tier (or (:keystore-security-tier identity) (:keystore-security-tier state) :legacy-file-0600)
+        tier (or (:keystore-security-tier identity) (:keystore-security-tier state) :ephemeral-memory)
         st-with-diags (reduce (fn [st d]
                                 (if-let [r (:reason d)]
                                   (update-in st [:diagnostics r] inc0)
@@ -2129,25 +2129,71 @@
       (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8"))
                             (:passphrase ks-opts)))))
 
+(defn- build-node-light-identity-map
+  [provider tier raw-pub pub-hex priv-hex priv-bytes kp-map fp ice-creds cert-data pqc-live kem-live diagnostics extra]
+  (merge {:node-id :light-node
+          :key-provider provider
+          :keystore-security-tier tier
+          :raw-pubkey-hex raw-pub
+          :pubkey-hex pub-hex
+          :privkey-hex priv-hex
+          :privkey-bytes priv-bytes
+          :keypair kp-map
+          :fingerprint fp
+          :ice-creds ice-creds
+          :cert-data cert-data
+          :live-mldsa65-atom (make-io-cell pqc-live)
+          :live-kem-keys-atom (make-io-cell kem-live)
+          :diagnostics (vec diagnostics)}
+         pqc-live
+         kem-live
+         extra))
+
 (def load-or-create-light-identity!
   "Loads or creates persistent light-node identity in `<state-dir>/identity/` with `0600` permissions,
-   supporting Row 11 Phase 1 encrypted `keystore.enc.edn` and seamless read-migration from legacy
-   `node-identity.edn`, fully interchangeable with JVM `bitecho.shell.identity`."
+   supporting Row 11 Phase 1 encrypted `keystore.enc.edn`, passphrase-authenticated migration from legacy
+   `node-identity.edn`, and zero-passphrase `--ephemeral-keystore` (`:ephemeral-memory`) probes.
+   Refuses plaintext legacy keystore fallback fail-closed (Gate G-B2b)."
   (fn
     ([state-dir]
      (load-or-create-light-identity! state-dir {}))
     ([state-dir opts]
      (let [identity-dir (.join node-path (str state-dir) "identity")
-           _ (.mkdirSync node-fs identity-dir #js {:recursive true})
            enc-file (.join node-path identity-dir "keystore.enc.edn")
            identity-file (.join node-path identity-dir "node-identity.edn")
            norm-opts (ln-shared/normalize-keystore-opts opts)
            {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! norm-opts)
+           plan (kp/resolve-keystore-load-mode {:has-encrypted? (.existsSync node-fs enc-file)
+                                                :has-legacy-plaintext? (.existsSync node-fs identity-file)
+                                                :passphrase passphrase
+                                                :ephemeral-keystore? (true? (:ephemeral-keystore? norm-opts))})
            kdf-iters (long (or (:kdf-iterations norm-opts) kp/min-kdf-iterations))]
        (cond
-       ;; Case 1: Encrypted keystore exists -> fail-closed unlock via shared identity-shared
-         (.existsSync node-fs enc-file)
-         (let [ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8")) (catch :default _ nil))
+         (not (:ok? plan))
+         (throw (ex-info (str "Keystore load failed: " (name (:error plan))
+                              (when (:hint plan) (str " — " (:hint plan))))
+                         {:error (:error plan)
+                          :detail (:detail plan)
+                          :hint (:hint plan)
+                          :diagnostics (into (vec diagnostics) (:diagnostics plan))}))
+
+         (= :ephemeral-memory (:mode plan))
+         (let [cert-data (dtls/generate-cert)
+               fp (normalize-fingerprint (:fingerprint cert-data))
+               kp-map (crypto/generate-keypair)
+               seed (kp/extract-ed25519-seed (:private kp-map))
+               provider (kp/make-memory-key-provider seed :ephemeral-memory)]
+           (build-node-light-identity-map
+            provider :ephemeral-memory (kp/public-key provider)
+            (basalt/bytes->hex (:public kp-map)) (basalt/bytes->hex (:private kp-map))
+            (:private kp-map) kp-map fp (generate-random-ice-creds :light-node fp)
+            {:cert (:cert-pem cert-data) :key (:key-pem cert-data) :fingerprint fp}
+            nil nil diagnostics {:ephemeral-keystore? true}))
+
+         ;; Case 1: Encrypted keystore exists -> fail-closed unlock via shared identity-shared
+         (= :unlock-encrypted (:mode plan))
+         (let [_ (.mkdirSync node-fs identity-dir #js {:recursive true})
+               ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8")) (catch :default _ nil))
                res (id-shared/unlock-encrypted-keystore-map ks-map passphrase)]
            (when-not (:ok? res)
              (throw (ex-info (str "Keystore unlock failed: " (name (or (:detail res) (:error res) :invalid-passphrase-or-corrupt)))
@@ -2163,45 +2209,26 @@
                  ice-creds (or (id-shared/resolve-persisted-ice-creds meta-m)
                                (generate-random-ice-creds :light-node fp))
                  mldsa-res (:mldsa65-res res)
-                 kem-res (:kem-res res)]
-             (cond-> {:node-id :light-node
-                      :key-provider (:key-provider res)
-                      :keystore-security-tier :encrypted-keystore-0600
-                      :raw-pubkey-hex (:raw-pubkey-hex res)
-                      :pubkey-hex (:pubkey-hex res)
-                      :privkey-hex (:privkey-hex res)
-                      :privkey-bytes (:privkey-bytes res)
-                      :keypair (:keypair res)
-                      :fingerprint fp
-                      :ice-creds ice-creds
-                      :cert-data {:cert cert-pem
-                                  :key key-pem
-                                  :fingerprint fp}
-                      :live-mldsa65-atom (make-io-cell (when (:present? mldsa-res)
-                                                         {:principal-id (:principal-id mldsa-res)
-                                                          :sig-alg (:sig-alg mldsa-res)
-                                                          :mldsa65-pk-hex (:pk-hex mldsa-res)
-                                                          :mldsa65-privkey-bytes (:private-key mldsa-res)}))
-                      :live-kem-keys-atom (make-io-cell (when (:present? kem-res)
-                                                          {:kem-keys (:kem-keys kem-res)
-                                                           :kem-member-keys (:member-keys kem-res)}))
-                      :diagnostics (vec diagnostics)}
-               (:present? mldsa-res)
-               (assoc :principal-id (:principal-id mldsa-res)
-                      :sig-alg (:sig-alg mldsa-res)
-                      :mldsa65-pk-hex (:pk-hex mldsa-res)
-                      :mldsa65-privkey-bytes (:private-key mldsa-res))
+                 kem-res (:kem-res res)
+                 pqc-live (when (:present? mldsa-res)
+                            {:principal-id (:principal-id mldsa-res)
+                             :sig-alg (:sig-alg mldsa-res)
+                             :mldsa65-pk-hex (:pk-hex mldsa-res)
+                             :mldsa65-privkey-bytes (:private-key mldsa-res)})
+                 kem-live (when (:present? kem-res)
+                            {:kem-keys (:kem-keys kem-res)
+                             :kem-member-keys (:member-keys kem-res)})]
+             (build-node-light-identity-map
+              (:key-provider res) :encrypted-keystore-0600 (:raw-pubkey-hex res)
+              (:pubkey-hex res) (:privkey-hex res) (:privkey-bytes res) (:keypair res)
+              fp ice-creds {:cert cert-pem :key key-pem :fingerprint fp}
+              pqc-live kem-live diagnostics
+              (when (seq (:archival-keyboxes res)) {:archival-keyboxes (:archival-keyboxes res)}))))
 
-               (:present? kem-res)
-               (assoc :kem-keys (:kem-keys kem-res)
-                      :kem-member-keys (:member-keys kem-res))
-
-               (seq (:archival-keyboxes res))
-               (assoc :archival-keyboxes (:archival-keyboxes res)))))
-
-       ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
-         (.existsSync node-fs identity-file)
-         (let [edn-data (edn/read-string (.readFileSync node-fs identity-file "utf8"))]
+         ;; Case 2: Legacy node-identity.edn exists + passphrase supplied -> migrate to keystore.enc.edn
+         (= :migrate-legacy-to-encrypted (:mode plan))
+         (let [_ (.mkdirSync node-fs identity-dir #js {:recursive true})
+               edn-data (edn/read-string (.readFileSync node-fs identity-file "utf8"))]
            (when-not (and (map? edn-data)
                           (:pubkey-hex edn-data)
                           (:privkey-hex edn-data)
@@ -2224,46 +2251,35 @@
                        :ice-creds (:ice-creds edn-data)
                        :cert-data {:cert (:cert-pem edn-data)
                                    :key (:key-pem edn-data)
-                                   :fingerprint fp}}]
-             (if-not (str/blank? (str passphrase))
-               (let [verify-open (write-sealed-keystore! enc-file
-                                                         {:pubkey (:pubkey-hex edn-data)
-                                                          :seed-bytes seed
-                                                          :passphrase passphrase
-                                                          :iterations kdf-iters
-                                                          :created-ms (.now js/Date)
-                                                          :metadata {:cert-pem (:cert-pem edn-data)
-                                                                     :key-pem (:key-pem edn-data)
-                                                                     :fingerprint fp
-                                                                     :ice-creds (:ice-creds edn-data)}}
-                                                         true)]
-                 (when-not (:ok? verify-open)
-                   (throw (ex-info "Keystore migration verification failed"
-                                   {:error :keystore-unlock-failed})))
-                 (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
-                   (assoc base
-                          :key-provider provider
-                          :keystore-security-tier :encrypted-keystore-0600
-                          :raw-pubkey-hex (kp/public-key provider)
-                          :live-mldsa65-atom (make-io-cell nil)
-                          :live-kem-keys-atom (make-io-cell nil)
-                          :diagnostics (conj (vec diagnostics)
-                                             {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file}))))
-               (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
-                 (assoc base
-                        :key-provider provider
-                        :keystore-security-tier :legacy-file-0600
-                        :raw-pubkey-hex (kp/public-key provider)
-                        :live-mldsa65-atom (make-io-cell nil)
-                        :live-kem-keys-atom (make-io-cell nil)
-                        :diagnostics (conj (vec diagnostics)
-                                           {:effect :diagnose
-                                            :reason :legacy-plaintext-keystore-in-use
-                                            :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to migrate to keystore.enc.edn (0600)."}))))))
+                                   :fingerprint fp}}
+                 verify-open (write-sealed-keystore! enc-file
+                                                     {:pubkey (:pubkey-hex edn-data)
+                                                      :seed-bytes seed
+                                                      :passphrase passphrase
+                                                      :iterations kdf-iters
+                                                      :created-ms (.now js/Date)
+                                                      :metadata {:cert-pem (:cert-pem edn-data)
+                                                                 :key-pem (:key-pem edn-data)
+                                                                 :fingerprint fp
+                                                                 :ice-creds (:ice-creds edn-data)}}
+                                                     true)]
+             (when-not (:ok? verify-open)
+               (throw (ex-info "Keystore migration verification failed"
+                               {:error :keystore-unlock-failed})))
+             (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
+               (assoc base
+                      :key-provider provider
+                      :keystore-security-tier :encrypted-keystore-0600
+                      :raw-pubkey-hex (kp/public-key provider)
+                      :live-mldsa65-atom (make-io-cell nil)
+                      :live-kem-keys-atom (make-io-cell nil)
+                      :diagnostics (conj (vec diagnostics)
+                                         {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file})))))
 
-       ;; Case 3: Fresh state-dir
+         ;; Case 3: Fresh state-dir + passphrase supplied -> create encrypted keystore.enc.edn
          :else
-         (let [cert-data (dtls/generate-cert)
+         (let [_ (.mkdirSync node-fs identity-dir #js {:recursive true})
+               cert-data (dtls/generate-cert)
                fp (normalize-fingerprint (:fingerprint cert-data))
                cert-pem (:cert-pem cert-data)
                key-pem (:key-pem cert-data)
@@ -2271,83 +2287,42 @@
                kp-map (crypto/generate-keypair)
                seed (kp/extract-ed25519-seed (:private kp-map))
                pub-hex (basalt/bytes->hex (:public kp-map))
-               priv-hex (basalt/bytes->hex (:private kp-map))]
-           (if-not (str/blank? (str passphrase))
-             (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)
-                   fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
-               (when-not (:ok? fresh-pqc)
-                 (throw (ex-info "ML-DSA-65 key generation failed during fresh encrypted keystore birth"
-                                 {:error (or (:error fresh-pqc) :mldsa65-keygen-failed)
-                                  :diagnostics (conj (vec diagnostics)
-                                                     (or (:diagnose fresh-pqc)
-                                                         {:effect :diagnose :reason :mldsa65-keygen-failed}))})))
-               (let [meta-m (cond-> (merge {:cert-pem cert-pem
-                                            :key-pem key-pem
-                                            :fingerprint fp
-                                            :ice-creds ice-creds}
-                                           (:metadata-patch fresh-pqc))
-                              (:ok? fresh-kem) (merge (:metadata-patch fresh-kem)))
-                     _ (write-sealed-keystore! enc-file
-                                               {:pubkey pub-hex
-                                                :seed-bytes seed
-                                                :passphrase passphrase
-                                                :iterations kdf-iters
-                                                :created-ms (.now js/Date)
-                                                :metadata meta-m}
-                                               false)
-                     provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-                     pqc-live {:principal-id (:principal-id fresh-pqc)
-                               :sig-alg (:sig-alg fresh-pqc)
-                               :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                               :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
-                 (cond-> {:node-id :light-node
-                          :key-provider provider
-                          :keystore-security-tier :encrypted-keystore-0600
-                          :raw-pubkey-hex (kp/public-key provider)
-                          :pubkey-hex pub-hex
-                          :privkey-hex priv-hex
-                          :privkey-bytes (:private kp-map)
-                          :keypair kp-map
-                          :fingerprint fp
-                          :ice-creds ice-creds
-                          :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-                          :principal-id (:principal-id fresh-pqc)
-                          :sig-alg (:sig-alg fresh-pqc)
-                          :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                          :mldsa65-privkey-bytes (:private-key fresh-pqc)
-                          :live-mldsa65-atom (make-io-cell pqc-live)
-                          :live-kem-keys-atom (make-io-cell (when (:ok? fresh-kem)
-                                                              {:kem-keys (:kem-keys fresh-kem)
-                                                               :kem-member-keys (:member-keys fresh-kem)}))
-                          :diagnostics (vec diagnostics)}
-                   (:ok? fresh-kem)
-                   (assoc :kem-keys (:kem-keys fresh-kem)
-                          :kem-member-keys (:member-keys fresh-kem)))))
-             (let [data-to-save {:pubkey-hex pub-hex
-                                 :privkey-hex priv-hex
-                                 :cert-pem cert-pem
-                                 :key-pem key-pem
-                                 :fingerprint fp
-                                 :ice-creds ice-creds}
-                   _ (node-shell/atomic-write-file! (str identity-file) (pr-str data-to-save) 0600)
-                   provider (kp/make-memory-key-provider seed :legacy-file-0600)]
-               {:node-id :light-node
-                :key-provider provider
-                :keystore-security-tier :legacy-file-0600
-                :raw-pubkey-hex (kp/public-key provider)
-                :pubkey-hex pub-hex
-                :privkey-hex priv-hex
-                :privkey-bytes (:private kp-map)
-                :keypair kp-map
-                :fingerprint fp
-                :ice-creds ice-creds
-                :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-                :live-mldsa65-atom (make-io-cell nil)
-                :live-kem-keys-atom (make-io-cell nil)
-                :diagnostics (conj (vec diagnostics)
-                                   {:effect :diagnose
-                                    :reason :legacy-plaintext-keystore-in-use
-                                    :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to use encrypted keystore.enc.edn (0600)."})}))))))))
+               priv-hex (basalt/bytes->hex (:private kp-map))
+               fresh-pqc (kp/generate-fresh-mldsa65-metadata)
+               fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
+           (when-not (:ok? fresh-pqc)
+             (throw (ex-info "ML-DSA-65 key generation failed during fresh encrypted keystore birth"
+                             {:error (or (:error fresh-pqc) :mldsa65-keygen-failed)
+                              :diagnostics (conj (vec diagnostics)
+                                                 (or (:diagnose fresh-pqc)
+                                                     {:effect :diagnose :reason :mldsa65-keygen-failed}))})))
+           (let [meta-m (cond-> (merge {:cert-pem cert-pem
+                                        :key-pem key-pem
+                                        :fingerprint fp
+                                        :ice-creds ice-creds}
+                                       (:metadata-patch fresh-pqc))
+                          (:ok? fresh-kem) (merge (:metadata-patch fresh-kem)))
+                 _ (write-sealed-keystore! enc-file
+                                           {:pubkey pub-hex
+                                            :seed-bytes seed
+                                            :passphrase passphrase
+                                            :iterations kdf-iters
+                                            :created-ms (.now js/Date)
+                                            :metadata meta-m}
+                                           false)
+                 provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+                 pqc-live {:principal-id (:principal-id fresh-pqc)
+                           :sig-alg (:sig-alg fresh-pqc)
+                           :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                           :mldsa65-privkey-bytes (:private-key fresh-pqc)}
+                 kem-live (when (:ok? fresh-kem)
+                            {:kem-keys (:kem-keys fresh-kem)
+                             :kem-member-keys (:member-keys fresh-kem)})]
+             (build-node-light-identity-map
+              provider :encrypted-keystore-0600 (kp/public-key provider)
+              pub-hex priv-hex (:private kp-map) kp-map fp ice-creds
+              {:cert cert-pem :key key-pem :fingerprint fp}
+              pqc-live kem-live diagnostics nil))))))))
 
 (declare pack-node-encrypted-backup restore-node-encrypted-backup)
 
@@ -3258,31 +3233,15 @@
                            (try (.closeSync node-fs fd) (catch :default _ nil))))))})))
 
 (defn read-new-cmd-file-lines-with-ino!
-  "BIP-025 §5.2 (V1): Inode-aware reader across atomic `<path> -> <path>.1` rotations.
-   Tracks `{:offset :ino}`; when inode changes, drains any unread tail from `<path>.1` matching
-   `last-ino` before resetting to `{:offset 0 :ino new-ino}` on `<path>`."
+  "BIP-025 §5.2 (V1): Inode-aware reader across atomic `<path> -> <path>.1` rotations."
   [cmd-file-path cursor]
-  (let [p (str cmd-file-path)
-        last-off (max 0 (long (or (:offset cursor) 0)))
-        last-ino (:ino cursor)]
-    (if-not (.existsSync node-fs p)
-      {:lines [] :cursor cursor}
-      (let [stat (.statSync node-fs p)
-            cur-ino (.-ino stat)
-            rot-path (str p ".1")]
-        (if (and (some? last-ino) (not= last-ino cur-ino))
-          (let [tail-lines (if (.existsSync node-fs rot-path)
-                             (let [rstat (try (.statSync node-fs rot-path) (catch :default _ nil))]
-                               (if (and rstat (= (.-ino rstat) last-ino) (> (.-size rstat) last-off))
-                                 (:lines (read-new-cmd-file-lines! rot-path last-off))
-                                 []))
-                             [])
-                {:keys [lines next-offset]} (read-new-cmd-file-lines! p 0)]
-            {:lines (into (vec tail-lines) lines)
-             :cursor {:offset next-offset :ino cur-ino}})
-          (let [{:keys [lines next-offset]} (read-new-cmd-file-lines! p last-off)]
-            {:lines lines
-             :cursor {:offset next-offset :ino cur-ino}}))))))
+  (cli/read-lines-with-ino-adapter!
+   cmd-file-path cursor
+   {:stat-meta (fn [p]
+                 (when (.existsSync node-fs p)
+                   (try (let [st (.statSync node-fs p)] {:ino (.-ino st) :size (.-size st)})
+                        (catch :default _ nil))))
+    :read-lines! read-new-cmd-file-lines!}))
 
 (def run-wait-event!
   "Polls `--events-out` (or `<state-dir>/events.jsonl`) via `ln-shared/run-wait-event!`

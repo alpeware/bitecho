@@ -1282,7 +1282,7 @@
                 "petname_tombstones" (count (or (:petname-tombstones state) {}))
                 "quarantined_sessions" (count q-ids)
                 "quarantined_session_ids" q-ids
-                "keystore_security_tier" (name (or (:keystore-security-tier state) :legacy-file-0600))}
+                "keystore_security_tier" (name (or (:keystore-security-tier state) :ephemeral-memory))}
      :net-envelopes []
      :stdout-events []}))
 

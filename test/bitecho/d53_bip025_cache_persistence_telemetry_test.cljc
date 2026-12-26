@@ -1139,7 +1139,7 @@
              build-script (slurp "scripts/build-browser-bundle.sh")]
          (is (str/includes? browser-src ":browser-cache-persist-failed")
              "F5: Browser load migration must attach error callback emitting :browser-cache-persist-failed")
-         (is (re-find #"/app/bitecho-browser\.js\?v=0\.23\.\d+" build-script)
+         (is (re-find #"/app/bitecho-sci\.js\?v=0\.23\.\d+" build-script)
              "F6: build-browser-bundle.sh includes versioned ?v= query param alongside new SRI")
          (is (str/includes? node-main-src "migrated_count")
              "V-RT1: stderr migration diagnostic includes migrated_count / deduplicated_count / reclaimed_bytes")

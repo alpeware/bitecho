@@ -169,12 +169,24 @@
           until-ev (let [ue (or (:until-event opts) (get opts "until_event") (get opts "until-event"))]
                      (when (and (string? ue) (not (str/blank? ue)))
                        (str/trim ue)))
+          allowed-types (let [raw (or (:types opts) (get opts "types"))]
+                          (cond
+                            (set? raw) (when (seq raw) raw)
+                            (sequential? raw) (let [s (into #{} (comp (map str) (map str/trim) (remove str/blank?)) raw)]
+                                                (when (seq s) s))
+                            (and (string? raw) (not (str/blank? raw)))
+                            (let [s (into #{} (comp (map str/trim) (remove str/blank?)) (str/split raw #","))]
+                              (when (seq s) s))
+                            :else nil))
           ev-ts (common/parse-long-safe (or (common/safe-map-get evt "timestamp_ms")
                                             (common/safe-map-get evt :timestamp-ms)
                                             (common/safe-map-get evt :timestamp_ms))
                                         0)]
       (cond
-        (and enforce-type? (not (contains? waitable-event-types ev-type)))
+        (and (some? allowed-types) (not (contains? allowed-types (str ev-type))))
+        :event-type-mismatch
+
+        (and (nil? allowed-types) enforce-type? (not (contains? waitable-event-types ev-type)))
         :event-type-mismatch
 
         (and (some? until-ev) (not= (str ev-type) until-ev))

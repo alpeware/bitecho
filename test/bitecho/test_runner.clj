@@ -189,6 +189,7 @@
             [bitecho.fix-16-leave-and-6-cold-readthrough-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
+            [bitecho.gate-b1b2-legacy-shims-deletion-test]
             [bitecho.gate-e-pre-deletion-hardening-test]
             [bitecho.governance.core-test]
             [bitecho.homoiconic-compression-ratchet-test]

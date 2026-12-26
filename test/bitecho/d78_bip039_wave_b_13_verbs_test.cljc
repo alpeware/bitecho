@@ -134,8 +134,8 @@
   (testing "H1 + H2 + L1: query --datalog, --puzzle-hash, --puzzle-eval, --protocols, --chain-state, --help live handle-command roundtrips"
     (let [id (make-id "d78-query-roundtrip")
           st0 (-> (hub-pers/init-light-state id
-                                               {:subnet-id "bitecho.org/dev"
-                                                :subscribed-subnets #{"bitecho.org/dev" "bitecho.org/lab-01"}})
+                                             {:subnet-id "bitecho.org/dev"
+                                              :subscribed-subnets #{"bitecho.org/dev" "bitecho.org/lab-01"}})
                   (assoc :account {:balance 10000 :spendable 10000 :epoch 10}))
           ;; H1: query --datalog via args/parse-light-node-args -> handle-command
           dl-opts (args/parse-light-node-args ["query" "--datalog" "[:find ?s :where [?e :subnet/id ?s]]"] {})
@@ -170,13 +170,17 @@
       (is (true? (get-in cs-res [:response "ok"])) (pr-str (:response cs-res)))
       (is (= expected-13-canonical-verbs (get-in help-res [:response "verbs"])))))
 
-  (testing "M2 (Rule 5): legacy verb via args/parse-light-node-args + handle-command counts and emits :legacy-verb-used; canonical verb does not"
+  (testing "M2 (Rule 5): legacy verb via ctl/serve wire build-cmd-map + handle-command counts and emits :legacy-verb-used; canonical get does not, and retired top-level status fails closed"
     (let [id (make-id "d78-legacy-diag")
           st0 (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
-          legacy-opts (args/parse-light-node-args ["status" "--state-dir" "/tmp/fake"] {})
-          legacy-res (hub-dispatch/handle-command st0 (:cmd-map legacy-opts) (:privkey-bytes id))
+          retired-top (args/parse-light-node-args ["status" "--state-dir" "/tmp/fake"] {})
+          legacy-cmd (cli/build-cmd-map "status" ["--state-dir" "/tmp/fake"])
+          legacy-res (hub-dispatch/handle-command st0 legacy-cmd (:privkey-bytes id))
           canon-opts (args/parse-light-node-args ["get" "--state-dir" "/tmp/fake"] {})
           canon-res (hub-dispatch/handle-command st0 (:cmd-map canon-opts) (:privkey-bytes id))]
+      (is (= :invalid-cli-flags (:mode retired-top)))
+      (is (= "deprecated-top-level-verb" (get-in retired-top [:cli-flag-error "error"])))
+      (is (= "get" (get-in retired-top [:cli-flag-error "canonical_replacement"])))
       (is (= 1 (get-in legacy-res [:state :diagnostics :legacy-verb-used])))
       (is (= 1 (get-in legacy-res [:response "diagnostics" :legacy-verb-used])))
       (is (some #(= :legacy-verb-used (:reason %)) (:effects legacy-res)))

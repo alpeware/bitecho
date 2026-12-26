@@ -9,7 +9,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 if [[ $# -eq 0 ]]; then
-  set -- "status"
+  set -- "get"
 fi
 
 has_bootstrap=false

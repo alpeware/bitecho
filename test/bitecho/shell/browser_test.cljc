@@ -641,9 +641,9 @@
             released-escrow (get-in sm5 [:escrows esc-id-released])
             refunded-escrow (get-in sm5 [:escrows esc-id-refunded])
             base-light (hub-pers/init-light-state {:pubkey-hex pub1}
-                                                    {:economy-enabled? true
-                                                     :burn-floor 100
-                                                     :autonomous? false})
+                                                  {:economy-enabled? true
+                                                   :burn-floor 100
+                                                   :autonomous? false})
             populated-light (assoc base-light
                                    :epoch 42
                                    :epoch-initialized? true
@@ -725,9 +725,9 @@
             loaded-light (atom nil)
             pqc-pid "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
             pqc-light (-> (hub-pers/init-light-state {:pubkey-hex pub1 :principal-id pqc-pid :sig-alg :mldsa65}
-                                                       {:economy-enabled? true
-                                                        :require-pqc? true
-                                                        :require-pqc-identity? true})
+                                                     {:economy-enabled? true
+                                                      :require-pqc? true
+                                                      :require-pqc-identity? true})
                           (assoc :privkey-bytes "SECRET-ED"
                                  :diagnostics {:pqc-suite-required-rejected 2}))
             pqc-sanitized (browser/sanitize-state-for-persistence pqc-light)]
@@ -1028,11 +1028,11 @@
                sid-offered (:sessionId off1)
                ;; Peer sends an inbound offer at epoch + 10 (within max-epoch-skew 15, > default 2)
                peer-st0 (-> (hub-pers/init-light-state {:pubkey-hex peer-pub}
-                                                         {:subnet-id "global" :economy-enabled? false})
+                                                       {:subnet-id "global" :economy-enabled? false})
                             (assoc :epoch 12 :epoch-initialized? true))
                peer-off-cmd (hub-dispatch/handle-command peer-st0
-                                                       {"cmd" "offer" "callee" my-pub "price" 10 "burn" 500}
-                                                       peer-priv)
+                                                         {"cmd" "offer" "callee" my-pub "price" 10 "burn" 500}
+                                                         peer-priv)
                offer-env (last (:net-envelopes peer-off-cmd))
                sid-open (get (:response peer-off-cmd) "session_id")]
            (swap! node assoc-in [:light-state :epoch] 2)
@@ -1062,8 +1062,8 @@
              ;;    and duplicate gossip delivery across multiple validators is deduplicated in :chat-history
              (let [peer-st1 (:state (hub-dispatch/handle-wire-payload (:state peer-off-cmd) accept-env peer-priv))
                    peer-msg-cmd (hub-dispatch/handle-command peer-st1
-                                                           {"cmd" "send" "session_id" sid-open "text" "welcome from nexus"}
-                                                           peer-priv)
+                                                             {"cmd" "send" "session_id" sid-open "text" "welcome from nexus"}
+                                                             peer-priv)
                    msg-env (last (:net-envelopes peer-msg-cmd))]
                (browser-main/handle-inbound-wire-envelope! node msg-env)
                (let [last-chat (last (:chat-history @node))]
@@ -1073,8 +1073,8 @@
                  (is (= sid-open (:sessionId last-chat)))
                  (is (= 1 (:seq last-chat))))
                (let [peer-msg2-cmd (hub-dispatch/handle-command (:state peer-msg-cmd)
-                                                              {"cmd" "send" "session_id" sid-open "text" "deduped-msg"}
-                                                              peer-priv)
+                                                                {"cmd" "send" "session_id" sid-open "text" "deduped-msg"}
+                                                                peer-priv)
                      msg2-env (last (:net-envelopes peer-msg2-cmd))
                      count-before (count (:chat-history @node))]
                  (browser-main/handle-inbound-wire-envelope! node msg2-env)
@@ -1207,25 +1207,15 @@
 
 #?(:clj
    (deftest ^:integration test-browser-bundle-and-index-html-refresh-restore-wiring
-     (testing "M1 & L7: legacy.html wires BitechoBrowser.loadStateFromIndexedDB and index.html serves Hive Chat UI (./chat.js, never legacy.js)"
+     (testing "M1 & L7 + G-B1: legacy.html/legacy.js are retired and index.html serves Hive Chat UI (./chat.js, never legacy.js) with BitechoBrowser.loadStateFromIndexedDB"
        (let [index-f (if (.exists (io/file "resources/public/index.html"))
                        (io/file "resources/public/index.html")
                        (io/file "dist/index.html"))
-             legacy-html-f (if (.exists (io/file "resources/public/legacy.html"))
-                             (io/file "resources/public/legacy.html")
-                             (io/file "dist/legacy.html"))
-             legacy-f (if (.exists (io/file "resources/public/legacy.js"))
-                        (io/file "resources/public/legacy.js")
-                        (io/file "dist/legacy.js"))
              index-html (slurp index-f)
-             legacy-html (slurp legacy-html-f)
-             legacy-js (slurp legacy-f)
              sri-lines (str/split-lines (str/trim (slurp "dist/bitecho-browser.js.sri")))
              sri-384 (first sri-lines)]
-         (is (str/includes? legacy-js "globalThis.BitechoBrowser.loadStateFromIndexedDB"))
-         (is (not (str/includes? legacy-js "loadStateFromIndexedDb")))
-         (is (str/includes? legacy-html "/app/legacy.js"))
-         (is (str/includes? legacy-html sri-384))
+         (is (not (.exists (io/file "resources/public/legacy.html"))))
+         (is (not (.exists (io/file "resources/public/legacy.js"))))
          (is (str/includes? index-html "src=\"./chat.js\""))
          (is (not (str/includes? index-html "legacy.js")))
          (is (str/includes? index-html sri-384))

@@ -554,8 +554,8 @@
           res-bad-head (hub-dispatch/handle-command base-st (assoc cmd-ok "head_cid" "not-a-valid-64-hex-cid") nil)
           res-unauth (hub-dispatch/handle-command base-st (dissoc cmd-ok "reader_entitlement") nil)
           res-ephem (hub-dispatch/handle-command (assoc base-st :ephemeral-node? true :archival-keyboxes {})
-                                               cmd-ok nil)
-          cli-argv ["telemetry-reconstruct" "--subnet-id" subnet-id "--head-cid" (:snapshot-cid s1) "--max-snapshots" "32" "--reader-pubkey" (:pub-hex (:ed reader))]
+                                                 cmd-ok nil)
+          cli-argv ["get" "--subnet-id" subnet-id "--head-cid" (:snapshot-cid s1) "--max-snapshots" "32" "--reader-pubkey" (:pub-hex (:ed reader))]
           cmd-cli (cli/build-cmd-map "telemetry-reconstruct" (rest cli-argv))
           parsed-args (light-args/parse-light-node-args cli-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2c-ln"})]
       (is (true? (get-in res-ok [:response "ok"])) (pr-str res-ok))

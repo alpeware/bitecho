@@ -114,184 +114,124 @@
   "Set of the 13 canonical CLI verbs (BIP-005 + BIP-039 Wave B)."
   (set canonical-cli-verbs))
 
+(def canonical-top-level-cli-verbs-set
+  "Exact set of canonical top-level CLI `argv[0]` verbs accepted by light-node shells
+   (the 13 canonical verbs plus `mcp`, `help`, and `faucet-claim`)."
+  (into canonical-cli-verbs-set #{"mcp" "help" "faucet-claim"}))
+
+(defn- expand-desugar-table
+  [m]
+  (into {} (map (fn [[k v]]
+                  [k (if (vector? v)
+                       {:canonical (first v) :domain-cmd (second v)}
+                       {:canonical v :domain-cmd k})]))
+        m))
+
 (def legacy-verb-desugar-table
   "Complete 73/73 desugaring table mapping every legacy verb in `supported-cli-verbs`
-   to its canonical 1-of-12 verb (`F-U1`)."
-  {"accept"               {:canonical "connect"  :domain-cmd "accept"}
-   "account"              {:canonical "get"      :domain-cmd "account"}
-   "ack"                  {:canonical "inbox"    :domain-cmd "ack"}
-   "anchor-subnet"        {:canonical "put"      :domain-cmd "anchor-subnet"}
-   "artifact-get"         {:canonical "get"      :domain-cmd "artifact-get"}
-   "artifact-list"        {:canonical "list"     :domain-cmd "artifact-list"}
-   "artifact-put"         {:canonical "put"      :domain-cmd "artifact-put"}
-   "artifact-revoke"      {:canonical "put"      :domain-cmd "artifact-revoke"}
-   "bip-consent"          {:canonical "put"      :domain-cmd "bip-consent"}
-   "bip-object"           {:canonical "put"      :domain-cmd "bip-object"}
-   "bip-status"           {:canonical "get"      :domain-cmd "bip-status"}
-   "bip-submit"           {:canonical "put"      :domain-cmd "bip-submit"}
-   "bounties"             {:canonical "list"     :domain-cmd "bounties"}
-   "bounty-create"        {:canonical "lock"     :domain-cmd "bounty-create"}
-   "bounty-list"          {:canonical "list"     :domain-cmd "bounty-list"}
-   "bounty-publish"       {:canonical "lock"     :domain-cmd "bounty-publish"}
-   "bounty-settle"        {:canonical "spend"    :domain-cmd "bounty-settle"}
-   "broadcast"            {:canonical "send"     :domain-cmd "broadcast"}
-   "capability-list"      {:canonical "list"     :domain-cmd "capability-list"}
-   "capability-publish"   {:canonical "put"      :domain-cmd "capability-publish"}
-   "capability-resolve"   {:canonical "get"      :domain-cmd "capability-resolve"}
-   "close"                {:canonical "connect"  :domain-cmd "close"}
-   "dac-attach"           {:canonical "ctl"      :domain-cmd "dac-attach"}
-   "dac-revoke"           {:canonical "ctl"      :domain-cmd "dac-revoke"}
-   "datalog-query"        {:canonical "query"    :domain-cmd "datalog-query"}
-   "directory-lookup"     {:canonical "get"      :domain-cmd "directory-lookup"}
-   "directory-register"   {:canonical "put"      :domain-cmd "directory-register"}
-   "directory-verify"     {:canonical "query"    :domain-cmd "directory-verify"}
-   "discover"             {:canonical "query"    :domain-cmd "discover"}
-   "epoch-tick"           {:canonical "ctl"      :domain-cmd "epoch-tick"}
-   "escrows"              {:canonical "list"     :domain-cmd "escrows"}
-   "export-ack"           {:canonical "inbox"    :domain-cmd "export-ack"}
-   "export-offer"         {:canonical "connect"  :domain-cmd "export-offer"}
-   "export-poll"          {:canonical "inbox"    :domain-cmd "export-poll"}
-   "export-send"          {:canonical "send"     :domain-cmd "export-send"}
-   "help"                 {:canonical "ctl"      :domain-cmd "help"}
-   "identity"             {:canonical "get"      :domain-cmd "identity"}
-   "import"               {:canonical "inbox"    :domain-cmd "import"}
-   "import-poll"          {:canonical "inbox"    :domain-cmd "import-poll"}
-   "inbox"                {:canonical "inbox"    :domain-cmd "inbox"}
-   "lock-intent"          {:canonical "lock"     :domain-cmd "lock-intent"}
-   "offer"                {:canonical "connect"  :domain-cmd "offer"}
-   "p2p-answer"           {:canonical "connect"  :domain-cmd "p2p-answer"}
-   "p2p-channel-state"    {:canonical "connect"  :domain-cmd "p2p-channel-state"}
-   "p2p-offer"            {:canonical "connect"  :domain-cmd "p2p-offer"}
-   "petname-list"         {:canonical "list"     :domain-cmd "petname-list"}
-   "petname-remove"       {:canonical "put"      :domain-cmd "petname-remove"}
-   "petname-resolve"      {:canonical "get"      :domain-cmd "petname-resolve"}
-   "petname-set"          {:canonical "put"      :domain-cmd "petname-set"}
-   "protocols"            {:canonical "query"    :domain-cmd "protocols"}
-   "puzzle-eval"          {:canonical "query"    :domain-cmd "puzzle-eval"}
-   "puzzle-hash"          {:canonical "query"    :domain-cmd "puzzle-hash"}
-   "query-chain-state"    {:canonical "query"    :domain-cmd "query-chain-state"}
-   "refund-intent"        {:canonical "spend"    :domain-cmd "refund-intent"}
-   "register-home-set"    {:canonical "connect"  :domain-cmd "register-home-set"}
-   "release-intent"       {:canonical "spend"    :domain-cmd "release-intent"}
-   "rendezvous-accept"    {:canonical "connect"  :domain-cmd "rendezvous-accept"}
-   "rendezvous-offer"     {:canonical "connect"  :domain-cmd "rendezvous-offer"}
-   "rendezvous-policy"    {:canonical "connect"  :domain-cmd "rendezvous-policy"}
-   "repl"                 {:canonical "send"     :domain-cmd "repl"}
-   "retransmit-outbox"    {:canonical "send"     :domain-cmd "retransmit-outbox"}
-   "rpc"                  {:canonical "send"     :domain-cmd "rpc"}
-   "rpc-policy"           {:canonical "ctl"      :domain-cmd "rpc-policy"}
-   "rpc-respond"          {:canonical "send"     :domain-cmd "rpc-respond"}
-   "send"                 {:canonical "send"     :domain-cmd "send"}
-   "settle-intent"        {:canonical "spend"    :domain-cmd "settle-intent"}
-   "spend-dac-issue"      {:canonical "put"      :domain-cmd "spend-dac-issue"}
-   "spend-dac-list"       {:canonical "list"     :domain-cmd "spend-dac-list"}
-   "spend-dac-revoke"     {:canonical "ctl"      :domain-cmd "spend-dac-revoke"}
-   "spend-dac-spend"      {:canonical "spend"    :domain-cmd "spend-dac-spend"}
-   "status"               {:canonical "get"      :domain-cmd "status"}
-   "storage-get"          {:canonical "get"      :domain-cmd "storage-get"}
-   "storage-list"         {:canonical "list"     :domain-cmd "storage-list"}
-   "storage-put"          {:canonical "put"      :domain-cmd "storage-put"}
-   "submit-vouchers"      {:canonical "spend"    :domain-cmd "submit-vouchers"}
-   "subscribe-subnets"    {:canonical "connect"  :domain-cmd "subscribe-subnets"}
-   "sync-account"         {:canonical "get"      :domain-cmd "sync-account"}
-   "vault-create"         {:canonical "lock"     :domain-cmd "vault-create"}
-   "transfer"             {:canonical "transfer" :domain-cmd "transfer"}
-   "unsubscribe-subnets"  {:canonical "connect"  :domain-cmd "unsubscribe-subnets"}
-   "vault-status"         {:canonical "get"      :domain-cmd "vault-status"}
-   "verify-subnet-anchor" {:canonical "query"    :domain-cmd "verify-subnet-anchor"}
-   "wait"                 {:canonical "wait"     :domain-cmd "wait"}})
+   to its canonical 1-of-13 verb (`F-U1`)."
+  (expand-desugar-table
+   {"accept" "connect" "account" "get" "ack" "inbox" "anchor-subnet" "put"
+    "artifact-get" "get" "artifact-list" "list" "artifact-put" "put" "artifact-revoke" "put"
+    "bip-consent" "put" "bip-object" "put" "bip-status" "get" "bip-submit" "put"
+    "bounties" "list" "bounty-create" "lock" "bounty-list" "list" "bounty-publish" "lock"
+    "bounty-settle" "spend" "broadcast" "send" "capability-list" "list" "capability-publish" "put"
+    "capability-resolve" "get" "close" "connect" "dac-attach" "ctl" "dac-revoke" "ctl"
+    "datalog-query" "query" "directory-lookup" "get" "directory-register" "put" "directory-verify" "query"
+    "discover" "query" "epoch-tick" "ctl" "escrows" "list" "export-ack" "inbox"
+    "export-offer" "connect" "export-poll" "inbox" "export-send" "send" "help" "ctl"
+    "identity" "get" "import" "inbox" "import-poll" "inbox" "inbox" "inbox"
+    "lock-intent" "lock" "offer" "connect" "p2p-answer" "connect" "p2p-channel-state" "connect"
+    "p2p-offer" "connect" "petname-list" "list" "petname-remove" "put" "petname-resolve" "get"
+    "petname-set" "put" "protocols" "query" "puzzle-eval" "query" "puzzle-hash" "query"
+    "query-chain-state" "query" "refund-intent" "spend" "register-home-set" "connect" "release-intent" "spend"
+    "rendezvous-accept" "connect" "rendezvous-offer" "connect" "rendezvous-policy" "connect" "repl" "send"
+    "retransmit-outbox" "send" "rpc" "send" "rpc-policy" "ctl" "rpc-respond" "send"
+    "send" "send" "settle-intent" "spend" "spend-dac-issue" "put" "spend-dac-list" "list"
+    "spend-dac-revoke" "ctl" "spend-dac-spend" "spend" "status" "get" "storage-get" "get"
+    "storage-list" "list" "storage-put" "put" "submit-vouchers" "spend" "subscribe-subnets" "connect"
+    "sync-account" "get" "vault-create" "lock" "transfer" "transfer" "unsubscribe-subnets" "connect"
+    "vault-status" "get" "verify-subnet-anchor" "query" "wait" "wait"}))
 
 (def runner-alias-desugar-table
   "Complete runner & shell alias desugaring table (`F-U1` & `BIP-006`)."
-  {"serve"             {:canonical "serve"   :domain-cmd "serve"}
-   "mcp"               {:canonical "serve"   :domain-cmd "mcp"}
-   "ctl"               {:canonical "ctl"     :domain-cmd "ctl"}
-   "wait-event"        {:canonical "wait"    :domain-cmd "wait"}
-   "export-p2p-offer"  {:canonical "connect" :domain-cmd "export-p2p-offer"}
-   "export-p2p-answer" {:canonical "connect" :domain-cmd "export-p2p-answer"}
-   "export-reveal"     {:canonical "connect" :domain-cmd "export-reveal"}
-   "import-envelope"   {:canonical "inbox"   :domain-cmd "import-envelope"}})
+  (expand-desugar-table
+   {"serve" "serve" "mcp" "serve" "ctl" "ctl" "wait-event" ["wait" "wait"]
+    "export-p2p-offer" "connect" "export-p2p-answer" "connect"
+    "export-reveal" "connect" "import-envelope" "inbox"}))
 
 (def memento-verb-desugar-table
-  "BIP-016 Rolodex & Memento domain verbs mapped to canonical 1-of-12 CLI verbs (Rule 6)."
-  {"rolodex-status"  {:canonical "get" :domain-cmd "rolodex-status"}
-   "rolodex-put"     {:canonical "put" :domain-cmd "rolodex-put"}
-   "rolodex-rotate"  {:canonical "ctl" :domain-cmd "rolodex-rotate"}
-   "rolodex-restore" {:canonical "put" :domain-cmd "rolodex-restore"}
-   "memento-head"    {:canonical "get" :domain-cmd "memento-head"}
-   "memento-put"     {:canonical "put" :domain-cmd "memento-put"}
-   "memento-walk"    {:canonical "get" :domain-cmd "memento-walk"}})
+  "BIP-016 Rolodex & Memento domain verbs mapped to canonical 1-of-13 CLI verbs (Rule 6)."
+  (expand-desugar-table
+   {"rolodex-status" "get" "rolodex-put" "put" "rolodex-rotate" "ctl"
+    "rolodex-restore" "put" "memento-head" "get" "memento-put" "put" "memento-walk" "get"}))
 
 (def chunked-artifact-verb-desugar-table
-  "BIP-017a chunked large-artifact domain verbs mapped to canonical 1-of-12 CLI verbs (Rule 6)."
-  {"artifact-put-chunked"     {:canonical "put" :domain-cmd "artifact-put-chunked"}
-   "artifact-get-chunked"     {:canonical "get" :domain-cmd "artifact-get-chunked"}
-   "artifact-manifest-verify" {:canonical "get" :domain-cmd "artifact-manifest-verify"}})
+  "BIP-017a chunked large-artifact domain verbs mapped to canonical 1-of-13 CLI verbs (Rule 6)."
+  (expand-desugar-table
+   {"artifact-put-chunked" "put" "artifact-get-chunked" "get" "artifact-manifest-verify" "get"}))
 
 (def web-release-verb-desugar-table
-  "BIP-017b atomic `web/app/release` domain verbs mapped to canonical 1-of-12 CLI verbs (Rule 6)."
-  {"web-release-publish"  {:canonical "put" :domain-cmd "web-release-publish"}
-   "web-release-rollback" {:canonical "put" :domain-cmd "web-release-rollback"}
-   "web-release-verify"   {:canonical "get" :domain-cmd "web-release-verify"}})
+  "BIP-017b atomic `web/app/release` domain verbs mapped to canonical 1-of-13 CLI verbs (Rule 6)."
+  (expand-desugar-table
+   {"web-release-publish" "put" "web-release-rollback" "put" "web-release-verify" "get"}))
 
 (def backup-identity-verb-desugar-table
   "BIP-022 Stage C encrypted state backup/restore and keystore migration verbs (Rule 6)."
-  {"backup-put"         {:canonical "put" :domain-cmd "backup-put"}
-   "backup-restore"     {:canonical "get" :domain-cmd "backup-restore"}
-   "backup-status"      {:canonical "get" :domain-cmd "backup-status"}
-   "export-state"       {:canonical "get" :domain-cmd "export-state"}
-   "import-state"       {:canonical "put" :domain-cmd "import-state"}
-   "identity-migrate"   {:canonical "ctl" :domain-cmd "identity-migrate"}
-   "rotate-principal"   {:canonical "ctl" :domain-cmd "rotate-principal"}
-   "provision-kem-keys" {:canonical "ctl" :domain-cmd "provision-kem-keys"}
-   "rotate-kem-keys"    {:canonical "ctl" :domain-cmd "rotate-kem-keys"}})
+  (expand-desugar-table
+   {"backup-put" "put" "backup-restore" "get" "backup-status" "get"
+    "export-state" "get" "import-state" "put" "identity-migrate" "ctl"
+    "rotate-principal" "ctl" "provision-kem-keys" "ctl" "rotate-kem-keys" "ctl"}))
 
 (def faucet-verb-desugar-table
   "BIP-038 onboarding DX faucet-claim verb desugaring table."
-  {"faucet-claim" {:canonical "ctl" :domain-cmd "faucet-claim"}})
+  (expand-desugar-table {"faucet-claim" "ctl"}))
 
 (def statusz-verb-desugar-table
   "Wire-first `ctl statusz` diagnostic RPC verb desugaring table."
-  {"statusz" {:canonical "get" :domain-cmd "statusz"}})
+  (expand-desugar-table {"statusz" "get"}))
 
 (def telemetry-archive-verb-desugar-table
   "BIP-050 Wave 2 archival telemetry reconstruction verb desugaring table."
-  {"telemetry-reconstruct" {:canonical "get" :domain-cmd "telemetry-reconstruct"}})
+  (expand-desugar-table {"telemetry-reconstruct" "get"}))
 
 (def vcs-verb-desugar-table
   "BIP-052 VCS (`vcs checkout`, `vcs export-git`) verb desugaring table."
-  {"vcs" {:canonical "get" :domain-cmd "vcs"}})
+  (expand-desugar-table {"vcs" "get"}))
 
 (def peer-rpc-verb-desugar-table
   "BIP-054 async peer-RPC response polling (`rpc-responses`) & BIP-056 (`plugin`) verb desugaring table."
-  {"rpc-responses" {:canonical "get" :domain-cmd "rpc-responses"}
-   "plugin" {:canonical "ctl" :domain-cmd "plugin"}})
+  (expand-desugar-table {"rpc-responses" "get" "plugin" "ctl"}))
+
+(def ^:private domain-subverb-desugar-table
+  "Merged lookup map of all non-legacy domain/Stage-C/runner verb desugaring entries."
+  (merge runner-alias-desugar-table
+         memento-verb-desugar-table
+         chunked-artifact-verb-desugar-table
+         web-release-verb-desugar-table
+         backup-identity-verb-desugar-table
+         faucet-verb-desugar-table
+         statusz-verb-desugar-table
+         telemetry-archive-verb-desugar-table
+         vcs-verb-desugar-table
+         peer-rpc-verb-desugar-table))
+
+(def ^:private all-desugar-tables
+  "Complete merged lookup table across legacy and domain/runner verb desugaring maps."
+  (merge domain-subverb-desugar-table legacy-verb-desugar-table peer-rpc-verb-desugar-table))
 
 (def all-recognized-cli-verbs-set
-  "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
-   BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, BIP-022 Stage C backup/identity verbs,
-   BIP-038 onboarding faucet-claim verbs, wire-first statusz diagnostic verbs, BIP-050 archival verbs,
-   BIP-052 VCS verbs, and BIP-054 peer-RPC response verbs."
+  "Union of all legacy verbs, 13 canonical verbs, shell/runner aliases, and domain verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
-      (into (keys legacy-verb-desugar-table))
-      (into (keys runner-alias-desugar-table))
-      (into (keys memento-verb-desugar-table))
-      (into (keys chunked-artifact-verb-desugar-table))
-      (into (keys web-release-verb-desugar-table))
-      (into (keys backup-identity-verb-desugar-table))
-      (into (keys faucet-verb-desugar-table))
-      (into (keys statusz-verb-desugar-table))
-      (into (keys telemetry-archive-verb-desugar-table))
-      (into (keys vcs-verb-desugar-table))
-      (into (keys peer-rpc-verb-desugar-table))))
+      (into (keys all-desugar-tables))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
   ["--state-dir" "--seed-genesis-policy" "--control-port" "--bootstrap" "--relay-url" "--relay-urls" "--quorum" "--subnet-id" "--subnet"
-   "--reset-network-state" "--keystore-passphrase-file" "--slot"
+   "--reset-network-state" "--keystore-passphrase-file" "--ephemeral-keystore" "--slot"
    "--subscribe-subnets" "--subnets" "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
-   "--cmd-file" "--events-out" "--session-id" "--session" "--min-seq" "--min-broadcast-seq"
+   "--cmd-file" "--events-out" "--types" "--session-id" "--session" "--min-seq" "--min-broadcast-seq"
    "--cursor" "--after-ts" "--min-balance" "--non-destructive"
    "--ingress-tcp-port" "--p2p-udp-port" "--p2p-ring-peers" "--stun-servers" "--trusted-dac-anchors" "--clear-trusted-dac-anchors" "--trusted-deploy-authorities" "--trusted-directory-pubkeys"
    "--turn-server" "--turn-username"
@@ -1285,7 +1225,7 @@
                  [["timeout_ms" :long "--timeout-ms" "--timeout"] ["min_seq" :long "--min-seq"]
                   ["min_broadcast_seq" :long "--min-broadcast-seq"] ["cursor" :long "--cursor"]
                   ["subnet_id" :str "--subnet-id" "--subnet"] ["session_id" :str "--session-id" "--session"]
-                  ["after_ts" :long "--after-ts"] ["block" :bool "--block" "--until-event"]
+                  ["after_ts" :long "--after-ts"] ["types" :str "--types"] ["block" :bool "--block" "--until-event"]
                   ["peek" :bool "--peek"] ["non_destructive" :bool "--non-destructive"]])
           until-ev (assoc "until_event" until-ev)))
 
@@ -1573,6 +1513,7 @@
                         [[#{"--nickname" "--name"} "--verify"] "directory-verify"]
                         [#{"--nickname" "--name"} "directory-lookup"]
                         [#{"--child-subnet" "--parent-subnet"} "verify-subnet-anchor"]
+                        ["--head-cid" "telemetry-reconstruct"]
                         [#{"--path" "--cid"} "artifact-get"]
                         [#{"--sync" "--balance" "--account"} "account"]
                         ["--identity" "identity"]
@@ -1749,64 +1690,16 @@
    containing both `\"cmd\"` (domain handler verb) and `\"canonical_cmd\"` (1-of-12 canonical verb)."
   [cmd-map]
   (let [m (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) (or cmd-map {})))
-        raw-verb (str/lower-case (str/trim (str (or (get m "cmd") (get m "verb") "status"))))
-        legacy-entry (get legacy-verb-desugar-table raw-verb)
-        runner-entry (get runner-alias-desugar-table raw-verb)
-        memento-entry (get memento-verb-desugar-table raw-verb)
-        chunked-entry (get chunked-artifact-verb-desugar-table raw-verb)
-        web-release-entry (get web-release-verb-desugar-table raw-verb)
-        backup-id-entry (get backup-identity-verb-desugar-table raw-verb)
-        faucet-entry (get faucet-verb-desugar-table raw-verb)
-        statusz-entry (get statusz-verb-desugar-table raw-verb)
-        peer-rpc-entry (get peer-rpc-verb-desugar-table raw-verb)]
+        raw-verb (str/lower-case (str/trim (str (or (get m "cmd") (get m "verb") "get"))))
+        table-entry (get all-desugar-tables raw-verb)]
     (cond
       (some? (get m "canonical_cmd"))
       m
 
-      peer-rpc-entry
+      table-entry
       (assoc m
-             "cmd" (:domain-cmd peer-rpc-entry)
-             "canonical_cmd" (:canonical peer-rpc-entry))
-
-      legacy-entry
-      (assoc m
-             "cmd" (:domain-cmd legacy-entry)
-             "canonical_cmd" (:canonical legacy-entry))
-
-      runner-entry
-      (assoc m
-             "cmd" (:domain-cmd runner-entry)
-             "canonical_cmd" (:canonical runner-entry))
-
-      backup-id-entry
-      (assoc m
-             "cmd" (:domain-cmd backup-id-entry)
-             "canonical_cmd" (:canonical backup-id-entry))
-
-      faucet-entry
-      (assoc m
-             "cmd" (:domain-cmd faucet-entry)
-             "canonical_cmd" (:canonical faucet-entry))
-
-      statusz-entry
-      (assoc m
-             "cmd" (:domain-cmd statusz-entry)
-             "canonical_cmd" (:canonical statusz-entry))
-
-      memento-entry
-      (assoc m
-             "cmd" (:domain-cmd memento-entry)
-             "canonical_cmd" (:canonical memento-entry))
-
-      chunked-entry
-      (assoc m
-             "cmd" (:domain-cmd chunked-entry)
-             "canonical_cmd" (:canonical chunked-entry))
-
-      web-release-entry
-      (assoc m
-             "cmd" (:domain-cmd web-release-entry)
-             "canonical_cmd" (:canonical web-release-entry))
+             "cmd" (:domain-cmd table-entry)
+             "canonical_cmd" (:canonical table-entry))
 
       (contains? canonical-cli-verbs-set raw-verb)
       (let [inferred-domain
@@ -1972,10 +1865,10 @@
     "key_flags" ["--state-dir" "--to" "--amount" "--burn" "--spend-dac"]
     "example" "bitecho-light-node transfer --state-dir /tmp/ln --to <peer-pubkey> --amount 50"}
    "wait"
-   {"summary" "Wait for or drain actionable node events filtered by cursor, timestamp, subnet, or event type."
-    "usage" "bitecho-light-node ctl --state-dir <dir> wait --block [--after-ts <ms>] [--until-event <type>] [--min-broadcast-seq <n>] [--cursor <id>]"
-    "key_flags" ["--block" "--until-event" "--after-ts" "--min-broadcast-seq" "--min-seq" "--cursor" "--subnet-id" "--timeout-ms"]
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln wait --block --after-ts 1700000000000 --until-event broadcast-received"}
+   {"summary" "Wait for or drain actionable node events via daemon /ctl or read-only JSONL file tailing (--events-out)."
+    "usage" "bitecho-light-node wait --events-out <file> [--timeout-ms <ms>] [--types <csv>] | bitecho-light-node ctl --state-dir <dir> wait --block [--until-event <type>]"
+    "key_flags" ["--events-out" "--types" "--block" "--until-event" "--after-ts" "--min-broadcast-seq" "--min-seq" "--cursor" "--subnet-id" "--timeout-ms"]
+    "example" "bitecho-light-node wait --events-out /tmp/ln/events.jsonl --timeout-ms 30000 --types broadcast-received"}
    "faucet-claim"
    {"summary" "Claim an onboarding Spend-DAC from the devnet faucet using a single-use invite code."
     "usage" "bitecho-light-node faucet-claim --state-dir <dir> --invite-code <code> [--faucet-url <url>] [--subnet-id <s>]"
@@ -2081,15 +1974,8 @@
 (defn- domain-subverb-entry
   "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."
   [v]
-  (or (get runner-alias-desugar-table v)
-      (get memento-verb-desugar-table v)
-      (get chunked-artifact-verb-desugar-table v)
-      (get web-release-verb-desugar-table v)
-      (get backup-identity-verb-desugar-table v)
-      (get faucet-verb-desugar-table v)
-      (get statusz-verb-desugar-table v)
-      (get telemetry-archive-verb-desugar-table v)
-      (get vcs-verb-desugar-table v)))
+  (when-not (contains? peer-rpc-verb-desugar-table v)
+    (get domain-subverb-desugar-table v)))
 
 (def public-help-command-flags
   "Wave 32B (`31B L1`): Canonical public `--help` flag list excluding unwired (`:wired? false`)
@@ -2101,6 +1987,43 @@
                     (or (not (contains? all-reg-set f))
                         (contains? active-set f))))
              known-command-flags)))
+
+(defn validate-top-level-cli-verb
+  "Pure Sans-IO top-level CLI `argv[0]` verb validator (Gate G-B2a, Rules 2, 5, 6).
+   Accepts ONLY canonical top-level verbs (`canonical-top-level-cli-verbs-set`).
+   All retired legacy/alias top-level verbs fail closed with a structured error naming
+   their canonical replacement and `ctl <subverb>` alternative."
+  [verb]
+  (let [v (str/lower-case (str/trim (str (or verb ""))))
+        canon-list (vec (sort canonical-top-level-cli-verbs-set))]
+    (if (contains? canonical-top-level-cli-verbs-set v)
+      {:ok? true :verb v}
+      (let [entry (or (get all-desugar-tables v)
+                      (when (= v "daemon") {:canonical "serve" :domain-cmd "serve"}))]
+        (if entry
+          (let [repl (:canonical entry)
+                ctl-alt (if (= v "daemon") "ctl ensure" (str "ctl " v))]
+            {:ok? false
+             :error :deprecated-top-level-verb
+             :verb v
+             :canonical-replacement repl
+             :ctl-alternative ctl-alt
+             :canonical-verbs canon-list
+             :hint (str "Top-level CLI verb '" v "' has been retired. Use canonical '" repl
+                        "' (or '" ctl-alt "' against a running 'serve' daemon).")
+             :diagnose {:effect :diagnose
+                        :reason :deprecated-top-level-verb
+                        :verb v
+                        :canonical-replacement repl}})
+          {:ok? false
+           :error :unknown-top-level-verb
+           :verb v
+           :canonical-verbs canon-list
+           :hint (str "Unknown top-level CLI verb '" v "'. Valid top-level verbs: "
+                      (str/join ", " canon-list) ".")
+           :diagnose {:effect :diagnose
+                      :reason :unknown-top-level-verb
+                      :verb v}})))))
 
 (defn public-help-payload
   "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical
@@ -2114,7 +2037,7 @@
     "usage" "bitecho-light-node <verb> [flags]  (run 'help <verb>' for per-verb usage, flags, and examples)"
     "verbs" canonical-cli-verbs
     "onboarding_verbs" ["faucet-claim"]
-    "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
+    "modes" ["one-shot" "serve" "ctl" "wait" "mcp"]
     "flags" public-help-command-flags})
   ([verb]
    (if (or (nil? verb) (str/blank? (str verb)) (= "help" (str/lower-case (str/trim (str verb)))))
@@ -2191,7 +2114,7 @@
   (cond
     (map? input)
     (let [verb (str (or (get input "cmd") (:cmd input) (get input "verb") (:verb input)))
-          verb (if (str/blank? verb) "status" (str/lower-case (str/trim verb)))]
+          verb (if (str/blank? verb) "get" (str/lower-case (str/trim verb)))]
       (if (all-recognized-cli-verbs-set verb)
         (let [str-map (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) input))
               help? (or (help-requested? input) (help-requested? str-map))
@@ -2219,18 +2142,18 @@
                    (vec (map str input)))]
       (if (empty? tokens)
         {:ok? true
-         :verb "status"
-         :cmd "status"
+         :verb "get"
+         :cmd "get"
          :args []
          :opts {}
          :cmd-map {"cmd" "status" "canonical_cmd" "get"}
-         :deprecated? true
-         :diagnostics (:diagnostics (legacy-verb-diagnostics "status"))}
+         :deprecated? false
+         :diagnostics []}
         (let [first-tok (str/lower-case (first tokens))
               verb (if (str/starts-with? first-tok "--")
-                     ;; Check if verb follows flags, or default to status
+                     ;; Check if verb follows flags, or default to canonical "get"
                      (let [non-flag (first (remove #(str/starts-with? % "--") tokens))]
-                       (if non-flag (str/lower-case non-flag) "status"))
+                       (if non-flag (str/lower-case non-flag) "get"))
                      first-tok)]
           (if (all-recognized-cli-verbs-set verb)
             (let [subargs (if (= first-tok verb) (vec (rest tokens)) tokens)
@@ -2330,6 +2253,27 @@
             [lines new-off] (extract-lines active-str safe-off)]
         {:cursor' {:offset new-off :ino active-ino}
          :lines lines}))))
+
+(defn read-lines-with-ino-adapter!
+  "Shared cross-platform inode-aware JSONL tail reader across atomic `<path> -> <path>.1` rotations.
+   Shells inject `{:stat-meta fn :read-lines! fn}` where `:stat-meta` returns `{:ino id :size n}` or nil."
+  [path cursor {:keys [stat-meta read-lines!]}]
+  (let [p (str path)
+        last-off (max 0 (long (or (:offset cursor) 0)))
+        last-ino (:ino cursor)]
+    (if-let [cur (stat-meta p)]
+      (let [cur-ino (:ino cur)
+            rot-path (str p ".1")]
+        (if (and (some? last-ino) (some? cur-ino) (not= last-ino cur-ino))
+          (let [rot (stat-meta rot-path)
+                tail (if (and rot (= (:ino rot) last-ino) (> (long (:size rot)) last-off))
+                       (:lines (read-lines! rot-path last-off))
+                       [])
+                {:keys [lines next-offset]} (read-lines! p 0)]
+            {:lines (into (vec tail) lines) :cursor {:offset next-offset :ino cur-ino}})
+          (let [{:keys [lines next-offset]} (read-lines! p last-off)]
+            {:lines lines :cursor {:offset next-offset :ino cur-ino}})))
+      {:lines [] :cursor cursor})))
 
 ;; =============================================================================
 ;; BIP-027 Wave B (S6.2): Pure ctl timeout & wait-open ground-truth helpers
