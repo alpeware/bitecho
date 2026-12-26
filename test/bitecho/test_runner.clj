@@ -285,6 +285,7 @@
             [bitecho.wave45-gate2-findings-ab-and-scenarios-test]
             [bitecho.wave45-gate2-live-subprocess-test]
             [bitecho.wave46-gate3-pin-enforce-wiring-test]
+            [bitecho.wave46b-relay-poll-backoff-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

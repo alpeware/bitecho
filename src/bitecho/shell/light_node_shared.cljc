@@ -6501,7 +6501,7 @@
                      (seq sub-coll) (assoc :subnets sub-coll)))
              headers (cond-> (:headers spec)
                        sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
-         ((:send-poll! io) spec headers (+ (or (:timeout-ms opts) 0) 5000) on-res)))
+         ((:send-poll! io) spec headers (+ (or (:timeout-ms opts) (:wait-ms opts) 0) 5000) on-res)))
      on-done)))
 
 (defn ack-relay-envelopes!

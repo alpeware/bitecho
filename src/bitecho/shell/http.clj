@@ -1296,7 +1296,10 @@
 
 (defn- send-http-err!
   [exchange status err & kvs]
-  (send-http-json! exchange status (apply hash-map "ok" false "error" err kvs)))
+  (let [m (apply hash-map "ok" false "error" err kvs)]
+    (if (= 429 status)
+      (send-http-json! exchange 429 {"Retry-After" "1"} m)
+      (send-http-json! exchange status m))))
 
 (defn- send-http-ok!
   [exchange method content-type body]
@@ -1392,7 +1395,7 @@
                          pol (server-shared/resolve-server-shadow-pin-policy (assoc config :relay-state @relay-atom) live-st)
                          rec! #(record-http-env2-metric! relay-atom % pol)
                          auth-src (relay/extract-authenticated-relay-send-source
-                                   env (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")
+                                   env (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")
                                    {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
                      (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
                        (boolean (:downgrade-rejected? (rec! v1-ev))))))]
@@ -1400,7 +1403,7 @@
                (send-http-err! exchange 403 "env2-downgrade-rejected")
                (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                      rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
-                                 (assoc :trusted-socket-addr (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")))
+                                 (assoc :trusted-socket-addr (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")))
                      rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
                               env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts config async-rpc?))]
                  (if (:handled? rpc-out)
@@ -1561,7 +1564,7 @@
                       :def-atom (or (:defense-atom config) (:defense-atom subnet-runtime))
                       :config config
                       :inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
-                      :socket-ip (:request/socket-remote-ip req)
+                      :socket-ip (or (:request/remote-ip req) (:request/socket-remote-ip req))
                       :now-ms (System/currentTimeMillis)})]
         (if-not (:ok? auth-ev)
           (send-http-json! exchange (int (or (:status auth-ev) 403))

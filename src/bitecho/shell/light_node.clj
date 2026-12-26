@@ -1426,20 +1426,28 @@
 ;; HTTP Gateway Relay Client Helpers (/relay/v1/*)
 ;; -----------------------------------------------------------------------------
 
+(defn- run-cache-effects-for-file!
+  [sf effs sa]
+  (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
+
 (defn- send-relay-http-json!
   [client ^HttpRequest req]
   (try
     (let [resp (.send ^HttpClient client req (HttpResponse$BodyHandlers/ofString))
           st (.statusCode resp)
+          ra-hdr (let [o (.firstValue (.headers resp) "retry-after")]
+                   (when (.isPresent o) (.get o)))
           parsed (try
                    (let [p (json/read-str (.body resp))]
                      (if (map? p)
                        (cond-> p
                          (not (contains? p "status")) (assoc "status" st)
+                         (and ra-hdr (not (contains? p "retry_after"))) (assoc "retry_after" ra-hdr)
                          (and (not (<= 200 st 299)) (not (contains? p "ok"))) (assoc "ok" false))
                        {"ok" (<= 200 st 299) "status" st "body" p}))
                    (catch Exception _
-                     {"ok" false "error" "invalid-json-response" "status" st}))]
+                     (cond-> {"ok" false "error" "invalid-json-response" "status" st}
+                       ra-hdr (assoc "retry_after" ra-hdr))))]
       {:res parsed :status st})
     (catch Exception e
       {:res {"ok" false "error" (.getMessage e)} :status nil})))
@@ -1492,33 +1500,35 @@
                                                                :timeout-ms timeout-ms})))))}
         clojure.core/identity)))))
 
+(defn- jvm-relay-opts-and-cbs
+  [opts extra-cbs]
+  (let [sa (:state-atom opts)
+        poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when sa (synced-epoch-from-state sa)))]
+    [(cond-> (or opts {}) poll-ep (assoc :poll-epoch poll-ep))
+     (merge {:bytes-pred bytes?
+             :bytes->hex basalt/bytes->hex
+             :now-ms #(System/currentTimeMillis)
+             :gen-nonce #(basalt/bytes->hex (crypto/random-bytes 16))
+             :run-with-v1-fallback! (fn [attempt! on-done]
+                                      (on-done (run-jvm-relay-with-v1-fallback! sa #(attempt! % clojure.core/identity))))}
+            extra-cbs)]))
+
 (def poll-relay-envelopes!
   "Polls the HTTP relay via `ln-shared/poll-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
   (fn
     ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil))
     ([relay-url pubkey privkey opts]
      (let [client (or (:http-client opts) (default-http-client))
-           wait-ms (or (:timeout-ms opts) (:wait-ms opts))
-           sa (:state-atom opts)
-           poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when sa (synced-epoch-from-state sa)))]
-       (ln-shared/poll-relay-envelopes!
-        relay-url pubkey privkey
-        (cond-> (or opts {}) poll-ep (assoc :poll-epoch poll-ep))
-        {:bytes-pred bytes?
-         :bytes->hex basalt/bytes->hex
-         :now-ms #(System/currentTimeMillis)
-         :gen-nonce #(basalt/bytes->hex (crypto/random-bytes 16))
-         :run-with-v1-fallback! (fn [attempt! on-done]
-                                  (on-done (run-jvm-relay-with-v1-fallback! sa #(attempt! % clojure.core/identity))))
-         :send-poll! (fn [spec headers timeout-ms on-res]
-                       (let [url (cond-> (:url spec)
-                                   (some? (:since-ms opts))
-                                   (str "&since_ms=" (java.net.URLEncoder/encode (str (:since-ms opts)) StandardCharsets/UTF_8)))
-                             hdrs (cond-> headers
-                                    (and (some? wait-ms) (nil? (:timeout-ms opts))) (assoc "X-Bitecho-Wait-Ms" (str wait-ms)))
-                             req (build-jvm-http-request {:method (:method spec) :url url :headers hdrs :timeout-ms timeout-ms})]
-                         (on-res (assoc (send-relay-http-json! client req) :ep-used (:ep-used spec)))))}
-        clojure.core/identity)))))
+           [eff-opts cbs]
+           (jvm-relay-opts-and-cbs
+            opts
+            {:send-poll! (fn [spec headers timeout-ms on-res]
+                           (let [url (cond-> (:url spec)
+                                       (some? (:since-ms opts))
+                                       (str "&since_ms=" (java.net.URLEncoder/encode (str (:since-ms opts)) StandardCharsets/UTF_8)))
+                                 req (build-jvm-http-request {:method (:method spec) :url url :headers headers :timeout-ms timeout-ms})]
+                             (on-res (assoc (send-relay-http-json! client req) :ep-used (:ep-used spec)))))})]
+       (ln-shared/poll-relay-envelopes! relay-url pubkey privkey eff-opts cbs clojure.core/identity)))))
 
 (def ack-relay-envelopes!
   "Acknowledges envelopes up to `up-to-seq` via `ln-shared/ack-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
@@ -1526,22 +1536,14 @@
     ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil))
     ([relay-url pubkey privkey up-to-seq opts]
      (let [client (or (:http-client opts) (default-http-client))
-           sa (:state-atom opts)
-           poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when sa (synced-epoch-from-state sa)))]
-       (ln-shared/ack-relay-envelopes!
-        relay-url pubkey privkey up-to-seq
-        (cond-> (or opts {}) poll-ep (assoc :poll-epoch poll-ep))
-        {:bytes-pred bytes?
-         :bytes->hex basalt/bytes->hex
-         :now-ms #(System/currentTimeMillis)
-         :gen-nonce #(basalt/bytes->hex (crypto/random-bytes 16))
-         :run-with-v1-fallback! (fn [attempt! on-done]
-                                  (on-done (run-jvm-relay-with-v1-fallback! sa #(attempt! % clojure.core/identity))))
-         :send-ack! (fn [spec timeout-ms on-res]
-                      (let [req (build-jvm-http-request {:method (:method spec) :url (:url spec) :headers (:headers spec)
-                                                         :body-str (json/write-str (:body-map spec)) :timeout-ms timeout-ms})]
-                        (on-res (assoc (send-relay-http-json! client req) :ep-used (:ep-used spec)))))}
-        clojure.core/identity)))))
+           [eff-opts cbs]
+           (jvm-relay-opts-and-cbs
+            opts
+            {:send-ack! (fn [spec timeout-ms on-res]
+                          (let [req (build-jvm-http-request {:method (:method spec) :url (:url spec) :headers (:headers spec)
+                                                             :body-str (json/write-str (:body-map spec)) :timeout-ms timeout-ms})]
+                            (on-res (assoc (send-relay-http-json! client req) :ep-used (:ep-used spec)))))})]
+       (ln-shared/ack-relay-envelopes! relay-url pubkey privkey up-to-seq eff-opts cbs clojure.core/identity)))))
 
 (def fetch-relay-chain-state!
   "Fetches chain-state and bootstrap info from `relay-url` via `ln-shared/fetch-relay-chain-state!`."
@@ -1875,7 +1877,7 @@
                           (let [lock-obj (or (:cmd-lock c) (:state-atom c))]
                             (locking lock-obj (f))))
       :node-transport-ip ln-shared/node-transport-ip
-      :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+      :execute-cache-effects! run-cache-effects-for-file!
       :save-state-async! save-light-state-async!
       :dial-p2p-peer! dial-p2p-peer!
       :send-routed-envelopes! send-routed-envelopes!
@@ -2106,20 +2108,23 @@
                           (doto (Thread.
                                  ^Runnable
                                  (fn []
-                                   (loop [since-mseq 0 since-bseq 0]
+                                   (loop [since-mseq 0 since-bseq 0 consec-errs 0]
                                      (when (and (not @on-close-fired?) p2p-peers-atom
                                                 (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
                                        (let [poll-res (try (poll-relay-envelopes!
                                                             relay-base-url local-pub privkey-bytes
-                                                            (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 2000 :state-atom state-atom}
+                                                            (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 2000 :state-atom state-atom}
                                                               (synced-epoch-from-state state-atom) (assoc :poll-epoch (synced-epoch-from-state state-atom))))
                                                            (catch Throwable _ nil))
                                              b (ln-shared/ingest-p2p-https-poll-batch!
                                                 state-atom poll-res relay-base-url privkey-bytes emit-event!
                                                 send-routed-envelopes! p2p-peers-atom ingress-peers-atom
-                                                since-mseq since-bseq basalt/hex->bytes nil (:env2-ctx dial-info))]
-                                         (try (Thread/sleep 250) (catch InterruptedException _ (reset! on-close-fired? true)))
-                                         (recur (:since-mseq b) (:since-bseq b)))))))
+                                                since-mseq since-bseq basalt/hex->bytes nil (:env2-ctx dial-info))
+                                             {:keys [delay-ms consecutive-errors]}
+                                             (relay/compute-relay-poll-delay-ms
+                                              {:poll-res poll-res :consecutive-errors consec-errs :base-delay-ms 250 :max-delay-ms 30000})]
+                                         (try (Thread/sleep (long delay-ms)) (catch InterruptedException _ (reset! on-close-fired? true)))
+                                         (recur (:since-mseq b) (:since-bseq b) consecutive-errors))))))
                             (.setDaemon true)
                             (.setName (str "bitecho-https-p2p-" (subs (str sid) 0 (min 8 (count (str sid))))))
                             (.start))
@@ -2265,7 +2270,7 @@
                 :admit-bounded-peer! admit-bounded-peer-entry!
                 :verify-p2p-link-bind verify-p2p-link-bind
                 :node-transport-ip ln-shared/node-transport-ip
-                :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+                :execute-cache-effects! run-cache-effects-for-file!
                 :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-jvm! eff id sa sf eo rurl))
                 :save-state-async! save-light-state-async!
                 :dial-p2p-peer! dial-p2p-peer!
@@ -2871,7 +2876,7 @@
                      (on-done (post-artifact-to-relay! rurl verb intent {:state-atom (:state-atom (get-ctx-fn))})))
    :post-artifact-fire-and-forget! (fn [rurl verb resp]
                                      (post-artifact-to-relay! rurl verb resp {:state-atom (:state-atom (get-ctx-fn))}))
-   :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
+   :execute-cache-effects! run-cache-effects-for-file!
    :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
    :execute-planned-effects! (fn [sa verb m res rurl on-done]
                                (on-done (execute-planned-effects! sa verb m res rurl)))})
@@ -3730,12 +3735,13 @@
                      "bitecho-light-node-relay-poll"
                      (fn []
                        (loop [since-mseq (long (or (:relay-since-seq @state-atom) 0))
-                              since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))]
+                              since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))
+                              consec-errs 0]
                          (when @daemon-running?
                            (let [subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))
                                  poll-ep (synced-epoch-from-state state-atom)
                                  poll-res (try (poll-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
-                                                                      (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 5000 :state-atom state-atom}
+                                                                      (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 5000 :state-atom state-atom}
                                                                         poll-ep (assoc :poll-epoch poll-ep)
                                                                         subnets (assoc :subnets subnets)))
                                                (catch Exception _ nil))
@@ -3745,20 +3751,27 @@
                                   p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url
                                   {:hex->bytes basalt/hex->bytes
                                    :opts opts
-                                   :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+                                   :execute-cache-effects! run-cache-effects-for-file!
                                    :fetch-keybox-bundle! fetch-keybox-bundle-jvm!
                                    :save-state-async! save-light-state-async!
                                    :event-out event-out
                                    :dial-p2p-peer! dial-p2p-peer!
                                    :send-routed-envelopes! send-routed-envelopes!
-                                   :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env {:timeout-ms 5000}))})]
+                                   :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env {:timeout-ms 5000}))})
+                                 {:keys [delay-ms consecutive-errors]}
+                                 (relay/compute-relay-poll-delay-ms
+                                  {:poll-res poll-res
+                                   :consecutive-errors consec-errs
+                                   :base-delay-ms (if had-items? 250 1000)
+                                   :max-delay-ms 30000})]
                              (when had-items?
                                (try (ack-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
                                                           new-mseq
                                                           (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
                                                             (synced-epoch-from-state state-atom) (assoc :poll-epoch (synced-epoch-from-state state-atom))))
                                     (catch Exception _ nil)))
-                             (recur new-mseq new-bseq)))))))
+                             (try (Thread/sleep (long delay-ms)) (catch InterruptedException _ nil))
+                             (recur new-mseq new-bseq consecutive-errors)))))))
                 ctrl-svc (try (start-control-server! state-dir ctx conn-opts)
                               (catch Exception e
                                 (binding [*out* *err*] (println (str "ERROR: Could not start control server: " (.getMessage e))))
@@ -3834,7 +3847,7 @@
      {:poll-relay! (fn [u pk sk popts on-res]
                      (on-res (try (poll-relay-envelopes! u pk sk popts) (catch Exception _ nil))))
       :hex->bytes basalt/hex->bytes
-      :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+      :execute-cache-effects! run-cache-effects-for-file!
       :fetch-keybox-bundle! fetch-keybox-bundle-jvm!
       :dial-p2p-peer! dial-p2p-peer!
       :save-state-async! save-light-state-async!

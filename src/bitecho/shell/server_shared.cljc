@@ -2334,3 +2334,22 @@
             u (:unwrapped u-res)]
         (when (and (map? u) (= 2 (:envelope-version u)))
           {:ok? true :wire-version 2 :verified-sender (or (:sender u) (:agent-pubkey u) (:from u))})))))
+
+(defn resolve-passthrough-client-ip
+  "Pure Wave 46b helper: resolves the real external client IP behind an in-process loopback TLS
+   passthrough proxy using the kernel ephemeral port map (`{local-port -> client-ip}`).
+   - Only consults `forwarded-ips` when `socket-ip` is loopback (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`).
+   - Strips IPv4-mapped `::ffff:` prefix; never trusts spoofable HTTP headers."
+  [socket-ip socket-port forwarded-ips]
+  (let [norm (fn [s]
+               (when (string? s)
+                 (let [t (str/trim s)]
+                   (when-not (str/blank? t)
+                     (if (str/starts-with? (str/lower-case t) "::ffff:")
+                       (subs t 7)
+                       t)))))
+        sock (norm socket-ip)
+        loopback? (contains? #{"127.0.0.1" "::1"} sock)
+        fwd (when (and loopback? (some? socket-port) (map? forwarded-ips))
+              (norm (get forwarded-ips socket-port)))]
+    (or fwd sock "unknown")))

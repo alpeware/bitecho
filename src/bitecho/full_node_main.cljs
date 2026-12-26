@@ -1716,23 +1716,33 @@
                        (.once res "drain" write-next!)))))))))))))
 
 (defn- send-json!
-  [res status obj]
-  (when (>= (long status) 500)
-    (swap! runtime-metrics-atom update :http-5xx-count inc0))
-  (let [body (js/JSON.stringify (clj->js obj))
-        buf (.from js/Buffer body "utf8")]
-    (.writeHead res status #js {"Content-Type" "application/json; charset=utf-8"
-                                "Content-Length" (.-length buf)
-                                "Access-Control-Allow-Origin" "*"
-                                "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"})
-    (.end res buf)))
+  ([res status obj] (send-json! res status obj nil))
+  ([res status obj extra-hdrs]
+   (when (>= (long status) 500)
+     (swap! runtime-metrics-atom update :http-5xx-count inc0))
+   (let [body (js/JSON.stringify (clj->js obj))
+         buf (.from js/Buffer body "utf8")
+         hdrs (clj->js (merge {"Content-Type" "application/json; charset=utf-8"
+                               "Content-Length" (.-length buf)
+                               "Access-Control-Allow-Origin" "*"
+                               "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"}
+                              extra-hdrs))]
+     (.writeHead res status hdrs)
+     (.end res buf))))
 
 (defn- send-err!
   [res status err & kvs]
   (let [base {:ok false :error err}]
     (send-json! res status (if (seq kvs) (apply assoc base kvs) base))))
 (defn- send-405! [res] (send-err! res 405 "method-not-allowed"))
-(defn- send-429-action! [res def-action] (send-err! res 429 "rate-limited" :action (name def-action)))
+(defn- defense-blocked? [d] (contains? #{:ban :drop} (if (map? d) (:action d) d)))
+(defn- send-429-action!
+  [res def-dec]
+  (let [act (if (map? def-dec) (:action def-dec) def-dec)
+        {:keys [retry-after-ms retry-after-sec]} (relay/compute-defense-retry-after def-dec (.now js/Date))]
+    (send-json! res 429 {:ok false :error "rate-limited" :action (name (or act :drop))
+                         :retry_after_ms retry-after-ms :retry_after_sec retry-after-sec}
+                {"Retry-After" (str retry-after-sec)})))
 (defn- send-404-blob! [res cid] (send-err! res 404 "blob-not-found" :cid cid))
 (defn- end-res! [res method buf] (if (= method "HEAD") (.end res) (.end res buf)))
 
@@ -2321,6 +2331,16 @@
           (send-text! res 404 "Not Found\n" method))))
     (send-text! res 404 "Not Found\n" method)))
 
+(defn- resolve-http-remote-ip
+  "Resolves real client IP behind internal loopback TLS passthrough (`:https-forwarded-ips`),
+   falling back to `req.socket.remoteAddress` (never trusting spoofable `X-Forwarded-For`)."
+  [req]
+  (let [sock (some-> req .-socket)]
+    (server-shared/resolve-passthrough-client-ip
+     (some-> sock .-remoteAddress)
+     (some-> sock .-remotePort)
+     (get-in @runtime-metrics-atom [:subsystems :https-forwarded-ips]))))
+
 (defn- eval-http-defense!
   "Evaluates HTTP ingress defense against `:defense-state` in `runtime-metrics-atom`
    and logs any returned Rule 5 `:diagnose` effects outside the state transition.
@@ -2342,12 +2362,12 @@
                                                             :route route
                                                             :now-ms now-ms}
                                                      src-pk (assoc :source-pubkey src-pk)))]
-                (vreset! res-box [(:action def-dec) (vec (or def-effs []))])
+                (vreset! res-box [def-dec (vec (or def-effs []))])
                 def-st)))
-     (let [[act effs] @res-box]
+     (let [[dec effs] @res-box]
        (doseq [eff effs]
          (log-diagnostic! eff))
-       act))))
+       dec))))
 
 (defn- check-artifact-http-pressure!
   ([rt method replicated? now-ms]
@@ -2602,10 +2622,10 @@
       (str/starts-with? clean-path "/artifact/v1/blob/")
       (if-not (read-method? method)
         (send-405! res)
-        (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-              def-action (eval-http-defense! remote-ip "/artifact/v1/blob" now-ms)]
-          (if (contains? #{:ban :drop} def-action)
-            (send-429-action! res def-action)
+        (let [remote-ip (resolve-http-remote-ip req)
+              def-dec (eval-http-defense! remote-ip "/artifact/v1/blob" now-ms)]
+          (if (defense-blocked? def-dec)
+            (send-429-action! res def-dec)
             (let [qparams (core-infra/parse-query-params query-str)
                   cid (subs clean-path (count "/artifact/v1/blob/"))
                   ncid (core-infra/normalize-cid cid)
@@ -2967,7 +2987,7 @@
       req res (long (or (:max-payload-bytes @relay-atom) 262144))
       (fn [body-buf]
         (let [rep-auth (verify-node-relay-rep-auth req rt "/relay/v1/send" body-buf)
-              remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+              remote-ip (resolve-http-remote-ip req)
               ct (str (or (get-header req "content-type") ""))
               parsed-json (when (or (str/includes? (str/lower-case ct) "application/json")
                                     (and body-buf (pos? (.-length body-buf)) (= 0x7B (aget body-buf 0))))
@@ -2981,17 +3001,17 @@
                           env remote-ip
                           {:verify-v2-fn (server-shared/make-relay-send-v2-verifier
                                           rt-cfg #(record-node-env2-metric! % rt) log-diagnostic!)}))
-              def-action (if (:replicated? rep-auth)
-                           :allow
-                           (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
+              def-dec (if (:replicated? rep-auth)
+                        {:action :allow}
+                        (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
           (cond
             (not (:ok? rep-auth))
             (do (inc-diag! relay-atom :unauthorized-replication)
                 (send-err! res 403 "unauthorized-replication"))
 
-            (contains? #{:ban :drop} def-action)
+            (defense-blocked? def-dec)
             (do (inc-diag! relay-atom :rate-limited)
-                (send-429-action! res def-action))
+                (send-429-action! res def-dec))
 
             :else
             (let [v1-res (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
@@ -3044,7 +3064,7 @@
     (do
       (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :poll-inc})
       (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
-      (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+      (let [remote-ip (resolve-http-remote-ip req)
             process-poll!
             (fn [body-buf]
               (let [{:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature
@@ -3061,9 +3081,9 @@
                               (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
                               (seq subnets) (assoc :subnets subnets))
                     auth-src (relay/extract-authenticated-relay-poll-source @relay-atom poll-ev remote-ip)
-                    def-action (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
-                (if (contains? #{:ban :drop} def-action)
-                  (send-429-action! res def-action)
+                    def-dec (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
+                (if (defense-blocked? def-dec)
+                  (send-429-action! res def-dec)
                   (let [r (reduce-relay-atom! relay-atom poll-ev)]
                     (if-not (:ok? r)
                       (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
@@ -3146,7 +3166,7 @@
                             :def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
                             :config (:config rt)
                             :inst (when-let [sa (:subnet-atom rt)] @sa)
-                            :socket-ip (some-> req .-socket .-remoteAddress)
+                            :socket-ip (resolve-http-remote-ip req)
                             :now-ms (.now js/Date)})]
               (if-not (:ok? auth-ev)
                 (send-json! res (int (or (:status auth-ev) 403))
@@ -3199,11 +3219,11 @@
         now-ms (.now js/Date)]
     (cond
       (= method "POST")
-      (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-            def-action (eval-http-defense! remote-ip "/directory/v1" now-ms)]
+      (let [remote-ip (resolve-http-remote-ip req)
+            def-dec (eval-http-defense! remote-ip "/directory/v1" now-ms)]
         (cond
-          (contains? #{:ban :drop} def-action)
-          (send-429-action! res def-action)
+          (defense-blocked? def-dec)
+          (send-429-action! res def-dec)
 
           (not (and dir-path (hub-identity/valid-directory-path? dir-path)))
           (send-err! res 400 "invalid-directory-path" :path dir-path)
@@ -3676,9 +3696,7 @@
 
 (defn- check-node-status-rate-limit!
   [req http-shell-atom now-ms]
-  (let [client-ip (or (some-> (get-header req "x-forwarded-for") (str/split #",") first str/trim)
-                      (some-> (.-socket req) .-remoteAddress)
-                      "unknown")
+  (let [client-ip (resolve-http-remote-ip req)
         rl-res (state-root/swap-transition!
                 runtime-metrics-atom
                 (fn [rm]
@@ -3746,10 +3764,10 @@
       (= clean-path "/config/v1/stage")
       (if (not= method "POST")
         (send-405! res)
-        (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-              def-action (eval-http-defense! remote-ip "/config/v1/stage" now-ms)]
-          (if (contains? #{:ban :drop} def-action)
-            (send-429-action! res def-action)
+        (let [remote-ip (resolve-http-remote-ip req)
+              def-dec (eval-http-defense! remote-ip "/config/v1/stage" now-ms)]
+          (if (defense-blocked? def-dec)
+            (send-429-action! res def-dec)
             (read-req-body-bounded!
              req 65536
              (fn [body-buf exceeded?]
@@ -4138,7 +4156,34 @@
                         (if (or (not (pos? n)) (.-destroyed client-sock))
                           (when-not (.-destroyed client-sock) (.destroy client-sock))
                           (let [u8 (buf->u8 buf)
-                                conn-req (dns-proto/parse-http-connect-request u8 n)]
+                                conn-req (dns-proto/parse-http-connect-request u8 n)
+                                dial-and-splice!
+                                (fn [target dial-err-reason on-dial-err! on-connected!]
+                                  (let [^js bsock (.createConnection node-net #js {:host (:host target) :port (long (:port target)) :allowHalfOpen true})
+                                        on-early (fn []
+                                                   (when-not (.-destroyed bsock) (.destroy bsock))
+                                                   (when-not (.-destroyed client-sock) (.destroy client-sock)))
+                                        on-err (fn [^js e]
+                                                 (.removeListener client-sock "close" on-early)
+                                                 (.removeListener client-sock "end" on-early)
+                                                 (apply-shell-event! shell-atom {:type :drop :reason dial-err-reason :detail (.-message e)})
+                                                 (on-dial-err!))]
+                                    (.setNoDelay client-sock true)
+                                    (.setNoDelay bsock true)
+                                    (attach-idle-timeout! bsock 120000)
+                                    (.once client-sock "close" on-early)
+                                    (.once client-sock "end" on-early)
+                                    (.once bsock "error" on-err)
+                                    (.once bsock "connect"
+                                           (fn []
+                                             (.removeListener client-sock "close" on-early)
+                                             (.removeListener client-sock "end" on-early)
+                                             (.removeListener client-sock "error" on-pre-error)
+                                             (.removeListener bsock "error" on-err)
+                                             (if (or (.-destroyed client-sock) (.-readableEnded client-sock))
+                                               (on-early)
+                                               (do (on-connected! bsock)
+                                                   (splice-sockets! client-sock bsock shell-atom)))))))]
                             (if conn-req
                               ;; 1. Allowlisted HTTP CONNECT tunnel (fail-closed 403 otherwise)
                               (let [target-key (str (:host conn-req) ":" (:port conn-req))
@@ -4147,41 +4192,15 @@
                                   (do
                                     (apply-shell-event! shell-atom {:type :drop :reason :http-connect-denied :detail target-key})
                                     (.end client-sock "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
-                                  (let [^js bsock (.createConnection node-net #js {:host (:host backend) :port (long (:port backend)) :allowHalfOpen true})
-                                        hdr-end (or (server-shared/find-header-end-idx buf) n)
-                                        on-client-early-close (fn []
-                                                                (when-not (.-destroyed bsock)
-                                                                  (.destroy bsock))
-                                                                (when-not (.-destroyed client-sock)
-                                                                  (.destroy client-sock)))
-                                        on-bsock-dial-error (fn [^js e]
-                                                              (.removeListener client-sock "close" on-client-early-close)
-                                                              (.removeListener client-sock "end" on-client-early-close)
-                                                              (apply-shell-event! shell-atom {:type :drop :reason :http-connect-dial-failed :detail (.-message e)})
-                                                              (when-not (.-destroyed client-sock)
-                                                                (.end client-sock "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")))]
-                                    (.setNoDelay client-sock true)
-                                    (.setNoDelay bsock true)
-                                    (attach-idle-timeout! bsock 120000)
-                                    (.once client-sock "close" on-client-early-close)
-                                    (.once client-sock "end" on-client-early-close)
-                                    (.once bsock "error" on-bsock-dial-error)
-                                    (.once bsock "connect"
-                                           (fn []
-                                             (.removeListener client-sock "close" on-client-early-close)
-                                             (.removeListener client-sock "end" on-client-early-close)
-                                             (.removeListener client-sock "error" on-pre-error)
-                                             (.removeListener bsock "error" on-bsock-dial-error)
-                                             (if (or (.-destroyed client-sock) (.-readableEnded client-sock))
-                                               (do
-                                                 (.destroy bsock)
-                                                 (when-not (.-destroyed client-sock)
-                                                   (.destroy client-sock)))
-                                               (do
-                                                 (.write client-sock "HTTP/1.1 200 Connection Established\r\n\r\n")
-                                                 (when (< hdr-end n)
-                                                   (.write bsock (.subarray buf hdr-end n)))
-                                                 (splice-sockets! client-sock bsock shell-atom))))))))
+                                  (let [hdr-end (or (server-shared/find-header-end-idx buf) n)]
+                                    (dial-and-splice!
+                                     backend :http-connect-dial-failed
+                                     #(when-not (.-destroyed client-sock)
+                                        (.end client-sock "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+                                     (fn [^js bsock]
+                                       (.write client-sock "HTTP/1.1 200 Connection Established\r\n\r\n")
+                                       (when (< hdr-end n)
+                                         (.write bsock (.subarray buf hdr-end n))))))))
                               ;; 2. Ingress stream (DTLS/STUN/SNI *.ingress.<sni-domain> + :sni-routes) vs internal HTTPS server
                               (let [eff-sni-dom (or sni-domain domain)
                                     default-https {:host "127.0.0.1" :port internal-https-port}
@@ -4190,39 +4209,27 @@
                                     sni-target (bip041/dispatch-sni-route sni sni-routes eff-sni-dom ingress-target default-https)
                                     target (if (and (not= sni-target default-https) (some? sni-target))
                                              sni-target
-                                             (if ingress? ingress-target default-https))
-                                    ^js bsock (.createConnection node-net #js {:host (:host target) :port (long (:port target)) :allowHalfOpen true})
-                                    on-client-early-close (fn []
-                                                            (when-not (.-destroyed bsock)
-                                                              (.destroy bsock))
-                                                            (when-not (.-destroyed client-sock)
-                                                              (.destroy client-sock)))
-                                    on-bsock-dial-error (fn [^js e]
-                                                          (.removeListener client-sock "close" on-client-early-close)
-                                                          (.removeListener client-sock "end" on-client-early-close)
-                                                          (apply-shell-event! shell-atom {:type :drop :reason :passthrough-dial-failed :detail (.-message e)})
-                                                          (when-not (.-destroyed client-sock)
-                                                            (.destroy client-sock)))]
-                                (.setNoDelay client-sock true)
-                                (.setNoDelay bsock true)
-                                (attach-idle-timeout! bsock 120000)
-                                (.once client-sock "close" on-client-early-close)
-                                (.once client-sock "end" on-client-early-close)
-                                (.once bsock "error" on-bsock-dial-error)
-                                (.once bsock "connect"
-                                       (fn []
-                                         (.removeListener client-sock "close" on-client-early-close)
-                                         (.removeListener client-sock "end" on-client-early-close)
-                                         (.removeListener client-sock "error" on-pre-error)
-                                         (.removeListener bsock "error" on-bsock-dial-error)
-                                         (if (or (.-destroyed client-sock) (.-readableEnded client-sock))
-                                           (do
-                                             (.destroy bsock)
-                                             (when-not (.-destroyed client-sock)
-                                               (.destroy client-sock)))
-                                           (do
-                                             (.write bsock buf)
-                                             (splice-sockets! client-sock bsock shell-atom))))))))))))]
+                                             (if ingress? ingress-target default-https))]
+                                (dial-and-splice!
+                                 target :passthrough-dial-failed
+                                 #(when-not (.-destroyed client-sock) (.destroy client-sock))
+                                 (fn [^js bsock]
+                                   (when (= target default-https)
+                                     (let [lp (.-localPort bsock)
+                                           cip (.-remoteAddress client-sock)]
+                                       (when (and lp cip)
+                                         (swap! runtime-metrics-atom
+                                                (fn [rm]
+                                                  (let [m (get-in rm [:subsystems :https-forwarded-ips] {})
+                                                        m' (if (>= (count m) 4096) (dissoc m (first (keys m))) m)]
+                                                    (assoc-in rm [:subsystems :https-forwarded-ips] (assoc m' lp cip)))))
+                                         (let [cleaned? (make-io-cell false)
+                                               drop-fwd! (fn []
+                                                           (when (compare-and-set! cleaned? false true)
+                                                             (swap! runtime-metrics-atom update-in [:subsystems :https-forwarded-ips] dissoc lp)))]
+                                           (.once bsock "close" drop-fwd!)
+                                           (.once bsock "error" drop-fwd!)))))
+                                   (.write bsock buf))))))))))]
     (.setTimeout client-sock (long (or peek-timeout-ms 2000)))
     (.once client-sock "timeout" (fn [] (when-not @handled? (.destroy client-sock))))
     (.once client-sock "end" (fn [] (when-not @handled? (.destroy client-sock))))

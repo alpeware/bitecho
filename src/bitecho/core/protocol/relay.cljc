@@ -2448,21 +2448,55 @@
            :defense-state def1
            :effects effs1})))))
 
+(defn- verify-skewed-v2-poll-principal
+  "Wave 46b pure helper: when `verify-poll-request` rejects a v2 poll strictly for transient
+   `:poll-epoch-unsynced` or bounded `:poll-skew-exceeded`, verifies Ed25519 signature, non-replayed
+   nonce, fresh wall-clock timestamp (when present), and bounded epoch skew (`<= 1000`) so valid
+   principals stay in per-principal `:zero-burn-relay-authenticated` buckets instead of raw-IP bans."
+  [relay-state poll-req v]
+  (when (and (= :v2 (:auth-version v))
+             (contains? #{:poll-epoch-unsynced :poll-skew-exceeded} (:error v)))
+    (let [norm-pk (some-> (or (:pubkey poll-req) (get poll-req "pubkey")) normalize-pubkey-hex)
+          poll-ep (parse-safe-poll-epoch (raw-poll-epoch-from-req poll-req))
+          nonce-str (str (or (:nonce poll-req) (get poll-req "nonce") ""))
+          sig (or (:signature poll-req) (get poll-req "signature"))
+          since-seq (or (:since-seq poll-req) (:since_seq poll-req) (get poll-req "since-seq") (get poll-req "since_seq") 0)
+          now (long (or (:now-ms poll-req) (:now_ms poll-req) 0))
+          ts (long (or (:timestamp-ms poll-req) (:timestamp_ms poll-req) 0))
+          max-skew-ms (long (get relay-state :max-skew-ms 300000))
+          ts-ok? (or (<= now 0) (and (pos? ts) (<= (Math/abs (- now ts)) max-skew-ms)))
+          skew-ok? (or (= :poll-epoch-unsynced (:error v))
+                       (<= (long (or (:skew-epochs v) 999999)) 1000))
+          used-v2 (let [un (get relay-state :used-poll-nonces-v2 {})] (if (map? un) un {}))
+          pair-v2 [norm-pk :poll-v2 (str (or (:relay-id relay-state) "relay-default")) nonce-str]]
+      (when (and norm-pk poll-ep ts-ok? skew-ok?
+                 (not (str/blank? nonce-str)) (not (str/blank? (str sig)))
+                 (not (contains? used-v2 pair-v2)))
+        (let [sig-bytes (try (basalt/hex->bytes sig) (catch #?(:clj Exception :cljs :default) _ nil))
+              signing-str (poll-signing-str-v2 norm-pk since-seq poll-ep nonce-str)]
+          (when (and sig-bytes
+                     (try (crypto/verify norm-pk (fressian/utf8->bytes signing-str) sig-bytes)
+                          (catch #?(:clj Exception :cljs :default) _ false)))
+            norm-pk))))))
+
 (defn extract-authenticated-relay-poll-source
-  "Pure Wave 17A helper (`BUG-RELAY-RATE-LIMIT-PRISM-STALL`): cryptographically verifies a
-   `/relay/v1/poll` request BEFORE ingress defense bucketing so authenticated principals behind a
-   shared NAT IP get isolated per-principal `:zero-burn-relay-authenticated` rate buckets instead
-   of colliding in raw-IP `:unauthenticated-ingress` 300s ban buckets.
-   - Fails closed: any missing, malformed, out-of-skew, replayed, or forged signature classifies
-     strictly as `{:authenticated? false :traffic-class :unauthenticated-ingress :source-id remote-ip :source-pubkey nil}`."
+  "Pure Wave 17A + Wave 46b helper: cryptographically verifies a `/relay/v1/poll` request BEFORE
+   ingress defense bucketing so authenticated principals get isolated per-principal
+   `:zero-burn-relay-authenticated` buckets (including during transient `:poll-epoch-unsynced` /
+   bounded `:poll-skew-exceeded` with valid Ed25519 PoP signature & fresh non-replayed nonce).
+   - Fails closed: any missing, malformed, replayed, stale-ts, ancient-skew, or forged signature
+     classifies strictly as `{:authenticated? false :traffic-class :unauthenticated-ingress :source-id remote-ip :source-pubkey nil}`."
   [relay-state poll-req remote-ip]
   (let [fallback-ip (let [s (str/trim (str (or remote-ip "unknown")))]
                       (if (str/blank? s) "unknown" s))
+        st (or relay-state {})
         v (when (map? poll-req)
-            (verify-poll-request (or relay-state {}) poll-req (:now-ms poll-req)))
-        norm-pk (when (and (map? v) (true? (:ok? v)))
-                  (normalize-pubkey-hex (or (:pubkey v) (:pubkey poll-req) (get poll-req "pubkey"))))]
-    (if (and (true? (:ok? v)) norm-pk)
+            (verify-poll-request st poll-req (:now-ms poll-req)))
+        norm-pk (or (when (and (map? v) (true? (:ok? v)))
+                      (normalize-pubkey-hex (or (:pubkey v) (:pubkey poll-req) (get poll-req "pubkey"))))
+                    (when (map? poll-req)
+                      (verify-skewed-v2-poll-principal st poll-req v)))]
+    (if norm-pk
       {:authenticated? true
        :traffic-class :zero-burn-relay-authenticated
        :source-id (str "principal:" norm-pk)
@@ -2607,14 +2641,60 @@
    :headers {"Content-Type" "application/json"}
    :body-map {"envelope_hex" envelope-hex}})
 
+(defn compute-defense-retry-after
+  "Pure Wave 46b helper: computes bounded `{:retry-after-ms :retry-after-sec}` for HTTP 429
+   from a defense decision map (or keyword action)."
+  [def-dec now-ms]
+  (let [act (if (map? def-dec) (:action def-dec) def-dec)
+        until-ms (long (or (when (map? def-dec) (:ban-until-ms def-dec)) 0))
+        rem-ms (if (and (= :ban act) (> until-ms (long (or now-ms 0))))
+                 (- until-ms (long (or now-ms 0)))
+                 1000)
+        ms (min 300000 (max 1000 rem-ms))]
+    {:retry-after-ms ms
+     :retry-after-sec (max 1 (long (Math/ceil (/ (double ms) 1000.0))))}))
+
+(defn compute-relay-poll-delay-ms
+  "Pure exponential backoff calculator for HTTP relay poll loops (Wave 46b)."
+  [{:keys [poll-res consecutive-errors base-delay-ms max-delay-ms]
+    :or {consecutive-errors 0 base-delay-ms 1000 max-delay-ms 30000}}]
+  (let [base (max 50 (long base-delay-ms))
+        cap (max 1000 (long max-delay-ms))
+        ok-val (when (map? poll-res) (if (contains? poll-res :ok) (:ok poll-res) (get poll-res "ok")))
+        status (when (map? poll-res) (or (:status poll-res) (get poll-res "status")))
+        err-val (when (map? poll-res) (or (:error poll-res) (get poll-res "error")))
+        ok? (and (map? poll-res)
+                 (not (false? ok-val))
+                 (nil? err-val)
+                 (not (and (number? status) (>= (long status) 400))))]
+    (if ok?
+      {:delay-ms base :consecutive-errors 0 :rate-limited? false}
+      (let [next-err (inc (max 0 (long consecutive-errors)))
+            err-str (str/lower-case (str (or err-val "")))
+            rl? (or (= 429 status) (str/includes? err-str "rate-limit") (str/includes? err-str "ban"))
+            raw-ms (or (:retry-after-ms poll-res) (:retry_after_ms poll-res) (get poll-res "retry_after_ms"))
+            raw-s (or (:retry-after-sec poll-res) (:retry_after_sec poll-res) (get poll-res "retry_after_sec")
+                      (:retry-after poll-res) (:retry_after poll-res) (get poll-res "retry_after"))
+            parse-num (fn [x]
+                        (cond
+                          (number? x) (long x)
+                          (string? x) (try (let [n (#?(:clj Long/parseLong :cljs js/parseInt) (str/trim x) 10)]
+                                             (when (and (number? n) (not (NaN? n))) (long n)))
+                                           (catch #?(:clj Exception :cljs :default) _ nil))
+                          :else nil))
+            ra-ms (or (parse-num raw-ms) (when-let [s (parse-num raw-s)] (* 1000 s)) 0)
+            exp-ms (min cap (* 1000 (long (bit-shift-left 1 (min 5 (dec next-err))))))]
+        {:delay-ms (min cap (max 1000 exp-ms ra-ms)) :consecutive-errors next-err :rate-limited? rl?}))))
+
 (defn build-relay-poll-request
   "Pure HTTP request spec for `GET <relay>/relay/v1/poll` with Wave 11A v1/v2 PoP auth headers.
    Caller supplies deterministic `:timestamp-ms` and `:nonce` (zero clock/RNG I/O inside core)."
   [relay-url pubkey-hex privkey-bytes opts]
-  (let [{:keys [since-seq seq-gte since-broadcast-seq subnets limit timeout-ms
+  (let [{:keys [since-seq seq-gte since-broadcast-seq subnets limit timeout-ms wait-ms
                 nonce timestamp-ms force-v1?]} opts
         eff-since (long (or since-seq seq-gte 0))
         bseq (long (or since-broadcast-seq 0))
+        eff-timeout (if (some? timeout-ms) timeout-ms wait-ms)
         ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
         now-ms (long (or timestamp-ms 0))
         eff-nonce (str (or nonce ""))
@@ -2623,7 +2703,7 @@
                  (some? since-broadcast-seq) (conj ["since_broadcast_seq" (str bseq)])
                  (seq subnets) (conj ["subnets" (str/join "," (map str subnets))])
                  (some? limit) (conj ["limit" (str limit)])
-                 (some? timeout-ms) (conj ["timeout_ms" (str timeout-ms)]))
+                 (some? eff-timeout) (conj ["timeout_ms" (str eff-timeout)]))
         base-url (str (normalize-relay-base-url relay-url) "/relay/v1/poll")
         auth (build-poll-auth-fields
               privkey-bytes
@@ -2641,7 +2721,7 @@
                          "X-Bitecho-Nonce" eff-nonce
                          "X-Bitecho-Signature" (:sig auth)}
                   ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
-                  (some? timeout-ms) (assoc "X-Bitecho-Wait-Ms" (str timeout-ms)))]
+                  (some? eff-timeout) (assoc "X-Bitecho-Wait-Ms" (str eff-timeout)))]
     {:method "GET"
      :base-url base-url
      :url (str base-url "?" (build-relay-query-string params))
