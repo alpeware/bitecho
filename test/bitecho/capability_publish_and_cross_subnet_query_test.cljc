@@ -13,6 +13,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -25,9 +26,9 @@
         kp (crypto/pure-ed25519-keypair seed)
         pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
         st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
-                                            {:subnet-id subnet-id
-                                             :subscribed-subnets #{subnet-id}
-                                             :epoch 100})
+                                          {:subnet-id subnet-id
+                                           :subscribed-subnets #{subnet-id}
+                                           :epoch 100})
                (assoc-in [:account :balance] 10000)
                (assoc-in [:account :spendable] 10000))]
     {:pubkey pub-hex :priv (:private kp) :state st}))
@@ -57,7 +58,7 @@
          resp (:response res)
          pub-st (:state res)
          rep-env (first (:net-envelopes res))
-         wire-bytes (when rep-env (fressian/encode-wire rep-env))
+         wire-bytes (when rep-env (fressian/encode-wire (env2-h/upgrade-env rep-env (:priv pub-node))))
          peer-st (if wire-bytes
                    (:state (hub-dispatch/handle-wire-payload
                             (:state peer-node) wire-bytes (:priv peer-node)

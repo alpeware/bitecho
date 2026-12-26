@@ -2,7 +2,7 @@
  :verified-head "7c899ce"
  :sunset-date "2026-12-21"
  :compat-shim-status :removed-wave-1
- :total-literals 154
+ :total-literals 147
  :files {
          "src/bitecho/backup/core.cljc" {:class :compat-wire :count 2}
          "src/bitecho/browser_cli.cljc" {:class :reject-guard :count 1}
@@ -11,15 +11,13 @@
          "src/bitecho/core/circle.cljc" {:class :reject-guard :count 3}
          "src/bitecho/core/grant.cljc" {:class :compat-wire :count 5}
          "src/bitecho/core/infra.cljc" {:class :compat-wire :count 1}
-         "src/bitecho/core/mesh.cljc" {:class :compat-wire :count 1}
          "src/bitecho/core/protocol/relay.cljc" {:class :compat-wire :count 3}
          "src/bitecho/core/storage.cljc" {:class :compat-wire :count 3}
          "src/bitecho/core/subnet.cljc" {:class :compat-wire :count 8}
-         "src/bitecho/full_node_main.cljs" {:class :compat-wire :count 2}
          "src/bitecho/hub/airgap.cljc" {:class :compat-wire :count 4}
          "src/bitecho/hub/common.cljc" {:class :compat-wire :count 5}
          "src/bitecho/hub/dispatch.cljc" {:class :compat-wire :count 8}
-         "src/bitecho/hub/federation.cljc" {:class :compat-wire :count 5}
+         "src/bitecho/hub/federation.cljc" {:class :compat-wire :count 4}
          "src/bitecho/hub/identity.cljc" {:class :compat-wire :count 6}
          "src/bitecho/hub/messaging.cljc" {:class :compat-wire :count 9}
          "src/bitecho/hub/persistence.cljc" {:class :reject-guard :count 2}
@@ -34,10 +32,9 @@
          "src/bitecho/rpc/pipeline.cljc" {:class :compat-wire :count 1}
          "src/bitecho/rpc/server_ctx.cljc" {:class :compat-wire :count 2}
          "src/bitecho/shell/agent_sim.clj" {:class :compat-wire :count 3}
-         "src/bitecho/shell/browser.cljc" {:class :compat-wire :count 4}
-         "src/bitecho/shell/http.clj" {:class :compat-wire :count 2}
-         "src/bitecho/shell/infra.clj" {:class :compat-wire :count 1}
+         "src/bitecho/shell/browser.cljc" {:class :compat-wire :count 3}
          "src/bitecho/shell/light_node_shared.cljc" {:class :compat-wire :count 3}
+         "src/bitecho/shell/server_shared.cljc" {:class :compat-wire :count 1}
          "src/bitecho/state_machine.cljc" {:class :compat-wire :count 4}
          "src/bitecho/status/core.cljc" {:class :compat-wire :count 3}
         }}

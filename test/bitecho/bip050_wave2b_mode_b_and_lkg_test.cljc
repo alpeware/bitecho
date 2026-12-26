@@ -26,6 +26,7 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state.root :as sroot]
             [bitecho.storage.app-release :as app-rel]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [bitecho.shell.http :as http])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
@@ -410,7 +411,7 @@
              rpc-req (rpc/make-rpc-req "dl-jvm-paid-1" :datalog-query
                                        {:query {:subnet-id (:subnet-id fix)
                                                 :where [{:attr :cap/id :op := :val "c1"}]}})
-             raw-env (core-mesh/wrap-agent-event rpc-req (:pub-hex caller) (:private caller))
+             raw-env (env2-h/wrap-v2 rpc-req (:pub-hex caller) (:private caller))
              r-unpaid (rpc/try-dispatch-relay-rpc-envelope raw-env paid-ctx)]
          (is (true? (:handled? r-unpaid)))
          (is (= 402 (:status r-unpaid)))
@@ -498,7 +499,7 @@
              rpc-req (rpc/make-rpc-req "dl-jvm-1" :datalog-query
                                        {:query {:subnet-id (:subnet-id fix)
                                                 :where [{:attr :cap/id :op := :val "c1"}]}})
-             raw-env (core-mesh/wrap-agent-event rpc-req (:pub-hex caller) (:private caller))
+             raw-env (env2-h/wrap-v2 rpc-req (:pub-hex caller) (:private caller))
              r-val (rpc/try-dispatch-relay-rpc-envelope raw-env val-ctx)
              r-ok (rpc/try-dispatch-relay-rpc-envelope raw-env rel-ctx)
              ver (cap-dl/verify-mode-b-response
@@ -543,7 +544,7 @@
                                          :datoms forged-datoms
                                          :proofs-by-cid {"forged-cid" {:forged true}}
                                          :chain-state-qc forged-qc})
-             evil-env (core-mesh/wrap-agent-event evil-req (:pub-hex caller) (:private caller))
+             evil-env (env2-h/wrap-v2 evil-req (:pub-hex caller) (:private caller))
              r-empty (rpc/try-dispatch-relay-rpc-envelope evil-env empty-rel-ctx)
              r-pop (rpc/try-dispatch-relay-rpc-envelope evil-env populated-rel-ctx)]
          (is (true? (:handled? r-empty)))
@@ -589,7 +590,7 @@
                                          :datoms forged-datoms
                                          :proofs-by-cid {"forged-cid" {:forged true}}
                                          :chain-state-qc forged-qc})
-             evil-env (core-mesh/wrap-agent-event evil-req (:pub-hex caller) (:private caller))
+             evil-env (env2-h/wrap-v2 evil-req (:pub-hex caller) (:private caller))
              r-empty (rpc/try-dispatch-relay-rpc-envelope evil-env empty-ctx)
              r-pop (rpc/try-dispatch-relay-rpc-envelope evil-env pop-ctx)]
          (is (true? (:handled? r-empty)))
@@ -777,7 +778,7 @@
                        :trusted-socket-addr "127.0.0.1"})
              caller (make-kp)
              bad-req (rpc/make-rpc-req "bad-jvm-1" :datalog-query {:query "NOT_A_VALID_QUERY("})
-             raw-env (core-mesh/wrap-agent-event bad-req (:pub-hex caller) (:private caller))
+             raw-env (env2-h/wrap-v2 bad-req (:pub-hex caller) (:private caller))
              out (rpc/try-dispatch-relay-rpc-envelope raw-env rpc-ctx {:async? false})]
          (is (true? (:handled? out)))
          (is (= 400 (:status out)))
@@ -799,7 +800,7 @@
              rpc-ctx (full-node-main/build-full-node-rpc-ctx rt relay-atom subnet-atom)
              caller (make-kp)
              bad-req (rpc/make-rpc-req "bad-node-1" :datalog-query {:query "NOT_A_VALID_QUERY("})
-             raw-env (core-mesh/wrap-agent-event bad-req (:pub-hex caller) (:private caller))
+             raw-env (env2-h/wrap-v2 bad-req (:pub-hex caller) (:private caller))
              out (rpc/try-dispatch-relay-rpc-envelope raw-env rpc-ctx {:async? false})]
          (is (true? (:handled? out)))
          (is (= 400 (:status out)))

@@ -20,6 +20,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -126,7 +127,7 @@
   (testing "M3 + H1 (Wire leg): wrap-agent-event -> Fressian encode -> unwrap-authenticated-agent-event -> dispatch-rpc-request :wire -> reduce-rpc-client :recv-res"
     (let [agent (make-kp "d80-wire-agent")
           req (rpc/make-rpc-req "wire-rt-1" :directory-lookup {:domain "bitecho.org" :nickname "nexus" :name "bitecho.org/nexus"})
-          wrapped (core-mesh/wrap-agent-event req (:pub agent) (:priv agent))
+          wrapped (env2-h/wrap-v2 req (:pub agent) (:priv agent))
           wire-req-bytes (fressian/encode-wire wrapped)
           decoded-req (core-mesh/unwrap-authenticated-agent-event wire-req-bytes)
           [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state)

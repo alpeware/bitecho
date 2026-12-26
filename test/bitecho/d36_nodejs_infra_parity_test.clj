@@ -21,6 +21,7 @@
             [bitecho.shell.infra :as jvm-infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -251,7 +252,7 @@
          rebound (core-mesh/rebind-restored-state restored cfg ident)
          ;; Test wrap-agent-event -> Fressian wire -> unwrap-authenticated-agent-event
          raw-ev {:type :signaling-burn :sender agent-pk :burn burn-amt}
-         wrapped (core-mesh/wrap-agent-event raw-ev agent-pk agent-sk)
+         wrapped (env2-h/wrap-v2 raw-ev agent-pk agent-sk)
          wire-ev (fressian/encode-wire wrapped)
          unwrapped (core-mesh/unwrap-authenticated-agent-event wire-ev)
          ;; Test build-validator-chain-state-snapshot -> verify-chain-state-snapshot-signature
@@ -266,7 +267,7 @@
           (set? (:notarized-blocks rebound))
           (set? (:finalized-blocks rebound))
           (= :signaling-burn (:type unwrapped))
-          (= agent-pk (:sender unwrapped))
+          (= (:principal-id (env2-h/signer-for-key agent-sk)) (:sender unwrapped))
           (= burn-amt (:burn unwrapped))
           (map? snap)
           (= val-pk (:validator-pubkey snap))
@@ -350,6 +351,7 @@
               ;; Write config.edn with ephemeral ports (0)
               cfg {:node/id :ns3
                    :domain "bitecho.org"
+                   :enforce-read-acl? false
                    :state-dir (.getAbsolutePath state-dir)
                    :tls-secret-file (.getAbsolutePath tls-secret-file)
                    :dns {:enabled? true
@@ -500,12 +502,12 @@
                                     (HttpResponse$BodyHandlers/ofString))
                     ptr-json (json/read-str (.body ptr-resp))
                     list-resp (.send client
-                                     (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" http-port "/artifact/v1/list?prefix=web/")))
+                                     (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" http-port "/artifact/v1/list?subnet=bitecho.org/infra&prefix=web/")))
                                          (.GET) (.build))
                                      (HttpResponse$BodyHandlers/ofString))
                     list-json (json/read-str (.body list-resp))
                     get-blob-resp (.send client
-                                         (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" http-port "/artifact/v1/blob/" art-cid)))
+                                         (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" http-port "/artifact/v1/blob/" art-cid "?subnet=bitecho.org/infra")))
                                              (.GET) (.build))
                                          (HttpResponse$BodyHandlers/ofString))
                     get-web-resp (.send client
@@ -531,12 +533,13 @@
                     sender-id {:pubkey-hex (kp->pk-hex sender-kp) :privkey-bytes (kp->sk sender-kp)}
                     recip-id {:pubkey-hex (kp->pk-hex recip-kp) :privkey-bytes (kp->sk recip-kp)}
                     init-s (hub-pers/init-light-state sender-id {:subnet-id "test/node-parity"
-                                                                   :economy-enabled? false
-                                                                   :burn-floor 0
-                                                                   :epoch 1})
+                                                                 :economy-enabled? false
+                                                                 :burn-floor 0
+                                                                 :epoch 1})
                     off-res (hub-dispatch/handle-command init-s
-                                                       {"cmd" "offer" "callee" (:pubkey-hex recip-id) "price" 0 "burn" 0}
-                                                       (:privkey-bytes sender-id))
+                                                         {"cmd" "offer" "callee" (:pubkey-hex recip-id) "price" 0 "burn" 0}
+                                                         (:privkey-bytes sender-id)
+                                                         (env2-h/v2-cmd-opts (:privkey-bytes sender-id)))
                     off-envs (:net-envelopes off-res)]
                 (is (seq off-envs))
                 (doseq [env off-envs]

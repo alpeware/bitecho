@@ -27,8 +27,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            #?(:clj [clojure.edn :as edn]
-               :cljs [cljs.reader :as edn])
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
@@ -500,7 +499,22 @@
     :bounty-settle
     :htlc-lock
     :htlc-claim
-    :htlc-refund})
+    :htlc-refund
+    :channel-offer
+    :channel-accept
+    :channel-close
+    :p2p-offer
+    :p2p-answer
+    :p2p-hub-relay
+    :p2p-ping
+    :p2p-pong
+    :sealed-message
+    :session-ack
+    :rendezvous-offer-header
+    :rendezvous-ack-voucher
+    :rendezvous-reveal
+    :receive-ack-voucher
+    :receive-reveal})
 
 (defn canonicalize-for-signing
   "Recursively converts a data structure into a content-deterministic
@@ -584,105 +598,51 @@
       (or (nil? fmt)
           (contains? supported-wire-formats fmt)))))
 
-(defn- resolve-wrap-env2-emit?
-  [opts]
-  (cond
-    (not (map? opts)) false
-    (map? (:env2-policy-inputs opts))
-    (let [{:keys [cli-flags explicit-cli-keys config-pointer-override]} (:env2-policy-inputs opts)
-          resolved (flags/resolve-effective-envelope-v2-policy
-                    cli-flags
-                    {:explicit-cli-keys explicit-cli-keys
-                     :config-pointer-override config-pointer-override})]
-      (and (true? (:ok? resolved))
-           (true? (:envelope-v2-emit? resolved))))
-    :else
-    (true? (:envelope-v2-emit? opts))))
-
 (defn encode-agent-envelope-wire
-  "Encodes an outbound v1 or v2 agent envelope to wire bytes:
-   - `:v 2` Envelope v2 frames use `env2/canonical-envelope-v2-bytes` (canonical zero-backref
-     Fressian required by strict `decode-envelope-v2-wire`).
-   - v1 frames use `fressian/encode-wire`."
+  "Encodes an outbound Envelope v2 (`:v 2`) agent envelope to canonical zero-backref Fressian
+   bytes via `env2/canonical-envelope-v2-bytes`, or non-agent maps via `fressian/encode-wire`."
   [env]
   (if (and (map? env) (= 2 (:v env)))
     (env2/canonical-envelope-v2-bytes env)
     (fressian/encode-wire env)))
 
-(defn prepare-agent-event-v1-unsigned
-  "Pure Wave 40 helper: prepares canonical `:v1` signing bytes and unsigned envelope base
-   for both synchronous (`wrap-agent-event-v1`) and async (`kp/sign-async`) signers."
-  [event agent-pubkey-hex dac]
-  (let [clean-event (dissoc event :sender :sender-pubkey-bytes :rng)
-        sub-id (str (or (:subnet-id event) "global"))
-        sb (agent-event-signing-bytes agent-pubkey-hex clean-event)
-        effective-dac (or dac (:dac event))]
-    {:signing-bytes sb
-     :envelope-base (cond-> {:protocol-version current-wire-version
-                             :wire-format current-wire-format
-                             :subnet-id sub-id
-                             :agent-pubkey agent-pubkey-hex
-                             :event clean-event}
-                      effective-dac (assoc :dac effective-dac))}))
-
-(defn finalize-agent-event-v1-with-sig
-  "Pure Wave 40 helper: attaches signature `sig` (bytes or hex string) to a map returned
-   by `prepare-agent-event-v1-unsigned`, producing a canonical signed `:v1` envelope."
-  [prep sig]
-  (let [sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
-    (assoc (:envelope-base prep) :signature sig-hex)))
-
-(defn- wrap-agent-event-v1
-  [event agent-pubkey-hex agent-privkey-bytes dac]
-  (let [prep (prepare-agent-event-v1-unsigned event agent-pubkey-hex dac)]
-    (finalize-agent-event-v1-with-sig prep (crypto/sign agent-privkey-bytes (:signing-bytes prep)))))
-
 (defn wrap-agent-event-detailed
-  "Pure Wave 17B outbound wrapper returning `{:envelope ... :wire-version (:v1 | :v2)}`
-   plus optional `:fallback-reason` and Rule 5 `:diagnose` on opt-in v2 fallback.
-   Strictly emits `:v1` whenever `:envelope-v2-emit?` is not explicitly enabled."
+  "Pure Gate G-A (Wave 49b) outbound Envelope v2 wrapper returning
+   `{:ok? true :envelope <v2-map> :wire-version :v2 :family <kw>}` on success, or
+   `{:ok? false :envelope nil :wire-version nil :error <kw> :reason <kw> :diagnose <map>}`
+   fail-closed when PQC signer is missing or signing fails (NEVER falls back to `:v 1`)."
   ([event agent-pubkey-hex agent-privkey-bytes]
    (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes nil nil))
   ([event agent-pubkey-hex agent-privkey-bytes dac]
    (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac nil))
-  ([event agent-pubkey-hex agent-privkey-bytes dac opts]
-   (if-not (resolve-wrap-env2-emit? opts)
-     {:envelope (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes dac)
-      :wire-version :v1}
-     (let [signer (or (:mldsa65-signer opts) (:signer opts))
-           res (env2/maybe-wrap-outbound-envelope-v2
-                event signer (assoc opts :envelope-v2-emit? true))]
-       (if (and (:ok? res) (= :v2 (:wire-version res)))
-         {:envelope (:envelope res)
-          :wire-version :v2
-          :family (:family res)}
-         (cond-> {:envelope (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes dac)
-                  :wire-version :v1
-                  :fallback-reason (:reason res)}
-           (:diagnose res) (assoc :diagnose (:diagnose res))))))))
+  ([event _agent-pubkey-hex _agent-privkey-bytes dac opts]
+   (let [opts-m (if (map? opts) opts {})
+         ev (if (and (some? dac) (map? event) (nil? (:dac event)))
+              (assoc event :dac dac)
+              event)
+         signer (or (:mldsa65-signer opts-m) (:signer opts-m))
+         res (env2/maybe-wrap-outbound-envelope-v2 ev signer opts-m)]
+     (if (and (:ok? res) (= :v2 (:wire-version res)))
+       {:ok? true
+        :envelope (:envelope res)
+        :wire-version :v2
+        :family (:family res)}
+       {:ok? false
+        :envelope nil
+        :wire-version nil
+        :error (:error res)
+        :reason (:reason res)
+        :diagnose (:diagnose res)}))))
 
 (defn wrap-agent-event
-  "Wraps an agent event into an envelope signed with agent-privkey-bytes.
-   Optionally attaches a DAC to the envelope if provided.
-   Includes :protocol-version current-wire-version and :wire-format for rolling upgrade compatibility.
-   5-arity accepts optional `opts` map (`:envelope-v2-emit?` strictly `false` by default)."
+  "Wraps an agent event into a signed Envelope v2 (`:v 2`) via `wrap-agent-event-detailed`.
+   Returns the signed `:v 2` envelope map or `nil` fail-closed when PQC signer is missing/fails."
   ([event agent-pubkey-hex agent-privkey-bytes]
-   (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes nil))
+   (:envelope (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes nil nil)))
   ([event agent-pubkey-hex agent-privkey-bytes dac]
-   (wrap-agent-event-v1 event agent-pubkey-hex agent-privkey-bytes dac))
+   (:envelope (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac nil)))
   ([event agent-pubkey-hex agent-privkey-bytes dac opts]
    (:envelope (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac opts))))
-
-(defn- verify-mesh-agent-dac
-  "Pure helper. Verifies DAC on incoming agent envelope if present via canonical `data/verify-dac` (BIP-040 Wave A1)."
-  [dac agent-pub-hex epoch opts]
-  (boolean
-   (:ok? (data/verify-dac dac {:expected-agent-pubkey agent-pub-hex
-                               :current-epoch epoch
-                               :required-scope (:required-scope opts)
-                               :revoked-dac-ids (:revoked-dacs opts)}))))
-
-(defonce ^:private mesh-crypto-boundary (crypto/make-crypto-boundary))
 
 (defn- make-event-rng []
   #?(:clj (java.util.Random.)
@@ -697,9 +657,10 @@
                (aset u8 i (bit-and (int (nth v i)) 0xff)))
              u8)))
 
-(defn- verify-v1-event-principal-proof?
+(defn- verify-v2-event-principal-proof?
   "Verifies an ML-DSA-65 `:principal-proof` (`:context :tx`, `:allow-v0? false`) attached
-   to a rotated v1 `echp1...` payer event (`:settle-intent`, `:lock-intent`)."
+   to a rotated `echp1...` payer/maintainer event (`:settle-intent`, `:lock-intent`,
+   `:bounty-create`, `:bounty-settle`). Strips `:envelope-version` wire metadata before hashing."
   [event payer opts]
   (let [pproof (or (:principal-proof event) (get event "principal_proof"))]
     (boolean
@@ -713,18 +674,352 @@
                                                 :protocol-version :dac
                                                 :envelope-version "envelope-version" "envelope_version")))
                 ev-bytes (fressian/encode-canonical unsigned-ev)
-                dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
+                dsa-prov (or (when (map? opts) (:dsa-provider opts)) (pqc/default-mldsa65-provider))]
             (true? (:ok? (principal/verify-principal-proof
                           payer ev-bytes pproof dsa-prov
                           {:context :tx :allow-v0? false}))))))))
 
+(defn- verify-v2-on-deliver-transfer-sender
+  "Verifies inner `:transfer` `:principal-proof` (including `0x04` `:multisig-mldsa65`) on
+   `:on-deliver` events. Returns `{:ok? true :sender <effective-sender>}` or `{:ok? false}`."
+  [v1-msg verified-sender opts]
+  (let [raw-p (:payload v1-msg)
+        payload (cond
+                  (bytes? raw-p) raw-p
+                  (sequential? raw-p) (seq->bytes raw-p)
+                  :else nil)
+        decoded (when (bytes? payload)
+                  (or (try (let [v (fressian/decode-wire payload)]
+                             (when (or (map? v) (record? v)) v))
+                           (catch #?(:clj Exception :cljs :default) _ nil))
+                      (try (let [v (fressian/decode payload)]
+                             (when (or (map? v) (record? v)) v))
+                           (catch #?(:clj Exception :cljs :default) _ nil))
+                      (try (when-let [p-str (try (fressian/bytes->utf8 payload)
+                                                 (catch #?(:clj Exception :cljs :default) _ nil))]
+                             (edn/read-string {:default tagged-literal
+                                               :readers {'bitecho.economy.account.Transfer account/map->Transfer
+                                                         'bitecho.economy.account.AccountState account/map->AccountState}}
+                                              p-str))
+                           (catch #?(:clj Exception :cljs :default) _ nil))))
+        raw-tx (when (map? decoded) (:transfer decoded))
+        tx (when raw-tx
+             (cond
+               (tagged-literal? raw-tx) (:form raw-tx)
+               (map? raw-tx) (reduce-kv assoc {} raw-tx)
+               :else nil))
+        tx-sender (when (map? tx) (:sender tx))
+        pproof (when (map? tx) (or (:principal-proof tx) (get tx "principal_proof")))]
+    (cond
+      (not (map? tx))
+      {:ok? true :sender verified-sender}
+
+      (and (string? tx-sender) (str/starts-with? (str/lower-case (str/trim tx-sender)) "echp1"))
+      (if (map? pproof)
+        (let [unsigned-tx (reduce-kv assoc (sorted-map)
+                                     (dissoc tx :signature :principal-proof "principal_proof"
+                                             :envelope-version "envelope-version" "envelope_version"))
+              tx-bytes (fressian/encode-canonical unsigned-tx)
+              prov (or (when (map? opts) (:dsa-provider opts)) (pqc/default-mldsa65-provider))
+              vres (principal/verify-principal-proof tx-sender tx-bytes pproof prov {:context :tx :allow-v0? false})]
+          (if (:ok? vres)
+            {:ok? true :sender (:principal-id vres)}
+            {:ok? false}))
+        {:ok? false})
+
+      (string? tx-sender)
+      (let [sig (:signature tx)
+            tx-sig-bytes (cond
+                           (bytes? sig) sig
+                           (and (sequential? sig) (seq sig)) (seq->bytes sig)
+                           (and (string? sig) (not (str/blank? sig)))
+                           (if (re-matches #"^[0-9a-fA-F]+$" sig)
+                             (basalt/hex->bytes sig)
+                             (fressian/utf8->bytes sig))
+                           :else nil)
+            tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
+            unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
+        (if (and tx-pk-bytes tx-sig-bytes (crypto/verify-canonical tx-pk-bytes unsigned-tx tx-sig-bytes))
+          {:ok? true :sender tx-sender}
+          {:ok? false}))
+
+      :else
+      {:ok? true :sender verified-sender})))
+
+(defn- canon-agent-principal-id
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (let [t (str/trim s)
+          n (if (re-matches #"[0-9a-fA-F]{64}" t)
+              (str "302a300506032b6570032100" (str/lower-case t))
+              t)
+          r (principal/normalize-id n {:allow-v0? true})]
+      (when (:ok? r) (:principal-id r)))))
+
+(defn- validate-v2-agent-event
+  "Enforces per-event semantic, DAC, & PQC `:principal-proof` invariants on a verified `:v 2`
+   unwrapped agent event before returning it to the mesh/state-machine."
+  [v1-msg verified-sender opts]
+  (let [ev-type (:type v1-msg)
+        protocol-ver (long (or (:protocol-version v1-msg) current-wire-version))
+        base-event (assoc v1-msg :protocol-version protocol-ver)
+        envelope-dac (:dac base-event)
+        effective-epoch (or (when (map? opts) (:current-epoch opts)) (:epoch base-event))
+        dac-ok? (if (nil? envelope-dac)
+                  true
+                  (and (integer? effective-epoch)
+                       (let [dac-opts {:current-epoch effective-epoch
+                                       :required-scope (when (map? opts) (:required-scope opts))
+                                       :revoked-dac-ids (when (map? opts) (:revoked-dacs opts))
+                                       :rotation-registry (when (map? opts) (:rotation-registry opts))}]
+                         (boolean
+                          (or (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey verified-sender)))
+                              (when-let [alt-pk (or (:payer base-event) (:maintainer-pubkey base-event))]
+                                (and (string? alt-pk)
+                                     (not (str/starts-with? (str/lower-case alt-pk) "echp1"))
+                                     (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey alt-pk))))))))))
+        finalize (fn [ev eff-sender]
+                   (-> ev
+                       (dissoc :sender-pubkey-bytes :rng)
+                       (assoc :sender eff-sender
+                              :envelope-version 2
+                              :rng (make-event-rng))))]
+    (when dac-ok?
+      (case ev-type
+        :settle-intent
+        (let [payer (:payer base-event)
+              v1-payer? (and (string? payer) (str/starts-with? (str/lower-case payer) "echp1"))
+              payer-ok? (if v1-payer?
+                          (verify-v2-event-principal-proof? base-event payer opts)
+                          true)
+              eff-payer (or payer verified-sender)
+              receiver (:receiver base-event)
+              amount (:amount base-event)]
+          (when (and payer-ok?
+                     (string? receiver)
+                     (not (str/blank? receiver))
+                     (not= eff-payer receiver)
+                     (integer? amount)
+                     (pos? amount))
+            (finalize (assoc base-event :payer eff-payer) verified-sender)))
+
+        :lock-intent
+        (let [payer (:payer base-event)
+              v1-payer? (and (string? payer) (str/starts-with? (str/lower-case payer) "echp1"))
+              payer-ok? (if v1-payer?
+                          (verify-v2-event-principal-proof? base-event payer opts)
+                          true)
+              eff-payer (or payer verified-sender)
+              receiver (:receiver base-event)
+              amount (:amount base-event)
+              deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
+              expires-epoch (:expires-epoch base-event)
+              created-epoch (or (:created-epoch base-event) (:epoch base-event))
+              bounty-id-ok? (or (not (contains? base-event :bounty-id))
+                                (let [bid (:bounty-id base-event)]
+                                  (and (string? bid)
+                                       (not (str/blank? bid))
+                                       (not (re-find #"[\|\r\n]" bid)))))
+              take-bps-ok? (or (not (contains? base-event :take-bps))
+                               (let [tb (:take-bps base-event)]
+                                 (and (integer? tb)
+                                      (<= 1 (long tb) burn/max-settlement-take-bps))))]
+          (when (and payer-ok?
+                     bounty-id-ok?
+                     take-bps-ok?
+                     (string? receiver)
+                     (not (str/blank? receiver))
+                     (not= eff-payer receiver)
+                     (integer? amount)
+                     (pos? amount)
+                     (string? deliverable-hash)
+                     (escrow/valid-deliverable-hash? deliverable-hash)
+                     (integer? expires-epoch)
+                     (or (not v1-payer?) (integer? (:created-epoch base-event)))
+                     (if (some? created-epoch)
+                       (and (integer? created-epoch) (> expires-epoch created-epoch))
+                       (pos? expires-epoch)))
+            (cond-> (finalize (assoc base-event :payer eff-payer) verified-sender)
+              (and (not v1-payer?) (nil? (:created-epoch base-event)) (some? created-epoch))
+              (assoc :created-epoch created-epoch))))
+
+        :release-intent
+        (let [escrow-id (:escrow-id base-event)
+              preimage (:preimage base-event)
+              payer-sig (:payer-signature base-event)
+              bounty-id-ok? (or (not (contains? base-event :bounty-id))
+                                (let [bid (:bounty-id base-event)]
+                                  (and (string? bid)
+                                       (not (str/blank? bid))
+                                       (not (re-find #"[\|\r\n]" bid)))))]
+          (when (and (string? escrow-id)
+                     (not (str/blank? escrow-id))
+                     bounty-id-ok?
+                     (or (nil? preimage) (string? preimage))
+                     (or (nil? payer-sig) (string? payer-sig)))
+            (finalize base-event verified-sender)))
+
+        :refund-intent
+        (let [escrow-id (:escrow-id base-event)]
+          (when (and (string? escrow-id) (not (str/blank? escrow-id)))
+            (finalize base-event verified-sender)))
+
+        :bounty-create
+        (let [bounty-id (:bounty-id base-event)
+              m-pub (or (:maintainer-pubkey base-event) (:payer base-event) verified-sender)
+              m-canon (canon-agent-principal-id m-pub)
+              gross (long (or (:gross-amount base-event) (:amount base-event) 0))
+              v1-m? (and (string? m-canon) (str/starts-with? m-canon "echp1"))
+              m-ok? (if v1-m?
+                      (verify-v2-event-principal-proof? base-event m-canon opts)
+                      (some? m-canon))]
+          (when (and m-ok? (string? bounty-id) (not (str/blank? bounty-id)) (pos? gross))
+            (finalize (assoc base-event :maintainer-pubkey m-pub) verified-sender)))
+
+        :bounty-settle
+        (let [reg (when (map? opts) (:rotation-registry opts))
+              bounty-id (:bounty-id base-event)
+              m-pub (or (:maintainer-pubkey base-event) verified-sender)
+              m-canon (canon-agent-principal-id m-pub)
+              b-pub (:builder-pubkey base-event)
+              a-pub (:auditor-pubkey base-event)
+              claim (:claim base-event)
+              role-aliases (fn [& ids]
+                             (reduce (fn [acc id]
+                                       (if-let [als (principal/identity-alias-set id reg)]
+                                         (into acc als)
+                                         acc))
+                                     #{}
+                                     ids))
+              m-als (when m-canon
+                      (role-aliases m-canon verified-sender (get-in claim [:maintainer :pubkey])))
+              b-als (when (principal/identity-alias-set b-pub reg)
+                      (role-aliases b-pub (get-in claim [:builder :pubkey])))
+              a-als (when (principal/identity-alias-set a-pub reg)
+                      (role-aliases a-pub (get-in claim [:auditor :pubkey])))
+              v1-m? (and (string? m-canon) (str/starts-with? m-canon "echp1"))
+              m-ok? (if v1-m?
+                      (verify-v2-event-principal-proof? base-event m-canon opts)
+                      (some? m-canon))]
+          (when (and m-ok?
+                     (string? bounty-id)
+                     (not (str/blank? bounty-id))
+                     (principal/identity-aliases-disjoint? b-als a-als)
+                     (principal/identity-aliases-disjoint? m-als b-als)
+                     (principal/identity-aliases-disjoint? m-als a-als)
+                     (map? claim))
+            (finalize (assoc base-event :maintainer-pubkey m-pub) verified-sender)))
+
+        (:htlc-lock :htlc-claim :htlc-refund)
+        (let [hid (:htlc-id base-event)
+              actor (case ev-type :htlc-lock (:payer base-event) :htlc-claim (:caller base-event) nil)
+              v1? (and (string? actor) (str/starts-with? (str/lower-case actor) "echp1"))
+              auth? (or (= :htlc-refund ev-type)
+                        (if v1?
+                          (verify-v2-event-principal-proof? base-event actor opts)
+                          true))
+              eff-actor (or actor verified-sender)]
+          (when (and auth? (string? hid) (not (str/blank? hid)))
+            (finalize (cond-> base-event
+                        (= :htlc-lock ev-type) (assoc :payer eff-actor)
+                        (= :htlc-claim ev-type) (assoc :caller eff-actor))
+                      verified-sender)))
+
+        :query-chain-state
+        (let [q-pk (or (:pubkey base-event) verified-sender)
+              trimmed (when (string? q-pk) (str/trim q-pk))
+              valid-ed? (and (string? trimmed)
+                             (boolean (re-matches #"^(?:302a300506032b6570032100)?[0-9a-fA-F]{64}$" trimmed)))
+              valid-v1? (and (string? trimmed)
+                             (str/starts-with? (str/lower-case trimmed) "echp1")
+                             (true? (:ok? (principal/normalize-id trimmed {:allow-v0? false}))))]
+          (when (or valid-ed? valid-v1?)
+            (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
+
+        :signaling-burn
+        (let [amt (or (:burn base-event) (:burn-amount base-event))]
+          (when (or (nil? amt) (and (integer? amt) (pos? amt)))
+            (finalize base-event verified-sender)))
+
+        :reconfigure-membership
+        (let [raw-rcpt (or (:receipt base-event) base-event)
+              vals-coll (:validators raw-rcpt)
+              mesh-coll (:mesh-nodes raw-rcpt)
+              sig (:signature raw-rcpt)]
+          (when (and (coll? vals-coll) (seq vals-coll) (some? mesh-coll)
+                     (string? sig) (not (str/blank? sig)))
+            (finalize base-event verified-sender)))
+
+        :principal-rotate
+        (let [rec (:record base-event)]
+          (when (and (map? rec)
+                     (string? (:prev-principal-id rec))
+                     (string? (:new-principal-id rec))
+                     (map? (:prev-proof rec))
+                     (map? (:new-proof rec)))
+            (finalize base-event verified-sender)))
+
+        :artifact-blob-chunk-req
+        (let [req-cid (:cid base-event)
+              req-off (long (or (:offset base-event) 0))
+              req-len (long (or (:length base-event) 196608))]
+          (when (and (string? req-cid)
+                     (re-matches #"^[0-9a-fA-F]{64}$" (str/trim req-cid))
+                     (>= req-off 0)
+                     (pos? req-len)
+                     (<= req-len 262144))
+            (-> base-event
+                (dissoc :sender-pubkey-bytes :rng)
+                (assoc :sender verified-sender
+                       :envelope-version 2
+                       :cid (str/lower-case (str/trim req-cid))
+                       :offset req-off
+                       :length req-len))))
+
+        :register-home-set
+        (let [raw-candidates (or (:candidates base-event) [])
+              candidates (mapv (fn [c]
+                                 (if (contains? c :node-id)
+                                   (assoc c :node-id (rendezvous/normalize-home-node (:node-id c)))
+                                   c))
+                               raw-candidates)]
+          (finalize (assoc base-event :candidates candidates) verified-sender))
+
+        :on-deliver
+        (let [od-res (verify-v2-on-deliver-transfer-sender base-event verified-sender opts)]
+          (when (:ok? od-res)
+            (finalize base-event (:sender od-res))))
+
+        :submit-vouchers
+        (let [vouchers (:vouchers base-event)
+              norm-vouchers (when (and (sequential? vouchers) (seq vouchers))
+                              (mapv (fn [v]
+                                      (let [hn (rendezvous/normalize-home-node (:home-node v))]
+                                        (when (and (string? hn) (not (str/blank? hn)))
+                                          (assoc v :home-node hn))))
+                                    vouchers))]
+          (when (and (sequential? norm-vouchers)
+                     (seq norm-vouchers)
+                     (every? some? norm-vouchers)
+                     (every? (fn [v]
+                               (let [ack (if (record? v)
+                                           v
+                                           (try (rendezvous/map->DeliveryAck v)
+                                                (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                 (and ack (rendezvous/verify-delivery-ack ack))))
+                             norm-vouchers))
+            (finalize (assoc base-event :vouchers norm-vouchers) verified-sender)))
+
+        (let [eff-sender (if (and (= :p2p-link-bind ev-type) (string? (:sender base-event)))
+                           (:sender base-event)
+                           verified-sender)]
+          (finalize base-event eff-sender))))))
+
 (defn unwrap-authenticated-agent-event
-  "Unwraps and verifies an authenticated agent envelope.
-   Routes raw bytes OR pre-decoded maps in a single bounded pass through
-   `env2/decode-inbound-wire-v1-or-v2` (eliminating duplicate unbounded `fressian/decode-wire`
-   on `:v 2` byte frames per `Lumen 444 L1` / `Axiom 2880 L1`).
-   Returns sanitized event with bound :sender and :sender-pubkey-bytes if valid, or nil.
-   Accepts optional opts map supplying :current-epoch, :required-scope, and :revoked-dacs."
+  "Unwraps and verifies an authenticated `:v 2` agent envelope in a single bounded pass
+   through `env2/decode-inbound-wire-v1-or-v2` (`:agent-only? true`).
+   Unconditionally rejects `:v 1` agent wire frames fail-closed (`:env2-v1-wire-retired`).
+   Returns sanitized event with bound `:sender` and `:envelope-version 2` if valid, or `nil`."
   ([raw-msg]
    (unwrap-authenticated-agent-event raw-msg nil))
   ([raw-msg opts]
@@ -737,444 +1032,18 @@
            inbound (env2/decode-inbound-wire-v1-or-v2
                     raw-msg
                     {:envelope-v2-read? read-v2?
+                     :agent-only? true
                      :net-uri eff-net
                      :channel (when (map? opts) (:channel opts))
                      :allow-v0? (if (and (map? opts) (contains? opts :allow-v0?))
                                   (boolean (:allow-v0? opts))
                                   false)
                      :dsa-provider (when (map? opts) (:dsa-provider opts))})]
-       (when (:ok? inbound)
-         (if (= 2 (:wire-version inbound))
-           (when (and (map? (:v1-message inbound))
-                      (contains? allowed-agent-events (:type (:v1-message inbound))))
-             (let [v1-msg (:v1-message inbound)
-                   eff-sender (if (and (= :p2p-link-bind (:type v1-msg))
-                                       (string? (:sender v1-msg)))
-                                (:sender v1-msg)
-                                (:verified-sender inbound))]
-               (-> v1-msg
-                   (dissoc :sender-pubkey-bytes :rng)
-                   (assoc :sender eff-sender
-                          :envelope-version 2
-                          :rng (make-event-rng)))))
-           (let [msg (when (:v1-message inbound)
-                       (fressian/strip-untrusted-crypto-tags (:v1-message inbound)))]
-             (when (and (map? msg)
-                        (not (env2/envelope-v2-candidate-map? msg))
-                        (valid-agent-envelope-version? msg)
-                        (valid-agent-envelope-format? msg)
-                        (string? (:agent-pubkey msg))
-                        (map? (:event msg))
-                        (contains? allowed-agent-events (:type (:event msg)))
-                        (or (string? (:signature msg)) (bytes? (:signature msg))))
-               (let [pre-verified (crypto/pre-verify-envelope mesh-crypto-boundary msg)]
-                 (when (:crypto/verified? pre-verified)
-                   (let [agent-pub-hex (:agent-pubkey msg)
-                         agent-pub-bytes (basalt/hex->bytes agent-pub-hex)
-                         event (:event msg)
-                         envelope-dac (or (:dac msg) (:dac event))
-                         effective-epoch (or (:current-epoch opts) (:epoch event))]
-                     (when (or (nil? envelope-dac)
-                               (and (integer? effective-epoch)
-                                    (verify-mesh-agent-dac envelope-dac agent-pub-hex effective-epoch opts)))
-                       (let [ev-type (:type event)
-                             protocol-ver (long (or (:protocol-version msg)
-                                                    (get msg "protocol_version")
-                                                    current-wire-version))
-                             base-event (cond-> event
-                                          envelope-dac (assoc :dac envelope-dac)
-                                          true (assoc :protocol-version protocol-ver))]
-                         (case ev-type
-                           :settle-intent
-                           (let [payer (:payer base-event)
-                                 v1-payer? (and (string? payer) (str/starts-with? (str/lower-case payer) "echp1"))
-                                 payer-ok? (if v1-payer?
-                                             (verify-v1-event-principal-proof? base-event payer opts)
-                                             (or (nil? payer) (= payer agent-pub-hex)))
-                                 effective-payer (if v1-payer? payer agent-pub-hex)
-                                 receiver (:receiver base-event)
-                                 amount (:amount base-event)]
-                             (when (and payer-ok?
-                                        (string? receiver)
-                                        (not (str/blank? receiver))
-                                        (not= agent-pub-hex receiver)
-                                        (not= effective-payer receiver)
-                                        (integer? amount)
-                                        (pos? amount))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :payer effective-payer
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :signaling-burn
-                           (let [sender (:sender base-event)
-                                 amt (or (:burn base-event) (:burn-amount base-event))]
-                             (when (and (or (nil? sender) (= sender agent-pub-hex))
-                                        (or (nil? amt) (and (integer? amt) (pos? amt))))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :reconfigure-membership
-                           (let [raw-rcpt (or (:receipt base-event) base-event)
-                                 vals-coll (:validators raw-rcpt)
-                                 mesh-coll (:mesh-nodes raw-rcpt)
-                                 sig (:signature raw-rcpt)]
-                             (when (and (coll? vals-coll)
-                                        (seq vals-coll)
-                                        (some? mesh-coll)
-                                        (string? sig)
-                                        (not (str/blank? sig)))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :principal-rotate
-                           (let [rec (:record base-event)]
-                             (when (and (map? rec)
-                                        (string? (:prev-principal-id rec))
-                                        (string? (:new-principal-id rec))
-                                        (map? (:prev-proof rec))
-                                        (map? (:new-proof rec)))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :lock-intent
-                           (let [payer (:payer base-event)
-                                 v1-payer? (and (string? payer) (str/starts-with? (str/lower-case payer) "echp1"))
-                                 payer-ok? (if v1-payer?
-                                             (verify-v1-event-principal-proof? base-event payer opts)
-                                             (or (nil? payer) (= payer agent-pub-hex)))
-                                 effective-payer (if v1-payer? payer agent-pub-hex)
-                                 receiver (:receiver base-event)
-                                 amount (:amount base-event)
-                                 deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
-                                 expires-epoch (:expires-epoch base-event)
-                                 created-epoch (or (:created-epoch base-event) (:epoch base-event))
-                                 bounty-id-ok? (or (not (contains? base-event :bounty-id))
-                                                   (let [bid (:bounty-id base-event)]
-                                                     (and (string? bid)
-                                                          (not (str/blank? bid))
-                                                          (not (re-find #"[\|\r\n]" bid)))))
-                                 take-bps-ok? (or (not (contains? base-event :take-bps))
-                                                  (let [tb (:take-bps base-event)]
-                                                    (and (integer? tb)
-                                                         (<= 1 (long tb) burn/max-settlement-take-bps))))]
-                             (when (and payer-ok?
-                                        bounty-id-ok?
-                                        take-bps-ok?
-                                        (string? receiver)
-                                        (not (str/blank? receiver))
-                                        (not= agent-pub-hex receiver)
-                                        (not= effective-payer receiver)
-                                        (integer? amount)
-                                        (pos? amount)
-                                        (string? deliverable-hash)
-                                        (escrow/valid-deliverable-hash? deliverable-hash)
-                                        (integer? expires-epoch)
-                                        (or (not v1-payer?) (integer? (:created-epoch base-event)))
-                                        (if (some? created-epoch)
-                                          (and (integer? created-epoch) (> expires-epoch created-epoch))
-                                          (pos? expires-epoch)))
-                               (cond-> (-> base-event
-                                           (dissoc :sender :sender-pubkey-bytes :rng)
-                                           (assoc :sender agent-pub-hex
-                                                  :payer effective-payer
-                                                  :sender-pubkey-bytes agent-pub-bytes
-                                                  :rng (make-event-rng)))
-                                 (and (not v1-payer?) (nil? (:created-epoch base-event)) (some? created-epoch))
-                                 (assoc :created-epoch created-epoch))))
-
-                           :release-intent
-                           (let [escrow-id (:escrow-id base-event)
-                                 preimage (:preimage base-event)
-                                 payer-sig (:payer-signature base-event)
-                                 bounty-id-ok? (or (not (contains? base-event :bounty-id))
-                                                   (let [bid (:bounty-id base-event)]
-                                                     (and (string? bid)
-                                                          (not (str/blank? bid))
-                                                          (not (re-find #"[\|\r\n]" bid)))))]
-                             (when (and (string? escrow-id)
-                                        (not (str/blank? escrow-id))
-                                        bounty-id-ok?
-                                        (or (nil? preimage) (string? preimage))
-                                        (or (nil? payer-sig) (string? payer-sig)))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :refund-intent
-                           (let [escrow-id (:escrow-id base-event)]
-                             (when (and (string? escrow-id)
-                                        (not (str/blank? escrow-id)))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :bounty-create
-                           (let [canon-id (fn [s]
-                                            (when (and (string? s) (not (str/blank? s)))
-                                              (let [t (str/trim s)
-                                                    n (if (re-matches #"[0-9a-fA-F]{64}" t)
-                                                        (str "302a300506032b6570032100" (str/lower-case t))
-                                                        t)
-                                                    r (principal/normalize-id n {:allow-v0? true})]
-                                                (when (:ok? r) (:principal-id r)))))
-                                 bounty-id (:bounty-id base-event)
-                                 m-pub (or (:maintainer-pubkey base-event) (:payer base-event) agent-pub-hex)
-                                 m-canon (canon-id m-pub)
-                                 agent-canon (or (canon-id agent-pub-hex) agent-pub-hex)
-                                 gross (long (or (:gross-amount base-event) (:amount base-event) 0))
-                                 v1-m? (and (string? m-canon) (str/starts-with? m-canon "echp1"))
-                                 m-ok? (if v1-m?
-                                         (verify-v1-event-principal-proof? base-event m-canon opts)
-                                         (and (some? m-canon) (= m-canon agent-canon)))]
-                             (when (and m-ok?
-                                        (string? bounty-id)
-                                        (not (str/blank? bounty-id))
-                                        (pos? gross))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :maintainer-pubkey m-pub
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :bounty-settle
-                           (let [canon-id (fn [s]
-                                            (when (and (string? s) (not (str/blank? s)))
-                                              (let [t (str/trim s)
-                                                    n (if (re-matches #"[0-9a-fA-F]{64}" t)
-                                                        (str "302a300506032b6570032100" (str/lower-case t))
-                                                        t)
-                                                    r (principal/normalize-id n {:allow-v0? true})]
-                                                (when (:ok? r) (:principal-id r)))))
-                                 reg (:rotation-registry opts)
-                                 bounty-id (:bounty-id base-event)
-                                 m-pub (or (:maintainer-pubkey base-event) agent-pub-hex)
-                                 m-canon (canon-id m-pub)
-                                 agent-canon (or (canon-id agent-pub-hex) agent-pub-hex)
-                                 b-pub (:builder-pubkey base-event)
-                                 a-pub (:auditor-pubkey base-event)
-                                 claim (:claim base-event)
-                                 role-aliases (fn [& ids]
-                                                (reduce (fn [acc id]
-                                                          (if-let [als (principal/identity-alias-set id reg)]
-                                                            (into acc als)
-                                                            acc))
-                                                        #{}
-                                                        ids))
-                                 m-als (when m-canon
-                                         (role-aliases m-canon agent-canon (get-in claim [:maintainer :pubkey])))
-                                 b-als (when (principal/identity-alias-set b-pub reg)
-                                         (role-aliases b-pub (get-in claim [:builder :pubkey])))
-                                 a-als (when (principal/identity-alias-set a-pub reg)
-                                         (role-aliases a-pub (get-in claim [:auditor :pubkey])))
-                                 v1-m? (and (string? m-canon) (str/starts-with? m-canon "echp1"))
-                                 m-ok? (if v1-m?
-                                         (verify-v1-event-principal-proof? base-event m-canon opts)
-                                         (and (some? m-canon) (= m-canon agent-canon)))]
-                             (when (and m-ok?
-                                        (string? bounty-id)
-                                        (not (str/blank? bounty-id))
-                                        (principal/identity-aliases-disjoint? b-als a-als)
-                                        (principal/identity-aliases-disjoint? m-als b-als)
-                                        (principal/identity-aliases-disjoint? m-als a-als)
-                                        (map? claim))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :maintainer-pubkey m-pub
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           (:htlc-lock :htlc-claim :htlc-refund)
-                           (let [hid (:htlc-id base-event)
-                                 actor (case ev-type :htlc-lock (:payer base-event) :htlc-claim (:caller base-event) nil)
-                                 v1? (and (string? actor) (str/starts-with? (str/lower-case actor) "echp1"))
-                                 auth? (or (= :htlc-refund ev-type)
-                                           (if v1?
-                                             (verify-v1-event-principal-proof? base-event actor opts)
-                                             (or (nil? actor) (= actor agent-pub-hex))))
-                                 eff-actor (if v1? actor agent-pub-hex)]
-                             (when (and auth? (string? hid) (not (str/blank? hid)))
-                               (cond-> (assoc base-event :sender agent-pub-hex :sender-pubkey-bytes agent-pub-bytes :rng (make-event-rng))
-                                 (= :htlc-lock ev-type) (assoc :payer eff-actor)
-                                 (= :htlc-claim ev-type) (assoc :caller eff-actor))))
-
-                           :query-chain-state
-                           (let [q-pk (or (:pubkey base-event) agent-pub-hex)
-                                 trimmed (when (string? q-pk) (str/trim q-pk))
-                                 valid-ed? (and (string? trimmed)
-                                                (boolean (re-matches #"^(?:302a300506032b6570032100)?[0-9a-fA-F]{64}$" trimmed)))
-                                 valid-v1? (and (string? trimmed)
-                                                (str/starts-with? (str/lower-case trimmed) "echp1")
-                                                (true? (:ok? (principal/normalize-id trimmed {:allow-v0? false}))))]
-                             (when (or valid-ed? valid-v1?)
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :pubkey (str/lower-case trimmed)
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :artifact-blob-chunk-req
-                           (let [req-cid (:cid base-event)
-                                 req-off (long (or (:offset base-event) 0))
-                                 req-len (long (or (:length base-event) 196608))]
-                             (when (and (string? req-cid)
-                                        (re-matches #"^[0-9a-fA-F]{64}$" (str/trim req-cid))
-                                        (>= req-off 0)
-                                        (pos? req-len)
-                                        (<= req-len 262144))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :cid (str/lower-case (str/trim req-cid))
-                                          :offset req-off
-                                          :length req-len
-                                          :sender-pubkey-bytes agent-pub-bytes))))
-
-                           :register-home-set
-                           (let [callee (:callee base-event)
-                                 raw-candidates (or (:candidates base-event) [])
-                                 candidates (mapv (fn [c]
-                                                    (if (contains? c :node-id)
-                                                      (assoc c :node-id (rendezvous/normalize-home-node (:node-id c)))
-                                                      c))
-                                                  raw-candidates)]
-                             (when (or (nil? callee) (= callee agent-pub-hex))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :callee agent-pub-hex
-                                          :candidates candidates
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :on-deliver
-                           (let [p (:payload base-event)
-                                 p-bytes (cond
-                                           (bytes? p) p
-                                           (sequential? p) (seq->bytes p)
-                                           :else nil)]
-                             (when p-bytes
-                               (let [p-data (or (try (let [v (fressian/decode p-bytes)]
-                                                       (when (or (map? v) (record? v)) v))
-                                                     (catch #?(:clj Exception :cljs :default) _ nil))
-                                                (try (when-let [p-str (try (fressian/bytes->utf8 p-bytes)
-                                                                           (catch #?(:clj Exception :cljs :default) _ nil))]
-                                                       (edn/read-string {:default tagged-literal
-                                                                         :readers {'bitecho.economy.account.Transfer account/map->Transfer
-                                                                                   'bitecho.economy.account.AccountState account/map->AccountState}}
-                                                                        p-str))
-                                                     (catch #?(:clj Exception :cljs :default) _ nil)))
-                                     raw-transfer (when (and (map? p-data) (:transfer p-data))
-                                                    (:transfer p-data))
-                                     transfer-map (when raw-transfer
-                                                    (if (tagged-literal? raw-transfer)
-                                                      (:form raw-transfer)
-                                                      (reduce-kv assoc {} raw-transfer)))
-                                     pproof (when (map? transfer-map) (:principal-proof transfer-map))
-                                     pqc-ok? (when (and (map? transfer-map)
-                                                        (map? pproof)
-                                                        (string? (:sender transfer-map)))
-                                               (let [unsigned-pqc (reduce-kv assoc (sorted-map)
-                                                                             (fressian/strip-untrusted-crypto-tags
-                                                                              (dissoc transfer-map :signature :principal-proof)))
-                                                     tx-bytes (fressian/encode-canonical unsigned-pqc)
-                                                     dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
-                                                 (true? (:ok? (principal/verify-principal-proof
-                                                               (:sender transfer-map)
-                                                               tx-bytes
-                                                               pproof
-                                                               dsa-prov
-                                                               {:context :tx :allow-v0? false})))))
-                                     sig (:signature transfer-map)
-                                     tx-sig-bytes (cond
-                                                    (bytes? sig) sig
-                                                    (and (sequential? sig) (seq sig)) (seq->bytes sig)
-                                                    (and (string? sig) (not (str/blank? sig)))
-                                                    (if (re-matches #"^[0-9a-fA-F]+$" sig)
-                                                      (basalt/hex->bytes sig)
-                                                      (fressian/utf8->bytes sig))
-                                                    :else nil)
-                                     unsigned-tx (when (map? transfer-map)
-                                                   (reduce-kv assoc (sorted-map) (dissoc transfer-map :signature)))]
-                                 (when (and (map? transfer-map)
-                                            (if (map? pproof)
-                                              (boolean pqc-ok?)
-                                              (and (= (:sender transfer-map) agent-pub-hex)
-                                                   (some? tx-sig-bytes)
-                                                   (some? unsigned-tx)
-                                                   (crypto/verify-canonical agent-pub-bytes unsigned-tx tx-sig-bytes))))
-                                   (-> base-event
-                                       (dissoc :sender :sender-pubkey-bytes :rng)
-                                       (assoc :sender (if (map? pproof) (:sender transfer-map) agent-pub-hex)
-                                              :payload p-bytes
-                                              :sender-pubkey-bytes agent-pub-bytes
-                                              :rng (make-event-rng)))))))
-
-                           :submit-vouchers
-                           (let [vouchers (:vouchers base-event)
-                                 norm-vouchers (when (and (sequential? vouchers) (seq vouchers))
-                                                 (mapv (fn [v]
-                                                         (let [hn (rendezvous/normalize-home-node (:home-node v))]
-                                                           (when (and (string? hn) (not (str/blank? hn)))
-                                                             (assoc v :home-node hn))))
-                                                       vouchers))]
-                             (when (and (sequential? norm-vouchers)
-                                        (seq norm-vouchers)
-                                        (every? some? norm-vouchers)
-                                        (every? (fn [v]
-                                                  (let [ack (if (record? v)
-                                                              v
-                                                              (try (rendezvous/map->DeliveryAck v)
-                                                                   (catch #?(:clj Exception :cljs :default) _ nil)))]
-                                                    (and ack (rendezvous/verify-delivery-ack ack))))
-                                                norm-vouchers))
-                               (-> base-event
-                                   (dissoc :sender :sender-pubkey-bytes :rng)
-                                   (assoc :sender agent-pub-hex
-                                          :vouchers norm-vouchers
-                                          :sender-pubkey-bytes agent-pub-bytes
-                                          :rng (make-event-rng)))))
-
-                           :receive-offer-header
-                           (if (contains? base-event :home-node)
-                             (let [hn (rendezvous/normalize-home-node (:home-node base-event))]
-                               (when (and (string? hn) (not (str/blank? hn)))
-                                 (-> base-event
-                                     (dissoc :sender :sender-pubkey-bytes :rng)
-                                     (assoc :sender agent-pub-hex
-                                            :home-node hn
-                                            :sender-pubkey-bytes agent-pub-bytes
-                                            :rng (make-event-rng)))))
-                             (-> base-event
-                                 (dissoc :sender :sender-pubkey-bytes :rng)
-                                 (assoc :sender agent-pub-hex
-                                        :sender-pubkey-bytes agent-pub-bytes
-                                        :rng (make-event-rng))))
-
-                     ;; Default for other allowed events: :receive-gossip, :receive-summary, :receive-pull-request
-                           (-> base-event
-                               (dissoc :sender :sender-pubkey-bytes :rng)
-                               (assoc :sender agent-pub-hex
-                                      :sender-pubkey-bytes agent-pub-bytes
-                                      :rng (make-event-rng))))))))))))))
+       (when (and (:ok? inbound)
+                  (= 2 (:wire-version inbound))
+                  (map? (:v1-message inbound))
+                  (contains? allowed-agent-events (:type (:v1-message inbound))))
+         (validate-v2-agent-event (:v1-message inbound) (:verified-sender inbound) opts)))
      (catch #?(:clj Exception :cljs :default) _ nil))))
 
 ;; =============================================================================
@@ -2307,6 +2176,8 @@
         msg (cond
               (map? (:message thawed)) (:message thawed)
               (and (map? (:event thawed)) (map? (:message (:event thawed)))) (:message (:event thawed))
+              (and (= 2 (:v thawed)) (= :gossip/msg (:t thawed)) (map? (get-in thawed [:body :body])))
+              (get-in thawed [:body :body])
               :else nil)]
     (or (:message-id msg)
         (:message_id msg)
@@ -2355,6 +2226,8 @@
         msg (cond
               (map? (:message thawed)) (:message thawed)
               (and (map? (:event thawed)) (map? (:message (:event thawed)))) (:message (:event thawed))
+              (and (= 2 (:v thawed)) (= :gossip/msg (:t thawed)) (map? (get-in thawed [:body :body])))
+              (get-in thawed [:body :body])
               (map? thawed) thawed
               :else nil)
         raw-payload (:payload msg)
@@ -2364,6 +2237,7 @@
                                                   (catch #?(:clj Exception :cljs :default) _ nil))
                         :else nil)
         sub (or (:subnet-id thawed) (:subnet_id thawed) (get thawed "subnet_id")
+                (when (= 2 (:v thawed)) (or (:subnet thawed) (get-in thawed [:body :subnet])))
                 (:subnet-id msg) (:subnet_id msg) (get msg "subnet_id")
                 (:subnet-id inner-payload) (:subnet_id inner-payload) (get inner-payload "subnet_id"))]
     (when (and (string? sub) (not (str/blank? sub)))
@@ -2531,14 +2405,26 @@
     :bounty-settle
     :htlc-lock
     :htlc-claim
-    :htlc-refund})
+    :htlc-refund
+    :channel-offer
+    :channel-accept
+    :channel-close
+    :p2p-offer
+    :p2p-answer
+    :p2p-hub-relay
+    :p2p-link-bind
+    :p2p-ping
+    :p2p-pong
+    :rpc-req
+    :sealed-message
+    :session-ack
+    :rendezvous-offer-header
+    :rendezvous-ack-voucher
+    :rendezvous-reveal
+    :receive-ack-voucher
+    :receive-reveal})
 
 (defn valid-network-event?
   "Validates if an incoming event map from the external network is in the whitelist."
   [event]
   (contains? allowed-network-events (:type event)))
-
-(defn record-shadow-pin-observation
-  "Wave 36 pure thin wrapper delegating shadow pin observation to `bitecho.rpc.envelope-v2`."
-  [env2-state obs]
-  (env2/record-shadow-pin-observation env2-state obs))

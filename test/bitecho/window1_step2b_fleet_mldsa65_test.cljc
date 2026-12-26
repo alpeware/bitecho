@@ -440,9 +440,9 @@
       (is (true? (get wire "require_pqc_validator_qc")))
       (is (true? (get wire "validator_pqc_qc_ready")))
       (is (true? (get wire "env2_read")))
-      (is (false? (get wire "env2_emit")))
-      (is (false? (get wire "env2_pin_enforce")))
-      (is (false? (get wire "env2_pin_persist"))))))
+      (is (true? (get wire "env2_emit")))
+      (is (true? (get wire "env2_pin_enforce")))
+      (is (= "enforcing" (get wire "env2_pin_status"))))))
 
 ;; =============================================================================
 ;; 5. Step 2b-Hotfix: Compact Proof + Quorum-Capped Ancestors + 224 KiB Budget

@@ -156,70 +156,26 @@
       (throw (ex-info (str "Invalid pre-auth cookie policy: " (name (err-or ck-pol :invalid-pre-auth-cookie-policy))) ck-pol)))
     (swap! runtime-metrics-atom update :defense-state server-shared/apply-pre-auth-cookie-policy-to-defense-state ck-pol)))
 
-(defn- resolve-shadow-pin-policy
-  [policy-ctx]
-  (when (map? policy-ctx)
-    (let [vnode (:validator-node policy-ctx)
-          sa (or (when vnode (:state-atom vnode)) (:state-atom policy-ctx))
-          ra (:relay-atom policy-ctx)
-          pctx (if (and ra (nil? (:relay-state policy-ctx)))
-                 (assoc policy-ctx :relay-state @ra)
-                 policy-ctx)]
-      (server-shared/resolve-server-shadow-pin-policy pctx (when sa @sa)))))
-
-(defn- persist-env2-shadow-pins!
-  [policy force?]
-  (when-let [state-dir (:state-dir policy)]
-    (let [now-ms (.now js/Date)
-          plan (server-shared/plan-server-shadow-pin-persist @runtime-metrics-atom policy now-ms force?)]
-      (when (:write? plan)
-        (let [dest (.join node-path state-dir "env2-shadow-pins.edn")
-              body (pr-str (:payload plan))]
-          (swap! runtime-metrics-atom
-                 #(-> % (assoc :shadow-pins-last-saved-ms now-ms)
-                      (assoc-in [:env2-metrics :shadow-pins-dirty?] false)))
-          (if force?
-            (try (node-shell/atomic-write-file! dest body 0600) (catch :default _ nil))
-            (-> (node-shell/atomic-write-file-async! dest body 0600)
-                (.catch (fn [_] nil)))))))))
-
-(defn- hydrate-env2-shadow-pins-on-boot!
-  [policy]
-  (let [state-dir (:state-dir policy)
-        fpath (when (string? state-dir) (.join node-path state-dir "env2-shadow-pins.edn"))
-        persisted (when (and (true? (:pin-persist? policy)) fpath (.existsSync node-fs fpath))
-                    (try-nil #(edn/read-string (.readFileSync node-fs fpath "utf8"))))]
-    (swap! runtime-metrics-atom update :env2-metrics
-           server-shared/hydrate-server-env2-pins
-           persisted
-           (assoc (or policy {}) :current-epoch (:epoch policy)))))
-
 (declare log-diagnostic!)
 
 (defn- record-node-env2-metric!
-  "Records a Wave 30A/39/46 Envelope v2 metric event & pin observation into `runtime-metrics-atom` (0 new atoms).
+  "Records a Gate G-A (Wave 49b) Envelope v2 metric event into `runtime-metrics-atom` (0 new atoms).
    Returns `{:downgrade-rejected? bool :downgrade-diag map-or-nil}`."
   ([metric-event] (record-node-env2-metric! metric-event nil))
-  ([metric-event policy-ctx]
+  ([metric-event _policy-ctx]
    (if-not (map? metric-event)
      {:downgrade-rejected? false :downgrade-diag nil}
-     (let [pol (resolve-shadow-pin-policy policy-ctx)
-           prev-wr (long0 (get-in @runtime-metrics-atom [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]))
-           res-box (volatile! {:downgrade-rejected? false :downgrade-diag nil})
-           next-rt (swap! runtime-metrics-atom
-                          (fn [rtm]
-                            (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics rtm) metric-event pol)]
-                              (vreset! res-box det)
-                              (assoc rtm :env2-metrics (:metrics det)))))
-           det @res-box
-           next-wr (long0 (get-in next-rt [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]))]
-       (when (and (> next-wr prev-wr) (or (<= next-wr 20) (zero? (mod next-wr 10))))
-         (when-let [d (or (:downgrade-diag det) (get-in next-rt [:env2-metrics :last-downgrade-diag]))]
-           (log-diagnostic! d)))
-       (when (true? (:pin-persist? pol))
-         (persist-env2-shadow-pins! pol false))
-       {:downgrade-rejected? (boolean (:downgrade-rejected? det))
-        :downgrade-diag (:downgrade-diag det)}))))
+     (let [res-box (volatile! {:downgrade-rejected? false :downgrade-diag nil})]
+       (swap! runtime-metrics-atom
+              (fn [rtm]
+                (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics rtm) metric-event nil)]
+                  (vreset! res-box det)
+                  (assoc rtm :env2-metrics (:metrics det)))))
+       (let [det @res-box]
+         (when-let [d (:downgrade-diag det)]
+           (log-diagnostic! d))
+         {:downgrade-rejected? (boolean (:downgrade-rejected? det))
+          :downgrade-diag (:downgrade-diag det)})))))
 
 (defn- init-cursor!
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
@@ -2052,9 +2008,8 @@
                                                                            (when-let [sa (get-in rt [:validator-node :state-atom])]
                                                                              (:validator-keys @sa))))))
                                    :envelope-v2-read? (boolean (:envelope-v2-read? env2-pol true))
-                                   :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol false))
-                                   :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol false))
-                                   :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-pol false))
+                                   :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol true))
+                                   :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol true))
                                    :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
                                    :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
                                    :cell-shadow-mode (or (get-in live-st [:cell-shadow :mode])
@@ -2852,21 +2807,14 @@
      (case (:mode plan)
        :local-validator
        (try
-         (let [raw-env (:envelope eff)
+         (let [raw-env (or (:wire-bytes eff) (:envelope eff))
                env (if (fressian/bytes? raw-env)
-                     (try (fressian/decode-wire raw-env) (catch :default _ raw-env))
+                     (try (fressian/decode-wire raw-env) (catch :default _ (:envelope eff)))
                      raw-env)
-               ev-type (when (map? env) (or (get-in env [:event :type]) (:type env)))
-               gossip-msg (when (map? env)
-                            (if (= :receive-gossip ev-type)
-                              (or (get-in env [:event :message]) (:message env))
-                              (or (:message env) (get-in env [:event :message]))))
-               sub-id (or (when (map? env) (:subnet-id env))
-                          (when (map? env) (get-in env [:event :subnet-id]))
-                          "global")]
+               {:keys [gossip-msg sub-id]} (server-shared/project-relay-forward-envelope env)]
            (cond
              gossip-msg
-             (let [sender-pk (or (when (map? env) (:agent-pubkey env))
+             (let [sender-pk (or (when (map? env) (or (:from env) (:agent-pubkey env)))
                                  (:default-sender rt)
                                  (get-in vnode [:identity :pubkey-hex]))
                    gossip-ev {:type :receive-gossip
@@ -2878,9 +2826,11 @@
                (when-let [acs (:agent-conns vnode)]
                  (forward-gossip-to-agents!
                   acs
-                  (fressian/encode-wire {:type :receive-gossip
-                                         :subnet-id sub-id
-                                         :message gossip-msg})
+                  (if (and (map? env) (= 2 (:v env)))
+                    (core-mesh/encode-agent-envelope-wire env)
+                    (fressian/encode-wire {:type :receive-gossip
+                                           :subnet-id sub-id
+                                           :message gossip-msg}))
                   nil)))
 
              ;; BIP-026 S1.1 (B8) + Wave 30A: Forward all valid v1/v2 wrap-agent-event receipts into consensus!
@@ -3022,10 +2972,14 @@
                 (send-429-action! res def-dec))
 
             :else
-            (let [v1-res (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
-                           (record-node-env2-metric! v1-ev rt))]
+            (let [v1-res (when (and (map? auth-src) (= 1 (:wire-version auth-src)))
+                           (record-node-env2-metric! {:type :rx-v1
+                                                      :peer-id (:source-pubkey auth-src)
+                                                      :authenticated? (true? (:authenticated? auth-src))
+                                                      :event-type (:event-type auth-src)}
+                                                     rt))]
               (if (:downgrade-rejected? v1-res)
-                (send-err! res 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-downgrade-rejected)))
+                (send-err! res 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-v1-wire-retired)))
                 (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                       rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
                       rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
@@ -5772,17 +5726,18 @@
                             _ (when-let [d (:diagnose b-res)] (log-diagnostic! d))
                             p-res (server-shared/wrap-server-agent-event-and-track p-req auth-pub auth-priv nil env2-opts)
                             _ (record-node-env2-metric! (:metric-event p-res))
-                            _ (when-let [d (:diagnose p-res)] (log-diagnostic! d))
-                            b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (:envelope b-res)))
-                            p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (:envelope p-res)))]
-                        (post-https-artifact!
-                         h "/relay/v1/send" "application/octet-stream" b-wire nil
-                         (fn [ok1 _]
-                           (if-not ok1
-                             (try-host! (inc idx))
-                             (post-https-artifact!
-                              h "/relay/v1/send" "application/octet-stream" p-wire nil
-                              (fn [ok2 _] (when-not ok2 (try-host! (inc idx)))))))))))]
+                            _ (when-let [d (:diagnose p-res)] (log-diagnostic! d))]
+                        (when (and (:envelope b-res) (:envelope p-res))
+                          (let [b-wire (u8->buf (core-mesh/encode-agent-envelope-wire (:envelope b-res)))
+                                p-wire (u8->buf (core-mesh/encode-agent-envelope-wire (:envelope p-res)))]
+                            (post-https-artifact!
+                             h "/relay/v1/send" "application/octet-stream" b-wire nil
+                             (fn [ok1 _]
+                               (if-not ok1
+                                 (try-host! (inc idx))
+                                 (post-https-artifact!
+                                  h "/relay/v1/send" "application/octet-stream" p-wire nil
+                                  (fn [ok2 _] (when-not ok2 (try-host! (inc idx)))))))))))))]
               (try-host! 0)))))
       :on-error-fn
       (fn [nid e]
@@ -6528,11 +6483,7 @@
                     snapshot-file @state-atom true
                     {:node-id node-id
                      :keep-epochs (:snapshot-keep-epochs config)
-                     :min-keep (:snapshot-min-keep config)}))
-                 (when-not (:embedded? opts)
-                   (persist-env2-shadow-pins! (resolve-shadow-pin-policy ctx) true)))
-         _ (when-not (:embedded? opts)
-             (hydrate-env2-shadow-pins-on-boot! (resolve-shadow-pin-policy ctx)))
+                     :min-keep (:snapshot-min-keep config)})))
          _ (when (and (not (:embedded? opts)) (:auto-update-pointer config))
              (swap! val-aux-atom assoc :stop-updater
                     (start-full-node-auto-updater!
@@ -7425,7 +7376,6 @@
             (swap! rt-atom assoc :validator-node vnode)
             (swap! stop-fns conj (:stop! vnode))))
         (let [rt @rt-atom]
-          (hydrate-env2-shadow-pins-on-boot! (resolve-shadow-pin-policy rt))
       ;; Heartbeat loop
           (when-let [hb-timer (start-peer-heartbeat-loop! config rt)]
             (swap! stop-fns conj #(js/clearInterval hb-timer)))
@@ -7577,7 +7527,6 @@
           (install-graceful-shutdown!
            {:mark-shutting-down? true
             :on-pre-stop! (fn []
-                            (persist-env2-shadow-pins! (resolve-shadow-pin-policy @rt-atom) true)
                             (-> (flush-pending-pointer-snapshot!) (.catch (fn [_] nil))))
             :on-stop! (fn []
                         (doseq [f @stop-fns] (try-nil f))

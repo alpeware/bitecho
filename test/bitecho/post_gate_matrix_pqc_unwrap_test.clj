@@ -59,9 +59,9 @@
 (defn- make-light-state
   [id epoch balance]
   (-> (hub-pers/init-light-state {:pubkey (:ed-pub-hex id)
-                                    :principal-id (:principal-id id)
-                                    :sig-alg :mldsa65}
-                                   {:network-uri "devnet.bitecho.org"})
+                                  :principal-id (:principal-id id)
+                                  :sig-alg :mldsa65}
+                                 {:network-uri "devnet.bitecho.org"})
       (assoc :epoch epoch
              :chain-epoch epoch
              :account {:balance balance :spendable balance :seq 0 :deps []})))
@@ -71,7 +71,21 @@
   {:principal-id (:principal-id id)
    :mldsa65-pk-hex (:mldsa-pk-hex id)
    :mldsa65-privkey-bytes (:private-key (:mldsa-kp id))
+   :mldsa65-signer {:signer-alg :mldsa65
+                    :signer-pk (:public-key (:mldsa-kp id))
+                    :signer-sk (:private-key (:mldsa-kp id))
+                    :principal-id (:principal-id id)}
+   :envelope-v2-emit? true
+   :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
    :dsa-provider dsa-prov})
+
+(defn- env-inner-event
+  [env]
+  (or (get-in env [:body :payload :event]) (:event env)))
+
+(defn- wrap-id-v2
+  [ev id]
+  (core-mesh/wrap-agent-event ev (:ed-pub-hex id) (:private (:ed-kp id)) nil (make-mldsa-opts id)))
 
 (defn- make-sm-state
   [payer-id receiver-id epoch payer-bal receiver-bal]
@@ -117,13 +131,13 @@
       (is (= 9500 (get-in sm1-shell [:ledger (:principal-id payer) :balance])))
       (is (> (get-in sm1 [:ledger (:principal-id receiver) :balance]) 1000))
       ;; Tampered amount after signing must be rejected by both core/mesh and shell/mesh unwrap
-      (let [tampered-ev (assoc (:event env) :amount 999)
-            tampered-env (#'hub-common/wrap-agent-event tampered-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))]
+      (let [tampered-ev (assoc (env-inner-event env) :amount 999)
+            tampered-env (wrap-id-v2 tampered-ev payer)]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event tampered-env {:current-epoch 120 :dsa-provider dsa-prov})))
         (is (nil? (shell-mesh/unwrap-authenticated-agent-event tampered-env {:current-epoch 120 :dsa-provider dsa-prov}))))
       ;; Missing principal-proof on echp1 payer must be rejected fail-closed
-      (let [unsigned-ev (dissoc (:event env) :principal-proof)
-            unsigned-env (#'hub-common/wrap-agent-event unsigned-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))]
+      (let [unsigned-ev (dissoc (env-inner-event env) :principal-proof)
+            unsigned-env (wrap-id-v2 unsigned-ev payer)]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event unsigned-env {:current-epoch 120 :dsa-provider dsa-prov})))
         (is (nil? (shell-mesh/unwrap-authenticated-agent-event unsigned-env {:current-epoch 120 :dsa-provider dsa-prov})))))))
 
@@ -189,18 +203,15 @@
 (deftest query-chain-state-accepts-valid-echp1-and-rejects-malformed
   (testing "core/mesh and shell/mesh :query-chain-state accept valid echp1... and reject malformed strings"
     (let [id (make-rotated-identity 100)
-          valid-env (#'hub-common/wrap-agent-event
+          valid-env (wrap-id-v2
                      {:type :query-chain-state :pubkey (:principal-id id)}
-                     (:ed-pub-hex id)
-                     (:private (:ed-kp id)))
-          bad-env (#'hub-common/wrap-agent-event
+                     id)
+          bad-env (wrap-id-v2
                    {:type :query-chain-state :pubkey "echp1invalidchecksum000000000"}
-                   (:ed-pub-hex id)
-                   (:private (:ed-kp id)))
-          ed-env (#'hub-common/wrap-agent-event
+                   id)
+          ed-env (wrap-id-v2
                   {:type :query-chain-state :pubkey (:ed-pub-hex id)}
-                  (:ed-pub-hex id)
-                  (:private (:ed-kp id)))
+                  id)
           u-valid-core (core-mesh/unwrap-authenticated-agent-event valid-env {:current-epoch 120})
           u-valid-shell (shell-mesh/unwrap-authenticated-agent-event valid-env {:current-epoch 120})
           u-ed-core (core-mesh/unwrap-authenticated-agent-event ed-env {:current-epoch 120})
@@ -371,8 +382,8 @@
                      {"cmd" "settle-intent" "receiver" (:principal-id receiver) "amount" 300}
                      (:private (:ed-kp payer))
                      opts)
-            victim-ev (:event (first (:net-envelopes cmd-res)))
-            rewrapped (#'hub-common/wrap-agent-event victim-ev (:ed-pub-hex attacker) (:private (:ed-kp attacker)))
+            victim-ev (env-inner-event (first (:net-envelopes cmd-res)))
+            rewrapped (wrap-id-v2 victim-ev attacker)
             u-rewrapped (core-mesh/unwrap-authenticated-agent-event rewrapped {:current-epoch 120 :dsa-provider dsa-prov})
             res (sm/handle-event sm-c u-rewrapped)]
         (is (empty? (get-in res [:state :pending-receipts])))
@@ -390,7 +401,7 @@
                        :epoch 120
                        :receipt-id "lock:e-no-created"}
                       opts)
-            env (#'hub-common/wrap-agent-event bad-lock (:ed-pub-hex payer) (:private (:ed-kp payer)))]
+            env (wrap-id-v2 bad-lock payer)]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event env {:current-epoch 120 :dsa-provider dsa-prov})))
         (is (nil? (shell-mesh/unwrap-authenticated-agent-event env {:current-epoch 120 :dsa-provider dsa-prov})))))
 
@@ -404,7 +415,7 @@
                        :memo "unexpected-extra-field"
                        :receipt-id "intent:extra-memo-1"}
                       opts)
-            env (#'hub-common/wrap-agent-event extra-ev (:ed-pub-hex payer) (:private (:ed-kp payer)))
+            env (wrap-id-v2 extra-ev payer)
             u-core (core-mesh/unwrap-authenticated-agent-event env {:current-epoch 120 :dsa-provider dsa-prov})
             res (sm/handle-event sm-c u-core)]
         (is (empty? (get-in res [:state :pending-receipts])))
@@ -436,7 +447,7 @@
                       :memo "unexpected-release-memo"
                       :receipt-id (str "release:" eid)}
                      opts)
-          rel-env (#'hub-common/wrap-agent-event extra-rel (:ed-pub-hex payer) (:private (:ed-kp payer)))
+          rel-env (wrap-id-v2 extra-rel payer)
           u-rel (core-mesh/unwrap-authenticated-agent-event rel-env {:current-epoch 120 :dsa-provider dsa-prov})
           res-rel (sm/handle-event sm-c u-rel)
           extra-ref (#'hub-econ/attach-event-principal-proof
@@ -446,7 +457,7 @@
                       :memo "unexpected-refund-memo"
                       :receipt-id (str "refund:" eid)}
                      recv-opts)
-          ref-env (#'hub-common/wrap-agent-event extra-ref (:ed-pub-hex receiver) (:private (:ed-kp receiver)))
+          ref-env (wrap-id-v2 extra-ref receiver)
           u-ref (core-mesh/unwrap-authenticated-agent-event ref-env {:current-epoch 120 :dsa-provider dsa-prov})
           res-ref (sm/handle-event sm-c u-ref)]
       (is (empty? (get-in res-rel [:state :pending-receipts])))
@@ -468,7 +479,7 @@
                    "target_bip_cid" "bip-fold39"}
                   (:private (:ed-kp maint))
                   opts)
-          bc-env (some #(when (= :bounty-create (get-in % [:event :type])) %) (:net-envelopes bc-res))
+          bc-env (some #(when (= :bounty-create (:type (env-inner-event %))) %) (:net-envelopes bc-res))
           u-bc-core (core-mesh/unwrap-authenticated-agent-event bc-env {:current-epoch 120 :dsa-provider dsa-prov})
           u-bc-shell (shell-mesh/unwrap-authenticated-agent-event bc-env {:current-epoch 120 :dsa-provider dsa-prov})
           reg (-> (principal/init-rotation-registry)
@@ -508,7 +519,7 @@
                    "auditor" (:principal-id auditor)}
                   (:private (:ed-kp maint))
                   opts)
-          bs-env (some #(when (= :bounty-settle (get-in % [:event :type])) %) (:net-envelopes bs-res))
+          bs-env (some #(when (= :bounty-settle (:type (env-inner-event %))) %) (:net-envelopes bs-res))
           u-bs-core (core-mesh/unwrap-authenticated-agent-event bs-env {:current-epoch 121 :dsa-provider dsa-prov})
           u-bs-shell (shell-mesh/unwrap-authenticated-agent-event bs-env {:current-epoch 121 :dsa-provider dsa-prov})
           sm-staged-bs (sm/handle-event sm-after-bc u-bs-core)

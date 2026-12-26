@@ -846,7 +846,10 @@
       :message-id (str "msg-0x04-" amount)
       :payload payload-bytes}
      (:pub-hex carrier)
-     (:priv carrier))))
+     (:priv carrier)
+     nil
+     {:mldsa65-signer (let [s (first signers)]
+                        (assoc (:signer-map s) :principal-id (:principal-id s)))})))
 
 (defn- make-0x04-consensus-sm-state
   "Builds a minimal consensus-mode state_machine state with an empty `:rotation-registry`
@@ -920,7 +923,9 @@
                                  :message-id "msg-0x04-mutated"
                                  :payload (fressian/encode-canonical {:transfer tampered-tx})}
                                 (:pub-hex carrier)
-                                (:priv carrier))]
+                                (:priv carrier)
+                                nil
+                                {:mldsa65-signer (assoc (:signer-map m1) :principal-id (:principal-id m1))})]
         (is (nil? (core-mesh/unwrap-authenticated-agent-event env-forged-sender unwrap-opts)))
         (is (nil? (core-mesh/unwrap-authenticated-agent-event env-mutated-sender unwrap-opts)))
         #?(:clj

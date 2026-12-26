@@ -262,6 +262,7 @@
       :current-epoch (long (or (:current-epoch opts) 0))
       :revoked-dac-ids (into #{} (or (:revoked-dac-ids opts) []))
       :circle-subnets (:circle-subnets opts)
+      :rotation-registry (:rotation-registry opts)
       :cached-chain-state (:cached-chain-state opts)
       :pending-burn-epoch (long (or (get-in opts [:cached-chain-state :epoch]) 0))
       :pending-burn-by-sender {}
@@ -362,7 +363,8 @@
                                                       :trust-anchors trust-anchors
                                                       :current-epoch eff-epoch
                                                       :revoked-dac-ids revoked
-                                                      :required-scope "broadcast"}))))]
+                                                      :required-scope "broadcast"
+                                                      :rotation-registry rot-reg}))))]
         (if (or allowlisted? dac-ok?)
           {:admitted? true :policy mode}
           {:admitted? false :policy mode :reason :subnet-speak-denied}))
@@ -391,6 +393,9 @@
               (valid-sub (get-in decoded [:message :subnet-id]))
               (valid-sub (get-in decoded [:message "subnet_id"]))
               (valid-sub (get-in decoded [:event :subnet-id]))
+              (when (= 2 (:v decoded))
+                (or (valid-sub (get-in decoded [:body :subnet]))
+                    (valid-sub (:subnet decoded))))
               (valid-sub (:subnet-id decoded))
               (valid-sub (get decoded "subnet_id")))))))
 
@@ -409,6 +414,7 @@
   [pk]
   (or (canonical-raw32-pubkey-hex pk)
       (normalize-pubkey-hex pk)
+      (principal/canonical-principal-id pk {:allow-v0? false})
       "__anonymous__"))
 
 (defn check-and-record-welcome-lobby-admission
@@ -566,6 +572,7 @@
         raw-inner (when (map? decoded)
                     (or (get-in decoded [:event :message :payload])
                         (get-in decoded [:message :payload])
+                        (when (= 2 (:v decoded)) (get-in decoded [:body :body :payload]))
                         (:payload decoded)))
         inner-msg (cond
                     (bytes? raw-inner)
@@ -1509,21 +1516,31 @@
                           :channel :http
                           :allow-v0? false})
                 v2-ok? (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:v1-message inbound)))
-                v2-failed? (and (not (:ok? inbound)) (= 2 (:wire-version inbound)))
+                v1-retired? (and (not (:ok? inbound)) (= :env2-v1-wire-retired (:error inbound)))
+                v2-failed? (and (not (:ok? inbound)) (not v1-retired?) (= 2 (:wire-version inbound)))
                 decoded (cond
                           v2-ok? (assoc (:v1-message inbound)
                                         :sender (:verified-sender inbound)
                                         :envelope-version 2)
-                          v2-failed? {:v 2}
+                          (or v1-retired? v2-failed?) {:v 2}
                           :else (or (when (:ok? inbound) (:v1-message inbound))
                                     (try (fressian/decode-wire wire-bytes) (catch #?(:clj Exception :cljs :default) _ nil))
                                     (when (map? raw-env) raw-env)))
                 sig-ok? (if v2-ok?
                           true
-                          (and (not v2-failed?)
+                          (and (not v1-retired?)
+                               (not v2-failed?)
                                (map? decoded)
                                (verify-envelope-signature decoded)))]
             (cond
+              v1-retired?
+              (let [diag {:effect :diagnose :reason :env2-v1-wire-retired :now-ms now-ms}
+                    new-st (-> state
+                               (update-in [:diagnostics :rejected] inc0)
+                               (update-in [:diagnostics :env2-v1-wire-retired] inc0))]
+                {:state new-st :ok? false :error :env2-v1-wire-retired
+                 :response {"ok" false "error" "env2-v1-wire-retired"} :effects [diag]})
+
               (not (map? decoded))
               (let [diag {:effect :diagnose :reason :malformed-envelope :now-ms now-ms}
                     new-st (-> state
@@ -1542,13 +1559,16 @@
               :else
               (let [rot-reg (or (:rotation-registry event) (:rotation-registry state))
                     state-with-rot (if (map? rot-reg) (assoc state :rotation-registry rot-reg) state)
-                    ev-type (or (get-in decoded [:event :type]) (:type decoded))
+                    v2-ev (when (and (map? decoded) (= 2 (:v decoded)))
+                            (env2/envelope-v2->v1-event decoded))
+                    ev-type (or (:type v2-ev) (get-in decoded [:event :type]) (:type decoded))
                     gossip-msg (when (= :receive-gossip ev-type)
-                                 (or (get-in decoded [:event :message]) (:message decoded)))
+                                 (or (:message v2-ev) (get-in decoded [:event :message]) (:message decoded)))
                     burn-amt (when gossip-msg
                                (long (or (:burn-amount gossip-msg) (get gossip-msg "burn-amount") 0)))
                     min-burn (long (get state :min-signaling-burn 100))
-                    raw-inner-payload (or (get-in decoded [:event :message :payload])
+                    raw-inner-payload (or (get-in v2-ev [:message :payload])
+                                          (get-in decoded [:event :message :payload])
                                           (get-in decoded [:message :payload]))
                     inner-msg (when (bytes? raw-inner-payload)
                                 (let [m (try (fressian/decode-wire raw-inner-payload)
@@ -1557,6 +1577,7 @@
                     inner-type (keyword (or (:bitecho/type inner-msg)
                                             (:type inner-msg)
                                             (:bitecho/type decoded)
+                                            (:type v2-ev)
                                             (get-in decoded [:event :type])
                                             (:type decoded)))
                     inner-subnet (resolve-effective-broadcast-subnet-id inner-msg decoded)
@@ -1574,7 +1595,8 @@
                     norm-id (fn [s] (or (normalize-pubkey-hex s)
                                         (principal/canonical-principal-id s {:allow-v0? true})))
                     outer-verified-sender (when broadcast-frame?
-                                            (or (when-let [s (:sender decoded)] (norm-id s))
+                                            (or (when-let [s (:from decoded)] (norm-id s))
+                                                (when-let [s (:sender decoded)] (norm-id s))
                                                 (when-let [s (get-in decoded [:message :sender])] (norm-id s))
                                                 (when-let [s (:agent-pubkey decoded)] (norm-id s))))
                     inner-claimed-sender (when (and broadcast-frame? (map? inner-msg))
@@ -1727,45 +1749,52 @@
                                                  (contains? #{"rendezvous-ack-voucher" "channel-accept"} (str inner-type)))
                             sender (cond
                                      callee-response?
-                                     (or (when-let [s (:callee inner-msg)] (normalize-pubkey-hex s))
-                                         (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
-                                         (when-let [s (:sender decoded)] (normalize-pubkey-hex s)))
+                                     (or (when-let [s (:callee inner-msg)] (norm-id s))
+                                         (when-let [s (:sender inner-msg)] (norm-id s))
+                                         (when-let [s (:sender decoded)] (norm-id s)))
                                      :else
-                                     (or (when-let [s (:sender decoded)] (normalize-pubkey-hex s))
-                                         (when-let [s (get-in decoded [:message :sender])] (normalize-pubkey-hex s))
-                                         (when-let [s (:agent-pubkey decoded)] (normalize-pubkey-hex s))
-                                         (when-let [s (:from decoded)] (normalize-pubkey-hex s))
-                                         (when-let [s (:caller inner-msg)] (normalize-pubkey-hex s))
-                                         (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
+                                     (or (when-let [s (:sender decoded)] (norm-id s))
+                                         (when-let [s (get-in decoded [:message :sender])] (norm-id s))
+                                         (when-let [s (:agent-pubkey decoded)] (norm-id s))
+                                         (when-let [s (:from decoded)] (norm-id s))
+                                         (when-let [s (:caller inner-msg)] (norm-id s))
+                                         (when-let [s (:sender inner-msg)] (norm-id s))
                                          (when snap?
                                            (when-let [s (or (:validator-pubkey decoded)
                                                             (get decoded "validator-pubkey")
                                                             (get decoded "validator_pubkey")
                                                             (:validator decoded)
                                                             (get decoded "validator"))]
-                                             (normalize-pubkey-hex s)))))
+                                             (norm-id s)))))
                             recipient (cond
                                         callee-response?
-                                        (or (when-let [r (:caller inner-msg)] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:event :caller])] (normalize-pubkey-hex r))
-                                            (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
-                                            (when-let [r (:recipient decoded)] (normalize-pubkey-hex r)))
+                                        (or (when-let [r (:caller inner-msg)] (norm-id r))
+                                            (when-let [r (:caller v2-ev)] (norm-id r))
+                                            (when-let [r (get-in decoded [:event :caller])] (norm-id r))
+                                            (when-let [r (:recipient inner-msg)] (norm-id r))
+                                            (when-let [r (:recipient v2-ev)] (norm-id r))
+                                            (when-let [r (get-in decoded [:event :recipient])] (norm-id r))
+                                            (when-let [r (:recipient decoded)] (norm-id r)))
                                         :else
-                                        (or (when-let [r (:recipient decoded)] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:event :to])] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:event :callee])] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:payload :recipient])] (normalize-pubkey-hex r))
-                                            (when-let [r (get-in decoded [:payload :to])] (normalize-pubkey-hex r))
-                                            (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
-                                            (when-let [r (:target-pubkey inner-msg)] (normalize-pubkey-hex r))
-                                            (when-let [r (:to inner-msg)] (normalize-pubkey-hex r))
-                                            (when-let [r (:callee inner-msg)] (normalize-pubkey-hex r))
+                                        (or (when-let [r (:recipient decoded)] (norm-id r))
+                                            (when-let [r (:recipient v2-ev)] (norm-id r))
+                                            (when-let [r (:to v2-ev)] (norm-id r))
+                                            (when-let [r (:callee v2-ev)] (norm-id r))
+                                            (when-let [r (get-in decoded [:event :recipient])] (norm-id r))
+                                            (when-let [r (get-in decoded [:event :to])] (norm-id r))
+                                            (when-let [r (get-in decoded [:event :callee])] (norm-id r))
+                                            (when-let [r (get-in decoded [:payload :recipient])] (norm-id r))
+                                            (when-let [r (get-in decoded [:payload :to])] (norm-id r))
+                                            (when-let [r (:recipient inner-msg)] (norm-id r))
+                                            (when-let [r (:target-pubkey inner-msg)] (norm-id r))
+                                            (when-let [r (:to inner-msg)] (norm-id r))
+                                            (when-let [r (:callee inner-msg)] (norm-id r))
                                             (when snap?
                                               (when-let [r (or (:pubkey decoded) (get decoded "pubkey"))]
-                                                (normalize-pubkey-hex r)))))
+                                                (norm-id r)))))
                             raw-recip (or (:recipient decoded)
+                                          (:recipient v2-ev)
+                                          (when callee-response? (:caller v2-ev))
                                           (get-in decoded [:event :recipient])
                                           (when callee-response? (get-in decoded [:event :caller]))
                                           (get-in decoded [:payload :recipient])
@@ -1773,6 +1802,7 @@
                                           (:recipient inner-msg)
                                           (:target-pubkey inner-msg)
                                           (:callee inner-msg)
+                                          (:callee v2-ev)
                                           (when snap? (or (:pubkey decoded) (get decoded "pubkey"))))
                             validator-only? (and (not snap?)
                                                  (or (and (some? ev-type)
@@ -1786,9 +1816,11 @@
                                            (and (nil? recipient)
                                                 (or (= :broadcast (:type decoded))
                                                     (= :p2p-broadcast (:type decoded))
+                                                    (= :broadcast (:type v2-ev))
+                                                    (= :receive-gossip (:type v2-ev))
                                                     (= :broadcast (get-in decoded [:event :type]))
                                                     (= :receive-gossip (get-in decoded [:event :type]))))
-                                           (and (= :receive-gossip (get-in decoded [:event :type]))
+                                           (and (= :receive-gossip ev-type)
                                                 (not unicast-inner?)
                                                 (nil? recipient)))
                             from-val? (or (boolean (:from-validator? event)) snap?)
@@ -2114,7 +2146,15 @@
                 since-seq (if reset-seq? 0 raw-since-seq)
                 ttl-ms (long (get state :ttl-ms 86400000))
                 cutoff-ms (- now-ms ttl-ms)
-                raw-inbox (get-in state [:inboxes norm-pk] [])
+                raw-inbox (let [direct (get-in state [:inboxes norm-pk] [])
+                                rot (:rotation-registry state)]
+                            (if (or (seq direct) (not (map? rot)))
+                              direct
+                              (or (some (fn [alias-id]
+                                          (let [q (get-in state [:inboxes alias-id])]
+                                            (when (seq q) q)))
+                                        (principal/identity-alias-set norm-pk rot))
+                                  [])))
                 inbox (if (empty? raw-inbox)
                         []
                         (filterv (fn [e] (and (> (long (:relay-seq e)) since-seq)
@@ -2261,7 +2301,8 @@
    expected by `reduce-relay` `:relay-poll` (`:relay-seq`, `:envelope` hex, `:byte-size`,
    `:received-at`, normalized recipient pubkey)."
   [state recipient-pubkey rpc-res-bytes req-id now-ms]
-  (let [recipient (normalize-pubkey-hex recipient-pubkey)
+  (let [recipient (or (normalize-pubkey-hex recipient-pubkey)
+                      (principal/canonical-principal-id recipient-pubkey {:allow-v0? true}))
         now-l (long (or now-ms 0))
         next-seq (inc (long (get-in state [:inbox-seqs recipient] 0)))
         wire-hex (basalt/bytes->hex rpc-res-bytes)

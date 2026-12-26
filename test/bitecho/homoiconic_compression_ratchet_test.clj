@@ -32,14 +32,14 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Gate G-B1/B2 monotonic structural compression ratchets (deleted legacy browser assets,
-   retired deprecated top-level CLI verbs & `:legacy-file-0600` plaintext keystore fallback,
-   wired canonical `wait --events-out` & `--ephemeral-keystore`, zero new `src/` atoms).
+  "Gate G-A (Wave 49b) monotonic structural compression ratchets (hard-deletion of residual
+   `:v 1` agent wrap/decode/prescan & shadow-pin disk scaffolding, unconditional `:v 2` at `t=0`,
+   S-GC-1 economy + browser Storage-RPC `:v 2` cutover, zero new `src/` atoms).
    Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9667.0
-   :min-cljc-share 0.7698
-   :max-ns-sexprs 16500
+   :max-sexprs-per-cap 9658.0
+   :min-cljc-share 0.7700
+   :max-ns-sexprs 16488
    :min-live-capabilities 35})
 
 (def ^:private parse-opts
@@ -114,7 +114,36 @@
     "canonical-primary-circle-channel"
     "canonical-all-channels"
     "known-entity-types"
-    "service-gateway-cli-flags"})
+    "service-gateway-cli-flags"
+    ;; Gate G-A (Wave 49b) deletions: shadow-pin disk scaffolding & :v 1 agent wrap/decode fallback
+    "persist-env2-shadow-pins!"
+    "hydrate-env2-shadow-pins-on-boot!"
+    "plan-server-shadow-pin-persist"
+    "export-server-env2-pins"
+    "hydrate-server-env2-pins"
+    "resolve-server-shadow-pin-policy"
+    "apply-server-shadow-pin-obs-detailed"
+    "auth-src->v1-metric-event"
+    "export-persisted-env2-pins"
+    "hydrate-persisted-env2-pins"
+    "record-shadow-pin-observation"
+    "shadow-pin-status-summary"
+    "apply-unpin-epoch"
+    "prune-expired-and-unpinned-pins"
+    "default-pin-ttl-epochs"
+    "wrap-agent-event-v1"
+    "prepare-agent-event-v1-unsigned"
+    "finalize-agent-event-v1-with-sig"
+    "resolve-wrap-env2-emit?"
+    "verify-v1-event-principal-proof?"
+    "verify-mesh-agent-dac"
+    "browser-sender-pinned?"
+    "sanitize-pin-entry"
+    "sanitize-pin-map"
+    "effective-pin-persist?"
+    "pin-entry-stale?"
+    "parse-strict-nat-int-token"
+    "resolve-shadow-pin-policy"})
 
 (defn count-compound
   "Counts compound AST forms deterministically across Clojure/CLJC/CLJS forms.

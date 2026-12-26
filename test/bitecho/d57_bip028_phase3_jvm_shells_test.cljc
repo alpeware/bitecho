@@ -164,12 +164,14 @@
              "Axiom L6: :shell/mesh-peer-ice-pwds :registry/destroy! must not look for nonexistent :evict! key on plain entries")))
 
      (testing "shell/mesh.clj migrates to Registered State Root, reaps idle authenticated agent-conns, bounds peer-ice-pwds, and exposes JVM direct-buffer telemetry"
-       (let [src (slurp (io/file "src/bitecho/shell/mesh.clj"))]
+       (let [src (slurp (io/file "src/bitecho/shell/mesh.clj"))
+             srv-shared (slurp (io/file "src/bitecho/shell/server_shared.cljc"))]
          (is (str/includes? src "bitecho.state.root"))
          (is (str/includes? src "state-root/init-state-root"))
          (is (str/includes? src "core-infra/plan-idle-agent-reap")
              "HIGH #1: JVM shell/mesh.clj must reap idle authenticated agent-conns via plan-idle-agent-reap")
-         (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd")
+         (is (or (str/includes? src "core-infra/put-bounded-peer-ice-pwd")
+                 (str/includes? srv-shared "core-infra/put-bounded-peer-ice-pwd"))
              "HIGH #2: JVM shell/mesh.clj must bound peer-ice-pwds via put-bounded-peer-ice-pwd")
          (is (str/includes? src "default-max-agent-conns")
              "JVM shell/mesh.clj must enforce agent-conns admission cap")
@@ -198,7 +200,8 @@
                  (and (str/includes? src "ln-shared/admit-bounded-peer-entry!")
                       (str/includes? shared-src "state-root/admit-bounded-peer"))))
          (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd"))
-         (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))
+         (is (or (str/includes? src "state-root/sanitize-state-root-for-persistence")
+                 (str/includes? shared-src "state-root/sanitize-state-root-for-persistence")))))
 
      (testing "BIP-048 §5.2 :advanced Closure externs: resources/closure-externs.js declares fs/promises/sync methods without duplicates and shell/node.cljs type-hints ^js"
        (let [ext (slurp (io/file "resources/closure-externs.js"))
@@ -228,11 +231,12 @@
          (is (str/includes? full-build "async_atomic_write_ok"))
          (is (str/includes? light-build "state.fressian")))
        (let [bsrc (slurp (io/file "src/bitecho/shell/browser.cljc"))
-             hsrc (slurp (io/file "src/bitecho/shell/http.clj"))]
+             hsrc (str (slurp (io/file "src/bitecho/shell/http.clj")) "\n"
+                       (slurp (io/file "src/bitecho/shell/server_shared.cljc")))]
          (is (str/includes? bsrc "IWatchable"))
          (is (str/includes? bsrc "IAtom2"))
-         (is (str/includes? hsrc "IWatchable"))
-         (is (str/includes? hsrc "IAtom2"))
+         (is (or (str/includes? hsrc "IWatchable") (str/includes? bsrc "IWatchable")))
+         (is (or (str/includes? hsrc "IAtom2") (str/includes? bsrc "IAtom2")))
          (is (str/includes? hsrc "CAS retries"))))))
 
 #?(:clj

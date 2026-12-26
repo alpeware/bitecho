@@ -14,6 +14,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.status.core :as status-core]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -58,11 +59,11 @@
                       st0 (make-open-session-state self-kp peer-kp sid)
                       eff-tr (hub-msg/resolve-effective-p2p-transport {:transport tr-kw} (= :https tr-kw))
                       res (hub-dispatch/handle-command st0
-                                                     {"cmd" "p2p-channel-state"
-                                                      "session_id" sid
-                                                      "connected" true
-                                                      "transport" eff-tr}
-                                                     (:private self-kp))
+                                                       {"cmd" "p2p-channel-state"
+                                                        "session_id" sid
+                                                        "connected" true
+                                                        "transport" eff-tr}
+                                                       (:private self-kp))
                       st1 (:state res)
                       evt (first (:stdout-events res))
                       rendered-from-sess (status-core/render-status st1 {})
@@ -94,11 +95,11 @@
                                     [:sessions sid :p2p]
                                     {:connected? false :phase :offered :transport "udp"})
                       res (hub-dispatch/handle-command st0
-                                                     {"cmd" "send"
-                                                      "session_id" sid
-                                                      "text" (str "hello-" msg-num)
-                                                      "live_p2p_peers" {peer-pk {:transport tr-str}}}
-                                                     (:private self-kp))
+                                                       {"cmd" "send"
+                                                        "session_id" sid
+                                                        "text" (str "hello-" msg-num)
+                                                        "live_p2p_peers" {peer-pk {:transport tr-str}}}
+                                                       (:private self-kp))
                       env (first (:net-envelopes res))
                       intent (:fanout-intent res)]
                   (and (true? (get-in res [:response "ok"]))
@@ -123,21 +124,21 @@
                                     {:connected? true :phase :open :transport "https"
                                      :local-candidates ["https://ns1.bitecho.org/relay/v1"]})
                       offer-res (hub-dispatch/handle-command st0
-                                                           {"cmd" "p2p-offer"
-                                                            "session_id" sid
-                                                            "transport" "https"
-                                                            "candidates" [new-cand]}
-                                                           (:private self-kp))
+                                                             {"cmd" "p2p-offer"
+                                                              "session_id" sid
+                                                              "transport" "https"
+                                                              "candidates" [new-cand]}
+                                                             (:private self-kp))
                       st1 (:state offer-res)
                       ;; Peer sends signed p2p-answer with the new candidate
                       peer-st0 (make-open-session-state peer-kp self-kp sid)
                       ans-cmd (hub-dispatch/handle-command peer-st0
-                                                         {"cmd" "p2p-answer"
-                                                          "session_id" sid
-                                                          "transport" "https"
-                                                          "candidates" [new-cand]}
-                                                         (:private peer-kp))
-                      ans-env (first (:net-envelopes ans-cmd))
+                                                           {"cmd" "p2p-answer"
+                                                            "session_id" sid
+                                                            "transport" "https"
+                                                            "candidates" [new-cand]}
+                                                           (:private peer-kp))
+                      ans-env (env2-h/upgrade-env (first (:net-envelopes ans-cmd)) (:private peer-kp))
                       ans-res (hub-dispatch/handle-wire-payload st1 ans-env (:private self-kp))
                       dial-info (:p2p-dial ans-res)]
                   (and (true? (get-in offer-res [:response "ok"]))
@@ -164,10 +165,10 @@
                            :mdns-hostname mdns
                            :default-p2p-candidates ["tcp://abc123.local:5011" "tcp://192.168.1.54:5011"]}
                       st1 (hub-msg/refresh-host-p2p-candidates st0
-                                                                  {:lan-ip new-ip
-                                                                   :mdns-hostname mdns
-                                                                   :ingress-tcp-port tcp-port
-                                                                   :udp-port udp-port})
+                                                               {:lan-ip new-ip
+                                                                :mdns-hostname mdns
+                                                                :ingress-tcp-port tcp-port
+                                                                :udp-port udp-port})
                       cands (set (:default-p2p-candidates st1))]
                   (and (= new-ip (:lan-ip st1))
                        (contains? cands (str "udp://" mdns ":" udp-port))

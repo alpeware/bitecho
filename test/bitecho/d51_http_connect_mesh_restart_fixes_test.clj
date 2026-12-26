@@ -51,10 +51,16 @@
       (let [timeout-line (re-find #"\(.on req \"timeout\"[^\n]+\)" get-bytes-src)
             total-block (re-find #"total-transfer-timeout[\s\S]{0,200}" get-bytes-src)
             idx-done-timeout (when timeout-line (.indexOf ^String timeout-line "done!"))
-            idx-destroy-timeout (when timeout-line (.indexOf ^String timeout-line ".destroy"))
+            idx-destroy-timeout (when timeout-line
+                                  (let [i1 (.indexOf ^String timeout-line ".destroy")
+                                        i2 (.indexOf ^String timeout-line "destroy-quiet!")]
+                                    (if (>= i1 0) i1 i2)))
             total-snippet (extract-fn-body get-bytes-src "(.end req)" "(if eff-proxy")
             idx-done-total (when total-snippet (.indexOf ^String total-snippet "total-transfer-timeout"))
-            idx-destroy-total (when total-snippet (.indexOf ^String total-snippet ".destroy"))]
+            idx-destroy-total (when total-snippet
+                                (let [i1 (.indexOf ^String total-snippet ".destroy")
+                                      i2 (.indexOf ^String total-snippet "destroy-quiet!")]
+                                  (if (>= i1 0) i1 i2)))]
         (is (some? timeout-line))
         (is (and (>= (or idx-done-timeout -1) 0)
                  (>= (or idx-destroy-timeout -1) 0)

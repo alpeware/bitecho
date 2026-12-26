@@ -192,8 +192,22 @@
                            (.toPath (io/file "/var/tmp"))
                            "bitecho-d16-test-"
                            (into-array FileAttribute [])))
+        boot-pk (apply str (repeat 88 "0"))
+        boot-file (doto (io/file tmp-root "bootstrap.edn")
+                    (spit (pr-str {:network :devnet
+                                   :treasury-pubkey boot-pk
+                                   :custody-pubkey boot-pk
+                                   :nodes {:node1 {:node-id :node1
+                                                   :ip "127.0.0.1"
+                                                   :port 4001
+                                                   :agent-port 5001
+                                                   :pubkey boot-pk
+                                                   :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+                                                   :ice-ufrag "testufrag"
+                                                   :ice-pwd "testpwd"}}})))
         exp-cfg {:experiment-id "d16-bwrap-test"
                  :base-dir (.getAbsolutePath tmp-root)
+                 :bootstrap-path (.getAbsolutePath boot-file)
                  :max-turns 3
                  :min-echo-balance 100
                  :nodes [{:node-id :alpha

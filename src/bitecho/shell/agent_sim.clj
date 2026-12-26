@@ -3,6 +3,8 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.shell.identity :as identity]
@@ -18,8 +20,19 @@
 ;; Pure Protocol-Event Builders & CLI Parser
 ;; ---------------------------------------------------------------------------
 
+(defn- derive-sim-mldsa65-signer
+  [priv-bytes]
+  (when (bytes? priv-bytes)
+    (let [seed (crypto/sha256 priv-bytes)
+          kp (pqc/mldsa65-keygen-deterministic seed)
+          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+      {:signer-alg :mldsa65
+       :signer-pk (:public-key kp)
+       :signer-sk (:private-key kp)
+       :principal-id pid})))
+
 (defn build-gossip-envelope
-  "Builds a signed Sieve gossip message with burn-amount and wraps it in an Ed25519 agent envelope.
+  "Builds a signed Sieve gossip message with burn-amount and wraps it in a signed Envelope v2 (`:v 2`).
    Includes optional :subnet-id (default 'global') on the agent event."
   ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount]
    (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount "global"))
@@ -35,7 +48,8 @@
          agent-event {:type :receive-gossip
                       :subnet-id (str (or subnet-id "global"))
                       :message (assoc sieve-msg :message-id message-id)}]
-     (mesh/wrap-agent-event agent-event pub-hex sender-priv-bytes))))
+     (mesh/wrap-agent-event agent-event pub-hex sender-priv-bytes nil
+                            {:mldsa65-signer (derive-sim-mldsa65-signer sender-priv-bytes)}))))
 
 (defn build-transfer-gossip-envelope
   "Creates a signed account Transfer, serializes it as an EDN payload, and wraps it in a gossip envelope.
@@ -54,7 +68,7 @@
       :transfer-hash thash})))
 
 (defn build-home-set-envelope
-  "Builds a signed agent envelope registering Rendezvous home-set candidates for callee,
+  "Builds a signed Envelope v2 (`:v 2`) registering Rendezvous home-set candidates for callee,
    optionally including ICE credentials for bidirectional keepalive."
   ([agent-pub-hex agent-priv-bytes candidates price epoch]
    (build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch nil nil))
@@ -68,7 +82,8 @@
                         :epoch epoch}
                  ice-ufrag (assoc :ice-ufrag ice-ufrag)
                  ice-pwd (assoc :ice-pwd ice-pwd))]
-     (mesh/wrap-agent-event event agent-pub-hex agent-priv-bytes))))
+     (mesh/wrap-agent-event event agent-pub-hex agent-priv-bytes nil
+                            {:mldsa65-signer (derive-sim-mldsa65-signer agent-priv-bytes)}))))
 
 (defn parse-sim-args
   "Parses CLI arguments for simulate-agents:

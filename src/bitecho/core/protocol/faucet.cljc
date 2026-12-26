@@ -25,6 +25,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.envelope-v2 :as env2]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str])
   #?(:clj (:import [java.io ByteArrayInputStream]
@@ -2051,20 +2052,36 @@
                    :dac-id (:dac-id sd-res)}}
 
        :else
-       (let [clean-ev (dissoc payload :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")
-             sig-bytes (crypto/sign-canonical signer-sk [signer-pk (crypto/canonicalize-agent-event clean-ev)])
-             envelope {:agent-pubkey signer-pk
-                       :event payload
-                       :signature (basalt/bytes->hex sig-bytes)}
-             wire-bytes (fressian/encode-wire envelope)
-             envelope-hex (basalt/bytes->hex wire-bytes)]
-         {:ok? true
-          :requests (mapv (fn [base]
-                            {:url (str base "/relay/v1/send")
-                             :base-url base
-                             :payload payload
-                             :envelope envelope
-                             :wire-bytes wire-bytes
-                             :envelope-hex envelope-hex})
-                          urls)
-          :diagnose nil})))))
+       (let [pqc-signer (or (:mldsa65-signer signer)
+                            (when (fressian/bytes? signer-sk)
+                              (let [dkp (pqc/mldsa65-keygen-deterministic
+                                         (crypto/sha256 (fressian/concat-bytes
+                                                         (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2:")
+                                                         signer-sk)))]
+                                (when (:ok? dkp)
+                                  {:signer-alg :mldsa65
+                                   :signer-pk (:public-key dkp)
+                                   :signer-sk (:private-key dkp)
+                                   :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))
+             wres (env2/maybe-wrap-outbound-envelope-v2 payload pqc-signer {:envelope-v2-emit? true})]
+         (if-not (and (:ok? wres) (map? (:envelope wres)))
+           {:ok? false
+            :requests []
+            :diagnose {:effect :diagnose
+                       :type :diagnose
+                       :reason :faucet-validator-forward-sign-failed
+                       :detail (:reason wres)
+                       :dac-id (:dac-id sd-res)}}
+           (let [envelope (:envelope wres)
+                 wire-bytes (env2/canonical-envelope-v2-bytes envelope)
+                 envelope-hex (basalt/bytes->hex wire-bytes)]
+             {:ok? true
+              :requests (mapv (fn [base]
+                                {:url (str base "/relay/v1/send")
+                                 :base-url base
+                                 :payload payload
+                                 :envelope envelope
+                                 :wire-bytes wire-bytes
+                                 :envelope-hex envelope-hex})
+                              urls)
+              :diagnose nil})))))))

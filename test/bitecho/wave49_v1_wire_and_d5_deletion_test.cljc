@@ -31,99 +31,73 @@
 (def ^:private gen-hex-32 (gen/fmap #(apply str %) (gen/vector gen-hex-char 32)))
 (def ^:private gen-peer-id (gen/fmap #(str "echp1" %) gen-hex-32))
 
-(defspec ^{:doc "Wave 49: emit-v2? true unconditionally selects :v2 with zero :env2-peer-v1-only fallback."}
+(defspec ^{:doc "Gate G-A: select-outbound-wire-version unconditionally selects :v2 with zero :v1 fallback."}
   prop-wave49-unconditional-v2-emission-no-v1-fallback 50
   (prop/for-all [pid gen-peer-id
                  fam (gen/elements [:rpc/call :rpc/reply :gossip/msg :direct/msg :cas/chunk])]
                 (let [st-on (env2/init-peer-wire-caps {:emit-v2? true})
-                      st-off (env2/init-peer-wire-caps {:emit-v2? false})]
+                      st-def (env2/init-peer-wire-caps {})]
                   (and
-       ;; Wave 49: emit-v2? true MUST unconditionally select :v2 even with empty peer-caps & empty subscribers
                    (= :v2 (env2/select-outbound-wire-version st-on {:family fam :peer-id pid}))
                    (= :v2 (env2/select-outbound-wire-version st-on {:family :gossip/msg :subnet-subscriber-ids []}))
                    (= :v2 (env2/select-outbound-wire-version st-on {:family :rpc/call :peer-id "https://ns1.bitecho.org"}))
-       ;; Explicit emit-v2? false stays :v1 for legacy/unit callers
-                   (= :v1 (env2/select-outbound-wire-version st-off {:family fam :peer-id pid}))))))
+                   (= :v2 (env2/select-outbound-wire-version st-def {:family fam :peer-id pid}))))))
 
-(defspec ^{:doc "Wave 49: D5 mixed-subnet :v1 gossip exemption is deleted; pinned :v2 peers strictly reject :v1 gossip."}
+(defspec ^{:doc "Gate G-A: D5 mixed-subnet :v1 gossip exemption is deleted; :v1 gossip strictly rejects across core & server."}
   prop-wave49-d5-mixed-subnet-gossip-deleted-and-strictly-rejected 40
   (prop/for-all [pid gen-peer-id
                  ep (gen/choose 100 500000)]
-                (let [st0 (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true :pin-persist? true})
+                (let [st0 (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true})
                       [st1 _] (env2/transition-peer-wire-cap
                                st0 {:type :inbound-frame :peer-id pid :wire-version :v2 :authenticated? true :epoch ep})
                       [_ fx-cap] (env2/transition-peer-wire-cap
                                   st1 {:type :inbound-frame :peer-id pid :wire-version :v1 :authenticated? true
                                        :epoch (inc ep) :v1-mixed-subnet-gossip? true})
-                      [sh1 _] (env2/record-shadow-pin-observation
-                               st0 {:peer-id pid :wire-version :v2 :authenticated? true :epoch ep :pin-persist? true})
-                      [sh2 fx-sh] (env2/record-shadow-pin-observation
-                                   sh1 {:peer-id pid :wire-version :v1 :authenticated? true :epoch (inc ep)
-                                        :pin-persist? true :v1-mixed-subnet-gossip? true})
                       srv0 (server-shared/record-server-env2-metric
                             (server-shared/init-server-env2-metrics)
                             {:type :rx-v2 :peer-id pid :authenticated? true}
-                            {:pin-persist? true :pin-enforce? true :epoch ep})
+                            {:epoch ep})
                       srv1 (server-shared/record-server-env2-metric-detailed
                             srv0
                             {:type :rx-v1 :peer-id pid :authenticated? true :v1-mixed-subnet-gossip? true :event-type :broadcast}
-                            {:pin-persist? true :pin-enforce? true :epoch (inc ep)})]
+                            {:epoch (inc ep)})]
                   (and
-       ;; Zero D5 mixed-subnet gossip exemption anywhere
                    (some #(= :env2-downgrade-rejected (:code %)) fx-cap)
                    (not (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-cap))
-                   (some #(= :env2-would-reject-downgrade (:code %)) fx-sh)
-                   (not (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-sh))
-                   (zero? (long (or (get-in sh2 [:shadow-pin-stats :mixed-subnet-v1-gossip-allowed-count]) 0)))
                    (true? (:downgrade-rejected? srv1))
-                   (= :env2-downgrade-rejected (get-in srv1 [:downgrade-diag :reason]))))))
+                   (= :env2-v1-wire-retired (get-in srv1 [:downgrade-diag :reason]))))))
 
-(defspec ^{:doc "Wave 49: :pin-enforce? true strictly rejects unpinned :v1 wire frames with :env2-v1-wire-retired."}
+(defspec ^{:doc "Gate G-A: ALL :v1 agent wire frames are unconditionally rejected with :env2-v1-wire-retired across core, server, and browser."}
   prop-wave49-pin-enforce-rejects-unpinned-v1-wire-retired 40
   (prop/for-all [pid gen-peer-id
                  ep (gen/choose 100 500000)]
-                (let [st-enf (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true :pin-persist? true})
-                      st-shd (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? false :pin-persist? true})
-          ;; transition-peer-wire-cap: unpinned :v1 rejected under pin-enforce? true
+                (let [st-enf (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true})
                       [_ fx-enf] (env2/transition-peer-wire-cap
                                   st-enf {:type :inbound-frame :peer-id pid :wire-version :v1 :authenticated? true :epoch ep})
-                      [_ fx-shd] (env2/transition-peer-wire-cap
-                                  st-shd {:type :inbound-frame :peer-id pid :wire-version :v1 :authenticated? true :epoch ep})
-          ;; decode-inbound-wire-v1-or-v2: unpinned :v1 rejected under pin-enforce? true
                       dec-enf (env2/decode-inbound-wire-v1-or-v2
                                {:type :broadcast :subnet-id "bitecho.org/dev" :from pid}
                                {:pin-state st-enf :pin-enforce? true :epoch ep
                                 :v1-authenticated-sender pid})
-          ;; server-shared: unpinned :v1 rejected under pin-enforce? true, allowed under pin-enforce? false
                       srv-enf (server-shared/record-server-env2-metric-detailed
                                (server-shared/init-server-env2-metrics)
                                {:type :rx-v1 :peer-id pid :authenticated? true :event-type :rpc-req}
-                               {:pin-persist? true :pin-enforce? true :epoch ep})
-                      srv-shd (server-shared/record-server-env2-metric-detailed
-                               (server-shared/init-server-env2-metrics)
-                               {:type :rx-v1 :peer-id pid :authenticated? true :event-type :rpc-req}
-                               {:pin-persist? true :pin-enforce? false :epoch ep})
-          ;; browser: unpinned :v1 rejected under pin-enforce? true
-                      br-node {:light-state {:envelope-v2-emit? true :envelope-v2-pin-persist? true :envelope-v2-pin-enforce? true
-                                             :envelope-v2-explicit-cli-keys #{:envelope-v2-emit? :envelope-v2-pin-persist? :envelope-v2-pin-enforce?}
-                                             :finalized-epoch ep :diagnostics {}}}
+                               {:epoch ep})
+                      br-node {:light-state {:finalized-epoch ep :diagnostics {}}}
                       br-enf (browser/record-browser-inbound-env2-event
-                              br-node {:type :broadcast :sender pid} :v1 env2/record-shadow-pin-observation {:authenticated? true})]
+                              br-node {:type :broadcast :sender pid} :v1 nil {:authenticated? true})]
                   (and
                    (some #(= :env2-v1-wire-retired (:code %)) fx-enf)
-                   (not (some #(= :env2-v1-wire-retired (:code %)) fx-shd))
                    (false? (:ok? dec-enf))
                    (= :env2-v1-wire-retired (:error dec-enf))
                    (true? (:downgrade-rejected? srv-enf))
                    (= :env2-v1-wire-retired (get-in srv-enf [:downgrade-diag :reason]))
-                   (false? (:downgrade-rejected? srv-shd))
                    (true? (:last-env2-downgrade-rejected? br-enf))
                    (= :env2-v1-wire-retired (:last-env2-downgrade-reason br-enf))
                    (= 1 (long (get-in br-enf [:light-state :diagnostics :env2-rejected-count] 0)))))))
 
 (deftest wave49-m1-unpinned-v1-peer-hash-not-misattributed-after-downgrade-test
-  (testing "Lumen M1: an unpinned :v1 rejection after a prior pinned downgrade reports the unpinned peer's own hash"
-    (let [pol {:pin-persist? true :pin-enforce? true :epoch 366200}
+  (testing "Lumen M1 + Gate G-A: each rejected :v1 peer reports its own distinct peer-hash"
+    (let [pol {:epoch 366200}
           p-pinned "echp1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           p-unpinned "echp1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           m0 (server-shared/init-server-env2-metrics)
@@ -133,7 +107,7 @@
           dg-hash (get-in r-dg [:downgrade-diag :peer-hash])
           unp-hash (get-in r-unp [:downgrade-diag :peer-hash])]
       (is (true? (:downgrade-rejected? r-dg)))
-      (is (= :env2-downgrade-rejected (get-in r-dg [:downgrade-diag :reason])))
+      (is (= :env2-v1-wire-retired (get-in r-dg [:downgrade-diag :reason])))
       (is (true? (:downgrade-rejected? r-unp)))
       (is (= :env2-v1-wire-retired (get-in r-unp [:downgrade-diag :reason])))
       (is (string? dg-hash))
@@ -141,22 +115,17 @@
       (is (not= dg-hash unp-hash)))))
 
 (deftest wave49-wire-ingress-rejects-unpinned-v1-under-enforce-test
-  (testing "hub/wire-ingress rejects authenticated unpinned :v1 frames when :envelope-v2-pin-enforce? is true"
+  (testing "hub/wire-ingress unconditionally rejects :v1 agent frames with :env2-v1-wire-retired"
     (let [ed-kp (crypto/generate-keypair)
           ed-spki (basalt/bytes->hex (:public ed-kp))
-          signed-v1 (core-mesh/wrap-agent-event {:type :receive-offer-header :session-id "s-w49-unp" :seq 1}
-                                                ed-spki (:private ed-kp) nil)
+          v1-env {:agent-pubkey ed-spki
+                  :event {:type :receive-offer-header :session-id "s-w49-unp" :seq 1}
+                  :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}
           st {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
               :epoch 366200
               :finalized-epoch 366200
-              :envelope-v2-read? true
-              :envelope-v2-emit? true
-              :envelope-v2-pin-persist? true
-              :envelope-v2-pin-enforce? true
-              :envelope-v2-explicit-cli-keys #{:envelope-v2-read? :envelope-v2-emit?
-                                               :envelope-v2-pin-persist? :envelope-v2-pin-enforce?}
               :diagnostics {}}
-          res (wire-ingress/handle-wire-payload st (fressian/encode-wire signed-v1) 1798263000000 {:transport :wire})]
+          res (wire-ingress/handle-wire-payload st (fressian/encode-wire v1-env) 1798263000000 {:transport :wire})]
       (is (empty? (:net-envelopes res)))
       (is (= "env2-v1-wire-retired" (get-in res [:stdout-events 0 "reason"])))
       (is (= 1 (long (get-in res [:state :diagnostics :env2-rejected-count] 0)))))))

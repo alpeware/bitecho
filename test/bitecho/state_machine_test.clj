@@ -3137,7 +3137,8 @@
                                         :receiver receiver-pub
                                         :amount 100
                                         :seq 1
-                                        :deps []})
+                                        :deps []
+                                        :network-uri "devnet.bitecho.org"})
           payload1 (.getBytes (pr-str {:transfer tx1}) "UTF-8")
           res1 (sm/handle-event s0 {:type :on-deliver :payload payload1 :message-id "tx1"})
           s1 (:state res1)
@@ -3150,7 +3151,8 @@
                                         :receiver receiver-pub
                                         :amount 200
                                         :seq 2
-                                        :deps [tx1-hash]})
+                                        :deps [tx1-hash]
+                                        :network-uri "devnet.bitecho.org"})
           payload2 (.getBytes (pr-str {:transfer tx2}) "UTF-8")
           res2 (sm/handle-event s1 {:type :on-deliver :payload payload2 :message-id "tx2"})
           s2 (:state res2)]
@@ -4282,7 +4284,7 @@
           _ (is (= 302 (:last-executed-finalized-epoch s-fin302)))
           _ (is (contains? (:executed-finalized-blocks s-fin302) h302))
           ;; Phase 2: Stage a transfer receipt at epoch 310 (notarized in block b310 extending h303, not yet finalized)
-          tx (account/create-transfer (:private kp1) {:sender pub1 :receiver pub2 :amount 5000 :seq 1 :deps []})
+          tx (account/create-transfer (:private kp1) {:sender pub1 :receiver pub2 :amount 5000 :seq 1 :deps [] :network-uri "devnet.bitecho.org"})
           tx-bytes (.getBytes (pr-str {:transfer (into {} tx)}) "UTF-8")
           tx-receipt {:receipt-id (str "transfer:" (basalt/bytes->hex (crypto/sha256 tx-bytes)))
                       :type :transfer

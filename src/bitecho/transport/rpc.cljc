@@ -1969,10 +1969,12 @@
    (try-dispatch-relay-rpc-envelope raw-env rpc-ctx {}))
   ([raw-env rpc-ctx {:keys [async?] :as opts}]
    (let [raw-input (normalize-relay-rpc-input raw-env)
-         unwrap-opts (cond-> (assoc (or opts {}) :channel :http)
+         unwrap-opts (cond-> (assoc (or opts {}) :channel :http :envelope-v2-read? true)
                        (and (nil? (:net-uri opts))
                             (or (:network-uri rpc-ctx) (:net-uri rpc-ctx)))
                        (assoc :net-uri (or (:network-uri rpc-ctx) (:net-uri rpc-ctx)))
+                       (contains? opts :envelope-v2-read?)
+                       (assoc :envelope-v2-read? (boolean (:envelope-v2-read? opts)))
                        (and (not (contains? opts :envelope-v2-read?))
                             (contains? rpc-ctx :envelope-v2-read?))
                        (assoc :envelope-v2-read? (boolean (:envelope-v2-read? rpc-ctx))))

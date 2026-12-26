@@ -22,6 +22,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -34,27 +35,34 @@
   [seed-str]
   (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
         kp (crypto/generate-keypair seed)
-        pub-hex (basalt/bytes->hex (:public-key kp))]
+        pub-hex (basalt/bytes->hex (:public-key kp))
+        signer (env2-h/signer-for-key (:private-key kp))]
     {:identity {:pubkey pub-hex
                 :pubkey-hex pub-hex
                 :pubkey-bytes (:public-key kp)
                 :privkey-bytes (:private-key kp)}
      :pubkey-hex pub-hex
+     :principal-id (:principal-id signer)
      :privkey-bytes (:private-key kp)}))
 
 (defn- make-signed-broadcast-gossip
   [sender-id subnet-id burn-amt text]
   (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
-                                             {:subnet-id subnet-id
-                                              :epoch 10
-                                              :economy-enabled? false})
+                                           {:subnet-id subnet-id
+                                            :epoch 10
+                                            :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
         res (hub-msg/prepare-broadcast st0
-                                          {"subnet_id" subnet-id
-                                           "text" text
-                                           "burn" burn-amt}
-                                          (:privkey-bytes sender-id))]
-    (first (:net-envelopes res))))
+                                       {"subnet_id" subnet-id
+                                        "text" text
+                                        "burn" burn-amt}
+                                       (:privkey-bytes sender-id))
+        env0 (first (:net-envelopes res))
+        inner (assoc (fressian/decode-wire (get-in env0 [:event :message :payload]))
+                     :sender (:principal-id sender-id)
+                     :from (:principal-id sender-id))
+        env1 (assoc-in env0 [:event :message :payload] (fressian/encode-canonical inner))]
+    (env2-h/upgrade-env env1 (:privkey-bytes sender-id))))
 
 (defn- make-poll-event
   [caller-id subnets nonce ts-ms]
@@ -78,7 +86,7 @@
           st0 (relay/init-relay-state
                {:subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
                                                       :read-policy :allowlist
-                                                      :allowlist #{(:pubkey-hex circle-member)}}}})
+                                                      :allowlist #{(:pubkey-hex circle-member) (:principal-id circle-member)}}}})
           env (make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 "SECRET-CIRCLE-MSG")
           r-sub (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})
           _ (is (true? (:ok? r-sub)) "Circle member broadcast accepted")
@@ -137,7 +145,7 @@
           st0 (relay/init-relay-state
                {:subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
                                                       :read-policy :allowlist
-                                                      :allowlist #{(:pubkey-hex member)}}}})
+                                                      :allowlist #{(:pubkey-hex member) (:principal-id member)}}}})
           priv-env (make-signed-broadcast-gossip member "bitecho.org/team" 0 "PRIVATE-MSG")
           pub-env (make-signed-broadcast-gossip stranger "bitecho.org/welcome-01" 0 "PUBLIC-MSG")
           st1 (:state (relay/reduce-relay st0 {:type :relay-submit :envelope priv-env :now-ms 10000}))
@@ -518,7 +526,7 @@
                                                     :seq 1
                                                     :msg-id "m-stranger-bridge"
                                                     :text "unauthorized"})
-              stranger-env (mesh/wrap-agent-event
+              stranger-env (env2-h/wrap-v2
                             {:type :receive-gossip
                              :subnet-id "chat/simon-nexus-axiom"
                              :message {:payload stranger-inner :sender stranger-spki}}
@@ -705,18 +713,30 @@
                   make-open-dc (fn [id]
                                  #js {:readyState "open"
                                       :send (fn [b] (swap! dc-sent conj [id (.-length b)]))})
+                  sender-id (make-test-identity "dual-fanout-sender")
+                  signer (env2-h/signer-for-key (:privkey-bytes sender-id))
+                  live-ml {:verified? true
+                           :principal-id (:principal-id signer)
+                           :mldsa65-pk-hex (:mldsa65-pk-hex signer)
+                           :mldsa65-privkey-bytes (:mldsa65-privkey-bytes signer)}
                   na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                            :keypair {:public-key (get-in sender-id [:identity :pubkey-bytes])
+                                      :private-key (:privkey-bytes sender-id)}
+                            :live-mldsa65 live-ml
                             :active-channels {"node1" (make-open-dc "node1")
                                               "node2" (make-open-dc "node2")}
                             :mesh-conns {:peers {"node1" {:phase :open}
                                                  "node2" {:phase :open}}}
                             :p2p-channels {}
-                            :light-state {:diagnostics {}}})
+                            :light-state {:pubkey (:pubkey-hex sender-id) :diagnostics {}}})
                   na-no-dc (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                                  :keypair {:public-key (get-in sender-id [:identity :pubkey-bytes])
+                                            :private-key (:privkey-bytes sender-id)}
+                                  :live-mldsa65 live-ml
                                   :active-channels {}
                                   :mesh-conns {:peers {}}
                                   :p2p-channels {}
-                                  :light-state {:diagnostics {}}})
+                                  :light-state {:pubkey (:pubkey-hex sender-id) :diagnostics {}}})
                   orig-fetch (gobj/get js/globalThis "fetch")]
               (gobj/set js/globalThis "fetch"
                         (fn [url _init]
@@ -724,15 +744,19 @@
                           (js/Promise.resolve #js {:ok true :status 200
                                                    :json (fn [] (js/Promise.resolve #js {:ok true}))})))
               (try
-                (let [b-res (browser-main/route-browser-envelope!
-                             na {:type :p2p-broadcast :p2p-broadcast? true :text "hello"})
+                (let [b-env (with-meta (make-signed-broadcast-gossip sender-id "bitecho.org/welcome-01" 0 "hello")
+                              {:p2p-broadcast? true})
+                      fb-env (with-meta (make-signed-broadcast-gossip sender-id "bitecho.org/welcome-01" 0 "fallback")
+                               {:p2p-broadcast? true})
+                      b-res (browser-main/route-browser-envelope! na b-env)
                       dc-bcast-cnt (count @dc-sent)
                       relay-bcast-cnt (count @relay-posts)
-                      u-res (browser-main/route-browser-envelope!
-                             na {:type :sync-ping :p2p-broadcast? false})
+                      u-env (with-meta (env2-h/wrap-v2 {:type :p2p-ping :subnet-id "devnet.bitecho.org"}
+                                                       (:pubkey-hex sender-id) (:privkey-bytes sender-id))
+                              {:p2p-broadcast? false})
+                      u-res (browser-main/route-browser-envelope! na u-env)
                       relay-after-non-bcast (count @relay-posts)
-                      fb-res (browser-main/route-browser-envelope!
-                              na-no-dc {:type :p2p-broadcast :p2p-broadcast? true :text "fallback"})
+                      fb-res (browser-main/route-browser-envelope! na-no-dc fb-env)
                       relay-after-fallback (count @relay-posts)]
                   (is (true? (:mesh-submitted? b-res)))
                   (is (= 2 dc-bcast-cnt) "Broadcast must still send to all open validator DataChannels")

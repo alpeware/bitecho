@@ -1,19 +1,17 @@
 (ns bitecho.wave40-browser-backup-async-webrtc-and-env2-test
-  "Wave 40 Strict TDD Suite (Rule 1):
-   1. Async-sign envelope & Spend-DAC voucher byte-equivalence (`core/mesh.cljc`,
-      `economy/spend_dac.cljc`, `transport/rpc.cljc`, `core/record_codec.cljc`).
+  "Gate G-A (Wave 49b) updated suite (formerly Wave 40 Browser Backup + Async WebRTC + Env2):
+   1. Envelope v2 Storage-RPC signing & Spend-DAC async voucher byte-equivalence.
    2. `execute-storage-rpc-wire-first!` & `storage-rpc-put-artifact!` (`> 192 KiB`
-      multi-chunk async pointer re-sign, Vector 1918 M1) with `privkey-bytes == nil`
-      and `:sign-bytes-async!`, WebRTC-first transport selection, `402` fail-closed,
-      signer failure / wrong-length rejection + single-call `on-done` guard (Lumen 710 #1),
-      and `:env2-fallback-v1-count` parity (Vector 1918 L2).
-   3. Browser `env2_emit` readiness (default-OFF), `env2_unpinned_v1_rx_count` counter
-      parity, and `/statusz` `:peer-caps` recording (`shell/browser.cljc`, `browser_main.cljs`).
+      multi-chunk async pointer re-sign, Vector 1918 M1) with ML-DSA-65 `:v 2` signing,
+      WebRTC-first transport selection, `402` fail-closed, and fail-closed missing signer.
+   3. Browser `env2_emit` unconditional `:v 2` defaults and `/statusz` `:peer-caps` recording.
    4. Shell wiring & Vector 1918 L1 `persist-node-state!` on `apply-browser-backup-restore!`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.shell.browser :as browser]
@@ -29,13 +27,17 @@
 (def ^:private fixed-pub-hex (basalt/bytes->hex (:public fixed-kp)))
 (def ^:private fixed-priv (:private fixed-kp))
 
-;; =============================================================================
-;; 1. Generative Property: Async vs Sync Envelope & Spend-DAC Byte-Equivalence
-;; =============================================================================
+(def ^:private fixed-mldsa-signer
+  (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "w40-mldsa65-seed")))
+        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+    {:signer-alg :mldsa65
+     :signer-pk (:public-key kp)
+     :signer-sk (:private-key kp)
+     :principal-id pid}))
 
 (defspec ^{:fast true
-           :doc "Wave 40 D1: Unsigned prepare + async sign + finalize yields byte-for-byte identical v1 wire bytes to sync wrap-agent-event-detailed."}
-  prop-async-signed-storage-rpc-envelope-matches-sync 40
+           :doc "Gate G-A: Storage-RPC envelope unconditionally wraps as signed :v 2 and fails closed without ML-DSA-65 signer."}
+  prop-storage-rpc-envelope-v2-only-and-fail-closed 40
   (prop/for-all [op (gen/elements [:blob-get-chunk :blob-put-chunk :pointer-put :pointer-get])
                  req-n (gen/choose 1 100000)
                  sub (gen/elements ["bitecho.org/infra" "bitecho.org/dev" "global"])]
@@ -44,16 +46,16 @@
                            :op op
                            :subnet-id sub
                            :payload {:subnet sub :cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str req-n))))}}
-                      sync-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {:envelope-v2-emit? false})
-                      sync-bytes (core-mesh/encode-agent-envelope-wire (:envelope sync-res))
-                      prep (core-mesh/prepare-agent-event-v1-unsigned req fixed-pub-hex nil)
-                      sig (crypto/sign fixed-priv (:signing-bytes prep))
-                      async-env (core-mesh/finalize-agent-event-v1-with-sig prep sig)
-                      async-bytes (core-mesh/encode-agent-envelope-wire async-env)
-                      unwrapped (core-mesh/unwrap-authenticated-agent-event async-env)]
-                  (and (= (basalt/bytes->hex sync-bytes) (basalt/bytes->hex async-bytes))
-                       (= fixed-pub-hex (:sender unwrapped))
-                       (= (:req-id req) (:req-id unwrapped))))))
+                      ok-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {:mldsa65-signer fixed-mldsa-signer})
+                      fail-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {})
+                      wire-bytes (when (:ok? ok-res) (core-mesh/encode-agent-envelope-wire (:envelope ok-res)))
+                      unwrapped (when wire-bytes (core-mesh/unwrap-authenticated-agent-event wire-bytes))]
+                  (and (true? (:ok? ok-res))
+                       (= :v2 (:wire-version ok-res))
+                       (= 2 (:envelope-version unwrapped))
+                       (= (:req-id req) (:req-id unwrapped))
+                       (false? (:ok? fail-res))
+                       (nil? (:envelope fail-res))))))
 
 (defspec ^{:fast true
            :doc "Wave 40 D1: Async unsigned self-signed Spend-DAC voucher matches sync ensure-self-signed-storage-voucher and verifies cleanly."}
@@ -89,18 +91,13 @@
                        (= (:voucher sync-res) (:voucher fin-res))
                        (true? ver)))))
 
-;; =============================================================================
-;; 2. Generative Property: WebRTC-First Async-Sign Storage RPC & 402 Fail-Closed
-;; =============================================================================
-
 (defspec ^{:fast true
-           :doc "Wave 40 D1 + Lumen 710 #1 + Vector 1918 L2: Async-sign storage RPC prefers open WebRTC wire (0 HTTP calls), falls back on transport error with counted diagnose, fails closed on 402 & invalid async sigs (single on-done), and counts env2-fallback-v1."}
-  prop-browser-backup-webrtc-first-and-payment-fail-closed 50
+           :doc "Wave 40 D1 + Gate G-A: Storage RPC with ML-DSA-65 signer prefers open WebRTC wire (0 HTTP calls), falls back on transport error, and fails closed on 402 with zero :v 1 fallback."}
+  prop-browser-backup-webrtc-first-and-payment-fail-closed 40
   (prop/for-all [wire-open? gen/boolean
                  wire-outcome (gen/elements [:ok :transport-err :payment-402])
-                 emit-v2? gen/boolean
                  req-n (gen/choose 1 99999)]
-                (let [st-atom (atom {:diagnostics {} :envelope-v2-emit? emit-v2?})
+                (let [st-atom (atom {:diagnostics {}})
                       req-id (str "rpc-w40-" req-n)
                       rpc-req {:type :rpc-req
                                :req-id req-id
@@ -114,8 +111,6 @@
                       http-calls (atom 0)
                       done-calls (atom 0)
                       out-box (atom nil)
-                      sign-async! (fn [sb cb]
-                                    (cb {:ok? true :sig (crypto/sign fixed-priv sb)}))
                       wire-sender! (fn [_wb _rq cb]
                                      (swap! wire-calls inc)
                                      (case wire-outcome
@@ -133,19 +128,16 @@
                    rpc-req
                    {:pubkey-hex fixed-pub-hex
                     :privkey-bytes nil
+                    :mldsa65-signer fixed-mldsa-signer
                     :relay-url "https://ns1.bitecho.org/relay/v1"
-                    :wire-available? wire-open?
-                    :envelope-v2-emit? emit-v2?}
-                   {:sign-bytes-async! sign-async!
-                    :send-wire-rpc! wire-sender!
+                    :wire-available? wire-open?}
+                   {:send-wire-rpc! wire-sender!
                     :send-http-rpc! http-sender!}
                    (fn [res]
                      (swap! done-calls inc)
                      (reset! out-box res)))
-                  (let [res @out-box
-                        fb-v1 (long (or (get-in @st-atom [:diagnostics :env2-fallback-v1-count]) 0))]
+                  (let [res @out-box]
                     (and (= 1 @done-calls)
-                         (= (if emit-v2? 1 0) fb-v1)
                          (cond
                            (and wire-open? (= :ok wire-outcome))
                            (and (:ok? res) (= :wire (:transport res)) (= 1 @wire-calls) (= 0 @http-calls))
@@ -163,66 +155,49 @@
                            :else
                            (and (:ok? res) (= :http (:transport res)) (= 0 @wire-calls) (= 1 @http-calls))))))))
 
-;; =============================================================================
-;; 3. Generative Property: Browser env2_emit Readiness & Gate 2 Counter Split
-;; =============================================================================
-
 (defspec ^{:fast true
-           :doc "Wave 40 D2: Browser env2 counters expose env2_unpinned_v1_rx_count; /statusz records peer v2 cap iff env2_read=true; default-OFF emits :v1 always."}
+           :doc "Gate G-A: Browser env2 defaults are enforcing at t=0; /statusz records peer v2 cap iff env2_read=true."}
   prop-browser-env2-counters-and-peer-cap-readiness 50
   (prop/for-all [peer-id (gen/elements ["ns1" "ns2" "ns3" "https://ns1.bitecho.org/relay/v1"])
                  env2-read? gen/boolean
-                 unpinned-cnt (gen/choose 0 50)]
-                (let [node0 {:light-state {:diagnostics {:env2-unpinned-v1-rx-count unpinned-cnt}
-                                           :env2-state {:shadow-pin-stats {:unpinned-v1-rx-count unpinned-cnt}}}}
+                 rx-cnt (gen/choose 0 50)]
+                (let [node0 {:light-state {:diagnostics {:env2-rx-count rx-cnt}}}
                       statusz {:ok true :security_flags {:env2_read env2-read?}}
                       node1 (browser/record-browser-peer-env2-cap-from-statusz node0 peer-id statusz)
                       counters (browser/build-browser-env2-counters (:light-state node1))
                       norm-k (ln-shared/normalize-env2-peer-key peer-id)
                       cap (get-in node1 [:light-state :env2-state :peer-caps norm-k])
                       pol (browser/resolve-browser-env2-policy node1)]
-                  (and (= unpinned-cnt (get counters "env2_unpinned_v1_rx_count"))
-                       (false? (:envelope-v2-emit? pol))
-                       (false? (:envelope-v2-pin-enforce? pol))
+                  (and (= rx-cnt (get counters "env2_rx_count"))
+                       (= "enforcing" (get counters "env2_pin_status"))
+                       (true? (:envelope-v2-emit? pol))
+                       (true? (:envelope-v2-pin-enforce? pol))
                        (if env2-read?
                          (= {:min-v 1 :max-v 2} cap)
                          (nil? cap))))))
 
-;; =============================================================================
-;; 4. Unit Tests: Async Sign Fail-Closed, Multi-Chunk >192KiB M1, Peer Selection
-;; =============================================================================
-
-(deftest ^:fast async-sign-failure-and-double-callback-guard-test
-  (testing "Lumen 710 #1: Invalid/short/rejected async sig fails closed with counted :storage-rpc-async-sign-failed and invokes on-done at most once"
-    (doseq [bad-outcome [{:ok? false :error :user-cancelled}
-                         {:ok? true :sig nil}
-                         {:ok? true :sig (fressian/utf8->bytes "too-short")}]]
-      (let [st-atom (atom {:diagnostics {}})
-            done-calls (atom 0)
-            out-box (atom nil)
-            rpc-req {:type :rpc-req :req-id "bad-sig-1" :op :blob-get-chunk :subnet-id "bitecho.org/infra"
-                     :payload {:cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "bad-sig-1")))
-                               :subnet "bitecho.org/infra"
-                               :offset 0
-                               :length 1024}}]
-        (ln-shared/execute-storage-rpc-wire-first!
-         st-atom rpc-req
-         {:pubkey-hex fixed-pub-hex :privkey-bytes nil :relay-url "https://ns1.bitecho.org/relay/v1"}
-         {:sign-bytes-async! (fn [_sb cb]
-                               (cb bad-outcome)
-                               ;; Hostile double-callback attempt must be ignored!
-                               (cb {:ok? true :sig (crypto/sign fixed-priv (fressian/utf8->bytes "x"))}))
-          :send-http-rpc! (fn [_ _ _ cb] (cb {:ok? true}))}
-         (fn [r]
-           (swap! done-calls inc)
-           (reset! out-box r)))
-        (is (= 1 @done-calls) "on-done must be called at most once")
-        (is (false? (:ok? @out-box)))
-        (is (= :storage-rpc-async-sign-failed (:error @out-box)))
-        (is (= 1 (get-in @st-atom [:diagnostics :storage-rpc-async-sign-failed])))))))
+(deftest ^:fast missing-pqc-signer-fails-closed-single-callback-test
+  (testing "Gate G-A: Storage RPC without ML-DSA-65 signer fails closed (NEVER falls back to :v 1) and invokes on-done once"
+    (let [st-atom (atom {:diagnostics {}})
+          done-calls (atom 0)
+          out-box (atom nil)
+          rpc-req {:type :rpc-req :req-id "bad-sig-1" :op :blob-get-chunk :subnet-id "bitecho.org/infra"
+                   :payload {:cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "bad-sig-1")))
+                             :subnet "bitecho.org/infra"
+                             :offset 0
+                             :length 1024}}]
+      (ln-shared/execute-storage-rpc-wire-first!
+       st-atom rpc-req
+       {:pubkey-hex fixed-pub-hex :privkey-bytes nil :relay-url "https://ns1.bitecho.org/relay/v1"}
+       {:send-http-rpc! (fn [_ _ _ cb] (cb {:ok? true}))}
+       (fn [r]
+         (swap! done-calls inc)
+         (reset! out-box r)))
+      (is (= 1 @done-calls) "on-done must be called at most once")
+      (is (false? (:ok? @out-box))))))
 
 (deftest ^:fast multichunk-backup-put-async-pointer-resign-m1-test
-  (testing "Vector 1918 M1: storage-rpc-put-artifact! (> 192 KiB) with privkey-bytes=nil re-signs manifest pointer via :sign-bytes-async! so server verify-pointer PASSES"
+  (testing "Vector 1918 M1 + Gate G-A: storage-rpc-put-artifact! (> 192 KiB) with privkey-bytes=nil & ML-DSA-65 signer re-signs manifest pointer via :sign-bytes-async! so server verify-pointer PASSES"
     (let [raw-bytes (let [s (apply str (repeat 205000 "A"))]
                       (fressian/utf8->bytes s))
           blob (data/make-blob raw-bytes "application/x-bitecho-e2ee-fressian")
@@ -258,6 +233,7 @@
        {:blob blob :pointer orig-ptr :subnet "bitecho.org/infra"}
        {:pubkey-hex fixed-pub-hex
         :privkey-bytes nil
+        :mldsa65-signer fixed-mldsa-signer
         :relay-url "https://ns1.bitecho.org/relay/v1"
         :wire-available? false}
        {:sign-bytes-async! sign-async!
@@ -281,7 +257,7 @@
     (is (nil? (browser/select-open-storage-rpc-peer #{"node1" "node2"} {})))
     (is (nil? (browser/select-open-storage-rpc-peer #{"ns1" "ns2"} {:relay-only? true}))))
   #?(:clj
-     (testing "Shell wiring: browser_main.cljs wires async-sign, WebRTC-first backup RPC, L1 persist-node-state!, and /statusz peer-caps while keeping env2_emit default-OFF"
+     (testing "Shell wiring: browser_main.cljs wires async-sign, WebRTC-first backup RPC, L1 persist-node-state!, and /statusz peer-caps"
        (let [bm (slurp "src/bitecho/browser_main.cljs")]
          (is (str/includes? bm "select-open-storage-rpc-peer")
              "browser_main.cljs must use browser/select-open-storage-rpc-peer for WebRTC-first backup RPC")

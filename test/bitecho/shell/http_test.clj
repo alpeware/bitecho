@@ -14,6 +14,7 @@
             [bitecho.shell.infra :as infra]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as cc]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]
@@ -54,8 +55,9 @@
                     :privkey-bytes (:private-key bob-kp)}
             init-a (hub-pers/init-light-state alice-id {:subnet-id "test/http-auth" :economy-enabled? false :burn-floor 0 :epoch 1})
             off-res (hub-dispatch/handle-command init-a
-                                               {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
-                                               (:privkey-bytes alice-id))
+                                                 {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
+                                                 (:privkey-bytes alice-id)
+                                                 (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
             raw-env (first (:net-envelopes off-res))
             wire-hex (basalt/bytes->hex (fressian/encode-canonical raw-env))
             env-bytes (.getBytes (json/write-str {"envelope_hex" wire-hex}) StandardCharsets/UTF_8)]

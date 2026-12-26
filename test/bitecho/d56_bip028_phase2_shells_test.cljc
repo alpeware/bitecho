@@ -141,12 +141,14 @@
              "bitecho.shell.browser/sanitize-state-for-persistence must delegate through state-root sanitizer")))
 
      (testing "full_node_main.cljs closes Axiom Phase 1 carry-forward flags (save sanitizer, real :destroy! fns, counted :established drops, UTF-8 SMTP guard, gobj/get statfs)"
-       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
+       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))
+             mesh-shared-src (slurp (io/file "src/bitecho/shell/mesh_shared.cljc"))]
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence")
              "full_node_main.cljs must invoke state-root sanitizer on validator snapshot save paths")
          (is (not (str/includes? src ":registry/destroy! :clear-timeout-and-end-res"))
              "full_node_main.cljs must wire real :registry/destroy! fns (not keyword placeholders)")
-         (is (str/includes? src ":agent-gossip-send-not-established")
+         (is (or (str/includes? src ":agent-gossip-send-not-established")
+                 (str/includes? mesh-shared-src ":agent-gossip-send-not-established"))
              "forward-gossip-to-agents! must emit counted :diagnose when dropping non-established sends")
          (is (str/includes? src "state-root/utf8-byte-length")
              "SMTP line-buffer guard must count UTF-8 bytes rather than UTF-16 string length")

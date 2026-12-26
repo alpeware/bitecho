@@ -412,8 +412,10 @@
            (is (= "docs/postmortems/INC-2026-11-22-fepoch1.edn" (:edn-path entry)))
            (is (= "docs/postmortems/INC-2026-11-22-fepoch1.md" (:md-path entry))))))
 
-     (testing "Shell wiring: node_main.cljs wires evaluate-auto-sync-stall and full_node_main.cljs surfaces :corrupt-block-depth-repaired"
-       (let [node-src (slurp (io/file "src/bitecho/node_main.cljs"))
+     (testing "Shell wiring: node_main.cljs (via light_node_shared / hub.sync) wires evaluate-auto-sync-stall and full_node_main.cljs surfaces :corrupt-block-depth-repaired"
+       (let [node-src (str (slurp (io/file "src/bitecho/node_main.cljs")) "\n"
+                           (slurp (io/file "src/bitecho/shell/light_node_shared.cljc")) "\n"
+                           (slurp (io/file "src/bitecho/hub/sync.cljc")))
              full-src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
          (is (str/includes? node-src "evaluate-auto-sync-stall")
              "node_main.cljs must evaluate auto-sync finalized-epoch stalls")

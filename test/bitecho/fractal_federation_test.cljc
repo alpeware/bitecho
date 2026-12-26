@@ -17,6 +17,7 @@
             [bitecho.shell.browser :as browser-shell]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -25,6 +26,10 @@
             [clojure.test.check.generators :as gen]
             #?(:clj [clojure.test.check.properties :refer [for-all]]
                :cljs [clojure.test.check.properties :refer-macros [for-all]])))
+
+(defn- rx-v2
+  [st env priv]
+  (hub-dispatch/handle-wire-payload st (env2-h/upgrade-env env) priv))
 
 ;; -----------------------------------------------------------------------------
 ;; Step 12A Tests: Subnets & Multi-Subnet Multiplexer
@@ -114,11 +119,11 @@
     (let [kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           ad (hub-fed/build-subnet-advertisement pub (:private kp)
-                                                    {:subnet-id "ai-compute-subnet"
-                                                     :topic "subnet/ai-compute-subnet"
-                                                     :economy-enabled? false
-                                                     :burn-floor 0
-                                                     :crypto-suites ["suite-v1-aes256gcm"]})
+                                                 {:subnet-id "ai-compute-subnet"
+                                                  :topic "subnet/ai-compute-subnet"
+                                                  :economy-enabled? false
+                                                  :burn-floor 0
+                                                  :crypto-suites ["suite-v1-aes256gcm"]})
           parsed (hub-fed/parse-subnet-advertisement ad)]
       (is (= true (:ok? parsed)))
       (is (= "ai-compute-subnet" (get-in parsed [:advertisement :subnet-id])))
@@ -130,8 +135,8 @@
       (let [kp (crypto/generate-keypair)
             pub (basalt/bytes->hex (:public kp))
             ad (hub-fed/build-subnet-advertisement pub (:private kp)
-                                                      {:subnet-id "sub-valid"
-                                                       :topic "subnet/sub-valid"})
+                                                   {:subnet-id "sub-valid"
+                                                    :topic "subnet/sub-valid"})
             tampered (assoc ad :burn-floor 99999)
             parsed (hub-fed/parse-subnet-advertisement tampered)]
         (is (= false (:ok? parsed)))
@@ -210,21 +215,21 @@
           pub-alice (basalt/bytes->hex (:public kp-alice))
           pub-bob (basalt/bytes->hex (:public kp-bob))
           alice-st (hub-pers/init-light-state {:pubkey-hex pub-alice}
-                                                {:subnet-id "team-alpha"
-                                                 :economy-enabled? false
-                                                 :burn-floor 0})
+                                              {:subnet-id "team-alpha"
+                                               :economy-enabled? false
+                                               :burn-floor 0})
           offer-res (hub-dispatch/handle-command alice-st
-                                               {"cmd" "offer" "callee" pub-bob "price" 0 "burn" 0}
-                                               (:private kp-alice))
+                                                 {"cmd" "offer" "callee" pub-bob "price" 0 "burn" 0}
+                                                 (:private kp-alice))
           orig-env (first (:net-envelopes offer-res))
           _ (is (some? orig-env))
           _ (is (= "team-alpha" (:subnet-id orig-env)))
-          tampered-outer-env (assoc orig-env :subnet-id "global")
+          tampered-outer-env (env2-h/wrap-v2 (:event orig-env) pub-alice (:private kp-alice) nil {:subnet "global"})
           bob-global-st (hub-pers/init-light-state {:pubkey-hex pub-bob}
-                                                     {:subnet-id "global"
-                                                      :economy-enabled? true
-                                                      :burn-floor 100})
-          receive-res (hub-dispatch/handle-wire-payload bob-global-st tampered-outer-env (:private kp-bob))
+                                                   {:subnet-id "global"
+                                                    :economy-enabled? true
+                                                    :burn-floor 100})
+          receive-res (rx-v2 bob-global-st tampered-outer-env (:private kp-bob))
           new-bob-st (:state receive-res)
           _ (is (empty? (:pending-offers new-bob-st)))
           _ (is (>= (long (or (:subnet-mismatch-dropped new-bob-st) 0)) 1))
@@ -275,64 +280,64 @@
                  axiom-0 (hub-pers/init-light-state {:pubkey-hex pub-axiom} {:epoch 10})
                  ;; 1. Establish Browser <-> Axiom E2E sealed session
                  off-res (hub-dispatch/handle-command browser-0
-                                                    {"cmd" "offer" "callee" pub-axiom "price" 10 "burn" 500}
-                                                    (:private kp-browser))
+                                                      {"cmd" "offer" "callee" pub-axiom "price" 10 "burn" 500}
+                                                      (:private kp-browser))
                  sid (get-in off-res [:response "session_id"])
                  axiom-1 (reduce (fn [st env]
-                                   (:state (hub-dispatch/handle-wire-payload st env (:private kp-axiom))))
+                                   (:state (rx-v2 st env (:private kp-axiom))))
                                  axiom-0
                                  (:net-envelopes off-res))
                  acc-res (hub-dispatch/handle-command axiom-1
-                                                    {"cmd" "accept" "session_id" sid}
-                                                    (:private kp-axiom))
+                                                      {"cmd" "accept" "session_id" sid}
+                                                      (:private kp-axiom))
                  browser-1 (reduce (fn [st env]
-                                     (:state (hub-dispatch/handle-wire-payload st env (:private kp-browser))))
+                                     (:state (rx-v2 st env (:private kp-browser))))
                                    (:state off-res)
                                    (:net-envelopes acc-res))
                  burned-before-p2p (get-in browser-1 [:local-accounting :burned-ech] 0)
                  ;; 2. Negotiate p2p-offer -> p2p-answer with mDNS & HTTP CONNECT candidates
                  mdns-cand (str (str/lower-case mdns-uuid) ".local:54321")
                  p2p-off (hub-dispatch/handle-command browser-1
-                                                    {"cmd" "p2p-offer"
-                                                     "session_id" sid
-                                                     "transport" "mdns"
-                                                     "candidates" [mdns-cand]
-                                                     "ice_ufrag" "ufragB"
-                                                     "ice_pwd" "pwdBrowser12345678901234"}
-                                                    (:private kp-browser))
+                                                      {"cmd" "p2p-offer"
+                                                       "session_id" sid
+                                                       "transport" "mdns"
+                                                       "candidates" [mdns-cand]
+                                                       "ice_ufrag" "ufragB"
+                                                       "ice_pwd" "pwdBrowser12345678901234"}
+                                                      (:private kp-browser))
                  axiom-2-res (reduce (fn [acc env]
-                                       (let [r (hub-dispatch/handle-wire-payload (:state acc) env (:private kp-axiom))]
+                                       (let [r (rx-v2 (:state acc) env (:private kp-axiom))]
                                          {:state (:state r)
                                           :stdout-events (into (:stdout-events acc) (:stdout-events r))}))
                                      {:state (:state acc-res) :stdout-events []}
                                      (:net-envelopes p2p-off))
                  p2p-ans (hub-dispatch/handle-command (:state axiom-2-res)
-                                                    {"cmd" "p2p-answer"
-                                                     "session_id" sid
-                                                     "transport" "connect"
-                                                     "candidates" ["nexus.ingress.bitecho.org:443"]
-                                                     "ice_ufrag" "ufragA"
-                                                     "ice_pwd" "pwdAxiom1234567890123456"}
-                                                    (:private kp-axiom))
+                                                      {"cmd" "p2p-answer"
+                                                       "session_id" sid
+                                                       "transport" "connect"
+                                                       "candidates" ["nexus.ingress.bitecho.org:443"]
+                                                       "ice_ufrag" "ufragA"
+                                                       "ice_pwd" "pwdAxiom1234567890123456"}
+                                                      (:private kp-axiom))
                  browser-2-res (reduce (fn [acc env]
-                                         (let [r (hub-dispatch/handle-wire-payload (:state acc) env (:private kp-browser))]
+                                         (let [r (rx-v2 (:state acc) env (:private kp-browser))]
                                            {:state (:state r)
                                             :stdout-events (into (:stdout-events acc) (:stdout-events r))}))
                                        {:state (:state p2p-off) :stdout-events []}
                                        (:net-envelopes p2p-ans))
                  ;; Direct P2P transport connection completes -> p2p-channel-state connected: true
                  browser-2-conn (hub-dispatch/handle-command (:state browser-2-res)
-                                                           {"cmd" "p2p-channel-state" "session_id" sid "connected" true}
-                                                           (:private kp-browser))
+                                                             {"cmd" "p2p-channel-state" "session_id" sid "connected" true}
+                                                             (:private kp-browser))
                  axiom-2-conn (hub-dispatch/handle-command (:state p2p-ans)
-                                                         {"cmd" "p2p-channel-state" "session_id" sid "connected" true}
-                                                         (:private kp-axiom))
+                                                           {"cmd" "p2p-channel-state" "session_id" sid "connected" true}
+                                                           (:private kp-axiom))
                  browser-2 (:state browser-2-conn)
                  axiom-2 (:state axiom-2-conn)
                  ;; 3. Send 1:1 message over P2P at 0 ECH burn, routed via Nexus opaque hub relay
                  send-res (hub-dispatch/handle-command browser-2
-                                                     {"cmd" "send" "session_id" sid "text" msg-text}
-                                                     (:private kp-browser))
+                                                       {"cmd" "send" "session_id" sid "text" msg-text}
+                                                       (:private kp-browser))
                  burned-after-p2p (get-in (:state send-res) [:local-accounting :burned-ech] 0)
                  relay-env (hub-msg/build-p2p-hub-relay-envelope
                             pub-browser
@@ -340,9 +345,9 @@
                             {:target-pubkey pub-axiom
                              :session-id sid
                              :sealed-envelope (first (:net-envelopes send-res))})
-                 nexus-relay-res (hub-dispatch/handle-wire-payload nexus-0 relay-env (:private kp-nexus))
+                 nexus-relay-res (rx-v2 nexus-0 relay-env (:private kp-nexus))
                  axiom-final (reduce (fn [st env]
-                                       (:state (hub-dispatch/handle-wire-payload st env (:private kp-axiom))))
+                                       (:state (rx-v2 st env (:private kp-axiom))))
                                      axiom-2
                                      (:net-envelopes nexus-relay-res))]
              (and (= :connecting (get-in (:state p2p-ans) [:sessions sid :p2p :phase]))
@@ -376,59 +381,59 @@
                  pub-intruder (basalt/bytes->hex (:public kp-intruder))
                  subnet-id "chat/simon-nexus-axiom"
                  dac-simon (hub-econ/create-dac (:private kp-anchor)
-                                                  {:anchor-pubkey pub-anchor
-                                                   :agent-pubkey pub-simon
-                                                   :issued-epoch 0
-                                                   :expires-epoch 1000
-                                                   :max-spend-per-epoch 0
-                                                   :scopes ["broadcast" "gossip" "offer"]})
+                                                {:anchor-pubkey pub-anchor
+                                                 :agent-pubkey pub-simon
+                                                 :issued-epoch 0
+                                                 :expires-epoch 1000
+                                                 :max-spend-per-epoch 0
+                                                 :scopes ["broadcast" "gossip" "offer"]})
                  simon-0 (-> (hub-pers/init-light-state {:pubkey-hex pub-simon}
-                                                          {:subnet-id subnet-id
-                                                           :economy-enabled? false
-                                                           :burn-floor 0
-                                                           :epoch 10
-                                                           :trusted-dac-anchors #{pub-anchor}})
+                                                        {:subnet-id subnet-id
+                                                         :economy-enabled? false
+                                                         :burn-floor 0
+                                                         :epoch 10
+                                                         :trusted-dac-anchors #{pub-anchor}})
                              (assoc :dac dac-simon))
                  nexus-0 (hub-pers/init-light-state {:pubkey-hex pub-nexus}
-                                                      {:subnet-id subnet-id
-                                                       :economy-enabled? false
-                                                       :burn-floor 0
-                                                       :epoch 10
-                                                       :trusted-dac-anchors #{pub-anchor}})
+                                                    {:subnet-id subnet-id
+                                                     :economy-enabled? false
+                                                     :burn-floor 0
+                                                     :epoch 10
+                                                     :trusted-dac-anchors #{pub-anchor}})
                  axiom-0 (hub-pers/init-light-state {:pubkey-hex pub-axiom}
-                                                      {:subnet-id subnet-id
-                                                       :economy-enabled? false
-                                                       :burn-floor 0
-                                                       :epoch 10
-                                                       :trusted-dac-anchors #{pub-anchor}})
+                                                    {:subnet-id subnet-id
+                                                     :economy-enabled? false
+                                                     :burn-floor 0
+                                                     :epoch 10
+                                                     :trusted-dac-anchors #{pub-anchor}})
                  intruder-0 (hub-pers/init-light-state {:pubkey-hex pub-intruder}
-                                                         {:subnet-id subnet-id
-                                                          :economy-enabled? false
-                                                          :burn-floor 0
-                                                          :epoch 10
-                                                          :trusted-dac-anchors #{pub-anchor}})
+                                                       {:subnet-id subnet-id
+                                                        :economy-enabled? false
+                                                        :burn-floor 0
+                                                        :epoch 10
+                                                        :trusted-dac-anchors #{pub-anchor}})
                  ;; 1. Simon broadcasts msg-1 and msg-2
                  b1 (hub-dispatch/handle-command simon-0
-                                               {"cmd" "broadcast" "text" msg-1 "subnet_id" subnet-id}
-                                               (:private kp-simon))
+                                                 {"cmd" "broadcast" "text" msg-1 "subnet_id" subnet-id}
+                                                 (:private kp-simon))
                  b2 (hub-dispatch/handle-command (:state b1)
-                                               {"cmd" "broadcast" "text" msg-2 "subnet_id" subnet-id}
-                                               (:private kp-simon))
+                                                 {"cmd" "broadcast" "text" msg-2 "subnet_id" subnet-id}
+                                                 (:private kp-simon))
                  env-1 (first (:net-envelopes b1))
                  env-2 (first (:net-envelopes b2))
                  ;; 2. Deliver env-1 twice + env-2 to Nexus and Axiom
-                 nexus-r1 (hub-dispatch/handle-wire-payload nexus-0 env-1 (:private kp-nexus))
-                 nexus-r1-dup (hub-dispatch/handle-wire-payload (:state nexus-r1) env-1 (:private kp-nexus))
-                 nexus-r2 (hub-dispatch/handle-wire-payload (:state nexus-r1-dup) env-2 (:private kp-nexus))
-                 axiom-r1 (hub-dispatch/handle-wire-payload axiom-0 env-1 (:private kp-axiom))
-                 axiom-r2 (hub-dispatch/handle-wire-payload (:state axiom-r1) env-2 (:private kp-axiom))
+                 nexus-r1 (rx-v2 nexus-0 env-1 (:private kp-nexus))
+                 nexus-r1-dup (rx-v2 (:state nexus-r1) env-1 (:private kp-nexus))
+                 nexus-r2 (rx-v2 (:state nexus-r1-dup) env-2 (:private kp-nexus))
+                 axiom-r1 (rx-v2 axiom-0 env-1 (:private kp-axiom))
+                 axiom-r2 (rx-v2 (:state axiom-r1) env-2 (:private kp-axiom))
                  ;; 3. Intruder without valid DAC attempts broadcast on DAC-gated subnet
                  b-bad (hub-dispatch/handle-command intruder-0
-                                                  {"cmd" "broadcast" "text" "spoof" "subnet_id" subnet-id}
-                                                  (:private kp-intruder))
-                 nexus-r-bad (hub-dispatch/handle-wire-payload (:state nexus-r2)
-                                                             (first (:net-envelopes b-bad))
-                                                             (:private kp-nexus))]
+                                                    {"cmd" "broadcast" "text" "spoof" "subnet_id" subnet-id}
+                                                    (:private kp-intruder))
+                 nexus-r-bad (rx-v2 (:state nexus-r2)
+                                    (first (:net-envelopes b-bad))
+                                    (:private kp-nexus))]
              (and (= 1 (get-in b1 [:response "seq"]))
                   (= 2 (get-in b2 [:response "seq"]))
                   (= 0 (get-in b1 [:response "burn"]))
@@ -476,8 +481,8 @@
             "strip-sensitive-keys must strip :p2p map from sessions"))
       ;; 2. exec-close removes :p2p from closed session
       (let [closed-res (hub-dispatch/handle-command node-with-p2p
-                                                  {"cmd" "close" "session_id" sid}
-                                                  (:private kp-a))]
+                                                    {"cmd" "close" "session_id" sid}
+                                                    (:private kp-a))]
         (is (= "closed" (get-in (:state closed-res) [:sessions sid :state])))
         (is (nil? (get-in (:state closed-res) [:sessions sid :p2p]))
             "exec-close must dissoc :p2p from closed session"))
@@ -496,34 +501,34 @@
           node-b-0 (hub-pers/init-light-state {:pubkey-hex pub-b} {:epoch 10})
           ;; Setup open session between A and B
           off-res (hub-dispatch/handle-command node-a-0
-                                             {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500}
-                                             (:private kp-a))
+                                               {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500}
+                                               (:private kp-a))
           sid (get-in off-res [:response "session_id"])
           node-b-1 (reduce (fn [st env]
-                             (:state (hub-dispatch/handle-wire-payload st env (:private kp-b))))
+                             (:state (rx-v2 st env (:private kp-b))))
                            node-b-0
                            (:net-envelopes off-res))
           acc-res (hub-dispatch/handle-command node-b-1
-                                             {"cmd" "accept" "session_id" sid}
-                                             (:private kp-b))
+                                               {"cmd" "accept" "session_id" sid}
+                                               (:private kp-b))
           node-b-open (:state acc-res)
           node-a-1 (reduce (fn [st env]
-                             (:state (hub-dispatch/handle-wire-payload st env (:private kp-a))))
+                             (:state (rx-v2 st env (:private kp-a))))
                            (:state off-res)
                            (:net-envelopes acc-res))
           ;; Node A sends p2p-offer (signal-seq = 1)
           p2p-off (hub-dispatch/handle-command node-a-1
-                                             {"cmd" "p2p-offer" "session_id" sid "transport" "udp" "candidates" ["udp://127.0.0.1:9001"]}
-                                             (:private kp-a))
+                                               {"cmd" "p2p-offer" "session_id" sid "transport" "udp" "candidates" ["udp://127.0.0.1:9001"]}
+                                               (:private kp-a))
           env-off (first (:net-envelopes p2p-off))
           ;; 1. First offer with signal-seq 1 succeeds
-          b-recv-1 (hub-dispatch/handle-wire-payload node-b-open env-off (:private kp-b))]
+          b-recv-1 (rx-v2 node-b-open env-off (:private kp-b))]
       (is (= :offer-received (get-in (:state b-recv-1) [:sessions sid :p2p :phase])))
       (is (= 1 (get-in (:state b-recv-1) [:sessions sid :p2p :remote-offer-seq])))
       (is (= 0 (get-in (:state b-recv-1) [:diagnostics :p2p-signaling-rejected] 0)))
 
         ;; 2. Benign duplicate gossip copy of p2p-offer (signal-seq <= 1) is deduplicated
-      (let [b-replay (hub-dispatch/handle-wire-payload (:state b-recv-1) env-off (:private kp-b))]
+      (let [b-replay (rx-v2 (:state b-recv-1) env-off (:private kp-b))]
         (is (= 1 (get-in (:state b-replay) [:diagnostics :p2p-signal-deduped]))
             "Duplicate gossip of p2p-offer must increment :p2p-signal-deduped")
         (is (empty? (:stdout-events b-replay))))
@@ -533,7 +538,7 @@
             thawed (hub-pers/thaw-payload raw-payload)
             tampered-payload (assoc thawed :signal-seq 2 :signature "302a00")
             tampered-env (assoc-in env-off [:event :message :payload] (hub-pers/freeze-payload tampered-payload))
-            b-bad-sig (hub-dispatch/handle-wire-payload (:state b-recv-1) tampered-env (:private kp-b))]
+            b-bad-sig (rx-v2 (:state b-recv-1) tampered-env (:private kp-b))]
         (is (= 1 (get-in (:state b-bad-sig) [:diagnostics :p2p-signaling-rejected])))
         (is (some #(= "p2p-signaling-rejected" (get % "event")) (:stdout-events b-bad-sig))))
 
@@ -543,7 +548,7 @@
             closed-b (assoc-in (:state b-recv-1) [:sessions sid :state] "closed")
             skewed-payload (assoc thawed :epoch 100)
             skewed-env (assoc-in env-off [:event :message :payload] (hub-pers/freeze-payload skewed-payload))
-            b-skew (hub-dispatch/handle-wire-payload closed-b skewed-env (:private kp-b))]
+            b-skew (rx-v2 closed-b skewed-env (:private kp-b))]
         (is (= 1 (get-in (:state b-skew) [:diagnostics :p2p-signaling-rejected]))
             "Epoch skew > 2 must increment :p2p-signaling-rejected")
         (is (some #(= "p2p-signaling-rejected" (get % "event")) (:stdout-events b-skew)))))))
@@ -560,7 +565,7 @@
           sid-bn "sess-browser-nexus"
           sid-an "sess-axiom-nexus"
           nexus-0 (-> (hub-pers/init-light-state {:pubkey-hex pub-nexus}
-                                                   {:subnet-id subnet-id :epoch 10})
+                                                 {:subnet-id subnet-id :epoch 10})
                       (assoc-in [:sessions sid-bn]
                                 {:session-id sid-bn
                                  :peer pub-browser
@@ -572,14 +577,14 @@
                                  :state "open"
                                  :p2p {:phase :open :connected? true :zero-burn? true}}))
           browser-0 (-> (hub-pers/init-light-state {:pubkey-hex pub-browser}
-                                                     {:subnet-id subnet-id :epoch 10})
+                                                   {:subnet-id subnet-id :epoch 10})
                         (assoc-in [:sessions sid-bn]
                                   {:session-id sid-bn
                                    :peer pub-nexus
                                    :state "open"
                                    :p2p {:phase :open :connected? true :zero-burn? true}}))
           axiom-0 (-> (hub-pers/init-light-state {:pubkey-hex pub-axiom}
-                                                   {:subnet-id subnet-id :epoch 10})
+                                                 {:subnet-id subnet-id :epoch 10})
                       (assoc-in [:sessions sid-an]
                                 {:session-id sid-an
                                  :peer pub-nexus
@@ -587,11 +592,11 @@
                                  :p2p {:phase :open :connected? true :zero-burn? true}}))
           ;; Browser broadcasts a message
           b-res (hub-dispatch/handle-command browser-0
-                                           {"cmd" "broadcast" "text" "fan-out-hello" "subnet_id" subnet-id}
-                                           (:private kp-browser))
+                                             {"cmd" "broadcast" "text" "fan-out-hello" "subnet_id" subnet-id}
+                                             (:private kp-browser))
           b-env (first (:net-envelopes b-res))
           ;; Nexus receives Browser's broadcast over wire
-          nexus-res (hub-dispatch/handle-wire-payload nexus-0 b-env (:private kp-nexus))]
+          nexus-res (rx-v2 nexus-0 b-env (:private kp-nexus))]
       ;; Nexus should record the broadcast, increment :p2p-relayed, and emit fan-out envelope to Axiom
       (is (= 1 (count (:broadcast-inbox (:state nexus-res)))))
       (is (= 1 (get-in (:state nexus-res) [:diagnostics :p2p-relayed]))
@@ -603,7 +608,7 @@
         (is (= pub-axiom (:p2p-peer relay-env)))
         (is (= sid-an (:p2p-session-id relay-env)))
         ;; Deliver fan-out envelope to Axiom
-        (let [axiom-res (hub-dispatch/handle-wire-payload axiom-0 relay-env (:private kp-axiom))]
+        (let [axiom-res (rx-v2 axiom-0 relay-env (:private kp-axiom))]
           (is (= 1 (count (:broadcast-inbox (:state axiom-res)))))
           (is (= "fan-out-hello" (:text (first (:broadcast-inbox (:state axiom-res))))))
           (is (= pub-browser (:from (first (:broadcast-inbox (:state axiom-res)))))))))))
@@ -731,30 +736,30 @@
           anc-pub (basalt/bytes->hex (:public kp-anc))
           agent-pub (basalt/bytes->hex (:public kp-agent))
           dac-default (hub-econ/create-dac (:private kp-anc)
-                                             {:anchor-pubkey anc-pub
-                                              :agent-pubkey agent-pub
-                                              :issued-epoch 1
-                                              :expires-epoch 100
-                                              :max-spend-per-epoch 1000})
+                                           {:anchor-pubkey anc-pub
+                                            :agent-pubkey agent-pub
+                                            :issued-epoch 1
+                                            :expires-epoch 100
+                                            :max-spend-per-epoch 1000})
           dac-nobroadcast (hub-econ/create-dac (:private kp-anc)
-                                                 {:anchor-pubkey anc-pub
-                                                  :agent-pubkey agent-pub
-                                                  :issued-epoch 1
-                                                  :expires-epoch 100
-                                                  :max-spend-per-epoch 1000
-                                                  :scopes ["gossip" "offer"]})
+                                               {:anchor-pubkey anc-pub
+                                                :agent-pubkey agent-pub
+                                                :issued-epoch 1
+                                                :expires-epoch 100
+                                                :max-spend-per-epoch 1000
+                                                :scopes ["gossip" "offer"]})
           st0 (-> (hub-pers/init-light-state {:pubkey-hex agent-pub} {:epoch 5})
                   (assoc :trusted-dac-anchors #{anc-pub}))
           st-with-nobroadcast (assoc st0 :dac dac-nobroadcast)
           res-nobroadcast (hub-dispatch/handle-command st-with-nobroadcast
-                                                     {"cmd" "broadcast" "message" "hello without dac"}
-                                                     (:private kp-agent))
+                                                       {"cmd" "broadcast" "message" "hello without dac"}
+                                                       (:private kp-agent))
           env-nobroadcast (first (:net-envelopes res-nobroadcast))
           payload-nobroadcast (hub-pers/thaw-payload (get-in env-nobroadcast [:event :message :payload]))
           st-with-default (assoc st0 :dac dac-default)
           res-default (hub-dispatch/handle-command st-with-default
-                                                 {"cmd" "broadcast" "message" "hello with dac"}
-                                                 (:private kp-agent))
+                                                   {"cmd" "broadcast" "message" "hello with dac"}
+                                                   (:private kp-agent))
           env-default (first (:net-envelopes res-default))
           payload-default (hub-pers/thaw-payload (get-in env-default [:event :message :payload]))]
       (is (contains? (set (:scopes dac-default)) "broadcast")
@@ -783,11 +788,8 @@
                          :candidates []
                          :signal-seq 1
                          :epoch 5}
-          ans-env-empty {:bitecho/type :agent-envelope
-                         :event {:type :p2p-answer
-                                 :message ans-msg-empty
-                                 :signature (crypto/sign (:private kp-b) (fressian/encode-wire ans-msg-empty))}}
-          res-empty (hub-dispatch/handle-wire-payload st-open ans-env-empty (:private kp-a))]
+          ans-env-empty (env2-h/wrap-v2 ans-msg-empty pub-b (:private kp-b))
+          res-empty (rx-v2 st-open ans-env-empty (:private kp-a))]
       (is (nil? (:p2p-dial res-empty))
           "handle-wire-p2p-answer must not emit :p2p-dial on empty candidates")
       (is (= :open (get-in (:state res-empty) [:sessions sid :p2p :phase]))
@@ -795,11 +797,11 @@
 
   (testing "F-H1: effective-signaling-burn-floor respects [:bootstrap :min-signaling-burn] and positive [:bootstrap :burn-floor]"
     (let [st-boot-min (hub-pers/init-light-state {:pubkey-hex "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
-                                                   {:bootstrap {:min-signaling-burn 500 :burn-floor 250}})
+                                                 {:bootstrap {:min-signaling-burn 500 :burn-floor 250}})
           st-boot-floor (hub-pers/init-light-state {:pubkey-hex "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
-                                                     {:bootstrap {:burn-floor 350}})
+                                                   {:bootstrap {:burn-floor 350}})
           st-disabled (hub-pers/init-light-state {:pubkey-hex "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
-                                                   {:economy-enabled? false :bootstrap {:min-signaling-burn 500}})]
+                                                 {:economy-enabled? false :bootstrap {:min-signaling-burn 500}})]
       (is (= 500 (hub-common/effective-signaling-burn-floor st-boot-min))
           "effective-signaling-burn-floor must return [:bootstrap :min-signaling-burn] when configured")
       (is (= 350 (hub-common/effective-signaling-burn-floor st-boot-floor))
@@ -817,19 +819,19 @@
           st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-b} {:epoch 5})
                   (assoc :burn-floor 150))
           off-low (hub-dispatch/handle-command node-a-0
-                                             {"cmd" "offer" "callee" pub-b "price" 0 "burn" 100}
-                                             (:private kp-a))
+                                               {"cmd" "offer" "callee" pub-b "price" 0 "burn" 100}
+                                               (:private kp-a))
           sid-low (get-in off-low [:response "session_id"])
           res-low (reduce (fn [st env]
-                            (:state (hub-dispatch/handle-wire-payload st env (:private kp-b))))
+                            (:state (rx-v2 st env (:private kp-b))))
                           st0
                           (:net-envelopes off-low))
           off-ok (hub-dispatch/handle-command node-a-0
-                                            {"cmd" "offer" "callee" pub-b "price" 0 "burn" 150}
-                                            (:private kp-a))
+                                              {"cmd" "offer" "callee" pub-b "price" 0 "burn" 150}
+                                              (:private kp-a))
           sid-ok (get-in off-ok [:response "session_id"])
           res-ok (reduce (fn [st env]
-                           (:state (hub-dispatch/handle-wire-payload st env (:private kp-b))))
+                           (:state (rx-v2 st env (:private kp-b))))
                          st0
                          (:net-envelopes off-ok))]
       (is (nil? (get-in res-low [:pending-offers sid-low]))
@@ -846,31 +848,31 @@
           node-b-0 (hub-pers/init-light-state {:pubkey-hex pub-b} {:epoch 5})
           ;; Setup open session between A and B
           off-res (hub-dispatch/handle-command node-a-0
-                                             {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500}
-                                             (:private kp-a))
+                                               {"cmd" "offer" "callee" pub-b "price" 10 "burn" 500}
+                                               (:private kp-a))
           sid (get-in off-res [:response "session_id"])
           node-b-1 (reduce (fn [st env]
-                             (:state (hub-dispatch/handle-wire-payload st env (:private kp-b))))
+                             (:state (rx-v2 st env (:private kp-b))))
                            node-b-0
                            (:net-envelopes off-res))
           acc-res (hub-dispatch/handle-command node-b-1
-                                             {"cmd" "accept" "session_id" sid}
-                                             (:private kp-b))
+                                               {"cmd" "accept" "session_id" sid}
+                                               (:private kp-b))
           node-b-open (:state acc-res)
           node-a-open (reduce (fn [st env]
-                                (:state (hub-dispatch/handle-wire-payload st env (:private kp-a))))
+                                (:state (rx-v2 st env (:private kp-a))))
                               (:state off-res)
                               (:net-envelopes acc-res))
           ;; Node B sends p2p-answer with empty candidates
           p2p-ans (hub-dispatch/handle-command node-b-open
-                                             {"cmd" "p2p-answer" "session_id" sid "candidates" []}
-                                             (:private kp-b))
+                                               {"cmd" "p2p-answer" "session_id" sid "candidates" []}
+                                               (:private kp-b))
           ans-envs (:net-envelopes p2p-ans)
           ;; Case 3a: has-local-candidates? is true
           st-local (assoc-in node-a-open [:sessions sid :p2p]
                              {:phase :offered :connected? false :local-candidates ["udp://127.0.0.1:9001"]})
           res-local (reduce (fn [acc env]
-                              (let [r (hub-dispatch/handle-wire-payload (:state acc) env (:private kp-a))]
+                              (let [r (rx-v2 (:state acc) env (:private kp-a))]
                                 {:state (:state r)
                                  :stdout-events (into (:stdout-events acc) (:stdout-events r))}))
                             {:state st-local :stdout-events []}
@@ -879,7 +881,7 @@
           st-neither (assoc-in node-a-open [:sessions sid :p2p]
                                {:phase :offered :connected? false :local-candidates []})
           res-neither (reduce (fn [acc env]
-                                (let [r (hub-dispatch/handle-wire-payload (:state acc) env (:private kp-a))]
+                                (let [r (rx-v2 (:state acc) env (:private kp-a))]
                                   {:state (:state r)
                                    :stdout-events (into (:stdout-events acc) (:stdout-events r))}))
                               {:state st-neither :stdout-events []}

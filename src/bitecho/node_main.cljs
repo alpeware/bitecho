@@ -2746,7 +2746,7 @@
           settled? (make-io-cell false)
           timer-atom (make-io-cell nil)
           send-fn (ln-shared/make-validator-send-fn
-                   client-node channel-id opts
+                   client-node channel-id (assoc opts :identity identity)
                    {:bytes-pred #(instance? js/Uint8Array %) :api-send! api/send!
                     :apply-conn-event! apply-conn-event! :sync-conn-diagnostics! sync-conn-diagnostics!})
           _ (reset! send-fn-atom send-fn)
@@ -2781,7 +2781,7 @@
                          (reset! in-flight? false)
                          (let [[env send-cb] (peek @queue-atom)]
                            (submit-relay-envelope!
-                            relay-url env o
+                            relay-url env (assoc o :identity identity)
                             (fn [r]
                               (let [ok? (true? (or (get r "ok") (:ok r)))
                                     err (when-not ok? (or (get r "error") (:error r) "relay-send-failed"))]
@@ -3538,7 +3538,8 @@
                                                 (or (.dirname ^js node-path (str d)) "."))]
                                 (if (fn? (.-statfsSync node-fs))
                                   (let [st (.statfsSync node-fs probe-dir)
-                                        avail (* (.-bavail st) (.-bsize st))]
+                                        avail (* (long (or (gobj/get st "bavail") 0))
+                                                 (long (or (gobj/get st "bsize") 0)))]
                                     (if (>= avail req-bytes)
                                       {:ok? true :free-bytes avail}
                                       {:ok? false :error :vcs-enospc :free-bytes avail :required-bytes req-bytes}))
@@ -6283,7 +6284,7 @@
                            (swap! state-atom hub-ops/seed-mealy-rpc-policy (:mealy-dev-members opts)))
                        _ (when (true? (:enable-peer-devops-admin? opts))
                            (swap! state-atom hub-ops/enable-peer-devops-admin-policy))
-                       _ (swap! state-atom hub-ops/enable-plugin-rpc-policy (true? (:enable-plugin-rpc? opts)))
+                       _ (do (swap! state-atom hub-ops/enable-plugin-rpc-policy (true? (:enable-plugin-rpc? opts))) nil)
                        _ (ln-shared/load-transport-floor!
                           (cursor runtime-atom [:conn]) state-dir nil
                           {:apply-conn-event! apply-conn-event!

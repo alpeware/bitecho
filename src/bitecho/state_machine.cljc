@@ -75,7 +75,7 @@
 
 (defn receipt-signing-bytes
   "Returns the canonical Fressian bytes of a receipt for signing/verification
-   with :signature / \"signature\" omitted."
+   with :signature / \"signature\" / :principal-proof / :envelope-version omitted."
   [receipt]
   (fressian/encode-canonical (dissoc receipt :sender :sender-pubkey-bytes :rng :protocol-version :dac
                                      :signature "signature" :principal-proof "principal_proof"
@@ -3866,7 +3866,9 @@
         event-sender (:sender event)
         sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
         callee-hex (when callee (if (string? callee) callee (basalt/bytes->hex callee)))]
-    (if-not (or (nil? sender-hex) (= callee-hex sender-hex))
+    (if-not (or (nil? sender-hex)
+                (= callee-hex sender-hex)
+                (principal/principal-equal? callee-hex sender-hex (:rotation-registry state)))
       {:state state :commands []}
       (let [current-epoch (or (:epoch event) (:epoch state) 0)
             raw-candidates (or (:candidates event) [])
@@ -4083,7 +4085,12 @@
                                                                 {:context :tx :allow-v0? false})]
                       (true? (:ok? ver)))
                     false))
-      :else (or (nil? sender-hex) (= payer-hex sender-hex)))))
+      :else (or (nil? sender-hex)
+                (= payer-hex sender-hex)
+                (and (some? (or (:signature event) (get event "signature")))
+                     (verify-receipt-sig?
+                      (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+                      payer-hex))))))
 
 (defn- handle-settle-intent
   "Handles an internal or external request to settle a payment intent with protocol take.
@@ -6180,7 +6187,8 @@
          :refund-intent (handle-refund-intent state event)
          (:htlc-lock :htlc-claim :htlc-refund) (handle-htlc-event state event)
          :bounty-create
-         (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+         (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac
+                                    :envelope-version "envelope-version" "envelope_version")
                       (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-rcpt-" (:bounty-id event))))
                m-pub (or (:maintainer-pubkey rcpt) (:payer rcpt))
                m-id (canonical-bounty-party-id state m-pub)
@@ -6238,7 +6246,8 @@
                                (assoc-in [:bounty-escrows bounty-id] escrow-entry))
                     :commands []})))))
          :bounty-settle
-         (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+         (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac
+                                    :envelope-version "envelope-version" "envelope_version")
                       (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-settle-rcpt-" (:bounty-id event))))
                m-pub (:maintainer-pubkey rcpt)
                m-id (canonical-bounty-party-id state m-pub)

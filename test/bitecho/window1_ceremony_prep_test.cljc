@@ -265,11 +265,11 @@
         (is (true? (get sf-status "require_pqc_identity")))
         (is (true? (get sf-status "require_pqc")))
         (is (true? (get sf-status "env2_read")))
-        (is (false? (get sf-status "env2_emit")))
-        (is (false? (get sf-status "env2_pin_enforce")))
-        (is (false? (get sf-status "env2_pin_persist"))))))
+        (is (true? (get sf-status "env2_emit")))
+        (is (true? (get sf-status "env2_pin_enforce")))
+        (is (= "enforcing" (get sf-status "env2_pin_status"))))))
 
-  (testing "Vector M1: non-default --envelope-v2-* flags propagate end-to-end (fresh & loaded) into startup-security-flags and ctl status"
+  (testing "Vector M1: non-default --envelope-v2-* flags propagate end-to-end (fresh & loaded) into startup-security-flags and ctl status (deprecated --envelope-v2-pin-persist ignored cleanly)"
     (let [kp (crypto/generate-keypair)
           ident {:pubkey-hex (fressian/bytes->hex (:public kp))}
           parsed (args/parse-light-node-args
@@ -289,8 +289,7 @@
       (doseq [st [st-fresh st-loaded]]
         (is (false? (:envelope-v2-read? st)))
         (is (true? (:envelope-v2-emit? st)))
-        (is (true? (:envelope-v2-pin-enforce? st)))
-        (is (true? (:envelope-v2-pin-persist? st))))
+        (is (true? (:envelope-v2-pin-enforce? st))))
       (doseq [sf [sf-fresh sf-loaded
                   (get (status-core/render-status st-fresh {:runtime :nodejs}) "security_flags")
                   (get (status-core/render-status st-loaded {:runtime :nodejs}) "security_flags")]]

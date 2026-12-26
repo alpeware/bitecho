@@ -382,8 +382,12 @@
          (is (str/includes? browser-src "[bitecho.light-node.mcp :as mcp]"))
          (is (str/includes? browser-src "mcp/handle-jsonrpc-request-async"))
          (is (str/includes? browser-src "defn build-browser-mcp-adapter"))
-         (is (str/includes? browser-src "(gobj/set light-node-api \"mcp\" light-node-mcp-api)"))
-         (is (str/includes? browser-src "(gobj/set api \"mcp\" light-node-mcp-api)"))))))
+         (is (or (str/includes? browser-src "(gobj/set light-node-api \"mcp\" light-node-mcp-api)")
+                 (and (str/includes? browser-src "\"mcp\" light-node-mcp-api")
+                      (str/includes? browser-src "(gobj/set light-node-api k v)"))))
+         (is (or (str/includes? browser-src "(gobj/set api \"mcp\" light-node-mcp-api)")
+                 (and (str/includes? browser-src "\"mcp\" light-node-mcp-api")
+                      (str/includes? browser-src "(gobj/set api k v)"))))))))
 
 #?(:cljs
    (deftest test-browser-mcp-adapter-parity

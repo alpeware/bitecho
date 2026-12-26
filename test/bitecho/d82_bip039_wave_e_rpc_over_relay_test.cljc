@@ -21,10 +21,10 @@
             #?(:clj [bitecho.shell.http :as jvm-http])
             #?(:clj [clojure.data.json :as json])
             [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -60,7 +60,7 @@
                 (let [blob-bytes #?(:clj (byte-array sz)
                                     :cljs (js/Uint8Array. sz))
                       req (rpc/make-rpc-req (str "put-" sz) :blob-put {:bytes blob-bytes})
-                      env (core-mesh/wrap-agent-event req (:pubkey-hex agent) (:privkey-bytes agent))
+                      env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
                       wire-bytes (fressian/encode-wire env)]
                   (<= (alength ^bytes wire-bytes) cap))))]
       (is (:pass? res) (pr-str res)))))
@@ -121,12 +121,12 @@
                  async? gen/boolean
                  op (gen/elements [:chain-state :directory-lookup])]
                 (let [req (rpc/make-rpc-req (str "r-" req-n) op {:name "bitecho.org/nexus"})
-                      env (core-mesh/wrap-agent-event req (:pubkey-hex agent) (:privkey-bytes agent))
+                      env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
                       wire-bytes (fressian/encode-wire env)
                       out (rpc/try-dispatch-relay-rpc-envelope wire-bytes ctx {:async? async?})]
                   (and (true? (:handled? out))
                        (false? (:replicate? out))
-                       (= (:pubkey-hex agent) (:sender out))
+                       (= (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) (:sender out))
                        (= 200 (:status out))
                        (true? (get-in out [:rpc-res :ok?]))
                        (= (str "r-" req-n) (get-in out [:rpc-res :req-id]))
@@ -144,8 +144,8 @@
 
   (testing "non-:rpc-req signed envelopes return {:handled? false} so normal relay traffic is untouched"
     (let [agent (gen-kp)
-          chat-env (core-mesh/wrap-agent-event {:type :chat-broadcast :text "hi"}
-                                               (:pubkey-hex agent) (:privkey-bytes agent))
+          chat-env (env2-h/wrap-v2 {:type :chat-broadcast :text "hi"}
+                                   (:pubkey-hex agent) (:privkey-bytes agent))
           out (rpc/try-dispatch-relay-rpc-envelope (fressian/encode-wire chat-env) {} {})]
       (is (false? (:handled? out))))))
 
@@ -157,7 +157,7 @@
              issuer-pub (:pubkey-hex issuer)
              valid-dac (spend-dac/issue-spend-dac
                         issuer-pub (:privkey-bytes issuer)
-                        {:dac-id "dac-wave-e-1" :holder (:pubkey-hex agent) :cap 500 :issued-epoch 10 :expiry-epoch 100})
+                        {:dac-id "dac-wave-e-1" :holder (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) :cap 500 :issued-epoch 10 :expiry-epoch 100})
              chunk-192k (byte-array rpc/max-blob-chunk-bytes)
              _ (dotimes [i 16] (aset-byte chunk-192k i (byte i)))
              replicated-count (atom 0)
@@ -170,7 +170,7 @@
                       :chain-state-fn (fn [_] {:ok? true :data {:epoch 50 :node_id "loopback-ns1"}})
                       :blob-put-fn (fn [p] {:ok? true :data {:size_bytes (alength ^bytes (:bytes p))}})
                       :blob-get-chunk-fn (fn [p] {:ok? true :data {:cid (:cid p) :offset (:offset p) :bytes chunk-192k}})}
-             relay-atom (atom (relay/init-relay-state))
+             relay-atom (atom (relay/init-relay-state {:rotation-registry (env2-h/rot-reg-for agent)}))
              server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
              port (.getPort (.getAddress server))
              http-client (HttpClient/newHttpClient)
@@ -231,7 +231,7 @@
 
            ;; 1. One-shot :directory-lookup settles in 1 RTT via inline rpc_res_hex, 0 poll enqueue, 0 replication
            (let [req (rpc/make-rpc-req "dir-1" :directory-lookup {:name "bitecho.org/nexus"})
-                 wire-bytes (fressian/encode-wire (core-mesh/wrap-agent-event req (:pubkey-hex agent) (:privkey-bytes agent)))
+                 wire-bytes (fressian/encode-wire (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent)))
                  [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state)
                                                 {:type :send-req :req-id "dir-1" :op :directory-lookup :route :http :now-ms 1000 :timeout-ms 5000})
                  resp (post-binary! "/relay/v1/send" wire-bytes)
@@ -246,7 +246,7 @@
 
            ;; 2. M1: 192 KiB :blob-put via raw binary application/octet-stream fits <= 262144 (200); > 262144 fails closed (413)
            (let [put-req (rpc/make-rpc-req "put-192k" :blob-put {:bytes chunk-192k})
-                 put-wire (fressian/encode-wire (core-mesh/wrap-agent-event put-req (:pubkey-hex agent) (:privkey-bytes agent)))
+                 put-wire (fressian/encode-wire (env2-h/wrap-v2 put-req (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-put (post-binary! "/relay/v1/send" put-wire)
                  dec-put (fressian/decode-wire (basalt/hex->bytes (get-in resp-put [:body "rpc_res_hex"])))
                  resp-413 (post-binary! "/relay/v1/send" (byte-array 270000))]
@@ -258,10 +258,10 @@
            ;; 3. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
            (let [sample-cid (apply str (repeat 64 "a"))
                  req-no-v (rpc/make-rpc-req "blk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes})
-                 wire-no-v (fressian/encode-wire (core-mesh/wrap-agent-event req-no-v (:pubkey-hex agent) (:privkey-bytes agent)))
+                 wire-no-v (fressian/encode-wire (env2-h/wrap-v2 req-no-v (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-402 (post-binary! "/relay/v1/send" wire-no-v)
                  req-v (rpc/make-rpc-req "blk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes} valid-dac)
-                 wire-v (fressian/encode-wire (core-mesh/wrap-agent-event req-v (:pubkey-hex agent) (:privkey-bytes agent)))
+                 wire-v (fressian/encode-wire (env2-h/wrap-v2 req-v (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-200 (post-binary! "/relay/v1/send" wire-v)
                  dec-200 (fressian/decode-wire (basalt/hex->bytes (get-in resp-200 [:body "rpc_res_hex"])))]
              (is (= 402 (:status resp-402)))
@@ -271,7 +271,7 @@
 
            ;; 4. M2: async? true enqueues canonical relay inbox item readable via relay/reduce-relay :relay-poll
            (let [req-async (rpc/make-rpc-req "cs-async-1" :chain-state {})
-                 hex-async (basalt/bytes->hex (fressian/encode-wire (core-mesh/wrap-agent-event req-async (:pubkey-hex agent) (:privkey-bytes agent))))
+                 hex-async (basalt/bytes->hex (fressian/encode-wire (env2-h/wrap-v2 req-async (:pubkey-hex agent) (:privkey-bytes agent))))
                  resp-async (post-json! "/relay/v1/send" {"envelope_hex" hex-async "async" true})
                  poll-sig (relay/sign-poll-request (:privkey-bytes agent)
                                                    {:pubkey (:pubkey-hex agent)
@@ -334,13 +334,13 @@
                                                                                              :pointer/path "dir/bitecho.org/nexus"
                                                                                              :pointer/target dir-cid
                                                                                              :pointer/seq 1}}}})}
-             relay-atom (atom (relay/init-relay-state))
+             relay-atom (atom (relay/init-relay-state {:rotation-registry (env2-h/rot-reg-for agent)}))
              waiters-atom (atom {})
              server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
              port (.getPort (.getAddress server))
              http-client (HttpClient/newHttpClient)
              call-rpc! (fn [rpc-req]
-                         (let [wire-bytes (fressian/encode-wire (core-mesh/wrap-agent-event rpc-req (:pubkey-hex agent) (:privkey-bytes agent)))
+                         (let [wire-bytes (fressian/encode-wire (env2-h/wrap-v2 rpc-req (:pubkey-hex agent) (:privkey-bytes agent)))
                                http-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
                                             (.header "Content-Type" "application/octet-stream")
                                             (.POST (HttpRequest$BodyPublishers/ofByteArray wire-bytes))

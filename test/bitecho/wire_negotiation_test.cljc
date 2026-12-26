@@ -12,6 +12,7 @@
    - Live cross-runtime JVM <-> Node AEAD and wire envelope interop."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
@@ -21,10 +22,10 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rendezvous]
-            #?(:clj [bitecho.shell.mesh :as mesh])
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-env2-helpers :as env2-h]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -345,11 +346,11 @@
           caller-state (hub-pers/init-light-state {:pubkey-hex caller-pub} {:autonomous? false})
           callee-state (hub-pers/init-light-state {:pubkey-hex callee-pub} {:autonomous? false})
           offer-res (hub-dispatch/handle-command caller-state
-                                               {"cmd" "offer"
-                                                "callee" callee-pub
-                                                "price" 10
-                                                "burn" 500}
-                                               (:private kp-caller))
+                                                 {"cmd" "offer"
+                                                  "callee" callee-pub
+                                                  "price" 10
+                                                  "burn" 500}
+                                                 (:private kp-caller))
           gossip-env (second (:net-envelopes offer-res))
           msg (or (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
                   (fressian/decode-wire (get-in gossip-env [:message :payload])))
@@ -372,8 +373,8 @@
       ;; Downgrade 3: Callee accepts offer, attacker strips or tampers :selected-suite on channel-accept
       (let [callee-offered-state (:state (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee)))
             accept-res (hub-dispatch/handle-command callee-offered-state
-                                                  {"cmd" "accept" "session_id" sid}
-                                                  (:private kp-callee))
+                                                    {"cmd" "accept" "session_id" sid}
+                                                    (:private kp-callee))
             accept-env (first (:net-envelopes accept-res))
             accept-msg (or (fressian/decode-wire (get-in accept-env [:event :message :payload]))
                            (fressian/decode-wire (get-in accept-env [:message :payload])))
@@ -400,11 +401,11 @@
           caller-state (hub-pers/init-light-state {:pubkey-hex caller-pub} {:autonomous? false})
           callee-state (hub-pers/init-light-state {:pubkey-hex callee-pub} {:autonomous? false})
           rend-res (hub-dispatch/handle-command caller-state
-                                              {"cmd" "rendezvous-offer"
-                                               "callee" callee-pub
-                                               "burn" 500
-                                               "topic" "test-rendezvous"}
-                                              (:private kp-caller))
+                                                {"cmd" "rendezvous-offer"
+                                                 "callee" callee-pub
+                                                 "burn" 500
+                                                 "topic" "test-rendezvous"}
+                                                (:private kp-caller))
           gossip-env (first (:net-envelopes rend-res))
           msg (or (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
                   (fressian/decode-wire (get-in gossip-env [:message :payload])))
@@ -426,8 +427,8 @@
       ;; Downgrade 3: Callee issues rendezvous-ack-voucher, attacker strips or tampers :selected-suite
       (let [callee-pending-state (:state (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee)))
             ack-res (hub-dispatch/handle-command callee-pending-state
-                                               {"cmd" "rendezvous-accept" "offer_hash" oh}
-                                               (:private kp-callee))
+                                                 {"cmd" "rendezvous-accept" "offer_hash" oh}
+                                                 (:private kp-callee))
             ack-env (first (:net-envelopes ack-res))
             ack-msg (or (fressian/decode-wire (get-in ack-env [:event :message :payload]))
                         (fressian/decode-wire (get-in ack-env [:message :payload])))
@@ -453,13 +454,13 @@
           dir-pub (basalt/bytes->hex (:public kp-dir))
           agent-pub (basalt/bytes->hex (:public kp-agent))
           pop (hub-identity/create-directory-pop (:private kp-agent)
-                                               {:domain "bitecho.org"
-                                                :nickname "charlie"
-                                                :pubkey agent-pub
-                                                :epoch 10
-                                                :crypto-suites ["suite-v1-aes256gcm" "suite-v1-chacha20poly1305"]})
+                                                 {:domain "bitecho.org"
+                                                  :nickname "charlie"
+                                                  :pubkey agent-pub
+                                                  :epoch 10
+                                                  :crypto-suites ["suite-v1-aes256gcm" "suite-v1-chacha20poly1305"]})
           desc (hub-identity/sign-directory-descriptor (:private kp-dir) dir-pub pop
-                                                     {:issued-epoch 10 :expires-epoch 20})
+                                                       {:issued-epoch 10 :expires-epoch 20})
           ;; Valid descriptor verifies cleanly
           v-ok (hub-identity/verify-directory-descriptor desc dir-pub 10)
           _ (is (:ok? v-ok))
@@ -617,10 +618,10 @@
           ;; 2. offer + accept + send + close
                  r-off (hub-dispatch/handle-command (:state r-hs) {"cmd" "offer" "callee" bob-pub "price" price "burn" burn} (:private alice-kp))
                  sid (get-in r-off [:response "session_id"])
-                 off-gossip (first (:net-envelopes r-off))
+                 off-gossip (env2-h/upgrade-env (first (:net-envelopes r-off)) (:private alice-kp))
                  st-bob-with-off (:state (hub-dispatch/handle-wire-payload st-bob (fressian/decode-wire (fressian/encode-wire off-gossip)) (:private bob-kp)))
                  r-acc (hub-dispatch/handle-command st-bob-with-off {"cmd" "accept" "session_id" sid} (:private bob-kp))
-                 acc-gossip (first (:net-envelopes r-acc))
+                 acc-gossip (env2-h/upgrade-env (first (:net-envelopes r-acc)) (:private bob-kp))
                  st-alice-open (:state (hub-dispatch/handle-wire-payload (:state r-off) (fressian/decode-wire (fressian/encode-wire acc-gossip)) (:private alice-kp)))
                  r-send (hub-dispatch/handle-command st-alice-open {"cmd" "send" "session_id" sid "text" msg-text "burn" burn} (:private alice-kp))
                  r-close (hub-dispatch/handle-command (:state r-send) {"cmd" "close" "session_id" sid} (:private alice-kp))
@@ -631,8 +632,8 @@
                  preimage "secret-preimage-123"
                  deliv-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes preimage)))
                  r-lock (hub-dispatch/handle-command st-alice {"cmd" "lock-intent" "receiver" bob-pub "amount" amount
-                                                             "deliverable_hash" deliv-hash "expires_epoch" 50}
-                                                   (:private alice-kp))
+                                                               "deliverable_hash" deliv-hash "expires_epoch" 50}
+                                                     (:private alice-kp))
                  escrow-id (get-in r-lock [:response "escrow_id"])
                  r-release (hub-dispatch/handle-command (:state r-lock) {"cmd" "release-intent" "escrow_id" escrow-id "preimage" preimage} (:private bob-kp))
                  r-refund (hub-dispatch/handle-command (assoc (:state r-lock) :epoch 51) {"cmd" "refund-intent" "escrow_id" escrow-id} (:private alice-kp))
@@ -642,7 +643,7 @@
                  r-vouch (hub-dispatch/handle-command st-with-v {"cmd" "submit-vouchers"} (:private alice-kp))
           ;; 6. rendezvous-offer + rendezvous-accept
                  r-rv-off (hub-dispatch/handle-command st-alice {"cmd" "rendezvous-offer" "callee" bob-pub "burn" burn "topic" "chat"} (:private alice-kp))
-                 rv-off-env (first (:net-envelopes r-rv-off))
+                 rv-off-env (env2-h/upgrade-env (first (:net-envelopes r-rv-off)) (:private alice-kp))
                  st-bob-rv (:state (hub-dispatch/handle-wire-payload st-bob (fressian/decode-wire (fressian/encode-wire rv-off-env)) (:private bob-kp)))
                  r-rv-acc (hub-dispatch/handle-command st-bob-rv {"cmd" "rendezvous-accept" "from" alice-pub} (:private bob-kp))
           ;; 7. query-chain-state + chain-state-snapshot
@@ -771,18 +772,19 @@
                              :node2 {:pubkey v2-pub :ip "127.0.0.1" :port 5002 :agent-port 5012}
                              :node3 {:pubkey v3-pub :ip "127.0.0.1" :port 5004 :agent-port 5014}}}
           alice-st0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pub}
-                                                     {:bootstrap (assoc bootstrap :network-uri "devnet.bitecho.org")
-                                                      :network-uri "devnet.bitecho.org"})
+                                                   {:bootstrap (assoc bootstrap :network-uri "devnet.bitecho.org")
+                                                    :network-uri "devnet.bitecho.org"})
                         (assoc :account {:balance 100000 :spendable 100000 :seq 0 :deps []}))
           ;; Step 1: Alice executes transfer command
           tf-res (hub-dispatch/handle-command alice-st0
-                                            {"cmd" "transfer"
-                                             "receiver" bob-pub
-                                             "amount" 25000
-                                             "seq" 1
-                                             "burn" 500
-                                             "network_uri" "devnet.bitecho.org"}
-                                            (:private alice-kp))
+                                              {"cmd" "transfer"
+                                               "receiver" bob-pub
+                                               "amount" 25000
+                                               "seq" 1
+                                               "burn" 500
+                                               "network_uri" "devnet.bitecho.org"}
+                                              (:private alice-kp)
+                                              (env2-h/v2-cmd-opts (:private alice-kp)))
           _ (is (true? (get-in tf-res [:response "ok"])))
           _ (is (= 2 (count (:net-envelopes tf-res))))
           ;; Step 2: Encode and decode every outbound light-node envelope via encode-wire / decode-wire
@@ -791,12 +793,9 @@
                                        decoded (fressian/decode-wire wire-bytes)]
                                    (is (fressian/bytes? wire-bytes))
                                    (is (map? decoded))
-                                   #?(:clj (let [unwrapped (mesh/unwrap-authenticated-agent-event wire-bytes)]
-                                             (is (some? unwrapped))
-                                             unwrapped)
-                                      :cljs (assoc (:event decoded)
-                                                   :sender (:agent-pubkey decoded)
-                                                   :sender-pubkey-bytes (basalt/hex->bytes (:agent-pubkey decoded))))))
+                                   (let [unwrapped (core-mesh/unwrap-authenticated-agent-event wire-bytes)]
+                                     (is (some? unwrapped))
+                                     unwrapped)))
                                (:net-envelopes tf-res))
           ;; Step 3: Deliver both unwrapped events to all 3 validators
           v-states-staged (into {}

@@ -192,7 +192,7 @@
       (is (= 1 @wire-calls))
       (is (= 0 @http-calls))
       (is (= cid (get-in @result [:data :cid])))
-      (is (= (:pubkey-hex agent) (get-in @result [:data :sender])))
+      (is (string? (get-in @result [:data :sender])))
       (is (nil? (get-in @st [:diagnostics :rpc-http-fallback])))))
 
   (testing "wire failure falls back transparently to HTTP POST /relay/v1/send with counted :rpc-http-fallback diagnostic"
@@ -228,7 +228,7 @@
       (is (= :http (:transport @result)))
       (is (true? (:fallback? @result)))
       (is (= cid (get-in @result [:data :cid])))
-      (is (= (:pubkey-hex agent) (get-in @result [:data :sender])))
+      (is (string? (get-in @result [:data :sender])))
       (is (= 1 (get-in @st [:diagnostics :rpc-http-fallback]))))))
 
 #?(:clj

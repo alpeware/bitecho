@@ -24,6 +24,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.shell.browser :as browser]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -48,22 +49,31 @@
          st (hub-pers/init-light-state {:pubkey-hex (:pub-hex kp)} opts)]
      {:kp kp :state st})))
 
+(defn- rx-v2
+  [st env priv]
+  (hub-dispatch/handle-wire-payload
+   st
+   (if (and (map? env) (= :chain-state-snapshot (:bitecho/type env)))
+     env
+     (env2-h/upgrade-env env))
+   priv))
+
 (defn- establish-open-session
   "Establishes a real X25519 open session between Alice and Bob on the given subnet."
   [alice-seed bob-seed subnet-id]
   (let [a (make-node-state alice-seed {:subnet-id subnet-id :epoch 100 :economy-enabled? false})
         b (make-node-state bob-seed {:subnet-id subnet-id :epoch 100 :economy-enabled? false :autonomous? true})
         offer-res (hub-dispatch/handle-command (:state a)
-                                        {"cmd" "offer"
-                                         "callee" (:pub-hex (:kp b))
-                                         "subnet_id" subnet-id
-                                         "price" 0
-                                         "burn" 0}
-                                        (:priv (:kp a)))
+                                               {"cmd" "offer"
+                                                "callee" (:pub-hex (:kp b))
+                                                "subnet_id" subnet-id
+                                                "price" 0
+                                                "burn" 0}
+                                               (:priv (:kp a)))
         offer-env (second (:net-envelopes offer-res))
-        bob-accept (hub-dispatch/handle-wire-payload (:state b) offer-env (:priv (:kp b)))
+        bob-accept (rx-v2 (:state b) offer-env (:priv (:kp b)))
         accept-env (first (:net-envelopes bob-accept))
-        alice-open (hub-dispatch/handle-wire-payload (:state offer-res) accept-env (:priv (:kp a)))
+        alice-open (rx-v2 (:state offer-res) accept-env (:priv (:kp a)))
         sid (first (keys (:sessions (:state alice-open))))]
     {:alice-kp (:kp a)
      :bob-kp (:kp b)
@@ -101,7 +111,7 @@
                                            (assoc :sessions {"s1" {:state "open"}})
                                            (assoc :relay-since-broadcast-seq 99))
                       res (hub-dispatch/reconcile-startup-subnet-id st-with-net-data explicit-sub extra-subs
-                                                             {:reset-network-state? reset?})
+                                                                    {:reset-network-state? reset?})
                       st' (:state res)
                       effs (:effects res)
                       expected-persisted (if (= persisted-sub "global") "devnet.bitecho.org" persisted-sub)
@@ -181,37 +191,42 @@
                                   :autonomous? false})
           ;; Offer on subscribed subnet "bitecho.org/dev"
           offer-res (hub-dispatch/handle-command (:state a)
-                                          {"cmd" "offer"
-                                           "callee" (:pub-hex (:kp b))
-                                           "subnet_id" "bitecho.org/dev"
-                                           "price" 0
-                                           "burn" 0}
-                                          (:priv (:kp a)))
+                                                 {"cmd" "offer"
+                                                  "callee" (:pub-hex (:kp b))
+                                                  "subnet_id" "bitecho.org/dev"
+                                                  "price" 0
+                                                  "burn" 0}
+                                                 (:priv (:kp a)))
           offer-env (second (:net-envelopes offer-res))
-          admitted (hub-dispatch/handle-wire-payload (:state b) offer-env (:priv (:kp b)))
+          admitted (rx-v2 (:state b) offer-env (:priv (:kp b)))
           ;; Offer on unsubscribed subnet "bitecho.org/secret"
           offer-unsub (hub-dispatch/handle-command (:state a)
-                                            {"cmd" "offer"
-                                             "callee" (:pub-hex (:kp b))
-                                             "subnet_id" "bitecho.org/secret"
-                                             "price" 0
-                                             "burn" 0}
-                                            (:priv (:kp a)))
-          rejected-unsub (hub-dispatch/handle-wire-payload (:state b) (second (:net-envelopes offer-unsub)) (:priv (:kp b)))
+                                                   {"cmd" "offer"
+                                                    "callee" (:pub-hex (:kp b))
+                                                    "subnet_id" "bitecho.org/secret"
+                                                    "price" 0
+                                                    "burn" 0}
+                                                   (:priv (:kp a)))
+          rejected-unsub (rx-v2 (:state b) (second (:net-envelopes offer-unsub)) (:priv (:kp b)))
           ;; Spoofed nil-subnet direct offer
           spoof-nil {:bitecho/type :channel-offer
+                     :type :channel-offer
                      :protocol-version 1
                      :wire-format "fressian-v1"
                      :caller (:pub-hex (:kp a))
                      :callee (:pub-hex (:kp b))
                      :epoch 100}
-          rejected-nil (hub-dispatch/handle-wire-payload (:state b) spoof-nil (:priv (:kp b)))
+          rejected-nil (rx-v2 (:state b) spoof-nil (:priv (:kp b)))
           ;; Spoofed wildcard "*" direct offer
           spoof-star (assoc spoof-nil :subnet-id "*")
-          rejected-star (hub-dispatch/handle-wire-payload (:state b) spoof-star (:priv (:kp b)))
+          rejected-star (rx-v2 (:state b) spoof-star (:priv (:kp b)))
           ;; Outer/inner subnet mismatch
-          mismatch-env (assoc offer-env :subnet-id "bitecho.org/other")
-          rejected-mismatch (hub-dispatch/handle-wire-payload (:state b) mismatch-env (:priv (:kp b)))
+          mismatch-env (env2-h/wrap-v2 {:type :receive-gossip
+                                        :subnet-id "bitecho.org/other"
+                                        :message {:payload (fressian/encode-wire (hub-wire/unwrap-wire-message offer-env))
+                                                  :burn-amount 0}}
+                                       (:pub-hex (:kp a)) (:priv (:kp a)))
+          rejected-mismatch (rx-v2 (:state b) mismatch-env (:priv (:kp b)))
           ;; Chain-state-snapshot exempt from subnet-mismatch on non-root subnet
           snap-node (make-node-state 203 {:subnet-id "bitecho.org/dev" :epoch 100})
           snap-msg {:bitecho/type :chain-state-snapshot
@@ -220,7 +235,7 @@
                     :subnet-id "devnet.bitecho.org"
                     :validator-pubkey (:pub-hex (:kp a))
                     :epoch 101}
-          snap-res (hub-dispatch/handle-wire-payload (:state snap-node) snap-msg (:priv (:kp snap-node)))]
+          snap-res (rx-v2 (:state snap-node) snap-msg (:priv (:kp snap-node)))]
       (is (= 1 (count (:pending-offers (:state admitted))))
           "Direct channel-offer on subscribed subnet must be admitted")
       (is (zero? (long (get-in (:state admitted) [:diagnostics :subnet-mismatch-dropped] 0))))
@@ -243,33 +258,33 @@
                                   :economy-enabled? false
                                   :autonomous? true})
           offer-res (hub-dispatch/handle-command (:state a)
-                                          {"cmd" "offer"
-                                           "callee" (:pub-hex (:kp b))
-                                           "subnet_id" "bitecho.org/dev"
-                                           "price" 0
-                                           "burn" 0}
-                                          (:priv (:kp a)))
-          bob-accept (hub-dispatch/handle-wire-payload (:state b) (second (:net-envelopes offer-res)) (:priv (:kp b)))
-          alice-open (hub-dispatch/handle-wire-payload (:state offer-res) (first (:net-envelopes bob-accept)) (:priv (:kp a)))
+                                                 {"cmd" "offer"
+                                                  "callee" (:pub-hex (:kp b))
+                                                  "subnet_id" "bitecho.org/dev"
+                                                  "price" 0
+                                                  "burn" 0}
+                                                 (:priv (:kp a)))
+          bob-accept (rx-v2 (:state b) (second (:net-envelopes offer-res)) (:priv (:kp b)))
+          alice-open (rx-v2 (:state offer-res) (first (:net-envelopes bob-accept)) (:priv (:kp a)))
           sid (first (keys (:sessions (:state alice-open))))
           bob-sess (get-in (:state bob-accept) [:sessions sid])
           ;; Bob sends reply without explicit subnet_id -> must stamp "bitecho.org/dev", NOT "devnet.bitecho.org"
           bob-send (hub-dispatch/handle-command (:state bob-accept)
-                                         {"cmd" "send" "session_id" sid "text" "hello from subscribed subnet" "now_ms" 1000}
-                                         (:priv (:kp b)))
+                                                {"cmd" "send" "session_id" sid "text" "hello from subscribed subnet" "now_ms" 1000}
+                                                (:priv (:kp b)))
           send-env (first (:net-envelopes bob-send))
           send-inner (hub-wire/unwrap-wire-message send-env)
           ;; Alice receives and emits session-ack -> must stamp "bitecho.org/dev"
-          alice-rx (hub-dispatch/handle-wire-payload (:state alice-open) send-env (:priv (:kp a)))
+          alice-rx (rx-v2 (:state alice-open) send-env (:priv (:kp a)))
           ack-env (first (:net-envelopes alice-rx))
           ack-inner (hub-wire/unwrap-wire-message ack-env)
           ;; Bob emits p2p-answer -> must stamp "bitecho.org/dev"
           p2p-ans (hub-dispatch/handle-command (:state bob-accept)
-                                        {"cmd" "p2p-answer"
-                                         "session_id" sid
-                                         "candidates" ["127.0.0.1:9000"]
-                                         "now_ms" 1001}
-                                        (:priv (:kp b)))
+                                               {"cmd" "p2p-answer"
+                                                "session_id" sid
+                                                "candidates" ["127.0.0.1:9000"]
+                                                "now_ms" 1001}
+                                               (:priv (:kp b)))
           p2p-inner (hub-wire/unwrap-wire-message (first (:net-envelopes p2p-ans)))]
       (is (= "bitecho.org/dev" (:subnet-id bob-sess)))
       (is (= "bitecho.org/dev" (:subnet-id send-inner)))
@@ -290,8 +305,8 @@
           receiver-nodac (make-node-state 304 {:subnet-id "bitecho.org/dev" :epoch 50})
           ;; Validly signed broadcast (no DAC)
           bcast-res (hub-dispatch/handle-command (:state sender)
-                                          {"cmd" "broadcast" "text" "hello world" "subnet_id" "bitecho.org/dev"}
-                                          (:priv (:kp sender)))
+                                                 {"cmd" "broadcast" "text" "hello world" "subnet_id" "bitecho.org/dev"}
+                                                 (:priv (:kp sender)))
           bcast-msg (hub-wire/unwrap-wire-message (first (:net-envelopes bcast-res)))
           ;; 1. Malformed envelope
           r-malformed (hub-msg/handle-wire-broadcast (:state receiver-dac) {:sender "bad" :seq -1})
@@ -347,24 +362,24 @@
     (let [{:keys [alice-kp bob-kp alice bob sid]} (establish-open-session 401 402 "bitecho.org/dev")
           ;; Alice sends seq 1 and seq 2; Bob receives both
           a1 (hub-dispatch/handle-command alice {"cmd" "send" "session_id" sid "text" "msg-1" "now_ms" 1000} (:priv alice-kp))
-          b1 (hub-dispatch/handle-wire-payload bob (first (:net-envelopes a1)) (:priv bob-kp))
-          a1-acked (hub-dispatch/handle-wire-payload (:state a1) (first (:net-envelopes b1)) (:priv alice-kp))
+          b1 (rx-v2 bob (first (:net-envelopes a1)) (:priv bob-kp))
+          a1-acked (rx-v2 (:state a1) (first (:net-envelopes b1)) (:priv alice-kp))
           a2 (hub-dispatch/handle-command (:state a1-acked) {"cmd" "send" "session_id" sid "text" "msg-2" "now_ms" 2000} (:priv alice-kp))
-          b2 (hub-dispatch/handle-wire-payload (:state b1) (first (:net-envelopes a2)) (:priv bob-kp))
+          b2 (rx-v2 (:state b1) (first (:net-envelopes a2)) (:priv bob-kp))
           ;; Simulate Alice VM-restore rollback back to state after seq 1 (tx-seq = 1), sending DIFFERENT msg at seq 2
           a-rolled-back (assoc-in (:state a1-acked) [:autonomous?] true)
           a-dup-send (hub-dispatch/handle-command a-rolled-back {"cmd" "send" "session_id" sid "text" "FORKED-msg-2" "now_ms" 3000} (:priv alice-kp))
           ;; Bob receives colliding seq 2 with different ciphertext
-          b-replay (hub-dispatch/handle-wire-payload (:state b2) (first (:net-envelopes a-dup-send)) (:priv bob-kp))
+          b-replay (rx-v2 (:state b2) (first (:net-envelopes a-dup-send)) (:priv bob-kp))
           rollback-ack-env (first (:net-envelopes b-replay))
           rollback-ack-msg (hub-wire/unwrap-wire-message rollback-ack-env)
           ;; Alice receives signed rollback ACK
-          a-after-ack (hub-dispatch/handle-wire-payload (:state a-dup-send) rollback-ack-env (:priv alice-kp))
+          a-after-ack (rx-v2 (:state a-dup-send) rollback-ack-env (:priv alice-kp))
           a-sess (get-in (:state a-after-ack) [:sessions sid])
           ;; Further normal sends on tainted session must fail closed
           a-blocked-send (hub-dispatch/handle-command (:state a-after-ack)
-                                               {"cmd" "send" "session_id" sid "text" "should-fail" "now_ms" 4000}
-                                               (:priv alice-kp))]
+                                                      {"cmd" "send" "session_id" sid "text" "should-fail" "now_ms" 4000}
+                                                      (:priv alice-kp))]
       ;; Receiver invariants
       (is (= 2 (get-in (:state b-replay) [:sessions sid :rx-high-seq]))
           "Receiver must never decrement rx-high-seq")
@@ -406,9 +421,9 @@
           ;; Fast-forward Bob's replay window to seq 70 via a valid msg at seq 70
           alice-at-69 (assoc-in (:state a-first) [:sessions sid :tx-seq] 69)
           a-70 (hub-dispatch/handle-command alice-at-69 {"cmd" "send" "session_id" sid "text" "msg-70" "now_ms" 2000} (:priv alice-kp))
-          b-70 (hub-dispatch/handle-wire-payload bob (first (:net-envelopes a-70)) (:priv bob-kp))
+          b-70 (rx-v2 bob (first (:net-envelopes a-70)) (:priv bob-kp))
           ;; Now deliver stale seq 1 -> >= 64 lag
-          b-stale (hub-dispatch/handle-wire-payload (:state b-70) stale-env (:priv bob-kp))
+          b-stale (rx-v2 (:state b-70) stale-env (:priv bob-kp))
           ack-msg (hub-wire/unwrap-wire-message (first (:net-envelopes b-stale)))]
       (is (= 1 (get-in (:state b-70) [:diagnostics :session-rx-gap-detected]))
           "Jump from 0/1 to 70 must be recorded as rx gap when rx-high-seq > 0 or gap > 1")
@@ -421,14 +436,14 @@
   (testing "Zero legacy-signature fallback: grafting rollback fields onto legacy-signed ACK is rejected; overflow DoS rejected"
     (let [{:keys [alice-kp bob-kp alice bob sid]} (establish-open-session 421 422 "bitecho.org/dev")
           a1 (hub-dispatch/handle-command alice {"cmd" "send" "session_id" sid "text" "hi" "now_ms" 1000} (:priv alice-kp))
-          b1 (hub-dispatch/handle-wire-payload bob (first (:net-envelopes a1)) (:priv bob-kp))
+          b1 (rx-v2 bob (first (:net-envelopes a1)) (:priv bob-kp))
           normal-ack-msg (hub-wire/unwrap-wire-message (first (:net-envelopes b1)))
           ;; Graft :replay-rejected? true onto a legacy-signed ACK without re-signing
           forged-ack (assoc normal-ack-msg :replay-rejected? true :rejected-seq 1 :peer-high-seq 50)
-          res-forged (hub-dispatch/handle-wire-payload (:state a1) forged-ack (:priv alice-kp))
+          res-forged (rx-v2 (:state a1) forged-ack (:priv alice-kp))
           ;; Overflow peer-high-seq (> 2^53 - 1)
           overflow-ack (assoc normal-ack-msg :peer-high-seq 9007199254740992)
-          res-overflow (hub-dispatch/handle-wire-payload (:state a1) overflow-ack (:priv alice-kp))]
+          res-overflow (rx-v2 (:state a1) overflow-ack (:priv alice-kp))]
       (is (not (true? (get-in (:state res-forged) [:sessions sid :tx-tainted?])))
           "Forged rollback fields grafted onto legacy ACK signature MUST be rejected")
       (is (not (true? (get-in (:state res-overflow) [:sessions sid :tx-tainted?])))
@@ -843,5 +858,5 @@
              "handle-passthrough-socket! must type-hint ^js on client-sock")
          (is (str/includes? full-src ":passthrough-cleanup-error")
              "splice-sockets! must emit counted Rule 5 :passthrough-cleanup-error instead of silent catches")
-         (is (str/includes? full-src "on-bsock-dial-error")
+         (is (str/includes? full-src "(.removeListener bsock \"error\" on-err)")
              "handle-passthrough-socket! must detach pre-connect dial error listener on connect")))))

@@ -8,7 +8,6 @@
             [bitecho.browser-cli :as browser-cli]
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -49,7 +48,6 @@
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
-            [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
             [bitecho.sync.core :as sync-core]
@@ -1600,12 +1598,7 @@
    (when node-atom
      (let [node @node-atom
            now-ms (.now js/Date)
-           conn (:conn node)
-           diag (:diagnostics conn)
            mesh-conns (:mesh-conns node)
-           has-mesh-peers? (pos? (count (:peers mesh-conns)))
-           mesh-summary (when has-mesh-peers?
-                          (browser/summarize-mesh-diagnostics mesh-conns))
            light-st (:light-state node)
            channels (:active-channels node)
            open-channels (into [] (keep (fn [[k dc]]
@@ -1616,135 +1609,24 @@
                                                        (or (nil? peer-phase) (= :open peer-phase)))
                                               pid)))
                                         channels))
-           connected-nodes (if has-mesh-peers?
-                             (if (seq open-channels)
-                               (filterv (set (or (:open-peers mesh-summary) [])) open-channels)
-                               (or (:open-peers mesh-summary) []))
-                             open-channels)
-           user-disconnected? (true? (:user-disconnected? node))
-           relay-fallback-active? (and (empty? connected-nodes)
-                                       (not user-disconnected?)
-                                       (boolean (or (:relay-fallback-active? node)
-                                                    (some? (:relay-poll-timer node)))))
-           core-diags (or (:diagnostics light-st) {})
-           closed-nodes (or (:closed-peers mesh-summary) [])
-           dialing-nodes (or (:dialing-peers mesh-summary) [])
-           degraded? (and (not user-disconnected?) (boolean (:degraded? mesh-summary)))
-           tr-val (:transport conn)
-           tr-str (browser/select-effective-browser-transport
-                   {:open-peer-count (count connected-nodes)
-                    :relay-fallback-active? relay-fallback-active?
-                    :conn-transport tr-val
-                    :relay-url (:relay-url node)
-                    :user-disconnected? user-disconnected?})
-           src (if has-mesh-peers? mesh-summary diag)
-           g0 #(or (get src %) 0)
-           eff-gen (long (or (if has-mesh-peers? (:generation mesh-summary) (:generation conn)) 0))
-           eff-last-err (:last-error src)
-           eff-dropped (g0 :dropped)
-           eff-stale (g0 :ignored-stale)
-           eff-recent (format-recent-events-js (:recent-events src))
-           eff-peers (if has-mesh-peers? (format-peer-diagnostics-js (:peers mesh-summary)) {})
            pubkey-hex (or (get-in light-st [:pubkey])
                           (when-let [kp (:keypair node)]
                             (when (:public-key kp)
-                              (fressian/bytes->hex (:public-key kp)))))
-           projected (browser/project-light-state-liveness
-                      light-st
-                      {:mesh-open-peers (count connected-nodes)
-                       :relay-fallback-active? relay-fallback-active?
-                       :connection-error eff-last-err})
-           env2-policy (browser/resolve-browser-env2-policy node)
-           env2-counters (browser/build-browser-env2-counters light-st)
-           sec-flags-echo (flags/build-security-flags-echo
-                           {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
-                            :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
-                            :trusted-dac-anchors (:trusted-dac-anchors light-st)
-                            :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance light-st)
-                            :trusted-deploy-authorities (:trusted-deploy-authorities light-st)
-                            :pin-version (:pin-version light-st)
-                            :auto-update-pointer (:auto-update-pointer light-st)
-                            :keystore-security-tier (detect-browser-keystore-tier node)
-                            :principal-id (:principal-id light-st)
-                            :sig-alg (:sig-alg light-st)
-                            :envelope-v2-read? (boolean (:envelope-v2-read? env2-policy true))
-                            :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-policy false))
-                            :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-policy false))
-                            :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-policy false))})
-           st-for-render (assoc (or light-st {})
-                                :pubkey pubkey-hex
-                                :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
-                                :petnames (or (:petnames node) (:petnames light-st) default-petnames))
-           runtime-ctx {:runtime :browser
-                        :now-ms now-ms
-                        :version config/version
-                        :conn conn
-                        :user-disconnected? user-disconnected?
-                        :connected? (if user-disconnected? false (boolean (:connected? projected)))
-                        :transport-healthy? (if user-disconnected? false (boolean (:transport-healthy? projected)))
-                        :mesh-summary {:user-disconnected? user-disconnected?
-                                       :phase (if has-mesh-peers? (:phase mesh-summary) (:phase conn))
-                                       :generation eff-gen
-                                       :last-error eff-last-err
-                                       :dropped eff-dropped
-                                       :ignored-stale eff-stale
-                                       :open-peers connected-nodes
-                                       :dialing-peers dialing-nodes
-                                       :closed-peers closed-nodes
-                                       :relay-fallback-active? (boolean (:relay-fallback-active? projected))
-                                       :degraded? degraded?}
-                        :sync-state (:auto-sync node)
-                        :lock-state (:instance-lock node)
-                        :security-flags sec-flags-echo
-                        :storage (merge (cache/cache-storage-summary @browser/*browser-cache-index*)
-                                        {:cache-budget-bytes cache/default-browser-max-cache-bytes})}
-           canonical (status-core/render-status st-for-render runtime-ctx)
-           canon-diags (get canonical "diagnostics")
-           merged-diags (merge
-                         core-diags
-                         canon-diags
-                         env2-counters
-                         {"lastError" eff-last-err
-                          "ignoredStale" eff-stale
-                          "unsupportedFormatDropped" (g0 :unsupported-format-dropped)
-                          "backgroundThrottledEvents" (g0 :background-throttled-events)
-                          "iceDisconnects" (g0 :ice-disconnects)
-                          "iceReconnects" (g0 :ice-reconnects)
-                          "closeCount" (g0 :close-count)
-                          "dialFailures" (g0 :dial-failures)
-                          "eventListenerErrors" (long (or (:event-listener-errors diag) 0))
-                          "cidMismatch" (long (or (:cid-mismatch diag) 0))
-                          "lastIceState" (:last-ice-state src)
-                          "lastConnectionState" (:last-connection-state src)
-                          "totalPeers" (long (or (:total-peers mesh-summary) 0))
-                          "openPeers" connected-nodes
-                          "dialingPeers" dialing-nodes
-                          "closedPeers" closed-nodes
-                          "degraded" degraded?
-                          "peers" eff-peers
-                          "recentEvents" eff-recent})
-           canonical-with-diags (assoc canonical
-                                       "diagnostics" merged-diags
-                                       "sessions" (redact-for-js (or (:sessions light-st) {})))
-           browser-extras {"peerId" (:peer-id node)
-                           "address" (when pubkey-hex (bech32m/pubkey->bech32m pubkey-hex "ech"))
-                           "principal_id" (:principal-id light-st)
-                           "sig_alg" (or (:sig-alg light-st) "ed25519")
-                           "hybrid_broadcast_pqc" (boolean
-                                                   (when-let [live (:live-mldsa65 node)]
-                                                     (:ok? (browser/verify-live-mldsa65-principal-binding
-                                                            (:principal-id light-st)
-                                                            live
-                                                            pubkey-hex))))
-                           "envelope_v2" env2-counters
-                           "hardwareLocked" (browser-hardware-locked? node)
-                           "transport" tr-str
-                           "visibilityState" (or (:visibility-state mesh-summary) (:visibility-state conn) "visible")
-                           "burnedEch" (or (:burned-ech node) 0)
-                           "pendingOffers" (redact-for-js (or (:pending-offers light-st) {}))
-                           "broadcastInbox" (redact-for-js (or (:broadcast-inbox light-st) []))
-                           "chatHistory" (or (:chat-history node) [])}]
-       (clj->js (status-core/project-browser-status canonical-with-diags browser-extras))))))
+                              (fressian/bytes->hex (:public-key kp)))))]
+       (clj->js
+        (browser/assemble-browser-status
+         node
+         {:now-ms now-ms
+          :open-channels open-channels
+          :pubkey-hex pubkey-hex
+          :keystore-security-tier (detect-browser-keystore-tier node)
+          :hardware-locked? (browser-hardware-locked? node)
+          :default-petnames default-petnames
+          :cache-storage (merge (cache/cache-storage-summary @browser/*browser-cache-index*)
+                                {:cache-budget-bytes cache/default-browser-max-cache-bytes})
+          :format-recent-events-fn format-recent-events-js
+          :format-peers-fn format-peer-diagnostics-js
+          :redact-fn redact-for-js}))))))
 
 (def build-p2p-link-bind-envelope
   "Canonical alias for `hub-msg/build-p2p-link-bind-envelope` (Wave 21C)."
@@ -1797,20 +1679,27 @@
           (notify-ui-listeners!))
         effs))))
 
+(declare hydrate-browser-live-mldsa65!)
+
 (defn- encode-browser-wire-envelope!
-  "Single-authority browser outbound Envelope v2/v1 wire encoder (Wave 30C, W1-W5).
-   When `:envelope-v2-emit?` is false (default), encodes directly as `:v1` with zero overhead
-   and `env2_tx_count = 0`. When enabled, upgrades eligible `:v1` envelopes via
-   `core-mesh/wrap-agent-event-detailed` using unlocked `:mldsa65-signer` and peer v2 capability,
-   gracefully degrading to `:v1` on legacy Ed25519-only/passkey identities (L1) or v1-only peers."
+  "Single-authority browser outbound Envelope v2 wire encoder (Gate G-A / Wave 49b).
+   Unconditionally wraps outbound agent envelopes as `:v 2` using unlocked `:mldsa65-signer`.
+   Fails closed (emits counted `:diagnose` and returns `nil`) when PQC signer is missing/fails."
   ([node-atom env] (encode-browser-wire-envelope! node-atom env nil))
   ([node-atom env peer-id]
+   (when (and node-atom (not (:live-mldsa65 @node-atom)))
+     (hydrate-browser-live-mldsa65! node-atom))
    (let [node (when node-atom @node-atom)
          res (browser/upgrade-browser-outbound-envelope
               node env (when peer-id {:peer-id peer-id}) core-mesh/wrap-agent-event-detailed)]
      (when (and node-atom (:counter-k res))
        (swap! node-atom browser/bump-browser-env2-counter (:counter-k res)))
-     (core-mesh/encode-agent-envelope-wire (:envelope res)))))
+     (if-let [out-env (:envelope res)]
+       (core-mesh/encode-agent-envelope-wire out-env)
+       (do
+         (when (and node-atom (:diagnose res))
+           (emit-browser-event! node-atom (assoc (:diagnose res) :timestamp-ms (.now js/Date))))
+         nil)))))
 
 (defn- send-to-all-channels!
   "Sends wire envelope to all healthy open validator DataChannels or falls back to HTTPS relay.
@@ -2415,10 +2304,8 @@
           (cond
             (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
             (do
-              ;; Inbound `:rpc-res` wire replies are intentionally treated as unauthenticated for
-              ;; shadow-pin observation so unsigned replies never pin or spoof downgrade counters.
               (swap! node-atom browser/record-browser-inbound-env2-event
-                     env env2-kind core-mesh/record-shadow-pin-observation
+                     env env2-kind nil
                      {:authenticated? false})
               (resolve-wire-rpc! node-atom env))
 
@@ -2430,16 +2317,21 @@
                   sid (:session-id bind-ev)
                   sess (when sid (ls-get node-atom :sessions sid))
                   verified? (boolean (and valid-v2? (map? bind-ev) (verify-p2p-link-bind bind-ev)))]
-              (if-not (and valid-v2? from-ok?)
-                (do (swap! node-atom browser/bump-browser-env2-counter :env2-rejected-count)
-                    (inc-ls-diag! node-atom :p2p-signaling-rejected))
-                (let [pin-env (if v2? (assoc bind-ev :from (or sender-pk (:from env))) bind-ev)
+              (if-not (and v2? valid-v2? from-ok?)
+                (let [reason (if-not v2? :env2-v1-wire-retired :p2p-signaling-rejected)]
+                  (swap! node-atom #(cond-> (browser/bump-browser-env2-counter % :env2-rejected-count)
+                                      (not v2?) (browser/bump-browser-env2-counter :env2-v1-wire-retired)))
+                  (inc-ls-diag! node-atom :p2p-signaling-rejected)
+                  (emit-browser-event! node-atom {:effect :diagnose
+                                                  :reason reason
+                                                  :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)}))
+                (let [pin-env (assoc bind-ev :from (or sender-pk (:from env)))
                       updated (swap! node-atom browser/record-browser-inbound-env2-event
-                                     pin-env env2-kind core-mesh/record-shadow-pin-observation {:authenticated? verified?})]
+                                     pin-env env2-kind nil {:authenticated? verified?})]
                   (cond
                     (:last-env2-downgrade-rejected? updated)
                     (emit-browser-event! node-atom {:effect :diagnose
-                                                    :reason (or (:last-env2-downgrade-reason updated) :env2-downgrade-rejected)
+                                                    :reason (or (:last-env2-downgrade-reason updated) :env2-v1-wire-retired)
                                                     :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)})
                     (browser/p2p-link-bind-admissible? sess sender-pk verified?)
                     (do (apply-p2p-liveness-event! node-atom {:type :p2p-open :session-id sid :peer sender-pk :now-ms (.now js/Date)})
@@ -2588,9 +2480,14 @@
           pubkey (get-in node [:light-state :pubkey])
           privkey (node-privkey node)]
       (when (and pubkey privkey)
+        (when-not (:live-mldsa65 @node-atom)
+          (hydrate-browser-live-mldsa65! node-atom))
         (let [nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))
-              q-env (hub-sync/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
-          (try (.send dc (encode-browser-wire-envelope! node-atom q-env nil)) (catch :default _ nil)))))))
+              env2-opts (browser/build-browser-env2-opts @node-atom nil)
+              q-env (hub-sync/build-chain-state-query-envelope pubkey privkey (assoc env2-opts :nonce nonce))]
+          (when q-env
+            (when-let [wire-bytes (encode-browser-wire-envelope! node-atom q-env nil)]
+              (try (.send dc wire-bytes) (catch :default _ nil)))))))))
 
 (defn- default-relay-origin
   []
@@ -4300,7 +4197,11 @@
                                                  (if-not (:ok? bundle)
                                                    (record-rotation-failure! na (:error bundle) (:message bundle))
                                                    (finish-bundle! bundle (hub-dispatch/build-principal-rotate-envelope
-                                                                           (:prev-principal-id pre) ed-priv subnet-id (:record bundle))))))
+                                                                           (:prev-principal-id pre) ed-priv subnet-id (:record bundle)
+                                                                           {:mldsa65-signer {:signer-alg :mldsa65
+                                                                                             :signer-pk (or (:public-key bundle) (basalt/hex->bytes (:mldsa65-pk-hex bundle)))
+                                                                                             :signer-sk (:private-key bundle)
+                                                                                             :principal-id (:principal-id bundle)}})))))
                                               ;; Async IAsyncKeyProvider path (non-extractable WebAuthn PRF WebCrypto key)
                                               (-> (kp/sign-async provider (principal/rotation-signing-bytes
                                                                            (:prev-principal-id pre) (:principal-id prf-derived) (:epoch pre)))
@@ -4310,16 +4211,12 @@
                                                              (let [bundle (make-bundle {:prev-sig-bytes sig-or-err})]
                                                                (if-not (:ok? bundle)
                                                                  (record-rotation-failure! na (:error bundle) (:message bundle))
-                                                                 (let [unsigned (hub-dispatch/build-principal-rotate-envelope
-                                                                                 (:prev-principal-id pre) :defer-crypto subnet-id (:record bundle))
-                                                                       env-sb (crypto/canonical-signing-bytes
-                                                                               (get-in unsigned [:crypto-effect :signing-payload]))]
-                                                                   (-> (kp/sign-async provider env-sb)
-                                                                       (.then (fn [env-sig]
-                                                                                (if (bad-sig? env-sig)
-                                                                                  (async-fail! env-sig "Failed to sign :principal-rotate envelope with active async key provider.")
-                                                                                  (finish-bundle! bundle (assoc (get-in unsigned [:crypto-effect :envelope])
-                                                                                                                :signature (fressian/bytes->hex env-sig)))))))))))))))))))]
+                                                                 (finish-bundle! bundle (hub-dispatch/build-principal-rotate-envelope
+                                                                                         (:prev-principal-id pre) :defer-crypto subnet-id (:record bundle)
+                                                                                         {:mldsa65-signer {:signer-alg :mldsa65
+                                                                                                           :signer-pk (or (:public-key bundle) (basalt/hex->bytes (:mldsa65-pk-hex bundle)))
+                                                                                                           :signer-sk (:private-key bundle)
+                                                                                                           :principal-id (:principal-id bundle)}})))))))))))))]
              (if (some? prf-assertion-opt)
                (process-assertion! prf-assertion-opt)
                (js/Promise.
@@ -6262,7 +6159,8 @@
     (when-let [diag (:diagnose prov-res)]
       (emit-diagnose-event! na diag))
     {:state-snap (when (map? eff-ls)
-                   (-> (select-keys eff-ls [:epoch :finalized-epoch :spend-dacs :faucet-spend-dacs])
+                   (-> (select-keys eff-ls (into [:epoch :finalized-epoch :spend-dacs :faucet-spend-dacs]
+                                                 ln-shared/env2-snapshot-keys))
                        (assoc :epoch eff-ep)))
      :eff-ep eff-ep}))
 
@@ -6338,7 +6236,14 @@
               (-> (browser-read-auth-fetch-async! na u "GET" u-path u-sub)
                   (.then (fn [resp]
                            (if-not (and resp (.-ok resp))
-                             (try-url! (inc idx) (str "http-" (when resp (.-status resp))))
+                             (let [st-code (when resp (.-status resp))]
+                               (if (and resp (fn? (.-text resp)))
+                                 (-> (.text resp)
+                                     (.then (fn [txt]
+                                              (try-url! (inc idx) (browser/format-http-fallback-error st-code txt))))
+                                     (.catch (fn [_]
+                                               (try-url! (inc idx) (browser/format-http-fallback-error st-code nil)))))
+                                 (try-url! (inc idx) (browser/format-http-fallback-error st-code nil))))
                              (let [ct (or (when-let [hdrs (.-headers resp)]
                                             (.get hdrs "content-type"))
                                           "application/octet-stream")]
@@ -6374,21 +6279,25 @@
     (if prefer-rpc?
       (let [explicit-v (or (:voucher opts-clj) (get opts-clj "voucher"))
             explicit-did (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))
+            _ (hydrate-browser-live-mldsa65! na)
             {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
-                                         na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did)]
+                                         na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did)
+            rpc-opts (browser/build-browser-storage-rpc-opts
+                      (when (deref-safe na) @na)
+                      {:pubkey-hex rpc-pk
+                       :privkey-bytes rpc-sk
+                       :relay-url rpc-base
+                       :relay-only? true
+                       :wire-available? false
+                       :current-epoch eff-ep
+                       :state-snapshot state-snap})]
         (ln-shared/storage-rpc-get-blob!
          nil
          {:cid expected-cid
           :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
           :voucher explicit-v
           :spend-dac-id explicit-did}
-         {:pubkey-hex rpc-pk
-          :privkey-bytes rpc-sk
-          :relay-url rpc-base
-          :relay-only? true
-          :wire-available? false
-          :current-epoch eff-ep
-          :state-snapshot state-snap}
+         rpc-opts
          {:send-http-rpc! browser-http-rpc-sender!
           :emit-diagnose! (fn [diag]
                             (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
@@ -6507,13 +6416,16 @@
                                            (assoc-in [:conn :diagnostics :last-error]
                                                      (if (keyword? reason-kw) (name reason-kw) (str reason-kw)))))))
                             (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date)))))]
+                    (hydrate-browser-live-mldsa65! na)
                     (ln-shared/storage-rpc-reassemble-chunk-manifest!
                      nil
                      mval
                      {:subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
                       :voucher (or (:voucher opts-clj) (get opts-clj "voucher"))
                       :spend-dac-id (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))}
-                     {:relay-url chunk-base}
+                     (browser/build-browser-storage-rpc-opts
+                      (when (deref-safe na) @na)
+                      {:relay-url chunk-base})
                      {:fetch-chunk! fetch-chunk!
                       :emit-diagnose! emit-reassembly-diag!}
                      (fn [rres]
@@ -7538,13 +7450,18 @@
          (fn [{:keys [state-snap eff-ep]}]
            (js/Promise.
             (fn [resolve reject]
-              (let [rpc-ctx {:pubkey-hex pk
-                             :privkey-bytes sk
-                             :relay-url relay-base
-                             :relay-only? (boolean (or (:relay-only? opts) (:relayOnly opts)))
-                             :wire-available? (boolean wire-sender!)
-                             :current-epoch eff-ep
-                             :state-snapshot (or state-snap (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))}]
+              (hydrate-browser-live-mldsa65! na)
+              (let [rpc-ctx (browser/build-browser-storage-rpc-opts
+                             (when (deref-safe na) @na)
+                             {:pubkey-hex pk
+                              :privkey-bytes sk
+                              :relay-url relay-base
+                              :relay-only? (boolean (or (:relay-only? opts) (:relayOnly opts)))
+                              :wire-available? (boolean wire-sender!)
+                              :current-epoch eff-ep
+                              :state-snapshot (or state-snap
+                                                  (select-keys st (into [:epoch :spend-dacs :faucet-spend-dacs]
+                                                                        ln-shared/env2-snapshot-keys)))})]
                 (rpc-fn!
                  {:voucher explicit-v :spend-dac-id explicit-did}
                  rpc-ctx

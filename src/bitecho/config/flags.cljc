@@ -259,13 +259,13 @@
    {:flag "--envelope-v2-emit"
     :config-key :envelope-v2-emit?
     :type :boolean
-    :default false
+    :default true
     :shells all-shells
     :security-relevant? true}
    {:flag "--envelope-v2-pin-enforce"
     :config-key :envelope-v2-pin-enforce?
     :type :boolean
-    :default false
+    :default true
     :shells all-shells
     :security-relevant? true
     :wired? true
@@ -275,17 +275,9 @@
     :type :boolean
     :default false
     :shells all-shells
-    :security-relevant? true
-    :wired? true
-    :status :shadow-wired}
-   {:flag "--envelope-v2-unpin-epoch"
-    :config-key :envelope-v2-unpin-epoch
-    :type :long
-    :default nil
-    :shells all-shells
-    :security-relevant? true
-    :wired? true
-    :status :shadow-wired}
+    :security-relevant? false
+    :wired? false
+    :status :deprecated-noop}
    {:flag "--pre-auth-cookie-enforce"
     :config-key :pre-auth-cookie-enforce?
     :type :boolean
@@ -495,12 +487,15 @@
            trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier
            principal-id sig-alg require-pqc-identity? require-pqc?
            require-pqc-validator-qc? validator-pqc-qc-ready?
-           envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce? envelope-v2-pin-persist?
+           envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce?
            pre-auth-cookie-enforce? pre-auth-cookie-force? cell-shadow-mode]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
-                 (if (seq dac-set) :config :default))]
+                 (if (seq dac-set) :config :default))
+        read-v2? (if (some? envelope-v2-read?) (boolean envelope-v2-read?) true)
+        emit-v2? (if (some? envelope-v2-emit?) (boolean envelope-v2-emit?) true)
+        pin-enf? (if (some? envelope-v2-pin-enforce?) (boolean envelope-v2-pin-enforce?) true)]
     {:subnet-id (str (or subnet-id "devnet.bitecho.org"))
      :subnet-id-overridden? (boolean subnet-id-overridden?)
      :trusted-dac-anchors (if (seq dac-set) (vec (sort dac-set)) :none)
@@ -515,14 +510,10 @@
      :require-pqc? (boolean require-pqc?)
      :require-pqc-validator-qc? (boolean require-pqc-validator-qc?)
      :validator-pqc-qc-ready? (boolean validator-pqc-qc-ready?)
-     :envelope-v2-read? (if (some? envelope-v2-read?) (boolean envelope-v2-read?) true)
-     :envelope-v2-emit? (boolean envelope-v2-emit?)
-     :envelope-v2-pin-enforce? (boolean envelope-v2-pin-enforce?)
-     :envelope-v2-pin-persist? (boolean envelope-v2-pin-persist?)
-     :envelope-v2-pin-status (cond
-                               (true? envelope-v2-pin-enforce?) :enforcing
-                               (true? envelope-v2-pin-persist?) :shadow-active
-                               :else :shadow-disabled)
+     :envelope-v2-read? read-v2?
+     :envelope-v2-emit? emit-v2?
+     :envelope-v2-pin-enforce? pin-enf?
+     :envelope-v2-pin-status (if pin-enf? :enforcing :disabled)
      :pre-auth-cookie-enforce? (boolean pre-auth-cookie-enforce?)
      :pre-auth-cookie-force? (boolean pre-auth-cookie-force?)
      :pre-auth-cookie-status (cond
@@ -538,10 +529,10 @@
   [sf]
   (let [echo (if (contains? sf :keystore-security-tier) sf (build-security-flags-echo sf))
         b #(boolean (get echo %))
+        b-def-true #(if (contains? echo %) (b %) true)
         dac (:trusted-dac-anchors echo)
         dep (:trusted-deploy-authorities echo)
-        pin-enf? (b :envelope-v2-pin-enforce?)
-        pin-per? (b :envelope-v2-pin-persist?)
+        pin-enf? (b-def-true :envelope-v2-pin-enforce?)
         ck-enf? (b :pre-auth-cookie-enforce?)
         ck-frc? (b :pre-auth-cookie-force?)]
     {"subnet_id" (:subnet-id echo)
@@ -558,11 +549,10 @@
      "require_pqc" (b :require-pqc?)
      "require_pqc_validator_qc" (b :require-pqc-validator-qc?)
      "validator_pqc_qc_ready" (b :validator-pqc-qc-ready?)
-     "env2_read" (if (contains? echo :envelope-v2-read?) (b :envelope-v2-read?) true)
-     "env2_emit" (b :envelope-v2-emit?)
+     "env2_read" (b-def-true :envelope-v2-read?)
+     "env2_emit" (b-def-true :envelope-v2-emit?)
      "env2_pin_enforce" pin-enf?
-     "env2_pin_persist" pin-per?
-     "env2_pin_status" (cond pin-enf? "enforcing" pin-per? "shadow-active" :else "shadow-disabled")
+     "env2_pin_status" (if pin-enf? "enforcing" "disabled")
      "pre_auth_cookie_enforce" ck-enf?
      "pre_auth_cookie_force" ck-frc?
      "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")
@@ -597,18 +587,6 @@
       (= s "false") false
       :else :invalid)))
 
-(defn- parse-strict-nat-int-token
-  [raw]
-  (let [s (str/trim (str raw))]
-    (if (re-matches #"[0-9]+" s)
-      (let [v #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
-                 :cljs (let [n (js/Number s)]
-                         (when (and (js/Number.isSafeInteger n) (>= n 0)) n)))]
-        (if (and (some? v) (>= (long v) 0))
-          (long v)
-          :invalid))
-      :invalid)))
-
 (def ^:private known-cli-verbs-for-bool-guard
   "Top-level CLI verbs allowed immediately after a bare boolean flag without being
    misinterpreted as a malformed space-separated boolean value (`Lumen M2b`)."
@@ -642,44 +620,25 @@
 
 (defn parse-envelope-v2-flags
   "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-emit`,
-   `--envelope-v2-pin-enforce`, `--envelope-v2-pin-persist`, `--envelope-v2-unpin-epoch`).
-   Note (Wave 49): Under `--envelope-v2-pin-enforce=true`, clearing a `:v 2` peer pin via
-   `--envelope-v2-unpin-epoch` still rejects `:v 1` frames with `:env2-v1-wire-retired`;
-   only `--envelope-v2-pin-enforce=false` re-admits `:v 1` frames."
+   `--envelope-v2-pin-enforce`). Gate G-A (Wave 49b): defaults unconditionally to `:v 2`
+   (`read=true`, `emit=true`, `pin-enforce=true`) at `t=0`. Deprecated `--envelope-v2-pin-persist`
+   is accepted cleanly as a rolling-upgrade no-op."
   [args]
   (let [argv (vec (or args []))
         n (count argv)
         bool-specs {"--envelope-v2-read" :envelope-v2-read?
                     "--envelope-v2-emit" :envelope-v2-emit?
                     "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?
-                    "--envelope-v2-pin-persist" :envelope-v2-pin-persist?}]
+                    "--envelope-v2-pin-persist" :_deprecated-pin-persist?}]
     (loop [i 0
-           acc {:ok? true :envelope-v2-read? true :envelope-v2-emit? false
-                :envelope-v2-pin-enforce? false :envelope-v2-pin-persist? false
-                :envelope-v2-unpin-epoch nil}]
+           acc {:ok? true :envelope-v2-read? true :envelope-v2-emit? true
+                :envelope-v2-pin-enforce? true}]
       (if (>= i n)
-        acc
+        (dissoc acc :_deprecated-pin-persist?)
         (let [tok (str (nth argv i))]
           (if-let [[tag a b] (parse-strict-bool-token-step argv n i tok bool-specs acc :invalid-envelope-v2-flag)]
             (if (= tag :error) a (recur a b))
-            (cond
-              (= tok "--envelope-v2-unpin-epoch")
-              (if (>= (inc i) n)
-                {:ok? false :error :invalid-envelope-v2-flag :flag tok :value nil}
-                (let [raw-val (str (nth argv (inc i)))
-                      parsed (parse-strict-nat-int-token raw-val)]
-                  (if (= :invalid parsed)
-                    {:ok? false :error :invalid-envelope-v2-flag :flag tok :value raw-val}
-                    (recur (+ i 2) (assoc acc :envelope-v2-unpin-epoch parsed)))))
-
-              (str/starts-with? tok "--envelope-v2-unpin-epoch=")
-              (let [[flag raw-val] (str/split tok #"=" 2)
-                    parsed (parse-strict-nat-int-token raw-val)]
-                (if (= :invalid parsed)
-                  {:ok? false :error :invalid-envelope-v2-flag :flag flag :value raw-val}
-                  (recur (inc i) (assoc acc :envelope-v2-unpin-epoch parsed))))
-
-              :else (recur (inc i) acc))))))))
+            (recur (inc i) acc)))))))
 
 (defn parse-pre-auth-cookie-flags
   "Pure Wave 47 strict CLI parser for `--pre-auth-cookie-enforce` & `--pre-auth-cookie-force`
@@ -809,34 +768,33 @@
        {:explicit-cli-keys (:explicit-cli-keys c) :config-pointer-override (merge a b)}))))
 
 (defn resolve-effective-envelope-v2-policy
-  "Pure Wave 16B resolver uniting parsed CLI flags (`parse-envelope-v2-flags`) with an optional
-   config-pointer override map (e.g. `:domains :envelope-v2`)."
+  "Pure Gate G-A (Wave 49b) resolver uniting parsed CLI flags (`parse-envelope-v2-flags`) with
+   an optional config-pointer override map (e.g. `:domains :envelope-v2`).
+   Defaults unconditionally to `:v 2` (`:envelope-v2-read? true`, `:envelope-v2-emit? true`,
+   `:envelope-v2-pin-enforce? true`, `:pin-status :enforcing`) at `t=0`.
+   Rolling-upgrade backwards-compatibility: ignores deprecated `:envelope-v2-pin-persist?`
+   in `cli-flags` or `config-pointer-override` cleanly as a no-op."
   [cli-flags {:keys [explicit-cli-keys config-pointer-override]}]
-  (let [base (merge {:ok? true :envelope-v2-read? true :envelope-v2-emit? false
-                     :envelope-v2-pin-enforce? false :envelope-v2-pin-persist? false
-                     :envelope-v2-unpin-epoch nil}
-                    (when (map? cli-flags) cli-flags))]
+  (let [clean-cli (when (map? cli-flags) (dissoc cli-flags :envelope-v2-pin-persist?))
+        base (merge {:ok? true :envelope-v2-read? true :envelope-v2-emit? true
+                     :envelope-v2-pin-enforce? true}
+                    clean-cli)]
     (if-not (true? (:ok? base))
       base
-      (let [ovr (or config-pointer-override {})
-            unpin-v (when (map? ovr) (:envelope-v2-unpin-epoch ovr))]
-        (if (and (map? ovr) (contains? ovr :envelope-v2-unpin-epoch)
-                 (some? unpin-v) (not (and (integer? unpin-v) (>= (long unpin-v) 0))))
-          {:ok? false :error :invalid-envelope-v2-config-override
-           :key :envelope-v2-unpin-epoch :value unpin-v}
-          (let [resolved (merge-bool-config-override
-                          base ovr explicit-cli-keys
-                          [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce? :envelope-v2-pin-persist?]
-                          [:envelope-v2-unpin-epoch]
-                          :invalid-envelope-v2-config-override)]
-            (if-not (true? (:ok? resolved))
-              resolved
-              (let [enf? (true? (:envelope-v2-pin-enforce? resolved))
-                    per? (true? (:envelope-v2-pin-persist? resolved))]
-                (if (and (or enf? per?) (not (true? (:envelope-v2-emit? resolved))))
-                  {:ok? false :error :envelope-v2-pin-requires-emit :pin-status :shadow-disabled
-                   :envelope-v2-read? (boolean (:envelope-v2-read? resolved))
-                   :envelope-v2-emit? false :envelope-v2-pin-enforce? false
-                   :envelope-v2-pin-persist? false :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch resolved)}
-                  (assoc resolved :envelope-v2-pin-enforce? enf? :envelope-v2-pin-persist? per?
-                         :pin-status (cond enf? :enforcing per? :shadow-active :else :shadow-disabled)))))))))))
+      (let [ovr (if (map? config-pointer-override)
+                  (dissoc config-pointer-override :envelope-v2-pin-persist?)
+                  config-pointer-override)
+            resolved (merge-bool-config-override
+                      base ovr explicit-cli-keys
+                      [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?]
+                      nil
+                      :invalid-envelope-v2-config-override)]
+        (if-not (true? (:ok? resolved))
+          resolved
+          (let [enf? (true? (:envelope-v2-pin-enforce? resolved))]
+            (if (and enf? (not (true? (:envelope-v2-emit? resolved))))
+              {:ok? false :error :envelope-v2-pin-requires-emit :pin-status :disabled
+               :envelope-v2-read? (boolean (:envelope-v2-read? resolved))
+               :envelope-v2-emit? false :envelope-v2-pin-enforce? false}
+              (assoc resolved :envelope-v2-pin-enforce? enf?
+                     :pin-status (if enf? :enforcing :disabled)))))))))

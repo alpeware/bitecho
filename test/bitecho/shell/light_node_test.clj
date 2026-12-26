@@ -9,10 +9,13 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.set :as set]
@@ -30,6 +33,13 @@
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute PosixFilePermissions]
            [java.util Base64]))
+
+(defn- env-event
+  "Projects either an internal {:event ...} envelope or a Gate G-A :v 2 envelope to its event map."
+  [env]
+  (if (and (map? env) (= 2 (:v env)))
+    (env2/envelope-v2->v1-event env)
+    (:event env)))
 
 (defn- sample-pubkey-hex
   "Returns an 88-character SubjectPublicKeyInfo hex string for testing."
@@ -1541,7 +1551,7 @@
                        :nonce (basalt/bytes->hex (:nonce sealed-m))
                        :ciphertext (basalt/bytes->hex (:ciphertext sealed-m))}
           orig-env (agent-sim/build-gossip-envelope pub-hex priv-bytes (fressian/encode-wire msg-payload) 500)
-          orig-msg-id (get-in orig-env [:event :message :message-id])
+          orig-msg-id (get-in (env-event orig-env) [:message :message-id])
           session {:session-id sid
                    :peer peer-pub
                    :state "open"
@@ -1578,7 +1588,7 @@
       (is (some? orig-msg-id))
       (is (>= (count @sent-envelopes) 2))
       (let [replayed-env (first @sent-envelopes)
-            replayed-msg-id (get-in replayed-env [:event :message :message-id])
+            replayed-msg-id (get-in (env-event replayed-env) [:message :message-id])
             resp (json/read-str (first (str/split-lines (.toString sw))))]
         ;; 2. Replayed unacked session envelope has identical message-id (no new envelope, no double-burn)
         (is (= orig-msg-id replayed-msg-id))
@@ -1628,7 +1638,7 @@
                        :nonce "010203"
                        :ciphertext "aabbcc"}
           orig-env (agent-sim/build-gossip-envelope pub priv (fressian/encode-wire msg-payload) 500)
-          orig-msg-id (get-in orig-env [:event :message :message-id])
+          orig-msg-id (get-in (env-event orig-env) [:message :message-id])
           st-base {:pubkey pub
                    :epoch 5
                    :home-set [:node1 :node2]
@@ -1646,7 +1656,7 @@
         (is (= :register-home-set (:type (:event (first envs)))))
         (is (= :register-home-set (:type (:event (second envs)))))
         (is (= orig-env (nth envs 2)))
-        (is (= orig-msg-id (get-in (nth envs 2) [:event :message :message-id]))))
+        (is (= orig-msg-id (get-in (env-event (nth envs 2)) [:message :message-id]))))
 
       ;; Without home-set: returns only the replay envelope
       (let [envs-no-hs (light-shell/build-reconnect-recovery-envelopes (assoc st-base :home-set []) priv)]
@@ -1755,8 +1765,8 @@
                     ;; Replay envs must preserve original message-ids
                                 (every? (fn [i]
                                           (let [expected-env (:gossip-env (get outbox i))
-                                                expected-mid (get-in expected-env [:event :message :message-id])
-                                                matching-recov (first (filter #(= expected-mid (get-in % [:event :message :message-id]))
+                                                expected-mid (get-in (env-event expected-env) [:message :message-id])
+                                                matching-recov (first (filter #(= expected-mid (get-in (env-event %) [:message :message-id]))
                                                                               recovery-envs))]
                                             (and (some? matching-recov)
                                                  (= expected-env matching-recov))))
@@ -1930,7 +1940,9 @@
             (is (= "validator-state-disagreement" (get parsed "error"))))))
 
       ;; 4. Authenticated :query-chain-state envelope wrap/unwrap and validator snapshot building
-      (let [query-env (hub-sync/build-chain-state-query-envelope user-pub user-priv "nonce-abc")
+      (let [query-env (hub-sync/build-chain-state-query-envelope
+                       user-pub user-priv
+                       (assoc (env2-h/v2-cmd-opts user-priv) :nonce "nonce-abc"))
             unwrapped (mesh/unwrap-authenticated-agent-event query-env)]
         (is (some? unwrapped))
         (is (= :query-chain-state (:type unwrapped)))
@@ -2184,7 +2196,7 @@
         (is (true? (get ev-ok "synced")))
         ;; Verify auto-register-home-set dispatched over open validator channel
         (is (pos? (count @sent-envs)))
-        (is (= :register-home-set (get-in (last @sent-envs) [:event :type])))
+        (is (= :register-home-set (:type (env-event (last @sent-envs)))))
         (is (= ["node1" "node2" "node3"] (sort (map :node-id (:home-set @state-atom)))))
         ;; 2. Failure tick emits structured {"event":"auto-sync","ok":false,...} and records counted :diagnose (Rule 5)
         (reset! emitted-events [])
@@ -2413,8 +2425,8 @@
                   rx-udp (deref udp-msg-p 5000 :timeout)]
               (is (= true (get udp-json "ok")))
               (is (map? rx-udp))
-              (is (= :register-home-set (get-in rx-udp [:event :type])))
-              (is (= 15 (get-in rx-udp [:event :price]))))
+              (is (= :register-home-set (:type (env-event rx-udp))))
+              (is (= 15 (:price (env-event rx-udp)))))
 
             ;; 3. Live E2E over RFC 4571 TCP (Node.js DTLS 1.2 + DataChannel -> JVM SSLEngine TCP listener)
             (let [tcp-out (run-node-cli "register-home-set"
@@ -2428,8 +2440,8 @@
                   reloaded-st (light-shell/load-light-state! (str (io/file state-dir "state.fressian")))]
               (is (= true (get tcp-json "ok")))
               (is (map? rx-tcp))
-              (is (= :register-home-set (get-in rx-tcp [:event :type])))
-              (is (= 20 (get-in rx-tcp [:event :price])))
+              (is (= :register-home-set (:type (env-event rx-tcp))))
+              (is (= 20 (:price (env-event rx-tcp))))
               (is (= [{:latency-ms 10 :node-id "node1" :price 20 :responsive? true}] (:home-set reloaded-st))))
 
             ;; 4. Step 15C: start-ingress-tcp-listener! (--ingress-tcp-port) answers :query-chain-state and handles direct peer session envelopes
@@ -2503,13 +2515,16 @@
           init-b (hub-pers/init-light-state id-b {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
           off-res (hub-dispatch/handle-command init-a
                                                {"cmd" "offer" "callee" (:pubkey-hex id-b) "price" 0 "burn" 0}
-                                               (:privkey-bytes id-a))
+                                               (:privkey-bytes id-a)
+                                               (env2-h/v2-cmd-opts (:privkey-bytes id-a)))
           sid (get-in off-res [:response "session_id"])
           state-a-off (:state off-res)
           b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             init-b
                             (:net-envelopes off-res))
-          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
+          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid}
+                                                 (:privkey-bytes id-b)
+                                                 (env2-h/v2-cmd-opts (:privkey-bytes id-b)))
           state-b-open (:state b-acc-res)
           a-acc-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                             state-a-off
@@ -2534,12 +2549,14 @@
                                                    {"cmd" "p2p-offer"
                                                     "session_id" sid
                                                     "candidates" [(str "tcp://127.0.0.1:" port-a)]}
-                                                   (:privkey-bytes id-a))]
+                                                   (:privkey-bytes id-a)
+                                                   (env2-h/v2-cmd-opts (:privkey-bytes id-a)))]
           (reset! state-atom-a (:state p2p-off)))
         (let [dial-info {:peer (:pubkey-hex id-a)
                          :session-id sid
                          :role :initiator
                          :transport :tcp
+                         :env2-ctx (ln-shared/resolve-light-node-env2-wrap-opts id-b)
                          :remote-candidates [(str "tcp://127.0.0.1:" port-a)]}]
           (light-shell/dial-p2p-peer! state-atom-b p2p-peers-b ingress-peers-b (atom {}) (:privkey-bytes id-b) #(swap! events-b conj %) dial-info)
           (let [deadline (+ (System/currentTimeMillis) 3000)]
@@ -2554,10 +2571,11 @@
 
           (let [send-res (hub-dispatch/handle-command @state-atom-b
                                                       {"cmd" "send" "session_id" sid "text" "direct zero burn payload"}
-                                                      (:privkey-bytes id-b))]
+                                                      (:privkey-bytes id-b)
+                                                      (env2-h/v2-cmd-opts (:privkey-bytes id-b)))]
             (is (= 0 (get-in send-res [:response "burn"])) "Send burned 0 ECH")
             (is (true? (get-in send-res [:response "p2p"])) "Send flagged as direct p2p")
-            (is (true? (:p2p-direct? (first (:net-envelopes send-res)))) "Envelope flagged :p2p-direct?")
+            (is (true? (hub-dispatch/env-routing-hint (first (:net-envelopes send-res)) :p2p-direct?)) "Envelope flagged :p2p-direct?")
             (reset! state-atom-b (:state send-res))
             (light-shell/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 3000)]
@@ -2569,9 +2587,10 @@
 
           (let [bcast-res (hub-dispatch/handle-command @state-atom-b
                                                        {"cmd" "broadcast" "text" "mesh broadcast zero burn"}
-                                                       (:privkey-bytes id-b))]
+                                                       (:privkey-bytes id-b)
+                                                       (env2-h/v2-cmd-opts (:privkey-bytes id-b)))]
             (is (true? (get-in bcast-res [:response "zero_burn"])) "Broadcast flagged zero_burn")
-            (is (true? (:p2p-broadcast? (first (:net-envelopes bcast-res)))) "Envelope flagged :p2p-broadcast?")
+            (is (true? (hub-dispatch/env-routing-hint (first (:net-envelopes bcast-res)) :p2p-broadcast?)) "Envelope flagged :p2p-broadcast?")
             (reset! state-atom-b (:state bcast-res))
             (light-shell/route-net-envelope! (first (:net-envelopes bcast-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 3000)]
@@ -2601,13 +2620,16 @@
           init-b (hub-pers/init-light-state id-b {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
           off-res (hub-dispatch/handle-command init-a
                                                {"cmd" "offer" "callee" (:pubkey-hex id-b) "price" 0 "burn" 0}
-                                               (:privkey-bytes id-a))
+                                               (:privkey-bytes id-a)
+                                               (env2-h/v2-cmd-opts (:privkey-bytes id-a)))
           sid (get-in off-res [:response "session_id"])
           state-a-off (:state off-res)
           b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             init-b
                             (:net-envelopes off-res))
-          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
+          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid}
+                                                 (:privkey-bytes id-b)
+                                                 (env2-h/v2-cmd-opts (:privkey-bytes id-b)))
           state-b-open (:state b-acc-res)
           a-acc-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                             state-a-off
@@ -2646,7 +2668,8 @@
                                                    {"cmd" "p2p-offer"
                                                     "session_id" sid
                                                     "candidates" [(str "tcp://127.0.0.1:" port-a)]}
-                                                   (:privkey-bytes id-a))]
+                                                   (:privkey-bytes id-a)
+                                                   (env2-h/v2-cmd-opts (:privkey-bytes id-a)))]
           (reset! state-atom-a (:state p2p-off))
           ;; Feed A's offer envelope to Node B
           (doseq [env (:net-envelopes p2p-off)]
@@ -2674,7 +2697,9 @@
           (let [attacker-node (api/create-node {:port 0 :setup "active"})
                 attacker-prom (promise)
                 attacker-cid (atom nil)
-                forged-bind (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-att) (:privkey-bytes id-att) sid)
+                forged-bind (env2-h/wrap-v2
+                             (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-att) (:privkey-bytes id-att) sid)
+                             (:pubkey-hex id-att) (:privkey-bytes id-att))
                 initial-rej (long (or (get-in @state-atom-a [:diagnostics :p2p-signaling-rejected]) 0))]
             (api/set-callbacks!
              attacker-node

@@ -12,6 +12,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl]
             [clojure.test :refer [deftest is testing]]))
@@ -34,7 +35,7 @@
    (deliver-envelopes recv-state recv-sk envs {:now-ms 1000050}))
   ([recv-state recv-sk envs transport-opts]
    (reduce (fn [{:keys [state net-envelopes stdout-events]} env]
-             (let [res (hub-dispatch/handle-wire-payload state (fressian/encode-wire env) recv-sk transport-opts)]
+             (let [res (hub-dispatch/handle-wire-payload state (fressian/encode-wire (env2-h/upgrade-env env)) recv-sk transport-opts)]
                {:state (:state res)
                 :net-envelopes (into net-envelopes (:net-envelopes res))
                 :stdout-events (into stdout-events (:stdout-events res))}))
@@ -67,12 +68,12 @@
 
     (testing "Default-deny: unauthorized peer-RPC returns sealed denied response and zero chat inbox pollution"
       (let [r-send (hub-dispatch/handle-command (:state alice)
-                                        {"cmd" "rpc"
-                                         "session_id" session-id
-                                         "op" "status"
-                                         "req_id" "req-deny-1"
-                                         "now_ms" 1000010}
-                                        (:sk alice))
+                                                {"cmd" "rpc"
+                                                 "session_id" session-id
+                                                 "op" "status"
+                                                 "req_id" "req-deny-1"
+                                                 "now_ms" 1000010}
+                                                (:sk alice))
             _ (is (true? (get-in r-send [:response "ok"])))
             _ (is (= "req-deny-1" (get-in r-send [:response "req_id"])))
             b-deliv (deliver-envelopes (:state bob) (:sk bob) (:net-envelopes r-send))
@@ -88,21 +89,21 @@
 
     (testing "Policy grant + pure :status + sandboxed :sci-eval + M1 non-termination + revoke over E2EE"
       (let [b-grant (hub-dispatch/handle-command (:state bob)
-                                         {"cmd" "rpc-policy"
-                                          "peer" (:pk alice)
-                                          "allow" "status,sci-eval,mealy/spawn"
-                                          "tier" "readonly"
-                                          "now_ms" 1000020}
-                                         (:sk bob))
+                                                 {"cmd" "rpc-policy"
+                                                  "peer" (:pk alice)
+                                                  "allow" "status,sci-eval,mealy/spawn"
+                                                  "tier" "readonly"
+                                                  "now_ms" 1000020}
+                                                 (:sk bob))
             _ (is (true? (get-in b-grant [:response "ok"])))
             ;; 1. Pure built-in :status
             r-stat (hub-dispatch/handle-command (:state alice)
-                                        {"cmd" "rpc"
-                                         "session_id" session-id
-                                         "op" "status"
-                                         "req_id" "req-status-1"
-                                         "now_ms" 1000030}
-                                        (:sk alice))
+                                                {"cmd" "rpc"
+                                                 "session_id" session-id
+                                                 "op" "status"
+                                                 "req_id" "req-status-1"
+                                                 "now_ms" 1000030}
+                                                (:sk alice))
             b1 (deliver-envelopes (:state b-grant) (:sk bob) (:net-envelopes r-stat))
             a1 (deliver-envelopes (:state r-stat) (:sk alice) (:net-envelopes b1))
             stat-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a1))
@@ -111,12 +112,12 @@
 
             ;; 2. Sandboxed SCI REPL over E2EE
             r-repl (hub-dispatch/handle-command (:state a1)
-                                        {"cmd" "repl"
-                                         "session_id" session-id
-                                         "expr" "(+ 23 (repl/epoch))"
-                                         "req_id" "req-repl-1"
-                                         "now_ms" 1000040}
-                                        (:sk alice))
+                                                {"cmd" "repl"
+                                                 "session_id" session-id
+                                                 "expr" "(+ 23 (repl/epoch))"
+                                                 "req_id" "req-repl-1"
+                                                 "now_ms" 1000040}
+                                                (:sk alice))
             b2 (deliver-envelopes (:state b1) (:sk bob) (:net-envelopes r-repl))
             a2 (deliver-envelopes (:state r-repl) (:sk alice) (:net-envelopes b2))
             repl-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a2))
@@ -125,12 +126,12 @@
 
             ;; 3. M1 non-terminating expr over E2EE rejected immediately without wedging bob
             r-loop (hub-dispatch/handle-command (:state a2)
-                                        {"cmd" "repl"
-                                         "session_id" session-id
-                                         "expr" "(dotimes [i 1000000000] i)"
-                                         "req_id" "req-loop-1"
-                                         "now_ms" 1000050}
-                                        (:sk alice))
+                                                {"cmd" "repl"
+                                                 "session_id" session-id
+                                                 "expr" "(dotimes [i 1000000000] i)"
+                                                 "req_id" "req-loop-1"
+                                                 "now_ms" 1000050}
+                                                (:sk alice))
             b3 (deliver-envelopes (:state b2) (:sk bob) (:net-envelopes r-loop))
             a3 (deliver-envelopes (:state r-loop) (:sk alice) (:net-envelopes b3))
             loop-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a3))
@@ -139,26 +140,26 @@
 
             ;; 4. Open namespaced op (:mealy/spawn) emits peer-rpc-exec-request & completes via rpc-respond
             r-mealy (hub-dispatch/handle-command (:state a3)
-                                         {"cmd" "rpc"
-                                          "session_id" session-id
-                                          "op" "mealy/spawn"
-                                          "payload" "{:agent \"demo\"}"
-                                          "req_id" "req-mealy-1"
-                                          "now_ms" 1000060}
-                                         (:sk alice))
+                                                 {"cmd" "rpc"
+                                                  "session_id" session-id
+                                                  "op" "mealy/spawn"
+                                                  "payload" "{:agent \"demo\"}"
+                                                  "req_id" "req-mealy-1"
+                                                  "now_ms" 1000060}
+                                                 (:sk alice))
             b4 (deliver-envelopes (:state b3) (:sk bob) (:net-envelopes r-mealy))
             exec-evt (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (:stdout-events b4))
             _ (is (some? exec-evt))
             _ (is (= "mealy/spawn" (get exec-evt "op")))
             b-resp (hub-dispatch/handle-command (:state b4)
-                                        {"cmd" "rpc-respond"
-                                         "session_id" session-id
-                                         "req_id" "req-mealy-1"
-                                         "op" "mealy/spawn"
-                                         "ok" true
-                                         "result" {:spawned true :agent "demo"}
-                                         "now_ms" 1000065}
-                                        (:sk bob))
+                                                {"cmd" "rpc-respond"
+                                                 "session_id" session-id
+                                                 "req_id" "req-mealy-1"
+                                                 "op" "mealy/spawn"
+                                                 "ok" true
+                                                 "result" {:spawned true :agent "demo"}
+                                                 "now_ms" 1000065}
+                                                (:sk bob))
             a4 (deliver-envelopes (:state r-mealy) (:sk alice) (:net-envelopes b-resp))
             mealy-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a4))
             _ (is (true? (get mealy-evt "ok")))
@@ -166,17 +167,17 @@
 
             ;; 5. Revoke grant -> subsequent RPC denied
             b-rev (hub-dispatch/handle-command (:state b-resp)
-                                       {"cmd" "rpc-policy"
-                                        "peer" (:pk alice)
-                                        "revoke" true}
-                                       (:sk bob))
+                                               {"cmd" "rpc-policy"
+                                                "peer" (:pk alice)
+                                                "revoke" true}
+                                               (:sk bob))
             r-after (hub-dispatch/handle-command (:state a4)
-                                         {"cmd" "rpc"
-                                          "session_id" session-id
-                                          "op" "status"
-                                          "req_id" "req-after-revoke"
-                                          "now_ms" 1000070}
-                                         (:sk alice))
+                                                 {"cmd" "rpc"
+                                                  "session_id" session-id
+                                                  "op" "status"
+                                                  "req_id" "req-after-revoke"
+                                                  "now_ms" 1000070}
+                                                 (:sk alice))
             b5 (deliver-envelopes (:state b-rev) (:sk bob) (:net-envelopes r-after))
             a5 (deliver-envelopes (:state r-after) (:sk alice) (:net-envelopes b5))
             rev-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a5))]
@@ -185,51 +186,51 @@
 
     (testing "Rule 5: unsolicited :peer-rpc-res is dropped with diagnostic counter"
       (let [unsol (hub-dispatch/handle-command (:state bob)
-                                       {"cmd" "rpc-respond"
-                                        "session_id" session-id
-                                        "req_id" "req-never-sent"
-                                        "op" "status"
-                                        "ok" true
-                                        "result" {:spoofed true}
-                                        "now_ms" 1000080}
-                                       (:sk bob))
+                                               {"cmd" "rpc-respond"
+                                                "session_id" session-id
+                                                "req_id" "req-never-sent"
+                                                "op" "status"
+                                                "ok" true
+                                                "result" {:spoofed true}
+                                                "now_ms" 1000080}
+                                               (:sk bob))
             a-unsol (deliver-envelopes (:state alice) (:sk alice) (:net-envelopes unsol))]
         (is (= 1 (get-in (:state a-unsol) [:diagnostics :peer-rpc-unsolicited-response])))
         (is (nil? (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-unsol))))))
 
     (testing "H1 regression: receiver uses trusted clock (prevents grant expiry bypass & stale-ts bypass)"
       (let [b-ttl (hub-dispatch/handle-command (:state bob)
-                                       {"cmd" "rpc-policy"
-                                        "peer" (:pk alice)
-                                        "allow" "status"
-                                        "ttl_ms" 1000
-                                        "now_ms" 1000000}
-                                       (:sk bob))
+                                               {"cmd" "rpc-policy"
+                                                "peer" (:pk alice)
+                                                "allow" "status"
+                                                "ttl_ms" 1000
+                                                "now_ms" 1000000}
+                                               (:sk bob))
             r-exp (hub-dispatch/handle-command (:state alice)
-                                       {"cmd" "rpc"
-                                        "session_id" session-id
-                                        "op" "status"
-                                        "req_id" "req-exp-bypass"
-                                        "now_ms" 1000500}
-                                       (:sk alice))
+                                               {"cmd" "rpc"
+                                                "session_id" session-id
+                                                "op" "status"
+                                                "req_id" "req-exp-bypass"
+                                                "now_ms" 1000500}
+                                               (:sk alice))
             ;; Receiver clock is 999999999 (well past expires-at-ms 1001000) despite peer stamping 1000500!
             b-exp (deliver-envelopes (:state b-ttl) (:sk bob) (:net-envelopes r-exp) {:now-ms 999999999})
             a-exp (deliver-envelopes (:state r-exp) (:sk alice) (:net-envelopes b-exp) {:now-ms 1000510})
             exp-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-exp))
             ;; Stale timestamp on a non-expiring grant
             b-no-ttl (hub-dispatch/handle-command (:state b-exp)
-                                          {"cmd" "rpc-policy"
-                                           "peer" (:pk alice)
-                                           "allow" "status"
-                                           "now_ms" 1000000}
-                                          (:sk bob))
+                                                  {"cmd" "rpc-policy"
+                                                   "peer" (:pk alice)
+                                                   "allow" "status"
+                                                   "now_ms" 1000000}
+                                                  (:sk bob))
             r-stale (hub-dispatch/handle-command (:state a-exp)
-                                         {"cmd" "rpc"
-                                          "session_id" session-id
-                                          "op" "status"
-                                          "req_id" "req-stale-ts"
-                                          "now_ms" 1000000}
-                                         (:sk alice))
+                                                 {"cmd" "rpc"
+                                                  "session_id" session-id
+                                                  "op" "status"
+                                                  "req_id" "req-stale-ts"
+                                                  "now_ms" 1000000}
+                                                 (:sk alice))
             b-stale (deliver-envelopes (:state b-no-ttl) (:sk bob) (:net-envelopes r-stale) {:now-ms 2000000})
             a-stale (deliver-envelopes (:state r-stale) (:sk alice) (:net-envelopes b-stale) {:now-ms 1000010})
             stale-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-stale))]
@@ -240,11 +241,11 @@
 
     (testing "H1 regression: CLI rpc-policy without explicit now_ms uses real wall-clock (not 1970-01-01)"
       (let [b-cli (hub-dispatch/handle-command (:state bob)
-                                       {"cmd" "rpc-policy"
-                                        "peer" (:pk alice)
-                                        "allow" "status"
-                                        "ttl_ms" 900000}
-                                       (:sk bob))
+                                               {"cmd" "rpc-policy"
+                                                "peer" (:pk alice)
+                                                "allow" "status"
+                                                "ttl_ms" 900000}
+                                               (:sk bob))
             exp-ms (get-in (:state b-cli) [:peer-rpc-state :policy :peers (:pk alice) :expires-at-ms])]
         (is (integer? exp-ms))
         (is (> exp-ms 1700000000000))))))

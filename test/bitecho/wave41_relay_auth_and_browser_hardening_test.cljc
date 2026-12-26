@@ -68,9 +68,11 @@
               :signer-sk (:private-key kp)
               :principal-id pid}}))
 
-(deftest d1a-authenticated-v1-storage-rpc-chunks-above-64k-classify-authenticated-test
-  (testing "Signed v1 :blob-put-chunk at 64 KiB, 65 KiB, 80 KiB, and 180 KiB classifies as :zero-burn-relay-authenticated"
-    (let [{:keys [pubkey-hex privkey-bytes]} (make-ed-creds "w41-v1-chunk-test")]
+(deftest d1a-authenticated-v2-storage-rpc-chunks-above-64k-classify-authenticated-test
+  (testing "Gate G-A: Signed v2 :blob-put-chunk at 64 KiB, 65 KiB, 80 KiB, and 180 KiB classifies as :zero-burn-relay-authenticated"
+    (let [{:keys [pubkey-hex privkey-bytes]} (make-ed-creds "w41-v1-chunk-test")
+          {:keys [prov signer]} (make-mldsa-signer)
+          v2-verifier (server-shared/make-relay-send-v2-verifier {:envelope-v2-read? true} nil prov)]
       (doseq [sz [64000 65000 80000 180000]]
         (let [raw (make-incompressible-bytes sz sz)
               cid (crypto/sha256-hex raw)
@@ -81,9 +83,9 @@
                                      :bytes raw
                                      :media-type "application/octet-stream"})
               built (ln-shared/build-signed-storage-rpc-envelope
-                     req {:pubkey-hex pubkey-hex :privkey-bytes privkey-bytes})
+                     req {:pubkey-hex pubkey-hex :privkey-bytes privkey-bytes :mldsa65-signer signer})
               wb (:wire-bytes built)
-              auth (relay/extract-authenticated-relay-send-source wb "198.51.100.77")]
+              auth (relay/extract-authenticated-relay-send-source wb "198.51.100.77" {:verify-v2-fn v2-verifier})]
           (is (:ok? built) (str "build failed for sz=" sz))
           (when (>= sz 65000)
             (is (> (fressian/count-bytes wb) 65536)
@@ -91,8 +93,8 @@
           (is (true? (:authenticated? auth))
               (str "expected authenticated=true for sz=" sz ", got: " (pr-str auth)))
           (is (= :zero-burn-relay-authenticated (:traffic-class auth)))
-          (is (= (str "principal:" pubkey-hex) (:source-id auth)))
-          (is (= 1 (:wire-version auth))))))))
+          (is (= (str "principal:" (:principal-id signer)) (:source-id auth)))
+          (is (= 2 (:wire-version auth))))))))
 
 (deftest d1a-oversized-above-256k-fails-closed-without-decode-test
   (testing "Payload > 262,144 B fails closed as :payload-too-large / :unauthenticated-ingress"
@@ -231,38 +233,18 @@
                                :diagnostics {}
                                :env2-state {:tier-a-pins {}
                                             :tier-b-pins {pinned-pk {:version :v2 :first-v2-epoch 360000 :last-v2-epoch 360050}}}}}
-          ;; Unpinned v1 -> bumps :env2-unpinned-v1-rx-count, NOT downgrade
+          ;; Authenticated v1 frames unconditionally reject with :env2-v1-wire-retired
           node1 (browser/record-browser-inbound-env2-event node0 {:sender unpinned-pk :type :broadcast} nil nil {:authenticated? true})
-          ;; Pinned v2 -> unicast v1 -> bumps :env2-would-reject-downgrade-count, NOT unpinned
           node2 (browser/record-browser-inbound-env2-event node1 {:sender pinned-pk :type :sealed-message} nil nil {:authenticated? true})
           ;; Native v2 -> bumps :env2-rx-count
           node3 (browser/record-browser-inbound-env2-event node2 {:from pinned-pk :v 2} :v2 nil {:authenticated? true})
           ;; Rejected -> bumps :env2-rejected-count
           node4 (browser/record-browser-inbound-env2-event node3 {:error :env2-invalid-sig} :rejected)
           counters (browser/build-browser-env2-counters (:light-state node4))]
-      (is (= 1 (get counters "env2_unpinned_v1_rx_count")))
-      (is (= 1 (get counters "env2_would_reject_downgrade_count")))
+      (is (= 2 (get counters "env2_v1_wire_retired_count")))
       (is (= 1 (get counters "env2_rx_count")))
-      (is (= 1 (get counters "env2_rejected_count")))))
-
-  (testing "Lumen 711 L2: when :envelope-v2-emit? and :envelope-v2-pin-persist? are true, v2 pins and v1 downgrade records :last-downgrade-peer-hash"
-    (let [peer-pk "echp1shadowbrowserpeer00000000000000000000000000000000000000000"
-          node0 {:light-state {:epoch 360100
-                               :finalized-epoch 360100
-                               :envelope-v2-emit? true
-                               :envelope-v2-pin-persist? true
-                               :diagnostics {}
-                               :env2-state (env2/init-peer-wire-caps {:emit-v2? true})}}
-          node1 (browser/record-browser-inbound-env2-event
-                 node0 {:from peer-pk :v 2} :v2 env2/record-shadow-pin-observation {:authenticated? true})
-          node2 (browser/record-browser-inbound-env2-event
-                 node1 {:sender peer-pk :type :sealed-message} nil env2/record-shadow-pin-observation {:authenticated? true})
-          counters (browser/build-browser-env2-counters (:light-state node2))]
-      (is (= "shadow-active" (get counters "env2_pin_status")))
-      (is (= 1 (get counters "env2_pin_persisted_count")))
-      (is (= 1 (get counters "env2_would_reject_downgrade_count")))
-      (is (= 0 (get counters "env2_unpinned_v1_rx_count")))
-      (is (string? (get counters "last_downgrade_peer_hash")))))
+      (is (= 3 (get counters "env2_rejected_count")))
+      (is (= "enforcing" (get counters "env2_pin_status")))))
 
   (testing "Lumen 711 L3: format-backup-restore-payment-error surfaces 401 + storage-rpc-async-sign-failed cleanly"
     (let [pe (browser/format-backup-restore-payment-error {:ok? false :error :storage-rpc-async-sign-failed})]
@@ -271,11 +253,17 @@
       (is (= "storage-rpc-async-sign-failed" (get (:wire pe) "rpc_error")))
       (is (= 401 (get (:wire pe) "status"))))))
 
-(defspec ^{:doc "Generative invariant: authenticated Storage RPC chunks up to 192 KiB never degrade to :unauthenticated-ingress."}
+(defspec ^{:doc "Generative invariant: authenticated Storage RPC :v 2 chunks up to 192 KiB never degrade to :unauthenticated-ingress."}
   prop-authenticated-storage-rpc-chunks-up-to-192k-never-degrade 15
   (prop/for-all [sz (gen/elements [16 1024 32000 64000 65000 65536 96000 128000 180000 196608])
                  seed gen/nat]
                 (let [{:keys [pubkey-hex privkey-bytes]} (make-ed-creds (str "prop-" seed))
+                      ml (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes (str "w41-ml-" seed))))
+                      ml-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key ml)))
+                      ml-signer {:signer-alg :mldsa65
+                                 :signer-pk (:public-key ml)
+                                 :signer-sk (:private-key ml)
+                                 :principal-id ml-pid}
                       raw (make-incompressible-bytes (+ seed sz) sz)
                       cid (crypto/sha256-hex raw)
                       req (rpc/make-rpc-req (str "prop-req-" seed "-" sz)
@@ -285,12 +273,17 @@
                                              :bytes raw
                                              :media-type "application/octet-stream"})
                       built (ln-shared/build-signed-storage-rpc-envelope
-                             req {:pubkey-hex pubkey-hex :privkey-bytes privkey-bytes})
-                      auth (relay/extract-authenticated-relay-send-source (:wire-bytes built) "203.0.113.5")]
+                             req {:pubkey-hex pubkey-hex
+                                  :privkey-bytes privkey-bytes
+                                  :mldsa65-signer ml-signer})
+                      auth (relay/extract-authenticated-relay-send-source
+                            (:wire-bytes built) "203.0.113.5"
+                            {:verify-v2-fn (fn [bs] (env2/decode-inbound-wire-v1-or-v2 bs {:envelope-v2-read? true :channel :http}))})]
                   (and (:ok? built)
+                       (= :v2 (:wire-version built))
                        (true? (:authenticated? auth))
                        (= :zero-burn-relay-authenticated (:traffic-class auth))
-                       (= (str "principal:" pubkey-hex) (:source-id auth))))))
+                       (= (str "principal:" ml-pid) (:source-id auth))))))
 
 (defspec ^{:doc "Generative invariant: HTTP 429, :rate-limited, 402, and :storage-rpc-async-sign-failed always fail closed without legacy HTTP fallback."}
   prop-storage-rpc-429-and-async-sign-fail-closed 40

@@ -13,13 +13,13 @@
        keeping `/healthz`, `/statusz`, and allowlisted public blob CIDs served (HTTP 200).
    - Flag-inventory & wiring parity audit across `src/bitecho/full_node_main.cljs` and `src/bitecho/main.clj`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as jvm-http]
             [bitecho.shell.infra :as shell-infra]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.data.json :as json]
             [clojure.string :as str]
@@ -65,9 +65,9 @@
           chunk (make-bytes 2048 0x22)
           cid (crypto/sha256-hex chunk)
           put-req (rpc/make-rpc-req "pr4-sh-1" :blob-put-chunk {:cid cid :bytes chunk})
-          put-env (fressian/encode-wire (core-mesh/wrap-agent-event put-req (:pubkey-hex agent) (:privkey-bytes agent)))
+          put-env (fressian/encode-wire (env2-h/wrap-v2 put-req (:pubkey-hex agent) (:privkey-bytes agent)))
           st-req (rpc/make-rpc-req "pr4-st-1" :statusz {})
-          st-env (fressian/encode-wire (core-mesh/wrap-agent-event st-req (:pubkey-hex agent) (:privkey-bytes agent)))
+          st-env (fressian/encode-wire (env2-h/wrap-v2 st-req (:pubkey-hex agent) (:privkey-bytes agent)))
           cfg {:storage-metering-atom meter-atom
                :voucher-ledger-atom voucher-atom
                :storage-metering-policy {:write-ech-per-kib 4}}]
@@ -96,21 +96,21 @@
           chunk (make-bytes 2048 0x33)
           cid (crypto/sha256-hex chunk)
           unpaid-req (rpc/make-rpc-req "pr4-enf-unpaid" :blob-put-chunk {:cid cid :bytes chunk})
-          unpaid-env (fressian/encode-wire (core-mesh/wrap-agent-event unpaid-req (:pubkey-hex agent) (:privkey-bytes agent)))
+          unpaid-env (fressian/encode-wire (env2-h/wrap-v2 unpaid-req (:pubkey-hex agent) (:privkey-bytes agent)))
           paid-dac (spend-dac/issue-spend-dac
                     (:pubkey-hex agent)
                     (:privkey-bytes agent)
                     {:dac-id "dac-pr4-enf-1"
-                     :holder (:pubkey-hex agent)
+                     :holder (:principal-id (env2-h/signer-for-key (:privkey-bytes agent)))
                      :cap 100
                      :issued-epoch 10
                      :expiry-epoch 500
                      :allowed-ops spend-dac/default-faucet-allowed-ops})
           paid-req (assoc (rpc/make-rpc-req "pr4-enf-paid" :blob-put-chunk {:cid cid :bytes chunk})
                           :voucher (assoc paid-dac :seq 1 :nonce "pr4-enf-paid"))
-          paid-env (fressian/encode-wire (core-mesh/wrap-agent-event paid-req (:pubkey-hex agent) (:privkey-bytes agent)))
+          paid-env (fressian/encode-wire (env2-h/wrap-v2 paid-req (:pubkey-hex agent) (:privkey-bytes agent)))
           st-req (rpc/make-rpc-req "pr4-st-enf" :statusz {})
-          st-env (fressian/encode-wire (core-mesh/wrap-agent-event st-req (:pubkey-hex agent) (:privkey-bytes agent)))
+          st-env (fressian/encode-wire (env2-h/wrap-v2 st-req (:pubkey-hex agent) (:privkey-bytes agent)))
           cfg {:storage-metering-atom meter-atom
                :voucher-ledger-atom voucher-atom
                :trusted-dac-anchors #{(:pubkey-hex agent)}
@@ -273,17 +273,16 @@
 (deftest pr4-cli-flag-inventory-and-node-jvm-wiring-audit-test
   (testing "full_node_main.cljs and main.clj wire storage RPC enforcement flags, telemetry export, and HTTP enforcement gate"
     (let [node-src (slurp "src/bitecho/full_node_main.cljs")
+          shared-src (slurp "src/bitecho/shell/server_shared.cljc")
           jvm-main-src (slurp "src/bitecho/main.clj")
           bip-doc (slurp "docs/bips/bip-unified-storage-rpc-phase2.md")]
       (is (str/includes? node-src "parse-storage-rpc-cli-flags"))
       (is (str/includes? node-src "resolve-storage-metering-policy"))
       (is (str/includes? node-src "storage-metering-status-summary"))
       (is (str/includes? node-src ":storage-rpc-metering"))
-      (is (str/includes? node-src "evaluate-http-artifact-enforcement"))
-      (is (str/includes? node-src ":public-web-pointer-target?"))
-      (is (str/includes? node-src ":authenticated-keybox-target?"))
-      (is (str/includes? (slurp "src/bitecho/shell/http.clj") ":public-web-pointer-target?"))
-      (is (str/includes? (slurp "src/bitecho/shell/http.clj") ":authenticated-keybox-target?"))
+      (is (str/includes? shared-src "evaluate-http-artifact-enforcement"))
+      (is (str/includes? shared-src ":public-web-pointer-target?"))
+      (is (str/includes? shared-src ":authenticated-keybox-target?"))
       (is (str/includes? node-src ":peer-auth-verified?"))
       (is (str/includes? jvm-main-src "parse-storage-rpc-cli-flags"))
       (is (str/includes? jvm-main-src "--storage-rpc-enforce"))

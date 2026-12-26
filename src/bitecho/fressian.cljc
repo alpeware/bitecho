@@ -254,10 +254,13 @@
   (fcore/normalize-decoded-wire x))
 
 (defn encode-wire-uncompressed
-  "Encodes val into uncompressed Fressian wire bytes."
+  "Encodes val into uncompressed Fressian wire bytes.
+   Envelope v2 (`:v 2`) frames always encode canonically (zero Fressian backrefs) on both JVM and CLJS."
   [val]
   (let [norm (normalize-for-wire val)]
-    #?(:clj  (fcore/write norm)
+    #?(:clj  (if (and (map? norm) (= 2 (:v norm)))
+               (fcore/encode-canonical norm)
+               (fcore/write norm))
        :cljs (fcore/encode-canonical norm))))
 
 (def wire-compression-threshold-bytes

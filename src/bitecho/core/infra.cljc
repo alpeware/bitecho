@@ -3383,17 +3383,17 @@
      :block-epoch eff-ep}))
 
 (defn resolve-full-node-effective-env2-policy
-  "Pure Wave 17A helper uniting full-node static CLI/boot config (`rt-or-cli`), live consensus state
-   `(:config state)` (`:domains :envelope-v2` / flattened config-pointer overrides), and explicit
-   CLI precedence via `flags/resolve-effective-envelope-v2-policy`.
-   Fails closed (`:ok? false`, all holds OFF) on any invalid config-pointer override."
+  "Pure Gate G-A (Wave 49b) helper uniting full-node static CLI/boot config (`rt-or-cli`), live
+   consensus state `(:config state)` (`:domains :envelope-v2` / flattened config-pointer overrides),
+   and explicit CLI precedence via `flags/resolve-effective-envelope-v2-policy`.
+   Defaults unconditionally to `:v 2` (`read/emit/pin-enforce = true`) at `t=0` and fails closed
+   to the `:v 2`-only baseline on any invalid config-pointer override (never downgrading to `:v 1`)."
   [rt-or-cli live-state boot-cfg]
   (let [rt (if (map? rt-or-cli) rt-or-cli {})
         cfg (if (map? boot-cfg) boot-cfg {})
         live-cfg (if (map? (:config live-state)) (:config live-state) {})
         env2-keys [:envelope-v2-read? :envelope-v2-emit?
-                   :envelope-v2-pin-enforce? :envelope-v2-pin-persist?
-                   :envelope-v2-unpin-epoch]
+                   :envelope-v2-pin-enforce? :envelope-v2-pin-persist?]
         cli-flags (reduce (fn [m k]
                             (cond
                               (contains? rt k) (assoc m k (get rt k))
@@ -3417,6 +3417,6 @@
       resolved
       (assoc resolved
              :envelope-v2-read? true
-             :envelope-v2-emit? false
-             :envelope-v2-pin-enforce? false
-             :envelope-v2-pin-persist? false))))
+             :envelope-v2-emit? true
+             :envelope-v2-pin-enforce? true
+             :pin-status :enforcing))))

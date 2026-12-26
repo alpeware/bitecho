@@ -76,7 +76,6 @@ INFRA_FLAGS=(
   --require-pqc
   --require-pqc-validator-qc
   --envelope-v2-emit=true
-  --envelope-v2-pin-persist=true
   --envelope-v2-pin-enforce=true
   --pre-auth-cookie-enforce=true
 )

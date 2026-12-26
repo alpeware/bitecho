@@ -14,6 +14,7 @@
             [bitecho.hub.persistence :as hub-pers]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -89,7 +90,9 @@
                      ln-st0
                      {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
                      dave-sk)
-          gossip-env (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+          gossip-env (env2-h/upgrade-env
+                      (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+                      dave-sk)
           wire-bytes (fressian/encode-wire gossip-env)
           st0 (relay/init-relay-state {:min-signaling-burn 100})
           r1 (relay/reduce-relay st0 {:type :relay-submit :envelope wire-bytes :now-ms 1000})
@@ -116,7 +119,9 @@
                      {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
                      dave-sk)
           _ (is (true? (get-in offer-res [:response "ok"])) (pr-str (:response offer-res)))
-          gossip-env (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+          gossip-env (env2-h/upgrade-env
+                      (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+                      dave-sk)
           _ (is (some? gossip-env) "offer must emit :receive-gossip envelope")
           ;; 2. Infra-node relay accepts gossip-env and emits :forward-to-validators
           relay-st0 (relay/init-relay-state {:min-signaling-burn 100})
@@ -135,7 +140,7 @@
                    (:urls plan)))
           ;; 4. Upstream validator receives forwarded wire-bytes, stages consensus :burn receipt, debits spendable balance
           decoded-env (fressian/decode-wire (:wire-bytes plan))
-          gossip-msg (get-in decoded-env [:event :message])
+          gossip-msg (or (get-in decoded-env [:body :body]) (get-in decoded-env [:event :message]))
           val-st0 (-> (sm/init-state []
                                      val-pk
                                      (merge config/default-config

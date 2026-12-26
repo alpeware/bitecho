@@ -16,8 +16,8 @@
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?(:clj [bitecho.core.mesh :as core-mesh])
-            #?(:clj [bitecho.shell.http :as http])))
+            #?(:clj [bitecho.shell.http :as http])
+            #?(:clj [bitecho.test-env2-helpers :as env2-h])))
 
 ;; =============================================================================
 ;; 1. Axiom M1 / Lumen L1: Private-Service Local Quote Gate
@@ -386,7 +386,7 @@
                      (assoc rpc-ctx :verified-sender caller-pk :now-ms 1000))
              ;; 2) H2 + M3: Expired epoch 0..1 quote fails closed with :rpc-quote-expired and HTTP 402
              exp-req (mk-req "live-exp" 2 q-exp)
-             exp-env (core-mesh/wrap-agent-event exp-req caller-pk (:private caller-kp))
+             exp-env (env2-h/wrap-v2 exp-req caller-pk (:private caller-kp))
              exp-http (transport-rpc/try-dispatch-relay-rpc-envelope exp-env rpc-ctx)
              ;; 3) H1: Expired reserve at completion (:complete-now-ms past 30s TTL) fails closed (no unbilled data!)
              late-res (transport-rpc/dispatch-rpc-request

@@ -66,12 +66,12 @@
                       agent (make-kp (str "rev-agt-" iss "-" (name admission)))
                       cur-ep (+ iss 5)
                       dac (hub-econ/create-dac (:priv anchor)
-                                         {:anchor-pubkey (:pub anchor)
-                                          :agent-pubkey (:pub agent)
-                                          :issued-epoch iss
-                                          :expires-epoch (+ iss 20)
-                                          :max-spend-per-epoch 10
-                                          :scopes ["read" "publish"]})
+                                               {:anchor-pubkey (:pub anchor)
+                                                :agent-pubkey (:pub agent)
+                                                :issued-epoch iss
+                                                :expires-epoch (+ iss 20)
+                                                :max-spend-per-epoch 10
+                                                :scopes ["read" "publish"]})
                       policy {:subnet/id "sub/rev-test"
                               :subnet/gate {:gate/mode :permissioned
                                             :gate/admission admission
@@ -107,7 +107,7 @@
   (prop/for-all [bad-seq (gen/choose 1 50)]
                 (let [pub-kp (make-kp (str "vp-pub-" bad-seq))
                       st0 (hub-pers/init-light-state {:pubkey (:pub pub-kp) :privkey-bytes (:priv pub-kp)}
-                                               {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+                                                     {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                       blob (data/make-blob (fressian/utf8->bytes "hello") "text/plain")
                       good-ptr (data/sign-pointer (:priv pub-kp)
                                                   {:pointer/subnet "bitecho.org/dev"
@@ -127,10 +127,10 @@
                                 (assoc-in [:artifact-pointers ["bitecho.org/dev" "docs/vp.txt"]] bad-ptr)
                                 (assoc-in [:artifact-blobs (:blob/cid blob)] blob))
                       g-res (hub-dispatch/handle-command ln-st
-                                               {"cmd" "artifact-get"
-                                                "subnet_id" "bitecho.org/dev"
-                                                "path" "docs/vp.txt"}
-                                               (:priv pub-kp))]
+                                                         {"cmd" "artifact-get"
+                                                          "subnet_id" "bitecho.org/dev"
+                                                          "path" "docs/vp.txt"}
+                                                         (:priv pub-kp))]
                   (and (false? (:ok? d-res))
                        (= :invalid-pointer-signature (:error d-res))
                        (= 1 (get-in d-res [:state :diagnostics :rejected-pointers] 0))
@@ -177,7 +177,7 @@
   (prop/for-all [total-n (gen/choose 0 60)]
                 (let [kp (make-kp (str "cap-list-" total-n))
                       st0 (hub-pers/init-light-state {:pubkey (:pub kp) :privkey-bytes (:priv kp)}
-                                               {:subnet-id "global" :economy-enabled? false})
+                                                     {:subnet-id "global" :economy-enabled? false})
                       entries (mapv (fn [i] {:id i}) (range total-n))
                       res (hub-storage/plan-capability-list-readthrough-entries st0 "global" entries)
                       overflow? (> total-n hub-storage/max-capability-list-readthrough-entries)]
@@ -190,9 +190,11 @@
                        (= (if overflow? 1 0) (count (:effects res)))))))
 
 (deftest capability-list-truncation-node-main-wiring-test
-  (testing "node_main.cljs routes :capability-list read-through through plan-capability-list-readthrough-entries"
-    (let [node-src (slurp "src/bitecho/node_main.cljs")]
-      (is (str/includes? node-src "plan-capability-list-readthrough-entries")))))
+  (testing "node_main.cljs (via light_node_shared) routes :capability-list read-through through plan-capability-list-readthrough-entries"
+    (let [node-src (slurp "src/bitecho/node_main.cljs")
+          shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")]
+      (is (or (str/includes? node-src "plan-capability-list-readthrough-entries")
+              (str/includes? shared-src "plan-capability-list-readthrough-entries"))))))
 
 ;; =============================================================================
 ;; 6. PRISM-DEV-DOC-BLOG-SIGNERS-ACL (RED-FIRST)

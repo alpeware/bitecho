@@ -8,12 +8,12 @@
    - Shadow/Enforce idempotent storage metering (`:storage-metering-atom`)
    - `:wire` verified sender binding in `full_node_main.cljs`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as jvm-http]
             [bitecho.shell.infra :as shell-infra]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -65,7 +65,7 @@
                                  :bytes chunk-192k
                                  :sender "spoofed-payload-sender"
                                  :media-type "application/octet-stream"})
-          env (core-mesh/wrap-agent-event req (:pubkey-hex agent) (:privkey-bytes agent))
+          env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
           wire-bytes (fressian/encode-wire env)
           cfg {:storage-metering-atom meter-atom
                :storage-metering-policy {:metering-mode :shadow
@@ -85,7 +85,7 @@
           (is (true? (get-in out1 [:rpc-res :data :stored?])))
           (is (= rpc/max-blob-chunk-bytes (get-in out1 [:rpc-res :data :bytes_received])))
           ;; Verified outer sender used, NEVER spoofed payload :sender
-          (is (= (:pubkey-hex agent) (:sender (first @submitted))))
+          (is (= (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) (:sender (first @submitted))))
           ;; Shadow metering logged once, retry was idempotent hit
           (is (true? (get-in out2 [:rpc-res :ok?])))
           (is (= 1 (get-in @meter-atom [:diagnostics :shadow-logged])))
@@ -101,7 +101,7 @@
           chunk (make-bytes 4096 0x11)
           cid (crypto/sha256-hex chunk)
           req (rpc/make-rpc-req "enf-1" :blob-put-chunk {:cid cid :bytes chunk})
-          env (core-mesh/wrap-agent-event req (:pubkey-hex agent) (:privkey-bytes agent))
+          env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
           wire-bytes (fressian/encode-wire env)
           cfg {:storage-metering-atom meter-atom
                :storage-metering-policy {:metering-mode :enforce
@@ -128,7 +128,8 @@
                                       [{:pattern "config/devnet/*"
                                         :principal {:type :quorum
                                                     :threshold 2
-                                                    :signers #{(:pubkey-hex nexus)}}}]}
+                                                    :signers #{(:pubkey-hex nexus)
+                                                               (:principal-id (env2-h/signer-for-key (:privkey-bytes nexus)))}}}]}
                              :data {:blobs {:entries {}} :pointers {}}})
           ms-ptr {:pointer/subnet "bitecho.org/infra"
                   :pointer/path "config/devnet/active.edn"
@@ -140,8 +141,8 @@
                                                (:pubkey-hex attacker) "forged-sig"}}}
           req-nexus (rpc/make-rpc-req "ptr-ok" :pointer-put {:pointer ms-ptr :sender "spoof"})
           req-att (rpc/make-rpc-req "ptr-bad" :pointer-put {:pointer ms-ptr :sender (:pubkey-hex nexus)})
-          env-nexus (fressian/encode-wire (core-mesh/wrap-agent-event req-nexus (:pubkey-hex nexus) (:privkey-bytes nexus)))
-          env-att (fressian/encode-wire (core-mesh/wrap-agent-event req-att (:pubkey-hex attacker) (:privkey-bytes attacker)))
+          env-nexus (fressian/encode-wire (env2-h/wrap-v2 req-nexus (:pubkey-hex nexus) (:privkey-bytes nexus)))
+          env-att (fressian/encode-wire (env2-h/wrap-v2 req-att (:pubkey-hex attacker) (:privkey-bytes attacker)))
           cfg {:storage-metering-atom meter-atom
                :storage-metering-policy {:metering-mode :shadow :pointer-write-ech 1}}]
       (with-redefs [shell-infra/submit-event! (fn [_rt ev] (swap! submitted conj ev) {:ok? true})]
@@ -154,7 +155,7 @@
           ;; Authorized ACL quorum member succeeds with verified outer sender
           (is (true? (get-in out-nexus [:rpc-res :ok?])))
           (is (= 1 (count @submitted)))
-          (is (= (:pubkey-hex nexus) (:sender (first @submitted)))))))))
+          (is (= (:principal-id (env2-h/signer-for-key (:privkey-bytes nexus))) (:sender (first @submitted)))))))))
 
 (deftest nodejs-full-node-rpc-phase2-wiring-audit-test
   (testing "full_node_main.cljs delegates to server_ctx.cljc which wires :blob-put-chunk, pointer-sender-authorized?, reduce-storage-rpc-metering, and :wire :verified-sender"

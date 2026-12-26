@@ -15,8 +15,8 @@
             [bitecho.core.infra :as infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -120,8 +120,9 @@
                                 {:cid cid
                                  :bytes chunk-192k
                                  :media-type "application/octet-stream"})
-          env (core-mesh/wrap-agent-event req (:pubkey-hex agent) (:privkey-bytes agent))
-          encoded (fressian/encode-wire env)
+          signer (env2-h/signer-for-key (:privkey-bytes agent))
+          env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent) nil {:mldsa65-signer signer})
+          encoded (core-mesh/encode-agent-envelope-wire env)
           sctp-limit 262144
           seen-auth (atom nil)
           out (rpc/try-dispatch-relay-rpc-envelope
@@ -140,7 +141,7 @@
       (is (true? (get-in out [:rpc-res :ok?])))
       (is (= cid (get-in out [:rpc-res :data :cid])))
       (is (= rpc/max-blob-chunk-bytes (get-in out [:rpc-res :data :bytes-received])))
-      (is (= (:pubkey-hex agent) (:sender @seen-auth)))
+      (is (= (:principal-id signer) (:sender @seen-auth)))
       (is (= :http (:transport @seen-auth))))))
 
 ;; =============================================================================

@@ -688,7 +688,7 @@
    - Canonical `dac_id == sha256(\"bitecho-dac-v1|...\")` (`\"invalid-dac-id\"` + `:expected_dac_id`),
    - Ed25519 signature over canonical string (`\"invalid-dac-signature\"`).
    Always returns a canonical `{:ok? <bool> :valid? <bool> :error <str-or-nil> ...}` map."
-  [dac {:keys [expected-agent-pubkey trust-anchors current-epoch revoked-dac-ids required-scope disallow-never-expires?]}]
+  [dac {:keys [expected-agent-pubkey trust-anchors current-epoch revoked-dac-ids required-scope disallow-never-expires? rotation-registry]}]
   (try
     (if-not (map? dac)
       {:ok? false :valid? false :error "malformed-dac"}
@@ -701,7 +701,10 @@
             raw-max (if (contains? dac :max-spend-per-epoch)
                       (:max-spend-per-epoch dac)
                       (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
-            raw-scopes (or (:scopes dac) (get dac "scopes"))]
+            raw-scopes (or (:scopes dac) (get dac "scopes"))
+            valid-agent-id? (fn [s]
+                              (boolean (or (valid-dac-pubkey-hex? s)
+                                           (principal/canonical-principal-id s {:allow-v0? false}))))]
         (cond
           (or (not (string? raw-anchor)) (str/blank? raw-anchor)
               (not (string? raw-agent)) (str/blank? raw-agent)
@@ -721,14 +724,18 @@
           {:ok? false :valid? false :error "malformed-dac"}
 
           (or (not (valid-dac-pubkey-hex? raw-anchor))
-              (not (valid-dac-pubkey-hex? raw-agent))
-              (= (normalize-spki-hex raw-anchor) (normalize-spki-hex raw-agent)))
+              (not (valid-agent-id? raw-agent))
+              (and (valid-dac-pubkey-hex? raw-agent)
+                   (= (normalize-spki-hex raw-anchor) (normalize-spki-hex raw-agent))))
           {:ok? false :valid? false :error "invalid-dac-keys"}
 
           (and expected-agent-pubkey
-               (or (not (valid-dac-pubkey-hex? expected-agent-pubkey))
-                   (not= (normalize-spki-hex expected-agent-pubkey)
-                         (normalize-spki-hex raw-agent))))
+               (or (not (valid-agent-id? expected-agent-pubkey))
+                   (not (or (and (valid-dac-pubkey-hex? expected-agent-pubkey)
+                                 (valid-dac-pubkey-hex? raw-agent)
+                                 (= (normalize-spki-hex expected-agent-pubkey)
+                                    (normalize-spki-hex raw-agent)))
+                            (principal/principal-equal? expected-agent-pubkey raw-agent rotation-registry)))))
           {:ok? false :valid? false :error "dac-agent-mismatch"}
 
           (and (some? trust-anchors)

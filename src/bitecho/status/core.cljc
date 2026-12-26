@@ -93,9 +93,7 @@
                    (some? (safe-map-get state :envelope-v2-emit?))
                    (assoc :envelope-v2-emit? (boolean (safe-map-get state :envelope-v2-emit?)))
                    (some? (safe-map-get state :envelope-v2-pin-enforce?))
-                   (assoc :envelope-v2-pin-enforce? (boolean (safe-map-get state :envelope-v2-pin-enforce?)))
-                   (some? (safe-map-get state :envelope-v2-pin-persist?))
-                   (assoc :envelope-v2-pin-persist? (boolean (safe-map-get state :envelope-v2-pin-persist?))))
+                   (assoc :envelope-v2-pin-enforce? (boolean (safe-map-get state :envelope-v2-pin-enforce?))))
         eff-env2 (flags/resolve-effective-envelope-v2-policy
                   cli-env2
                   (cond-> {:explicit-cli-keys explicit-keys}
@@ -103,9 +101,12 @@
         eff-read? (if (some? (:envelope-v2-read? eff-env2))
                     (boolean (:envelope-v2-read? eff-env2))
                     true)
-        eff-emit? (boolean (:envelope-v2-emit? eff-env2))
-        eff-pin-enf? (boolean (:envelope-v2-pin-enforce? eff-env2))
-        eff-pin-per? (boolean (:envelope-v2-pin-persist? eff-env2))
+        eff-emit? (if (some? (:envelope-v2-emit? eff-env2))
+                    (boolean (:envelope-v2-emit? eff-env2))
+                    true)
+        eff-pin-enf? (if (some? (:envelope-v2-pin-enforce? eff-env2))
+                       (boolean (:envelope-v2-pin-enforce? eff-env2))
+                       true)
         base-echo (if (map? provided)
                     (let [b (if (contains? provided :keystore-security-tier)
                               provided
@@ -114,8 +115,7 @@
                         (assoc b
                                :envelope-v2-read? eff-read?
                                :envelope-v2-emit? eff-emit?
-                               :envelope-v2-pin-enforce? eff-pin-enf?
-                               :envelope-v2-pin-persist? eff-pin-per?)
+                               :envelope-v2-pin-enforce? eff-pin-enf?)
                         b))
                     (flags/build-security-flags-echo
                      {:subnet-id (or (safe-map-get state :subnet-id) "global")
@@ -135,7 +135,6 @@
                       :envelope-v2-read? eff-read?
                       :envelope-v2-emit? eff-emit?
                       :envelope-v2-pin-enforce? eff-pin-enf?
-                      :envelope-v2-pin-persist? eff-pin-per?
                       :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
                                             (safe-map-get state :cell-shadow-mode)
                                             (safe-map-get (safe-map-get state :cell-shadow) :mode)

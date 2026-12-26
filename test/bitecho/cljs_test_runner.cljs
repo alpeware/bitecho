@@ -152,6 +152,7 @@
             [bitecho.fast-test-plan-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
+            [bitecho.gate-a-wave49b-v2-only-cutover-test]
             [bitecho.gate-b1b2-legacy-shims-deletion-test]
             [bitecho.gate-c1b-htlc-cell-shadow-mirror-test]
             [bitecho.gate-c1b-live-and-lgb1-test]
@@ -492,6 +493,7 @@
                'bitecho.wave48-browser-env2-cutover-test
                'bitecho.wave49-v1-wire-and-d5-deletion-test
                'bitecho.wave50-cell-shadow-read-only-test
+               'bitecho.gate-a-wave49b-v2-only-cutover-test
                'bitecho.gate-b1b2-legacy-shims-deletion-test
                'bitecho.gate-c1b-htlc-cell-shadow-mirror-test
                'bitecho.gate-c1b-live-and-lgb1-test

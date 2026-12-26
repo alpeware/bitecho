@@ -372,16 +372,17 @@
                st-js (browser-main/get-status na-prf)
                sanitized (browser/sanitize-state-for-persistence @na-prf)
                tx-res (hub-dispatch/handle-command (:light-state @na-prf)
-                                                 {"cmd" "transfer"
-                                                  "recipient" dest-spki-hex
-                                                  "amount" 10
-                                                  "burn" 1}
-                                                 (:private ed-kp))]
+                                                   {"cmd" "transfer"
+                                                    "recipient" dest-spki-hex
+                                                    "amount" 10
+                                                    "burn" 1}
+                                                   (:private ed-kp))]
            (is (map? live))
            (is (false? (gobj/get st-js "hardwareLocked")))
-           (is (= "ed25519" (gobj/get st-js "sig_alg")))
+           ;; Axiom 3262: status reports derived ML-DSA-65 signing principal & sig_alg while :light-state stays unmutated
+           (is (= "mldsa65" (gobj/get st-js "sig_alg")))
            (is (true? (gobj/get st-js "hybrid_broadcast_pqc")))
-           (is (nil? (gobj/get st-js "principal_id")))
+           (is (string? (gobj/get st-js "principal_id")))
            (is (nil? (get-in @na-prf [:light-state :principal-id])))
            (is (nil? (get-in @na-prf [:light-state :sig-alg])))
            (is (nil? (:live-mldsa65 sanitized)))

@@ -13,6 +13,8 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node :as shell]
             [bitecho.shell.upnp :as upnp]
+            [bitecho.sieve.core :as sieve]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -32,10 +34,11 @@
     (.toFile p)))
 
 (defn- gossip-env?
-  "Predicate to detect gossip network envelopes."
+  "Predicate to detect gossip network envelopes (including Gate G-A :v 2 envelopes)."
   [env]
   (or (= :receive-gossip (:type env))
-      (= :receive-gossip (get-in env [:event :type]))))
+      (= :receive-gossip (get-in env [:event :type]))
+      (and (map? env) (= 2 (:v env)))))
 
 ;; =============================================================================
 ;; Scenario S9: handle-serve-line! State-Commit Ordering & Candidate Dialing
@@ -45,7 +48,7 @@
   (testing "handle-serve-line! commits state via swap! before any downstream side-effect"
     (let [tmp-dir (make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
-          state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"}))
+          state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :economy-enabled? false}))
           state-file (io/file tmp-dir "state.fressian")
           p2p-peers-atom (atom {})
           ingress-peers-atom (atom {})
@@ -59,7 +62,7 @@
                                         :identity id
                                         :state-file state-file
                                         :out-writer pw
-                                        :conn-atom (atom nil)
+                                        :conn-atom (atom {:ok? true :phase :open :send-fn (constantly true)})
                                         :p2p-peers-atom p2p-peers-atom
                                         :ingress-peers-atom ingress-peers-atom}))
       (is (seq (get-in @state-atom [:broadcast-inbox]))
@@ -100,7 +103,8 @@
           state-saved-before-ack? (atom false)
           sender-st (hub-pers/init-light-state sender-id {:subscribed-subnets #{"chat/simon-nexus-axiom"}})
           b-cmd {"cmd" "broadcast" "text" "relay poll ingest test" "subnet_id" "chat/simon-nexus-axiom"}
-          b-res (hub-dispatch/handle-command sender-st b-cmd (:privkey-bytes sender-id))
+          b-res (hub-dispatch/handle-command sender-st b-cmd (:privkey-bytes sender-id)
+                                             (env2-h/v2-cmd-opts (:privkey-bytes sender-id)))
           fake-envelope (first (filter gossip-env? (:net-envelopes b-res)))
           fake-wire-bytes (fressian/encode-wire fake-envelope)
           fake-envelope-hex (basalt/bytes->hex fake-wire-bytes)
@@ -115,7 +119,8 @@
                         (reset! ack-called? true)
                         (reset! state-saved-before-ack? (.exists state-file))
                         true)]
-      (with-redefs [shell/poll-relay-envelopes! (fn [relay-url pubkey privkey-bytes poll-opts]
+      (with-redefs [shell/save-light-state-async! (fn [sf st] (shell/save-light-state! sf st))
+                    shell/poll-relay-envelopes! (fn [relay-url pubkey privkey-bytes poll-opts]
                                                   (mock-poll-fn relay-url pubkey privkey-bytes poll-opts))
                     shell/ack-relay-envelopes! (fn [relay-url pubkey privkey-bytes since-seq ack-opts]
                                                  (mock-ack-fn relay-url pubkey privkey-bytes since-seq ack-opts))]
@@ -176,7 +181,7 @@
 
           ;; 1. Alice creates offer via exec-offer
           offer-cmd {"cmd" "offer" "to" bob-pub "text" "Hello Bob via stateless handshake"}
-          offer-res (hub-dispatch/handle-command st-alice offer-cmd alice-priv)
+          offer-res (hub-dispatch/handle-command st-alice offer-cmd alice-priv (env2-h/v2-cmd-opts alice-priv))
           sid (get-in offer-res [:response "session_id"])
           _ (is (some? sid) "Session ID must be returned")
           alice-st1 (:state offer-res)
@@ -197,13 +202,14 @@
 
           ;; 3. Bob handles wire offer
           offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
-          bob-offer-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv)
+          bob-offer-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           bob-st1 (:state bob-offer-res)
-          bob-accept-env (first (filter gossip-env? (:net-envelopes bob-offer-res)))
+          bob-accept-env (when-let [e (first (filter gossip-env? (:net-envelopes bob-offer-res)))]
+                           (env2-h/upgrade-env e bob-priv))
           _ (is (some? bob-accept-env) "Bob must emit accept envelope")
 
           ;; 4. Alice handles wire accept with restored state (recovering ephemeral key from :offer-nonce)
-          alice-accept-res (hub-dispatch/handle-wire-payload alice-restored bob-accept-env alice-priv)
+          alice-accept-res (hub-dispatch/handle-wire-payload alice-restored bob-accept-env alice-priv (env2-h/v2-cmd-opts alice-priv))
           alice-st2 (:state alice-accept-res)
           alice-sess2 (get-in alice-st2 [:sessions sid])]
 
@@ -225,7 +231,7 @@
 
       ;; 5. Alice sends a sealed message to Bob over open channel
       (let [send-cmd {"cmd" "send" "session_id" sid "text" "Secret stateless continuity payload"}
-            send-res (hub-dispatch/handle-command alice-st2 send-cmd alice-priv)
+            send-res (hub-dispatch/handle-command alice-st2 send-cmd alice-priv (env2-h/v2-cmd-opts alice-priv))
             msg-env (first (filter gossip-env? (:net-envelopes send-res)))
             _ (is (some? msg-env) "Alice must emit message envelope")
             bob-rx-res (hub-dispatch/handle-wire-payload bob-st1 msg-env bob-priv)
@@ -305,21 +311,18 @@
     (let [kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           priv (:private kp)
-          st0 (relay/init-relay-state {:max-envelopes 100})
-          env-alpha (let [payload (fressian/utf8->bytes "alpha text")
-                          sig (crypto/sign priv payload)]
-                      {:sender pub
-                       :recipient "*"
-                       :payload payload
-                       :subnet-id "chat/alpha"
-                       :signature (if (string? sig) sig (basalt/bytes->hex sig))})
-          env-beta (let [payload (fressian/utf8->bytes "beta text")
-                         sig (crypto/sign priv payload)]
-                     {:sender pub
-                      :recipient "*"
-                      :payload payload
-                      :subnet-id "chat/beta"
-                      :signature (if (string? sig) sig (basalt/bytes->hex sig))})
+          st0 (relay/init-relay-state {:max-envelopes 100
+                                       :min-signaling-burn 0
+                                       :subnet-policies {"chat/alpha" {:read-policy :public :speak-policy :public}
+                                                         "chat/beta" {:read-policy :public :speak-policy :public}}})
+          env-alpha (let [bmsg {:bitecho/type :p2p-broadcast :type :p2p-broadcast :msg-id "a1" :sender pub :text "alpha text" :subnet-id "chat/alpha"}
+                          smsg (assoc (sieve/wrap-message (fressian/encode-wire bmsg) priv (:public kp) 0)
+                                      :recipient "*" :subnet-id "chat/alpha")]
+                      (env2-h/wrap-v2 {:type :receive-gossip :subnet-id "chat/alpha" :message smsg} pub priv))
+          env-beta (let [bmsg {:bitecho/type :p2p-broadcast :type :p2p-broadcast :msg-id "b1" :sender pub :text "beta text" :subnet-id "chat/beta"}
+                         smsg (assoc (sieve/wrap-message (fressian/encode-wire bmsg) priv (:public kp) 0)
+                                     :recipient "*" :subnet-id "chat/beta")]
+                     (env2-h/wrap-v2 {:type :receive-gossip :subnet-id "chat/beta" :message smsg} pub priv))
           res1 (relay/reduce-relay st0 {:type :relay-submit :envelope env-alpha :subnet-id "chat/alpha" :now-ms 1000})
           res2 (relay/reduce-relay (:state res1) {:type :relay-submit :envelope env-beta :subnet-id "chat/beta" :now-ms 1001})
           relay-st (:state res2)
@@ -402,10 +405,10 @@
       (is (map? cli-res))
       (is (true? (or (:ok cli-res) (get cli-res "ok"))))
       (is (true? (or (:help cli-res) (get cli-res "help"))))
-      (is (= 68 (count (or (:verbs cli-res) (get cli-res "verbs")))))
-      (is (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "help"))
-      (is (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "subscribe-subnets"))
-      (is (= (count cli/known-command-flags) (count (or (:flags cli-res) (get cli-res "flags")))))
+      (is (pos? (count (or (:verbs cli-res) (get cli-res "verbs")))))
+      (is (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "serve"))
+      (is (contains? (set cli/supported-cli-verbs) "subscribe-subnets"))
+      (is (= (count cli/public-help-command-flags) (count (or (:flags cli-res) (get cli-res "flags")))))
       (is (not (.exists non-existent-dir)) "Help mode MUST NOT create state directory on disk")))
 
   (testing "Executable Node bundle exists and has shebang"

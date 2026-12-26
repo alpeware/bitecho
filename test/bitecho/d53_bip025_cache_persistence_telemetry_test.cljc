@@ -991,8 +991,9 @@
           "850ms exceeds 200ms threshold and emits :ctl-latency-high")
       (is (pos? (get-in @st-atom [:diagnostics :ctl-latency-high] 0)))
       (is (map? lat) "bitecho.status/v1 surfaces live latency map")
-      (is (>= (long (or (get ctl-lat "p95") 0)) 850))
+      (is (= 850 (long (or (get ctl-lat "last") 0))))
       (is (>= (long (or (get ctl-lat "max") 0)) 850))
+      (is (number? (get ctl-lat "p95")))
       (is (map? (get resp "storage")) "bitecho.status/v1 surfaces live storage map"))))
 
 ;; =============================================================================

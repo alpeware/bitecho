@@ -14,6 +14,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as state-machine]
+            #?(:cljs [bitecho.test-env2-helpers :as env2-h])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.java.shell :as sh])
             [clojure.string :as str]
@@ -1033,7 +1034,7 @@
                peer-off-cmd (hub-dispatch/handle-command peer-st0
                                                          {"cmd" "offer" "callee" my-pub "price" 10 "burn" 500}
                                                          peer-priv)
-               offer-env (last (:net-envelopes peer-off-cmd))
+               offer-env (env2-h/upgrade-env (last (:net-envelopes peer-off-cmd)) peer-priv)
                sid-open (get (:response peer-off-cmd) "session_id")]
            (swap! node assoc-in [:light-state :epoch] 2)
            (swap! node assoc-in [:light-state :epoch-initialized?] true)
@@ -1064,7 +1065,7 @@
                    peer-msg-cmd (hub-dispatch/handle-command peer-st1
                                                              {"cmd" "send" "session_id" sid-open "text" "welcome from nexus"}
                                                              peer-priv)
-                   msg-env (last (:net-envelopes peer-msg-cmd))]
+                   msg-env (env2-h/upgrade-env (last (:net-envelopes peer-msg-cmd)) peer-priv)]
                (browser-main/handle-inbound-wire-envelope! node msg-env)
                (let [last-chat (last (:chat-history @node))]
                  (is (= :incoming (:direction last-chat)))
@@ -1075,7 +1076,7 @@
                (let [peer-msg2-cmd (hub-dispatch/handle-command (:state peer-msg-cmd)
                                                                 {"cmd" "send" "session_id" sid-open "text" "deduped-msg"}
                                                                 peer-priv)
-                     msg2-env (last (:net-envelopes peer-msg2-cmd))
+                     msg2-env (env2-h/upgrade-env (last (:net-envelopes peer-msg2-cmd)) peer-priv)
                      count-before (count (:chat-history @node))]
                  (browser-main/handle-inbound-wire-envelope! node msg2-env)
                  (browser-main/handle-inbound-wire-envelope! node msg2-env)

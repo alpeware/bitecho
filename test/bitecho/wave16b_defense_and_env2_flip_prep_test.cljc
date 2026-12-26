@@ -131,10 +131,10 @@
                       expected-emit (cond
                                       (some? cli-emit) cli-emit
                                       (some? ptr-emit) ptr-emit
-                                      :else false)]
+                                      :else true)
+                      expected-enf (if (some? ptr-pin-enf) (boolean ptr-pin-enf) true)]
                   (cond
-                    ;; Wave 46: pin-enforce or pin-persist requires emit=true
-                    (and (or (true? ptr-pin-enf) (true? ptr-pin-per)) (not expected-emit))
+                    (and expected-enf (not expected-emit))
                     (and (false? (:ok? eff))
                          (= :envelope-v2-pin-requires-emit (:error eff)))
 
@@ -142,27 +142,26 @@
                     (and (true? (:ok? eff))
                          (= true (:envelope-v2-read? eff))
                          (= expected-emit (:envelope-v2-emit? eff))
-                         (= (boolean ptr-pin-enf) (:envelope-v2-pin-enforce? eff))
-                         (= (boolean ptr-pin-per) (:envelope-v2-pin-persist? eff)))))))
+                         (= expected-enf (:envelope-v2-pin-enforce? eff)))))))
 
 (deftest envelope-v2-policy-rejects-malformed-config-overrides-test
-  (testing "Malformed non-boolean config-pointer overrides fail closed and default holds remain OFF"
+  (testing "Gate G-A: Malformed non-boolean config-pointer overrides fail closed and default holds are unconditionally :v 2 ON"
     (let [default-res (flags/resolve-effective-envelope-v2-policy (flags/parse-envelope-v2-flags []) nil)
           bad-emit (flags/resolve-effective-envelope-v2-policy
                     (flags/parse-envelope-v2-flags [])
                     {:config-pointer-override {:envelope-v2-emit? "yes"}})
-          bad-unpin (flags/resolve-effective-envelope-v2-policy
-                     (flags/parse-envelope-v2-flags [])
-                     {:config-pointer-override {:envelope-v2-unpin-epoch -5}})]
+          bad-enf (flags/resolve-effective-envelope-v2-policy
+                   (flags/parse-envelope-v2-flags [])
+                   {:config-pointer-override {:envelope-v2-pin-enforce? "yes"}})]
       (is (true? (:ok? default-res)))
       (is (true? (:envelope-v2-read? default-res)))
-      (is (false? (:envelope-v2-emit? default-res)))
-      (is (false? (:envelope-v2-pin-enforce? default-res)))
-      (is (false? (:envelope-v2-pin-persist? default-res)))
+      (is (true? (:envelope-v2-emit? default-res)))
+      (is (true? (:envelope-v2-pin-enforce? default-res)))
+      (is (= :enforcing (:pin-status default-res)))
       (is (false? (:ok? bad-emit)))
       (is (= :invalid-envelope-v2-config-override (:error bad-emit)))
-      (is (false? (:ok? bad-unpin)))
-      (is (= :invalid-envelope-v2-config-override (:error bad-unpin))))))
+      (is (false? (:ok? bad-enf)))
+      (is (= :invalid-envelope-v2-config-override (:error bad-enf))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. JVM Parity Wiring Guard (Axiom 2972 / Prism 194 L2)

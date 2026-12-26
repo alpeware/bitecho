@@ -191,11 +191,12 @@
   (testing "storage-rpc-get-blob! and storage-rpc-put-artifact! auto-select signed Spend-DAC from state-atom with unique per-chunk :nonce so multi-chunk RPCs never hit :voucher-replay"
     (let [issuer (make-test-keypair)
           client (make-test-keypair)
+          derived-pid (:principal-id (ln-shared/identity->mldsa65-signer client))
           dac (spend-dac/issue-spend-dac
                (:pubkey-hex issuer)
                (:privkey-bytes issuer)
                {:dac-id "dac-auto-1"
-                :holder (:pubkey-hex client)
+                :holder derived-pid
                 :cap 1000
                 :spent 0
                 :issued-epoch 1
@@ -212,6 +213,8 @@
           rpc-ctx {:paid-reads-enabled? true
                    :current-epoch 100
                    :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                   :rotation-registry {:aliases {(:pubkey-hex client) derived-pid
+                                                 derived-pid (:pubkey-hex client)}}
                    :voucher-ledger-read-fn #(deref ledger-atom)
                    :voucher-charge-fn (fn [reduce-fn]
                                         (let [box (volatile! nil)]
@@ -457,11 +460,12 @@
       (is (false? (ln-shared/atom-instance? "not-an-atom"))))
     (let [issuer (make-test-keypair)
           client (make-test-keypair)
+          derived-pid (:principal-id (ln-shared/identity->mldsa65-signer client))
           dac (spend-dac/issue-spend-dac
                (:pubkey-hex issuer)
                (:privkey-bytes issuer)
                {:dac-id "dac-cursor-1"
-                :holder (:pubkey-hex client)
+                :holder derived-pid
                 :cap 1000
                 :spent 0
                 :issued-epoch 1
@@ -484,6 +488,8 @@
           rpc-ctx {:paid-reads-enabled? true
                    :current-epoch 100
                    :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                   :rotation-registry {:aliases {(:pubkey-hex client) derived-pid
+                                                 derived-pid (:pubkey-hex client)}}
                    :voucher-ledger-read-fn #(deref ledger-atom)
                    :voucher-charge-fn (fn [reduce-fn]
                                         (let [box (volatile! nil)]

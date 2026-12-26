@@ -874,11 +874,13 @@
          (is (str/includes? full-src "list-open-peer-conns")
              "F6: Full node :mesh-connected? must require open peer DataChannels")))
      (testing "node_main.cljs hardens http-get-bytes! with conditional agent: false (F8 proxy safety), Connection: close, aborted/complete checks, and req-id-only mesh dispatch"
-       (let [node-src (slurp "src/bitecho/node_main.cljs")]
+       (let [node-src (slurp "src/bitecho/node_main.cljs")
+             args-src (slurp "src/bitecho/light_node/args.cljc")]
          (is (str/includes? node-src "\"aborted\""))
          (is (str/includes? node-src ":schedule-http-retry"))
          (is (str/includes? node-src ":http-range-chunk-fetched"))
-         (is (str/includes? node-src "--auto-update-force-http"))
+         (is (or (str/includes? node-src "--auto-update-force-http")
+                 (str/includes? args-src "--auto-update-force-http")))
          (is (str/includes? node-src "(if tls-sock")
              "F8: http-get-bytes! must NOT set agent: false alongside createConnection when tls-sock is active")))
      (testing "JVM callers (shell/light_node.clj & main.clj) wire :mesh-connected-fn, :mesh-chunk-fetch-fn, and ByteArrayOutputStream partial-prefix preservation"

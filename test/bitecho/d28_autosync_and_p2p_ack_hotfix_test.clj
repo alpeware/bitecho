@@ -19,6 +19,7 @@
             [bitecho.shell.mesh :as mesh]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -99,6 +100,7 @@
                       cfg (assoc config/default-config
                                  :gossip-ttl-epochs 10
                                  :max-tracked-receipts max-tracked
+                                 :max-expired-gossip-ids max-tracked
                                  :genesis-ledger {sender-pk (account/map->AccountState {:balance 100000 :seq 0 :deps []})})
                       st-a0 (assoc (sm/init-state [] node-a-pk cfg) :epoch 0)
                       st-b0 (assoc (sm/init-state [] node-b-pk cfg) :epoch 0)
@@ -263,7 +265,9 @@
                            :ledger {agent-pk (account/map->AccountState {:balance 777000 :seq 3 :deps ["tx-a"]})}}
           sent-payloads (atom [])
           fake-agent-node {:state-atom (atom {})}
-          query-env (hub-sync/build-chain-state-query-envelope agent-pk (kp->sk agent-kp) {"nonce" "nonce-fast-1"})
+          query-env (hub-sync/build-chain-state-query-envelope
+                     agent-pk (kp->sk agent-kp)
+                     (assoc (env2-h/v2-cmd-opts (kp->sk agent-kp)) :nonce "nonce-fast-1"))
           signed-wire (fressian/encode-wire query-env)]
       (with-redefs [api/set-callbacks! (fn [_node cbs] cbs)
                     api/send! (fn [_node payload _cid]

@@ -10,6 +10,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as light-node]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]
@@ -106,7 +107,8 @@
           ;; 1. Alice creates offer
           (let [off-res (hub-dispatch/handle-command init-a
                                                      {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
-                                                     (:privkey-bytes alice-id))
+                                                     (:privkey-bytes alice-id)
+                                                     (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
                 sid (get-in off-res [:response "session_id"])
                 off-envs (:net-envelopes off-res)]
             (is (seq off-envs))
@@ -136,7 +138,8 @@
                 ;; 4. Bob accepts session
                 (let [acc-res (hub-dispatch/handle-command b-off-res
                                                            {"cmd" "accept" "session_id" sid}
-                                                           (:privkey-bytes bob-id))
+                                                           (:privkey-bytes bob-id)
+                                                           (env2-h/v2-cmd-opts (:privkey-bytes bob-id)))
                       acc-envs (:net-envelopes acc-res)]
                   (is (seq acc-envs))
 
@@ -192,7 +195,8 @@
                         ;; Alice sends sealed message
                         (let [send-res (hub-dispatch/handle-command state-a-open
                                                                     {"cmd" "send" "session_id" sid "text" "relay works seamlessly!"}
-                                                                    (:privkey-bytes alice-id))
+                                                                    (:privkey-bytes alice-id)
+                                                                    (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
                               msg-envs (:net-envelopes send-res)]
                           (is (seq msg-envs))
                           (doseq [m-env msg-envs]
@@ -472,7 +476,8 @@
             init-a (hub-pers/init-light-state alice-id {:subnet-id "test/repl" :economy-enabled? false :burn-floor 0 :epoch 1})
             off-res (hub-dispatch/handle-command init-a
                                                  {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
-                                                 (:privkey-bytes alice-id))
+                                                 (:privkey-bytes alice-id)
+                                                 (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
             off-envs (:net-envelopes off-res)]
         (is (seq off-envs))
         ;; Submit offer to Server 1

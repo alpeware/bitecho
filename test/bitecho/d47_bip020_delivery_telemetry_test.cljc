@@ -22,6 +22,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.shell.browser :as browser]
+            [bitecho.test-env2-helpers :as env2-h]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -54,9 +55,9 @@
         tx-key (crypto/sha256 (fressian/utf8->bytes (str seed-prefix "-tx")))
         rx-key (crypto/sha256 (fressian/utf8->bytes (str seed-prefix "-rx")))
         st-a (-> (hub-pers/init-light-state (:identity alice)
-                                              {:epoch 85690
-                                               :subnet-id "bitecho.org/dev"
-                                               :subscribed-subnets #{"bitecho.org/dev"}})
+                                            {:epoch 85690
+                                             :subnet-id "bitecho.org/dev"
+                                             :subscribed-subnets #{"bitecho.org/dev"}})
                  (assoc :account {:balance 100000 :spendable 100000 :finalized-epoch 85690})
                  (assoc-in [:sessions sid]
                            {:session-id sid
@@ -72,9 +73,9 @@
                             :outbox {}
                             :outbox-order []}))
         st-b (-> (hub-pers/init-light-state (:identity bob)
-                                              {:epoch 85690
-                                               :subnet-id "bitecho.org/dev"
-                                               :subscribed-subnets #{"bitecho.org/dev"}})
+                                            {:epoch 85690
+                                             :subnet-id "bitecho.org/dev"
+                                             :subscribed-subnets #{"bitecho.org/dev"}})
                  (assoc :account {:balance 100000 :spendable 100000 :finalized-epoch 85690})
                  (assoc-in [:sessions sid]
                            {:session-id sid
@@ -323,7 +324,8 @@
                 "now_ms" 1795000000000}
                (:privkey-bytes alice-id))
          env (first (:net-envelopes prep))
-         wire-bytes (fressian/encode-wire env)
+         v2-env (env2-h/upgrade-env env (:privkey-bytes alice-id))
+         wire-bytes (fressian/encode-wire v2-env)
          inner (hub-pers/thaw-payload (get-in env [:event :message :payload]))
          ;; Route metadata MUST NEVER appear inside signed wire payload
          no-route-meta? (and (not (contains? inner :mesh-submitted))
@@ -339,12 +341,13 @@
                                 (basalt/hex->bytes (:signature inner)))
          ;; Relay dedup across P2P + mesh legs with identical wire bytes
          r0 (relay/init-relay-state {:relay-id "ns1"
+                                     :rotation-registry (env2-h/rot-reg-for alice-id bob-id)
                                      :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
                                                                           :allowlist #{(:pubkey-hex alice-id)}}}})
          sub1 (relay/reduce-relay r0 {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001000})
          sub2 (relay/reduce-relay (:state sub1) {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001100})
          ;; Bob receives broadcast in :broadcast-inbox and emits broadcast_seq
-         rx-bob (hub-dispatch/handle-wire-payload bob-state env (:privkey-bytes bob-id))
+         rx-bob (hub-dispatch/handle-wire-payload bob-state v2-env (:privkey-bytes bob-id))
          bob-evt (first (:stdout-events rx-bob))
          bob-inbox-item (first (:broadcast-inbox (:state rx-bob)))]
      (and no-route-meta?
@@ -375,12 +378,13 @@
           _ (is (= "*" (:subnet-id env-dev)))
           _ (is (= "*" (:subnet-id env-cafe)))
           r0 (relay/init-relay-state {:relay-id "ns1"
+                                      :rotation-registry (env2-h/rot-reg-for alice-id bob-id)
                                       :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
                                                                            :read-policy :allowlist
                                                                            :allowlist #{(:pubkey-hex alice-id)
                                                                                         (:pubkey-hex bob-id)}}}})
-          r1 (:state (relay/reduce-relay r0 {:type :relay-submit :wire-bytes (fressian/encode-wire env-dev) :now-ms 1795000002000}))
-          r2 (:state (relay/reduce-relay r1 {:type :relay-submit :wire-bytes (fressian/encode-wire env-cafe) :now-ms 1795000003000}))
+          r1 (:state (relay/reduce-relay r0 {:type :relay-submit :wire-bytes (fressian/encode-wire (env2-h/upgrade-env env-dev (:privkey-bytes alice-id))) :now-ms 1795000002000}))
+          r2 (:state (relay/reduce-relay r1 {:type :relay-submit :wire-bytes (fressian/encode-wire (env2-h/upgrade-env env-cafe (:privkey-bytes alice-id))) :now-ms 1795000003000}))
           poll-dev (relay/reduce-relay r2 (make-relay-poll-event bob-id {:subnets ["bitecho.org/dev"] :now-ms 1795000004000}))
           bcasts (get-in poll-dev [:response "broadcasts"])]
       (is (:ok? poll-dev))
@@ -499,6 +503,7 @@
    (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-relay-gap")
          r0 (relay/init-relay-state {:relay-id "ns2"
                                      :max-broadcast-size 4
+                                     :rotation-registry (env2-h/rot-reg-for alice-id bob-id)
                                      :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
                                                                           :allowlist #{(:pubkey-hex alice-id)}}}})
          total (+ 4 extra-count)
@@ -510,7 +515,7 @@
                         {"subnet_id" "bitecho.org/dev" "text" (str "msg-" i) "now_ms" (+ 1795000000000 i)}
                         (:privkey-bytes alice-id))
                   sub (relay/reduce-relay r {:type :relay-submit
-                                             :wire-bytes (fressian/encode-wire (first (:net-envelopes prep)))
+                                             :wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (:net-envelopes prep)) (:privkey-bytes alice-id)))
                                              :now-ms (+ 1795000000000 i)})]
               [(:state prep) (:state sub)]))
           [alice-state r0]
@@ -596,9 +601,9 @@
                 alice-state
                 {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
                 (:privkey-bytes alice-id))
-          wire-bytes (fressian/encode-wire (first (:net-envelopes prep)))
-          ns1-0 (relay/init-relay-state {:relay-id "ns1"})
-          ns3-0 (relay/init-relay-state {:relay-id "ns3"})
+          wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (:net-envelopes prep)) (:privkey-bytes alice-id)))
+          ns1-0 (relay/init-relay-state {:relay-id "ns1" :rotation-registry (env2-h/rot-reg-for alice-id)})
+          ns3-0 (relay/init-relay-state {:relay-id "ns3" :rotation-registry (env2-h/rot-reg-for alice-id)})
           ;; 1. Client submits zero-burn subnet broadcast to ns1 /relay/v1/send
           ns1-sub (relay/reduce-relay ns1-0 {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001000})
           ;; Must replicate to peer relays (both direct HTTP and validator-bridge origin)
@@ -627,11 +632,11 @@
     (let [{:keys [alice-state alice-id session-id]} (make-open-session-state "bip020-f2-telemetry")
           ;; 1. Broadcast via handle-command -> has :fanout-intent -> shell commits http-relay + P2P outcome
           b-res (hub-dispatch/handle-command alice-state
-                                           {"cmd" "broadcast"
-                                            "subnet_id" "bip020.test/soak"
-                                            "text" "hello-soak"
-                                            "now_ms" 1795000000000}
-                                           (:privkey-bytes alice-id))
+                                             {"cmd" "broadcast"
+                                              "subnet_id" "bip020.test/soak"
+                                              "text" "hello-soak"
+                                              "now_ms" 1795000000000}
+                                             (:privkey-bytes alice-id))
           _ (is (map? (:fanout-intent b-res)))
           b-committed (hub-dispatch/commit-delivery-outcome
                        (:state b-res)
@@ -643,11 +648,11 @@
                         :now-ms 1795000000050})
           ;; 2. Direct DM via handle-command -> has :fanout-intent -> shell commits http-relay mesh outcome
           s-res (hub-dispatch/handle-command (:state b-committed)
-                                           {"cmd" "send"
-                                            "session_id" session-id
-                                            "text" "hello-carol"
-                                            "now_ms" 1795000001000}
-                                           (:privkey-bytes alice-id))
+                                             {"cmd" "send"
+                                              "session_id" session-id
+                                              "text" "hello-carol"
+                                              "now_ms" 1795000001000}
+                                             (:privkey-bytes alice-id))
           _ (is (map? (:fanout-intent s-res)))
           s-committed (hub-dispatch/commit-delivery-outcome
                        (:state s-res)

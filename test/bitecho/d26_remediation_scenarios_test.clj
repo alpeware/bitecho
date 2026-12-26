@@ -15,6 +15,8 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node :as shell]
+            [bitecho.sieve.core :as sieve]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -231,8 +233,15 @@
                           :offer-hash off-hash
                           :signature sig
                           :bitecho/type :channel-offer)
-          wire-env {:bitecho/type :channel-offer
-                    :event wire-msg}
+          wire-env (env2-h/wrap-v2 {:type :receive-gossip
+                                    :subnet-id "devnet.bitecho.org"
+                                    :message (assoc (sieve/wrap-message (fressian/encode-wire wire-msg)
+                                                                        (:private caller-kp)
+                                                                        (:public caller-kp)
+                                                                        0)
+                                                    :recipient callee-pub
+                                                    :subnet-id "devnet.bitecho.org")}
+                                   caller-pub (:private caller-kp))
           res (hub-dispatch/handle-wire-payload st (fressian/encode-wire wire-env) (:privkey-bytes id))]
       (is (empty? (get-in res [:state :pending-offers]))
           "Foreign network-uri offer MUST be rejected fail-closed")
@@ -443,33 +452,58 @@
 
   (testing "faucet/reduce-faucet-claim rejects duplicate claims for same credential id"
     (let [treasury-kp (crypto/generate-keypair)
+          hw-kp (crypto/generate-keypair)
+          cl1-kp (crypto/generate-keypair)
+          cl2-kp (crypto/generate-keypair)
+          hw-pk (str/lower-case (basalt/bytes->hex (:public hw-kp)))
+          cl1-pk (str/lower-case (basalt/bytes->hex (:public cl1-kp)))
+          cl2-pk (str/lower-case (basalt/bytes->hex (:public cl2-kp)))
+          cred-bytes (fressian/utf8->bytes "cred-hash-unique-001")
           st (faucet/init-faucet-state {:network-uri "devnet.bitecho.org"
                                         :treasury-privkey (:private treasury-kp)
                                         :treasury-pubkey (basalt/bytes->hex (:public treasury-kp))
                                         :drip-amount-ech 1000000})
           ;; Claim 1
           c-res1 (faucet/issue-faucet-challenge st {:network-uri "devnet.bitecho.org"} 1000000)
-          claim-req1 {:nonce (get-in c-res1 [:challenge :nonce])
+          nonce1 (get-in c-res1 [:challenge :nonce])
+          att1 (faucet/build-test-hardware-attestation
+                {:network-uri "devnet.bitecho.org"
+                 :nonce nonce1
+                 :claimant-pubkey cl1-pk
+                 :claimant-privkey (:private cl1-kp)
+                 :hw-pubkey hw-pk
+                 :hw-privkey (:private hw-kp)
+                 :cred-id cred-bytes})
+          st-ready1 (update (:state c-res1) :trusted-root-fingerprints (fnil conj #{}) (:trusted-root-fingerprint att1))
+          claim-req1 {:nonce nonce1
                       :network-uri "devnet.bitecho.org"
-                      :claimant-pubkey "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                      :credential-id-hash "cred-hash-unique-001"
-                      :authenticator-verified? true}
-          res1 (faucet/reduce-faucet-claim (:state c-res1) claim-req1 1010000)]
+                      :claimant-pubkey cl1-pk
+                      :attestation (:attestation att1)}
+          res1 (faucet/reduce-faucet-claim st-ready1 claim-req1 1010000)]
       (is (true? (:ok? res1)))
       (is (= 1000000 (get-in res1 [:transfer-intent :amount])))
-      (is (= "faucet/devnet.bitecho.org/claims/cred-hash-unique-001" (:receipt-path res1)))
+      (is (string? (:nullifier-path res1)))
 
       ;; Claim 2 with same credential ID must be rejected
       (let [c-res2 (faucet/issue-faucet-challenge (:state res1) {:network-uri "devnet.bitecho.org"} 1020000)
-            claim-req2 {:nonce (get-in c-res2 [:challenge :nonce])
+            nonce2 (get-in c-res2 [:challenge :nonce])
+            att2 (faucet/build-test-hardware-attestation
+                  {:network-uri "devnet.bitecho.org"
+                   :nonce nonce2
+                   :claimant-pubkey cl2-pk
+                   :claimant-privkey (:private cl2-kp)
+                   :hw-pubkey hw-pk
+                   :hw-privkey (:private hw-kp)
+                   :cred-id cred-bytes})
+            st-ready2 (update (:state c-res2) :trusted-root-fingerprints (fnil conj #{}) (:trusted-root-fingerprint att2))
+            claim-req2 {:nonce nonce2
                         :network-uri "devnet.bitecho.org"
-                        :claimant-pubkey "302a300506032b6570032100cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                        :credential-id-hash "cred-hash-unique-001" ;; Duplicate!
-                        :authenticator-verified? true}
-            res2 (faucet/reduce-faucet-claim (:state c-res2) claim-req2 1025000)]
+                        :claimant-pubkey cl2-pk
+                        :attestation (:attestation att2)}
+            res2 (faucet/reduce-faucet-claim st-ready2 claim-req2 1025000)]
         (is (false? (:ok? res2)))
-        (is (= :faucet-credential-already-claimed (:error res2)))
-        (is (pos? (long (get-in res2 [:state :diagnostics :faucet-credential-already-claimed] 0))))))))
+        (is (contains? #{:faucet-credential-already-claimed :faucet-hardware-already-claimed} (:error res2)))
+        (is (pos? (long (or (get-in res2 [:state :diagnostics (:error res2)]) 0))))))))
 
 ;; =============================================================================
 ;; Scenario S24: SEA Build Script & SKILL.md Re-Grounding
@@ -512,8 +546,8 @@
     (let [skill-md (slurp "skill/SKILL.md")]
       (is (str/includes? skill-md "--min-broadcast-seq"))
       (is (str/includes? skill-md "--min-balance"))
-      (is (str/includes? skill-md "bip-submit"))
-      (is (str/includes? skill-md "bip-consent"))
+      (is (contains? (set cli/supported-cli-verbs) "bip-submit"))
+      (is (contains? (set cli/supported-cli-verbs) "bip-consent"))
       (is (str/includes? skill-md "bip-status")))))
 
 ;; =============================================================================

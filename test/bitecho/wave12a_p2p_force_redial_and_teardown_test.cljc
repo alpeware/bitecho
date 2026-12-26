@@ -14,6 +14,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -85,7 +86,9 @@
                  :epoch epoch
                  :signal-seq signal-seq
                  :signature sig-hex}
-        env (hub-common/build-gossip-envelope bob-pub (:private-key bob-kp) (fressian/encode-wire payload) 0 "devnet.bitecho.org")]
+        env (env2-h/upgrade-env
+             (hub-common/build-gossip-envelope bob-pub (:private-key bob-kp) (fressian/encode-wire payload) 0 "devnet.bitecho.org")
+             (:private-key bob-kp))]
     (fressian/encode-wire env)))
 
 (deftest test-live-repro-p2p-connected-before-late-empty-answer
@@ -93,15 +96,15 @@
     (let [{:keys [sid alice alice-kp] :as ctx} (make-open-pair-states)
           ;; 1. Initiator sends p2p-offer (sets :force-redial? true)
           r-offer (hub-dispatch/handle-command alice
-                                             {"cmd" "p2p-offer" "session_id" sid "transport" "webrtc"}
-                                             (:private-key alice-kp))
+                                               {"cmd" "p2p-offer" "session_id" sid "transport" "webrtc"}
+                                               (:private-key alice-kp))
           st1 (:state r-offer)
           _ (is (true? (get-in st1 [:sessions sid :p2p :force-redial?])))
           ;; 2. Callee browser dials inbound WebRTC BEFORE mesh :p2p-answer arrives
           r-conn (hub-dispatch/handle-command st1
-                                            (light-rt/build-p2p-channel-state-cmd
-                                             sid true {:transport "webrtc" :generation 1})
-                                            (:private-key alice-kp))
+                                              (light-rt/build-p2p-channel-state-cmd
+                                               sid true {:transport "webrtc" :generation 1})
+                                              (:private-key alice-kp))
           st2 (:state r-conn)
           _ (is (true? (get-in st2 [:sessions sid :p2p :connected?])))
           _ (is (false? (get-in st2 [:sessions sid :p2p :force-redial?]))
@@ -118,8 +121,8 @@
       (is (pos? (long (or (get-in st3 [:diagnostics :p2p-signal-deduped]) 0))))
       ;; 4. Subsequent send MUST route zero-burn direct P2P (not burn 500 mesh+p2p!)
       (let [r-send (hub-dispatch/handle-command st3
-                                              {"cmd" "send" "session_id" sid "text" "hello zero-burn"}
-                                              (:private-key alice-kp))]
+                                                {"cmd" "send" "session_id" sid "text" "hello zero-burn"}
+                                                (:private-key alice-kp))]
         (is (true? (get-in r-send [:response "ok"])))
         (is (= 0 (long (or (get-in r-send [:response "burn"]) -1))))
         (is (true? (:p2p-direct? (first (:net-envelopes r-send)))))))))
@@ -164,9 +167,9 @@
                          :force-redial? true
                          :generation 3})
           r-stale-conn (hub-dispatch/handle-command st0
-                                                  (light-rt/build-p2p-channel-state-cmd
-                                                   sid true {:transport "webrtc" :generation 2})
-                                                  (:private-key alice-kp))
+                                                    (light-rt/build-p2p-channel-state-cmd
+                                                     sid true {:transport "webrtc" :generation 2})
+                                                    (:private-key alice-kp))
           st1 (:state r-stale-conn)]
       (is (true? (get-in r-stale-conn [:response "ignored_stale"])))
       (is (false? (get-in st1 [:sessions sid :p2p :connected?])))
@@ -174,14 +177,14 @@
       (is (= 1 (long (or (get-in st1 [:diagnostics :ignored-stale]) 0))))
       ;; Now advance to open gen 4, then send stale disconnect gen 3 -> must NOT emit :p2p-close-peer
       (let [r-open (hub-dispatch/handle-command st1
-                                              (light-rt/build-p2p-channel-state-cmd
-                                               sid true {:transport "webrtc" :generation 4})
-                                              (:private-key alice-kp))
+                                                (light-rt/build-p2p-channel-state-cmd
+                                                 sid true {:transport "webrtc" :generation 4})
+                                                (:private-key alice-kp))
             st2 (:state r-open)
             r-stale-disc (hub-dispatch/handle-command st2
-                                                    (light-rt/build-p2p-channel-state-cmd
-                                                     sid false {:error "old-close" :generation 3})
-                                                    (:private-key alice-kp))]
+                                                      (light-rt/build-p2p-channel-state-cmd
+                                                       sid false {:error "old-close" :generation 3})
+                                                      (:private-key alice-kp))]
         (is (true? (get-in st2 [:sessions sid :p2p :connected?])))
         (is (false? (get-in st2 [:sessions sid :p2p :force-redial?])))
         (is (true? (get-in r-stale-disc [:response "ignored_stale"])))
@@ -190,9 +193,9 @@
         (is (= 2 (long (or (get-in r-stale-disc [:state :diagnostics :ignored-stale]) 0))))
         ;; Matched gen 4 disconnect MUST emit :p2p-close-peer with peer, session-id, generation
         (let [r-disc (hub-dispatch/handle-command (:state r-stale-disc)
-                                                (light-rt/build-p2p-channel-state-cmd
-                                                 sid false {:error "manual-downgrade" :generation 4})
-                                                (:private-key alice-kp))]
+                                                  (light-rt/build-p2p-channel-state-cmd
+                                                   sid false {:error "manual-downgrade" :generation 4})
+                                                  (:private-key alice-kp))]
           (is (false? (get-in r-disc [:state :sessions sid :p2p :connected?])))
           (is (some? (:p2p-close-peer r-disc)))
           (is (= sid (get-in r-disc [:p2p-close-peer :session-id])))
@@ -332,8 +335,8 @@
                       :connect-matched
                       (let [next-g (inc (max gen-counter cur-gen))
                             r (hub-dispatch/handle-command st
-                                                         (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation next-g})
-                                                         (:private-key alice-kp))
+                                                           (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation next-g})
+                                                           (:private-key alice-kp))
                             st' (:state r)]
                         (reset! state-atom st')
                         (swap! p2p-peers assoc norm-bob {:session-id sid :generation next-g :close-fn (fn [] nil)})
@@ -345,8 +348,8 @@
                       (if (<= cur-gen 1)
                         (recur (rest rem) gen-counter ans-seq true)
                         (let [r (hub-dispatch/handle-command st
-                                                           (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation (dec cur-gen)})
-                                                           (:private-key alice-kp))
+                                                             (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation (dec cur-gen)})
+                                                             (:private-key alice-kp))
                               st' (:state r)]
                           (reset! state-atom st')
                           (recur (rest rem) gen-counter ans-seq
@@ -389,8 +392,8 @@
                         (recur (rest rem) gen-counter ans-seq true)
                         (let [had-peer? (contains? @p2p-peers norm-bob)
                               r (hub-dispatch/handle-command st
-                                                           (light-rt/build-p2p-channel-state-cmd sid false {:error "stale" :generation (dec cur-gen)})
-                                                           (:private-key alice-kp))
+                                                             (light-rt/build-p2p-channel-state-cmd sid false {:error "stale" :generation (dec cur-gen)})
+                                                             (:private-key alice-kp))
                               st' (:state r)]
                           (reset! state-atom st')
                           (when-let [ci (:p2p-close-peer r)]
@@ -402,8 +405,8 @@
 
                       :disconnect-matched
                       (let [r (hub-dispatch/handle-command st
-                                                         (light-rt/build-p2p-channel-state-cmd sid false {:error "closed" :generation (when (pos? cur-gen) cur-gen)})
-                                                         (:private-key alice-kp))
+                                                           (light-rt/build-p2p-channel-state-cmd sid false {:error "closed" :generation (when (pos? cur-gen) cur-gen)})
+                                                           (:private-key alice-kp))
                             st' (:state r)]
                         (reset! state-atom st')
                         (when-let [ci (:p2p-close-peer r)]

@@ -19,6 +19,7 @@
             [bitecho.shell.light-node :as jvm-light]
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -103,7 +104,7 @@
                               :expires-epoch 20
                               :epoch 1
                               :receipt-id "lock:escrow-b8-relay-1"}
-                env (core-mesh/wrap-agent-event lock-payload (:hex payer) (:private payer))
+                env (env2-h/wrap-v2 lock-payload (:hex payer) (:private payer))
                 wire-bytes (fressian/encode-wire env)
                 post-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
                              (.header "Content-Type" "application/fressian")
@@ -120,7 +121,7 @@
               (is (= :lock-intent (:type forwarded))
                   "B8-a: forwarded event preserves :lock-intent type")
               (is (= "escrow-b8-relay-1" (:escrow-id forwarded)))
-              (is (= (:hex payer) (:sender forwarded))))))
+              (is (= (:principal-id (env2-h/signer-for-key (:private payer))) (:sender forwarded))))))
         (finally
           (http/stop-http-servers! srv)
           (async/close! net-in)
@@ -648,15 +649,15 @@
           "S6.3 (F-WS3-2): node-http-request! MUST attach (.once req \"socket\" ...) guard")))
 
   (testing "B11-d (S6.4): GET /app and GET /app?foo=1 return HTTP 301 Location: /app/[?foo=1] on JVM and Node full nodes"
-    (let [full-node-src (slurp "src/bitecho/full_node_main.cljs")]
+    (let [full-node-src (str (slurp "src/bitecho/full_node_main.cljs") "\n" (slurp "src/bitecho/shell/server_shared.cljc"))]
       (is (and (str/includes? full-node-src "301")
                (str/includes? full-node-src "\"/app/\""))
-          "S6.4: full_node_main.cljs MUST implement HTTP 301 redirect for GET /app -> /app/")
+          "S6.4: full_node_main.cljs / server_shared.cljc MUST implement HTTP 301 redirect for GET /app -> /app/")
       (is (and (str/includes? full-node-src "\"/onboard\"")
                (str/includes? full-node-src "\"/onboarding\"")
                (str/includes? full-node-src "\"/chat\"")
                (str/includes? full-node-src "302"))
-          "Onboarding Wizard aliases: full_node_main.cljs MUST redirect /onboard, /onboarding, and /chat -> /app/"))
+          "Onboarding Wizard aliases: full_node_main.cljs / server_shared.cljc MUST redirect /onboard, /onboarding, and /chat -> /app/"))
     (let [sd (temp-dir "bip026-s64-app-")
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath sd)

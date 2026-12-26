@@ -8,6 +8,7 @@
             [bitecho.shell.agent-sim :as sim]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.core.async :as async]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -115,7 +116,8 @@
           transfer-opts {:receiver receiver-pub-hex
                          :amount transfer-amt
                          :seq 1
-                         :deps []}
+                         :deps []
+                         :network-uri "devnet.bitecho.org"}
           transfer-pack (sim/build-transfer-gossip-envelope sender-pub-hex sender-priv-bytes transfer-opts burn-amt)
           envelope (:envelope transfer-pack)
           signed-transfer (:transfer transfer-pack)
@@ -161,7 +163,8 @@
           epoch 5
           envelope (sim/build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch)
           unwrapped (mesh/unwrap-authenticated-agent-event (fressian/encode-wire envelope))
-          st0 (setup-test-state node-pub-hex agent-pub-hex 10000)
+          st0 (assoc (setup-test-state node-pub-hex agent-pub-hex 10000)
+                     :rotation-registry (env2-h/rot-reg-for {:pubkey-hex agent-pub-hex :privkey-bytes agent-priv-bytes}))
           res (sm/handle-event st0 unwrapped)
           st1 (:state res)]
       (is (some? unwrapped))
@@ -208,7 +211,7 @@
             (is (fn? on-msg))
             (on-msg {:payload frozen :channel-id 0})
             (is (= pwd (get @peer-ice-pwds ufrag)) "peer-ice-pwds atom must be updated with agent credentials")
-            (is (= agent-pub-hex (get @peer-ice-pwds [:owner ufrag])) "peer-ice-pwds must record owner sender pubkey")
+            (is (= (:sender unwrapped) (get @peer-ice-pwds [:owner ufrag])) "peer-ice-pwds must record owner sender pubkey")
             (is (= ufrag (:remote-ice-ufrag @child-state)) "child node state must have remote-ice-ufrag")
             (is (= pwd (:remote-ice-pwd @child-state)) "child node state must have remote-ice-pwd")
 
@@ -217,7 +220,7 @@
                   spoofed-pwd "spoofed-pwd"
                   settle-payload {:type :settle-intent :payer agent-pub-hex :receiver "rec-pubkey" :amount 10
                                   :ice-ufrag spoofed-ufrag :ice-pwd spoofed-pwd}
-                  settle-env (mesh/wrap-agent-event settle-payload agent-pub-hex agent-priv-bytes)]
+                  settle-env (env2-h/wrap-v2 settle-payload agent-pub-hex agent-priv-bytes)]
               (on-msg {:payload (fressian/encode-wire settle-env) :channel-id 0})
               (is (nil? (get @peer-ice-pwds spoofed-ufrag)) "Non-:register-home-set event must NOT ingest credentials into peer-ice-pwds"))
 
@@ -228,7 +231,7 @@
                   malicious-env (sim/build-home-set-envelope agent2-pub agent2-priv candidates price epoch ufrag "poisoned-pwd")]
               (on-msg {:payload (fressian/encode-wire malicious-env) :channel-id 0})
               (is (= pwd (get @peer-ice-pwds ufrag)) "Second agent must NOT overwrite existing ufrag credentials")
-              (is (= agent-pub-hex (get @peer-ice-pwds [:owner ufrag])) "Ownership must remain with first agent"))))))))
+              (is (= (:sender unwrapped) (get @peer-ice-pwds [:owner ufrag])) "Ownership must remain with first agent"))))))))
 
 (deftest test-parse-sim-args
   (testing "parse-sim-args applies defaults when flags omitted"

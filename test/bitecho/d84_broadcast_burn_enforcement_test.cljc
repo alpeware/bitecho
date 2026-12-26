@@ -17,6 +17,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.test-env2-helpers :as env2-h]
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -40,16 +41,16 @@
 (defn- make-signed-broadcast-gossip
   [sender-id subnet-id burn-amt text]
   (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
-                                             {:subnet-id subnet-id
-                                              :epoch 10
-                                              :economy-enabled? false})
+                                           {:subnet-id subnet-id
+                                            :epoch 10
+                                            :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
         res (hub-msg/prepare-broadcast st0
-                                          {"subnet_id" subnet-id
-                                           "text" text
-                                           "burn" burn-amt}
-                                          (:privkey-bytes sender-id))]
-    (first (:net-envelopes res))))
+                                       {"subnet_id" subnet-id
+                                        "text" text
+                                        "burn" burn-amt}
+                                       (:privkey-bytes sender-id))]
+    (env2-h/upgrade-env (first (:net-envelopes res)) (:privkey-bytes sender-id))))
 
 (deftest test-config-zero-burn-subnet-predicates
   (testing "Canonical zero-burn subnets are recognized while paid subnets are not"
@@ -75,33 +76,33 @@
         pub-a (:pubkey-hex alice)
         anc-pub (:pubkey-hex anchor)
         dac-bcast (hub-econ/create-dac (:privkey-bytes anchor)
+                                       {:anchor-pubkey anc-pub
+                                        :agent-pubkey pub-a
+                                        :issued-epoch 1
+                                        :expires-epoch 100
+                                        :max-spend-per-epoch 1000
+                                        :scopes ["broadcast"]})
+        dac-nobcast (hub-econ/create-dac (:privkey-bytes anchor)
                                          {:anchor-pubkey anc-pub
                                           :agent-pubkey pub-a
                                           :issued-epoch 1
                                           :expires-epoch 100
                                           :max-spend-per-epoch 1000
-                                          :scopes ["broadcast"]})
-        dac-nobcast (hub-econ/create-dac (:privkey-bytes anchor)
-                                           {:anchor-pubkey anc-pub
-                                            :agent-pubkey pub-a
-                                            :issued-epoch 1
-                                            :expires-epoch 100
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["gossip" "offer"]})
+                                          :scopes ["gossip" "offer"]})
         st-paid (-> (hub-pers/init-light-state (:identity alice)
-                                                 {:subnet-id "homebrew-cafe"
-                                                  :epoch 10
-                                                  :trusted-dac-anchors #{anc-pub}})
+                                               {:subnet-id "homebrew-cafe"
+                                                :epoch 10
+                                                :trusted-dac-anchors #{anc-pub}})
                     (assoc :account {:balance 1000 :spendable 1000 :seq 0}))]
 
     (testing "Paid subnet rejects explicit burn below floor (0 and 99) and invalid burn"
       (doseq [bad-burn [0 99]]
         (let [res (hub-dispatch/handle-command st-paid
-                                             {"cmd" "broadcast"
-                                              "subnet_id" "homebrew-cafe"
-                                              "text" "spam"
-                                              "burn" bad-burn}
-                                             priv-a)
+                                               {"cmd" "broadcast"
+                                                "subnet_id" "homebrew-cafe"
+                                                "text" "spam"
+                                                "burn" bad-burn}
+                                               priv-a)
               resp (:response res)
               st1 (:state res)]
           (is (false? (get resp "ok")))
@@ -116,21 +117,21 @@
                     (:effects res)))))
       (doseq [bad-val [-1 "not-a-number"]]
         (let [res (hub-dispatch/handle-command st-paid
-                                             {"cmd" "broadcast"
-                                              "subnet_id" "homebrew-cafe"
-                                              "text" "bad"
-                                              "burn" bad-val}
-                                             priv-a)]
+                                               {"cmd" "broadcast"
+                                                "subnet_id" "homebrew-cafe"
+                                                "text" "bad"
+                                                "burn" bad-val}
+                                               priv-a)]
           (is (false? (get-in res [:response "ok"])))
           (is (= "invalid-burn" (get-in res [:response "error"])))
           (is (empty? (:net-envelopes res))))))
 
     (testing "Paid subnet defaults omitted --burn to effective floor (100 ECH)"
       (let [res (hub-dispatch/handle-command st-paid
-                                           {"cmd" "broadcast"
-                                            "subnet_id" "homebrew-cafe"
-                                            "text" "paid default"}
-                                           priv-a)
+                                             {"cmd" "broadcast"
+                                              "subnet_id" "homebrew-cafe"
+                                              "text" "paid default"}
+                                             priv-a)
             env (first (:net-envelopes res))]
         (is (true? (get-in res [:response "ok"])))
         (is (= 100 (get-in res [:response "burn"])))
@@ -141,11 +142,11 @@
     (testing "Designated zero-burn subnets allow omitted and explicit 0 burn"
       (doseq [free-sub ["bitecho.org/welcome-01" "chat/simon-nexus-axiom" "bitecho.org/dev"]]
         (let [res (hub-dispatch/handle-command st-paid
-                                             {"cmd" "broadcast"
-                                              "subnet_id" free-sub
-                                              "text" "free hello"
-                                              "burn" 0}
-                                             priv-a)]
+                                               {"cmd" "broadcast"
+                                                "subnet_id" free-sub
+                                                "text" "free hello"
+                                                "burn" 0}
+                                               priv-a)]
           (is (true? (get-in res [:response "ok"])) (str "Zero burn failed on " free-sub))
           (is (= 0 (get-in res [:response "burn"])))
           (is (true? (get-in res [:response "zero_burn"])))
@@ -154,18 +155,18 @@
     (testing "Valid broadcast Spend-DAC exempts paid subnet broadcast floor; non-broadcast DAC does not"
       (let [st-valid-dac (assoc st-paid :dac dac-bcast)
             ok-res (hub-dispatch/handle-command st-valid-dac
-                                              {"cmd" "broadcast"
-                                               "subnet_id" "homebrew-cafe"
-                                               "text" "dac-sponsored"
-                                               "burn" 0}
-                                              priv-a)
+                                                {"cmd" "broadcast"
+                                                 "subnet_id" "homebrew-cafe"
+                                                 "text" "dac-sponsored"
+                                                 "burn" 0}
+                                                priv-a)
             st-wrong-dac (assoc st-paid :dac dac-nobcast)
             bad-res (hub-dispatch/handle-command st-wrong-dac
-                                               {"cmd" "broadcast"
-                                                "subnet_id" "homebrew-cafe"
-                                                "text" "missing scope"
-                                                "burn" 0}
-                                               priv-a)]
+                                                 {"cmd" "broadcast"
+                                                  "subnet_id" "homebrew-cafe"
+                                                  "text" "missing scope"
+                                                  "burn" 0}
+                                                 priv-a)]
         (is (true? (get-in ok-res [:response "ok"])))
         (is (= 0 (get-in ok-res [:response "burn"])))
         (is (true? (get-in ok-res [:response "zero_burn"])))
@@ -175,7 +176,8 @@
 (deftest test-relay-p2p-broadcast-burn-floor-enforcement
   (let [alice (make-test-identity "d84-relay-alice")
         bob (make-test-identity "d84-relay-bob")
-        st0 (relay/init-relay-state {:min-signaling-burn 100})]
+        st0 (relay/init-relay-state {:min-signaling-burn 100
+                                     :rotation-registry (env2-h/rot-reg-for alice bob)})]
     (testing "Relay rejects zero-burn/below-floor :p2p-broadcast on paid non-exempt subnets"
       (doseq [paid-sub ["homebrew-cafe" "devnet.bitecho.org" "global"]]
         (let [env-zero (make-signed-broadcast-gossip alice paid-sub 0 "zero spam")
@@ -210,7 +212,9 @@
                                                      :sender (:pubkey-hex alice)
                                                      :recipient (:pubkey-hex bob)
                                                      :text "hi"})
-            sealed-env (hub-common/build-gossip-envelope (:pubkey-hex alice) (:privkey-bytes alice) sealed-inner 0 "devnet.bitecho.org")
+            sealed-env (env2-h/upgrade-env
+                        (hub-common/build-gossip-envelope (:pubkey-hex alice) (:privkey-bytes alice) sealed-inner 0 "devnet.bitecho.org")
+                        (:privkey-bytes alice))
             r-p2p (relay/reduce-relay st0 {:type :relay-submit :envelope sealed-env :now-ms 1004})]
         (is (true? (:ok? r-p2p)) "1:1 P2P :sealed-message must stay 0-burn relay-admissible")))))
 
@@ -224,11 +228,11 @@
                 (let [st (-> (hub-pers/init-light-state (:identity d84-prop-id) {:subnet-id sub :epoch 10})
                              (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
                       res (hub-dispatch/handle-command st
-                                                     {"cmd" "broadcast"
-                                                      "subnet_id" sub
-                                                      "text" "prop-bcast"
-                                                      "burn" burn-amt}
-                                                     (:privkey-bytes d84-prop-id))
+                                                       {"cmd" "broadcast"
+                                                        "subnet_id" sub
+                                                        "text" "prop-bcast"
+                                                        "burn" burn-amt}
+                                                       (:privkey-bytes d84-prop-id))
                       exempt? (config/zero-burn-subnet? sub)]
                   (if (or exempt? (>= burn-amt 100))
                     (and (true? (get-in res [:response "ok"]))

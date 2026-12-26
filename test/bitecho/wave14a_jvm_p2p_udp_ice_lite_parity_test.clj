@@ -12,6 +12,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node :as light-shell]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -98,13 +99,15 @@
           port-a (alloc-free-udp-port)
           state-a0 (hub-pers/init-light-state id-a {:subnet-id "devnet.bitecho.org"})
           state-b0 (hub-pers/init-light-state id-b {:subnet-id "devnet.bitecho.org"})
-          off-res (hub-dispatch/handle-command state-a0 {"cmd" "offer" "to" (:pubkey-hex id-b)} (:privkey-bytes id-a))
+          off-res (hub-dispatch/handle-command state-a0 {"cmd" "offer" "to" (:pubkey-hex id-b)} (:privkey-bytes id-a)
+                                               (env2-h/v2-cmd-opts (:privkey-bytes id-a)))
           sid (get-in off-res [:response "session_id"])
           state-a-off (:state off-res)
           b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             state-b0
                             (:net-envelopes off-res))
-          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b))
+          b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b)
+                                                 (env2-h/v2-cmd-opts (:privkey-bytes id-b)))
           state-b-open (:state b-acc-res)
           state-a-open (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                                state-a-off

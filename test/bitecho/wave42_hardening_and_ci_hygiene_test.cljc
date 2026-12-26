@@ -10,8 +10,7 @@
    - D2 (BIP-059-S5 §5.7): `bitecho.shell.bootstrap-codec` normalizes relay URLs without requiring
      `bitecho.core.protocol.relay`, keeping `bitecho.shell.discovery` transitively free of
      `bitecho.rpc.{envelope-v2,pipeline,service-gateway}`."
-  (:require [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.relay :as relay]
+  (:require [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
@@ -89,61 +88,38 @@
                                  :diagnostics {}
                                  :env2-state {:tier-a-pins {} :tier-b-pins {}}}}]
 
-    (testing "Fail-closed Authenticate-Before-Pin: unauthenticated :v2 NEVER pins and NEVER bumps :env2-rx-count"
+    (testing "Fail-closed Authenticate-Before-Count: unauthenticated :v2 NEVER bumps :env2-rx-count"
       (let [n-unauth (browser/record-browser-inbound-env2-event
-                      base-node {:from spki-hex :v 2} :v2 core-mesh/record-shadow-pin-observation)
+                      base-node {:from spki-hex :v 2} :v2 nil)
             n-spoofed-key (browser/record-browser-inbound-env2-event
                            base-node {:from spki-hex :v 2 :authenticated? true :env2-authenticated? true}
-                           :v2 core-mesh/record-shadow-pin-observation)
+                           :v2 nil)
             n-explicit-false (browser/record-browser-inbound-env2-event
-                              base-node {:from spki-hex :v 2} :v2 core-mesh/record-shadow-pin-observation
+                              base-node {:from spki-hex :v 2} :v2 nil
                               {:authenticated? false})]
-        (is (empty? (get-in n-unauth [:light-state :env2-state :tier-b-pins])))
         (is (zero? (long (get-in n-unauth [:light-state :diagnostics :env2-rx-count] 0))))
         (is (= 1 (long (get-in n-unauth [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))
-        (is (empty? (get-in n-spoofed-key [:light-state :env2-state :tier-b-pins]))
-            "Untrusted :authenticated? key inside wire map MUST NOT bypass explicit opts {:authenticated? true}")
         (is (= 1 (long (get-in n-spoofed-key [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))
-        (is (empty? (get-in n-explicit-false [:light-state :env2-state :tier-b-pins])))
         (is (= 1 (long (get-in n-explicit-false [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))))
 
-    (testing "Authenticated :v2 pins under canonical root; unauthenticated :v1 NEVER spoofs downgrade; authenticated :v1 across raw-hex / echp1 / rotated-alias DOES detect downgrade"
-      (let [;; 1. Authenticated :v2 from SPKI pins canonical root
-            n1 (browser/record-browser-inbound-env2-event
-                base-node {:from spki-hex :v 2} :v2 core-mesh/record-shadow-pin-observation
-                {:authenticated? true})
-            ;; 2. Unauthenticated :v1 from same peer MUST NOT spoof downgrade count!
+    (testing "Gate G-A: authenticated :v2 counts :env2-rx-count; unauthenticated :v1 is ignored; authenticated :v1 unconditionally rejects with :env2-v1-wire-retired"
+      (let [n1 (browser/record-browser-inbound-env2-event
+                base-node {:from spki-hex :v 2} :v2 nil {:authenticated? true})
             n2 (browser/record-browser-inbound-env2-event
-                n1 {:sender spki-hex :type :sealed-message} nil core-mesh/record-shadow-pin-observation
-                {:authenticated? false})
-            ;; 3. Authenticated unicast :v1 from 64-hex raw alias of pinned SPKI -> downgrade detected!
+                n1 {:sender spki-hex :type :sealed-message} nil nil {:authenticated? false})
             n3 (browser/record-browser-inbound-env2-event
-                n2 {:sender raw-hex :type :sealed-message} nil core-mesh/record-shadow-pin-observation
-                {:authenticated? true})
-            ;; 4. Authenticated unicast :v1 from rotated alias via :rotation-registry -> downgrade detected!
+                n2 {:sender raw-hex :type :sealed-message} nil nil {:authenticated? true})
             n4 (browser/record-browser-inbound-env2-event
-                n3 {:sender rotated-spki :type :sealed-message} nil core-mesh/record-shadow-pin-observation
-                {:authenticated? true})
-            ;; 5. Pure fallback path (shadow-pin-obs-fn = nil) ALSO matches canonical aliases (raw-hex & rotated-spki)
-            n5 (browser/record-browser-inbound-env2-event
-                n4 {:sender raw-hex :type :sealed-message} nil nil {:authenticated? true})
-            n6 (browser/record-browser-inbound-env2-event
-                n5 {:sender rotated-spki :type :sealed-message} nil nil {:authenticated? true})]
+                n3 {:sender rotated-spki :type :sealed-message} nil nil {:authenticated? true})]
         (is (= 1 (long (get-in n1 [:light-state :diagnostics :env2-rx-count] 0))))
-        (is (= 1 (count (get-in n1 [:light-state :env2-state :tier-b-pins]))))
-        (is (zero? (long (get-in n2 [:light-state :diagnostics :env2-would-reject-downgrade-count] 0)))
-            "Unauthenticated :v1 MUST NOT spoof downgrade counter")
+        (is (zero? (long (get-in n2 [:light-state :diagnostics :env2-v1-wire-retired] 0))))
         (is (= 1 (long (get-in n2 [:light-state :diagnostics :env2-unauthenticated-v1-ignored] 0))))
-        (is (= 1 (long (get-in n3 [:light-state :diagnostics :env2-would-reject-downgrade-count] 0)))
-            "Authenticated :v1 from 64-hex alias of pinned SPKI MUST detect downgrade")
-        (is (= 2 (long (get-in n4 [:light-state :diagnostics :env2-would-reject-downgrade-count] 0)))
-            "Authenticated :v1 from rotated alias via :rotation-registry MUST detect downgrade")
-        (is (= 3 (long (get-in n5 [:light-state :diagnostics :env2-would-reject-downgrade-count] 0)))
-            "Fallback path without obs-fn MUST also match canonical 64-hex alias")
-        (is (= 4 (long (get-in n6 [:light-state :diagnostics :env2-would-reject-downgrade-count] 0)))
-            "Fallback path without obs-fn MUST also match :rotation-registry alias")))))
+        (is (true? (:last-env2-downgrade-rejected? n3)))
+        (is (= :env2-v1-wire-retired (:last-env2-downgrade-reason n3)))
+        (is (= 1 (long (get-in n3 [:light-state :diagnostics :env2-v1-wire-retired] 0))))
+        (is (= 2 (long (get-in n4 [:light-state :diagnostics :env2-v1-wire-retired] 0))))))))
 
-(defspec ^{:doc "Generative invariant: unauthenticated :v2/:v1 frames never mutate pins or spoof downgrade counts."}
+(defspec ^{:doc "Generative invariant: unauthenticated :v2/:v1 frames never bump :env2-rx-count or :env2-v1-wire-retired."}
   prop-d1b-unauthenticated-frames-never-pin-or-spoof-downgrade 30
   (let [kp (crypto/generate-keypair)
         spki-hex (str/lower-case (fressian/bytes->hex (:public-key kp)))
@@ -155,10 +131,7 @@
                         1 20)]
                   (let [init-node {:light-state {:epoch 360200
                                                  :finalized-epoch 360200
-                                                 :envelope-v2-emit? true
-                                                 :envelope-v2-pin-persist? true
-                                                 :diagnostics {}
-                                                 :env2-state {:tier-a-pins {} :tier-b-pins {}}}}
+                                                 :diagnostics {}}}
                         step-ok?
                         (loop [node init-node
                                rem-ops ops]
@@ -167,17 +140,16 @@
                             (let [[kind auth? sender] (first rem-ops)
                                   env (if (= :v2 kind) {:from sender :v 2} {:sender sender :type :broadcast})
                                   ev-kind (case kind :v2 :v2 :rejected :rejected nil)
-                                  prev-pins (get-in node [:light-state :env2-state :tier-b-pins])
-                                  prev-dg (long (get-in node [:light-state :diagnostics :env2-would-reject-downgrade-count] 0))
+                                  prev-rx (long (get-in node [:light-state :diagnostics :env2-rx-count] 0))
+                                  prev-ret (long (get-in node [:light-state :diagnostics :env2-v1-wire-retired] 0))
                                   nxt (browser/record-browser-inbound-env2-event
-                                       node env ev-kind core-mesh/record-shadow-pin-observation
-                                       {:authenticated? auth?})
-                                  nxt-pins (get-in nxt [:light-state :env2-state :tier-b-pins])
-                                  nxt-dg (long (get-in nxt [:light-state :diagnostics :env2-would-reject-downgrade-count] 0))]
+                                       node env ev-kind nil {:authenticated? auth?})
+                                  nxt-rx (long (get-in nxt [:light-state :diagnostics :env2-rx-count] 0))
+                                  nxt-ret (long (get-in nxt [:light-state :diagnostics :env2-v1-wire-retired] 0))]
                               (if (and (not auth?)
                                        (not= :rejected kind)
-                                       (or (not= prev-pins nxt-pins)
-                                           (not= prev-dg nxt-dg)))
+                                       (or (not= prev-rx nxt-rx)
+                                           (not= prev-ret nxt-ret)))
                                 false
                                 (recur nxt (rest rem-ops))))))]
                     step-ok?))))

@@ -77,7 +77,6 @@
                     "devnet.bitecho.org")
         gen-cid (or (:network-genesis-cid state)
                     (get-in state [:bootstrap :network-genesis-cid])
-                    (get-in state [:bootstrap :genesis-cid])
                     "")]
     {:network-uri (str net-uri)
      :network-genesis-cid (str gen-cid)}))
@@ -550,7 +549,10 @@
                                         :receipt-id rid}
                                signed-ev (if rotated?
                                            (attach-event-principal-proof base-ev opts)
-                                           base-ev)
+                                           (assoc base-ev
+                                                  :signature (basalt/bytes->hex
+                                                              (crypto/sign privkey-bytes
+                                                                           (fressian/encode-canonical base-ev)))))
                                intent-env (common/wrap-agent-event
                                            signed-ev
                                            (:pubkey state)
@@ -678,7 +680,12 @@
                                                           has-tb? (assoc :take-bps (long tb-val)))]
                                        (if (and rotated? (not has-mldsa?))
                                          (err-reply state "missing-mldsa65-keypair" :lock-intent-missing-mldsa65-keypair)
-                                         (let [intent-payload (if rotated? (attach-event-principal-proof base-payload opts) base-payload)
+                                         (let [intent-payload (if rotated?
+                                                                (attach-event-principal-proof base-payload opts)
+                                                                (assoc base-payload
+                                                                       :signature (basalt/bytes->hex
+                                                                                   (crypto/sign privkey-bytes
+                                                                                                (fressian/encode-canonical base-payload)))))
                                                active-dac (when-let [d (:dac state)]
                                                             (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                                        :current-epoch curr-ep
@@ -1082,40 +1089,65 @@
           privkey-bytes opts))))))
 
 (defn exec-vault-create
-  "BIP-038 Gate 3: Pure `/ctl` handler creating a persistent consensus vault (`:vault-create`).
-   Signs `vault/vault-create-signing-tuple` via `crypto/sign-canonical` and emits a consensus
-   `:vault-create` envelope to validators."
-  [state cmd-map privkey-bytes]
-  (let [vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
-        amount (long (or (common/parse-long-safe (cmd-get cmd-map "amount" :amount "balance" :balance) nil) 0))
-        cur-ep (effective-chain-epoch state)
-        entity-uri (str (or (cmd-get cmd-map "entity_uri" "entity-uri" :entity_uri :entity-uri)
-                            (str "bitecho://vault/" vault-id)))
-        raw-bucket (or (cmd-get cmd-map "custody_bucket" "custody-bucket" :custody_bucket :custody-bucket) :ecosystem)
-        custody-bucket (if (keyword? raw-bucket) raw-bucket (keyword (str raw-bucket)))
-        payer-pk (or (:pubkey state) (get-in state [:identity :pubkey]))
-        puzzle-hash (or (cmd-get cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash)
-                        (crypto/sha256-hex (fressian/utf8->bytes (str "vault:" vault-id ":" payer-pk))))]
-    (cond
-      (or (not (string? vault-id)) (str/blank? vault-id)) (err-reply state "missing-vault-id")
-      (< amount vault/default-min-vault-balance-ech)
-      (ok-reply state {"ok" false "error" "vault-below-min-balance" "min_balance" vault/default-min-vault-balance-ech})
-      (nil? privkey-bytes) (err-reply state "missing-privkey")
-      :else
-      (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
-            tuple (vault/vault-create-signing-tuple
-                   {:network-uri network-uri :network-genesis-cid network-genesis-cid
-                    :vault-id (str vault-id) :entity-uri entity-uri :custody-bucket custody-bucket
-                    :puzzle-hash puzzle-hash :payer payer-pk :balance amount :created-epoch cur-ep})
-            raw-sig (crypto/sign-canonical privkey-bytes tuple)
-            sig (if (string? raw-sig) raw-sig (basalt/bytes->hex raw-sig))
-            payload {:type :vault-create :vault-id (str vault-id) :entity-uri entity-uri
-                     :custody-bucket custody-bucket :puzzle-hash puzzle-hash :payer payer-pk
-                     :balance amount :created-epoch cur-ep :signature sig}]
-        (ok-reply state
-                  {"ok" true "mode" "consensus-vault" "status" "submitted"
-                   "vault_id" (str vault-id) "balance" amount "created_epoch" cur-ep}
-                  [(common/wrap-agent-event payload payer-pk privkey-bytes)])))))
+  "BIP-038 Gate 3 + Gate G-A (`S-GC-1`): Pure `/ctl` handler creating a persistent consensus vault
+   (`:vault-create`). Signs `vault/vault-create-signing-tuple` with ML-DSA-65 `:principal-proof`
+   (`:context :tx`) for rotated `echp1...` principals (or classical Ed25519 `:signature` for
+   unrotated accounts) and emits a consensus `:vault-create` envelope to validators."
+  ([state cmd-map privkey-bytes]
+   (exec-vault-create state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes opts]
+   (let [vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
+         amount (long (or (common/parse-long-safe (cmd-get cmd-map "amount" :amount "balance" :balance) nil) 0))
+         cur-ep (effective-chain-epoch state)
+         entity-uri (str (or (cmd-get cmd-map "entity_uri" "entity-uri" :entity_uri :entity-uri)
+                             (str "bitecho://vault/" vault-id)))
+         raw-bucket (or (cmd-get cmd-map "custody_bucket" "custody-bucket" :custody_bucket :custody-bucket) :ecosystem)
+         custody-bucket (if (keyword? raw-bucket) raw-bucket (keyword (str raw-bucket)))
+         principal-id (or (:principal-id state) (:principal-id opts))
+         rotated? (and (string? principal-id) (str/starts-with? (str/lower-case principal-id) "echp1"))
+         has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))
+         payer-pk (if rotated?
+                    (str/lower-case (str/trim principal-id))
+                    (or (:pubkey state) (get-in state [:identity :pubkey])))
+         puzzle-hash (or (cmd-get cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash)
+                         (crypto/sha256-hex (fressian/utf8->bytes (str "vault:" vault-id ":" payer-pk))))]
+     (cond
+       (or (not (string? vault-id)) (str/blank? vault-id)) (err-reply state "missing-vault-id")
+       (< amount vault/default-min-vault-balance-ech)
+       (ok-reply state {"ok" false "error" "vault-below-min-balance" "min_balance" vault/default-min-vault-balance-ech})
+       (and rotated? (not has-mldsa?)) (err-reply state "missing-mldsa65-keypair" :vault-create-missing-mldsa65-keypair)
+       (and (not rotated?) (nil? privkey-bytes)) (err-reply state "missing-privkey")
+       :else
+       (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
+             tuple (vault/vault-create-signing-tuple
+                    {:network-uri network-uri :network-genesis-cid network-genesis-cid
+                     :vault-id (str vault-id) :entity-uri entity-uri :custody-bucket custody-bucket
+                     :puzzle-hash puzzle-hash :payer payer-pk :balance amount :created-epoch cur-ep})
+             pqc-proof (when rotated?
+                         (let [pk-raw (:mldsa65-pk-hex opts)
+                               pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
+                               dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                               res (principal/sign-principal-proof
+                                    {:signer-alg :mldsa65 :signer-pk pk-bytes
+                                     :signer-sk (:mldsa65-privkey-bytes opts) :context :tx}
+                                    (crypto/canonical-signing-bytes tuple)
+                                    dsa-prov)]
+                           (when (:ok? res) (:proof res))))
+             sig (when (and (not rotated?) (some? privkey-bytes))
+                   (let [raw-sig (crypto/sign-canonical privkey-bytes tuple)]
+                     (if (string? raw-sig) raw-sig (basalt/bytes->hex raw-sig))))]
+         (if (and rotated? (nil? pqc-proof))
+           (err-reply state "vault-create-pqc-sign-failed" :vault-create-pqc-sign-failed)
+           (let [payload (cond-> {:type :vault-create :vault-id (str vault-id) :entity-uri entity-uri
+                                  :custody-bucket custody-bucket :puzzle-hash puzzle-hash :payer payer-pk
+                                  :balance amount :created-epoch cur-ep}
+                           pqc-proof (assoc :principal-proof pqc-proof)
+                           sig (assoc :signature sig))
+                 wrap-pk (or (:pubkey state) payer-pk)]
+             (ok-reply state
+                       {"ok" true "mode" "consensus-vault" "status" "submitted"
+                        "vault_id" (str vault-id) "payer" payer-pk "balance" amount "created_epoch" cur-ep}
+                       [(common/wrap-agent-event payload wrap-pk privkey-bytes)]))))))))
 
 (defn exec-spend-dac-issue
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler issuing a Spend-DAC.
@@ -1611,7 +1643,7 @@
       (lift-hub-result st (exec-vault-status st cmd) sk)
 
       :exec-vault-create
-      (lift-hub-result st (exec-vault-create st cmd sk) sk)
+      (lift-hub-result st (exec-vault-create st cmd sk opts) sk)
 
       :exec-htlc-lock
       (lift-hub-result st (exec-htlc-lock st cmd sk opts) sk)

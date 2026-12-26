@@ -9,6 +9,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -31,12 +32,15 @@
           st-client (hub-pers/init-light-state id-client {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
           off-res (hub-dispatch/handle-command st-client
                                                {"cmd" "offer" "callee" (:pubkey-hex id-node) "price" 0 "burn" 0}
-                                               (:privkey-bytes id-client))
+                                               (:privkey-bytes id-client)
+                                               (env2-h/v2-cmd-opts (:privkey-bytes id-client)))
           sid (get-in off-res [:response "session_id"])
           node-off (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env (:privkey-bytes id-node))))
                            st-node
                            (:net-envelopes off-res))
-          acc-res (hub-dispatch/handle-command node-off {"cmd" "accept" "session_id" sid} (:privkey-bytes id-node))
+          acc-res (hub-dispatch/handle-command node-off {"cmd" "accept" "session_id" sid}
+                                               (:privkey-bytes id-node)
+                                               (env2-h/v2-cmd-opts (:privkey-bytes id-node)))
           node-open (:state acc-res)
           _ (light-shell/save-light-state! (str (io/file dir-node "state.fressian")) node-open)
           node-bin (or (System/getenv "NODE_BIN")
@@ -54,7 +58,17 @@
           open-prom (promise)
           cid-atom (atom 0)]
       (try
-        (Thread/sleep 300)
+        ;; Wait for Node daemon to emit its "ready" event before dialing UDP
+        (let [ready-deadline (+ (System/currentTimeMillis) 5000)]
+          (loop []
+            (let [lines (try (remove str/blank? (str/split-lines (slurp events-file))) (catch Exception _ []))
+                  ready? (some (fn [l]
+                                 (when-let [m (try (json/read-str l) (catch Exception _ nil))]
+                                   (= "ready" (get m "event"))))
+                               lines)]
+              (when (and (not ready?) (< (System/currentTimeMillis) ready-deadline))
+                (Thread/sleep 50)
+                (recur)))))
         (let [sdp {:ip "127.0.0.1"
                    :port port
                    :ufrag (get-in id-node [:ice-creds :ufrag])
@@ -69,7 +83,9 @@
           (api/set-callbacks! client-node callbacks)
           (api/start! client-node sdp callbacks)
           (is (= true (deref open-prom 5000 :timeout)) "Client connected to Node daemon via UDP")
-          (let [bind-env (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-client) (:privkey-bytes id-client) sid)]
+          (let [bind-env (env2-h/wrap-v2
+                          (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-client) (:privkey-bytes id-client) sid)
+                          (:pubkey-hex id-client) (:privkey-bytes id-client))]
             (api/send! client-node (fressian/encode-wire bind-env) @cid-atom))
           (let [deadline (+ (System/currentTimeMillis) 3000)
                 evt (loop []

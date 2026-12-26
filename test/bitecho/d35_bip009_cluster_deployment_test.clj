@@ -22,6 +22,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.edn :as edn]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -423,7 +424,8 @@
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
           lumen-st (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20 :autonomous? true})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          off-res (hub-dispatch/handle-command axiom-st {"cmd" "offer" "callee" lumen-pk "peer" lumen-pk "price" 10 "burn" 100} axiom-sk)
+          off-res (hub-dispatch/handle-command axiom-st {"cmd" "offer" "callee" lumen-pk "peer" lumen-pk "price" 10 "burn" 100} axiom-sk
+                                               (env2-h/v2-cmd-opts axiom-sk))
           offer-env (last (:net-envelopes off-res))
           ;; Transport 1 (validator UDP) fails for unicast offer, Transport 2 (HTTPS relay) succeeds
           route-ok (deploy/route-control-plane-envelope

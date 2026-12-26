@@ -753,7 +753,7 @@
         :hub.economy/exec-escrows (hub-econ/exec-escrows light-st cmd-with-ts opts)
         :hub.economy/exec-submit-vouchers (hub-econ/exec-submit-vouchers light-st cmd-with-ts privkey-bytes)
         :hub.economy/exec-vault-status (hub-econ/exec-vault-status light-st cmd-with-ts)
-        :hub.economy/exec-vault-create (hub-econ/exec-vault-create light-st cmd-with-ts privkey-bytes)
+        :hub.economy/exec-vault-create (hub-econ/exec-vault-create light-st cmd-with-ts privkey-bytes opts)
         :hub.economy/exec-htlc-lock (hub-econ/exec-htlc-lock light-st cmd-with-ts privkey-bytes opts)
         :hub.economy/exec-htlc-claim (hub-econ/exec-htlc-claim light-st cmd-with-ts privkey-bytes opts)
         :hub.economy/exec-htlc-refund (hub-econ/exec-htlc-refund light-st cmd-with-ts privkey-bytes opts)

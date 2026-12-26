@@ -28,6 +28,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -46,16 +47,17 @@
   [id subnet-id burn-amt text & {:keys [dac]}]
   (let [pk (:pubkey-hex id)
         priv (:privkey-bytes id)
+        pid (:principal-id (env2-h/signer-for-key priv))
         seq-n 1
         epoch 10
-        msg-id (hub-msg/compute-broadcast-msg-id subnet-id pk seq-n text)
+        msg-id (hub-msg/compute-broadcast-msg-id subnet-id pid seq-n text)
         dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
-        sig-str (hub-msg/canonical-broadcast-str subnet-id pk seq-n msg-id text epoch dac-id)
+        sig-str (hub-msg/canonical-broadcast-str subnet-id pid seq-n msg-id text epoch dac-id)
         sig-hex (basalt/bytes->hex (crypto/sign priv (fressian/utf8->bytes sig-str)))
         inner (cond-> {:bitecho/type :p2p-broadcast
                        :type :p2p-broadcast
-                       :sender pk
-                       :from pk
+                       :sender pid
+                       :from pid
                        :seq seq-n
                        :msg-id msg-id
                        :subnet-id subnet-id
@@ -64,7 +66,9 @@
                        :signature sig-hex}
                 (map? dac) (assoc :dac dac))
         inner-bytes (fressian/encode-canonical inner)]
-    (hub-common/build-gossip-envelope pk priv inner-bytes burn-amt subnet-id)))
+    (env2-h/upgrade-env
+     (hub-common/build-gossip-envelope pk priv inner-bytes burn-amt subnet-id)
+     priv)))
 
 ;; =============================================================================
 ;; U1 — Directory Anti-Hijack (Sticky Owner Lock, PoP<->Path Binding, Reserved)
@@ -230,12 +234,12 @@
         anchor (make-ed-id "u4-anchor")
         dac-holder (make-ed-id "u4-dac-holder")
         valid-dac (hub-econ/create-dac (:privkey-bytes anchor)
-                                         {:anchor-pubkey (:pubkey-hex anchor)
-                                          :agent-pubkey (:pubkey-hex dac-holder)
-                                          :issued-epoch 1
-                                          :expires-epoch 1000
-                                          :max-spend-per-epoch 1000
-                                          :scopes ["broadcast"]})
+                                       {:anchor-pubkey (:pubkey-hex anchor)
+                                        :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))
+                                        :issued-epoch 1
+                                        :expires-epoch 1000
+                                        :max-spend-per-epoch 1000
+                                        :scopes ["broadcast"]})
         ;; Fresh cold-boot relay state with ZERO explicit :subnet-policies passed!
         st-cold (relay/init-relay-state {:min-signaling-burn 100})]
     (testing "U4 Cold-boot fail-closed: fresh 0-ECH/0-DAC stranger CANNOT speak on any private Circle subnet"
@@ -292,11 +296,13 @@
                                                     :subnet-id "chat/simon-nexus-axiom"
                                                     :text "impersonated circle message"
                                                     :epoch 10})
-            spoof-env (hub-common/build-gossip-envelope (:pubkey-hex stranger)
-                                                        (:privkey-bytes stranger)
-                                                        spoof-inner
-                                                        0
-                                                        "chat/simon-nexus-axiom")
+            spoof-env (env2-h/upgrade-env
+                       (hub-common/build-gossip-envelope (:pubkey-hex stranger)
+                                                         (:privkey-bytes stranger)
+                                                         spoof-inner
+                                                         0
+                                                         "chat/simon-nexus-axiom")
+                       (:privkey-bytes stranger))
             r-spoof (relay/reduce-relay st-cold {:type :relay-submit :envelope spoof-env :now-ms 1004})]
         (is (false? (:ok? r-spoof)) "Outer/inner sender mismatch must fail closed")
         (is (= :subnet-speak-denied (:error r-spoof)))
@@ -304,12 +310,12 @@
 
     (testing "Axiom 1a M2: expired DAC with attacker-spoofed old inner :epoch (and cold-boot unsynced epoch 0) fails closed"
       (let [expired-dac (hub-econ/create-dac (:privkey-bytes anchor)
-                                               {:anchor-pubkey (:pubkey-hex anchor)
-                                                :agent-pubkey (:pubkey-hex dac-holder)
-                                                :issued-epoch 1
-                                                :expires-epoch 50
-                                                :max-spend-per-epoch 1000
-                                                :scopes ["broadcast"]})
+                                             {:anchor-pubkey (:pubkey-hex anchor)
+                                              :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))
+                                              :issued-epoch 1
+                                              :expires-epoch 50
+                                              :max-spend-per-epoch 1000
+                                              :scopes ["broadcast"]})
             env-spoof-ep (make-signed-broadcast-gossip dac-holder "bitecho.org/team" 0 "expired dac" :dac expired-dac)
             st-unsynced (relay/init-relay-state
                          {:min-signaling-burn 100

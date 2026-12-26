@@ -6,6 +6,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -86,7 +87,7 @@
                                           :hop-count 0
                                           :signature "deadbeef"
                                           :sealed-envelope (fressian/encode-wire {:type :sealed-message})}
-                                     raw (fressian/encode-wire msg)
+                                     raw (fressian/encode-wire (env2-h/upgrade-env msg attacker-pk))
                                      res (hub-dispatch/handle-wire-payload
                                           st raw hub-priv
                                           {:transport-ip real-ip
@@ -205,11 +206,11 @@
                     :source-ip spoof-ip
                     :transport-ip spoof-ip
                     :signature "bad-sig"}
-          r1 (hub-dispatch/handle-wire-payload st0 bad-bind node-priv {:transport-ip real-ip :now-ms 5000})
+          r1 (hub-dispatch/handle-wire-payload st0 (env2-h/upgrade-env bad-bind peer-pk) node-priv {:transport-ip real-ip :now-ms 5000})
           r2 (hub-dispatch/handle-wire-payload (:state r1)
-                                             (assoc bad-bind :source-ip "198.51.100.100" :transport-ip "198.51.100.100")
-                                             node-priv
-                                             {:transport-ip real-ip :now-ms 5010})
+                                               (env2-h/upgrade-env (assoc bad-bind :source-ip "198.51.100.100" :transport-ip "198.51.100.100") peer-pk)
+                                               node-priv
+                                               {:transport-ip real-ip :now-ms 5010})
           def-st (:defense (:state r2))]
       (is (= (get-in r1 [:defense-decision :source-hash])
              (get-in r2 [:defense-decision :source-hash])))

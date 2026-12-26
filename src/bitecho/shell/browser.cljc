@@ -12,12 +12,14 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
+            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            #?(:cljs [bitecho.core.mesh :as core-mesh])
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
@@ -26,6 +28,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
             [bitecho.state.root :as state-root]
+            [bitecho.status.core :as status-core]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -3417,25 +3420,32 @@
    :payload {}})
 
 (defn sign-wire-rpc-envelope
-  "Wraps a canonical `:rpc-req` map in an Ed25519-authenticated `:agent-event` wire envelope
+  "Wraps a canonical `:rpc-req` map in an ML-DSA-65 signed Envelope v2 (`:v 2`)
    accepted by `core-mesh/unwrap-authenticated-agent-event` on full-node DataChannel/UDP listeners.
-   Returns `nil` fail-closed when `pubkey-hex` or `privkey` is missing."
-  [rpc-req pubkey-hex privkey]
-  (when (and (map? rpc-req)
-             (string? pubkey-hex)
-             (not (str/blank? pubkey-hex))
-             (some? privkey))
-    (let [clean (dissoc rpc-req :sender :sender-pubkey-bytes :rng)
-          sub-id (str (or (:subnet-id clean) "global"))
-          sb (crypto/canonical-signing-bytes [pubkey-hex (crypto/canonicalize-agent-event clean)])
-          sig (crypto/sign privkey sb)
-          sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
-      {:protocol-version hub-pers/current-wire-version
-       :wire-format hub-pers/current-wire-format
-       :subnet-id sub-id
-       :agent-pubkey pubkey-hex
-       :event clean
-       :signature sig-hex})))
+   Returns `nil` fail-closed when `pubkey-hex` or `privkey`/signer is missing."
+  ([rpc-req pubkey-hex privkey]
+   (sign-wire-rpc-envelope rpc-req pubkey-hex privkey nil))
+  ([rpc-req pubkey-hex privkey opts]
+   (when (and (map? rpc-req)
+              (string? pubkey-hex)
+              (not (str/blank? pubkey-hex))
+              (or (some? (:mldsa65-signer opts)) (some? privkey)))
+     (let [clean (dissoc rpc-req :sender :sender-pubkey-bytes :rng)
+           pqc-signer (or (:mldsa65-signer opts)
+                          (when (fressian/bytes? privkey)
+                            (let [dkp (pqc/mldsa65-keygen-deterministic
+                                       (crypto/sha256 (fressian/concat-bytes
+                                                       (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2:")
+                                                       privkey)))]
+                              (when (:ok? dkp)
+                                {:signer-alg :mldsa65
+                                 :signer-pk (:public-key dkp)
+                                 :signer-sk (:private-key dkp)
+                                 :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))
+           wres (core-mesh/wrap-agent-event-detailed clean pubkey-hex privkey nil
+                                                     (assoc (or opts {}) :mldsa65-signer pqc-signer :envelope-v2-emit? true))]
+       (when (and (:ok? wres) (map? (:envelope wres)))
+         (:envelope wres))))))
 
 ;; =============================================================================
 ;; BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Single-Authority P2P Liveness & Failover
@@ -4119,23 +4129,20 @@
 (def ^:private default-browser-env2-policy
   {:ok? true
    :envelope-v2-read? true
-   :envelope-v2-emit? false
-   :envelope-v2-pin-enforce? false
-   :envelope-v2-pin-persist? false
-   :envelope-v2-unpin-epoch nil
-   :env2-pin-status "shadow-disabled"})
+   :envelope-v2-emit? true
+   :envelope-v2-pin-enforce? true
+   :env2-pin-status "enforcing"})
 
 (def ^:private browser-env2-opt-specs
   [[:envelope-v2-read? :envelopeV2Read true]
    [:envelope-v2-emit? :envelopeV2Emit true]
-   [:envelope-v2-pin-persist? :envelopeV2PinPersist true]
-   [:envelope-v2-pin-enforce? :envelopeV2PinEnforce true]
-   [:envelope-v2-unpin-epoch :envelopeV2UnpinEpoch false]])
+   [:envelope-v2-pin-enforce? :envelopeV2PinEnforce true]])
 
 (defn apply-browser-env2-opts
-  "Pure Wave 48 helper: applies any explicitly provided kebab-case or camelCase Envelope v2
-   options from `opts-map` onto `[:light-state]`, `[:explicit-env2-keys]`, and
-   `[:light-state :envelope-v2-explicit-cli-keys]` (no-op on omitted keys or nil booleans)."
+  "Pure Gate G-A (Wave 49b) helper: applies any explicitly provided kebab-case or camelCase
+   Envelope v2 options from `opts-map` onto `[:light-state]`, `[:explicit-env2-keys]`, and
+   `[:light-state :envelope-v2-explicit-cli-keys]`. Deprecated `:envelopeV2PinPersist` /
+   `:envelope-v2-pin-persist?` keys are cleanly ignored as rolling-upgrade no-ops."
   [node opts-map]
   (if-not (and (map? node) (map? opts-map))
     node
@@ -4154,8 +4161,7 @@
 
 (defn preserve-restored-env2-light-state
   "Preserves active boot/explicit Envelope v2 flags from `curr` onto a restored `loaded-light`
-   (IndexedDB / backup restore) so pre-Wave-48 persisted snapshots never clobber boot cutover
-   or `?env2=false` rollback flags."
+   (IndexedDB / backup restore) so persisted snapshots never clobber boot flags."
   [curr loaded-light]
   (let [ks (set (or (:explicit-env2-keys curr)
                     (get-in curr [:light-state :envelope-v2-explicit-cli-keys])))]
@@ -4168,8 +4174,8 @@
 (defn resolve-browser-env2-policy
   "Resolves effective browser Envelope v2 policy uniting explicit local/CLI flags
    with an optional verified 2-of-3 `:config-pointer-env2-override` (`:domains :envelope-v2`).
-   Strictly default-OFF (`:envelope-v2-emit? false`); explicit local `:envelope-v2-emit? false`
-   always wins for instant rollback. Invalid overrides and unwired pin flags fail closed."
+   Gate G-A (Wave 49b): defaults unconditionally to `:v 2` (`read/emit/pin-enforce = true`,
+   `env2-pin-status = \"enforcing\"`) at `t=0` and fails closed to `:v 2`-only on invalid overrides."
   [node]
   (let [light-st (when (map? node) (:light-state node))
         explicit-keys (set (or (:explicit-env2-keys node)
@@ -4188,12 +4194,11 @@
                    :config-pointer-override ptr-ovr})]
     (if-not (true? (:ok? resolved))
       (assoc default-browser-env2-policy
-             :env2-pin-status "shadow-disabled"
+             :env2-pin-status "enforcing"
              :policy-error (or (:error resolved) :invalid-env2-policy))
-      (assoc resolved :env2-pin-status (cond
-                                         (true? (:envelope-v2-pin-enforce? resolved)) "enforcing"
-                                         (true? (:envelope-v2-pin-persist? resolved)) "shadow-active"
-                                         :else "shadow-disabled")))))
+      (assoc resolved :env2-pin-status (if (true? (:envelope-v2-pin-enforce? resolved))
+                                         "enforcing"
+                                         "disabled")))))
 
 (defn build-browser-mldsa65-signer
   "Returns canonical unlocked ML-DSA-65 signer map (aligned with Vector seq 1786):
@@ -4250,16 +4255,6 @@
           ids (if root [norm root] [norm])]
       (into (set ids) (mapcat #(principal/identity-alias-set % alias-reg) ids)))))
 
-(defn- browser-sender-pinned?
-  "Checks whether `sender` (or any canonical principal/rotation alias in `alias-reg`)
-   is pinned in `e2` `:tier-a-pins` or `:tier-b-pins`."
-  [e2 sender alias-reg]
-  (when (map? e2)
-    (when-let [aliases (browser-identity-aliases sender alias-reg)]
-      (let [ta (or (:tier-a-pins e2) {})
-            tb (or (:tier-b-pins e2) {})]
-        (boolean (some #(or (contains? ta %) (contains? tb %)) aliases))))))
-
 (defn p2p-link-bind-outer-from-matches?
   "G-E (`E3` / `Lumen 780 L1`): Ensures that for a `:v 2` `:p2p-link-bind` frame, the outer
    envelope `:from` matches inner `:sender` (exact normalized match or `:rotation-registry`
@@ -4284,104 +4279,64 @@
                            (get-in sess [:p2p :phase])))))
 
 (defn record-browser-inbound-env2-event
-  "Wave 41 D2 (`Lumen 711 L2`) + Wave 42 D1b (`Lumen 715 L2`): Pure browser inbound Envelope v2
-   counter & shadow-pin downgrade splitter.
-   - Enforces Authenticate-Before-Pin (fail-closed): unauthenticated `:v2` never pins and never
-     bumps `:env2-rx-count` (counted under `:env2-unauthenticated-v2-ignored`); unauthenticated
-     `:v1` never spoofs `:env2-would-reject-downgrade-count` (counted under
-     `:env2-unauthenticated-v1-ignored`).
-   - Resolves canonical peer roots & `:rotation-registry` aliases across `64-hex`/`88-hex`/`ech1`/`echp1`
-     both when delegating to `shadow-pin-obs-fn` and in pure fallback mode.
-   - Accepts optional `shadow-pin-obs-fn` (`(f env2-state obs) -> [next-state fx]`) to keep
-     `bitecho.shell.browser` free of transitive `bitecho.rpc.envelope-v2` requires (S5 §5.7)."
+  "Gate G-A (Wave 49b): Pure browser inbound Envelope v2 counter & unconditional `:v 1` rejection.
+   - `:v2` authenticated -> bumps `:env2-rx-count`; unauthenticated -> bumps `:env2-unauthenticated-v2-ignored`.
+   - `:rejected` -> bumps `:env2-rejected-count`.
+   - `:v1` (or retired v1 agent frame) -> unconditionally rejects with `:env2-v1-wire-retired`,
+     bumping `:env2-rejected-count` and `:env2-v1-wire-retired`, and setting
+     `:last-env2-downgrade-rejected? true` / `:last-env2-downgrade-reason :env2-v1-wire-retired`."
   ([node env env2-kind]
    (record-browser-inbound-env2-event node env env2-kind nil nil))
-  ([node env env2-kind shadow-pin-obs-fn]
-   (record-browser-inbound-env2-event node env env2-kind shadow-pin-obs-fn nil))
-  ([node env env2-kind shadow-pin-obs-fn opts]
+  ([node env env2-kind _legacy-obs-fn]
+   (record-browser-inbound-env2-event node env env2-kind nil nil))
+  ([node _env env2-kind _legacy-obs-fn opts]
    (let [opts-m (if (map? opts) opts {})
          authenticated? (true? (:authenticated? opts-m))
-         ls (:light-state node)
-         alias-reg (or (:alias-registry opts-m) (:rotation-registry ls))
-         pol (resolve-browser-env2-policy node)
-         base-node (assoc node :last-env2-downgrade-rejected? false :last-env2-downgrade-reason nil)
-         enforce? (true? (:envelope-v2-pin-enforce? pol))
-         can-obs? (fn [s] (and (fn? shadow-pin-obs-fn) (true? (:envelope-v2-pin-persist? pol)) (string? s) (not (str/blank? s))))
-         obs-pin (fn [s wire-v extra]
-                   (shadow-pin-obs-fn
-                    (:env2-state ls)
-                    (merge {:peer-id s :wire-version wire-v :authenticated? true
-                            :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
-                            :alias-registry alias-reg :pin-persist? true
-                            :unpin-epoch (:envelope-v2-unpin-epoch pol) :transport-tag :browser}
-                           extra)))]
+         base-node (assoc node :last-env2-downgrade-rejected? false :last-env2-downgrade-reason nil)]
      (case env2-kind
        :v2
        (if-not authenticated?
          (bump-browser-env2-counter base-node :env2-unauthenticated-v2-ignored)
-         (let [n1 (bump-browser-env2-counter base-node :env2-rx-count)
-               sender (when (map? env) (or (:from env) (:sender env) (:agent-pubkey env)))]
-           (if (can-obs? sender)
-             (assoc-in n1 [:light-state :env2-state] (first (obs-pin sender :v2 nil)))
-             n1)))
+         (bump-browser-env2-counter base-node :env2-rx-count))
 
        :rejected
        (bump-browser-env2-counter base-node :env2-rejected-count)
 
        (if-not authenticated?
          (bump-browser-env2-counter base-node :env2-unauthenticated-v1-ignored)
-         (let [sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
-               [e2' downgrade?]
-               (if (can-obs? sender)
-                 (let [[next-e2 fx] (obs-pin sender :v1 {:pin-enforce? enforce?})]
-                   [next-e2 (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))])
-                 [nil (browser-sender-pinned? (:env2-state ls) sender alias-reg)])
-               n1 (-> base-node
-                      (bump-browser-env2-counter (if downgrade? :env2-would-reject-downgrade-count :env2-unpinned-v1-rx-count))
-                      (cond-> (some? e2') (assoc-in [:light-state :env2-state] e2')))]
-           (if enforce?
-             (-> n1
-                 (bump-browser-env2-counter :env2-rejected-count)
-                 (assoc :last-env2-downgrade-rejected? true
-                        :last-env2-downgrade-reason (if downgrade? :env2-downgrade-rejected :env2-v1-wire-retired)))
-             n1)))))))
+         (-> base-node
+             (bump-browser-env2-counter :env2-rejected-count)
+             (bump-browser-env2-counter :env2-v1-wire-retired)
+             (assoc :last-env2-downgrade-rejected? true
+                    :last-env2-downgrade-reason :env2-v1-wire-retired)))))))
 
 (defn build-browser-env2-counters
-  "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (aligned with 30B/31B)."
+  "Returns unified wire-JSON Envelope v2 counter map for `getStatus()`."
   [light-st]
   (let [diag (or (:diagnostics light-st) {})
-        e2-st (:env2-state light-st)
-        sh-stats (or (:shadow-pin-stats e2-st) {})
         lv #(long (or (get %1 %2) 0))
-        mx #(max (lv sh-stats %1) (lv diag %2))
         explicit (set (or (:envelope-v2-explicit-cli-keys light-st) (:explicit-env2-keys light-st) #{}))
         pol (flags/resolve-effective-envelope-v2-policy
-             (select-keys light-st [:envelope-v2-read? :envelope-v2-emit?
-                                    :envelope-v2-pin-enforce? :envelope-v2-pin-persist?
-                                    :envelope-v2-unpin-epoch])
+             (select-keys light-st [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
              {:explicit-cli-keys explicit :config-pointer-override (:config-pointer-env2-override light-st)})
         ok-pol? (true? (:ok? pol))]
     {"env2_tx_count" (lv diag :env2-tx-count)
      "env2_rx_count" (lv diag :env2-rx-count)
-     "env2_fallback_v1_count" (lv diag :env2-fallback-v1-count)
      "env2_rejected_count" (lv diag :env2-rejected-count)
+     "env2_v1_wire_retired_count" (lv diag :env2-v1-wire-retired)
      "env2_forbidden_wire_backref" (lv diag :env2-forbidden-wire-backref)
      "env2_sign_failed" (lv diag :env2-sign-failed)
      "wire_bounds_exceeded" (lv diag :wire-bounds-exceeded)
-     "env2_pin_persisted_count" (+ (count (or (:tier-a-pins e2-st) {})) (count (or (:tier-b-pins e2-st) {})))
-     "env2_would_reject_downgrade_count" (mx :would-reject-downgrade-count :env2-would-reject-downgrade-count)
-     "env2_unpinned_v1_rx_count" (mx :unpinned-v1-rx-count :env2-unpinned-v1-rx-count)
-     "env2_mixed_subnet_v1_gossip_allowed_count" 0
-     "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
-     "env2_pin_status" (cond (and ok-pol? (true? (:envelope-v2-pin-enforce? pol))) "enforcing"
-                             (and ok-pol? (true? (:envelope-v2-pin-persist? pol))) "shadow-active"
-                             :else "shadow-disabled")}))
+     "env2_pin_status" (if (or (not ok-pol?) (true? (:envelope-v2-pin-enforce? pol)))
+                         "enforcing"
+                         "disabled")}))
 
 (defn env2-rejection-detail-counter
   "Maps a bounded-decode or Envelope v2 error keyword to its specific W5 counter key, or `nil`."
   [err-kw]
   (let [nm (when (keyword? err-kw) (name err-kw))]
     (cond
+      (= err-kw :env2-v1-wire-retired) :env2-v1-wire-retired
       (= err-kw :env2-forbidden-wire-backref) :env2-forbidden-wire-backref
       (or (contains? #{:wire-bounds-exceeded :wire-size-exceeded :wire-depth-exceeded
                        :wire-nodes-exceeded :wire-collection-len-exceeded :decompressed-size-exceeded}
@@ -4392,46 +4347,43 @@
       :else nil)))
 
 (defn upgrade-browser-outbound-envelope
-  "Pure Wave 30C outbound Envelope v2 upgrade helper (fixes Vector seq 1788 M1).
-   Checks `:agent-pubkey` (canonical `core-mesh/wrap-agent-event-v1` field) with `:pubkey` fallback.
-   Returns `{:envelope eff-env :counter-k (:env2-tx-count|:env2-fallback-v1-count|nil)}`.
-   Zero-cost no-op when effective `:envelope-v2-emit?` is `false`."
+  "Pure Gate G-A (Wave 49b) outbound Envelope v2 wrapper.
+   Unconditionally wraps outbound agent frames as `:v 2` via `wrap-fn`; fails closed
+   (`{:ok? false :envelope nil :counter-k :env2-sign-failed :error ... :diagnose ...}`)
+   if PQC signer is missing or signing fails (NEVER falls back to `:v 1`)."
   [node env extra-opts wrap-fn]
   (let [wrap-opts (build-browser-env2-opts node extra-opts)
-        emit-v2? (true? (:envelope-v2-emit? wrap-opts))
-        env-pk (when (map? env) (or (:agent-pubkey env) (:pubkey env)))]
+        env-pk (when (map? env) (or (:agent-pubkey env) (:pubkey env)))
+        fail (fn [err diag]
+               {:ok? false
+                :envelope nil
+                :counter-k :env2-sign-failed
+                :error (or err :env2-sign-failed)
+                :diagnose (or diag {:effect :diagnose :type :diagnose :reason (or err :env2-sign-failed)})})]
     (cond
-      (not emit-v2?)
-      {:envelope env :counter-k nil}
-
       (and (map? env) (= 2 (or (:v env) (:wire-version env))))
-      {:envelope env :counter-k :env2-tx-count}
+      {:ok? true :envelope env :counter-k :env2-tx-count}
 
       (and (map? env)
            (map? (:event env))
            (string? env-pk)
-           (some? (:private-key (:keypair node)))
            (fn? wrap-fn))
-      (let [wrapped (wrap-fn (:event env) env-pk (:private-key (:keypair node)) (:dac env) wrap-opts)]
-        {:envelope (:envelope wrapped)
-         :counter-k (if (= :v2 (:wire-version wrapped))
-                      :env2-tx-count
-                      :env2-fallback-v1-count)})
+      (let [wrapped (wrap-fn (:event env) env-pk (get-in node [:keypair :private-key]) (:dac env) wrap-opts)]
+        (if (and (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
+          {:ok? true :envelope (:envelope wrapped) :counter-k :env2-tx-count}
+          (fail (or (:error wrapped) (:reason wrapped)) (:diagnose wrapped))))
 
       (and (map? env)
            (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
            (string? (:sender env))
-           (some? (:private-key (:keypair node)))
            (fn? wrap-fn))
-      (let [wrapped (wrap-fn env (:sender env) (:private-key (:keypair node)) nil wrap-opts)]
-        {:envelope (:envelope wrapped)
-         :counter-k (if (= :v2 (:wire-version wrapped))
-                      :env2-tx-count
-                      :env2-fallback-v1-count)})
+      (let [wrapped (wrap-fn env (:sender env) (get-in node [:keypair :private-key]) nil wrap-opts)]
+        (if (and (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
+          {:ok? true :envelope (:envelope wrapped) :counter-k :env2-tx-count}
+          (fail (or (:error wrapped) (:reason wrapped)) (:diagnose wrapped))))
 
       :else
-      {:envelope env
-       :counter-k (when (map? env) :env2-fallback-v1-count)})))
+      (fail :env2-unsupported-outbound-envelope nil))))
 
 (defn classify-inbound-env2-event
   "Classifies an inbound envelope/result for W5 RX/rejection counting (`:v2`, `:rejected`, or `nil`)."
@@ -4449,55 +4401,89 @@
 
         :else nil))))
 
+(defn- safe-browser-has?
+  [m k]
+  (when (map? m)
+    (try (contains? m k) (catch #?(:clj Throwable :cljs :default) _ false))))
+
+(defn- browser-v1-agent-wire-frame?
+  [m]
+  (boolean
+   (and (map? m)
+        (not= 2 (when (safe-browser-has? m :v) (get m :v)))
+        (or (and (safe-browser-has? m :agent-pubkey)
+                 (safe-browser-has? m :event)
+                 (map? (get m :event)))
+            (and (safe-browser-has? m :event)
+                 (map? (get m :event))
+                 (keyword? (get-in m [:event :type])))
+            (contains? #{:p2p-link-bind :rpc-req :peer-rpc-req}
+                       (or (when (safe-browser-has? m :type) (get m :type))
+                           (when (safe-browser-has? m :bitecho/type) (get m :bitecho/type))))))))
+
 (defn decode-browser-wire-bounded
-  "Wave 31C/32C bounded browser wire decoder (Risk 10 bounded decode, Risk 5a zero silent drops,
-   30C L1 `:v`/`:wire-version` preservation, 31C L1 strict-v2 enforcement in production path).
-   For v1-compat dual-read (default), bases bounds on `fressian/default-v1-compat-decode-opts`
-   (`:max-depth 64`, `:max-nodes 131072`, `:max-collection-len 65536`, scalar-only backrefs,
-   `tag-bigint`/`tag-sym` allowed, unsafe tags blocked) with `:class :cas-chunk` (256 KiB).
-   Whenever a decoded frame classifies as `:v2` (even on 1-arity calls) OR `:strict-v2?` is
-   truthy, enforces `fressian/default-bounded-decode-opts` with `:class :cas-chunk` and
-   `:allow-backrefs? false` (strict bounds always win over caller opts)."
+  "Gate G-A (Wave 49b) bounded browser wire decoder:
+   - Unconditionally rejects retired `:v 1` agent wire frames fail-closed with `:env2-v1-wire-retired`
+     and a Rule 5 `:diagnose` map (zero silent drops).
+   - Enforces strict v2 bounds (`default-bounded-decode-opts`, `:class :cas-chunk`, `:allow-backrefs? false`)
+     on all `:v 2` frames.
+   - Preserves non-agent protocol payloads (validator snapshots, chunked blobs, BFT consensus, relay control)."
   ([raw-or-bytes] (decode-browser-wire-bounded raw-or-bytes nil))
   ([raw-or-bytes opts]
-   (if (map? raw-or-bytes)
-     {:ok? true
-      :value raw-or-bytes
-      :env2-kind (classify-inbound-env2-event raw-or-bytes)}
-     (let [strict-v2? (boolean (:strict-v2? opts))
-           clean-opts (dissoc opts :strict-v2?)
-           strict-opts (assoc fressian/default-bounded-decode-opts
-                              :class :cas-chunk
-                              :allow-backrefs? false)
-           v1-opts (merge (assoc fressian/default-v1-compat-decode-opts
-                                 :class :cas-chunk)
-                          clean-opts)
-           strict-merged (merge clean-opts strict-opts)
-           fail-res (fn [dr]
-                      (let [err-kw (or (:error dr) :wire-decode-failed)]
-                        {:ok? false
-                         :error err-kw
-                         :env2-kind :rejected
-                         :diagnose {:type "diagnose"
-                                    :kind :browser-wire-decode-rejected
-                                    :reason (name err-kw)}}))
-           dr (fressian/decode-wire-bounded raw-or-bytes (if strict-v2? strict-merged v1-opts))]
-       (if-not (true? (:ok? dr))
-         (fail-res dr)
-         (let [v (:value dr)
-               kind (classify-inbound-env2-event v)]
-           (if (and (not strict-v2?) (= :v2 kind))
-             (let [sr (fressian/decode-wire-bounded raw-or-bytes strict-merged)]
-               (if (true? (:ok? sr))
-                 {:ok? true
-                  :value (:value sr)
-                  :env2-kind :v2
-                  :stats (:stats sr)}
-                 (fail-res sr)))
-             {:ok? true
-              :value v
-              :env2-kind kind
-              :stats (:stats dr)})))))))
+   (let [v1-retired {:ok? false
+                     :error :env2-v1-wire-retired
+                     :env2-kind :rejected
+                     :diagnose {:effect :diagnose
+                                :type "diagnose"
+                                :kind :browser-wire-decode-rejected
+                                :reason "env2-v1-wire-retired"}}]
+     (if (map? raw-or-bytes)
+       (if (browser-v1-agent-wire-frame? raw-or-bytes)
+         v1-retired
+         {:ok? true
+          :value raw-or-bytes
+          :env2-kind (classify-inbound-env2-event raw-or-bytes)})
+       (let [strict-v2? (boolean (:strict-v2? opts))
+             clean-opts (dissoc opts :strict-v2?)
+             strict-opts (assoc fressian/default-bounded-decode-opts
+                                :class :cas-chunk
+                                :allow-backrefs? false)
+             v1-opts (merge (assoc fressian/default-v1-compat-decode-opts
+                                   :class :cas-chunk)
+                            clean-opts)
+             strict-merged (merge clean-opts strict-opts)
+             fail-res (fn [dr]
+                        (let [err-kw (or (:error dr) :wire-decode-failed)]
+                          {:ok? false
+                           :error err-kw
+                           :env2-kind :rejected
+                           :diagnose {:effect :diagnose
+                                      :type "diagnose"
+                                      :kind :browser-wire-decode-rejected
+                                      :reason (name err-kw)}}))
+             dr (fressian/decode-wire-bounded raw-or-bytes (if strict-v2? strict-merged v1-opts))]
+         (if-not (true? (:ok? dr))
+           (fail-res dr)
+           (let [v (:value dr)
+                 kind (classify-inbound-env2-event v)]
+             (cond
+               (browser-v1-agent-wire-frame? v)
+               v1-retired
+
+               (and (not strict-v2?) (= :v2 kind))
+               (let [sr (fressian/decode-wire-bounded raw-or-bytes strict-merged)]
+                 (if (true? (:ok? sr))
+                   {:ok? true
+                    :value (:value sr)
+                    :env2-kind :v2
+                    :stats (:stats sr)}
+                   (fail-res sr)))
+
+               :else
+               {:ok? true
+                :value v
+                :env2-kind kind
+                :stats (:stats dr)}))))))))
 
 ;; =============================================================================
 ;; Wave 40: Pure Browser Backup/Storage-RPC Helpers, Peer Selection & Env2 Caps
@@ -4756,3 +4742,231 @@
       (and (= tool-name "bitecho_ctl") (= cmd "rpc"))
       (-> (assoc-in ["params" "arguments" "args" "app_origin"] (:app-origin id-chk))
           (assoc-in ["params" "arguments" "args" "app_cid"] (:cid id-chk))))))
+
+(def ^:private browser-storage-rpc-env2-snapshot-keys
+  [:env2-state
+   :envelope-v2-read?
+   :envelope-v2-emit?
+   :envelope-v2-pin-enforce?
+   :envelope-v2-explicit-cli-keys
+   :config-pointer-env2-override])
+
+(defn resolve-browser-principal-summary
+  "Gate G-A (`Axiom 3262`): Derives effective browser `principal-id`, `sig-alg`, and
+   `hybrid-broadcast-pqc?` from `[:light-state]` falling back to verified in-memory
+   `:live-mldsa65` credentials (`principal/derive-principal-id :mldsa65 ...` / `\"mldsa65\"`)
+   so `security_flags.principal_id` and `security_flags.sig_alg` never report `null` while
+   actively signing `:v 2` frames with ML-DSA-65. Fails closed if `:live-mldsa65` diverges
+   from rotated `[:light-state :principal-id]`."
+  ([node] (resolve-browser-principal-summary node nil))
+  ([node pubkey-hex]
+   (let [light-st (when (map? node) (:light-state node))
+         ls-pid (when (non-blank-str? (:principal-id light-st))
+                  (str/trim (:principal-id light-st)))
+         ls-alg (let [a (:sig-alg light-st)]
+                  (cond
+                    (keyword? a) (name a)
+                    (non-blank-str? a) (str/trim a)
+                    :else nil))
+         eff-pk (or pubkey-hex
+                    (:pubkey light-st)
+                    (when-let [pk (get-in node [:keypair :public-key])]
+                      (try (str/lower-case (basalt/bytes->hex pk))
+                           (catch #?(:clj Throwable :cljs :default) _ nil))))
+         live (when (map? node) (:live-mldsa65 node))
+         chk (when (map? live)
+               (verify-live-mldsa65-principal-binding ls-pid live eff-pk))
+         live-ok? (true? (:ok? chk))
+         live-pid (when live-ok?
+                    (or (when (non-blank-str? (:principal-id chk)) (:principal-id chk))
+                        (when (non-blank-str? (:principal-id live)) (:principal-id live))
+                        (when-let [pk (or (:mldsa65-pk-hex live) (:public-key live))]
+                          (let [d (try (principal/derive-principal-id :mldsa65 pk)
+                                       (catch #?(:clj Throwable :cljs :default) _ nil))]
+                            (when (:ok? d) (:principal-id d))))))
+         eff-pid (or ls-pid live-pid)
+         eff-alg (or ls-alg (when live-pid "mldsa65"))]
+     {:principal-id eff-pid
+      :sig-alg eff-alg
+      :hybrid-broadcast-pqc? live-ok?})))
+
+(defn build-browser-storage-rpc-opts
+  "Gate G-A (`Axiom 3262`): Enriches browser Storage-RPC `base-opts` with hydrated
+   `:mldsa65-signer` + effective `:envelope-v2-*` policy and preserves Envelope v2
+   policy/state keys on `:state-snapshot` so `:blob-get-chunk`, `:blob-put-chunk`,
+   `:pointer-put`, and chunk manifest reassembly emit signed `:v 2` frames."
+  [node base-opts]
+  (let [base (if (map? base-opts) base-opts {})
+        policy (resolve-browser-env2-policy node)
+        env2-opts (build-browser-env2-opts node base)
+        light-st (when (map? node) (:light-state node))
+        env2-snap (when (map? light-st)
+                    (select-keys light-st browser-storage-rpc-env2-snapshot-keys))
+        existing-snap (:state-snapshot base)
+        merged-snap (cond
+                      (and (map? existing-snap) (seq env2-snap))
+                      (merge env2-snap existing-snap)
+                      (map? existing-snap) existing-snap
+                      (seq env2-snap) env2-snap
+                      :else nil)
+        eff-signer (or (:mldsa65-signer base)
+                       (:signer base)
+                       (:mldsa65-signer env2-opts))]
+    (cond-> (merge {:envelope-v2-read? (if (contains? policy :envelope-v2-read?)
+                                         (boolean (:envelope-v2-read? policy))
+                                         true)
+                    :envelope-v2-emit? (if (contains? policy :envelope-v2-emit?)
+                                         (boolean (:envelope-v2-emit? policy))
+                                         true)
+                    :envelope-v2-pin-enforce? (if (contains? policy :envelope-v2-pin-enforce?)
+                                                (boolean (:envelope-v2-pin-enforce? policy))
+                                                true)}
+                   env2-opts
+                   base)
+      eff-signer (assoc :mldsa65-signer eff-signer)
+      (some? merged-snap) (assoc :state-snapshot merged-snap))))
+
+(defn assemble-browser-status
+  "Pure canonical browser `getStatus()` status map assembler (extracted from `browser_main.cljs`)."
+  [node {:keys [now-ms open-channels pubkey-hex keystore-security-tier hardware-locked?
+                default-petnames cache-storage format-recent-events-fn format-peers-fn redact-fn]}]
+  (let [conn (:conn node)
+        diag (:diagnostics conn)
+        mesh-conns (:mesh-conns node)
+        has-mesh-peers? (pos? (count (:peers mesh-conns)))
+        mesh-summary (when has-mesh-peers? (summarize-mesh-diagnostics mesh-conns))
+        light-st (:light-state node)
+        connected-nodes (if has-mesh-peers?
+                          (if (seq open-channels)
+                            (filterv (set (or (:open-peers mesh-summary) [])) open-channels)
+                            (or (:open-peers mesh-summary) []))
+                          (vec (or open-channels [])))
+        user-disconnected? (true? (:user-disconnected? node))
+        relay-fallback-active? (and (empty? connected-nodes)
+                                    (not user-disconnected?)
+                                    (boolean (or (:relay-fallback-active? node)
+                                                 (some? (:relay-poll-timer node)))))
+        core-diags (or (:diagnostics light-st) {})
+        closed-nodes (or (:closed-peers mesh-summary) [])
+        dialing-nodes (or (:dialing-peers mesh-summary) [])
+        degraded? (and (not user-disconnected?) (boolean (:degraded? mesh-summary)))
+        tr-str (select-effective-browser-transport
+                {:open-peer-count (count connected-nodes)
+                 :relay-fallback-active? relay-fallback-active?
+                 :conn-transport (:transport conn)
+                 :relay-url (:relay-url node)
+                 :user-disconnected? user-disconnected?})
+        src (if has-mesh-peers? mesh-summary diag)
+        g0 #(or (get src %) 0)
+        eff-gen (long (or (if has-mesh-peers? (:generation mesh-summary) (:generation conn)) 0))
+        eff-last-err (:last-error src)
+        eff-dropped (g0 :dropped)
+        eff-stale (g0 :ignored-stale)
+        eff-recent (if (fn? format-recent-events-fn) (format-recent-events-fn (:recent-events src)) [])
+        eff-peers (if (and has-mesh-peers? (fn? format-peers-fn)) (format-peers-fn (:peers mesh-summary)) {})
+        projected (project-light-state-liveness
+                   light-st
+                   {:mesh-open-peers (count connected-nodes)
+                    :relay-fallback-active? relay-fallback-active?
+                    :connection-error eff-last-err})
+        env2-policy (resolve-browser-env2-policy node)
+        env2-counters (build-browser-env2-counters light-st)
+        principal-summary (resolve-browser-principal-summary node pubkey-hex)
+        sec-flags-echo (flags/build-security-flags-echo
+                        {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+                         :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
+                         :trusted-dac-anchors (:trusted-dac-anchors light-st)
+                         :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance light-st)
+                         :trusted-deploy-authorities (:trusted-deploy-authorities light-st)
+                         :pin-version (:pin-version light-st)
+                         :auto-update-pointer (:auto-update-pointer light-st)
+                         :keystore-security-tier keystore-security-tier
+                         :principal-id (:principal-id principal-summary)
+                         :sig-alg (:sig-alg principal-summary)
+                         :envelope-v2-read? (if (contains? env2-policy :envelope-v2-read?) (boolean (:envelope-v2-read? env2-policy)) true)
+                         :envelope-v2-emit? (if (contains? env2-policy :envelope-v2-emit?) (boolean (:envelope-v2-emit? env2-policy)) true)
+                         :envelope-v2-pin-enforce? (if (contains? env2-policy :envelope-v2-pin-enforce?) (boolean (:envelope-v2-pin-enforce? env2-policy)) true)})
+        st-for-render (assoc (or light-st {})
+                             :pubkey pubkey-hex
+                             :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+                             :petnames (or (:petnames node) (:petnames light-st) default-petnames))
+        runtime-ctx {:runtime :browser
+                     :now-ms now-ms
+                     :version config/version
+                     :conn conn
+                     :user-disconnected? user-disconnected?
+                     :connected? (if user-disconnected? false (boolean (:connected? projected)))
+                     :transport-healthy? (if user-disconnected? false (boolean (:transport-healthy? projected)))
+                     :mesh-summary {:user-disconnected? user-disconnected?
+                                    :phase (if has-mesh-peers? (:phase mesh-summary) (:phase conn))
+                                    :generation eff-gen
+                                    :last-error eff-last-err
+                                    :dropped eff-dropped
+                                    :ignored-stale eff-stale
+                                    :open-peers connected-nodes
+                                    :dialing-peers dialing-nodes
+                                    :closed-peers closed-nodes
+                                    :relay-fallback-active? (boolean (:relay-fallback-active? projected))
+                                    :degraded? degraded?}
+                     :sync-state (:auto-sync node)
+                     :lock-state (:instance-lock node)
+                     :security-flags sec-flags-echo
+                     :storage (or cache-storage
+                                  (merge (cache/cache-storage-summary @*browser-cache-index*)
+                                         {:cache-budget-bytes cache/default-browser-max-cache-bytes}))}
+        canonical (status-core/render-status st-for-render runtime-ctx)
+        canon-diags (get canonical "diagnostics")
+        merged-diags (merge
+                      core-diags
+                      canon-diags
+                      env2-counters
+                      {"lastError" eff-last-err
+                       "ignoredStale" eff-stale
+                       "unsupportedFormatDropped" (g0 :unsupported-format-dropped)
+                       "backgroundThrottledEvents" (g0 :background-throttled-events)
+                       "iceDisconnects" (g0 :ice-disconnects)
+                       "iceReconnects" (g0 :ice-reconnects)
+                       "closeCount" (g0 :close-count)
+                       "dialFailures" (g0 :dial-failures)
+                       "eventListenerErrors" (long (or (:event-listener-errors diag) 0))
+                       "cidMismatch" (long (or (:cid-mismatch diag) 0))
+                       "lastIceState" (:last-ice-state src)
+                       "lastConnectionState" (:last-connection-state src)
+                       "totalPeers" (long (or (:total-peers mesh-summary) 0))
+                       "openPeers" connected-nodes
+                       "dialingPeers" dialing-nodes
+                       "closedPeers" closed-nodes
+                       "degraded" degraded?
+                       "peers" eff-peers
+                       "recentEvents" eff-recent})
+        redact (or redact-fn identity)
+        canonical-with-diags (assoc canonical
+                                    "diagnostics" merged-diags
+                                    "sessions" (redact (or (:sessions light-st) {})))
+        browser-extras {"peerId" (:peer-id node)
+                        "address" (when pubkey-hex (bech32m/pubkey->bech32m pubkey-hex "ech"))
+                        "principal_id" (:principal-id principal-summary)
+                        "sig_alg" (or (:sig-alg principal-summary) "ed25519")
+                        "hybrid_broadcast_pqc" (boolean (:hybrid-broadcast-pqc? principal-summary))
+                        "envelope_v2" env2-counters
+                        "hardwareLocked" (boolean hardware-locked?)
+                        "transport" tr-str
+                        "visibilityState" (or (:visibility-state mesh-summary) (:visibility-state conn) "visible")
+                        "burnedEch" (or (:burned-ech node) 0)
+                        "pendingOffers" (redact (or (:pending-offers light-st) {}))
+                        "broadcastInbox" (redact (or (:broadcast-inbox light-st) []))
+                        "chatHistory" (or (:chat-history node) [])}]
+    (status-core/project-browser-status canonical-with-diags browser-extras)))
+
+(defn format-http-fallback-error
+  "Vector 2028: Formats a non-OK raw HTTP artifact fallback error preserving any parsed JSON
+   `\"error\"` string alongside `\"http-<status>\"` instead of collapsing to bare `\"http-402\"`."
+  [status body-text]
+  (let [base (str "http-" status)
+        err-tok (when (non-blank-str? body-text)
+                  (let [m (re-find #"\"error\"\s*:\s*\"([^\"\\]+)\"" body-text)]
+                    (when (and (vector? m) (non-blank-str? (second m)))
+                      (str/trim (second m)))))]
+    (if err-tok
+      (str base ":" err-tok)
+      base)))

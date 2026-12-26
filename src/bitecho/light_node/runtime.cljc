@@ -5,10 +5,16 @@
    `bitecho.shell.light-node` (JVM) across `run-serve!`, `run-one-shot!`,
    `handle-serve-line!`, `dial-p2p-peer!`, `route-net-envelope!`, and
    `run-auto-sync-tick!`."
-  (:require [bitecho.config.flags :as flags]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
+            [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
@@ -107,13 +113,11 @@
                                  (contains? opts :envelope-v2-read?) (assoc :envelope-v2-read? (boolean (:envelope-v2-read? opts)))
                                  (contains? opts :envelope-v2-emit?) (assoc :envelope-v2-emit? (boolean (:envelope-v2-emit? opts)))
                                  (contains? opts :envelope-v2-pin-enforce?) (assoc :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? opts)))
-                                 (contains? opts :envelope-v2-pin-persist?) (assoc :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? opts)))
-                                 (some? (:envelope-v2-unpin-epoch opts)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch opts))
                                  (contains? opts :envelope-v2-explicit-cli-keys) (assoc :envelope-v2-explicit-cli-keys (set (:envelope-v2-explicit-cli-keys opts))))
              dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                           (:trusted-dac-anchors-spec opts)
                                                           (:trusted-dac-anchors bootstrap))
-             st (hub-pers/hydrate-persisted-env2-pins (:state dac-rec) {})
+             st (:state dac-rec)
              sec-echo (flags/security-flags->wire
                        (flags/build-security-flags-echo
                         {:subnet-id (:subnet-id st)
@@ -131,9 +135,12 @@
                          :envelope-v2-read? (if (contains? st :envelope-v2-read?)
                                               (boolean (:envelope-v2-read? st))
                                               true)
-                         :envelope-v2-emit? (boolean (:envelope-v2-emit? st false))
-                         :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? st false))
-                         :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? st false))}))
+                         :envelope-v2-emit? (if (contains? st :envelope-v2-emit?)
+                                              (boolean (:envelope-v2-emit? st))
+                                              true)
+                         :envelope-v2-pin-enforce? (if (contains? st :envelope-v2-pin-enforce?)
+                                                     (boolean (:envelope-v2-pin-enforce? st))
+                                                     true)}))
              stdout-evs (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
                                      (:stdout-events reconciled-res)))
                               (:stdout-events dac-rec))]
@@ -839,3 +846,60 @@
    :rpc_unknown_or_settled (long (get-in rt [:diagnostics :rpc-unknown-or-settled] 0))
    :rpc_duplicate_register (long (get-in rt [:diagnostics :rpc-duplicate-register] 0))
    :unexpected_runtime_phase (long (get-in rt [:diagnostics :unexpected-runtime-phase] 0))})
+
+(defn derive-cold-boot-mldsa65-signer
+  "Pure helper deriving a deterministic ephemeral ML-DSA-65 transport signer for unrotated
+   cold-boot unlocked identities (no rotated `echp1` `:principal-id`), matching browser
+   `hydrate-browser-live-mldsa65!`. Returns `nil` when locked or rotated without ML-DSA-65 SK."
+  [ident pqc-opts]
+  (let [exp-pid (or (:principal-id pqc-opts) (:principal-id ident))
+        rotated? (and (string? exp-pid) (not (str/blank? exp-pid))
+                      (str/starts-with? (str/lower-case (str/trim exp-pid)) "echp1"))
+        prov (:key-provider ident)
+        raw-sk (or (:privkey-bytes ident) (get-in ident [:keypair :private-key]) (get-in ident [:keypair :private]))]
+    (when (and (not rotated?) (not (:disable-derived-mldsa65? ident)) (or prov raw-sk))
+      (when-let [seed (or (when prov
+                            (try (kp/derive-domain-key prov "bitecho-bip047-mldsa65-seed-v2")
+                                 (catch #?(:clj Throwable :cljs :default) _ nil)))
+                          (when (fressian/bytes? raw-sk)
+                            (crypto/sha256 (fressian/concat-bytes (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2:") raw-sk))))]
+        (let [dkp (try (pqc/mldsa65-keygen-deterministic seed) (catch #?(:clj Throwable :cljs :default) _ nil))]
+          (when (:ok? dkp)
+            {:signer-alg :mldsa65
+             :signer-pk (:public-key dkp)
+             :signer-sk (:private-key dkp)
+             :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))))
+
+(defn upgrade-outbound-agent-envelope-v2
+  "Gate G-A (Wave 49b): Upgrades an internal agent envelope `{:agent-pubkey ... :event ...}`
+   to a signed `:v 2` Envelope via `wrap-fn` using `signer` (never falls back to `:v 1`).
+   Passes already-signed `:v 2` maps and non-agent maps through unchanged.
+   Throws ex-info fail-closed when an internal agent envelope cannot be signed as `:v 2`."
+  [env signer wrap-fn opts]
+  (if (and (map? env)
+           (not= 2 (:v env))
+           (string? (:agent-pubkey env))
+           (map? (:event env)))
+    (let [wres (wrap-fn (:event env) (:agent-pubkey env) nil (:dac env)
+                        (cond-> (assoc (or opts {}) :mldsa65-signer signer)
+                          (:subnet-id env) (assoc :subnet-id (:subnet-id env))))]
+      (if (and (:ok? wres) (map? (:envelope wres)))
+        (:envelope wres)
+        (throw (ex-info (str "env2-outbound-wrap-failed: " (or (:reason wres) :env2-missing-signer))
+                        (or wres {:ok? false :reason :env2-missing-signer})))))
+    env))
+
+(defn mldsa-rec->signer
+  "Converts a persisted/live ML-DSA-65 record map into a canonical `:mldsa65` signer map."
+  [rec]
+  {:signer-alg :mldsa65
+   :signer-pk (or (:public-key rec) (basalt/hex->bytes (:pk-hex rec)))
+   :signer-sk (:private-key rec)
+   :principal-id (:principal-id rec)})
+
+(defn encode-outbound-v2-wire
+  "Upgrades `env` via `upgrade-outbound-agent-envelope-v2` and encodes to wire bytes via `encode-fn`."
+  [env bytes-pred signer wrap-fn encode-fn opts]
+  (if (bytes-pred env)
+    env
+    (encode-fn (upgrade-outbound-agent-envelope-v2 env signer wrap-fn opts))))

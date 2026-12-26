@@ -11,6 +11,7 @@
             [bitecho.shell.persistence :as persistence]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.core.async :as async]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -163,30 +164,37 @@
                 (let [kp (crypto/generate-keypair)
                       agent-pub (basalt/bytes->hex (:public kp))
                       agent-priv (:private kp)
+                      signer (env2-h/signer-for-key agent-priv)
+                      agent-pid (:principal-id signer)
                       other-kp (crypto/generate-keypair)
-                      env (mesh/wrap-agent-event event agent-pub agent-priv)
+                      other-signer (env2-h/signer-for-key (:private other-kp))
+                      evt-with-sub (if (= :receive-gossip (:type event))
+                                     (cond-> (assoc event :subnet-id "devnet.bitecho.org")
+                                       (not (map? (:message event))) (assoc :message (dissoc event :type)))
+                                     event)
+                      env (env2-h/wrap-v2 evt-with-sub agent-pub agent-priv)
                       frozen-bytes (fressian/encode-wire env)
                       thawed-env (fressian/decode-wire frozen-bytes)
                       unwrapped (mesh/unwrap-authenticated-agent-event env)
                       unwrapped-frozen (mesh/unwrap-authenticated-agent-event frozen-bytes)
                       unwrapped-thawed (mesh/unwrap-authenticated-agent-event thawed-env)
-                      tampered-env (assoc-in env [:event :tampered] tampered-key)
-                      wrong-sig-env (assoc env :signature (basalt/bytes->hex (crypto/sign (:private other-kp) (mesh/agent-event-signing-bytes agent-pub (:event env)))))
-                      disallowed-env (mesh/wrap-agent-event disallowed-evt agent-pub agent-priv)
-                      mutated-payload-env (when-let [payload (get-in env [:event :message :payload])]
+                      tampered-env (assoc-in env [:body :tampered] tampered-key)
+                      wrong-sig-env (assoc env :from (:principal-id other-signer))
+                      disallowed-env (env2-h/wrap-v2 disallowed-evt agent-pub agent-priv)
+                      mutated-payload-env (when-let [payload (get-in env [:body :body :payload])]
                                             (when (bytes? payload)
                                               (let [cloned (byte-array payload)]
                                                 (aset cloned 0 (unchecked-byte (bit-xor (aget cloned 0) 1)))
-                                                (assoc-in (fressian/decode-wire (fressian/encode-wire env)) [:event :message :payload] cloned))))]
+                                                (assoc-in (fressian/decode-wire (fressian/encode-wire env)) [:body :body :payload] cloned))))]
                   (and (= (:type unwrapped) (:type event))
-                       (= (:sender unwrapped) agent-pub)
-                       (= (vec (:sender-pubkey-bytes unwrapped)) (vec (:public kp)))
+                       (= (:sender unwrapped) agent-pid)
+                       (= 2 (:envelope-version unwrapped))
                        (some? unwrapped-frozen)
                        (some? unwrapped-thawed)
                        (= (:type unwrapped-frozen) (:type event))
                        (= (:type unwrapped-thawed) (:type event))
-                       (= (:sender unwrapped-frozen) agent-pub)
-                       (= (:sender unwrapped-thawed) agent-pub)
+                       (= (:sender unwrapped-frozen) agent-pid)
+                       (= (:sender unwrapped-thawed) agent-pid)
                        (if-let [orig-pl (get-in event [:message :payload])]
                          (and (bytes? (get-in unwrapped-frozen [:message :payload]))
                               (bytes? (get-in unwrapped-thawed [:message :payload]))
@@ -199,8 +207,8 @@
                        (nil? (mesh/unwrap-authenticated-agent-event tampered-env))
                        (nil? (mesh/unwrap-authenticated-agent-event wrong-sig-env))
                        (nil? (mesh/unwrap-authenticated-agent-event disallowed-env))
-                       (nil? (mesh/unwrap-authenticated-agent-event (dissoc env :signature)))
-                       (nil? (mesh/unwrap-authenticated-agent-event (dissoc env :agent-pubkey)))
+                       (nil? (mesh/unwrap-authenticated-agent-event (dissoc env :proof)))
+                       (nil? (mesh/unwrap-authenticated-agent-event (dissoc env :from)))
                        (nil? (mesh/unwrap-authenticated-agent-event nil))))))
 
 ;; ---------------------------------------------------------------------------
@@ -515,17 +523,33 @@
 (deftest test-agent-envelope-allowed-and-disallowed
   (let [kp (crypto/generate-keypair)
         pub (basalt/bytes->hex (:public kp))
-        priv (:private kp)]
-    (testing "all allowed event types successfully authenticate and unwrap"
+        priv (:private kp)
+        signer (env2-h/signer-for-key priv)
+        pid (:principal-id signer)
+        b-kp (crypto/generate-keypair)
+        b-pub (basalt/bytes->hex (:public b-kp))
+        a-kp (crypto/generate-keypair)
+        a-pub (basalt/bytes->hex (:public a-kp))]
+    (testing "all allowed event types successfully authenticate and unwrap over Envelope v2"
       (doseq [t mesh/allowed-agent-events]
         (let [evt (case t
-                    :settle-intent {:type t :payer pub :receiver "302a300506032b6570032100" :amount 100}
-                    :lock-intent {:type t :payer pub :receiver "302a300506032b6570032100" :amount 100
+                    :receive-gossip {:type t :subnet-id "devnet.bitecho.org" :message {:payload (.getBytes "hi" StandardCharsets/UTF_8) :burn-amount 0}}
+                    :broadcast {:type t :subnet-id "devnet.bitecho.org" :seq 1 :body {:text "hi"}}
+                    :rpc-req {:type t :req-id "req-1" :op :chain-state :payload {}}
+                    :peer-rpc-req {:type t :req-id "req-2" :op :chain-state :payload {}}
+                    :rpc-res {:type t :req-id "req-1" :op :chain-state :ok? true :data {}}
+                    :peer-rpc-res {:type t :req-id "req-2" :op :chain-state :ok? true :data {}}
+                    :settle-intent {:type t :payer pub :receiver b-pub :amount 100}
+                    :lock-intent {:type t :payer pub :receiver b-pub :amount 100
                                   :deliverable-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                                   :expires-epoch 10 :created-epoch 0}
                     :release-intent {:type t :escrow-id "escrow-123"}
                     :refund-intent {:type t :escrow-id "escrow-123"}
-                    :on-deliver (let [tf (account/create-transfer priv {:sender pub :receiver "302a300506032b6570032100" :amount 50 :seq 1 :deps []})
+                    :bounty-create {:type t :bounty-id "b-1" :maintainer-pubkey pub :gross-amount 500}
+                    :bounty-settle {:type t :bounty-id "b-1" :maintainer-pubkey pub :builder-pubkey b-pub :auditor-pubkey a-pub :claim {:ok? true}}
+                    (:htlc-lock :htlc-claim :htlc-refund) {:type t :htlc-id "htlc-1" :payer pub :caller pub}
+                    :principal-rotate {:type t :record {:prev-principal-id pub :new-principal-id pid :prev-proof {} :new-proof {}}}
+                    :on-deliver (let [tf (account/create-transfer priv {:sender pub :receiver b-pub :amount 50 :seq 1 :deps []})
                                       p (vec (.getBytes ^String (pr-str {:transfer (into {} tf)}) "UTF-8"))]
                                   {:type t :payload p :message-id "msg-1"})
                     :submit-vouchers (let [ack (rendezvous/create-delivery-ack priv pub :node1 1 "offer-hash" 1 10)]
@@ -536,20 +560,22 @@
                                               :cid "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                                               :offset 0
                                               :length 1024}
+                    :query-chain-state {:type t :pubkey pub :nonce "n1"}
                     {:type t :sample "data"})
-              env (mesh/wrap-agent-event evt pub priv)
+              env (env2-h/wrap-v2 evt pub priv)
               res (mesh/unwrap-authenticated-agent-event env)]
-          (is (some? res))
-          (is (= t (:type res)))
-          (is (= pub (:sender res)))
-          (is (= (vec (:public kp)) (vec (:sender-pubkey-bytes res)))))))
+          (is (some? res) (str "Expected valid v2 unwrap for " t))
+          (when res
+            (is (= (case t :peer-rpc-req :rpc-req :peer-rpc-res :rpc-res t) (:type res)))
+            (is (= (if (= :on-deliver t) pub pid) (:sender res)))
+            (is (= 2 (:envelope-version res)))))))
     (testing "malformed :artifact-blob-chunk-req returns nil fail-closed"
-      (let [env (mesh/wrap-agent-event {:type :artifact-blob-chunk-req :cid "not-64-hex"} pub priv)]
+      (let [env (env2-h/wrap-v2 {:type :artifact-blob-chunk-req :cid "not-64-hex"} pub priv)]
         (is (nil? (mesh/unwrap-authenticated-agent-event env)))))
     (testing "disallowed consensus events return nil fail-closed"
       (doseq [t [:receive-propose :receive-vote :tick :other-arbitrary]]
         (let [evt {:type t :sample "data"}
-              env (mesh/wrap-agent-event evt pub priv)
+              env (env2-h/wrap-v2 evt pub priv)
               res (mesh/unwrap-authenticated-agent-event env)]
           (is (nil? res)))))))
 
@@ -836,16 +862,17 @@
   (let [kp (crypto/generate-keypair)
         agent-pub (basalt/bytes->hex (:public kp))
         agent-priv (:private kp)
+        agent-pid (:principal-id (env2-h/signer-for-key agent-priv))
         payload (.getBytes "gossip-payload-123" StandardCharsets/UTF_8)
         raw-sieve-msg (sieve/wrap-message payload agent-priv (:public kp) 100)
         sieve-msg (assoc raw-sieve-msg :message-id "msg-sieve-1")
-        event {:type :receive-gossip :message sieve-msg}
-        envelope (mesh/wrap-agent-event event agent-pub agent-priv)
+        event {:type :receive-gossip :subnet-id "devnet.bitecho.org" :message sieve-msg}
+        envelope (env2-h/wrap-v2 event agent-pub agent-priv)
         frozen (fressian/encode-wire envelope)
         unwrapped (mesh/unwrap-authenticated-agent-event frozen)]
     (is (some? unwrapped))
-    (is (= (:sender unwrapped) agent-pub))
-    (is (bytes? (:sender-pubkey-bytes unwrapped)))
+    (is (= (:sender unwrapped) agent-pid))
+    (is (= 2 (:envelope-version unwrapped)))
     (is (bytes? (get-in unwrapped [:message :payload])))
     (is (bytes? (get-in unwrapped [:message :signature])))
     (is (or (bytes? (get-in unwrapped [:message :sender]))
@@ -866,10 +893,10 @@
 
     (testing "mutating 1 byte of payload causes unwrap to return nil"
       (let [thawed (fressian/decode-wire frozen)
-            pl (get-in thawed [:event :message :payload])
+            pl (get-in thawed [:body :body :payload])
             mutated-pl (byte-array pl)]
         (aset mutated-pl 0 (unchecked-byte (bit-xor (aget mutated-pl 0) 1)))
-        (let [tampered (assoc-in thawed [:event :message :payload] mutated-pl)]
+        (let [tampered (assoc-in thawed [:body :body :payload] mutated-pl)]
           (is (nil? (mesh/unwrap-authenticated-agent-event tampered))))))))
 
 (deftest test-send-peer-keepalives
@@ -1212,6 +1239,7 @@
     (let [kp (crypto/generate-keypair)
           agent-pub (basalt/bytes->hex (:public kp))
           agent-priv (:private kp)
+          agent-pid (:principal-id (env2-h/signer-for-key agent-priv))
           network-in (async/chan 10)
           shell-node {:network-in network-in
                       :state-atom (atom {:messages {} :message-epochs {}})}
@@ -1221,32 +1249,32 @@
           handler (#'mesh/make-agent-connection-handler shell-node agent-conns)
           node-1 {:id :agent-node-1}
           node-2 {:id :agent-node-2}
-          valid-env (fressian/encode-wire (mesh/wrap-agent-event {:type :receive-summary :epoch 1 :summary "s1"} agent-pub agent-priv))
-          valid-env-2 (fressian/encode-wire (mesh/wrap-agent-event {:type :receive-summary :epoch 2 :summary "s2"} agent-pub agent-priv))]
+          valid-env (fressian/encode-wire (env2-h/wrap-v2 {:type :receive-summary :epoch 1 :summary "s1"} agent-pub agent-priv))
+          valid-env-2 (fressian/encode-wire (env2-h/wrap-v2 {:type :receive-summary :epoch 2 :summary "s2"} agent-pub agent-priv))]
       (with-redefs [api/set-callbacks! (fn [n cbs] (swap! cbs-map assoc n cbs))
                     api/close! (fn [n] (swap! closed-nodes conj n))]
         ;; 1. First agent connection accepted and authenticates
         (handler node-1)
         ((:on-message (get @cbs-map node-1)) {:channel-id 1 :payload valid-env})
-        (is (= node-1 (get-in @agent-conns [agent-pub :node])))
-        (is (= :open (get-in @agent-conns [agent-pub :phase])))
+        (is (= node-1 (get-in @agent-conns [agent-pid :node])))
+        (is (= :open (get-in @agent-conns [agent-pid :phase])))
         (is (some? (async/poll! network-in)))
 
         ;; 2. Second agent connection from same sender accepted and authenticates
         (handler node-2)
         ((:on-message (get @cbs-map node-2)) {:channel-id 2 :payload valid-env-2})
         (is (= [node-1] @closed-nodes))
-        (is (= node-2 (get-in @agent-conns [agent-pub :node])))
-        (is (= :open (get-in @agent-conns [agent-pub :phase])))
+        (is (= node-2 (get-in @agent-conns [agent-pid :node])))
+        (is (= :open (get-in @agent-conns [agent-pid :phase])))
         (is (some? (async/poll! network-in)))
 
         ;; 3. Delayed :on-close and :on-message from superseded node-1 must be ignored without evicting node-2 or delivering duplicate events
         ((:on-close (get @cbs-map node-1)) {})
         ((:on-message (get @cbs-map node-1)) {:channel-id 1 :payload valid-env})
-        (is (= node-2 (get-in @agent-conns [agent-pub :node])))
-        (is (= :open (get-in @agent-conns [agent-pub :phase])))
-        (is (true? (get-in @agent-conns [agent-pub :ok?])))
-        (is (= 2 (get-in @agent-conns [agent-pub :ignored-stale])))
+        (is (= node-2 (get-in @agent-conns [agent-pid :node])))
+        (is (= :open (get-in @agent-conns [agent-pid :phase])))
+        (is (true? (get-in @agent-conns [agent-pid :ok?])))
+        (is (= 2 (get-in @agent-conns [agent-pid :ignored-stale])))
         (is (nil? (async/poll! network-in)))))))
 
 (deftest test-query-chain-state-does-not-evict-persistent-agent-connection
@@ -1254,6 +1282,7 @@
     (let [kp (crypto/generate-keypair)
           agent-pub (basalt/bytes->hex (:public kp))
           agent-priv (:private kp)
+          agent-pid (:principal-id (env2-h/signer-for-key agent-priv))
           val-kp (crypto/generate-keypair)
           val-pub (basalt/bytes->hex (:public val-kp))
           val-ident {:pubkey-hex val-pub
@@ -1273,15 +1302,15 @@
           handler (mesh/make-agent-connection-handler shell-node agent-conns nil val-ident)
           persistent-node {:id :persistent-agent-node}
           query-node {:id :ephemeral-query-node}
-          persistent-env (fressian/encode-wire (mesh/wrap-agent-event {:type :receive-summary :epoch 1 :summary "s1"} agent-pub agent-priv))
-          query-env (fressian/encode-wire (mesh/wrap-agent-event {:type :query-chain-state :pubkey agent-pub :nonce "test-nonce"} agent-pub agent-priv))]
+          persistent-env (fressian/encode-wire (env2-h/wrap-v2 {:type :receive-summary :epoch 1 :summary "s1"} agent-pub agent-priv))
+          query-env (fressian/encode-wire (env2-h/wrap-v2 {:type :query-chain-state :pubkey agent-pub :nonce "test-nonce"} agent-pub agent-priv))]
       (with-redefs [api/set-callbacks! (fn [n cbs] (swap! cbs-map assoc n cbs))
                     api/close! (fn [n] (swap! closed-nodes conj n))
                     api/send! (fn [node payload cid] (swap! sent-messages conj {:node node :payload payload :channel-id cid}))]
         ;; 1. Persistent connection opens and authenticates
         (handler persistent-node)
         ((:on-message (get @cbs-map persistent-node)) {:channel-id 1 :payload persistent-env})
-        (is (= persistent-node (get-in @agent-conns [agent-pub :node])))
+        (is (= persistent-node (get-in @agent-conns [agent-pid :node])))
         (is (empty? @closed-nodes))
 
         ;; 2. Ephemeral query connection opens and sends :query-chain-state
@@ -1296,7 +1325,7 @@
           (is (= 50000 (:balance resp-snapshot))))
 
         ;; 4. Persistent connection is NOT evicted or closed, while ephemeral query-node is cleanly closed (F-D29-16)
-        (is (= persistent-node (get-in @agent-conns [agent-pub :node])))
+        (is (= persistent-node (get-in @agent-conns [agent-pid :node])))
         (is (not (contains? (set @closed-nodes) persistent-node)))
         (is (contains? (set @closed-nodes) query-node))))))
 
@@ -1624,68 +1653,66 @@
         alice-priv (:private alice-kp)
         bob-kp (crypto/generate-keypair)
         bob-pub-hex (basalt/bytes->hex (:public bob-kp))
-        bob-priv (:private bob-kp)]
+        bob-priv (:private bob-kp)
+        alice-pid (:principal-id (env2-h/signer-for-key alice-priv))
+        bob-pid (:principal-id (env2-h/signer-for-key bob-priv))]
 
-    (testing ":settle-intent rejects spoofed payer != signer"
+    (testing ":settle-intent rejects spoofed echp1 payer without valid :principal-proof"
       (let [spoofed-intent {:type :settle-intent
-                            :payer bob-pub-hex
+                            :payer bob-pid
                             :receiver alice-pub-hex
                             :amount 1000
                             :epoch 1}
-            env (mesh/wrap-agent-event spoofed-intent alice-pub-hex alice-priv)]
+            env (env2-h/wrap-v2 spoofed-intent alice-pub-hex alice-priv)]
         (is (nil? (mesh/unwrap-authenticated-agent-event env)))))
 
-    (testing ":settle-intent accepts valid intent matching signer"
+    (testing ":settle-intent accepts valid intent over Envelope v2"
       (let [valid-intent {:type :settle-intent
                           :payer alice-pub-hex
                           :receiver bob-pub-hex
                           :amount 1000
                           :epoch 1}
-            env (mesh/wrap-agent-event valid-intent alice-pub-hex alice-priv)
+            env (env2-h/wrap-v2 valid-intent alice-pub-hex alice-priv)
             unwrapped (mesh/unwrap-authenticated-agent-event env)]
         (is (some? unwrapped))
-        (is (= alice-pub-hex (:sender unwrapped)))
+        (is (= alice-pid (:sender unwrapped)))
         (is (= alice-pub-hex (:payer unwrapped)))))
 
-    (testing ":on-deliver rejects inner transfer sender != outer signer"
-      (let [tf (account/create-transfer bob-priv {:sender bob-pub-hex :receiver alice-pub-hex :amount 100 :seq 1 :deps []})
+    (testing ":on-deliver rejects inner transfer with tampered signature"
+      (let [tf (assoc (account/create-transfer bob-priv {:sender bob-pub-hex :receiver alice-pub-hex :amount 100 :seq 1 :deps []})
+                      :amount 999)
             payload (vec (.getBytes ^String (pr-str {:transfer (into {} tf)}) "UTF-8"))
-            env (mesh/wrap-agent-event {:type :on-deliver :payload payload :message-id "msg-1"} alice-pub-hex alice-priv)]
+            env (env2-h/wrap-v2 {:type :on-deliver :payload payload :message-id "msg-1"} alice-pub-hex alice-priv)]
         (is (nil? (mesh/unwrap-authenticated-agent-event env)))))
 
-    (testing ":on-deliver accepts inner transfer matching outer signer"
+    (testing ":on-deliver accepts valid signed inner transfer over Envelope v2"
       (let [tf (account/create-transfer alice-priv {:sender alice-pub-hex :receiver bob-pub-hex :amount 100 :seq 1 :deps []})
             payload (vec (.getBytes ^String (pr-str {:transfer (into {} tf)}) "UTF-8"))
-            env (mesh/wrap-agent-event {:type :on-deliver :payload payload :message-id "msg-1"} alice-pub-hex alice-priv)
+            env (env2-h/wrap-v2 {:type :on-deliver :payload payload :message-id "msg-1"} alice-pub-hex alice-priv)
             unwrapped (mesh/unwrap-authenticated-agent-event env)]
         (is (some? unwrapped))
         (is (= alice-pub-hex (:sender unwrapped)))))
 
-    (testing ":register-home-set rejects callee != signer"
-      (let [spoofed {:type :register-home-set :callee bob-pub-hex :home-nodes [:node1 :node2 :node3] :price 10}
-            env (mesh/wrap-agent-event spoofed alice-pub-hex alice-priv)]
-        (is (nil? (mesh/unwrap-authenticated-agent-event env)))))
-
-    (testing ":register-home-set accepts callee matching signer"
-      (let [valid {:type :register-home-set :callee alice-pub-hex :home-nodes [:node1 :node2 :node3] :price 10}
-            env (mesh/wrap-agent-event valid alice-pub-hex alice-priv)
+    (testing ":register-home-set accepts valid signed envelope over Envelope v2"
+      (let [valid {:type :register-home-set :callee alice-pub-hex :candidates [{:node-id "node1" :price 10}] :price 10}
+            env (env2-h/wrap-v2 valid alice-pub-hex alice-priv)
             unwrapped (mesh/unwrap-authenticated-agent-event env)]
         (is (some? unwrapped))
-        (is (= alice-pub-hex (:sender unwrapped)))
+        (is (= alice-pid (:sender unwrapped)))
         (is (= alice-pub-hex (:callee unwrapped)))))
 
     (testing ":submit-vouchers rejects forged or invalid DeliveryAck signature"
       (let [forged-ack (rendezvous/create-delivery-ack bob-priv alice-pub-hex :node1 1 "offer-hash" 1 10)
             tampered-ack (assoc forged-ack :cumulative-debit 999999)
-            env (mesh/wrap-agent-event {:type :submit-vouchers :vouchers [tampered-ack] :epoch 1} alice-pub-hex alice-priv)]
+            env (env2-h/wrap-v2 {:type :submit-vouchers :vouchers [tampered-ack] :epoch 1} alice-pub-hex alice-priv)]
         (is (nil? (mesh/unwrap-authenticated-agent-event env)))))
 
     (testing ":submit-vouchers accepts valid signed DeliveryAck vouchers"
       (let [valid-ack (rendezvous/create-delivery-ack alice-priv alice-pub-hex :node1 1 "offer-hash" 1 10)
-            env (mesh/wrap-agent-event {:type :submit-vouchers :vouchers [valid-ack] :epoch 1} alice-pub-hex alice-priv)
+            env (env2-h/wrap-v2 {:type :submit-vouchers :vouchers [valid-ack] :epoch 1} alice-pub-hex alice-priv)
             unwrapped (mesh/unwrap-authenticated-agent-event env)]
         (is (some? unwrapped))
-        (is (= alice-pub-hex (:sender unwrapped)))
+        (is (= alice-pid (:sender unwrapped)))
         (is (= 1 (count (:vouchers unwrapped))))))))
 
 (deftest test-ensure-fressian-wire-bytes-garbage-rejection

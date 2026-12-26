@@ -124,7 +124,11 @@
                    :epoch 240700}
                   prov)
           env (hub-dispatch/build-principal-rotate-envelope
-               ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle))
+               ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle)
+               {:mldsa65-signer {:signer-alg :mldsa65
+                                 :signer-pk (:public-key bundle)
+                                 :signer-sk (:private-key bundle)
+                                 :principal-id (:principal-id bundle)}})
           unwrapped (core-mesh/unwrap-authenticated-agent-event env)
           relay-st (relay/init-relay-state {})
           relay-res (relay/reduce-relay relay-st {:type :relay-submit :envelope env :now-ms 1796942000000})

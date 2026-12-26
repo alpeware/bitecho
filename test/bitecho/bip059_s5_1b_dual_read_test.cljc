@@ -196,12 +196,17 @@
         (is (false? (:ok? res)))
         (is (= :env2-polyglot-rejected (:error res)))))
 
-    (testing "Forged :dtls-attestation stripped recursively from untrusted v1 frames"
-      (let [res (env2/decode-inbound-wire-v1-or-v2 v1-msg {})]
-        (is (true? (:ok? res)))
-        (is (= 1 (:wire-version res)))
-        (is (not (contains? (:v1-message res) :dtls-attestation)))
-        (is (not (contains? (get-in res [:v1-message :nested]) "dtls_attestation")))))
+    (testing "Gate G-A: Retired v1 agent frames fail closed with :env2-v1-wire-retired while non-agent payloads strip forged :dtls-attestation"
+      (let [res-v1 (env2/decode-inbound-wire-v1-or-v2 v1-msg {})
+            non-agent {:type :checkpoint-response :epoch 332100 :dtls-attestation {:forged true}
+                       :nested {"dtls_attestation" {:forged true}}}
+            res-na (env2/decode-inbound-wire-v1-or-v2 non-agent {})]
+        (is (false? (:ok? res-v1)))
+        (is (= :env2-v1-wire-retired (:error res-v1)))
+        (is (true? (:ok? res-na)))
+        (is (= 1 (:wire-version res-na)))
+        (is (not (contains? (:v1-message res-na) :dtls-attestation)))
+        (is (not (contains? (get-in res-na [:v1-message :nested]) "dtls_attestation")))))
 
     (testing "Vector H1: 192 KiB v1 :artifact-blob-chunk-res & 200 KiB v1 :checkpoint-response decode cleanly"
       (let [chunk-v1 {:type :artifact-blob-chunk-res
@@ -244,14 +249,13 @@
                  :alias-fn alias-fn
                  :epoch 332100})
             pin1 (:pin-state r1)
-            ;; Unauthenticated v1 spoof does NOT trigger downgrade diagnostic spam against pinned victim (L4)
+            ;; Gate G-A: ALL v1 agent frames (unauthenticated or authenticated) fail closed with :env2-v1-wire-retired
             r-unauth (env2/decode-inbound-wire-v1-or-v2
                       {:version 1 :type :rpc-req :agent-pubkey (:pubkey-hex pqc-signer) :op :chain-state}
                       {:pin-state pin1
                        :pin-enforce? true
                        :alias-fn alias-fn
                        :epoch 332101})
-            ;; Authenticated v1 downgrade from pinned peer alias FAILS CLOSED with :env2-downgrade-rejected
             r-down (env2/decode-inbound-wire-v1-or-v2
                     {:version 1 :type :rpc-req :agent-pubkey (:pubkey-hex pqc-signer) :op :chain-state}
                     {:pin-state pin1
@@ -260,19 +264,18 @@
                      :v1-authenticated-sender (:pubkey-hex pqc-signer)
                      :epoch 332101})]
         (is (true? (:ok? r1)))
-        (is (true? (:ok? r-unauth)))
-        (is (empty? (:effects r-unauth)))
+        (is (false? (:ok? r-unauth)))
+        (is (= :env2-v1-wire-retired (:error r-unauth)))
         (is (false? (:ok? r-down)))
-        (is (= :env2-downgrade-rejected (:error r-down)))
+        (is (= :env2-v1-wire-retired (:error r-down)))
         (is (seq (:effects r-down)))))
 
-    (testing "Default status summary reports S5-1 invariants & survives malformed config (Axiom L2)"
+    (testing "Gate G-A: Default status summary reports unconditional :v 2 defaults & survives malformed config (Axiom L2)"
       (let [st (env2/envelope-v2-status-summary {})
-            st-bad (env2/envelope-v2-status-summary {:env2-tx "bad" :env2-rx -1 :envelope-v2-unpin-epoch "bad"})]
+            st-bad (env2/envelope-v2-status-summary {:env2-tx "bad" :env2-rx -1})]
         (is (true? (:env2_read st)))
-        (is (false? (:env2_emit st)))
-        (is (false? (:env2_pin_enforce st)))
-        (is (false? (:env2_pin_persist st)))
+        (is (true? (:env2_emit st)))
+        (is (true? (:env2_pin_enforce st)))
         (is (= 0 (:env2_tx st)))
         (is (= 0 (:env2_tx st-bad)))
         (is (= 0 (:env2_rx st-bad)))
@@ -353,9 +356,9 @@
             r-sci-http (rpc/try-dispatch-relay-rpc-envelope (fr/encode-canonical sci-v2) handler-ctx)]
         (is (false? (:handled? r-wrong-net)))
         (is (false? (:handled? r-sci-http)))
-        ;; On JVM, encode-wire emits priority-cache backrefs (205); relay MUST reject non-canonical v2 bytes!
+        ;; Standard Fressian write emits priority-cache backrefs (205); relay MUST reject non-canonical v2 bytes!
         #?(:clj
-           (let [with-backrefs (fr/encode-wire v2-rpc)
+           (let [with-backrefs (fr/write-standard-fressian (fr/normalize-for-wire v2-rpc))
                  r-br (rpc/try-dispatch-relay-rpc-envelope with-backrefs handler-ctx)]
              (is (false? (:handled? r-br)))))))
 
@@ -372,74 +375,60 @@
 (deftest envelope-v2-cli-flags-inventory-and-strict-parsing-test
   (let [s5-flags ["--envelope-v2-read"
                   "--envelope-v2-emit"
-                  "--envelope-v2-pin-enforce"
-                  "--envelope-v2-pin-persist"
-                  "--envelope-v2-unpin-epoch"]
+                  "--envelope-v2-pin-enforce"]
         reg-map (into {} (map (juxt :flag identity) flags/flag-registry))
         known-set (set cli/known-command-flags)]
-    (testing "All 5 S5 flags registered in flags/flag-registry & cli/known-command-flags"
+    (testing "Active S5 flags registered in flags/flag-registry & cli/known-command-flags; --envelope-v2-unpin-epoch hard-deleted; --envelope-v2-pin-persist deprecated no-op"
       (doseq [f s5-flags]
         (is (contains? reg-map f) (str "Missing from flags/flag-registry: " f))
         (is (true? (:security-relevant? (get reg-map f))) (str f " must be :security-relevant? true"))
-        (is (contains? known-set f) (str "Missing from cli/known-command-flags: " f))))
+        (is (contains? known-set f) (str "Missing from cli/known-command-flags: " f)))
+      (is (not (contains? reg-map "--envelope-v2-unpin-epoch")))
+      (is (not (contains? known-set "--envelope-v2-unpin-epoch")))
+      (is (contains? known-set "--envelope-v2-pin-persist")))
 
-    (testing "Defaults strictly enforce S5-1 hold: read=true, emit=false, pin-enforce=false, pin-persist=false"
+    (testing "Gate G-A: Defaults unconditionally enable :v 2 (read=true, emit=true, pin-enforce=true)"
       (let [d (flags/parse-envelope-v2-flags [])]
         (is (true? (:ok? d)))
         (is (true? (:envelope-v2-read? d)))
-        (is (false? (:envelope-v2-emit? d)))
-        (is (false? (:envelope-v2-pin-enforce? d)))
-        (is (false? (:envelope-v2-pin-persist? d)))
-        (is (nil? (:envelope-v2-unpin-epoch d)))))
+        (is (true? (:envelope-v2-emit? d)))
+        (is (true? (:envelope-v2-pin-enforce? d)))))
 
-    (testing "Explicit overrides and light-args/parse-light-node-args integration"
+    (testing "Explicit overrides and light-args/parse-light-node-args integration (including deprecated --envelope-v2-pin-persist=true no-op)"
       (let [p (light-args/parse-light-node-args
                ["serve" "--envelope-v2-read=false" "--envelope-v2-emit=false"
-                "--envelope-v2-pin-enforce=true" "--envelope-v2-unpin-epoch" "332500"]
+                "--envelope-v2-pin-enforce=false" "--envelope-v2-pin-persist=true"]
                {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
         (is (false? (:envelope-v2-read? p)))
         (is (false? (:envelope-v2-emit? p)))
-        (is (true? (:envelope-v2-pin-enforce? p)))
-        (is (false? (:envelope-v2-pin-persist? p)))
-        (is (= 332500 (:envelope-v2-unpin-epoch p)))))
+        (is (false? (:envelope-v2-pin-enforce? p)))))
 
     (testing "Malformed flag values fail closed (Vector M2 + Lumen M2b)"
       (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=yes"]))))
       (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "fasle"]))))
       (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "0"]))))
       (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "no"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-unpin-epoch" "-5"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-unpin-epoch" "abc"]))))
-      (let [bad1 (light-args/parse-light-node-args
-                  ["serve" "--envelope-v2-unpin-epoch" "-5"]
-                  {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})
-            bad2 (light-args/parse-light-node-args
+      (let [bad2 (light-args/parse-light-node-args
                   ["serve" "--envelope-v2-emit" "fasle"]
                   {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
-        (is (= :invalid-cli-flags (:mode bad1)))
-        (is (map? (:cli-flag-error bad1)))
         (is (= :invalid-cli-flags (:mode bad2)))
         (is (map? (:cli-flag-error bad2)))))))
 
-(defspec ^{:doc "Property: parse-envelope-v2-flags faithfully roundtrips all 5 BIP-059-S5 CLI flags."}
+(defspec ^{:doc "Property: parse-envelope-v2-flags faithfully roundtrips active S5 CLI flags and tolerates deprecated --envelope-v2-pin-persist."}
   prop-envelope-v2-flags-roundtrip 30
   (prop/for-all [r? gen/boolean
                  e? gen/boolean
                  pe? gen/boolean
-                 pp? gen/boolean
-                 ue (gen/one-of [(gen/return nil) (gen/choose 0 1000000)])]
-                (let [argv (cond-> [(str "--envelope-v2-read=" r?)
-                                    (str "--envelope-v2-emit=" e?)
-                                    (str "--envelope-v2-pin-enforce=" pe?)
-                                    (str "--envelope-v2-pin-persist=" pp?)]
-                             (some? ue) (conj "--envelope-v2-unpin-epoch" (str ue)))
+                 pp? gen/boolean]
+                (let [argv [(str "--envelope-v2-read=" r?)
+                            (str "--envelope-v2-emit=" e?)
+                            (str "--envelope-v2-pin-enforce=" pe?)
+                            (str "--envelope-v2-pin-persist=" pp?)]
                       res (flags/parse-envelope-v2-flags argv)]
                   (and (:ok? res)
                        (= r? (:envelope-v2-read? res))
                        (= e? (:envelope-v2-emit? res))
-                       (= pe? (:envelope-v2-pin-enforce? res))
-                       (= pp? (:envelope-v2-pin-persist? res))
-                       (= ue (:envelope-v2-unpin-epoch res))))))
+                       (= pe? (:envelope-v2-pin-enforce? res))))))
 
 ;; =============================================================================
 ;; 5. Static Acyclicity CI Guard (bip-059-s5-envelope-v2.md §5.7)

@@ -1107,11 +1107,11 @@
                                             agent-conns (:recipient unwrapped) (:payload evt)
                                             {:send-node! api/send!
                                              :apply-event! apply-mesh-conn-event!
-                                             :channel-id-fn conn-channel-id}))))))))))))))
-            :on-close (fn [_]
-                        (when agent-conns
-                          (apply-mesh-conn-event! agent-conns @conn-key
-                                                  {:type :on-close :generation @node-gen :node agent-node}))))))))))
+                                             :channel-id-fn conn-channel-id})))))))))))))
+                   :on-close (fn [_]
+                               (when agent-conns
+                                 (apply-mesh-conn-event! agent-conns @conn-key
+                                                         {:type :on-close :generation @node-gen :node agent-node})))))))))))
 
 (defn- ensure-jvm-defense-state!
   "Initializes single-authority `:defense-state` (with CSPRNG 32B `:cookie-secret`) inside

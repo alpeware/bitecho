@@ -189,6 +189,7 @@
             [bitecho.fix-16-leave-and-6-cold-readthrough-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
+            [bitecho.gate-a-wave49b-v2-only-cutover-test]
             [bitecho.gate-b1b2-legacy-shims-deletion-test]
             [bitecho.gate-c1b-htlc-cell-shadow-mirror-test]
             [bitecho.gate-c1b-live-and-lgb1-test]

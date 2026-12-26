@@ -1905,7 +1905,7 @@
           connected? (promise)
           send-fn-atom (server-shared/make-atom-cursor dial-root [:send-fn])
           send-fn (ln-shared/make-validator-send-fn
-                   client-node channel-id opts
+                   client-node channel-id (assoc opts :identity identity)
                    {:bytes-pred bytes? :api-send! api/send!
                     :apply-conn-event! apply-conn-event! :sync-conn-diagnostics! sync-conn-diagnostics!})
           _ (reset! send-fn-atom send-fn)
@@ -1931,13 +1931,14 @@
     (ln-shared/connect-validators!
      identity bootstrap-descriptor opts
      {:make-relay-send-fn (fn [rurl o]
-                            (let [sa (:state-atom o)]
+                            (let [sa (:state-atom o)
+                                  ro (assoc o :identity identity)]
                               (fn
                                 ([env]
                                  (true? (:ok? (hub-storage/classify-relay-send-result
-                                               (submit-relay-envelope! rurl env o)))))
+                                               (submit-relay-envelope! rurl env ro)))))
                                 ([env send-cb]
-                                 (let [res (submit-relay-envelope! rurl env o)
+                                 (let [res (submit-relay-envelope! rurl env ro)
                                        classified (hub-storage/classify-relay-send-result res)]
                                    (when (and (not (:ok? classified)) sa)
                                      (ln-shared/inc-diag! sa :validator-relay-send-failed))

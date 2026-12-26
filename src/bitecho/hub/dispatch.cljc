@@ -5,6 +5,9 @@
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -42,18 +45,12 @@
 ;; -----------------------------------------------------------------------------
 
 (defn wrap-agent-event-with-opts
-  "Threads Wave 17B `:envelope-v2-emit?` opts into `wrap-fn` (`core-mesh/wrap-agent-event`
-   or `hub-common/wrap-agent-event`). Strictly defaults to the existing 3/4-arity v1 call
-   when `:envelope-v2-emit?` is false/nil so Wave 17C stays 100% compatible both standalone
-   on `344a18a` and merged with Wave 17B's 5-arity contract."
+  "Threads Envelope v2 opts into `wrap-fn` (`core-mesh/wrap-agent-event` or `hub-common/wrap-agent-event`).
+   Gate G-A (Wave 49b): unconditionally defaults to `:envelope-v2-emit? true`."
   ([wrap-fn event pubkey privkey]
    (wrap-agent-event-with-opts wrap-fn event pubkey privkey nil nil))
   ([wrap-fn event pubkey privkey dac opts]
-   (if (true? (:envelope-v2-emit? opts))
-     (wrap-fn event pubkey privkey dac opts)
-     (if (some? dac)
-       (wrap-fn event pubkey privkey dac)
-       (wrap-fn event pubkey privkey)))))
+   (wrap-fn event pubkey privkey dac (merge {:envelope-v2-emit? true} (when (map? opts) opts)))))
 
 (def ^:private routing-hint-keys
   [:p2p-direct? :p2p-peer :p2p-session-id :p2p-broadcast? :mesh-broadcast?])
@@ -68,9 +65,9 @@
       (get (meta env) k))))
 
 (defn unwrap-p2p-link-bind-frame
-  "Wave 49 H1: Shared pure `:p2p-link-bind` detector/unwrapper for both raw `:v 1` and signed `:v 2`
-   (`:bitecho.env2/agent-event`) frames. Returns `nil` when `decoded` is not a `:p2p-link-bind`,
-   or `{:v2? bool :valid-v2? bool :event map-or-nil}`."
+  "Gate G-A (Wave 49b): Pure `:p2p-link-bind` detector/unwrapper. Accepts signed `:v 2`
+   (`:bitecho.env2/agent-event`) frames; unconditionally marks retired `:v 1` binds invalid
+   with `:error :env2-v1-wire-retired`. Returns `nil` when `decoded` is not a `:p2p-link-bind`."
   [decoded]
   (when (map? decoded)
     (cond
@@ -85,18 +82,15 @@
       :else
       (let [ev (if (map? (:event decoded)) (:event decoded) decoded)]
         (when (and (map? ev) (= :p2p-link-bind (or (:type ev) (:bitecho/type ev))))
-          {:v2? false :valid-v2? true :event ev})))))
+          {:v2? false :valid-v2? false :error :env2-v1-wire-retired :event ev})))))
 
 (defn maybe-upgrade-command-envelopes
-  "Wave 30B / Wave 49 H2:
-   When `opts` has `:envelope-v2-emit? true` AND `:envelope-v2-encoder` fn, upgrades
-   non-deferred `:net-envelopes` through the caller-supplied canonical v2 encoder while preserving
-   routing hints (`:p2p-direct?`, `:p2p-peer`, `:p2p-session-id`, `:p2p-broadcast?`, `:mesh-broadcast?`)
-   on Clojure metadata (never polluting `:v 2` outer keys). Bumps `[:diagnostics :env2-tx-count]` on `:v2`
-   and `[:diagnostics :env2-fallback-v1-count]` on `:v1` fallback."
+  "Gate G-A (Wave 49b): Upgrades non-deferred outbound `:net-envelopes` via `:envelope-v2-encoder`
+   while preserving routing hints on Clojure metadata. Fails closed (drops envelope + bumps
+   `:env2-sign-failed` and error reason diagnostic) if PQC signing fails — NEVER emits `:v 1`."
   [state envs privkey-bytes opts]
   (if-not (and (map? opts)
-               (true? (:envelope-v2-emit? opts))
+               (not (false? (:envelope-v2-emit? opts)))
                (fn? (:envelope-v2-encoder opts))
                (seq envs))
     {:state state :net-envelopes envs}
@@ -120,22 +114,27 @@
                                        (:envelope w))]
                           {:state (hub-common/bump-diag state :env2-tx-count)
                            :net-envelopes (conj net-envelopes up-env)})
-                        (let [reason (or (get-in w [:diagnose :reason]) (:fallback-reason w))]
-                          {:state (cond-> (hub-common/bump-diag state :env2-fallback-v1-count)
+                        (let [reason (or (get-in w [:diagnose :reason]) (:error w) (:reason w))]
+                          {:state (cond-> (hub-common/bump-diag state :env2-sign-failed)
                                     (keyword? reason) (hub-common/bump-diag reason))
-                           :net-envelopes (conj net-envelopes env)})))
+                           :net-envelopes net-envelopes})))
                     {:state state :net-envelopes (conj net-envelopes env)})))
               {:state state :net-envelopes []}
               envs))))
 
 (defn build-principal-rotate-envelope
-  "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record."
-  [sender-pub-hex sender-priv-bytes subnet-id record]
-  (hub-common/wrap-agent-event {:type :principal-rotate
-                                :subnet-id (str (or subnet-id "devnet.bitecho.org"))
-                                :record record}
-                               sender-pub-hex
-                               sender-priv-bytes))
+  "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record.
+   Gate G-A (Wave 49b): 5-arity accepts `opts` with `:mldsa65-signer` (or `:signer`) and wraps
+   as signed Envelope v2 (`:v 2`) via `core-mesh/wrap-agent-event`."
+  ([sender-pub-hex sender-priv-bytes subnet-id record]
+   (build-principal-rotate-envelope sender-pub-hex sender-priv-bytes subnet-id record nil))
+  ([sender-pub-hex sender-priv-bytes subnet-id record opts]
+   (let [ev {:type :principal-rotate
+             :subnet-id (str (or subnet-id "devnet.bitecho.org"))
+             :record record}]
+     (if (and (map? opts) (or (:mldsa65-signer opts) (:signer opts)))
+       (core-mesh/wrap-agent-event ev sender-pub-hex sender-priv-bytes nil opts)
+       (hub-common/wrap-agent-event ev sender-pub-hex sender-priv-bytes)))))
 
 (defn effective-subscribed-subnets
   "Returns the set of subnets a light node accepts broadcasts for."
@@ -1069,12 +1068,26 @@
    (hub-fed/dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes
                                          (merge {:handle-command handle-command} opts))))
 
+(defn- demo-handle-command-v2
+  [st cmd priv]
+  (let [kp (when (hub-common/bytes? priv)
+             (pqc/mldsa65-keygen-deterministic (crypto/sha256 priv)))
+        signer (when (:ok? kp)
+                 {:signer-alg :mldsa65
+                  :signer-pk (:public-key kp)
+                  :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))})]
+    (handle-command st cmd priv
+                    (cond-> {:envelope-v2-emit? true
+                             :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
+                      signer (assoc :mldsa65-signer signer)))))
+
 (defn run-zero-burn-team-subnet-demo
   "Delegates to `hub-fed/run-zero-burn-team-subnet-demo`."
   []
   (hub-fed/run-zero-burn-team-subnet-demo
    {:init-light-state hub-pers/init-light-state
-    :handle-command handle-command
+    :handle-command demo-handle-command-v2
     :handle-wire-payload handle-wire-payload}))
 
 (defn run-two-domain-federation-demo
@@ -1091,7 +1104,7 @@
    (hub-fed/run-three-way-p2p-broadcast-demo
     subnet-id
     {:init-light-state hub-pers/init-light-state
-     :handle-command handle-command
+     :handle-command demo-handle-command-v2
      :handle-wire-payload handle-wire-payload})))
 
 (defn init-anchor-state

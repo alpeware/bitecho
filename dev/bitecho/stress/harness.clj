@@ -8,6 +8,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.shell.mesh :as mesh]
@@ -79,8 +80,26 @@
          (map (fn [[_ id]] [(:pubkey-hex id) (:private id)])
               (:identities-by-id topo)))))
 
+(defonce ^:private harness-mldsa65-cache (atom {}))
+
+(defn- mldsa65-signer-for-privkey
+  [priv-bytes]
+  (let [seed (crypto/sha256 priv-bytes)
+        k (basalt/bytes->hex seed)]
+    (or (get @harness-mldsa65-cache k)
+        (let [kp (pqc/mldsa65-keygen-deterministic seed)
+              pk (:public-key kp)
+              sk (:private-key kp)
+              signer {:signer-alg :mldsa65
+                      :signer-pk pk
+                      :signer-sk sk
+                      :mldsa65-pk-hex (basalt/bytes->hex pk)
+                      :mldsa65-privkey-bytes sk}]
+          (swap! harness-mldsa65-cache assoc k signer)
+          signer))))
+
 (defn roundtrip-agent-wire-envelope
-  "Signs `event` with the signer's Ed25519 private key via `mesh/wrap-agent-event`,
+  "Signs `event` with the signer's ML-DSA-65 Envelope v2 signer via `mesh/wrap-agent-event`,
    serializes the envelope to bytes via `fressian/encode-wire`, and decodes/authenticates
    it via `mesh/unwrap-authenticated-agent-event` (B-OPUS-D15-3)."
   [privkey-by-pub event current-epoch]
@@ -95,7 +114,9 @@
         _ (when-not (and signer-pub signer-priv)
             (throw (ex-info "Missing signer keypair for wire agent event"
                             {:type (:type event) :signer-pub signer-pub})))
-        wrapped (mesh/wrap-agent-event clean-ev signer-pub signer-priv)
+        mldsa-signer (mldsa65-signer-for-privkey signer-priv)
+        wrapped (mesh/wrap-agent-event clean-ev signer-pub signer-priv nil
+                                       {:envelope-v2-emit? true :mldsa65-signer mldsa-signer})
         wire-bytes (fressian/encode-wire wrapped)
         unwrapped (mesh/unwrap-authenticated-agent-event wire-bytes {:current-epoch current-epoch})]
     (when-not unwrapped

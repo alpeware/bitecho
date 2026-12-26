@@ -16,7 +16,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
@@ -1825,12 +1824,12 @@
           (non-blank-str? pid) (assoc :principal-id pid))))))
 
 (defn init-server-env2-metrics
-  "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map (zero pin persist)."
+  "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map."
   []
   {:env2-tx-count 0
    :env2-rx-count 0
-   :env2-fallback-v1-count 0
    :env2-rejected-count 0
+   :env2-v1-wire-retired-count 0
    :env2-forbidden-wire-backref 0
    :env2-sign-failed 0
    :wire-bounds-exceeded 0
@@ -1840,59 +1839,20 @@
   [err-kw]
   (let [nm (when (keyword? err-kw) (name err-kw))]
     (cond
+      (= err-kw :env2-v1-wire-retired) :env2-v1-wire-retired-count
       (= err-kw :env2-forbidden-wire-backref) :env2-forbidden-wire-backref
       (or (contains? #{:wire-bounds-exceeded :wire-depth-exceeded :wire-nodes-exceeded :wire-collection-len-exceeded} err-kw)
           (and nm (str/starts-with? nm "wire-max-"))) :wire-bounds-exceeded
-      (= err-kw :env2-sign-failed) :env2-sign-failed
+      (contains? #{:env2-sign-failed :env2-missing-signer :env2-pqc-signer-required :env2-invalid-signer-principal} err-kw)
+      :env2-sign-failed
       :else nil)))
 
-(defn- apply-server-shadow-pin-obs-detailed
-  ([metrics-map wire-version peer-id authenticated? policy]
-   (apply-server-shadow-pin-obs-detailed metrics-map wire-version peer-id authenticated? policy nil))
-  ([metrics-map wire-version peer-id authenticated? policy extra]
-   (let [enf? (and (map? policy) (true? (:pin-enforce? policy)))
-         per? (and (map? policy) (true? (:pin-persist? policy)))]
-     (if-not (or per? enf?)
-       {:metrics metrics-map :downgrade-rejected? false :downgrade-diag nil}
-       (let [prev-e2 (:env2-state metrics-map)
-             [next-e2 fx] (env2/record-shadow-pin-observation
-                           prev-e2
-                           {:peer-id peer-id
-                            :wire-version wire-version
-                            :authenticated? (true? authenticated?)
-                            :epoch (:epoch policy)
-                            :alias-registry (:alias-registry policy)
-                            :pin-persist? true
-                            :pin-enforce? enf?
-                            :unpin-epoch (:unpin-epoch policy)
-                            :transport-tag (or (:transport-tag policy) :server)})
-             dg-fx (some #(when (= :env2-would-reject-downgrade (:code %)) %) fx)
-             v1-ret-fx (some #(when (= :env2-v1-wire-retired (:code %)) %) fx)
-             rej? (boolean (and enf? (or dg-fx v1-ret-fx)))
-             ev-t (when (keyword? (:event-type extra)) (:event-type extra))
-             dg-stats (:shadow-pin-stats next-e2)
-             dg-diag (when (or dg-fx (and enf? v1-ret-fx))
-                       (cond-> {:effect :diagnose
-                                :reason (cond
-                                          (and enf? dg-fx) :env2-downgrade-rejected
-                                          (and enf? v1-ret-fx) :env2-v1-wire-retired
-                                          :else :env2-would-reject-downgrade)
-                                :peer-hash (if dg-fx (:last-downgrade-peer-hash dg-stats) (:peer-hash v1-ret-fx))
-                                :count (if dg-fx (:would-reject-downgrade-count dg-stats) (:unpinned-v1-rx-count dg-stats))}
-                         ev-t (assoc :event-type ev-t)
-                         (keyword? (:op extra)) (assoc :op (:op extra))))
-             next-m (cond-> (assoc metrics-map :env2-state next-e2)
-                      (and per? (not= prev-e2 next-e2)) (assoc :shadow-pins-dirty? true)
-                      dg-diag (assoc :last-downgrade-diag dg-diag)
-                      (and dg-fx ev-t) (assoc :last-downgrade-event-type ev-t)
-                      rej? (update :env2-rejected-count inc0))]
-         {:metrics next-m :downgrade-rejected? rej? :downgrade-diag dg-diag})))))
-
 (defn record-server-env2-metric-detailed
-  "Pure Wave 30A/39/46 reducer applying a metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`, `:fallback-v1`,
-   `:rejected-v2`) to `metrics-map`, returning `{:metrics :downgrade-rejected? :downgrade-diag}`."
+  "Pure Gate G-A (Wave 49b) reducer applying a metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`,
+   `:rejected-v2`) to `metrics-map`, returning `{:metrics :downgrade-rejected? :downgrade-diag}`.
+   Unconditionally rejects `:rx-v1` with `:env2-v1-wire-retired` and counted Rule 5 diagnostic."
   ([metrics-map evt] (record-server-env2-metric-detailed metrics-map evt nil))
-  ([metrics-map evt policy]
+  ([metrics-map evt _policy]
    (let [base (if (map? metrics-map) metrics-map (init-server-env2-metrics))
          pass #(hash-map :metrics % :downgrade-rejected? false :downgrade-diag nil)]
      (if-not (map? evt)
@@ -1911,20 +1871,22 @@
                        (contains? caps root) caps
                        (>= (count caps) max-server-env2-peer-caps)
                        (assoc (dissoc caps (first (keys caps))) root {:min-v 1 :max-v 2})
-                       :else (assoc caps root {:min-v 1 :max-v 2}))
-               next-base (-> base
-                             (update :env2-rx-count inc0)
-                             (assoc :env2-peer-caps caps'))]
-           (apply-server-shadow-pin-obs-detailed
-            next-base :v2 root (if (contains? evt :authenticated?) (:authenticated? evt) (some? root)) policy))
+                       :else (assoc caps root {:min-v 1 :max-v 2}))]
+           (pass (-> base
+                     (update :env2-rx-count inc0)
+                     (assoc :env2-peer-caps caps'))))
 
          :rx-v1
-         (apply-server-shadow-pin-obs-detailed base :v1 (:peer-id evt) (:authenticated? evt) policy evt)
-
-         :fallback-v1
-         (let [spec (classify-env2-wire-error (:reason evt))]
-           (pass (cond-> (update base :env2-fallback-v1-count inc0)
-                   (= spec :env2-sign-failed) (update :env2-sign-failed inc0))))
+         (let [ph (env2/hash-peer-prefix (:peer-id evt))
+               diag (cond-> {:effect :diagnose
+                             :type :diagnose
+                             :reason :env2-v1-wire-retired}
+                      ph (assoc :peer-hash ph)
+                      (keyword? (:event-type evt)) (assoc :event-type (:event-type evt)))
+               next-m (-> base
+                          (update :env2-rejected-count inc0)
+                          (update :env2-v1-wire-retired-count inc0))]
+           {:metrics next-m :downgrade-rejected? true :downgrade-diag diag})
 
          :rejected-v2
          (let [spec (classify-env2-wire-error (:error evt))]
@@ -1934,29 +1896,10 @@
          (pass base))))))
 
 (defn record-server-env2-metric
-  "Pure reducer applying a Wave 30A/39/46 metric event to `metrics-map`."
+  "Pure reducer applying a Wave 49b metric event to `metrics-map`."
   ([metrics-map evt] (record-server-env2-metric metrics-map evt nil))
   ([metrics-map evt policy]
    (:metrics (record-server-env2-metric-detailed metrics-map evt policy))))
-
-(defn export-server-env2-pins
-  "Pure Wave 39 exporter for full-node `<state-dir>/env2-shadow-pins.edn` (`:env2-peer-pins/v1`),
-   returning `nil` whenever `(:pin-persist? policy)` is not `true`."
-  [metrics-map policy]
-  (hub-pers/export-persisted-env2-pins
-   {:env2-state (:env2-state metrics-map)}
-   {:pin-persist? (true? (:pin-persist? policy))}))
-
-(defn hydrate-server-env2-pins
-  "Pure Wave 39 hydrator for full-node `<state-dir>/env2-shadow-pins.edn`, enforcing
-   `M1` flip-off non-resurrection (`persisted=0` when `pin-persist?` is false) and Wave 36 legacy compat."
-  [metrics-map persisted-map opts]
-  (let [base (if (map? metrics-map) metrics-map (init-server-env2-metrics))
-        hyd (hub-pers/hydrate-persisted-env2-pins
-             {:env2-state (:env2-state base)
-              :env2-persisted-pins persisted-map}
-             (assoc (or opts {}) :pin-persist? (true? (:pin-persist? opts))))]
-    (assoc base :env2-state (:env2-state hyd) :shadow-pins-dirty? false)))
 
 (defn resolve-rotation-registry
   "Pure Wave 45c (Finding D) single-authority `:rotation-registry` resolver across
@@ -1968,62 +1911,6 @@
         (non-empty-map (:rotation-registry relay-st))
         (non-empty-map (:rotation-registry subnet-st))
         (non-empty-map (:rotation-registry cfg)))))
-
-(defn resolve-server-shadow-pin-policy
-  "Pure Wave 39/45 policy resolver for full-node shadow pin persistence (`full_node_main.cljs` & `shell/http.clj`).
-   Correlates rotated ML-DSA-65 principals via `:alias-registry` sourced from the first non-empty
-   `:rotation-registry` across `live-st`, `:relay-state`, `cfg`, or `policy-ctx` (Lumen 728 L2)."
-  [policy-ctx live-st]
-  (when (map? policy-ctx)
-    (let [cfg (or (:config policy-ctx) policy-ctx)
-          relay-st (:relay-state policy-ctx)
-          pol (core-infra/resolve-full-node-effective-env2-policy policy-ctx live-st cfg)
-          non-empty-map (fn [m] (when (and (map? m) (seq m)) m))
-          alias-reg (or (resolve-rotation-registry live-st relay-st nil cfg)
-                        (non-empty-map (:rotation-registry policy-ctx)))
-          sub-pols (or (non-empty-map (:subnet-policies live-st))
-                       (non-empty-map (:subnet-policies relay-st))
-                       (non-empty-map (:subnet-policies cfg)))]
-      (cond-> {:pin-persist? (boolean (and (:ok? pol) (:envelope-v2-pin-persist? pol)))
-               :pin-enforce? (boolean (and (:ok? pol) (:envelope-v2-pin-enforce? pol)))
-               :unpin-epoch (:envelope-v2-unpin-epoch pol)
-               :epoch (long (or (:last-executed-finalized-epoch live-st)
-                                (get-in live-st [:streamlet :finalized-epoch])
-                                (:epoch live-st)
-                                (:epoch relay-st)
-                                0))
-               :state-dir (or (:state-dir cfg) (:infra-state-dir cfg) (:state-dir policy-ctx))}
-        alias-reg (assoc :alias-registry alias-reg)
-        sub-pols (assoc :subnet-policies sub-pols)))))
-
-(defn auth-src->v1-metric-event
-  "Pure Wave 39 H2 / Wave 45 Finding B helper: converts an authenticated `:v 1`
-   `extract-authenticated-relay-send-source` result into a `:rx-v1` shadow-pin metric event
-   (preserving `:v1-mixed-subnet-gossip?` and `:subnet-id` for `D5` mixed-subnet gossip)."
-  [auth-src]
-  (when (and (map? auth-src)
-             (true? (:authenticated? auth-src))
-             (= 1 (:wire-version auth-src))
-             (string? (:source-pubkey auth-src))
-             (not (str/blank? (:source-pubkey auth-src))))
-    (cond-> {:type :rx-v1
-             :peer-id (:source-pubkey auth-src)
-             :authenticated? true}
-      (keyword? (:event-type auth-src)) (assoc :event-type (:event-type auth-src)))))
-
-(defn plan-server-shadow-pin-persist
-  "Pure Wave 39 debounced/flush planner for `<state-dir>/env2-shadow-pins.edn`.
-   Returns `{:write? true :payload <map>}` only when `pin-persist?` is true, dirty, and
-   either `force?` is true or `now-ms - last-saved-ms >= 15000`."
-  [rt-metrics policy now-ms force?]
-  (let [e2 (:env2-metrics rt-metrics)
-        last-ms (long0 (:shadow-pins-last-saved-ms rt-metrics))]
-    (if (and (true? (:pin-persist? policy))
-             (true? (:shadow-pins-dirty? e2))
-             (or force? (>= (- (long now-ms) last-ms) 15000)))
-      (when-let [payload (export-server-env2-pins e2 policy)]
-        {:write? true :payload payload})
-      {:write? false})))
 
 (defn parse-window1-pqc-cli-flags
   "Pure cross-platform helper extracting Ceremony Window 1 PQC & Envelope v2 CLI flags from `argv`."
@@ -2044,8 +1931,6 @@
                                      [["--envelope-v2-read" :envelope-v2-read?]
                                       ["--envelope-v2-emit" :envelope-v2-emit?]
                                       ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
-                                      ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]
-                                      ["--envelope-v2-unpin-epoch" :envelope-v2-unpin-epoch]
                                       ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?]
                                       ["--pre-auth-cookie-force" :pre-auth-cookie-force?]
                                       ["--cell-shadow-mode" :cell-shadow-mode]]))]
@@ -2055,11 +1940,10 @@
       (throw (ex-info (str "Invalid pre-auth cookie CLI flag " (:flag ck-flags) ": " (pr-str (:value ck-flags))) ck-flags)))
     (when-not (:ok? cs-flags)
       (throw (ex-info (str "Invalid cell-shadow CLI flag " (:flag cs-flags) ": " (pr-str (:value cs-flags))) cs-flags)))
-    (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce? :envelope-v2-pin-persist?])
+    (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
                    (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
                    (select-keys cs-flags [:cell-shadow-mode]))
       (seq explicit-cli-keys) (assoc :explicit-cli-keys explicit-cli-keys)
-      (some? (:envelope-v2-unpin-epoch env2-flags)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
       principal-id (assoc :principal-id principal-id)
       sig-alg (assoc :sig-alg sig-alg)
       (has-flag? "--require-pqc-identity") (assoc :require-pqc-identity? true)
@@ -2130,33 +2014,25 @@
         dec))))
 
 (defn server-env2-metrics->statusz-map
-  "Formats server Envelope v2 counters & shadow pin summary into the canonical Wave 30/39 wire JSON keys."
+  "Formats server Envelope v2 counters into the canonical Gate G-A (Wave 49b) wire JSON keys."
   [metrics-map]
-  (let [m (if (map? metrics-map) metrics-map {})
-        sh (env2/shadow-pin-status-summary (:env2-state m))]
+  (let [m (if (map? metrics-map) metrics-map {})]
     {"env2_tx_count" (long0 (:env2-tx-count m))
      "env2_rx_count" (long0 (:env2-rx-count m))
-     "env2_fallback_v1_count" (long0 (:env2-fallback-v1-count m))
      "env2_rejected_count" (long0 (:env2-rejected-count m))
+     "env2_v1_wire_retired_count" (long0 (:env2-v1-wire-retired-count m))
      "env2_forbidden_wire_backref" (long0 (:env2-forbidden-wire-backref m))
      "env2_sign_failed" (long0 (:env2-sign-failed m))
-     "wire_bounds_exceeded" (long0 (:wire-bounds-exceeded m))
-     "env2_pin_persisted_count" (:persisted-count sh)
-     "env2_would_reject_downgrade_count" (:would-reject-downgrade-count sh)
-     "env2_unpinned_v1_rx_count" (:unpinned-v1-rx-count sh)
-     "env2_mixed_subnet_v1_gossip_allowed_count" (:mixed-subnet-v1-gossip-allowed-count sh)
-     "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh)
-     "last_downgrade_event_type" (when (keyword? (:last-downgrade-event-type m))
-                                   (name (:last-downgrade-event-type m)))}))
+     "wire_bounds_exceeded" (long0 (:wire-bounds-exceeded m))}))
 
 (defn format-validator-env2-statusz-suffix
-  "Formats canonical Wave 30 key=value counter tokens for validator text `/statusz`."
+  "Formats canonical key=value counter tokens for validator text `/statusz`."
   [metrics-map]
   (let [sz (server-env2-metrics->statusz-map metrics-map)]
     (str " env2_tx_count=" (get sz "env2_tx_count")
          " env2_rx_count=" (get sz "env2_rx_count")
-         " env2_fallback_v1_count=" (get sz "env2_fallback_v1_count")
          " env2_rejected_count=" (get sz "env2_rejected_count")
+         " env2_v1_wire_retired_count=" (get sz "env2_v1_wire_retired_count")
          " env2_forbidden_wire_backref=" (get sz "env2_forbidden_wire_backref")
          " env2_sign_failed=" (get sz "env2_sign_failed")
          " wire_bounds_exceeded=" (get sz "wire_bounds_exceeded"))))
@@ -2247,23 +2123,19 @@
               raw-peer-id))))))
 
 (defn build-server-env2-wrap-opts
-  "Pure Wave 30A single-authority outbound Envelope v2 opts builder for server shells.
-   Resolves effective policy via `core-infra/resolve-full-node-effective-env2-policy`
-   (CLI explicit > verified config-pointer > default OFF), attaches unlocked ML-DSA-65 signer,
-   resolves destination host/node-id to verified principal-id, and wires in-memory authenticated
-   peer capabilities (zero pin persist/enforce)."
+  "Pure Gate G-A (Wave 49b) single-authority outbound Envelope v2 opts builder for server shells.
+   Defaults unconditionally to `:v 2` (`read/emit/pin-enforce = true`) at `t=0`."
   [{:keys [rt live-state cfg identity peer-id peer-supports-v2? env2-metrics net-uri epoch skip-wire-bytes?]}]
   (let [pol (core-infra/resolve-full-node-effective-env2-policy rt live-state cfg)
-        emit? (true? (:envelope-v2-emit? pol))
+        emit? (if (contains? pol :envelope-v2-emit?) (boolean (:envelope-v2-emit? pol)) true)
         signer (when emit? (identity->server-mldsa65-signer (or identity rt)))
         caps (or (:env2-peer-caps env2-metrics) {})
         eff-cfg (or cfg rt)
         eff-peer-id (resolve-server-destination-peer-id peer-id eff-cfg live-state env2-metrics)
         eff-net (or net-uri (:network-uri cfg) (:network-uri rt))]
     (cond-> {:envelope-v2-emit? emit?
-             :envelope-v2-read? (boolean (:envelope-v2-read? pol true))
-             :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? pol false))
-             :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? pol false))}
+             :envelope-v2-read? (if (contains? pol :envelope-v2-read?) (boolean (:envelope-v2-read? pol)) true)
+             :envelope-v2-pin-enforce? (if (contains? pol :envelope-v2-pin-enforce?) (boolean (:envelope-v2-pin-enforce? pol)) true)}
       signer (assoc :mldsa65-signer signer)
       (seq caps) (assoc :env2-state {:emit-v2? emit? :peer-caps caps})
       (non-blank-str? eff-peer-id) (assoc :peer-id eff-peer-id)
@@ -2273,76 +2145,97 @@
       (true? skip-wire-bytes?) (assoc :skip-wire-bytes? true))))
 
 (defn wrap-server-agent-event-and-track
-  "Wraps an outbound server agent event via `core-mesh/wrap-agent-event-detailed`, encodes
-   canonical wire bytes (unless `:skip-wire-bytes? true`), and returns
-   `{:envelope :wire-bytes :wire-version :fallback-reason :metric-event :diagnose}`."
+  "Wraps an outbound server agent event via `core-mesh/wrap-agent-event-detailed` (strictly `:v 2`),
+   encodes canonical wire bytes (unless `:skip-wire-bytes? true`), and fails closed if PQC signer
+   is missing or signing fails (NEVER falls back to `:v 1`)."
   [event auth-pub auth-priv dac wrap-opts]
-  (let [res (core-mesh/wrap-agent-event-detailed event auth-pub auth-priv dac wrap-opts)
-        wire-bytes (when-not (true? (:skip-wire-bytes? wrap-opts))
-                     (core-mesh/encode-agent-envelope-wire (:envelope res)))
-        emit? (true? (:envelope-v2-emit? wrap-opts))
-        wv (:wire-version res)
-        fb (:fallback-reason res)
-        m-evt (cond
-                (= :v2 wv) {:type :tx-v2}
-                (and emit? (some? fb)) {:type :fallback-v1 :reason fb}
-                :else nil)
-        diag (or (:diagnose res)
-                 (when (and emit? (some? fb))
-                   {:effect :diagnose :type :diagnose :reason :env2-outbound-fallback-v1 :detail fb}))]
-    (cond-> {:envelope (:envelope res)
-             :wire-version wv}
-      wire-bytes (assoc :wire-bytes wire-bytes)
-      fb (assoc :fallback-reason fb)
-      m-evt (assoc :metric-event m-evt)
-      diag (assoc :diagnose diag))))
+  (let [res (core-mesh/wrap-agent-event-detailed event auth-pub auth-priv dac wrap-opts)]
+    (if (and (:ok? res) (= :v2 (:wire-version res)) (map? (:envelope res)))
+      (let [wire-bytes (when-not (true? (:skip-wire-bytes? wrap-opts))
+                         (core-mesh/encode-agent-envelope-wire (:envelope res)))]
+        (cond-> {:ok? true
+                 :envelope (:envelope res)
+                 :wire-version :v2
+                 :metric-event {:type :tx-v2}}
+          wire-bytes (assoc :wire-bytes wire-bytes)))
+      (let [err (or (:error res) (:reason res) :env2-sign-failed)
+            diag (or (:diagnose res)
+                     {:effect :diagnose :type :diagnose :reason err :detail err})]
+        {:ok? false
+         :envelope nil
+         :wire-version nil
+         :error err
+         :metric-event {:type :rejected-v2 :error err}
+         :diagnose diag}))))
 
 (defn- env2-rejection-error?
   [err-kw]
   (boolean (and (keyword? err-kw) (not= err-kw :wire-malformed))))
 
 (defn agent-envelope-candidate?
-  "True iff `env` is a v1 agent envelope map (`:event {:type kw}`) or a v2 Envelope candidate map."
+  "True iff `env` is a retired v1 agent envelope map (`:event {:type kw}`) or a v2 Envelope candidate map."
   [env]
   (boolean
    (and (map? env)
         (or (and (map? (:event env)) (keyword? (get-in env [:event :type])))
             (env2/envelope-v2-candidate-map? env)))))
 
+(defn project-relay-forward-envelope
+  "Projects a decoded relay envelope (`:v 2` or internal map) into `{:v2-ev :ev-type :gossip-msg :sub-id}`
+   for colocated validator forwarding across JVM `http.clj` and Node.js `full_node_main.cljs`."
+  [env]
+  (let [v2-ev (when (and (map? env) (= 2 (:v env)))
+                (env2/envelope-v2->v1-event env))
+        ev-type (when (map? env) (or (:type v2-ev) (get-in env [:event :type]) (:type env)))
+        gossip-msg (when (map? env)
+                     (if (= :receive-gossip ev-type)
+                       (or (:message v2-ev) (get-in env [:event :message]) (:message env))
+                       (or (:message v2-ev) (:message env) (get-in env [:event :message]))))
+        sub-id (or (when (map? v2-ev) (:subnet-id v2-ev))
+                   (when (map? env) (:subnet env))
+                   (when (map? env) (:subnet-id env))
+                   (when (map? env) (get-in env [:event :subnet-id]))
+                   "global")]
+    {:v2-ev v2-ev :ev-type ev-type :gossip-msg gossip-msg :sub-id sub-id}))
+
 (defn unwrap-server-agent-event-and-track
-  "Unwraps an inbound v1/v2 agent envelope via `core-mesh/unwrap-authenticated-agent-event`
-   and returns `{:unwrapped :wire-version :metric-event :diagnose}` so shells count live
-   `env2_rx_count`, record authenticated peer v2 capability, and count v2/wire-bounds rejections."
+  "Unwraps an inbound `:v 2` agent envelope via `core-mesh/unwrap-authenticated-agent-event`
+   and unconditionally rejects retired `:v 1` agent wire frames with `:env2-v1-wire-retired`
+   and a counted Rule 5 `:diagnose` map (zero silent drops)."
   [raw-msg unwrap-opts]
   (let [u (try (core-mesh/unwrap-authenticated-agent-event raw-msg unwrap-opts)
                (catch #?(:clj Exception :cljs :default) _ nil))]
-    (if (map? u)
+    (if (and (map? u) (= 2 (:envelope-version u)))
       (let [snd (:sender u)
             auth-snd? (boolean (non-blank-str? snd))]
-        (if (= 2 (:envelope-version u))
-          {:unwrapped u
-           :wire-version :v2
-           :metric-event {:type :rx-v2 :peer-id snd :authenticated? auth-snd?}}
-          {:unwrapped u
-           :wire-version :v1
-           :metric-event (when auth-snd?
-                           (cond-> {:type :rx-v1
-                                    :peer-id snd
-                                    :authenticated? true}
-                             (keyword? (:type u)) (assoc :event-type (:type u))
-                             (keyword? (:op u)) (assoc :op (:op u))))}))
-      (let [probe (when (or (fressian/bytes? raw-msg) (env2/envelope-v2-candidate-map? raw-msg))
-                    (try (env2/decode-inbound-wire-v1-or-v2 raw-msg unwrap-opts)
+        {:unwrapped u
+         :wire-version :v2
+         :metric-event {:type :rx-v2 :peer-id snd :authenticated? auth-snd?}})
+      (let [probe (when (or (fressian/bytes? raw-msg) (map? raw-msg))
+                    (try (env2/decode-inbound-wire-v1-or-v2 raw-msg (assoc (or unwrap-opts {}) :agent-only? true))
                          (catch #?(:clj Exception :cljs :default) _ nil)))
             err-kw (when (and (map? probe) (not (:ok? probe))) (:error probe))]
-        (if (env2-rejection-error? err-kw)
+        (cond
+          (= :env2-v1-wire-retired err-kw)
+          {:unwrapped nil
+           :wire-version :v1
+           :error :env2-v1-wire-retired
+           :metric-event {:type :rejected-v2 :error :env2-v1-wire-retired}
+           :diagnose {:effect :diagnose :type :diagnose :reason :env2-v1-wire-retired}}
+
+          (env2-rejection-error? err-kw)
           {:unwrapped nil
            :wire-version :v2
            :error err-kw
            :metric-event {:type :rejected-v2 :error err-kw}
            :diagnose {:effect :diagnose :type :diagnose :reason err-kw}}
+
+          :else
           {:unwrapped nil
-           :wire-version :v1})))))
+           :wire-version :v2
+           :error :wire-malformed
+           :metric-event {:type :rejected-v2 :error :wire-malformed}
+           :diagnose {:effect :diagnose :type :diagnose :reason :wire-malformed}})))))
 
 (defn make-relay-send-v2-verifier
   "Shared JVM/Node Wave 39 H2 `:verify-v2-fn` builder for `relay/extract-authenticated-relay-send-source`:

@@ -16,7 +16,6 @@
             [bitecho.cap.witness :as witness]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -37,6 +36,7 @@
             #?(:clj [bitecho.shell.http :as http])
             #?(:clj [bitecho.shell.identity :as jvm-id])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.java.shell :as sh])
@@ -205,7 +205,7 @@
              dac (spend-dac/issue-spend-dac
                   (:pub-hex issuer) (:private issuer)
                   {:dac-id "dl-dac-1"
-                   :holder (:pub-hex caller)
+                   :holder (:principal-id (env2-h/signer-for-key (:private caller)))
                    :cap 50000
                    :spent 0
                    :issued-epoch 1
@@ -225,16 +225,16 @@
                     {:subnet-id sid :trusted-socket-addr "10.9.8.7"})
              q-str "[:find ?p :where [?e :pointer/path ?p]]"
              req-unpaid (rpc/make-rpc-req "dl-leg-unpaid" :datalog-query {:query q-str :subnet-id "spoofed.evil"})
-             env-unpaid (core-mesh/wrap-agent-event req-unpaid (:pub-hex caller) (:private caller))
+             env-unpaid (env2-h/wrap-v2 req-unpaid (:pub-hex caller) (:private caller))
              res-unpaid (rpc/try-dispatch-relay-rpc-envelope env-unpaid ctx-a)
              sel (rpc/select-storage-rpc-voucher {:spend-dacs {"dl-dac-1" dac}}
                                                  {:op :datalog-query :current-epoch 105 :required-ech 1 :req-id "dl-leg-paid"})
              req-paid (rpc/make-rpc-req "dl-leg-paid" :datalog-query {:query q-str :subnet-id "spoofed.evil"} (:voucher sel))
-             env-paid (core-mesh/wrap-agent-event req-paid (:pub-hex caller) (:private caller))
+             env-paid (env2-h/wrap-v2 req-paid (:pub-hex caller) (:private caller))
              res-paid (rpc/try-dispatch-relay-rpc-envelope env-paid ctx-a)
              map-req (rpc/make-rpc-req "dl-map-l2" :datalog-query
                                        {:query {:subnet-id "spoofed.evil" :where [{:attr :cap/id :op := :val "c1"}]}})
-             map-env (core-mesh/wrap-agent-event map-req (:pub-hex caller) (:private caller))
+             map-env (env2-h/wrap-v2 map-req (:pub-hex caller) (:private caller))
              res-map (rpc/try-dispatch-relay-rpc-envelope map-env ctx-b)
              salt-a (:datalog-hmac-salt @relay-a)
              salt-b (:datalog-hmac-salt @relay-b)
@@ -271,7 +271,7 @@
              dac (spend-dac/issue-spend-dac
                   (:pub-hex issuer) (:private issuer)
                   {:dac-id "dl-dac-node"
-                   :holder (:pub-hex caller)
+                   :holder (:principal-id (env2-h/signer-for-key (:private caller)))
                    :cap 50000
                    :spent 0
                    :issued-epoch 1
@@ -297,16 +297,16 @@
                           :trusted-socket-addr "10.9.8.7")
              q-str "[:find ?p :where [?e :pointer/path ?p]]"
              req-unpaid (rpc/make-rpc-req "dl-node-unpaid" :datalog-query {:query q-str :subnet-id "spoofed.evil"})
-             env-unpaid (core-mesh/wrap-agent-event req-unpaid (:pub-hex caller) (:private caller))
+             env-unpaid (env2-h/wrap-v2 req-unpaid (:pub-hex caller) (:private caller))
              res-unpaid (rpc/try-dispatch-relay-rpc-envelope env-unpaid ctx-a)
              sel (rpc/select-storage-rpc-voucher {:spend-dacs {"dl-dac-node" dac}}
                                                  {:op :datalog-query :current-epoch 105 :required-ech 1 :req-id "dl-node-paid"})
              req-paid (rpc/make-rpc-req "dl-node-paid" :datalog-query {:query q-str :subnet-id "spoofed.evil"} (:voucher sel))
-             env-paid (core-mesh/wrap-agent-event req-paid (:pub-hex caller) (:private caller))
+             env-paid (env2-h/wrap-v2 req-paid (:pub-hex caller) (:private caller))
              res-paid (rpc/try-dispatch-relay-rpc-envelope env-paid ctx-a)
              map-req (rpc/make-rpc-req "dl-node-l2" :datalog-query
                                        {:query {:subnet-id "spoofed.evil" :where [{:attr :cap/id :op := :val "c1"}]}})
-             map-env (core-mesh/wrap-agent-event map-req (:pub-hex caller) (:private caller))
+             map-env (env2-h/wrap-v2 map-req (:pub-hex caller) (:private caller))
              res-map (rpc/try-dispatch-relay-rpc-envelope map-env ctx-b)]
          (is (= 402 (:status res-unpaid)))
          (is (= :datalog-fuel-exceeded (get-in res-unpaid [:rpc-res :error])))

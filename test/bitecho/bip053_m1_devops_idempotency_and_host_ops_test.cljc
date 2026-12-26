@@ -20,6 +20,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as args]
             [bitecho.rpc.registry :as rpc-reg]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -48,7 +49,7 @@
    (deliver-envelopes recv-state recv-sk envs {:now-ms 1000050}))
   ([recv-state recv-sk envs transport-opts]
    (reduce (fn [{:keys [state net-envelopes stdout-events]} env]
-             (let [res (hub-dispatch/handle-wire-payload state (fressian/encode-wire env) recv-sk transport-opts)]
+             (let [res (hub-dispatch/handle-wire-payload state (fressian/encode-wire (env2-h/upgrade-env env)) recv-sk transport-opts)]
                {:state (:state res)
                 :net-envelopes (into net-envelopes (:net-envelopes res))
                 :stdout-events (into stdout-events (:stdout-events res))}))
@@ -327,12 +328,12 @@
           ;; Enable --enable-peer-devops-admin on bob and grant alice :devops/service-restart
           bob-enabled (hub-ops/enable-peer-devops-admin-policy (:state bob))
           b-grant (hub-dispatch/handle-command bob-enabled
-                                       {"cmd" "rpc-policy"
-                                        "peer" (:pk alice)
-                                        "allow" "devops/service-restart,devops/disk-free"
-                                        "tier" "devops-admin"
-                                        "now_ms" 1000010}
-                                       (:sk bob))
+                                               {"cmd" "rpc-policy"
+                                                "peer" (:pk alice)
+                                                "allow" "devops/service-restart,devops/disk-free"
+                                                "tier" "devops-admin"
+                                                "now_ms" 1000010}
+                                               (:sk bob))
           exec-count (atom 0)
           run-host-exec! (fn [bob-st exec-evt]
                            (swap! exec-count inc)
@@ -350,13 +351,13 @@
                             (:sk bob)))
           ;; 1st request: fresh execution
           r1 (hub-dispatch/handle-command (:state alice)
-                                  {"cmd" "rpc"
-                                   "session_id" session-id
-                                   "op" "devops/service-restart"
-                                   "payload" "{:service \"bitecho-validator\" :idempotency-key \"idem-restart-42\"}"
-                                   "req_id" "req-devops-42"
-                                   "now_ms" 1000020}
-                                  (:sk alice))
+                                          {"cmd" "rpc"
+                                           "session_id" session-id
+                                           "op" "devops/service-restart"
+                                           "payload" "{:service \"bitecho-validator\" :idempotency-key \"idem-restart-42\"}"
+                                           "req_id" "req-devops-42"
+                                           "now_ms" 1000020}
+                                          (:sk alice))
           b1 (deliver-envelopes (:state b-grant) (:sk bob) (:net-envelopes r1))
           exec-evt1 (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (:stdout-events b1))
           _ (is (some? exec-evt1) "Fresh devops op must emit peer-rpc-exec-request")
@@ -371,13 +372,13 @@
 
           ;; 2nd request (LIVE REPLAY with same req-id): MUST return cached redacted response & 0 host executions!
           r2 (hub-dispatch/handle-command (:state a1)
-                                  {"cmd" "rpc"
-                                   "session_id" session-id
-                                   "op" "devops/service-restart"
-                                   "payload" "{:service \"bitecho-validator\" :idempotency-key \"idem-restart-42\"}"
-                                   "req_id" "req-devops-42"
-                                   "now_ms" 1000030}
-                                  (:sk alice))
+                                          {"cmd" "rpc"
+                                           "session_id" session-id
+                                           "op" "devops/service-restart"
+                                           "payload" "{:service \"bitecho-validator\" :idempotency-key \"idem-restart-42\"}"
+                                           "req_id" "req-devops-42"
+                                           "now_ms" 1000030}
+                                          (:sk alice))
           b2 (deliver-envelopes (:state b1-resp) (:sk bob) (:net-envelopes r2))
           exec-evt2 (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (:stdout-events b2))
           cached-evt2 (some #(when (= "peer-rpc-devops-cached-replay" (get % "event")) %) (:stdout-events b2))

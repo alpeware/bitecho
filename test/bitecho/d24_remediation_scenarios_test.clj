@@ -16,7 +16,9 @@
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as shell]
             [bitecho.sim.vopr :as vopr]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -223,8 +225,10 @@
 (deftest test-scenario-s2-port-443-passthrough-and-signatures
   (testing "devnet/bootstrap.txt and devnet/bootstrap.edn have valid Directory Authority signatures"
     (let [fixtures (ensure-bootstrap-fixtures!)
-          edn-desc (discovery/load-bootstrap-descriptor! (:edn-path fixtures))
-          txt-desc (discovery/load-bootstrap-descriptor! (:txt-path fixtures))
+          has-devnet? (.exists (io/file "devnet/bootstrap.edn"))
+          load-opts (if has-devnet? {} {:expected-authority-pubkey (:authority-pubkey fixtures)})
+          edn-desc (discovery/load-bootstrap-descriptor! (:edn-path fixtures) load-opts)
+          txt-desc (discovery/load-bootstrap-descriptor! (:txt-path fixtures) load-opts)
           fix-edn (discovery/load-bootstrap-descriptor! (:fixture-edn-path fixtures)
                                                         {:expected-authority-pubkey (:authority-pubkey fixtures)
                                                          :verify-signature? false})
@@ -301,7 +305,8 @@
                                                            "to" bob-pub
                                                            "text" "Hello early message!"
                                                            "home_node" "ns1"}
-                                                 alice-priv)
+                                                 alice-priv
+                                                 (env2-h/v2-cmd-opts alice-priv))
           st-alice (:state offer-res)
           offer-env (first (:net-envelopes offer-res))
           offer-hash (get-in offer-res [:response "offer_hash"])
@@ -310,9 +315,10 @@
           r-res1 (relay/reduce-relay relay-st {:type :submit :wire-bytes (fressian/encode-wire offer-env)})
           relay-st (:state r-res1)
           ;; 3. Bob receives offer header from relay
-          bob-hdr-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv)
+          bob-hdr-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           st-bob (:state bob-hdr-res)
-          voucher-env (first (:net-envelopes bob-hdr-res))
+          voucher-env (when-let [e (first (:net-envelopes bob-hdr-res))]
+                        (env2-h/upgrade-env e bob-priv))
           _ (is (some? voucher-env) "Bob auto-accepted and emitted voucher envelope")
           ;; Verify voucher epoch stamped at max(callee-epoch, header-epoch)
           voucher-wire (hub-wire/unwrap-wire-message voucher-env)
@@ -327,25 +333,25 @@
                 "Voucher MUST NOT be delivered to Bob (callee)!")
           ;; 5. Simulate +50 epoch skew on Alice: Alice's clock advanced, but pending voucher is accepted
           st-alice-skewed (assoc st-alice :epoch 50 :epoch-initialized? true)
-          alice-ack-res (hub-dispatch/handle-wire-payload st-alice-skewed voucher-wire alice-priv)
+          alice-ack-res (hub-dispatch/handle-wire-payload st-alice-skewed voucher-env alice-priv (env2-h/v2-cmd-opts alice-priv))
           st-alice (:state alice-ack-res)
           _ (is (zero? (get-in st-alice [:diagnostics :epoch-skew-dropped] 0))
                 "Pending outbound voucher MUST be exempt from epoch-skew drops!")
-          out-envs (:net-envelopes alice-ack-res)
+          out-envs (mapv #(env2-h/upgrade-env % alice-priv) (:net-envelopes alice-ack-res))
           _ (is (= 2 (count out-envs)) "Alice emits [reveal-env msg-env]")
           reveal-env (first out-envs)
           msg-env (second out-envs)
           reveal-wire (hub-wire/unwrap-wire-message reveal-env)
           sid (:session-id reveal-wire)
           ;; 6. OUT-OF-ORDER TEST: Deliver msg-env (seq 1) to Bob BEFORE reveal-env
-          bob-msg-early (hub-dispatch/handle-wire-payload st-bob msg-env bob-priv)
+          bob-msg-early (hub-dispatch/handle-wire-payload st-bob msg-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           st-bob (:state bob-msg-early)
           _ (is (= 1 (get-in st-bob [:diagnostics :early-sealed-message-buffered]))
                 "Early sealed message MUST be buffered when session is not open yet")
           _ (is (= 1 (count (get-in st-bob [:early-sealed-messages sid])))
                 "Buffered message MUST reside in :early-sealed-messages")
           ;; 7. Now deliver reveal-env to Bob
-          bob-reveal-res (hub-dispatch/handle-wire-payload st-bob reveal-env bob-priv)
+          bob-reveal-res (hub-dispatch/handle-wire-payload st-bob reveal-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           st-bob (:state bob-reveal-res)]
       ;; Bob should have established session, replayed seq 1, decrypted the text, and generated session-ack
       (is (= "open" (get-in st-bob [:sessions sid :state])))
@@ -385,7 +391,12 @@
           _id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
           start-t (System/currentTimeMillis)
-          bootstrap-path (:edn-path (ensure-bootstrap-fixtures!))
+          fix (ensure-bootstrap-fixtures!)
+          unsigned-boot (io/file tmp-dir "unsigned-bootstrap.edn")
+          _ (spit unsigned-boot (pr-str (dissoc (edn/read-string (slurp (:fixture-edn-path fix))) :signature)))
+          bootstrap-path (if (.exists (io/file "devnet/bootstrap.edn"))
+                           (:edn-path fix)
+                           (.getPath unsigned-boot))
           ;; Note: :connect? is omitted, so it defaults to offline (false) for shuttle verbs
           res (shell/run-one-shot! {:state-dir tmp-dir
                                     :bootstrap bootstrap-path
@@ -422,7 +433,9 @@
               alice-id {:pubkey-hex (basalt/bytes->hex (:public-key alice-kp))
                         :privkey-bytes (:private-key alice-kp)}
               init-a (hub-pers/init-light-state alice-id {:subnet-id "test/d24-auth" :economy-enabled? false :burn-floor 0 :epoch 1})
-              off-res (hub-dispatch/handle-command init-a {"cmd" "offer" "callee" (:pubkey-hex alice-id) "price" 0 "burn" 0} (:privkey-bytes alice-id))
+              off-res (hub-dispatch/handle-command init-a {"cmd" "offer" "callee" (:pubkey-hex alice-id) "price" 0 "burn" 0}
+                                                   (:privkey-bytes alice-id)
+                                                   (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
               raw-env (first (:net-envelopes off-res))
               wire-hex (basalt/bytes->hex (fressian/encode-canonical raw-env))
               env-bytes (.getBytes (json/write-str {"envelope_hex" wire-hex}) StandardCharsets/UTF_8)
@@ -613,7 +626,7 @@
                                                          "--burn" "100"
                                                          "--state-dir" (.getPath client-dir)
                                                          "--relay-url" relay-url])
-                   (.redirectErrorStream true))
+                   (.redirectErrorStream false))
               proc (.start pb)]
           (try
             (let [out-text (slurp (.getInputStream proc))

@@ -1096,11 +1096,13 @@
           p1 (data/sign-pointer priv {:pointer/authority pub
                                       :pointer/subnet "sub1" :pointer/path "p"
                                       :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                                      :pointer/leader-term 2 :pointer/seq 1})
+                                      :pointer/leader-term 2 :pointer/seq 1
+                                      :pointer/proof {:proof/type :self}})
           p2 (data/sign-pointer priv {:pointer/authority pub
                                       :pointer/subnet "sub1" :pointer/path "p"
                                       :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                                      :pointer/leader-term 1 :pointer/seq 99})
+                                      :pointer/leader-term 1 :pointer/seq 99
+                                      :pointer/proof {:proof/type :self}})
           scenario-03
           (fn []
             (let [w (-> (create-initial-world seed)
@@ -1535,14 +1537,14 @@
                                       :pointer/path "test"
                                       :pointer/leader-term 1
                                       :pointer/seq 1
-                                      :pointer/target "alpha"
+                                      :pointer/target (apply str (repeat 64 "a"))
                                       :pointer/proof {:proof/type :self}})
           p2 (data/sign-pointer priv {:pointer/authority pub
                                       :pointer/subnet "sub1"
                                       :pointer/path "test"
                                       :pointer/leader-term 1
                                       :pointer/seq 1
-                                      :pointer/target "beta"
+                                      :pointer/target (apply str (repeat 64 "b"))
                                       :pointer/proof {:proof/type :self}})
           scenario-08
           (fn []

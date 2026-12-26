@@ -21,6 +21,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.set :as set]
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -33,12 +34,14 @@
   [seed-str]
   (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
         kp (crypto/generate-keypair seed)
-        pub-hex (basalt/bytes->hex (:public-key kp))]
+        pub-hex (basalt/bytes->hex (:public-key kp))
+        signer (env2-h/signer-for-key (:private-key kp))]
     {:identity {:pubkey pub-hex
                 :pubkey-hex pub-hex
                 :pubkey-bytes (:public-key kp)
                 :privkey-bytes (:private-key kp)}
      :pubkey-hex pub-hex
+     :principal-id (:principal-id signer)
      :privkey-bytes (:private-key kp)}))
 
 (defn- make-signed-broadcast-gossip
@@ -52,32 +55,31 @@
                                        {"subnet_id" subnet-id
                                         "text" text
                                         "burn" burn-amt}
-                                       (:privkey-bytes sender-id))]
-    (first (:net-envelopes res))))
+                                       (:privkey-bytes sender-id))
+        env0 (first (:net-envelopes res))
+        inner (assoc (fressian/decode-wire (get-in env0 [:event :message :payload]))
+                     :sender (:principal-id sender-id)
+                     :from (:principal-id sender-id))
+        env1 (assoc-in env0 [:event :message :payload] (fressian/encode-canonical inner))]
+    (env2-h/upgrade-env env1 (:privkey-bytes sender-id))))
 
 (defn- make-signed-p2p-offer
   [sender-id recipient-hex seq-n payload-pad]
   (let [inner {:bitecho/type :p2p-offer
                :type :p2p-offer
-               :sender (:pubkey-hex sender-id)
+               :sender (:principal-id sender-id)
                :recipient recipient-hex
                :session-id (str "sess-" seq-n)
                :pad payload-pad}
         inner-bytes (fressian/encode-canonical inner)
         ev {:type :receive-gossip
-            :message {:sender (:pubkey-hex sender-id)
+            :subnet-id "global"
+            :message {:sender (:principal-id sender-id)
                       :recipient recipient-hex
                       :payload inner-bytes
                       :burn-amount 0
-                      :message-id (basalt/bytes->hex (crypto/sha256 inner-bytes))}}
-        sig-bytes (crypto/sign (:privkey-bytes sender-id)
-                               (crypto/canonical-signing-bytes [(:pubkey-hex sender-id)
-                                                                (crypto/canonicalize-agent-event ev)]))]
-    {:agent-pubkey (:pubkey-hex sender-id)
-     :sender (:pubkey-hex sender-id)
-     :recipient recipient-hex
-     :event ev
-     :signature (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))}))
+                      :message-id (basalt/bytes->hex (crypto/sha256 inner-bytes))}}]
+    (env2-h/wrap-v2 ev (:pubkey-hex sender-id) (:privkey-bytes sender-id))))
 
 (defn- make-signed-unknown-event
   [sender-id seq-n]
@@ -102,7 +104,7 @@
                                        :max-lobby-broadcast-size 32
                                        :max-lobby-payload-bytes 16384
                                        :subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
-                                                                             :allowlist #{(:pubkey-hex circle-member)}}}})
+                                                                             :allowlist #{(:pubkey-hex circle-member) (:principal-id circle-member)}}}})
           st1 (reduce (fn [st i]
                         (let [env (make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 (str "circle-" i))
                               r (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms (+ 1000 i)})]
@@ -142,24 +144,17 @@
           inner {:bitecho/type :p2p-broadcast
                  :type :p2p-broadcast
                  :subnet-id "bitecho.org/welcome-01"
-                 :sender (:pubkey-hex stranger)
+                 :sender (:principal-id stranger)
                  :seq 1
                  :text (apply str (repeat 20000 "x"))}
           inner-bytes (fressian/encode-canonical inner)
           ev {:type :receive-gossip
               :subnet-id "bitecho.org/welcome-01"
-              :message {:sender (:pubkey-hex stranger)
+              :message {:sender (:principal-id stranger)
                         :payload inner-bytes
                         :burn-amount 0
                         :message-id (basalt/bytes->hex (crypto/sha256 inner-bytes))}}
-          sig-bytes (crypto/sign (:privkey-bytes stranger)
-                                 (crypto/canonical-signing-bytes [(:pubkey-hex stranger)
-                                                                  (crypto/canonicalize-agent-event ev)]))
-          env {:agent-pubkey (:pubkey-hex stranger)
-               :sender (:pubkey-hex stranger)
-               :subnet-id "bitecho.org/welcome-01"
-               :event ev
-               :signature (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))}
+          env (env2-h/wrap-v2 ev (:pubkey-hex stranger) (:privkey-bytes stranger))
           r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 5000})]
       (is (false? (:ok? r)))
       (is (= :lobby-payload-too-large (:error r)))
@@ -169,11 +164,11 @@
   (testing "U6-2: Stranger inbox byte flood evicts 0 Circle/Paid broadcasts"
     (let [circle-member (make-test-identity "u6-2-circle")
           recipient (make-test-identity "u6-2-victim")
-          st0 (relay/init-relay-state {:max-total-queued-bytes 8192
-                                       :max-inbox-queued-bytes 4096
+          st0 (relay/init-relay-state {:max-total-queued-bytes 65536
+                                       :max-inbox-queued-bytes 32768
                                        :max-unsolicited-p2p-per-sender 100
                                        :subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
-                                                                             :allowlist #{(:pubkey-hex circle-member)}}}})
+                                                                             :allowlist #{(:pubkey-hex circle-member) (:principal-id circle-member)}}}})
           circle-env (make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 "important-circle-msg")
           r1 (relay/reduce-relay st0 {:type :relay-submit :envelope circle-env :now-ms 1000})
           _ (is (:ok? r1))
@@ -207,7 +202,8 @@
   (testing "U7-1a: 0-ECH stranger forging :burn-amount 100 is rejected at relay with 0 replication/validator forward"
     (let [stranger (make-test-identity "u7-zero-bal-stranger")
           st0 (relay/init-relay-state {:cached-chain-state {:epoch 10
-                                                            :balances {(:pubkey-hex stranger) 0}}})
+                                                            :balances {(:pubkey-hex stranger) 0
+                                                                       (:principal-id stranger) 0}}})
           env (make-signed-broadcast-gossip stranger "devnet.bitecho.org" 100 "forged-burn-spam")
           r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
       (is (false? (:ok? r)))
@@ -220,7 +216,8 @@
   (testing "U7-1b: Same-epoch pending-burn reservation blocks 100-ECH sender from firing 3x concurrent 100-ECH bursts"
     (let [funded (make-test-identity "u7-100-ech-sender")
           st0 (relay/init-relay-state {:cached-chain-state {:epoch 10
-                                                            :balances {(:pubkey-hex funded) 100}}})
+                                                            :balances {(:pubkey-hex funded) 100
+                                                                       (:principal-id funded) 100}}})
           env1 (make-signed-broadcast-gossip funded "devnet.bitecho.org" 100 "msg-1")
           env2 (make-signed-broadcast-gossip funded "devnet.bitecho.org" 100 "msg-2")
           env3 (make-signed-broadcast-gossip funded "devnet.bitecho.org" 100 "msg-3")
@@ -233,7 +230,8 @@
       (is (false? (:ok? r3)) "3rd concurrent 100-ECH burn in same epoch MUST fail closed")
       ;; Once finalized chain-state advances to epoch 11 with refreshed balance, pending burn clears
       (let [st-ep11 (assoc (:state r3) :cached-chain-state {:epoch 11
-                                                            :balances {(:pubkey-hex funded) 100}})
+                                                            :balances {(:pubkey-hex funded) 100
+                                                                       (:principal-id funded) 100}})
             env4 (make-signed-broadcast-gossip funded "devnet.bitecho.org" 100 "msg-4-ep11")
             r4 (relay/reduce-relay st-ep11 {:type :relay-submit :envelope env4 :now-ms 10004})]
         (is (true? (:ok? r4)) "After epoch advances, refreshed balance admits new burn"))))
@@ -271,10 +269,10 @@
                               {:type :sieve-echo :nonce 1}]))]
         (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
           (is (false? (:ok? r)) (str "Expected fail-closed rejection for outer " (get-in env [:event :type])))
-          (is (= :unsupported-relay-event-type (:error r)))
+          (is (contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:error r)))
           (is (not-any? #(= :forward-to-validators (:effect %)) (:effects r)))
           (is (not-any? #(= :forward-to-agents (:effect %)) (:effects r)))
-          (is (some #(= :unsupported-relay-event-type (:reason %)) (:effects r)))))))
+          (is (some #(contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:reason %)) (:effects r)))))))
 
   (testing "U7-2b: Live light-node/consensus event types forward strictly validator-only with ZERO broadcast-ring or inbox pollution (while directed :receive-offer-header routes to callee inbox, never broadcast)"
     (let [agent (make-test-identity "u7-2b-agent")
@@ -284,11 +282,10 @@
           callee-pk (:pubkey-hex callee)
           sk (:privkey-bytes agent)
           sign-ev (fn [ev]
-                    (let [clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")
-                          sig (crypto/sign sk (crypto/canonical-signing-bytes [pk (crypto/canonicalize-agent-event clean)]))]
-                      {:agent-pubkey pk :sender pk :event clean :signature (if (string? sig) sig (basalt/bytes->hex sig))}))
-          validator-envs [(hub-sync/build-chain-state-query-envelope pk sk {:epoch 10 :nonce "qcs-1"})
-                          (hub-session/build-home-set-envelope pk sk ["node1" "node2"] 10 10)
+                    (let [clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")]
+                      (env2-h/wrap-v2 clean pk sk)))
+          validator-envs [(env2-h/upgrade-env (hub-sync/build-chain-state-query-envelope pk sk {:epoch 10 :nonce "qcs-1"}) sk)
+                          (env2-h/upgrade-env (hub-session/build-home-set-envelope pk sk ["node1" "node2"] 10 10) sk)
                           (sign-ev {:type :submit-vouchers :vouchers [] :epoch 10})
                           (sign-ev {:type :signaling-burn :sender pk :burn 100})
                           (sign-ev {:type :lock-intent :escrow-id "e1" :payer pk :receiver pk :amount 10 :epoch 10})
@@ -333,14 +330,16 @@
           circle-member (make-test-identity "u7-2d-circle")
           st0 (relay/init-relay-state {:min-signaling-burn 100
                                        :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
-                                                                                   :allowlist #{(:pubkey-hex circle-member)}}}})
+                                                                                   :allowlist #{(:pubkey-hex circle-member) (:principal-id circle-member)}}}})
           mk-enc-gossip (fn [id]
                           (let [inner-bytes (fressian/encode-canonical {:bitecho/type :p2p-encrypted-broadcast
                                                                         :type :p2p-encrypted-broadcast
                                                                         :subnet-id "chat/simon-nexus-axiom"
-                                                                        :sender (:pubkey-hex id)
+                                                                        :sender (:principal-id id)
                                                                         :key-epoch 1})]
-                            (hub-common/build-gossip-envelope (:pubkey-hex id) (:privkey-bytes id) inner-bytes 0 "chat/simon-nexus-axiom")))
+                            (env2-h/upgrade-env
+                             (hub-common/build-gossip-envelope (:pubkey-hex id) (:privkey-bytes id) inner-bytes 0 "chat/simon-nexus-axiom")
+                             (:privkey-bytes id))))
           r-stranger (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip stranger) :now-ms 12000})
           r-member (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip circle-member) :now-ms 12001})]
       (is (false? (:ok? r-stranger)))
@@ -422,7 +421,7 @@
                                                    :max-lobby-broadcast-size 8
                                                    :max-broadcast-size 16
                                                    :subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
-                                                                                         :allowlist #{(:pubkey-hex member)}}}})
+                                                                                         :allowlist #{(:pubkey-hex member) (:principal-id member)}}}})
                       st1 (reduce (fn [st i]
                                     (:state (relay/reduce-relay st {:type :relay-submit
                                                                     :envelope (make-signed-broadcast-gossip member "bitecho.org/team" 0 (str "c-" i))

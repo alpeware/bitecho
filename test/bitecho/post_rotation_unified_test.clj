@@ -267,7 +267,7 @@
                                 :deps []
                                 :network-uri "devnet.bitecho.org"}
                                500))
-        gossip-msg (get-in gossip-env [:event :message])
+        gossip-msg (:message (core-mesh/unwrap-authenticated-agent-event gossip-env))
         res (sm/handle-event st0 {:type :receive-gossip
                                   :message gossip-msg
                                   :sender (:ed-pub-hex alice)
@@ -612,8 +612,19 @@
         (is (= (:principal-id alice) (get-in decoded [:transfer :sender])))
         (is (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg])))
         (is (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig])))
-        (let [unwrapped (core-mesh/unwrap-authenticated-agent-event
-                         (fressian/encode deliver-env)
+        (let [alice-signer {:signer-alg :mldsa65
+                            :signer-pk (:public-key (:mldsa-kp alice))
+                            :signer-sk (:private-key (:mldsa-kp alice))
+                            :principal-id (:principal-id alice)}
+              unwrapped (core-mesh/unwrap-authenticated-agent-event
+                         (fressian/encode
+                          (core-mesh/wrap-agent-event
+                           (:event deliver-env)
+                           (:ed-pub-hex alice)
+                           (:private (:ed-kp alice))
+                           nil
+                           {:mldsa65-signer alice-signer
+                            :dsa-provider stub-dsa}))
                          {:dsa-provider stub-dsa})
               tampered-bytes (fressian/encode-canonical
                               {:transfer (assoc (:transfer decoded) :amount 99999)})
@@ -622,7 +633,10 @@
                              :payload (mapv long tampered-bytes)
                              :message-id "tampered-pqc-tx"}
                             (:ed-pub-hex alice)
-                            (:private (:ed-kp alice)))
+                            (:private (:ed-kp alice))
+                            nil
+                            {:mldsa65-signer alice-signer
+                             :dsa-provider stub-dsa})
               unwrapped-tampered (core-mesh/unwrap-authenticated-agent-event
                                   (fressian/encode tampered-env)
                                   {:dsa-provider stub-dsa})]

@@ -218,11 +218,11 @@
       (is (= :chain-state (:op cs-unwrapped)))
       (is (= "cs-1" (:req-id cs-unwrapped)))
       (is (= {:pubkey pub-hex :nonce "nonce-42"} (:payload cs-unwrapped)))
-      (is (= pub-hex (:sender cs-unwrapped)))
+      (is (= (:from cs-signed) (:sender cs-unwrapped)))
       (is (= :rpc-req (:type stz-unwrapped)))
       (is (= :statusz (:op stz-unwrapped)))
       (is (= "stz-1" (:req-id stz-unwrapped)))
-      (is (= pub-hex (:sender stz-unwrapped))))))
+      (is (= (:from stz-signed) (:sender stz-unwrapped))))))
 
 ;; =============================================================================
 ;; 5. Full-Node & Browser Wiring Verification

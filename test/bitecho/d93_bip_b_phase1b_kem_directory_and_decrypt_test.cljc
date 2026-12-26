@@ -37,6 +37,7 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.status.core :as status-core]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -399,7 +400,7 @@
                                       (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
                                   {"subnet_id" sub "text" "cleartext-ok" "burn" 0}
                                   (:privkey-bytes sender))
-                      r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (first (:net-envelopes clear-prep))) (:privkey-bytes recv-ed) {:now-ms 10003})]
+                      r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (env2-h/upgrade-env (first (:net-envelopes clear-prep)) (:privkey-bytes sender))) (:privkey-bytes recv-ed) {:now-ms 10003})]
                   (and (true? (get-in r-ok [:response "ok"]))
                        (= txt (get-in r-ok [:state :broadcast-inbox 0 :text]))
                        (true? (get-in r-ok [:state :broadcast-inbox 0 :encrypted?]))
@@ -1167,11 +1168,12 @@
                                           sender-priv
                                           pqc-opts)
           wire-env (first (:net-envelopes prep))
+          wire-v2 (env2-h/upgrade-env wire-env sender-priv)
           inner-payload (when wire-env (hub-wire/unwrap-wire-message wire-env))
           ;; Peer decrypts with --require-pqc
-          peer-rx (hub-dispatch/handle-wire-payload st-peer wire-env peer-priv {:require-pqc? true :now-ms 1797567000100})
+          peer-rx (hub-dispatch/handle-wire-payload st-peer wire-v2 peer-priv {:require-pqc? true :now-ms 1797567000100})
           ;; Self-echo to sender is deduplicated (zero duplicate broadcast-received)
-          self-rx (hub-dispatch/handle-wire-payload (:state prep) wire-env sender-priv {:require-pqc? true :now-ms 1797567000200})
+          self-rx (hub-dispatch/handle-wire-payload (:state prep) wire-v2 sender-priv {:require-pqc? true :now-ms 1797567000200})
           ;; Commit delivery propagates encrypted + key_epoch + suite_id + msg_id
           committed (hub-dispatch/commit-delivery-outcome (:state prep)
                                                           (:fanout-intent prep)
@@ -1263,7 +1265,7 @@
                                    prep (hub-msg/prepare-broadcast st-s {"subnet_id" sub "text" txt "now_ms" 1797567000000} sender-priv pqc-opts)
                                    env (first (:net-envelopes prep))
                                    inner (when env (hub-wire/unwrap-wire-message env))
-                                   rx (when env (hub-dispatch/handle-wire-payload st-p env peer-priv {:require-pqc? true :now-ms 1797567000100}))]
+                                   rx (when env (hub-dispatch/handle-wire-payload st-p (env2-h/upgrade-env env sender-priv) peer-priv {:require-pqc? true :now-ms 1797567000100}))]
                                (and (:ok? prep)
                                     (= :p2p-encrypted-broadcast (:bitecho/type inner))
                                     (= ep-k (:key-epoch inner))
@@ -1567,7 +1569,8 @@
                              (let [revoked-ep (max 1 (- min-ep revoked-delta))
                                    ok-ep (+ min-ep ok-delta)
                                    rst (relay/init-relay-state
-                                        {:subnet-policies {sub {:speak-policy :allowlist
+                                        {:rotation-registry (env2-h/rot-reg-for {:pubkey-hex sender-pub :privkey-bytes sender-priv})
+                                         :subnet-policies {sub {:speak-policy :allowlist
                                                                 :allowlist #{sender-pub}
                                                                 :confidentiality/mode :encrypted-members
                                                                 :confidentiality/reject-cleartext? true
@@ -1575,7 +1578,7 @@
                                          :zero-burn-subnets #{sub pub-sub}})
                                    ;; 1. Cleartext :p2p-broadcast on encrypted subnet -> REJECTED
                                    clear-inner {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "clear-blocked" :epoch 302900}
-                                   clear-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
+                                   clear-env (env2-h/upgrade-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub) sender-priv)
                                    r-clear (relay/submit-envelope rst {:envelope clear-env
                                                                        :from-validator? from-val?
                                                                        :now-ms 100000})
@@ -1586,7 +1589,7 @@
                                                           :suite-id sb/mti-cipher-suite :epoch 302900
                                                           :key-epoch revoked-ep :seq 2 :text "old-ep"
                                                           :burn-amount 0 :epoch-master-key emk-old :timestamp-ms 100100}))
-                                   old-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
+                                   old-env (env2-h/upgrade-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub) sender-priv)
                                    r-old (relay/submit-envelope rst {:envelope old-env
                                                                      :from-validator? from-val?
                                                                      :now-ms 100100})
@@ -1597,13 +1600,13 @@
                                                          :suite-id sb/mti-cipher-suite :epoch 302900
                                                          :key-epoch ok-ep :seq 3 :text "ok-ep"
                                                          :burn-amount 0 :epoch-master-key emk-ok :timestamp-ms 100200}))
-                                   ok-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)
+                                   ok-env (env2-h/upgrade-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub) sender-priv)
                                    r-ok (relay/submit-envelope rst {:envelope ok-env
                                                                     :from-validator? from-val?
                                                                     :now-ms 100200})
                                    ;; 4. Public subnet cleartext broadcast -> ADMITTED
                                    pub-inner {:type :p2p-broadcast :subnet-id pub-sub :sender sender-pub :seq 4 :text "pub-ok" :epoch 302900}
-                                   pub-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical pub-inner) 0 pub-sub)
+                                   pub-env (env2-h/upgrade-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical pub-inner) 0 pub-sub) sender-priv)
                                    r-pub (relay/submit-envelope rst {:envelope pub-env
                                                                      :from-validator? from-val?
                                                                      :now-ms 100300})]
@@ -1637,7 +1640,9 @@
           stranger-priv (:private-key stranger-kp)
           sub "chat/simon-nexus-axiom"
           rst (relay/init-relay-state
-               {:subnet-policies {sub {:speak-policy :allowlist
+               {:rotation-registry (env2-h/rot-reg-for {:pubkey-hex member-pub :privkey-bytes member-priv}
+                                                       {:pubkey-hex stranger-pub :privkey-bytes stranger-priv})
+                :subnet-policies {sub {:speak-policy :allowlist
                                        :allowlist #{member-pub}
                                        :confidentiality/mode :encrypted-members
                                        :confidentiality/reject-cleartext? true
@@ -1645,15 +1650,15 @@
                 :zero-burn-subnets #{sub}})
           ;; H2a: {:bitecho/type :broadcast :subnet-id sub} must be rejected!
           h2a-inner {:bitecho/type :broadcast :subnet-id sub :sender member-pub :seq 1 :text "h2a-clear" :epoch 302900}
-          h2a-env (hub-common/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2a-inner) 0 sub)
+          h2a-env (env2-h/upgrade-env (hub-common/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2a-inner) 0 sub) member-priv)
           r-h2a (relay/submit-envelope rst {:envelope h2a-env :now-ms 100000})
           ;; H2b: stranger with inner {:type :p2p-broadcast :subnet-id "*"} inside outer sub must be rejected!
           h2b-stranger-inner {:type :p2p-broadcast :subnet-id "*" :sender stranger-pub :seq 1 :text "h2b-stranger" :epoch 302900}
-          h2b-stranger-env (hub-common/build-gossip-envelope stranger-pub stranger-priv (fressian/encode-canonical h2b-stranger-inner) 100 sub)
+          h2b-stranger-env (env2-h/upgrade-env (hub-common/build-gossip-envelope stranger-pub stranger-priv (fressian/encode-canonical h2b-stranger-inner) 100 sub) stranger-priv)
           r-h2b-stranger (relay/submit-envelope rst {:envelope h2b-stranger-env :now-ms 100100})
           ;; H2b: member with inner {:type :p2p-broadcast :subnet-id "*"} inside outer sub must ALSO be rejected!
           h2b-member-inner {:type :p2p-broadcast :subnet-id "*" :sender member-pub :seq 2 :text "h2b-member-clear" :epoch 302900}
-          h2b-member-env (hub-common/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2b-member-inner) 0 sub)
+          h2b-member-env (env2-h/upgrade-env (hub-common/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2b-member-inner) 0 sub) member-priv)
           r-h2b-member (relay/submit-envelope rst {:envelope h2b-member-env :now-ms 100200})]
       (is (false? (:ok? r-h2a)))
       (is (= :cleartext-rejected-on-encrypted-subnet (:error r-h2a)))
@@ -1848,8 +1853,10 @@
    (deftest browser-kem-mismatch-and-connect-ux-wiring-test
      (testing "browser_main.cljs and chat.js wire KEM identity-switch reset, WebRTC transport recovery, deferred connect polling, and Connect/Disconnect toggle"
        (let [bmain (slurp "src/bitecho/browser_main.cljs")
+             bshell (slurp "src/bitecho/shell/browser.cljc")
              chat-js (slurp "resources/public/chat.js")]
-         (is (str/includes? bmain "browser/select-effective-browser-transport"))
+         (is (or (str/includes? bmain "browser/select-effective-browser-transport")
+                 (str/includes? bshell "select-effective-browser-transport")))
          (is (str/includes? bmain "(dissoc :kem-member-keys)"))
          (is (str/includes? bmain "defn disconnect-mesh"))
          (is (str/includes? bmain "defer-connect?"))

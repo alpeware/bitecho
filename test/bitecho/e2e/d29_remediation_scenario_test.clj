@@ -17,6 +17,7 @@
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -208,7 +209,7 @@
 
         ;; Query via exec-bounties
         (let [q-res (hub-sync/exec-bounties {:bounty-escrows (:bounty-escrows st2)}
-                                              {"subnet_id" "devnet.bitecho.org"})]
+                                            {"subnet_id" "devnet.bitecho.org"})]
           (is (true? (get q-res "ok")))
           (is (= 1 (get q-res "count")))
           (is (= "bounty-1" (get-in (first (get q-res "bounties")) ["bounty-id"]))))))))
@@ -334,13 +335,21 @@
   (testing "handle-wire-offer rejects unscoped global offer on devnet.bitecho.org by default"
     (let [kp (test-keypair) pk (kp->pk-hex kp)
           caller-kp (test-keypair) caller-pk (kp->pk-hex caller-kp)
-          caller-id {:pubkey-hex caller-pk :fingerprint "fp" :ice-creds {:ufrag "u" :pwd "p"}}
           callee-id {:pubkey-hex pk :fingerprint "fp" :ice-creds {:ufrag "u" :pwd "p"}}
-          st-caller (-> (hub-pers/init-light-state caller-id {:epoch 1})
-                        (assoc :network-uri "global"))
-          offer-res (hub-dispatch/handle-command st-caller {"cmd" "offer" "callee" pk "price" 10 "burn" 500} (kp->sk caller-kp))
-          wire-env (second (:net-envelopes offer-res))
-          global-offer (hub-pers/thaw-payload (get-in wire-env [:event :message :payload]))
+          global-offer (let [eph-pub "302a300506032b656e0321000102030405060708091011121314151617181920212223242526272829303132"
+                             sid (hub-msg/compute-session-id caller-pk pk eph-pub)
+                             base {:session-id sid
+                                   :caller caller-pk
+                                   :callee pk
+                                   :caller-ephemeral-pub eph-pub
+                                   :epoch 1
+                                   :price 10
+                                   :burn 500
+                                   :home-node "node1"
+                                   :network-uri "global"}
+                             oh (hub-session/compute-offer-hash base)
+                             sig (basalt/bytes->hex (crypto/sign (kp->sk caller-kp) (fressian/utf8->bytes oh)))]
+                         (assoc base :offer-hash oh :signature sig :bitecho/type :channel-offer))
           state (-> (hub-pers/init-light-state callee-id {:epoch 1})
                     (assoc :network-uri "devnet.bitecho.org"))
           res (hub-session/handle-wire-offer state global-offer (kp->sk kp))]
@@ -426,10 +435,11 @@
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           sender-kp (crypto/generate-keypair)
           sender-st (hub-pers/init-light-state {:pubkey-hex (basalt/bytes->hex (:public sender-kp))}
-                                                 {:subnet-id "chat/simon-nexus-axiom"})
+                                               {:subnet-id "chat/simon-nexus-axiom"})
           bcast-res (hub-dispatch/handle-command sender-st
-                                               {"cmd" "broadcast" "text" "private chat msg" "subnet_id" "chat/simon-nexus-axiom"}
-                                               (:private sender-kp))
+                                                 {"cmd" "broadcast" "text" "private chat msg" "subnet_id" "chat/simon-nexus-axiom"}
+                                                 (:private sender-kp)
+                                                 (env2-h/v2-cmd-opts (:private sender-kp)))
           bcast-env (first (:net-envelopes bcast-res))
           ingest-res (hub-dispatch/handle-wire-payload st bcast-env (:private kp))]
       (is (not (contains? (:subscribed-subnets st) "chat/simon-nexus-axiom")))
@@ -498,8 +508,8 @@
       (is (true? (get res "ok")))
       (is (= [2 3] (mapv #(get % "eid") (get res "events"))))
       (is (= 3 (get res "cursor")))
-      ;; Non-peek wait drains returned events and prunes acknowledged events <= cursor
-      (is (= [] (get-in res [:state :event-queue])))))
+      ;; Cursor-based wait is non-destructive (BIP-020 Catch 4) so concurrent watchers don't lose events
+      (is (= events (get-in res [:state :event-queue])))))
 
   (testing "exec-wait on empty queue returns timeout true within deadline"
     (let [st {:event-queue []}
@@ -516,18 +526,18 @@
 (deftest scenario-9-cli-flag-parity-bip-submit-transfer-to-and-bounty-bip-cid
   (testing "cli/build-cmd-map extracts bip-submit new flags"
     (let [cmd (cli/build-cmd-map "bip-submit"
-                                 {:bip-id "BIP-003"
-                                  :title "Test"
-                                  :invariant-diff-edn "{:diff true}"
-                                  :jurisdiction-map "{:jurisdiction :universal}"
-                                  :human-anchor-sunset 12000})]
-      (is (= "{:diff true}" (get cmd "invariant-diff-edn")))
-      (is (= "{:jurisdiction :universal}" (get cmd "jurisdiction-map")))
-      (is (= 12000 (get cmd "human-anchor-sunset")))))
+                                 ["--bip-id" "BIP-003"
+                                  "--title" "Test"
+                                  "--invariant-diff-edn" "{:diff true}"
+                                  "--jurisdiction-map" "{:jurisdiction :universal}"
+                                  "--human-anchor-sunset" "12000"])]
+      (is (= "{:diff true}" (or (get cmd "invariant_diff_edn") (get cmd "invariant-diff-edn"))))
+      (is (= "{:jurisdiction :universal}" (or (get cmd "jurisdiction_map") (get cmd "jurisdiction-map"))))
+      (is (= "12000" (str (or (get cmd "human_anchor_sunset") (get cmd "human-anchor-sunset")))))))
 
   (testing "cli/build-cmd-map extracts --to for transfer and --bip-cid for bounty-create"
-    (let [cmd-xfer (cli/build-cmd-map "transfer" {:to "target-pk" :amount 100})
-          cmd-bounty (cli/build-cmd-map "bounty-create" {:bip-cid "cid-xyz" :amount 1000})]
+    (let [cmd-xfer (cli/build-cmd-map "transfer" ["--to" "target-pk" "--amount" "100"])
+          cmd-bounty (cli/build-cmd-map "bounty-create" ["--bip-cid" "cid-xyz" "--amount" "1000"])]
       (is (= "target-pk" (or (get cmd-xfer "to") (get cmd-xfer "receiver"))))
       (is (= "cid-xyz" (or (get cmd-bounty "bip-cid") (get cmd-bounty "bip_cid")))))))
 

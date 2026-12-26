@@ -378,8 +378,8 @@
         (is (= :env2-polyglot-rejected (:error r-poly1)))
         (is (not (:ok? r-poly2)))
         (is (= :env2-polyglot-rejected (:error r-poly2)))
-        (is (:ok? r-v1))
-        (is (= :v1 (:wire-version r-v1)))
+        (is (not (:ok? r-v1)))
+        (is (= :env2-v1-wire-retired (:error r-v1)))
         (is (:ok? r-v2))
         (is (= :v2 (:wire-version r-v2)))))))
 
@@ -482,7 +482,7 @@
         (is (pos? (count (filter #(= :env2-pin-evicted (:code %)) evict-fx))))
         (is (some #(= :env2-tier-a-capacity-exceeded (:code %)) overflow-fx))))
 
-    (testing "Rule 4 stale-generation guard, D5 mixed-subnet gossip v1 hold, and D4 unpin-epoch hatch"
+    (testing "Rule 4 stale-generation guard and Gate G-A unconditional :v2 outbound selection"
       (let [st0 (env2/init-peer-wire-caps {:pin-enforce? true :emit-v2? true})
             [st1 _] (env2/transition-peer-wire-cap st0 {:type :peer-generation-advanced :peer-id peer-root :generation 5})
             ;; Stale gen=4 authenticated v2 frame MUST be ignored and NEVER pin!
@@ -495,7 +495,6 @@
                      st2
                      {:type :inbound-frame :peer-id peer-root :wire-version :v2
                       :authenticated? true :generation 5 :epoch 51 :cap {:min-v 1 :max-v 2}})
-            ;; D5 mixed-subnet gossip stays v1 when any subscriber is v1!
             gossip-mixed (env2/select-outbound-wire-version
                           st3 {:family :gossip/msg
                                :peer-id peer-root
@@ -505,16 +504,12 @@
                                 :peer-id peer-root
                                 :subnet-subscriber-ids [peer-root]})
             unicast-v2 (env2/select-outbound-wire-version
-                        st3 {:family :rpc/call :peer-id peer-root})
-            ;; D4 unpin-epoch forward-fix hatch clears pins <= epoch with audit diagnose
-            [st4 unpin-fx] (env2/apply-unpin-epoch st3 51)]
+                        st3 {:family :rpc/call :peer-id peer-root})]
         (is (nil? (env2/peer-pin-version st2 peer-root)))
         (is (some #(= :ignored-stale (:code %)) stale-fx))
         (is (= :v2 gossip-mixed))
         (is (= :v2 gossip-all-v2))
-        (is (= :v2 unicast-v2))
-        (is (nil? (env2/peer-pin-version st4 peer-root)))
-        (is (some #(= :env2-pin-reset (:code %)) unpin-fx))))))
+        (is (= :v2 unicast-v2))))))
 
 ;; =============================================================================
 ;; 5. Cross-Runtime Golden Vectors (`GV-ENV2-01..12`) & Static Acyclicity/Purity Guards

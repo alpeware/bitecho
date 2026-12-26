@@ -16,6 +16,7 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.rpc.envelope-v2 :as env2]
             [clojure.string :as str]))
 
 (def ^:private bytes? hub-common/bytes?)
@@ -133,6 +134,13 @@
       (recur thawed)
       nil)
 
+    (and (map? raw-payload-or-event) (= 2 (:v raw-payload-or-event)) (map? (:payload raw-payload-or-event)))
+    (if-let [v1-ev (env2/envelope-v2->v1-event raw-payload-or-event)]
+      (recur (cond-> v1-ev
+               (and (some? (:subnet raw-payload-or-event)) (nil? (:subnet-id v1-ev)))
+               (assoc :subnet-id (str (:subnet raw-payload-or-event)))))
+      nil)
+
     (and (map? raw-payload-or-event) (map? (:event raw-payload-or-event)))
     (let [ver (or (:protocol-version raw-payload-or-event) (get raw-payload-or-event "protocol_version"))
           sub (or (:subnet-id raw-payload-or-event) (get raw-payload-or-event "subnet_id") (get raw-payload-or-event "subnet-id"))
@@ -206,14 +214,44 @@
                 (= 2 (:v m))
                 (or (contains? m :proof) (contains? m :sig) (contains? m :body)))))
 
+(defn- safe-map-has?
+  [m k]
+  (when (map? m)
+    (try (contains? m k) (catch #?(:clj Throwable :cljs :default) _ false))))
+
+(defn- v1-agent-wire-frame?
+  [m]
+  (boolean
+   (and (map? m)
+        (not= 2 (when (safe-map-has? m :v) (get m :v)))
+        (or (and (safe-map-has? m :agent-pubkey)
+                 (safe-map-has? m :event)
+                 (map? (get m :event)))
+            (and (safe-map-has? m :event)
+                 (map? (get m :event))
+                 (keyword? (get-in m [:event :type]))
+                 (not= :tick (get-in m [:event :type])))
+            (contains? #{:p2p-link-bind :rpc-req :peer-rpc-req}
+                       (or (when (safe-map-has? m :type) (get m :type))
+                           (when (safe-map-has? m :bitecho/type) (get m :bitecho/type))))))))
+
 (defn unwrap-wire-message-detailed
-  "Wave 31B (Risks 5a & 10): Bounded v1/v2 wire unwrapper returning
+  "Gate G-A (Wave 49b) bounded wire unwrapper returning
    `{:ok? true :msg m :wire-version (:v1|:v2) :peer-id <str-or-nil>}` or
    `{:ok? false :error err-kw :wire-version (:v1|:v2) :diagnose {...}}`.
-   Eliminates silent drops on light-node and browser ingress."
+   Unconditionally rejects retired `:v 1` agent wire frames with `:env2-v1-wire-retired`
+   while preserving non-agent protocol payloads (validator snapshots, chunked blobs,
+   BFT consensus, relay control frames)."
   ([raw-payload-or-event] (unwrap-wire-message-detailed raw-payload-or-event nil))
   ([raw-payload-or-event unwrap-opts]
    (let [eff-opts (merge {:envelope-v2-read? true} (when (map? unwrap-opts) unwrap-opts))
+         v1-retired {:ok? false
+                     :error :env2-v1-wire-retired
+                     :wire-version :v1
+                     :diagnose {:effect :diagnose
+                                :type :diagnose
+                                :reason :env2-v1-wire-retired
+                                :wire-version :v1}}
          verify-v2 (fn [candidate raw-orig]
                      (let [u (try (core-mesh/unwrap-authenticated-agent-event (or raw-orig candidate) eff-opts)
                                   (catch #?(:clj Exception :cljs :default) _ nil))]
@@ -231,17 +269,7 @@
                          {:ok? false
                           :error :env2-invalid-signed-envelope
                           :wire-version :v2
-                          :diagnose {:effect :diagnose :type :diagnose :reason :env2-invalid-signed-envelope}})))
-         verify-v1-sender (fn [candidate]
-                            (when (and (map? candidate)
-                                       (some? (or (:signature candidate) (:sig candidate) (:principal-proof candidate)))
-                                       (some? (or (:agent-pubkey candidate) (:sender candidate) (:event candidate))))
-                              (let [u (try (core-mesh/unwrap-authenticated-agent-event candidate {:envelope-v2-read? false})
-                                           (catch #?(:clj Exception :cljs :default) _ nil))
-                                    s (when (map? u)
-                                        (or (:sender u) (:agent-pubkey u)))]
-                                (when (and (string? s) (not (str/blank? s)))
-                                  (str/lower-case (str/trim s))))))]
+                          :diagnose {:effect :diagnose :type :diagnose :reason :env2-invalid-signed-envelope}})))]
      (cond
        (bytes? raw-payload-or-event)
        (let [thawed (hub-common/thaw-payload-detailed raw-payload-or-event)]
@@ -251,13 +279,13 @@
             :wire-version :v1
             :diagnose (:diagnose thawed)}
            (let [v (:value thawed)]
-             (if (env2-candidate-map? v)
-               (verify-v2 v raw-payload-or-event)
-               (let [m (unwrap-wire-message v)
-                     auth-s (when (map? m) (verify-v1-sender v))]
+             (cond
+               (env2-candidate-map? v) (verify-v2 v raw-payload-or-event)
+               (v1-agent-wire-frame? v) v1-retired
+               :else
+               (let [m (unwrap-wire-message v)]
                  (if (map? m)
-                   (cond-> {:ok? true :msg m :wire-version :v1}
-                     auth-s (assoc :authenticated-sender auth-s))
+                   {:ok? true :msg m :wire-version :v1}
                    {:ok? false
                     :error :wire-ingress-decode-dropped
                     :wire-version :v1
@@ -266,12 +294,13 @@
        (env2-candidate-map? raw-payload-or-event)
        (verify-v2 raw-payload-or-event nil)
 
+       (v1-agent-wire-frame? raw-payload-or-event)
+       v1-retired
+
        :else
-       (let [m (unwrap-wire-message raw-payload-or-event)
-             auth-s (when (map? m) (verify-v1-sender raw-payload-or-event))]
+       (let [m (unwrap-wire-message raw-payload-or-event)]
          (if (map? m)
-           (cond-> {:ok? true :msg m :wire-version :v1}
-             auth-s (assoc :authenticated-sender auth-s))
+           {:ok? true :msg m :wire-version :v1}
            {:ok? false
             :error :wire-ingress-decode-dropped
             :wire-version :v1
@@ -943,82 +972,24 @@
                                            (boolean (:envelope-v2-read? state))
                                            true)})
          msg (when (:ok? unwrap-res) (:msg unwrap-res))
-         explicit-e2 (set (or (:envelope-v2-explicit-cli-keys state) #{}))
-         ptr-ov (:config-pointer-env2-override state)
-         wire-flag (fn [k]
-                     (if (and (map? ptr-ov) (contains? ptr-ov k) (not (contains? explicit-e2 k)))
-                       (get ptr-ov k)
-                       (get state k)))
-         eff-emit? (boolean (wire-flag :envelope-v2-emit?))
-         eff-pin-persist? (boolean (wire-flag :envelope-v2-pin-persist?))
-         eff-pin-enforce? (and eff-emit? (boolean (wire-flag :envelope-v2-pin-enforce?)))
-         eff-pin-track? (or eff-pin-persist? eff-pin-enforce?)
-         eff-unpin-epoch (wire-flag :envelope-v2-unpin-epoch)
-         [state downgrade-rejected?]
-         (if (and (:ok? unwrap-res) (= :v2 (:wire-version unwrap-res)))
-           (let [pid (:peer-id unwrap-res)
-                 norm-pid (when (and (string? pid) (not (str/blank? pid)))
-                            (str/lower-case (str/trim pid)))
-                 st1 (cond-> (hub-common/bump-diag state :env2-rx-count)
-                       norm-pid (assoc-in [:env2-state :peer-caps norm-pid] {:min-v 1 :max-v 2}))]
-             [(if (and eff-pin-track? norm-pid)
-                (let [[next-env2 _fx] (core-mesh/record-shadow-pin-observation
-                                       (:env2-state st1)
-                                       {:peer-id norm-pid
-                                        :wire-version :v2
-                                        :authenticated? true
-                                        :epoch (or (:epoch st1) (:finalized-epoch st1) 0)
-                                        :alias-registry (:rotation-registry st1)
-                                        :pin-persist? true
-                                        :unpin-epoch eff-unpin-epoch
-                                        :transport-tag (or (:transport transport-opts) :wire)})]
-                  (assoc st1 :env2-state next-env2))
-                st1)
-              false])
-           (if (and (:ok? unwrap-res)
-                    (= :v1 (:wire-version unwrap-res))
-                    (string? (:authenticated-sender unwrap-res))
-                    (not (str/blank? (:authenticated-sender unwrap-res))))
-             (if eff-pin-track?
-               (let [[next-env2 fx] (core-mesh/record-shadow-pin-observation
-                                     (:env2-state state)
-                                     {:peer-id (:authenticated-sender unwrap-res)
-                                      :wire-version :v1
-                                      :authenticated? true
-                                      :epoch (or (:epoch state) (:finalized-epoch state) 0)
-                                      :alias-registry (:rotation-registry state)
-                                      :pin-persist? true
-                                      :pin-enforce? eff-pin-enforce?
-                                      :unpin-epoch eff-unpin-epoch
-                                      :transport-tag (or (:transport transport-opts) :wire)})
-                     downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
-                     v1-retired? (boolean (some #(= :env2-v1-wire-retired (:code %)) fx))
-                     rej-reason (when eff-pin-enforce?
-                                  (cond downgrade? :env2-downgrade-rejected
-                                        v1-retired? :env2-v1-wire-retired))]
-                 [(cond-> (-> (assoc state :env2-state next-env2)
-                              (hub-common/bump-diag (if downgrade? :env2-would-reject-downgrade-count :env2-unpinned-v1-rx-count)))
-                    rej-reason (hub-common/bump-diag :env2-rejected-count)
-                    rej-reason (hub-common/bump-diag rej-reason))
-                  rej-reason])
-               [(hub-common/bump-diag state :env2-unpinned-v1-rx-count) false])
-             [state false]))]
+         state (if (and (:ok? unwrap-res) (= :v2 (:wire-version unwrap-res)))
+                 (let [pid (:peer-id unwrap-res)
+                       norm-pid (when (and (string? pid) (not (str/blank? pid)))
+                                  (str/lower-case (str/trim pid)))]
+                   (cond-> (hub-common/bump-diag state :env2-rx-count)
+                     norm-pid (assoc-in [:env2-state :peer-caps norm-pid] {:min-v 1 :max-v 2})))
+                 state)]
      (cond
-       downgrade-rejected?
-       {:state state
-        :net-envelopes []
-        :stdout-events [{"event" "wire-ingress-dropped"
-                         "reason" (name (if (keyword? downgrade-rejected?) downgrade-rejected? :env2-downgrade-rejected))
-                         "wire_version" "v1"}]}
-
        (not (map? msg))
        (let [err (or (:error unwrap-res) :wire-ingress-decode-dropped)
              wv (or (:wire-version unwrap-res) :v1)
+             v1-retired? (= err :env2-v1-wire-retired)
              new-state (cond-> state
-                         (= :v2 wv) (hub-common/bump-diag :env2-rejected-count)
+                         (or (= :v2 wv) v1-retired?) (hub-common/bump-diag :env2-rejected-count)
+                         v1-retired? (hub-common/bump-diag :env2-v1-wire-retired)
                          (= err :env2-forbidden-wire-backref) (hub-common/bump-diag :env2-forbidden-wire-backref)
                          (wire-bounds-error? err) (hub-common/bump-diag :wire-bounds-exceeded)
-                         (and (not= :v2 wv) (not (wire-bounds-error? err)))
+                         (and (not= :v2 wv) (not v1-retired?) (not (wire-bounds-error? err)))
                          (hub-common/bump-diag :wire-ingress-decode-dropped))
              diag-event {"event" "wire-ingress-dropped"
                          "reason" (name err)
@@ -1070,7 +1041,8 @@
                      outer-subnet (when-let [s (when (map? raw-payload-or-event)
                                                  (or (:subnet-id raw-payload-or-event)
                                                      (get raw-payload-or-event "subnet-id")
-                                                     (get raw-payload-or-event "subnet_id")))]
+                                                     (get raw-payload-or-event "subnet_id")
+                                                     (:subnet raw-payload-or-event)))]
                                     (str s))
                      inner-subnet (when (map? msg)
                                     (when-let [s (or (:subnet-id msg)

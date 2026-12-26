@@ -156,7 +156,8 @@
                                (fressian/strip-untrusted-crypto-tags
                                 (dissoc event-map :sender :sender-pubkey-bytes :rng
                                         :signature :principal-proof "principal_proof"
-                                        :protocol-version :dac)))
+                                        :protocol-version :dac
+                                        :envelope-version "envelope-version" "envelope_version")))
         ev-bytes (fressian/encode-canonical unsigned-ev)
         proof-res (principal/sign-principal-proof
                    {:signer-alg :mldsa65

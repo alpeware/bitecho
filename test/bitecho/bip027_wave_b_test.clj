@@ -8,6 +8,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node :as light-shell]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -21,10 +22,10 @@
    (let [kp (crypto/generate-keypair)
          pk-hex (fressian/bytes->hex (:public-key kp))
          st (-> (hub-pers/init-light-state {:pubkey-hex pk-hex}
-                                             (merge {:subnet-id "devnet.bitecho.org"
-                                                     :economy-enabled? true
-                                                     :burn-floor 0}
-                                                    opts))
+                                           (merge {:subnet-id "devnet.bitecho.org"
+                                                   :economy-enabled? true
+                                                   :burn-floor 0}
+                                                  opts))
                 (assoc :epoch 100
                        :account {:balance 50000 :spendable 50000 :seq 0 :deps []}))]
      {:state st
@@ -40,27 +41,27 @@
     (let [alice (make-test-node)
           bob (make-test-node)
           offer-res (hub-dispatch/handle-command (:state alice)
-                                               {"cmd" "offer"
-                                                "callee" (:pubkey bob)
-                                                "price" 0
-                                                "burn" 500}
-                                               (:privkey alice))
+                                                 {"cmd" "offer"
+                                                  "callee" (:pubkey bob)
+                                                  "price" 0
+                                                  "burn" 500}
+                                                 (:privkey alice))
           sid (get-in offer-res [:response "session_id"])
           _ (is (true? (get-in offer-res [:response "ok"])))
           _ (is (string? sid))
           ;; Deliver offer gossip envelope to Bob
-          offer-gossip (last (:net-envelopes offer-res))
+          offer-gossip (env2-h/upgrade-env (last (:net-envelopes offer-res)) (:privkey alice))
           bob-recv (hub-dispatch/handle-wire-payload (:state bob)
-                                                   (fressian/encode-wire offer-gossip)
-                                                   (:privkey bob))
+                                                     (fressian/encode-wire offer-gossip)
+                                                     (:privkey bob))
           _ (is (contains? (get-in bob-recv [:state :pending-offers]) sid)
                 "Bob must have Alice's offer in :pending-offers")
           ;; Bob accepts using the cmd-file syntax: {"cmd":"offer","action":"accept","peer":<alice>}
           bob-acc (hub-dispatch/handle-command (:state bob-recv)
-                                             {"cmd" "offer"
-                                              "action" "accept"
-                                              "peer" (:pubkey alice)}
-                                             (:privkey bob))
+                                               {"cmd" "offer"
+                                                "action" "accept"
+                                                "peer" (:pubkey alice)}
+                                               (:privkey bob))
           bob-sess (get-in bob-acc [:state :sessions sid])]
       (is (true? (get-in bob-acc [:response "ok"]))
           (str "Expected ok accept response, got: " (:response bob-acc)))
@@ -69,10 +70,10 @@
       (is (= 1 (count (get-in bob-acc [:state :sessions])))
           "Must have exactly 1 session on Bob (zero counter-offers)")
       ;; Deliver Bob's accept envelope back to Alice
-      (let [acc-env (first (:net-envelopes bob-acc))
+      (let [acc-env (env2-h/upgrade-env (first (:net-envelopes bob-acc)) (:privkey bob))
             alice-recv (hub-dispatch/handle-wire-payload (:state offer-res)
-                                                       (fressian/encode-wire acc-env)
-                                                       (:privkey alice))
+                                                         (fressian/encode-wire acc-env)
+                                                         (:privkey alice))
             alice-sess (get-in alice-recv [:state :sessions sid])]
         (is (= "open" (:state alice-sess)))
         (is (= 1 (count (get-in alice-recv [:state :sessions])))
@@ -88,11 +89,11 @@
                              (let [alice (make-test-node)
                                    bob (make-test-node)
                                    out (hub-dispatch/handle-command (:state alice)
-                                                                  {"cmd" "offer"
-                                                                   "action" bad-action
-                                                                   "peer" (:pubkey bob)
-                                                                   "burn" 500}
-                                                                  (:privkey alice))]
+                                                                    {"cmd" "offer"
+                                                                     "action" bad-action
+                                                                     "peer" (:pubkey bob)
+                                                                     "burn" 500}
+                                                                    (:privkey alice))]
                                (and (false? (get-in out [:response "ok"]))
                                     (= "invalid-offer-action" (get-in out [:response "error"]))
                                     (empty? (:net-envelopes out))
@@ -177,11 +178,11 @@
     (let [node (make-test-node)
           peer (make-test-node)
           ok-res (hub-dispatch/handle-command (:state node)
-                                            {"cmd" "petname-set" "nickname" "lumen" "pubkey" (:pubkey peer)}
-                                            (:privkey node))
+                                              {"cmd" "petname-set" "nickname" "lumen" "pubkey" (:pubkey peer)}
+                                              (:privkey node))
           bad-res (hub-dispatch/handle-command (:state node)
-                                             {"cmd" "petname-set" "nickname" "bad name!" "pubkey" (:pubkey peer)}
-                                             (:privkey node))]
+                                               {"cmd" "petname-set" "nickname" "bad name!" "pubkey" (:pubkey peer)}
+                                               (:privkey node))]
       (is (true? (get-in ok-res [:response "ok"])))
       (is (= "lumen" (get-in ok-res [:response "petname"])))
       (is (false? (get-in bad-res [:response "ok"])))
@@ -215,14 +216,14 @@
     (let [sender (make-test-node {:subscribe-subnets "chat/simon-nexus-axiom"})
           receiver (make-test-node {:subscribe-subnets "chat/simon-nexus-axiom"})
           bcast-res (hub-dispatch/handle-command (:state sender)
-                                               {"cmd" "broadcast"
-                                                "subnet_id" "chat/simon-nexus-axiom"
-                                                "text" "hello browser circle"}
-                                               (:privkey sender))
-          env (first (:net-envelopes bcast-res))
+                                                 {"cmd" "broadcast"
+                                                  "subnet_id" "chat/simon-nexus-axiom"
+                                                  "text" "hello browser circle"}
+                                                 (:privkey sender))
+          env (env2-h/upgrade-env (first (:net-envelopes bcast-res)) (:privkey sender))
           recv-res (hub-dispatch/handle-wire-payload (:state receiver)
-                                                   (fressian/encode-wire env)
-                                                   (:privkey receiver))]
+                                                     (fressian/encode-wire env)
+                                                     (:privkey receiver))]
       (is (= 1 (count (get-in recv-res [:state :broadcast-inbox]))))
       (is (= "hello browser circle" (:text (first (get-in recv-res [:state :broadcast-inbox])))))
       (is (= "chat/simon-nexus-axiom" (:subnet-id (first (get-in recv-res [:state :broadcast-inbox]))))))))

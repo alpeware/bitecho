@@ -1392,16 +1392,17 @@
                        body-bytes)
                  v1-res
                  (when-not replicated?
-                   (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
-                         pol (server-shared/resolve-server-shadow-pin-policy (assoc config :relay-state @relay-atom) live-st)
-                         rec! #(record-http-env2-metric! relay-atom % pol)
+                   (let [rec! #(record-http-env2-metric! relay-atom % nil)
                          auth-src (relay/extract-authenticated-relay-send-source
                                    env (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")
                                    {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
-                     (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
-                       (rec! v1-ev))))]
+                     (when (and (map? auth-src) (= 1 (:wire-version auth-src)))
+                       (rec! {:type :rx-v1
+                              :peer-id (:source-pubkey auth-src)
+                              :authenticated? (true? (:authenticated? auth-src))
+                              :event-type (:event-type auth-src)}))))]
              (if (:downgrade-rejected? v1-res)
-               (send-http-err! exchange 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-downgrade-rejected)))
+               (send-http-err! exchange 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-v1-wire-retired)))
                (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                      rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
                                  (assoc :trusted-socket-addr (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")))
@@ -2497,26 +2498,19 @@
                                        ^Runnable
                                        (fn []
                                          (try
-                                           (let [raw-env (:envelope eff)
+                                           (let [raw-env (or (:wire-bytes eff) (:envelope eff))
                                                  env (if (bytes? raw-env)
-                                                       (try (fressian/decode-wire raw-env) (catch Exception _ raw-env))
+                                                       (try (fressian/decode-wire raw-env) (catch Exception _ (:envelope eff)))
                                                        raw-env)
                                                  edge-id (:peer-identity subnet-runtime)
                                                  edge-pk (or (:pubkey-hex edge-id) (:pubkey edge-id))
                                                  edge-priv (:privkey-bytes edge-id)
-                                                 ev-type (when (map? env) (or (get-in env [:event :type]) (:type env)))
-                                                 gossip-msg (when (map? env)
-                                                              (if (= :receive-gossip ev-type)
-                                                                (or (get-in env [:event :message]) (:message env))
-                                                                (or (:message env) (get-in env [:event :message]))))
-                                                 sub-id (or (when (map? env) (:subnet-id env))
-                                                            (when (map? env) (get-in env [:event :subnet-id]))
-                                                            "global")
+                                                 {:keys [gossip-msg sub-id]} (server-shared/project-relay-forward-envelope env)
                                                  _ (when-let [colocated-val (:validator-node subnet-runtime)]
                                                      (cond
                                                        gossip-msg
                                                        (let [sender-pk (or edge-pk
-                                                                           (when (map? env) (:agent-pubkey env))
+                                                                           (when (map? env) (or (:from env) (:agent-pubkey env)))
                                                                            (get-in colocated-val [:identity :pubkey-hex]))
                                                              gossip-ev {:type :receive-gossip
                                                                         :subnet-id sub-id
@@ -2528,9 +2522,11 @@
                                                          (when-let [acs (:agent-conns colocated-val)]
                                                            (mesh/forward-gossip-to-agents!
                                                             acs
-                                                            (fressian/encode-wire {:type :receive-gossip
-                                                                                   :subnet-id sub-id
-                                                                                   :message gossip-msg})
+                                                            (if (and (map? env) (= 2 (:v env)))
+                                                              (core-mesh/encode-agent-envelope-wire env)
+                                                              (fressian/encode-wire {:type :receive-gossip
+                                                                                     :subnet-id sub-id
+                                                                                     :message gossip-msg}))
                                                             nil)))
 
                                                        ;; BIP-026 S1.1 (B8) + Wave 30A: Forward valid v1/v2 wrap-agent-event receipts into consensus!
@@ -2538,11 +2534,7 @@
                                                        (let [env2-opts (server-shared/build-agent-unwrap-opts config)
                                                              u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
                                                              m-res (when-let [me (:metric-event u-res)]
-                                                                     (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)]
-                                                                       (record-http-env2-metric!
-                                                                        relay-atom me
-                                                                        (server-shared/resolve-server-shadow-pin-policy
-                                                                         (assoc config :relay-state @relay-atom) live-st))))
+                                                                     (record-http-env2-metric! relay-atom me nil))
                                                              _ (doseq [d (keep identity [(:downgrade-diag m-res) (:diagnose u-res)])]
                                                                  (infra/apply-shell-event! shell-atom d))
                                                              unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))

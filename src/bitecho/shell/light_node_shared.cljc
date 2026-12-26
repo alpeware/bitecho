@@ -164,8 +164,7 @@
    selection and Envelope v2 outbound capability/policy resolution both work across shells."
   [:epoch :finalized-epoch :spend-dacs :faucet-spend-dacs
    :env2-state :envelope-v2-emit? :envelope-v2-read?
-   :envelope-v2-pin-persist? :envelope-v2-pin-enforce?
-   :envelope-v2-unpin-epoch :envelope-v2-explicit-cli-keys
+   :envelope-v2-pin-enforce? :envelope-v2-explicit-cli-keys
    :config-pointer-env2-override :runtime-ctx])
 
 (defn attach-publish-rpc-context
@@ -347,9 +346,11 @@
              (select-keys live [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])))))
 
 (defn identity->mldsa65-signer
-  "Wave 30B (W1): Builds a canonical `:mldsa65` signer map for `core-mesh/wrap-agent-event-detailed`
-   from `ident` (honoring live `:live-mldsa65-atom` rotations). Returns `nil` cleanly for legacy
-   Ed25519-only or locked identities so N-1 `:v 1` fallback works without throwing."
+  "Wave 30B + Gate G-A: Builds a canonical `:mldsa65` signer map for `core-mesh/wrap-agent-event-detailed`
+   from `ident` (honoring live `:live-mldsa65-atom` rotations). For unrotated cold-boot unlocked
+   identities (no rotated `echp1` `:principal-id`), deterministically derives an ephemeral ML-DSA-65
+   transport signer matching browser `hydrate-browser-live-mldsa65!` so zero-flag cold-boot CLI
+   nodes emit signed `:v 2` at `t=0`. Fails closed (`nil`) when locked or rotated without ML-DSA-65 SK."
   [ident]
   (when (map? ident)
     (let [pqc-opts (identity->pqc-cmd-opts ident)
@@ -357,12 +358,13 @@
           sk (:mldsa65-privkey-bytes pqc-opts)
           pk-bytes (when (non-blank-str? pk-hex)
                      (try-nil basalt/hex->bytes pk-hex))]
-      (when (and pk-bytes sk)
+      (if (and pk-bytes sk)
         (cond-> {:signer-alg :mldsa65
                  :signer-pk pk-bytes
                  :signer-sk sk}
           (non-blank-str? (:principal-id pqc-opts))
-          (assoc :principal-id (:principal-id pqc-opts)))))))
+          (assoc :principal-id (:principal-id pqc-opts)))
+        (light-rt/derive-cold-boot-mldsa65-signer ident pqc-opts)))))
 
 (defn apply-config-pointer-env2-override
   "Wave 30B (W4) + Wave 32B (`31B L2`) + Wave 33 (`P2`): Extracts `:domains :envelope-v2`
@@ -415,13 +417,11 @@
     (try-nil #(swap! state-atom apply-config-pointer-env2-override ptr))))
 
 (def ^:private env2-cli-flag-keys
-  [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?
-   :envelope-v2-pin-persist? :envelope-v2-unpin-epoch])
+  [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
 
 (defn resolve-light-node-effective-env2-policy
-  "Wave 30B (W4) + Wave 45e (Finding F): Resolves effective Envelope v2 policy with strict
-   precedence: explicit CLI flag (call-site `cli-opts` over state-hydrated startup CLI flags)
-   > verified `:config-pointer-env2-override` > defaults (`:envelope-v2-emit? false`)."
+  "Gate G-A (Wave 49b): Resolves effective Envelope v2 policy with strict precedence:
+   explicit CLI flag > verified `:config-pointer-env2-override` > unconditional `:v 2` defaults (`true`)."
   [state cli-opts]
   (let [st (if (map? state) state {})
         cli (if (map? cli-opts) cli-opts {})
@@ -3016,7 +3016,9 @@
                        (true? (:envelope-v2-emit? resolved))))
 
                 :else
-                (true? (:envelope-v2-emit? m)))]
+                (if (contains? m :envelope-v2-emit?)
+                  (boolean (:envelope-v2-emit? m))
+                  true))]
     (cond-> {:envelope-v2-emit? emit?}
       (map? (:env2-state m)) (assoc :env2-state (:env2-state m))
       (some? (:peer-id m)) (assoc :peer-id (:peer-id m))
@@ -3025,24 +3027,26 @@
       (some? (:subnet-min-version m)) (assoc :subnet-min-version (:subnet-min-version m))
       (some? (:alias-registry m)) (assoc :alias-registry (:alias-registry m))
       (or (:net-uri m) (:network-uri m)) (assoc :net-uri (or (:net-uri m) (:network-uri m)))
-      (or (:mldsa65-signer m) (:signer m)) (assoc :mldsa65-signer (or (:mldsa65-signer m) (:signer m)))
+      (or (:mldsa65-signer m) (:signer m) (identity->mldsa65-signer m))
+      (assoc :mldsa65-signer (or (:mldsa65-signer m) (:signer m) (identity->mldsa65-signer m)))
       (some? (:to m)) (assoc :to (:to m))
       (some? (:epoch m)) (assoc :epoch (:epoch m))
       (true? (:allow-v0? m)) (assoc :allow-v0? true))))
 
 (defn build-signed-storage-rpc-envelope
   "Validates `rpc-req` via `rpc/validate-rpc-req` fail-closed and encodes it inside
-   a signed binary Fressian outer agent envelope (`<= 256 KiB` SCTP MTU).
-   Defaults strictly to v1; emits signed Envelope v2 when opted in via `:envelope-v2-emit? true`
-   with a PQC signer and v2-capable peer.
-   Returns `{:ok? true :rpc-req :wire-bytes :wire-version}` or `{:ok? false :error :diagnose}`."
+   a signed Envelope v2 (`:v 2`) binary Fressian outer agent envelope (`<= 256 KiB` SCTP MTU).
+   Gate G-A (Wave 49b): unconditionally emits signed `:v 2`; fails closed if PQC signer is
+   missing or signing fails (NEVER falls back to `:v 1`).
+   Returns `{:ok? true :rpc-req :wire-bytes :wire-version :v2}` or `{:ok? false :error :diagnose}`."
   [rpc-req {:keys [pubkey-hex privkey-bytes] :as opts}]
   (let [v (rpc/validate-rpc-req rpc-req)]
     (cond
       (not (:ok? v))
       v
 
-      (or (not (non-blank-str? pubkey-hex)) (nil? privkey-bytes))
+      (and (not (or (:mldsa65-signer opts) (:signer opts)))
+           (or (not (non-blank-str? pubkey-hex)) (nil? privkey-bytes)))
       {:ok? false
        :error :missing-signing-credentials
        :diagnose {:effect :diagnose
@@ -3052,14 +3056,19 @@
 
       :else
       (let [wrap-opts (resolve-light-node-env2-wrap-opts opts)
-            wrapped (core-mesh/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)
-            wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope wrapped))]
-        (cond-> {:ok? true
-                 :rpc-req rpc-req
-                 :wire-bytes wire-bytes
-                 :wire-version (:wire-version wrapped)}
-          (:fallback-reason wrapped) (assoc :fallback-reason (:fallback-reason wrapped))
-          (:diagnose wrapped) (assoc :diagnose (:diagnose wrapped)))))))
+            wrapped (core-mesh/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)]
+        (if (and (:ok? wrapped) (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
+          {:ok? true
+           :rpc-req rpc-req
+           :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
+           :wire-version :v2}
+          {:ok? false
+           :error (or (:error wrapped) (:reason wrapped) :env2-sign-failed)
+           :diagnose (or (:diagnose wrapped)
+                         {:effect :diagnose
+                          :type :diagnose
+                          :reason (or (:error wrapped) (:reason wrapped) :env2-sign-failed)
+                          :op (:op rpc-req)})})))))
 
 (defn- run-async-ed25519-sign!
   "Wave 40 D1/M1 + Lumen 710 #1: Single-call CPS wrapper around `(:sign-bytes-async! io)`
@@ -3079,43 +3088,14 @@
         (once on-fail :signer-threw)))))
 
 (defn- build-signed-storage-rpc-envelope-cps!
-  "Wave 40 D1 + Lumen 710 #1: CPS envelope builder supporting both sync `:privkey-bytes`
-   and async `(:sign-bytes-async! io)` (non-extractable WebCrypto/WebAuthn)."
-  [rpc-req {:keys [pubkey-hex privkey-bytes] :as opts} io on-built]
-  (let [sign-async! (:sign-bytes-async! io)]
-    (if (or (some? privkey-bytes) (not (fn? sign-async!)))
-      (on-built (build-signed-storage-rpc-envelope rpc-req opts))
-      (let [v (rpc/validate-rpc-req rpc-req)]
-        (cond
-          (not (:ok? v))
-          (on-built v)
-
-          (not (non-blank-str? pubkey-hex))
-          (on-built {:ok? false
-                     :error :missing-signing-credentials
-                     :diagnose {:effect :diagnose :type :diagnose :reason :missing-signing-credentials :op (:op rpc-req)}})
-
-          :else
-          (let [prep (core-mesh/prepare-agent-event-v1-unsigned rpc-req pubkey-hex nil)]
-            (run-async-ed25519-sign!
-             sign-async! (:signing-bytes prep)
-             (fn [sig]
-               (on-built {:ok? true
-                          :rpc-req rpc-req
-                          :wire-bytes (core-mesh/encode-agent-envelope-wire
-                                       (core-mesh/finalize-agent-event-v1-with-sig prep sig))
-                          :wire-version :v1}))
-             (fn [cause]
-               (on-built {:ok? false
-                          :error :storage-rpc-async-sign-failed
-                          :diagnose {:effect :diagnose :type :diagnose :reason :storage-rpc-async-sign-failed
-                                     :op (:op rpc-req) :cause cause}})))))))))
+  "Gate G-A (Wave 49b): CPS envelope builder delegating strictly to `:v 2` `build-signed-storage-rpc-envelope`."
+  [rpc-req opts _io on-built]
+  (on-built (build-signed-storage-rpc-envelope rpc-req opts)))
 
 (defn execute-storage-rpc-wire-first!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3 + Wave 40 D1: Shared cross-platform CPS-capable executor
    for signed storage RPCs (`:blob-put-chunk`, `:blob-get-chunk`, `:pointer-put`, `:pointer-get`)
-   across JVM, Node.js, and Browser shells (supporting both sync `:privkey-bytes` and async
-   `(:sign-bytes-async! io)` for non-extractable WebCrypto/WebAuthn)."
+   across JVM, Node.js, and Browser shells."
   [state-atom rpc-req opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (make-diag-recorder state-atom emit-diag!)
@@ -3130,16 +3110,13 @@
        (if-not (:ok? built)
          (do
            (record-diag! (:diagnose built))
+           (when state-atom
+             (try-nil #(inc-diag! state-atom :env2-sign-failed)))
            (finish-once! {:ok? false :error (:error built) :diagnose (:diagnose built)}))
          (let [_ (when (:diagnose built)
                    (record-diag! (:diagnose built)))
-               _ (when state-atom
-                   (cond
-                     (= :v2 (:wire-version built))
-                     (try-nil #(inc-diag! state-atom :env2-tx-count))
-
-                     (true? (:envelope-v2-emit? (resolve-light-node-env2-wrap-opts opts)))
-                     (try-nil #(inc-diag! state-atom :env2-fallback-v1-count))))
+               _ (when (and state-atom (= :v2 (:wire-version built)))
+                   (try-nil #(inc-diag! state-atom :env2-tx-count)))
                wire-bytes (:wire-bytes built)
                http-url (or (:http-url opts) (:relay-url opts))
                relay-endpoint (storage-rpc-relay-endpoint http-url)
@@ -3969,7 +3946,10 @@
     (fn [env]
       (if-let [cid @channel-id]
         (let [payload (try
-                        (if ((:bytes-pred io) env) env (core-mesh/encode-agent-envelope-wire env))
+                        (light-rt/encode-outbound-v2-wire
+                         env (:bytes-pred io)
+                         (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
+                         core-mesh/wrap-agent-event-detailed core-mesh/encode-agent-envelope-wire opts)
                         (catch #?(:clj Throwable :cljs :default) t
                           (let [err (str "encode-failed: " (or (ex-message t) (str t)))]
                             (when-let [ca (:conn-atom opts)]
@@ -4087,7 +4067,11 @@
                                       :bound-gen nil
                                       :on-close-fired? false})
             peer-send! (fn [env]
-                         (let [payload (try-nil #(if ((:bytes-pred io) env) env (core-mesh/encode-agent-envelope-wire env)))]
+                         (let [payload (try-nil
+                                        #(light-rt/encode-outbound-v2-wire
+                                          env (:bytes-pred io)
+                                          (or (:mldsa65-signer opts) (identity->mldsa65-signer identity))
+                                          core-mesh/wrap-agent-event-detailed core-mesh/encode-agent-envelope-wire opts))]
                            (if (nil? payload)
                              false
                              (try ((:api-send! io) peer-node payload (int (or (:peer-cid @ingress-peer-state) 0))) true
@@ -4135,21 +4119,24 @@
               (when-let [payload (:payload evt)]
                 (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
                       bind-info (hub-dispatch/unwrap-p2p-link-bind-frame decoded)
-                      inner-ev (if bind-info (:event bind-info)
-                                   (if (and (map? decoded) (map? (:event decoded))) (:event decoded) decoded))]
+                      v2-unwrapped (when (and (not bind-info) (map? decoded) (= 2 (:v decoded)))
+                                     (core-mesh/unwrap-authenticated-agent-event decoded {:envelope-v2-read? true}))
+                      inner-ev (cond
+                                 bind-info (:event bind-info)
+                                 (map? v2-unwrapped) v2-unwrapped
+                                 (and (map? decoded) (map? (:event decoded))) (:event decoded)
+                                 :else decoded)]
                   (cond
                     bind-info
                     (let [st (when state-atom @state-atom)
-                          pol (when st (resolve-light-node-effective-env2-policy st nil))
-                          enforce-v2? (boolean (and (:ok? pol) (:envelope-v2-pin-enforce? pol)))
                           v2-bind? (:v2? bind-info)
                           norm-sender (when (map? inner-ev) (hub-common/normalize-pubkey-hex (:sender inner-ev)))
                           sid (when (map? inner-ev) (:session-id inner-ev))
                           sess (when (and st sid) (get-in st [:sessions sid]))
                           expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
                           p2p-phase (when sess (get-in sess [:p2p :phase]))
-                          valid? (and (:valid-v2? bind-info)
-                                      (or v2-bind? (not enforce-v2?))
+                          valid? (and v2-bind?
+                                      (:valid-v2? bind-info)
                                       (map? inner-ev)
                                       ((or (:verify-p2p-link-bind io) hub-msg/verify-p2p-link-bind) inner-ev)
                                       (some? sess)
@@ -4158,7 +4145,7 @@
                                       (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))]
                       (if valid?
                         (let [my-gen (inc (long (or (when p2p-peers-atom (get-in @p2p-peers-atom [norm-sender :generation])) 0)))]
-                          (when (and v2-bind? state-atom) (swap! state-atom update-in [:diagnostics :env2-rx-count] inc0))
+                          (when state-atom (swap! state-atom update-in [:diagnostics :env2-rx-count] inc0))
                           (swap! ingress-peer-state assoc :bound-sender norm-sender :bound-gen my-gen)
                           (when p2p-peers-atom
                             ((:admit-bounded-peer! io)
@@ -4168,8 +4155,10 @@
                           (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {:generation my-gen} nil nil))
                         (when state-atom
                           (swap! state-atom #(cond-> (update-in % [:diagnostics :p2p-signaling-rejected] inc0)
-                                               (or (not (:valid-v2? bind-info)) (and (not v2-bind?) enforce-v2?))
-                                               (update-in [:diagnostics :env2-rejected-count] inc0))))))
+                                               (or (not v2-bind?) (not (:valid-v2? bind-info)))
+                                               (update-in [:diagnostics :env2-rejected-count] inc0)
+                                               (not v2-bind?)
+                                               (update-in [:diagnostics :env2-v1-wire-retired] inc0))))))
 
                     (and (map? inner-ev) (= :query-chain-state (or (:type inner-ev) (:bitecho/type inner-ev))))
                     (let [st (if state-atom @state-atom {})
@@ -6475,7 +6464,12 @@
   (let [env-hex (cond
                   (string? envelope) envelope
                   ((:bytes-pred io) envelope) ((:bytes->hex io) envelope)
-                  (map? envelope) (try ((:bytes->hex io) ((:encode-map io) envelope))
+                  (map? envelope) (try (let [signer (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
+                                             eff-env (if signer
+                                                       (light-rt/upgrade-outbound-agent-envelope-v2
+                                                        envelope signer core-mesh/wrap-agent-event-detailed opts)
+                                                       envelope)]
+                                         ((:bytes->hex io) ((:encode-map io) eff-env)))
                                        (catch #?(:clj Exception :cljs :default) _ nil))
                   :else (str envelope))
         spec (relay/build-relay-submit-request relay-url env-hex)]
@@ -6775,7 +6769,12 @@
         eff-ctx (or env2-ctx (:env2-ctx dial-info))
         peer-send! (fn [env]
                      (if-let [cid (get-channel-id)]
-                       (if-let [payload (try-nil #(if (bytes-pred env) env (core-mesh/encode-agent-envelope-wire env)))]
+                       (if-let [payload (try-nil
+                                         #(light-rt/encode-outbound-v2-wire
+                                           env bytes-pred
+                                           (or (:mldsa65-signer eff-ctx)
+                                               (identity->mldsa65-signer (or (:identity dial-info) {:privkey-bytes privkey-bytes})))
+                                           core-mesh/wrap-agent-event-detailed core-mesh/encode-agent-envelope-wire eff-ctx))]
                          (try (api-send! client-node payload cid) true
                               (catch #?(:clj Throwable :cljs :default) _ false))
                          false)
@@ -7528,7 +7527,9 @@
                                            "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
                                            "principal_id" (:principal-id existing-mldsa)}
                                     jvm-cmd-format? (assoc "cmd" "rotate-principal"))})
-              (let [rot-env (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv sub-target (:record rebuilt))]
+              (let [rot-env (hub-dispatch/build-principal-rotate-envelope
+                             ed-pub ed-priv sub-target (:record rebuilt)
+                             {:mldsa65-signer (light-rt/mldsa-rec->signer existing-mldsa)})]
                 (maybe-submit!
                  rot-env
                  (fn [submitted?]
@@ -7582,7 +7583,9 @@
                                            :principal-id (:principal-id bundle)
                                            :sig-alg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65"))
                               (not jvm-cmd-format?) (update-in [:diagnostics :principal-rotated] inc0))
-                        rot-env (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle))]
+                        rot-env (hub-dispatch/build-principal-rotate-envelope
+                                 ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
+                                 {:mldsa65-signer (light-rt/mldsa-rec->signer verify-mldsa)})]
                     (maybe-submit!
                      rot-env
                      (fn [submitted?]
