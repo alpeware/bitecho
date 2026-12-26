@@ -19,6 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -108,7 +109,8 @@
    :sieve-delivered-set
    :delivered-set
    :epoch-started-at-ms
-   :last-proposal-dwell-epoch])
+   :last-proposal-dwell-epoch
+   :cell-shadow])
 
 (defn- unserializable-val?
   [x]
@@ -1215,6 +1217,22 @@
 
 (declare rebind-restored-state)
 
+(defn- apply-cell-shadow-boot-policy
+  "Wave 50: Resolves `--cell-shadow-mode` (`CLI > :domains :cell-shadow / :cell-shadow > :disabled`),
+   failing closed on held/invalid modes, hydrating ephemeral `:cell-shadow` when `:shadow-read-only`,
+   or stripping `:cell-shadow` when `:disabled`."
+  [state cfg]
+  (let [pol (flags/resolve-config-cell-shadow-policy cfg)]
+    (when-not (:ok? pol)
+      (throw (ex-info (str "Cell-shadow policy rejected: " (name (or (:error pol) :invalid-cell-shadow-policy))) pol)))
+    (if (= :shadow-read-only (:cell-shadow-mode pol))
+      (let [[sh _] (cell-shadow/hydrate-shadow-from-legacy-state
+                    state
+                    {:mode :shadow-read-only
+                     :network-uri (or (get-in state [:config :network-uri]) (:network-uri state) "devnet.bitecho.org")})]
+        (assoc state :cell-shadow sh))
+      (dissoc state :cell-shadow))))
+
 (defn build-initial-node-state
   "Constructs initial Bitecho state from cluster config and node identity
    (or rebinds `loaded-state` when provided as 3rd argument)."
@@ -1286,19 +1304,21 @@
                                (:tick-interval-ms proto-cfg-raw)))
          proto-cfg (assoc proto-cfg-raw :bootstrap-sunset-epoch effective-sunset)
          base-state (sm/init-state initial-peers pubkey-hex proto-cfg)]
-     (merge base-state
-            overrides
-            (cond-> {:node-id node-id
-                     :node-pubkey pubkey-hex
-                     :node-private-key privkey-bytes
-                     :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
-                     :validators validators
-                     :peers-map peers-map
-                     :mesh-nodes mesh-nodes
-                     :bootstrap-sunset-epoch effective-sunset}
-              (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
-              (:principal-id identity) (assoc :principal-id (:principal-id identity))
-              (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))))
+     (apply-cell-shadow-boot-policy
+      (merge base-state
+             overrides
+             (cond-> {:node-id node-id
+                      :node-pubkey pubkey-hex
+                      :node-private-key privkey-bytes
+                      :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
+                      :validators validators
+                      :peers-map peers-map
+                      :mesh-nodes mesh-nodes
+                      :bootstrap-sunset-epoch effective-sunset}
+               (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
+               (:principal-id identity) (assoc :principal-id (:principal-id identity))
+               (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))
+      cfg)))
   ([cfg identity loaded-state]
    (if loaded-state
      (rebind-restored-state loaded-state cfg identity)
@@ -1457,7 +1477,8 @@
         streamlet/repair-corrupt-block-depths
         (streamlet/record-executed-root-depths
          (into (or (:executed-finalized-blocks rebound) #{})
-               (or (:finalized-blocks rebound) #{}))))))
+               (or (:finalized-blocks rebound) #{})))
+        (apply-cell-shadow-boot-policy config))))
 
 (defn- validate-peer-node-entry
   "Validates a single peer node entry in cluster config.

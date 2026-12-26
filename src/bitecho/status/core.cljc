@@ -135,7 +135,11 @@
                       :envelope-v2-read? eff-read?
                       :envelope-v2-emit? eff-emit?
                       :envelope-v2-pin-enforce? eff-pin-enf?
-                      :envelope-v2-pin-persist? eff-pin-per?}))
+                      :envelope-v2-pin-persist? eff-pin-per?
+                      :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
+                                            (safe-map-get state :cell-shadow-mode)
+                                            (safe-map-get (safe-map-get state :cell-shadow) :mode)
+                                            :disabled)}))
         wire (flags/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))

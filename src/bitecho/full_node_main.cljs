@@ -40,6 +40,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
@@ -2069,7 +2070,16 @@
                                    :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol false))
                                    :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-pol false))
                                    :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
-                                   :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))})))
+                                   :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
+                                   :cell-shadow-mode (or (get-in live-st [:cell-shadow :mode])
+                                                         (:cell-shadow-mode cfg)
+                                                         :disabled)})))
+              :cell_shadow (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
+                                           @sa)
+                                 cs-mode (or (get-in live-st [:cell-shadow :mode])
+                                             (get-in rt [:config :cell-shadow-mode])
+                                             :disabled)]
+                             (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode))
               :envelope_v2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
               :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                 (deploy/statusz-config-pointer-summary @sa))
@@ -7372,7 +7382,15 @@
                           (and (:require-pqc-identity? config) (not (contains? raw-val-cfg :require-pqc-identity?)))
                           (assoc :require-pqc-identity? true)
                           (and (seq (:validator-keys config)) (not (seq (:validator-keys raw-val-cfg))))
-                          (assoc :validator-keys (:validator-keys config)))
+                          (assoc :validator-keys (:validator-keys config))
+                          (contains? config :cell-shadow-mode)
+                          (assoc :cell-shadow-mode (:cell-shadow-mode config))
+                          (seq (:explicit-cli-keys config))
+                          (update :explicit-cli-keys #(into (set %) (:explicit-cli-keys config)))
+                          (map? (:domains config))
+                          (update :domains #(merge % (:domains config)))
+                          (map? (:cell-shadow config))
+                          (update :cell-shadow #(merge % (:cell-shadow config))))
                 vnode (start-validator-mesh-node!
                        val-cfg
                        {:identity ident
@@ -7868,6 +7886,9 @@
               smtp-port (assoc-in [:smtp :port] (js/parseInt smtp-port 10)))]
     (transport-rpc/resolve-storage-metering-policy cfg)
     (service-gw/resolve-native-datalog-gateway-policy cfg)
+    (let [cs-pol (server-shared/resolve-server-cell-shadow-policy cfg)]
+      (when-not (:ok? cs-pol)
+        (throw (ex-info (str "Invalid cell-shadow policy: " (name (err-or cs-pol :invalid-cell-shadow-policy))) cs-pol))))
     cfg))
 
 (defn- cmd-check-pointer!

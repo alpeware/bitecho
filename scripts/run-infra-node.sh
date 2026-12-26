@@ -80,6 +80,9 @@ INFRA_FLAGS=(
   --envelope-v2-pin-enforce=true
   --pre-auth-cookie-enforce=true
 )
+if [[ -n "${BITECHO_CELL_SHADOW_MODE:-}" ]]; then
+  INFRA_FLAGS+=("--cell-shadow-mode=${BITECHO_CELL_SHADOW_MODE}")
+fi
 
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"

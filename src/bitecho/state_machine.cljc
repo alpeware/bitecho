@@ -19,6 +19,7 @@
             [bitecho.economy.attestation :as attestation]
             [bitecho.economy.bundle :as bundle]
             [bitecho.economy.burn :as burn]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.rollup :as rollup]
@@ -5987,327 +5988,340 @@
     {:state st'
      :commands (mapv #(assoc % :type :diagnose) fx)}))
 
+(defn- attach-cell-shadow-mirror
+  "Wave 50: Mirrors legacy locked-value transitions into ephemeral `:cell-shadow` when
+   `:shadow-read-only` is active. Zero-overhead no-op when disabled; never mutates consensus fields."
+  [prev-state res]
+  (if (and (map? res) (map? (:state res)) (= :shadow-read-only (get-in prev-state [:cell-shadow :mode])))
+    (let [next-st (:state res)
+          [sh' fx] (cell-shadow/mirror-state-transition prev-state next-st)]
+      (cond-> (assoc res :state (assoc next-st :cell-shadow sh'))
+        (seq fx) (update :commands into (mapv #(assoc % :type :diagnose) fx))))
+    res))
+
 (defn handle-event
   "Pure root reducer. Takes the current state and an event,
    returns a map with :state (new state) and :commands (side-effects to perform)."
   [state event]
-  (let [event-subnet (or (:subnet-id event) (get event "subnet-id"))
-        state-subnet (or (:subnet-id state) "global")
-        net-uri (state-network-uri state)]
-    (cond
-      (and (some? event-subnet)
-           (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges :refund-rollup-escrow} (:type event)))
-           (not= (str event-subnet) "*")
-           (not= (str state-subnet) "*")
-           (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))
-      {:state (update-in state [:diagnostics :subnet-mismatch-dropped] (fnil inc 0))
-       :commands [{:type :diagnose
-                   :effect :diagnose
-                   :reason :subnet-mismatch-dropped
-                   :event-subnet event-subnet
-                   :state-subnet state-subnet}]}
+  (attach-cell-shadow-mirror
+   state
+   (let [event-subnet (or (:subnet-id event) (get event "subnet-id"))
+         state-subnet (or (:subnet-id state) "global")
+         net-uri (state-network-uri state)]
+     (cond
+       (and (some? event-subnet)
+            (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges :refund-rollup-escrow} (:type event)))
+            (not= (str event-subnet) "*")
+            (not= (str state-subnet) "*")
+            (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))
+       {:state (update-in state [:diagnostics :subnet-mismatch-dropped] (fnil inc 0))
+        :commands [{:type :diagnose
+                    :effect :diagnose
+                    :reason :subnet-mismatch-dropped
+                    :event-subnet event-subnet
+                    :state-subnet state-subnet}]}
 
-      (foreign-network-replay? state event)
-      {:state (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
-       :commands [{:type :diagnose
-                   :effect :diagnose
-                   :reason :network-replay-rejected
-                   :expected-network-uri net-uri
-                   :actual-network-uri (or (:network-uri event) (get event "network-uri"))}]}
+       (foreign-network-replay? state event)
+       {:state (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
+        :commands [{:type :diagnose
+                    :effect :diagnose
+                    :reason :network-replay-rejected
+                    :expected-network-uri net-uri
+                    :actual-network-uri (or (:network-uri event) (get event "network-uri"))}]}
 
-      (and (integer? (:network-generation event))
-           (< (long (:network-generation event)) (long (or (:network-generation state) 1))))
-      (let [g-res (deploy/validate-envelope-network-generation state event)]
-        {:state (:state g-res)
-         :commands (:effects g-res)})
+       (and (integer? (:network-generation event))
+            (< (long (:network-generation event)) (long (or (:network-generation state) 1))))
+       (let [g-res (deploy/validate-envelope-network-generation state event)]
+         {:state (:state g-res)
+          :commands (:effects g-res)})
 
-      :else
-      (case (:type event)
-        :principal-rotate (let [rec (:record event)
-                                dsa-prov (or (:dsa-provider event) (pqc/default-mldsa65-provider))
-                                r (apply-principal-rotation state rec dsa-prov)]
-                            (if-not (:ok? r)
-                              {:state (:state r) :commands [(:diagnose r)]}
-                              (if (consensus-mode? state)
-                                (let [rid (or (:receipt-id event)
-                                              (str "principal-rotate:" (:prev-principal-id rec) ":" (:new-principal-id rec)))
-                                      rcpt {:type :principal-rotate
-                                            :receipt-id rid
-                                            :record rec}
-                                      staged (stage-receipt state rcpt)]
-                                  (if (:ok? staged)
-                                    {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                    {:state state :commands []}))
-                                {:state (:state r) :commands []})))
-        :stage-config-pointer (let [ptr (:pointer event)
-                                    r (deploy/stage-config-pointer state ptr {:bft? (consensus-mode? state)})]
-                                (if-not (:ok? r)
-                                  {:state (:state r) :commands (:effects r)}
-                                  (if (consensus-mode? state)
-                                    (if (:idempotent? r)
-                                      {:state state :commands []}
-                                      (let [p (:pointer r)
-                                            rid (or (:receipt-id event)
-                                                    (str "config-pointer-stage:" (:config-hash p) ":" (:seq p)))
-                                            rcpt {:type :config-pointer-stage
-                                                  :receipt-id rid
-                                                  :pointer (dissoc p :staged-by-bft?)}
-                                            staged (stage-receipt state rcpt)]
-                                        (if (:ok? staged)
-                                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                          {:state state :commands []})))
-                                    {:state (:state r) :commands (:effects r)})))
-        :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset
-                                state
-                                (:reset-pointer event)
-                                (:preserved-accounts-blob event))]
-                         {:state (:state r) :commands (:effects r)})
-        :contagion-broadcast (handle-contagion-broadcast state event)
-        :tick (handle-tick state event)
-        :broadcast (handle-broadcast state event)
-        :signaling-burn (handle-signaling-burn state event)
-        :settle-intent (handle-settle-intent state event)
-        :lock-intent (handle-lock-intent state event)
-        :release-intent (handle-release-intent state event)
-        :refund-intent (handle-refund-intent state event)
-        :bounty-create
-        (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
-                     (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-rcpt-" (:bounty-id event))))
-              m-pub (or (:maintainer-pubkey rcpt) (:payer rcpt))
-              m-id (canonical-bounty-party-id state m-pub)
-              pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
-          (cond
-            (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
-            {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
-             :commands [{:type :diagnose
-                         :effect :diagnose
-                         :reason :non-proof-preserving-pqc-receipt
-                         :verb :bounty-create
-                         :sender m-pub}]}
+       :else
+       (case (:type event)
+         :principal-rotate (let [rec (:record event)
+                                 dsa-prov (or (:dsa-provider event) (pqc/default-mldsa65-provider))
+                                 r (apply-principal-rotation state rec dsa-prov)]
+                             (if-not (:ok? r)
+                               {:state (:state r) :commands [(:diagnose r)]}
+                               (if (consensus-mode? state)
+                                 (let [rid (or (:receipt-id event)
+                                               (str "principal-rotate:" (:prev-principal-id rec) ":" (:new-principal-id rec)))
+                                       rcpt {:type :principal-rotate
+                                             :receipt-id rid
+                                             :record rec}
+                                       staged (stage-receipt state rcpt)]
+                                   (if (:ok? staged)
+                                     {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                     {:state state :commands []}))
+                                 {:state (:state r) :commands []})))
+         :stage-config-pointer (let [ptr (:pointer event)
+                                     r (deploy/stage-config-pointer state ptr {:bft? (consensus-mode? state)})]
+                                 (if-not (:ok? r)
+                                   {:state (:state r) :commands (:effects r)}
+                                   (if (consensus-mode? state)
+                                     (if (:idempotent? r)
+                                       {:state state :commands []}
+                                       (let [p (:pointer r)
+                                             rid (or (:receipt-id event)
+                                                     (str "config-pointer-stage:" (:config-hash p) ":" (:seq p)))
+                                             rcpt {:type :config-pointer-stage
+                                                   :receipt-id rid
+                                                   :pointer (dissoc p :staged-by-bft?)}
+                                             staged (stage-receipt state rcpt)]
+                                         (if (:ok? staged)
+                                           {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                           {:state state :commands []})))
+                                     {:state (:state r) :commands (:effects r)})))
+         :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset
+                                 state
+                                 (:reset-pointer event)
+                                 (:preserved-accounts-blob event))]
+                          {:state (:state r) :commands (:effects r)})
+         :contagion-broadcast (handle-contagion-broadcast state event)
+         :tick (handle-tick state event)
+         :broadcast (handle-broadcast state event)
+         :signaling-burn (handle-signaling-burn state event)
+         :settle-intent (handle-settle-intent state event)
+         :lock-intent (handle-lock-intent state event)
+         :release-intent (handle-release-intent state event)
+         :refund-intent (handle-refund-intent state event)
+         :bounty-create
+         (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+                      (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-rcpt-" (:bounty-id event))))
+               m-pub (or (:maintainer-pubkey rcpt) (:payer rcpt))
+               m-id (canonical-bounty-party-id state m-pub)
+               pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
+           (cond
+             (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
+             {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+              :commands [{:type :diagnose
+                          :effect :diagnose
+                          :reason :non-proof-preserving-pqc-receipt
+                          :verb :bounty-create
+                          :sender m-pub}]}
 
-            (not (validate-gossiped-receipt? state rcpt))
-            {:state (update-in state [:diagnostics :invalid-bounty-create] (fnil inc 0))
-             :commands [{:type :diagnose
-                         :effect :diagnose
-                         :reason :invalid-bounty-create
-                         :bounty-id (:bounty-id rcpt)}]}
+             (not (validate-gossiped-receipt? state rcpt))
+             {:state (update-in state [:diagnostics :invalid-bounty-create] (fnil inc 0))
+              :commands [{:type :diagnose
+                          :effect :diagnose
+                          :reason :invalid-bounty-create
+                          :bounty-id (:bounty-id rcpt)}]}
 
-            (consensus-mode? state)
-            (let [staged (stage-receipt state rcpt)]
-              (if (:ok? staged)
-                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                {:state state :commands []}))
+             (consensus-mode? state)
+             (let [staged (stage-receipt state rcpt)]
+               (if (:ok? staged)
+                 {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                 {:state state :commands []}))
 
-            :else
-            (let [bounty-id (:bounty-id rcpt)
-                  gross (long (or (:gross-amount rcpt) (:amount rcpt) 0))
-                  take-bps (long (or (:take-bps rcpt) 50))
-                  builder-bps (long (or (:builder-bps rcpt) 8450))
-                  proto-take (quot (* gross take-bps) 10000)
-                  b-net (quot (* gross builder-bps) 10000)
-                  a-net (- gross (+ proto-take b-net))
-                  existing (get-in state [:bounty-escrows bounty-id])]
-              (if (or (nil? m-id) (some? existing))
-                {:state (update-in state [:diagnostics :invalid-bounty-create] (fnil inc 0))
-                 :commands []}
-                (let [m-acct (get-in state [:ledger m-id])
-                      new-m (assoc m-acct :balance (- (long (or (:balance m-acct) 0)) gross))
-                      escrow-entry {:bounty-id bounty-id
-                                    :maintainer-pubkey m-id
-                                    :subnet-id (or (:subnet-id rcpt) "global")
-                                    :target-bip-cid (or (:target-bip-cid rcpt) (:bip-cid rcpt))
-                                    :gross-amount gross
-                                    :take-bps take-bps
-                                    :builder-bps builder-bps
-                                    :protocol-take proto-take
-                                    :builder-net b-net
-                                    :auditor-net a-net
-                                    :created-epoch (or (:epoch rcpt) (:epoch state 0))
-                                    :status :locked}]
-                  {:state (-> state
-                              (assoc-in [:ledger m-id] new-m)
-                              (assoc-in [:bounty-escrows bounty-id] escrow-entry))
-                   :commands []})))))
-        :bounty-settle
-        (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
-                     (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-settle-rcpt-" (:bounty-id event))))
-              m-pub (:maintainer-pubkey rcpt)
-              m-id (canonical-bounty-party-id state m-pub)
-              pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
-          (cond
-            (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
-            {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
-             :commands [{:type :diagnose
-                         :effect :diagnose
-                         :reason :non-proof-preserving-pqc-receipt
-                         :verb :bounty-settle
-                         :sender m-pub}]}
+             :else
+             (let [bounty-id (:bounty-id rcpt)
+                   gross (long (or (:gross-amount rcpt) (:amount rcpt) 0))
+                   take-bps (long (or (:take-bps rcpt) 50))
+                   builder-bps (long (or (:builder-bps rcpt) 8450))
+                   proto-take (quot (* gross take-bps) 10000)
+                   b-net (quot (* gross builder-bps) 10000)
+                   a-net (- gross (+ proto-take b-net))
+                   existing (get-in state [:bounty-escrows bounty-id])]
+               (if (or (nil? m-id) (some? existing))
+                 {:state (update-in state [:diagnostics :invalid-bounty-create] (fnil inc 0))
+                  :commands []}
+                 (let [m-acct (get-in state [:ledger m-id])
+                       new-m (assoc m-acct :balance (- (long (or (:balance m-acct) 0)) gross))
+                       escrow-entry {:bounty-id bounty-id
+                                     :maintainer-pubkey m-id
+                                     :subnet-id (or (:subnet-id rcpt) "global")
+                                     :target-bip-cid (or (:target-bip-cid rcpt) (:bip-cid rcpt))
+                                     :gross-amount gross
+                                     :take-bps take-bps
+                                     :builder-bps builder-bps
+                                     :protocol-take proto-take
+                                     :builder-net b-net
+                                     :auditor-net a-net
+                                     :created-epoch (or (:epoch rcpt) (:epoch state 0))
+                                     :status :locked}]
+                   {:state (-> state
+                               (assoc-in [:ledger m-id] new-m)
+                               (assoc-in [:bounty-escrows bounty-id] escrow-entry))
+                    :commands []})))))
+         :bounty-settle
+         (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+                      (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-settle-rcpt-" (:bounty-id event))))
+               m-pub (:maintainer-pubkey rcpt)
+               m-id (canonical-bounty-party-id state m-pub)
+               pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
+           (cond
+             (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
+             {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+              :commands [{:type :diagnose
+                          :effect :diagnose
+                          :reason :non-proof-preserving-pqc-receipt
+                          :verb :bounty-settle
+                          :sender m-pub}]}
 
-            (not (validate-gossiped-receipt? state rcpt))
-            {:state (update-in state [:diagnostics :invalid-bounty-settle] (fnil inc 0))
-             :commands [{:type :diagnose
-                         :effect :diagnose
-                         :reason :invalid-bounty-settle
-                         :bounty-id (:bounty-id rcpt)}]}
+             (not (validate-gossiped-receipt? state rcpt))
+             {:state (update-in state [:diagnostics :invalid-bounty-settle] (fnil inc 0))
+              :commands [{:type :diagnose
+                          :effect :diagnose
+                          :reason :invalid-bounty-settle
+                          :bounty-id (:bounty-id rcpt)}]}
 
-            (consensus-mode? state)
-            (let [staged (stage-receipt state rcpt)]
-              (if (:ok? staged)
-                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                {:state state :commands []}))
+             (consensus-mode? state)
+             (let [staged (stage-receipt state rcpt)]
+               (if (:ok? staged)
+                 {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                 {:state state :commands []}))
 
-            :else
-            (let [bounty-id (:bounty-id rcpt)
-                  b-escrow (get-in state [:bounty-escrows bounty-id])
-                  builder-hex (canonical-bounty-party-id state (:builder-pubkey rcpt))
-                  auditor-hex (canonical-bounty-party-id state (:auditor-pubkey rcpt))
-                  escrow-m-id (when b-escrow (canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
-                  claim (:claim rcpt)
-                  m-als (when m-id (bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
-                  b-als (when builder-hex (bounty-role-aliases state (:builder-pubkey rcpt) (get-in claim [:builder :pubkey])))
-                  a-als (when auditor-hex (bounty-role-aliases state (:auditor-pubkey rcpt) (get-in claim [:auditor :pubkey])))]
-              (if-not (and b-escrow (= :locked (:status b-escrow))
-                           m-id builder-hex auditor-hex escrow-m-id
-                           (= m-id escrow-m-id)
-                           (principal/identity-aliases-disjoint? b-als a-als)
-                           (principal/identity-aliases-disjoint? m-als b-als)
-                           (principal/identity-aliases-disjoint? m-als a-als))
-                {:state (update-in state [:diagnostics :invalid-bounty-settle] (fnil inc 0))
-                 :commands []}
-                (let [b-net (long (or (:builder-net b-escrow) 0))
-                      a-net (long (or (:auditor-net b-escrow) 0))
-                      proto-take (long (or (:protocol-take b-escrow) 0))
-                      created-ep (or (:created-epoch b-escrow) (:epoch state 0))
-                      ledger-0 (:ledger state)
-                      b-acct (get ledger-0 builder-hex
-                                  (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                      new-b (assoc b-acct :balance (+ (or (:balance b-acct) 0) b-net))
-                      ledger-1 (assoc ledger-0 builder-hex new-b)
-                      a-acct (get ledger-1 auditor-hex
-                                  (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                      new-a (assoc a-acct :balance (+ (or (:balance a-acct) 0) a-net))
-                      ledger-2 (assoc ledger-1 auditor-hex new-a)
-                      updated-escrow (assoc b-escrow
-                                            :status :settled
-                                            :builder-pubkey builder-hex
-                                            :auditor-pubkey auditor-hex
-                                            :settled-epoch (:epoch state 0)
-                                            :claim (:claim rcpt))]
-                  {:state (-> state
-                              (assoc :ledger ledger-2)
-                              (assoc-in [:bounty-escrows bounty-id] updated-escrow)
-                              (update :total-burned (fnil + 0) proto-take)
-                              (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take))
-                   :commands []})))))
-        :vault-create (let [cur-ep (long (or (:epoch state) 0))
-                            signed-ep (long (or (:created-epoch event) cur-ep))]
-                        (if (> (abs (- cur-ep signed-ep)) 5)
-                          {:state (update-in state [:diagnostics :vault-create-epoch-skew-rejected] (fnil inc 0))
-                           :commands [{:type :diagnose :effect :diagnose :reason :vault-create-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
-                          (let [rcpt (-> (select-keys event [:type :receipt-id :vault-id :entity-uri :custody-bucket
-                                                             :puzzle-hash :balance :created-epoch :payer :signature
-                                                             :funding-source :root-signatures :signatures :owner-signatures
-                                                             :principal-proof :nonce])
-                                         (assoc :created-epoch signed-ep))
-                                chk (vault/create-vault (with-state-network-uri state) rcpt)]
-                            (if-not (:ok? chk)
-                              {:state (:state chk) :commands (vec (or (:effects chk) []))}
-                              (if (consensus-mode? state)
-                                (let [rid (or (:receipt-id rcpt) (str "vault-create:" (:vault-id rcpt) ":" signed-ep))
-                                      staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-create))]
-                                  (if (:ok? staged)
-                                    {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                    {:state state :commands []}))
-                                {:state (:state chk) :commands []})))))
-        :vault-spend-dac-issue (let [cur-ep (long (or (:epoch state) 0))
-                                     signed-ep (long (or (:issued-epoch event) cur-ep))]
-                                 (if (> (abs (- cur-ep signed-ep)) 5)
-                                   {:state (update-in state [:diagnostics :vault-dac-epoch-skew-rejected] (fnil inc 0))
-                                    :commands [{:type :diagnose :effect :diagnose :reason :vault-dac-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
-                                   (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :holder-pubkey
-                                                                      :max-per-epoch-bps :issued-epoch :expires-epoch
-                                                                      :signer-pubkey :issuer-pubkey :revoker-pubkey
-                                                                      :signature :signatures :owner-signatures :root-signatures
-                                                                      :principal-proof :nonce])
-                                                  (assoc :issued-epoch signed-ep))
-                                         chk (vault/issue-vault-spend-dac (with-state-network-uri state) rcpt)]
-                                     (if-not (:ok? chk)
-                                       {:state (:state chk) :commands (vec (or (:effects chk) []))}
-                                       (if (consensus-mode? state)
-                                         (let [rid (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
-                                               staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-issue))]
-                                           (if (:ok? staged)
-                                             {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                             {:state state :commands []}))
-                                         {:state (:state chk) :commands []})))))
-        :vault-spend-dac-spend (let [cur-ep (long (or (:epoch state) 0))
-                                     signed-ep (long (or (:epoch event) cur-ep))
-                                     dac (get-in state [:vault-spend-dacs (:dac-id event)])
-                                     expired-now? (and dac (>= cur-ep (long (or (:expires-epoch dac) 0))))]
-                                 (if (or (> (abs (- cur-ep signed-ep)) 5) expired-now?)
-                                   (let [reason (if expired-now?
-                                                  :vault-dac-expired-at-admission
-                                                  :vault-dac-epoch-skew-rejected)]
-                                     {:state (update-in state [:diagnostics reason] (fnil inc 0))
-                                      :commands [{:type :diagnose :effect :diagnose :reason reason :cur-ep cur-ep :signed-ep signed-ep}]})
-                                   (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :receiver
-                                                                      :amount :epoch :signature :holder-signature
-                                                                      :principal-proof :nonce])
-                                                  (assoc :epoch signed-ep))
-                                         chk (vault/spend-via-vault-dac (with-state-network-uri state) rcpt)]
-                                     (if-not (:ok? chk)
-                                       {:state (:state chk) :commands (vec (or (:effects chk) []))}
-                                       (if (consensus-mode? state)
-                                         (let [rid (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
-                                               staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-spend))]
-                                           (if (:ok? staged)
-                                             {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                             {:state state :commands []}))
-                                         {:state (:state chk) :commands []})))))
-        :vault-spend-dac-revoke (let [rcpt (select-keys event [:type :receipt-id :dac-id :vault-id
-                                                               :signer-pubkey :issuer-pubkey :revoker-pubkey
-                                                               :signature :signatures :owner-signatures :root-signatures
-                                                               :principal-proof :nonce])
-                                      chk (vault/revoke-vault-spend-dac (with-state-network-uri state) rcpt)]
-                                  (if-not (:ok? chk)
-                                    {:state (:state chk) :commands (vec (or (:effects chk) []))}
-                                    (if (consensus-mode? state)
-                                      (let [rid (or (:receipt-id rcpt) (str "vdac-revoke:" (:vault-id rcpt) ":" (:dac-id rcpt)))
-                                            staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-revoke))]
-                                        (if (:ok? staged)
-                                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                          {:state state :commands []}))
-                                      {:state (:state chk) :commands []})))
-        :reconfigure-membership (handle-reconfigure-membership state event)
-        :receive-receipt (handle-receive-receipt state event)
-        :request-checkpoint (handle-request-checkpoint state event)
-        :receive-request-checkpoint (handle-request-checkpoint state event)
-        :receive-checkpoint (handle-receive-checkpoint state event)
-        :epoch-mint (handle-epoch-mint state event)
-        :apply-epoch-mint (handle-epoch-mint state event)
-        :submit-transcript (handle-submit-transcript state event)
-        :register-home-set (handle-register-home-set state event)
-        :receive-offer-header (handle-receive-offer-header state event)
-        :receive-push-view (handle-receive-push-view state event)
-        :receive-summary (handle-receive-summary state event)
-        :receive-subscribe (handle-receive-subscribe state event)
-        :receive-pull-request (handle-receive-pull-request state event)
-        :receive-gossip (handle-receive-gossip state event)
-        :receive-sieve-echo (handle-receive-sieve-echo state event)
-        :receive-contagion-ready (handle-receive-contagion-ready state event)
-        :receive-propose (let [res (streamlet/handle-streamlet-event state event)
-                               st' (execute-finalized-blocks (:state res))]
-                           (maybe-emit-ledger-sync-request st' (:commands res)))
-        :receive-vote (let [res (streamlet/handle-streamlet-event state event)
-                            st' (execute-finalized-blocks (:state res))]
-                        (maybe-emit-ledger-sync-request st' (:commands res)))
-        :receive-ledger-sync-request (handle-receive-ledger-sync-request state event)
-        :receive-ledger-sync-response (handle-receive-ledger-sync-response state event)
-        :on-deliver (handle-on-deliver state event)
-        :submit-vouchers (handle-submit-vouchers state event)
-        :receive-transcript-sig (handle-receive-transcript-sig state event)
-        :lock-rollup-escrow (apply-lock-rollup-escrow state event)
-        :rollup-subnet-charges (apply-rollup-subnet-charges state event)
-        :refund-rollup-escrow (apply-refund-rollup-escrow state event)
-        :transition-physics-receipt-policy (apply-transition-physics-receipt-policy state event)
-        {:state state :commands []}))))
+             :else
+             (let [bounty-id (:bounty-id rcpt)
+                   b-escrow (get-in state [:bounty-escrows bounty-id])
+                   builder-hex (canonical-bounty-party-id state (:builder-pubkey rcpt))
+                   auditor-hex (canonical-bounty-party-id state (:auditor-pubkey rcpt))
+                   escrow-m-id (when b-escrow (canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
+                   claim (:claim rcpt)
+                   m-als (when m-id (bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
+                   b-als (when builder-hex (bounty-role-aliases state (:builder-pubkey rcpt) (get-in claim [:builder :pubkey])))
+                   a-als (when auditor-hex (bounty-role-aliases state (:auditor-pubkey rcpt) (get-in claim [:auditor :pubkey])))]
+               (if-not (and b-escrow (= :locked (:status b-escrow))
+                            m-id builder-hex auditor-hex escrow-m-id
+                            (= m-id escrow-m-id)
+                            (principal/identity-aliases-disjoint? b-als a-als)
+                            (principal/identity-aliases-disjoint? m-als b-als)
+                            (principal/identity-aliases-disjoint? m-als a-als))
+                 {:state (update-in state [:diagnostics :invalid-bounty-settle] (fnil inc 0))
+                  :commands []}
+                 (let [b-net (long (or (:builder-net b-escrow) 0))
+                       a-net (long (or (:auditor-net b-escrow) 0))
+                       proto-take (long (or (:protocol-take b-escrow) 0))
+                       created-ep (or (:created-epoch b-escrow) (:epoch state 0))
+                       ledger-0 (:ledger state)
+                       b-acct (get ledger-0 builder-hex
+                                   (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                       new-b (assoc b-acct :balance (+ (or (:balance b-acct) 0) b-net))
+                       ledger-1 (assoc ledger-0 builder-hex new-b)
+                       a-acct (get ledger-1 auditor-hex
+                                   (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                       new-a (assoc a-acct :balance (+ (or (:balance a-acct) 0) a-net))
+                       ledger-2 (assoc ledger-1 auditor-hex new-a)
+                       updated-escrow (assoc b-escrow
+                                             :status :settled
+                                             :builder-pubkey builder-hex
+                                             :auditor-pubkey auditor-hex
+                                             :settled-epoch (:epoch state 0)
+                                             :claim (:claim rcpt))]
+                   {:state (-> state
+                               (assoc :ledger ledger-2)
+                               (assoc-in [:bounty-escrows bounty-id] updated-escrow)
+                               (update :total-burned (fnil + 0) proto-take)
+                               (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take))
+                    :commands []})))))
+         :vault-create (let [cur-ep (long (or (:epoch state) 0))
+                             signed-ep (long (or (:created-epoch event) cur-ep))]
+                         (if (> (abs (- cur-ep signed-ep)) 5)
+                           {:state (update-in state [:diagnostics :vault-create-epoch-skew-rejected] (fnil inc 0))
+                            :commands [{:type :diagnose :effect :diagnose :reason :vault-create-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
+                           (let [rcpt (-> (select-keys event [:type :receipt-id :vault-id :entity-uri :custody-bucket
+                                                              :puzzle-hash :balance :created-epoch :payer :signature
+                                                              :funding-source :root-signatures :signatures :owner-signatures
+                                                              :principal-proof :nonce])
+                                          (assoc :created-epoch signed-ep))
+                                 chk (vault/create-vault (with-state-network-uri state) rcpt)]
+                             (if-not (:ok? chk)
+                               {:state (:state chk) :commands (vec (or (:effects chk) []))}
+                               (if (consensus-mode? state)
+                                 (let [rid (or (:receipt-id rcpt) (str "vault-create:" (:vault-id rcpt) ":" signed-ep))
+                                       staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-create))]
+                                   (if (:ok? staged)
+                                     {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                     {:state state :commands []}))
+                                 {:state (:state chk) :commands []})))))
+         :vault-spend-dac-issue (let [cur-ep (long (or (:epoch state) 0))
+                                      signed-ep (long (or (:issued-epoch event) cur-ep))]
+                                  (if (> (abs (- cur-ep signed-ep)) 5)
+                                    {:state (update-in state [:diagnostics :vault-dac-epoch-skew-rejected] (fnil inc 0))
+                                     :commands [{:type :diagnose :effect :diagnose :reason :vault-dac-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
+                                    (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :holder-pubkey
+                                                                       :max-per-epoch-bps :issued-epoch :expires-epoch
+                                                                       :signer-pubkey :issuer-pubkey :revoker-pubkey
+                                                                       :signature :signatures :owner-signatures :root-signatures
+                                                                       :principal-proof :nonce])
+                                                   (assoc :issued-epoch signed-ep))
+                                          chk (vault/issue-vault-spend-dac (with-state-network-uri state) rcpt)]
+                                      (if-not (:ok? chk)
+                                        {:state (:state chk) :commands (vec (or (:effects chk) []))}
+                                        (if (consensus-mode? state)
+                                          (let [rid (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                                staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-issue))]
+                                            (if (:ok? staged)
+                                              {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                              {:state state :commands []}))
+                                          {:state (:state chk) :commands []})))))
+         :vault-spend-dac-spend (let [cur-ep (long (or (:epoch state) 0))
+                                      signed-ep (long (or (:epoch event) cur-ep))
+                                      dac (get-in state [:vault-spend-dacs (:dac-id event)])
+                                      expired-now? (and dac (>= cur-ep (long (or (:expires-epoch dac) 0))))]
+                                  (if (or (> (abs (- cur-ep signed-ep)) 5) expired-now?)
+                                    (let [reason (if expired-now?
+                                                   :vault-dac-expired-at-admission
+                                                   :vault-dac-epoch-skew-rejected)]
+                                      {:state (update-in state [:diagnostics reason] (fnil inc 0))
+                                       :commands [{:type :diagnose :effect :diagnose :reason reason :cur-ep cur-ep :signed-ep signed-ep}]})
+                                    (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :receiver
+                                                                       :amount :epoch :signature :holder-signature
+                                                                       :principal-proof :nonce])
+                                                   (assoc :epoch signed-ep))
+                                          chk (vault/spend-via-vault-dac (with-state-network-uri state) rcpt)]
+                                      (if-not (:ok? chk)
+                                        {:state (:state chk) :commands (vec (or (:effects chk) []))}
+                                        (if (consensus-mode? state)
+                                          (let [rid (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
+                                                staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-spend))]
+                                            (if (:ok? staged)
+                                              {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                              {:state state :commands []}))
+                                          {:state (:state chk) :commands []})))))
+         :vault-spend-dac-revoke (let [rcpt (select-keys event [:type :receipt-id :dac-id :vault-id
+                                                                :signer-pubkey :issuer-pubkey :revoker-pubkey
+                                                                :signature :signatures :owner-signatures :root-signatures
+                                                                :principal-proof :nonce])
+                                       chk (vault/revoke-vault-spend-dac (with-state-network-uri state) rcpt)]
+                                   (if-not (:ok? chk)
+                                     {:state (:state chk) :commands (vec (or (:effects chk) []))}
+                                     (if (consensus-mode? state)
+                                       (let [rid (or (:receipt-id rcpt) (str "vdac-revoke:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                             staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-revoke))]
+                                         (if (:ok? staged)
+                                           {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                           {:state state :commands []}))
+                                       {:state (:state chk) :commands []})))
+         :reconfigure-membership (handle-reconfigure-membership state event)
+         :receive-receipt (handle-receive-receipt state event)
+         :request-checkpoint (handle-request-checkpoint state event)
+         :receive-request-checkpoint (handle-request-checkpoint state event)
+         :receive-checkpoint (handle-receive-checkpoint state event)
+         :epoch-mint (handle-epoch-mint state event)
+         :apply-epoch-mint (handle-epoch-mint state event)
+         :submit-transcript (handle-submit-transcript state event)
+         :register-home-set (handle-register-home-set state event)
+         :receive-offer-header (handle-receive-offer-header state event)
+         :receive-push-view (handle-receive-push-view state event)
+         :receive-summary (handle-receive-summary state event)
+         :receive-subscribe (handle-receive-subscribe state event)
+         :receive-pull-request (handle-receive-pull-request state event)
+         :receive-gossip (handle-receive-gossip state event)
+         :receive-sieve-echo (handle-receive-sieve-echo state event)
+         :receive-contagion-ready (handle-receive-contagion-ready state event)
+         :receive-propose (let [res (streamlet/handle-streamlet-event state event)
+                                st' (execute-finalized-blocks (:state res))]
+                            (maybe-emit-ledger-sync-request st' (:commands res)))
+         :receive-vote (let [res (streamlet/handle-streamlet-event state event)
+                             st' (execute-finalized-blocks (:state res))]
+                         (maybe-emit-ledger-sync-request st' (:commands res)))
+         :receive-ledger-sync-request (handle-receive-ledger-sync-request state event)
+         :receive-ledger-sync-response (handle-receive-ledger-sync-response state event)
+         :on-deliver (handle-on-deliver state event)
+         :submit-vouchers (handle-submit-vouchers state event)
+         :receive-transcript-sig (handle-receive-transcript-sig state event)
+         :lock-rollup-escrow (apply-lock-rollup-escrow state event)
+         :rollup-subnet-charges (apply-rollup-subnet-charges state event)
+         :refund-rollup-escrow (apply-refund-rollup-escrow state event)
+         :transition-physics-receipt-policy (apply-transition-physics-receipt-policy state event)
+         {:state state :commands []})))))

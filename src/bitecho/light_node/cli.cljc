@@ -322,7 +322,7 @@
    "--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc" "--require-pqc-validator-qc"
    "--envelope-v2-read" "--envelope-v2-emit" "--envelope-v2-pin-enforce"
    "--envelope-v2-pin-persist" "--envelope-v2-unpin-epoch"
-   "--pre-auth-cookie-enforce" "--pre-auth-cookie-force"
+   "--pre-auth-cookie-enforce" "--pre-auth-cookie-force" "--cell-shadow-mode"
    "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"
    "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
@@ -874,200 +874,149 @@
   []
   command-specs)
 
+(defn- extract-cmd-fields
+  "Declarative CLI flag extractor: applies `[out-keys kind & flags]` specs to `init-map`."
+  [tokens init-map specs]
+  (reduce (fn [acc [out-ks kind & fls]]
+            (let [v (case kind
+                      :str (some #(extract-flag-value tokens % nil) fls)
+                      :long (some #(extract-long-flag tokens % nil) fls)
+                      :bool (when (some #(has-flag? tokens %) fls) true)
+                      :ebool (first (keep #(explicit-bool-flag tokens %) fls))
+                      :tebool (when (some #(true? (explicit-bool-flag tokens %)) fls) true))]
+              (if (some? v)
+                (if (vector? out-ks)
+                  (reduce #(assoc %1 %2 v) acc out-ks)
+                  (assoc acc out-ks v))
+                acc)))
+          init-map specs))
+
 (defn- build-statusz-cmd-map
   [clean-tokens]
-  (let [rurl (extract-flag-value clean-tokens "--relay-url" nil)
-        peer (extract-flag-value clean-tokens "--peer" nil)
-        tms (extract-long-flag clean-tokens "--timeout-ms" nil)
-        ro? (boolean (some #{"--relay-only"} clean-tokens))
-        m {"cmd" "statusz"}]
-    (cond-> m
-      rurl (assoc "relay_url" rurl)
-      peer (assoc "peer" peer)
-      tms (assoc "timeout_ms" tms)
-      ro? (assoc "relay_only" true))))
+  (extract-cmd-fields
+   clean-tokens {"cmd" "statusz"}
+   [["relay_url" :str "--relay-url"] ["peer" :str "--peer"]
+    ["timeout_ms" :long "--timeout-ms"] ["relay_only" :bool "--relay-only"]]))
 
 (defn- build-datalog-query-cmd-map
   [clean-tokens]
-  (let [q (or (extract-flag-value clean-tokens "--datalog" nil)
-              (extract-flag-value clean-tokens "--query" nil))
-        sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                (extract-flag-value clean-tokens "--subnet" nil))
-        sync-v (explicit-bool-flag clean-tokens "--sync")
-        local-only-v (explicit-bool-flag clean-tokens "--local-only")
-        rurl (extract-flag-value clean-tokens "--relay-url" nil)
-        relay-only-v (explicit-bool-flag clean-tokens "--relay-only")
-        spend-dac (or (extract-flag-value clean-tokens "--spend-dac" nil)
-                      (extract-flag-value clean-tokens "--dac-id" nil))
-        tms (extract-long-flag clean-tokens "--timeout-ms" nil)
-        m {"cmd" "datalog-query"}]
-    (-> (cond-> m
-          q (assoc "query" q "datalog" q)
-          sub (assoc "subnet_id" sub)
-          (some? sync-v) (assoc "sync" sync-v)
-          (some? local-only-v) (assoc "local_only" local-only-v)
-          rurl (assoc "relay_url" rurl)
-          (some? relay-only-v) (assoc "relay_only" relay-only-v)
-          spend-dac (assoc "spend_dac_id" spend-dac)
-          tms (assoc "timeout_ms" tms))
-        (assoc-relay-pool-flags clean-tokens))))
+  (-> (extract-cmd-fields
+       clean-tokens {"cmd" "datalog-query"}
+       [[["query" "datalog"] :str "--datalog" "--query"] ["subnet_id" :str "--subnet-id" "--subnet"]
+        ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"] ["relay_url" :str "--relay-url"]
+        ["relay_only" :ebool "--relay-only"] ["spend_dac_id" :str "--spend-dac" "--dac-id"]
+        ["timeout_ms" :long "--timeout-ms"]])
+      (assoc-relay-pool-flags clean-tokens)))
+
+(defn- subcommand-token
+  [tokens]
+  (when (and (seq tokens) (not (str/starts-with? (str (first tokens)) "--")))
+    (str (first tokens))))
+
+(defn- match-flag-rule
+  [tokens rule]
+  (if (vector? rule)
+    (every? #(match-flag-rule tokens %) rule)
+    (if (set? rule)
+      (boolean (some #(has-flag? tokens %) rule))
+      (has-flag? tokens rule))))
+
+(defn- pick-verb
+  [tokens rules default-verb]
+  (or (some (fn [[rule v]] (when (match-flag-rule tokens rule) v)) rules)
+      default-verb))
+
+(defn- parse-directory-nick-dom
+  [tokens include-subnet?]
+  (let [raw-nick (some #(extract-flag-value tokens % nil) ["--nickname" "--name"])
+        raw-dom (some #(extract-flag-value tokens % nil) (if include-subnet? ["--domain" "--subnet-id" "--subnet"] ["--domain"]))
+        trimmed (when (string? raw-nick) (str/replace (str/trim raw-nick) #"^/+|/+$" ""))
+        slash (when trimmed (.indexOf trimmed "/"))
+        pref? (and slash (pos? slash) (str/includes? (subs trimmed 0 slash) "."))]
+    [(if pref? (subs trimmed (inc slash)) trimmed)
+     (or raw-dom (when pref? (subs trimmed 0 slash)))]))
 
 (defn- build-lock-intent-cmd-map
   [clean-tokens]
-  (let [recv (or (extract-flag-value clean-tokens "--receiver" nil)
-                 (extract-flag-value clean-tokens "--recipient" nil)
-                 (extract-flag-value clean-tokens "--to" nil))
-        amt (extract-long-flag clean-tokens "--amount" nil)
-        dh (extract-flag-value clean-tokens "--deliverable-hash" nil)
-        ph (extract-flag-value clean-tokens "--puzzle-hash" nil)
-        psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
-        ep (or (extract-long-flag clean-tokens "--timeout-epoch" nil)
-               (extract-long-flag clean-tokens "--expires-epoch" nil))
-        eid (or (extract-flag-value clean-tokens "--intent-id" nil)
-                (extract-flag-value clean-tokens "--escrow-id" nil))
-        bid (extract-flag-value clean-tokens "--bounty-id" nil)
-        take-bps (extract-long-flag clean-tokens "--take-bps" nil)
-        m {"cmd" "lock-intent"}]
-    (cond-> m
-      recv (assoc "receiver" recv "recipient" recv)
-      amt (assoc "amount" amt)
-      dh (assoc "deliverable_hash" dh)
-      ph (assoc "puzzle_hash" ph)
-      psrc (assoc "puzzle_source" psrc)
-      ep (assoc "expires_epoch" ep "timeout_epoch" ep)
-      eid (assoc "escrow_id" eid "intent_id" eid)
-      bid (assoc "bounty_id" bid)
-      (some? take-bps) (assoc "take_bps" take-bps))))
+  (extract-cmd-fields
+   clean-tokens {"cmd" "lock-intent"}
+   [[["receiver" "recipient"] :str "--receiver" "--recipient" "--to"]
+    ["amount" :long "--amount"]
+    ["deliverable_hash" :str "--deliverable-hash"]
+    ["puzzle_hash" :str "--puzzle-hash"]
+    ["puzzle_source" :str "--puzzle-source"]
+    [["expires_epoch" "timeout_epoch"] :long "--timeout-epoch" "--expires-epoch"]
+    [["escrow_id" "intent_id"] :str "--intent-id" "--escrow-id"]
+    ["bounty_id" :str "--bounty-id"]
+    ["take_bps" :long "--take-bps"]]))
 
 (defn- build-release-intent-cmd-map
   [clean-tokens]
-  (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)
-                (extract-flag-value clean-tokens "--escrow-id" nil))
-        bid (extract-flag-value clean-tokens "--bounty-id" nil)
-        pre (extract-flag-value clean-tokens "--preimage" nil)
-        psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
-        sol (extract-flag-value clean-tokens "--solution" nil)
-        amt (extract-long-flag clean-tokens "--amount" nil)
-        m {"cmd" "release-intent"}]
-    (cond-> m
-      eid (assoc "escrow_id" eid "intent_id" eid)
-      bid (assoc "bounty_id" bid)
-      pre (assoc "preimage" pre)
-      psrc (assoc "puzzle_source" psrc)
-      sol (assoc "solution" sol)
-      (some? amt) (assoc "amount" amt))))
+  (extract-cmd-fields
+   clean-tokens {"cmd" "release-intent"}
+   [[["escrow_id" "intent_id"] :str "--intent-id" "--escrow-id"]
+    ["bounty_id" :str "--bounty-id"]
+    ["preimage" :str "--preimage"]
+    ["puzzle_source" :str "--puzzle-source"]
+    ["solution" :str "--solution"]
+    ["amount" :long "--amount"]]))
 
 (defn- build-bounty-create-cmd-map
-  ([clean-tokens]
-   (build-bounty-create-cmd-map clean-tokens "bounty-create"))
+  ([clean-tokens] (build-bounty-create-cmd-map clean-tokens "bounty-create"))
   ([clean-tokens cmd-name]
-   (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                 (extract-flag-value clean-tokens "--subnet" nil))
-         bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
-         target-cid (or (extract-flag-value clean-tokens "--bip-cid" nil)
-                        (extract-flag-value clean-tokens "--target-bip-cid" nil)
-                        (extract-flag-value clean-tokens "--bip-id" nil))
-         gross (or (extract-long-flag clean-tokens "--gross-amount" nil)
-                   (extract-long-flag clean-tokens "--amount" nil))
-         m-pub (extract-flag-value clean-tokens "--maintainer-pubkey" nil)
-         claimant (or (extract-flag-value clean-tokens "--claimant" nil)
-                      (extract-flag-value clean-tokens "--claimant-pubkey" nil)
-                      (extract-flag-value clean-tokens "--receiver" nil)
-                      (extract-flag-value clean-tokens "--recipient" nil))
-         req-keys (extract-flag-value clean-tokens "--required-keys" nil)
-         min-traces (extract-long-flag clean-tokens "--min-traces" nil)
-         expires-ep (or (extract-long-flag clean-tokens "--expires-epoch" nil)
-                        (extract-long-flag clean-tokens "--timeout-epoch" nil))
-         gen-flag (explicit-bool-flag clean-tokens "--generalized")
-         scope (extract-flag-value clean-tokens "--scope" nil)
-         cap-type (extract-flag-value clean-tokens "--capability-type" nil)
-         take-bps (extract-long-flag clean-tokens "--take-bps" nil)
-         builder-bps (extract-long-flag clean-tokens "--builder-bps" nil)
-         auditor-bps (extract-long-flag clean-tokens "--auditor-bps" nil)
-         b (extract-long-flag clean-tokens "--burn" nil)
-         m {"cmd" cmd-name}]
-     (cond-> m
-       sub (assoc "subnet_id" sub)
-       bounty-id (assoc "bounty_id" bounty-id)
-       target-cid (assoc "target_bip_cid" target-cid "bip_id" target-cid "bip-cid" target-cid "bip_cid" target-cid)
-       (some? gross) (assoc "gross_amount" gross "amount" gross)
-       m-pub (assoc "maintainer_pubkey" m-pub)
-       claimant (assoc "claimant" claimant)
-       req-keys (assoc "required_keys" req-keys)
-       (some? min-traces) (assoc "min_traces" min-traces)
-       (some? expires-ep) (assoc "expires_epoch" expires-ep)
-       (some? gen-flag) (assoc "generalized" gen-flag)
-       scope (assoc "scope" scope)
-       cap-type (assoc "capability_type" cap-type)
-       (some? take-bps) (assoc "take_bps" take-bps)
-       (some? builder-bps) (assoc "builder_bps" builder-bps)
-       (some? auditor-bps) (assoc "auditor_bps" auditor-bps)
-       (some? b) (assoc "burn" b)))))
+   (extract-cmd-fields
+    clean-tokens {"cmd" cmd-name}
+    [["subnet_id" :str "--subnet-id" "--subnet"]
+     ["bounty_id" :str "--bounty-id"]
+     [["target_bip_cid" "bip_id" "bip-cid" "bip_cid"] :str "--bip-cid" "--target-bip-cid" "--bip-id"]
+     [["gross_amount" "amount"] :long "--gross-amount" "--amount"]
+     ["maintainer_pubkey" :str "--maintainer-pubkey"]
+     ["claimant" :str "--claimant" "--claimant-pubkey" "--receiver" "--recipient"]
+     ["required_keys" :str "--required-keys"]
+     ["min_traces" :long "--min-traces"]
+     ["expires_epoch" :long "--expires-epoch" "--timeout-epoch"]
+     ["generalized" :ebool "--generalized"]
+     ["scope" :str "--scope"]
+     ["capability_type" :str "--capability-type"]
+     ["take_bps" :long "--take-bps"]
+     ["builder_bps" :long "--builder-bps"]
+     ["auditor_bps" :long "--auditor-bps"]
+     ["burn" :long "--burn"]])))
 
 (defn- build-bounty-list-cmd-map
   [clean-tokens cmd-name]
-  (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                (extract-flag-value clean-tokens "--subnet" nil))
-        st (extract-flag-value clean-tokens "--status" nil)
-        scope (extract-flag-value clean-tokens "--scope" nil)
-        cap-type (extract-flag-value clean-tokens "--capability-type" nil)
-        caller-sub (extract-flag-value clean-tokens "--caller-subnet" nil)
-        cross-sub (explicit-bool-flag clean-tokens "--cross-subnet")
-        m {"cmd" cmd-name}]
-    (cond-> m
-      sub (assoc "subnet_id" sub "subnet-id" sub)
-      st (assoc "status" st)
-      scope (assoc "scope" scope)
-      cap-type (assoc "capability_type" cap-type)
-      caller-sub (assoc "caller_subnet" caller-sub)
-      (some? cross-sub) (assoc "cross_subnet" cross-sub))))
+  (extract-cmd-fields
+   clean-tokens {"cmd" cmd-name}
+   [[["subnet_id" "subnet-id"] :str "--subnet-id" "--subnet"]
+    ["status" :str "--status"]
+    ["scope" :str "--scope"]
+    ["capability_type" :str "--capability-type"]
+    ["caller_subnet" :str "--caller-subnet"]
+    ["cross_subnet" :ebool "--cross-subnet"]]))
 
 (defn- build-bounty-settle-cmd-map
   [clean-tokens]
-  (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                (extract-flag-value clean-tokens "--subnet" nil))
-        bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
-        escrow-id (or (extract-flag-value clean-tokens "--escrow-id" nil)
-                      (extract-flag-value clean-tokens "--intent-id" nil))
-        claim-edn (extract-flag-value clean-tokens "--claim-edn" nil)
-        claim-file (extract-flag-value clean-tokens "--claim-file" nil)
-        builder (extract-flag-value clean-tokens "--builder" nil)
-        auditor (extract-flag-value clean-tokens "--auditor" nil)
-        patch-cid (extract-flag-value clean-tokens "--patch-cid" nil)
-        sha256 (extract-flag-value clean-tokens "--sha256" nil)
-        deliverable (extract-flag-value clean-tokens "--deliverable" nil)
-        deliverable-file (extract-flag-value clean-tokens "--deliverable-file" nil)
-        traces (extract-flag-value clean-tokens "--traces" nil)
-        traces-file (extract-flag-value clean-tokens "--traces-file" nil)
-        psrc (or (extract-flag-value clean-tokens "--puzzle-source" nil)
-                 (extract-flag-value clean-tokens "--predicate-source" nil))
-        gen-flag (explicit-bool-flag clean-tokens "--generalized")
-        claimant (or (extract-flag-value clean-tokens "--claimant" nil)
-                     (extract-flag-value clean-tokens "--claimant-pubkey" nil))
-        amount (extract-long-flag clean-tokens "--amount" nil)
-        take-bps (extract-long-flag clean-tokens "--take-bps" nil)
-        b (extract-long-flag clean-tokens "--burn" nil)
-        m {"cmd" "bounty-settle"}]
-    (cond-> m
-      sub (assoc "subnet_id" sub)
-      bounty-id (assoc "bounty_id" bounty-id)
-      escrow-id (assoc "escrow_id" escrow-id)
-      claim-edn (assoc "claim_edn" claim-edn)
-      claim-file (assoc "claim_file" claim-file)
-      builder (assoc "builder" builder)
-      auditor (assoc "auditor" auditor)
-      patch-cid (assoc "patch_cid" patch-cid)
-      sha256 (assoc "sha256" sha256)
-      deliverable (assoc "deliverable" deliverable)
-      deliverable-file (assoc "deliverable_file" deliverable-file)
-      traces (assoc "traces" traces)
-      traces-file (assoc "traces_file" traces-file)
-      psrc (assoc "puzzle_source" psrc)
-      claimant (assoc "claimant" claimant)
-      (some? amount) (assoc "amount" amount)
-      (some? take-bps) (assoc "take_bps" take-bps)
-      (some? gen-flag) (assoc "generalized" gen-flag)
-      (some? b) (assoc "burn" b))))
+  (extract-cmd-fields
+   clean-tokens {"cmd" "bounty-settle"}
+   [["subnet_id" :str "--subnet-id" "--subnet"]
+    ["bounty_id" :str "--bounty-id"]
+    ["escrow_id" :str "--escrow-id" "--intent-id"]
+    ["claim_edn" :str "--claim-edn"]
+    ["claim_file" :str "--claim-file"]
+    ["builder" :str "--builder"]
+    ["auditor" :str "--auditor"]
+    ["patch_cid" :str "--patch-cid"]
+    ["sha256" :str "--sha256"]
+    ["deliverable" :str "--deliverable"]
+    ["deliverable_file" :str "--deliverable-file"]
+    ["traces" :str "--traces"]
+    ["traces_file" :str "--traces-file"]
+    ["puzzle_source" :str "--puzzle-source" "--predicate-source"]
+    ["claimant" :str "--claimant" "--claimant-pubkey"]
+    ["amount" :long "--amount"]
+    ["take_bps" :long "--take-bps"]
+    ["generalized" :ebool "--generalized"]
+    ["burn" :long "--burn"]]))
 
 (def ^:private domain-command-specs
   "Spec-driven CLI argument map for domain subverbs not in legacy `supported-cli-verbs`."
@@ -1094,38 +1043,16 @@
       "discover" {"cmd" "discover"}
       "help"     {"cmd" "help"}
       "inbox"
-      (cond
-        (has-flag? clean-tokens "--hex")
-        (assoc (build-cmd-map-inner "import" clean-tokens) "canonical_cmd" "inbox")
-
-        (or (has-flag? clean-tokens "--payload")
-            (has-flag? clean-tokens "--json")
-            (has-flag? clean-tokens "--file"))
-        (assoc (build-cmd-map-inner "import-poll" clean-tokens) "canonical_cmd" "inbox")
-
-        (and (or (has-flag? clean-tokens "--up-to-seq")
-                 (has-flag? clean-tokens "--ack-seq")
-                 (has-flag? clean-tokens "--up-to-broadcast-seq"))
-             (has-flag? clean-tokens "--offline"))
-        (assoc (build-cmd-map-inner "export-ack" clean-tokens) "canonical_cmd" "inbox")
-
-        (or (has-flag? clean-tokens "--up-to-seq")
-            (has-flag? clean-tokens "--ack-seq")
-            (has-flag? clean-tokens "--up-to-broadcast-seq"))
-        (assoc (build-cmd-map-inner "ack" clean-tokens) "canonical_cmd" "inbox")
-
-        (or (has-flag? clean-tokens "--since-seq")
-            (has-flag? clean-tokens "--since-relay-seq")
-            (has-flag? clean-tokens "--since-broadcast-seq"))
-        (assoc (build-cmd-map-inner "export-poll" clean-tokens) "canonical_cmd" "inbox")
-
-        :else
-        (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                      (extract-flag-value clean-tokens "--subnet" nil))
-              peek? (has-flag? clean-tokens "--peek")]
-          (cond-> {"cmd" "inbox"}
-            sub (assoc "subnet_id" sub)
-            peek? (assoc "peek" true))))
+      (if-let [dv (pick-verb clean-tokens
+                             [["--hex" "import"]
+                              [#{"--payload" "--json" "--file"} "import-poll"]
+                              [[#{"--up-to-seq" "--ack-seq" "--up-to-broadcast-seq"} "--offline"] "export-ack"]
+                              [#{"--up-to-seq" "--ack-seq" "--up-to-broadcast-seq"} "ack"]
+                              [#{"--since-seq" "--since-relay-seq" "--since-broadcast-seq"} "export-poll"]]
+                             nil)]
+        (assoc (build-cmd-map-inner dv clean-tokens) "canonical_cmd" "inbox")
+        (extract-cmd-fields clean-tokens {"cmd" "inbox"}
+                            [["subnet_id" :str "--subnet-id" "--subnet"] ["peek" :bool "--peek"]]))
 
       "subscribe-subnets"
       (let [subnets-raw (or (extract-flag-value clean-tokens "--subnets" nil)
@@ -1140,30 +1067,17 @@
 
       "offer"
       (let [to-val (extract-flag-value clean-tokens "--to" nil)
-            callee (or (extract-flag-value clean-tokens "--callee" nil)
-                       (extract-flag-value clean-tokens "--peer" nil)
-                       to-val)
-            price (extract-long-flag clean-tokens "--price" 0)
-            burn (extract-long-flag clean-tokens "--burn" 500)
-            min-bal (extract-long-flag clean-tokens "--min-balance" nil)
-            hn (extract-flag-value clean-tokens "--home-node" nil)
-            wait-open-ms (extract-long-flag clean-tokens "--wait-open-ms" nil)
-            m {"cmd" "offer" "callee" callee "price" price "burn" burn}]
-        (cond-> m
-          to-val (assoc "to" to-val)
-          hn (assoc "home_node" hn)
-          (some? wait-open-ms) (assoc "wait_open_ms" wait-open-ms)
-          min-bal (assoc "min_balance" min-bal)))
+            callee (or (some #(extract-flag-value clean-tokens % nil) ["--callee" "--peer"]) to-val)]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "offer" "callee" callee
+                               "price" (extract-long-flag clean-tokens "--price" 0)
+                               "burn" (extract-long-flag clean-tokens "--burn" 500)}
+                 [["home_node" :str "--home-node"] ["wait_open_ms" :long "--wait-open-ms"]
+                  ["min_balance" :long "--min-balance"]])
+          to-val (assoc "to" to-val)))
 
-      "accept"
-      {"cmd" "accept"
-       "session_id" (or (extract-flag-value clean-tokens "--session-id" nil)
-                        (extract-flag-value clean-tokens "--session" nil))}
-
-      "close"
-      {"cmd" "close"
-       "session_id" (or (extract-flag-value clean-tokens "--session-id" nil)
-                        (extract-flag-value clean-tokens "--session" nil))}
+      ("accept" "close")
+      {"cmd" verb "session_id" (some #(extract-flag-value clean-tokens % nil) ["--session-id" "--session"])}
 
       "send"
       (cond
@@ -1173,70 +1087,40 @@
         (has-flag? clean-tokens "--offline")
         (assoc (build-cmd-map-inner "export-send" clean-tokens) "canonical_cmd" "send")
 
-        (and (or (has-flag? clean-tokens "--subnet-id")
-                 (has-flag? clean-tokens "--subnet"))
-             (not (has-flag? clean-tokens "--to"))
-             (not (has-flag? clean-tokens "--peer"))
-             (not (has-flag? clean-tokens "--session-id"))
-             (not (has-flag? clean-tokens "--session")))
+        (and (some #(has-flag? clean-tokens %) ["--subnet-id" "--subnet"])
+             (not-any? #(has-flag? clean-tokens %) ["--to" "--peer" "--session-id" "--session"]))
         (assoc (build-cmd-map-inner "broadcast" clean-tokens) "canonical_cmd" "send")
 
         :else
-        (let [to (or (extract-flag-value clean-tokens "--to" nil)
-                     (extract-flag-value clean-tokens "--peer" nil))
-              sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                      (extract-flag-value clean-tokens "--session" nil)
-                      to)
+        (let [to (some #(extract-flag-value clean-tokens % nil) ["--to" "--peer"])
+              sid (or (some #(extract-flag-value clean-tokens % nil) ["--session-id" "--session"]) to)
               t (extract-flag-value clean-tokens "--text" nil)
-              msg (extract-flag-value clean-tokens "--message" nil)
-              hex (extract-flag-value clean-tokens "--payload-hex" nil)
-              burn (extract-long-flag clean-tokens "--burn" 500)
-              min-bal (extract-long-flag clean-tokens "--min-balance" nil)
-              m {"cmd" "send" "session_id" sid "burn" burn}]
-          (cond-> m
+              msg (extract-flag-value clean-tokens "--message" nil)]
+          (cond-> (extract-cmd-fields
+                   clean-tokens {"cmd" "send" "session_id" sid "burn" (extract-long-flag clean-tokens "--burn" 500)}
+                   [["payload_hex" :str "--payload-hex"] ["min_balance" :long "--min-balance"]])
             to (assoc "to" to)
             t (assoc "text" t)
-            msg (assoc "message" msg "text" (or t msg))
-            hex (assoc "payload_hex" hex)
-            min-bal (assoc "min_balance" min-bal))))
+            msg (assoc "message" msg "text" (or t msg)))))
 
       "transfer"
-      (let [recv (or (extract-flag-value clean-tokens "--receiver" nil)
-                     (extract-flag-value clean-tokens "--recipient" nil)
-                     (extract-flag-value clean-tokens "--to" nil))
-            amt (extract-long-flag clean-tokens "--amount" 0)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            burn (extract-long-flag clean-tokens "--burn" 500)
-            min-bal (extract-long-flag clean-tokens "--min-balance" nil)
-            m {"cmd" "transfer" "receiver" recv "recipient" recv "to" recv "amount" amt "burn" burn}]
-        (cond-> m
-          seq-num (assoc "seq" seq-num)
-          min-bal (assoc "min_balance" min-bal)))
+      (let [recv (some #(extract-flag-value clean-tokens % nil) ["--receiver" "--recipient" "--to"])]
+        (extract-cmd-fields
+         clean-tokens {"cmd" "transfer" "receiver" recv "recipient" recv "to" recv
+                       "amount" (extract-long-flag clean-tokens "--amount" 0)
+                       "burn" (extract-long-flag clean-tokens "--burn" 500)}
+         [["seq" :long "--seq"] ["min_balance" :long "--min-balance"]]))
 
-      "account"
-      (let [sync-v (explicit-bool-flag clean-tokens "--sync")
-            b (extract-long-flag clean-tokens "--balance" nil)
-            s (extract-long-flag clean-tokens "--seq" nil)
-            m {"cmd" "account"}]
-        (cond-> m
-          (some? sync-v) (assoc "sync" sync-v)
-          b (assoc "balance" b)
-          s (assoc "seq" s)))
-
-      "sync-account"
-      (let [b (extract-long-flag clean-tokens "--balance" nil)
-            s (extract-long-flag clean-tokens "--seq" nil)
-            m {"cmd" "sync-account"}]
-        (cond-> m
-          b (assoc "balance" b)
-          s (assoc "seq" s)))
+      ("account" "sync-account")
+      (extract-cmd-fields
+       clean-tokens {"cmd" verb}
+       (cond-> [["balance" :long "--balance"] ["seq" :long "--seq"]]
+         (= verb "account") (conj ["sync" :ebool "--sync"])))
 
       "settle-intent"
-      (let [recv (or (extract-flag-value clean-tokens "--receiver" nil)
-                     (extract-flag-value clean-tokens "--recipient" nil)
-                     (extract-flag-value clean-tokens "--to" nil))
-            amt (extract-long-flag clean-tokens "--amount" 0)]
-        {"cmd" "settle-intent" "receiver" recv "recipient" recv "to" recv "amount" amt})
+      (let [recv (some #(extract-flag-value clean-tokens % nil) ["--receiver" "--recipient" "--to"])]
+        {"cmd" "settle-intent" "receiver" recv "recipient" recv "to" recv
+         "amount" (extract-long-flag clean-tokens "--amount" 0)})
 
       "lock-intent"
       (build-lock-intent-cmd-map clean-tokens)
@@ -1257,798 +1141,322 @@
       "datalog-query"
       (build-datalog-query-cmd-map clean-tokens)
 
-      "rpc"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            peer (or (extract-flag-value clean-tokens "--peer" nil)
-                     (extract-flag-value clean-tokens "--to" nil))
-            op (extract-flag-value clean-tokens "--op" nil)
-            expr (extract-flag-value clean-tokens "--expr" nil)
-            payload (extract-flag-value clean-tokens "--payload" nil)
-            req-id (extract-flag-value clean-tokens "--req-id" nil)]
-        (cond-> {"cmd" "rpc"}
-          sid (assoc "session_id" sid)
-          peer (assoc "peer" peer)
-          op (assoc "op" op)
-          expr (assoc "expr" expr)
-          payload (assoc "payload" payload)
-          req-id (assoc "req_id" req-id)))
-
-      "repl"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            peer (or (extract-flag-value clean-tokens "--peer" nil)
-                     (extract-flag-value clean-tokens "--to" nil))
-            expr (extract-flag-value clean-tokens "--expr" nil)
-            req-id (extract-flag-value clean-tokens "--req-id" nil)]
-        (cond-> {"cmd" "repl"}
-          sid (assoc "session_id" sid)
-          peer (assoc "peer" peer)
-          expr (assoc "expr" expr)
-          req-id (assoc "req_id" req-id)))
+      ("rpc" "repl")
+      (extract-cmd-fields
+       clean-tokens {"cmd" verb}
+       (cond-> [["session_id" :str "--session-id" "--session"] ["peer" :str "--peer" "--to"]
+                ["expr" :str "--expr"] ["req_id" :str "--req-id"]]
+         (= verb "rpc") (into [["op" :str "--op"] ["payload" :str "--payload"]])))
 
       "rpc-policy"
-      (let [peer (extract-flag-value clean-tokens "--peer" nil)
-            allow (extract-flag-value clean-tokens "--allow" nil)
-            tier (extract-flag-value clean-tokens "--tier" nil)
-            ttl-ms (extract-flag-value clean-tokens "--ttl-ms" nil)
-            revoke? (some #(= "--revoke" %) clean-tokens)]
-        (cond-> {"cmd" "rpc-policy"}
-          peer (assoc "peer" peer)
-          allow (assoc "allow" allow)
-          tier (assoc "tier" tier)
-          ttl-ms (assoc "ttl_ms" ttl-ms)
-          revoke? (assoc "revoke" true)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "rpc-policy"}
+       [["peer" :str "--peer"] ["allow" :str "--allow"] ["tier" :str "--tier"]
+        ["ttl_ms" :str "--ttl-ms"] ["revoke" :bool "--revoke"]])
 
       "rpc-respond"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            req-id (extract-flag-value clean-tokens "--req-id" nil)
-            op (extract-flag-value clean-tokens "--op" nil)
-            payload (extract-flag-value clean-tokens "--payload" nil)]
-        (cond-> {"cmd" "rpc-respond" "ok" true}
-          sid (assoc "session_id" sid)
-          req-id (assoc "req_id" req-id)
-          op (assoc "op" op)
-          payload (assoc "result" payload)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "rpc-respond" "ok" true}
+       [["session_id" :str "--session-id" "--session"] ["req_id" :str "--req-id"]
+        ["op" :str "--op"] ["result" :str "--payload"]])
 
       "rpc-responses"
-      (let [req-id (extract-flag-value clean-tokens "--req-id" nil)]
-        (cond-> {"cmd" "rpc-responses"}
-          req-id (assoc "req_id" req-id)))
+      (extract-cmd-fields clean-tokens {"cmd" "rpc-responses"} [["req_id" :str "--req-id"]])
 
       "refund-intent"
-      (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)
-                    (extract-flag-value clean-tokens "--escrow-id" nil))
-            m {"cmd" "refund-intent"}]
-        (cond-> m
-          eid (assoc "escrow_id" eid "intent_id" eid)))
+      (extract-cmd-fields clean-tokens {"cmd" "refund-intent"} [[["escrow_id" "intent_id"] :str "--intent-id" "--escrow-id"]])
 
       "escrows"
-      (let [sync-v (explicit-bool-flag clean-tokens "--sync")]
-        (cond-> {"cmd" "escrows"}
-          (some? sync-v) (assoc "sync" sync-v)))
+      (extract-cmd-fields clean-tokens {"cmd" "escrows"} [["sync" :ebool "--sync"]])
 
       "submit-vouchers" {"cmd" "submit-vouchers"}
       "query-chain-state" {"cmd" "query-chain-state"}
 
       "register-home-set"
-      (let [nodes (extract-flag-value clean-tokens "--nodes" nil)
-            p (extract-long-flag clean-tokens "--price" 0)
-            p-max (extract-long-flag clean-tokens "--price-max" nil)
-            b (extract-long-flag clean-tokens "--burn" 500)
-            m {"cmd" "register-home-set"
-               "price" p
-               "home_nodes" (if nodes (mapv str/trim (str/split nodes #",")) [])
-               "burn" b}]
-        (cond-> m
-          p-max (assoc "price_max" p-max)))
+      (let [nodes (extract-flag-value clean-tokens "--nodes" nil)]
+        (extract-cmd-fields
+         clean-tokens {"cmd" "register-home-set" "price" (extract-long-flag clean-tokens "--price" 0)
+                       "home_nodes" (if nodes (mapv str/trim (str/split nodes #",")) [])
+                       "burn" (extract-long-flag clean-tokens "--burn" 500)}
+         [["price_max" :long "--price-max"]]))
 
       "broadcast"
-      (let [t (or (extract-flag-value clean-tokens "--text" nil)
-                  (extract-flag-value clean-tokens "--message" nil))
-            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            b (extract-long-flag clean-tokens "--burn" nil)
-            min-bal (extract-long-flag clean-tokens "--min-balance" nil)
-            m {"cmd" "broadcast"}]
-        (cond-> m
-          t (assoc "text" t)
-          sub (assoc "subnet_id" sub)
-          (some? b) (assoc "burn" b)
-          min-bal (assoc "min_balance" min-bal)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "broadcast"}
+       [["text" :str "--text" "--message"] ["subnet_id" :str "--subnet-id" "--subnet"]
+        ["burn" :long "--burn"] ["min_balance" :long "--min-balance"]])
 
       "rendezvous-policy"
-      (let [min-burn (extract-long-flag clean-tokens "--min-burn" nil)
-            price (extract-long-flag clean-tokens "--price" nil)
-            allowlist (extract-flag-value clean-tokens "--allowlist" nil)
-            hn (extract-flag-value clean-tokens "--home-node" nil)
+      (let [allowlist (extract-flag-value clean-tokens "--allowlist" nil)
             auto-acc (extract-flag-value clean-tokens "--auto-accept" nil)
-            auto-acc-bool (if (has-flag? clean-tokens "--auto-accept")
-                            (if (and auto-acc (re-matches #"(?i)false" auto-acc)) false true)
-                            nil)
-            m {"cmd" "rendezvous-policy"}]
-        (cond-> m
-          min-burn (assoc "min_burn" min-burn)
-          price (assoc "price" price)
+            auto-acc-bool (when (has-flag? clean-tokens "--auto-accept")
+                            (not (and auto-acc (re-matches #"(?i)false" auto-acc))))]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "rendezvous-policy"}
+                 [["min_burn" :long "--min-burn"] ["price" :long "--price"] ["home_node" :str "--home-node"]])
           allowlist (assoc "allowlist" (if (str/includes? allowlist ",")
                                          (mapv str/trim (str/split allowlist #","))
                                          [(str/trim allowlist)]))
-          hn (assoc "home_node" hn)
           (some? auto-acc-bool) (assoc "auto_accept" auto-acc-bool)))
 
       "rendezvous-offer"
-      (let [callee (or (extract-flag-value clean-tokens "--callee" nil)
-                       (extract-flag-value clean-tokens "--to" nil))
-            burn (extract-long-flag clean-tokens "--burn" nil)
-            min-bal (extract-long-flag clean-tokens "--min-balance" nil)
-            topic (extract-flag-value clean-tokens "--topic" nil)
-            hn (extract-flag-value clean-tokens "--home-node" nil)
-            text (extract-flag-value clean-tokens "--text" nil)
-            m {"cmd" "rendezvous-offer" "callee" callee}]
-        (cond-> m
-          burn (assoc "burn" burn)
-          topic (assoc "topic" topic)
-          hn (assoc "home_node" hn)
-          text (assoc "text" text)
-          min-bal (assoc "min_balance" min-bal)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "rendezvous-offer" "callee" (some #(extract-flag-value clean-tokens % nil) ["--callee" "--to"])}
+       [["burn" :long "--burn"] ["topic" :str "--topic"] ["home_node" :str "--home-node"]
+        ["text" :str "--text"] ["min_balance" :long "--min-balance"]])
 
       "rendezvous-accept"
-      (let [oh (extract-flag-value clean-tokens "--offer-hash" nil)
-            from (extract-flag-value clean-tokens "--from" nil)
-            m {"cmd" "rendezvous-accept"}]
-        (cond-> m
-          oh (assoc "offer_hash" oh)
-          from (assoc "from" from)))
+      (extract-cmd-fields clean-tokens {"cmd" "rendezvous-accept"} [["offer_hash" :str "--offer-hash"] ["from" :str "--from"]])
 
-      "p2p-offer"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            to (or (extract-flag-value clean-tokens "--to" nil)
-                   (extract-flag-value clean-tokens "--peer" nil)
-                   (extract-flag-value clean-tokens "--callee" nil))
-            cands (or (extract-flag-value clean-tokens "--candidates" nil)
-                      (extract-flag-value clean-tokens "--endpoint" nil))
-            tr (extract-flag-value clean-tokens "--transport" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "p2p-offer"}]
-        (cond-> m
-          sid (assoc "session_id" sid)
-          to (assoc "to" to "peer" to)
-          cands (assoc "candidates" (vec (remove str/blank? (map str/trim (str/split cands #",")))))
-          tr (assoc "transport" tr)
-          (some? b) (assoc "burn" b)))
-
-      "p2p-answer"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            to (or (extract-flag-value clean-tokens "--to" nil)
-                   (extract-flag-value clean-tokens "--peer" nil)
-                   (extract-flag-value clean-tokens "--callee" nil))
-            cands (or (extract-flag-value clean-tokens "--candidates" nil)
-                      (extract-flag-value clean-tokens "--endpoint" nil))
-            tr (extract-flag-value clean-tokens "--transport" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "p2p-answer"}]
-        (cond-> m
-          sid (assoc "session_id" sid)
-          to (assoc "to" to "peer" to)
-          cands (assoc "candidates" (vec (remove str/blank? (map str/trim (str/split cands #",")))))
-          tr (assoc "transport" tr)
-          (some? b) (assoc "burn" b)))
+      ("p2p-offer" "p2p-answer")
+      (let [cands (some #(extract-flag-value clean-tokens % nil) ["--candidates" "--endpoint"])]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" verb}
+                 [["session_id" :str "--session-id" "--session"] [["to" "peer"] :str "--to" "--peer" "--callee"]
+                  ["transport" :str "--transport"] ["burn" :long "--burn"]])
+          cands (assoc "candidates" (vec (remove str/blank? (map str/trim (str/split cands #",")))))))
 
       "p2p-channel-state"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
+      (let [sid (some #(extract-flag-value clean-tokens % nil) ["--session-id" "--session"])
             conn-raw (extract-flag-value clean-tokens "--connected" nil)
             conn? (if (some? conn-raw)
                     (not= (str/lower-case (str/trim (str conn-raw))) "false")
-                    (has-flag? clean-tokens "--connected"))
-            tr (extract-flag-value clean-tokens "--transport" nil)
-            err (extract-flag-value clean-tokens "--error" nil)
-            m {"cmd" "p2p-channel-state" "session_id" sid "connected" conn?}]
-        (cond-> m
-          tr (assoc "transport" tr)
-          err (assoc "error" err)))
+                    (has-flag? clean-tokens "--connected"))]
+        (extract-cmd-fields clean-tokens {"cmd" "p2p-channel-state" "session_id" sid "connected" conn?}
+                            [["transport" :str "--transport"] ["error" :str "--error"]]))
 
-      "petname-set"
-      (let [pn (or (extract-flag-value clean-tokens "--petname" nil)
-                   (extract-flag-value clean-tokens "--name" nil)
-                   (extract-flag-value clean-tokens "--nickname" nil))
-            pk (extract-flag-value clean-tokens "--pubkey" nil)
-            ow? (has-flag? clean-tokens "--overwrite")]
-        {"cmd" "petname-set" "petname" pn "pubkey" pk "overwrite" ow?})
+      ("petname-set" "petname-remove" "petname-resolve")
+      (let [pn (some #(extract-flag-value clean-tokens % nil) ["--petname" "--name" "--nickname"])
+            pk (extract-flag-value clean-tokens "--pubkey" nil)]
+        (cond-> {"cmd" verb "petname" pn "pubkey" pk}
+          (= verb "petname-set") (assoc "overwrite" (has-flag? clean-tokens "--overwrite"))))
 
       "petname-list"
       {"cmd" "petname-list"}
 
-      "petname-remove"
-      (let [pn (or (extract-flag-value clean-tokens "--petname" nil)
-                   (extract-flag-value clean-tokens "--name" nil)
-                   (extract-flag-value clean-tokens "--nickname" nil))
-            pk (extract-flag-value clean-tokens "--pubkey" nil)]
-        {"cmd" "petname-remove" "petname" pn "pubkey" pk})
-
-      "petname-resolve"
-      (let [pn (or (extract-flag-value clean-tokens "--petname" nil)
-                   (extract-flag-value clean-tokens "--name" nil)
-                   (extract-flag-value clean-tokens "--nickname" nil))
-            pk (extract-flag-value clean-tokens "--pubkey" nil)]
-        {"cmd" "petname-resolve" "petname" pn "pubkey" pk})
-
       "dac-attach"
-      (let [dac (extract-flag-value clean-tokens "--dac" nil)
-            dac-file (extract-flag-value clean-tokens "--dac-file" nil)
-            m {"cmd" "dac-attach"}]
-        (cond-> m
-          dac (assoc "dac" dac)
-          dac-file (assoc "dac_file" dac-file)))
+      (extract-cmd-fields clean-tokens {"cmd" "dac-attach"} [["dac" :str "--dac"] ["dac_file" :str "--dac-file"]])
 
       "dac-revoke"
-      (let [rev (extract-flag-value clean-tokens "--revocation" nil)
-            rev-file (extract-flag-value clean-tokens "--revocation-file" nil)
-            dac-id (extract-flag-value clean-tokens "--dac-id" nil)
-            agent-pk (extract-flag-value clean-tokens "--agent-pubkey" nil)
-            rev-ep (extract-long-flag clean-tokens "--revoked-epoch" nil)
-            sig (extract-flag-value clean-tokens "--signature" nil)
-            anchor-pk (extract-flag-value clean-tokens "--anchor-pubkey" nil)
-            m {"cmd" "dac-revoke"}]
-        (cond-> m
-          rev (assoc "revocation" rev)
-          rev-file (assoc "revocation_file" rev-file)
-          dac-id (assoc "dac_id" dac-id)
-          agent-pk (assoc "agent_pubkey" agent-pk)
-          (some? rev-ep) (assoc "revoked_epoch" rev-ep)
-          sig (assoc "signature" sig)
-          anchor-pk (assoc "anchor_pubkey" anchor-pk)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "dac-revoke"}
+       [["revocation" :str "--revocation"] ["revocation_file" :str "--revocation-file"]
+        ["dac_id" :str "--dac-id"] ["agent_pubkey" :str "--agent-pubkey"]
+        ["revoked_epoch" :long "--revoked-epoch"] ["signature" :str "--signature"]
+        ["anchor_pubkey" :str "--anchor-pubkey"]])
 
-      "directory-verify"
-      (let [raw-nick (or (extract-flag-value clean-tokens "--nickname" nil)
-                         (extract-flag-value clean-tokens "--name" nil))
-            raw-dom (extract-flag-value clean-tokens "--domain" nil)
-            trimmed (when (string? raw-nick) (str/replace (str/trim raw-nick) #"^/+|/+$" ""))
-            first-slash (when trimmed (.indexOf trimmed "/"))
-            has-domain-prefix? (and first-slash (pos? first-slash) (str/includes? (subs trimmed 0 first-slash) "."))
-            nick (if has-domain-prefix? (subs trimmed (inc first-slash)) trimmed)
-            dom (or raw-dom (when has-domain-prefix? (subs trimmed 0 first-slash)))
-            pk (extract-flag-value clean-tokens "--directory-pubkey" nil)
-            m {"cmd" "directory-verify"}]
-        (cond-> m
+      ("directory-verify" "directory-register" "directory-lookup")
+      (let [reg? (= verb "directory-register")
+            ver? (= verb "directory-verify")
+            [nick dom] (parse-directory-nick-dom clean-tokens (not ver?))]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" verb}
+                 (if reg?
+                   [["mailbox" :str "--mailbox"] ["prev_pubkey" :str "--prev-pubkey"] ["prev_privkey" :str "--prev-privkey"]]
+                   [["directory_pubkey" :str "--directory-pubkey"]]))
           nick (assoc "nickname" nick)
           dom (assoc "domain" dom)
-          pk (assoc "directory_pubkey" pk)))
-
-      "directory-register"
-      (let [raw-nick (or (extract-flag-value clean-tokens "--nickname" nil)
-                         (extract-flag-value clean-tokens "--name" nil))
-            raw-dom (or (extract-flag-value clean-tokens "--domain" nil)
-                        (extract-flag-value clean-tokens "--subnet-id" nil)
-                        (extract-flag-value clean-tokens "--subnet" nil))
-            trimmed (when (string? raw-nick) (str/replace (str/trim raw-nick) #"^/+|/+$" ""))
-            first-slash (when trimmed (.indexOf trimmed "/"))
-            has-domain-prefix? (and first-slash (pos? first-slash) (str/includes? (subs trimmed 0 first-slash) "."))
-            nick (if has-domain-prefix? (subs trimmed (inc first-slash)) trimmed)
-            dom (or raw-dom (when has-domain-prefix? (subs trimmed 0 first-slash)))
-            mb (extract-flag-value clean-tokens "--mailbox" nil)
-            prev-pk (extract-flag-value clean-tokens "--prev-pubkey" nil)
-            prev-sk (extract-flag-value clean-tokens "--prev-privkey" nil)
-            m {"cmd" "directory-register"}]
-        (cond-> m
-          nick (assoc "nickname" nick)
-          dom (assoc "domain" dom "subnet_id" dom)
-          mb (assoc "mailbox" mb)
-          prev-pk (assoc "prev_pubkey" prev-pk)
-          prev-sk (assoc "prev_privkey" prev-sk)))
-
-      "directory-lookup"
-      (let [raw-nick (or (extract-flag-value clean-tokens "--nickname" nil)
-                         (extract-flag-value clean-tokens "--name" nil))
-            raw-dom (or (extract-flag-value clean-tokens "--domain" nil)
-                        (extract-flag-value clean-tokens "--subnet-id" nil)
-                        (extract-flag-value clean-tokens "--subnet" nil))
-            trimmed (when (string? raw-nick) (str/replace (str/trim raw-nick) #"^/+|/+$" ""))
-            first-slash (when trimmed (.indexOf trimmed "/"))
-            has-domain-prefix? (and first-slash (pos? first-slash) (str/includes? (subs trimmed 0 first-slash) "."))
-            nick (if has-domain-prefix? (subs trimmed (inc first-slash)) trimmed)
-            dom (or raw-dom (when has-domain-prefix? (subs trimmed 0 first-slash)))
-            dir-pk (extract-flag-value clean-tokens "--directory-pubkey" nil)
-            m {"cmd" "directory-lookup"}]
-        (cond-> m
-          nick (assoc "nickname" nick)
-          dom (assoc "domain" dom "subnet_id" dom)
-          dir-pk (assoc "directory_pubkey" dir-pk)))
+          (and dom (not ver?)) (assoc "subnet_id" dom)))
 
       "anchor-subnet"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    (extract-flag-value clean-tokens "--child-subnet" nil))
-            psub (or (extract-flag-value clean-tokens "--parent-subnet" nil)
-                     (extract-flag-value clean-tokens "--parent" nil))
-            ce (extract-long-flag clean-tokens "--child-epoch" nil)
-            m {"cmd" "anchor-subnet"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          psub (assoc "parent_subnet" psub)
-          ce (assoc "child_epoch" ce)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "anchor-subnet"}
+       [["subnet_id" :str "--subnet-id" "--subnet" "--child-subnet"]
+        ["parent_subnet" :str "--parent-subnet" "--parent"] ["child_epoch" :long "--child-epoch"]])
 
       "epoch-tick"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            ep (extract-long-flag clean-tokens "--epoch" nil)
-            m {"cmd" "epoch-tick"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          ep (assoc "epoch" ep)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "epoch-tick"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["epoch" :long "--epoch"]])
 
       "verify-subnet-anchor"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    (extract-flag-value clean-tokens "--child-subnet" nil))
-            psub (or (extract-flag-value clean-tokens "--parent-subnet" nil)
-                     (extract-flag-value clean-tokens "--parent" nil))
-            ptr-file (extract-flag-value clean-tokens "--pointer-file" nil)
-            blob-file (extract-flag-value clean-tokens "--blob-file" nil)
-            anch-file (extract-flag-value clean-tokens "--anchor-file" nil)
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            m {"cmd" "verify-subnet-anchor"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          psub (assoc "parent_subnet" psub)
-          ptr-file (assoc "pointer_file" ptr-file)
-          blob-file (assoc "blob_file" blob-file)
-          anch-file (assoc "anchor_file" anch-file)
-          (some? sync-v) (assoc "sync" sync-v)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "verify-subnet-anchor"}
+       [["subnet_id" :str "--subnet-id" "--subnet" "--child-subnet"]
+        ["parent_subnet" :str "--parent-subnet" "--parent"]
+        ["pointer_file" :str "--pointer-file"] ["blob_file" :str "--blob-file"]
+        ["anchor_file" :str "--anchor-file"] ["sync" :ebool "--sync"]])
 
       "wait"
-      (let [t (or (extract-long-flag clean-tokens "--timeout-ms" nil)
-                  (extract-long-flag clean-tokens "--timeout" nil))
-            ms (extract-long-flag clean-tokens "--min-seq" nil)
-            bcast-seq (extract-long-flag clean-tokens "--min-broadcast-seq" nil)
-            cursor (extract-long-flag clean-tokens "--cursor" nil)
-            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            after-ts (extract-long-flag clean-tokens "--after-ts" nil)
-            until-ev (let [v (extract-flag-value clean-tokens "--until-event" nil)]
-                       (when (and (string? v)
-                                  (not (str/blank? v))
-                                  (not (str/starts-with? v "--")))
-                         v))
-            block? (or (has-flag? clean-tokens "--block")
-                       (has-flag? clean-tokens "--until-event"))
-            peek? (has-flag? clean-tokens "--peek")
-            non-destructive? (has-flag? clean-tokens "--non-destructive")
-            m {"cmd" "wait" "timeout_ms" (or t 30000)}]
-        (cond-> m
-          ms (assoc "min_seq" ms)
-          bcast-seq (assoc "min_broadcast_seq" bcast-seq)
-          cursor (assoc "cursor" cursor)
-          sub (assoc "subnet_id" sub)
-          sid (assoc "session_id" sid)
-          after-ts (assoc "after_ts" after-ts)
-          until-ev (assoc "until_event" until-ev)
-          block? (assoc "block" true)
-          peek? (assoc "peek" true)
-          non-destructive? (assoc "non_destructive" true)))
+      (let [until-ev (let [v (extract-flag-value clean-tokens "--until-event" nil)]
+                       (when (and (string? v) (not (str/blank? v)) (not (str/starts-with? v "--"))) v))]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "wait" "timeout_ms" 30000}
+                 [["timeout_ms" :long "--timeout-ms" "--timeout"] ["min_seq" :long "--min-seq"]
+                  ["min_broadcast_seq" :long "--min-broadcast-seq"] ["cursor" :long "--cursor"]
+                  ["subnet_id" :str "--subnet-id" "--subnet"] ["session_id" :str "--session-id" "--session"]
+                  ["after_ts" :long "--after-ts"] ["block" :bool "--block" "--until-event"]
+                  ["peek" :bool "--peek"] ["non_destructive" :bool "--non-destructive"]])
+          until-ev (assoc "until_event" until-ev)))
 
       "retransmit-outbox"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil))
-            m {"cmd" "retransmit-outbox"}]
-        (cond-> m
-          sid (assoc "session_id" sid)))
+      (extract-cmd-fields clean-tokens {"cmd" "retransmit-outbox"} [["session_id" :str "--session-id" "--session"]])
 
       "export-poll"
-      (let [mseq (or (extract-long-flag clean-tokens "--since-seq" nil)
-                     (extract-long-flag clean-tokens "--since-relay-seq" nil))
-            bseq (extract-long-flag clean-tokens "--since-broadcast-seq" nil)
-            now (or (extract-long-flag clean-tokens "--now-ms" nil)
-                    (extract-long-flag clean-tokens "--now" nil)
-                    #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))
-            m {"cmd" "export-poll" "now_ms" now}]
-        (cond-> m
-          mseq (assoc "since_seq" mseq)
-          bseq (assoc "since_broadcast_seq" bseq)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "export-poll"
+                     "now_ms" (or (extract-long-flag clean-tokens "--now-ms" nil)
+                                  (extract-long-flag clean-tokens "--now" nil)
+                                  #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))}
+       [["since_seq" :long "--since-seq" "--since-relay-seq"] ["since_broadcast_seq" :long "--since-broadcast-seq"]])
 
-      "import-poll"
+      ("import-poll" "import" "import-envelope")
       (let [f (extract-flag-value clean-tokens "--file" nil)
             pos-arg (first (remove #(str/starts-with? (str %) "-") clean-tokens))
-            payload (or (extract-flag-value clean-tokens "--json" nil)
-                        (extract-flag-value clean-tokens "--payload" nil)
-                        f
-                        pos-arg)]
-        (cond-> {"cmd" "import-poll" "file_content" (or payload "")}
-          f (assoc "file" f)))
-
-      "import"
-      (let [f (extract-flag-value clean-tokens "--file" nil)
-            pos-arg (first (remove #(str/starts-with? (str %) "-") clean-tokens))
-            h (or (extract-flag-value clean-tokens "--hex" nil)
-                  f
-                  pos-arg)]
-        (cond-> {"cmd" "import" "hex" (or h "")}
-          f (assoc "file" f)))
-
-      "import-envelope"
-      (let [f (extract-flag-value clean-tokens "--file" nil)
-            pos-arg (first (remove #(str/starts-with? (str %) "-") clean-tokens))
-            h (or (extract-flag-value clean-tokens "--hex" nil)
-                  f
-                  pos-arg)]
-        (cond-> {"cmd" "import-envelope" "hex" (or h "")}
+            poll? (= verb "import-poll")
+            v (or (some #(extract-flag-value clean-tokens % nil) (if poll? ["--json" "--payload"] ["--hex"])) f pos-arg)]
+        (cond-> {"cmd" verb (if poll? "file_content" "hex") (or v "")}
           f (assoc "file" f)))
 
       "export-offer"
-      (let [to (or (extract-flag-value clean-tokens "--to" nil)
-                   (extract-flag-value clean-tokens "--callee" nil))
-            ep (extract-long-flag clean-tokens "--epoch" nil)
-            p (extract-long-flag clean-tokens "--price" 0)
-            b (extract-long-flag clean-tokens "--burn" 500)
-            hn (extract-flag-value clean-tokens "--home-node" nil)
-            m {"cmd" "export-offer" "callee" to "price" p "burn" b}]
-        (cond-> m
-          to (assoc "to" to)
-          ep (assoc "epoch" ep)
-          hn (assoc "home_node" hn)))
+      (let [to (some #(extract-flag-value clean-tokens % nil) ["--to" "--callee"])]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "export-offer" "callee" to
+                               "price" (extract-long-flag clean-tokens "--price" 0)
+                               "burn" (extract-long-flag clean-tokens "--burn" 500)}
+                 [["epoch" :long "--epoch"] ["home_node" :str "--home-node"]])
+          to (assoc "to" to)))
 
       "export-state"
-      (let [out-file (extract-flag-value clean-tokens "--out" nil)]
-        (cond-> {"cmd" "export-state"}
-          out-file (assoc "out" out-file)))
+      (extract-cmd-fields clean-tokens {"cmd" "export-state"} [["out" :str "--out"]])
 
       "import-state"
-      (let [hex (extract-flag-value clean-tokens "--state-hex" nil)
-            sha (extract-flag-value clean-tokens "--sha256" nil)
-            in-file (or (extract-flag-value clean-tokens "--in" nil)
-                        (extract-flag-value clean-tokens "--file" nil))
-            m {"cmd" "import-state"}]
-        (cond-> m
-          hex (assoc "state_hex" hex)
-          sha (assoc "sha256" sha)
-          in-file (assoc "in" in-file)))
+      (extract-cmd-fields clean-tokens {"cmd" "import-state"}
+                          [["state_hex" :str "--state-hex"] ["sha256" :str "--sha256"] ["in" :str "--in" "--file"]])
 
       "faucet-claim"
-      (let [furl (extract-flag-value clean-tokens "--faucet-url" nil)
-            inv (extract-flag-value clean-tokens "--invite-code" nil)
-            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            m {"cmd" "faucet-claim"}]
-        (cond-> m
-          furl (assoc "faucet_url" furl)
-          inv (assoc "invite_code" inv)
-          sub (assoc "subnet_id" sub)))
+      (extract-cmd-fields clean-tokens {"cmd" "faucet-claim"}
+                          [["faucet_url" :str "--faucet-url"] ["invite_code" :str "--invite-code"]
+                           ["subnet_id" :str "--subnet-id" "--subnet"]])
 
       "statusz"
       (build-statusz-cmd-map clean-tokens)
 
       "export-reveal"
-      (let [oh (extract-flag-value clean-tokens "--offer-hash" nil)
-            from (extract-flag-value clean-tokens "--from" nil)
-            m {"cmd" "export-reveal"}]
-        (cond-> m
-          oh (assoc "offer_hash" oh)
-          from (assoc "from" from)))
+      (extract-cmd-fields clean-tokens {"cmd" "export-reveal"} [["offer_hash" :str "--offer-hash"] ["from" :str "--from"]])
 
-      "export-p2p-offer"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil)
-                    (extract-flag-value clean-tokens "--to" nil)
-                    (extract-flag-value clean-tokens "--peer" nil))
-            cands (extract-flag-value clean-tokens "--candidates" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "export-p2p-offer"}]
-        (cond-> m
-          sid (assoc "session_id" sid "to" sid)
-          cands (assoc "candidates" cands)
-          (some? b) (assoc "burn" b)))
-
-      "export-p2p-answer"
-      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
-                    (extract-flag-value clean-tokens "--session" nil)
-                    (extract-flag-value clean-tokens "--to" nil)
-                    (extract-flag-value clean-tokens "--peer" nil))
-            cands (extract-flag-value clean-tokens "--candidates" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "export-p2p-answer"}]
-        (cond-> m
-          sid (assoc "session_id" sid "to" sid)
-          cands (assoc "candidates" cands)
-          (some? b) (assoc "burn" b)))
+      ("export-p2p-offer" "export-p2p-answer")
+      (extract-cmd-fields clean-tokens {"cmd" verb}
+                          [[["session_id" "to"] :str "--session-id" "--session" "--to" "--peer"]
+                           ["candidates" :str "--candidates"] ["burn" :long "--burn"]])
 
       "export-send"
-      (let [to (or (extract-flag-value clean-tokens "--to" nil)
-                   (extract-flag-value clean-tokens "--peer" nil)
-                   (extract-flag-value clean-tokens "--session-id" nil)
-                   (extract-flag-value clean-tokens "--session" nil))
-            msg (or (extract-flag-value clean-tokens "--message" nil)
-                    (extract-flag-value clean-tokens "--text" nil))
-            b (extract-long-flag clean-tokens "--burn" 500)
-            m {"cmd" "export-send" "to" to "message" msg "burn" b}]
-        (cond-> m
+      (let [to (some #(extract-flag-value clean-tokens % nil) ["--to" "--peer" "--session-id" "--session"])
+            msg (some #(extract-flag-value clean-tokens % nil) ["--message" "--text"])]
+        (cond-> {"cmd" "export-send" "to" to "message" msg "burn" (extract-long-flag clean-tokens "--burn" 500)}
           to (assoc "session_id" to)))
 
-      "ack"
-      (let [s (or (extract-long-flag clean-tokens "--up-to-seq" nil)
-                  (extract-long-flag clean-tokens "--seq" nil)
-                  (extract-long-flag clean-tokens "--ack-seq" nil))
-            bs (or (extract-long-flag clean-tokens "--up-to-broadcast-seq" nil)
-                   (extract-long-flag clean-tokens "--broadcast-seq" nil)
-                   (extract-long-flag clean-tokens "--ack-broadcast-seq" nil))
-            to (or (extract-flag-value clean-tokens "--to" nil)
-                   (extract-flag-value clean-tokens "--peer" nil)
-                   (extract-flag-value clean-tokens "--session-id" nil)
-                   (extract-flag-value clean-tokens "--session" nil))
-            m {"cmd" "ack"}]
-        (cond-> m
-          s (assoc "up_to_seq" s "ack_seq" s)
-          bs (assoc "up_to_broadcast_seq" bs "ack_broadcast_seq" bs)
-          to (assoc "to" to "session_id" to)))
-
-      "export-ack"
-      (let [s (or (extract-long-flag clean-tokens "--up-to-seq" nil)
-                  (extract-long-flag clean-tokens "--seq" nil)
-                  (extract-long-flag clean-tokens "--ack-seq" nil))
-            bs (or (extract-long-flag clean-tokens "--up-to-broadcast-seq" nil)
-                   (extract-long-flag clean-tokens "--broadcast-seq" nil)
-                   (extract-long-flag clean-tokens "--ack-broadcast-seq" nil))
-            to (or (extract-flag-value clean-tokens "--to" nil)
-                   (extract-flag-value clean-tokens "--peer" nil)
-                   (extract-flag-value clean-tokens "--session-id" nil)
-                   (extract-flag-value clean-tokens "--session" nil))
-            now (or (extract-long-flag clean-tokens "--now-ms" nil)
-                    (extract-long-flag clean-tokens "--now" nil)
-                    #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))
-            m {"cmd" "export-ack" "now_ms" now}]
-        (cond-> m
-          s (assoc "up_to_seq" s "ack_seq" s)
-          bs (assoc "up_to_broadcast_seq" bs "ack_broadcast_seq" bs)
-          to (assoc "to" to "session_id" to)))
+      ("ack" "export-ack")
+      (extract-cmd-fields
+       clean-tokens
+       (cond-> {"cmd" verb}
+         (= verb "export-ack") (assoc "now_ms" (or (extract-long-flag clean-tokens "--now-ms" nil)
+                                                   (extract-long-flag clean-tokens "--now" nil)
+                                                   #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))))
+       [[["up_to_seq" "ack_seq"] :long "--up-to-seq" "--seq" "--ack-seq"]
+        [["up_to_broadcast_seq" "ack_broadcast_seq"] :long "--up-to-broadcast-seq" "--broadcast-seq" "--ack-broadcast-seq"]
+        [["to" "session_id"] :str "--to" "--peer" "--session-id" "--session"]])
 
       "storage-put"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            slot (or (extract-flag-value clean-tokens "--slot-id" nil)
+      (let [slot (or (extract-flag-value clean-tokens "--slot-id" nil)
                      (extract-flag-value clean-tokens "--slot" nil)
                      "default")
             data (extract-flag-value clean-tokens "--data" nil)
             text (or (extract-flag-value clean-tokens "--text" nil)
-                     (extract-flag-value clean-tokens "--message" nil))
-            file-path (extract-flag-value clean-tokens "--file" nil)
-            data-hex (extract-flag-value clean-tokens "--data-hex" nil)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            min-seq (extract-long-flag clean-tokens "--min-seq" nil)
-            out-file (or (extract-flag-value clean-tokens "--out" nil)
-                         (extract-flag-value clean-tokens "--out-file" nil))
-            local-only-v (explicit-bool-flag clean-tokens "--local-only")
-            mode (extract-flag-value clean-tokens "--mode" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "storage-put" "slot" slot "slot_id" slot}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
+                     (extract-flag-value clean-tokens "--message" nil))]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "storage-put" "slot" slot "slot_id" slot}
+                 [["subnet_id" :str "--subnet-id" "--subnet"]
+                  ["file" :str "--file"] ["data_hex" :str "--data-hex"]
+                  ["seq" :long "--seq"] ["min_seq" :long "--min-seq"]
+                  ["out_file" :str "--out" "--out-file"] ["local_only" :ebool "--local-only"]
+                  ["mode" :str "--mode"] ["burn" :long "--burn"]])
           (some? data) (assoc "data" data)
-          (and (nil? data) (some? text)) (assoc "text" text "data" text)
-          file-path (assoc "file" file-path)
-          data-hex (assoc "data_hex" data-hex)
-          seq-num (assoc "seq" seq-num)
-          min-seq (assoc "min_seq" min-seq)
-          out-file (assoc "out_file" out-file)
-          (some? local-only-v) (assoc "local_only" local-only-v)
-          mode (assoc "mode" mode)
-          (some? b) (assoc "burn" b)))
+          (and (nil? data) (some? text)) (assoc "text" text "data" text)))
 
       "storage-get"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            slot (or (extract-flag-value clean-tokens "--slot-id" nil)
+      (let [slot (or (extract-flag-value clean-tokens "--slot-id" nil)
                      (extract-flag-value clean-tokens "--slot" nil)
-                     "default")
-            min-seq (or (extract-long-flag clean-tokens "--min-seq" nil)
-                        (extract-long-flag clean-tokens "--min-expected-seq" nil))
-            out-file (extract-flag-value clean-tokens "--out-file" nil)
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            m {"cmd" "storage-get" "slot" slot "slot_id" slot}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          min-seq (assoc "min_seq" min-seq "min_expected_seq" min-seq)
-          out-file (assoc "out_file" out-file)
-          (some? sync-v) (assoc "sync" sync-v)))
+                     "default")]
+        (extract-cmd-fields
+         clean-tokens {"cmd" "storage-get" "slot" slot "slot_id" slot}
+         [["subnet_id" :str "--subnet-id" "--subnet"]
+          [["min_seq" "min_expected_seq"] :long "--min-seq" "--min-expected-seq"]
+          ["out_file" :str "--out-file"] ["sync" :ebool "--sync"]]))
 
       "storage-list"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            local-only-v (explicit-bool-flag clean-tokens "--local-only")
-            m {"cmd" "storage-list"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          (some? sync-v) (assoc "sync" sync-v)
-          (some? local-only-v) (assoc "local_only" local-only-v)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "storage-list"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
 
       "capability-publish"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            cap-id (or (extract-flag-value clean-tokens "--capability-id" nil)
-                       (extract-flag-value clean-tokens "--cap-id" nil))
-            cap-type (or (extract-flag-value clean-tokens "--capability-type" nil)
-                         (extract-flag-value clean-tokens "--type" nil))
-            cap-path (or (extract-flag-value clean-tokens "--capability-path" nil)
-                         (extract-flag-value clean-tokens "--path" nil))
-            cap-terms (or (extract-flag-value clean-tokens "--capability-terms" nil)
-                          (extract-flag-value clean-tokens "--terms" nil))
-            price (extract-long-flag clean-tokens "--price-echo"
-                                     (extract-long-flag clean-tokens "--price" nil))
-            burn-floor (extract-long-flag clean-tokens "--burn-floor" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            target-cid (extract-flag-value clean-tokens "--target-cid" nil)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            meta (extract-flag-value clean-tokens "--metadata" nil)
-            m {"cmd" "capability-publish"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          cap-id (assoc "capability_id" cap-id)
-          cap-type (assoc "capability_type" cap-type)
-          cap-path (assoc "capability_path" cap-path)
-          cap-terms (assoc "capability_terms" cap-terms)
-          price (assoc "price_echo" price)
-          burn-floor (assoc "burn_floor" burn-floor)
-          (some? b) (assoc "burn" b)
-          target-cid (assoc "target_cid" target-cid)
-          seq-num (assoc "seq" seq-num)
-          meta (assoc "metadata" meta)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "capability-publish"}
+       [["subnet_id" :str "--subnet-id" "--subnet"]
+        ["capability_id" :str "--capability-id" "--cap-id"]
+        ["capability_type" :str "--capability-type" "--type"]
+        ["capability_path" :str "--capability-path" "--path"]
+        ["capability_terms" :str "--capability-terms" "--terms"]
+        ["price_echo" :long "--price-echo" "--price"]
+        ["burn_floor" :long "--burn-floor"] ["burn" :long "--burn"]
+        ["target_cid" :str "--target-cid"] ["seq" :long "--seq"] ["metadata" :str "--metadata"]])
 
       "capability-resolve"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            cap-id (or (extract-flag-value clean-tokens "--capability-id" nil)
-                       (extract-flag-value clean-tokens "--cap-id" nil))
-            auth (or (extract-flag-value clean-tokens "--authority" nil)
-                     (extract-flag-value clean-tokens "--pubkey" nil))
-            path (extract-flag-value clean-tokens "--path" nil)
-            min-seq (or (extract-long-flag clean-tokens "--min-seq" nil)
-                        (extract-long-flag clean-tokens "--min-expected-seq" nil))
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            m {"cmd" "capability-resolve"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          cap-id (assoc "capability_id" cap-id)
-          auth (assoc "authority" auth)
-          path (assoc "path" path)
-          min-seq (assoc "min_seq" min-seq "min_expected_seq" min-seq)
-          (some? sync-v) (assoc "sync" sync-v)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "capability-resolve"}
+       [["subnet_id" :str "--subnet-id" "--subnet"]
+        ["capability_id" :str "--capability-id" "--cap-id"]
+        ["authority" :str "--authority" "--pubkey"] ["path" :str "--path"]
+        [["min_seq" "min_expected_seq"] :long "--min-seq" "--min-expected-seq"] ["sync" :ebool "--sync"]])
 
       "capability-list"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            cap-type (or (extract-flag-value clean-tokens "--capability-type" nil)
-                         (extract-flag-value clean-tokens "--type" nil))
-            auth (or (extract-flag-value clean-tokens "--authority" nil)
-                     (extract-flag-value clean-tokens "--pubkey" nil))
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            local-only-v (explicit-bool-flag clean-tokens "--local-only")
-            m {"cmd" "capability-list"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          cap-type (assoc "capability_type" cap-type)
-          auth (assoc "authority" auth)
-          (some? sync-v) (assoc "sync" sync-v)
-          (some? local-only-v) (assoc "local_only" local-only-v)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "capability-list"}
+       [["subnet_id" :str "--subnet-id" "--subnet"]
+        ["capability_type" :str "--capability-type" "--type"]
+        ["authority" :str "--authority" "--pubkey"]
+        ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
 
       "puzzle-hash"
-      (let [psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
-            m {"cmd" "puzzle-hash"}]
-        (cond-> m
-          psrc (assoc "puzzle_source" psrc)))
+      (extract-cmd-fields clean-tokens {"cmd" "puzzle-hash"} [["puzzle_source" :str "--puzzle-source"]])
 
       "puzzle-eval"
-      (let [psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
-            sol (extract-flag-value clean-tokens "--solution" nil)
-            amt (extract-long-flag clean-tokens "--amount" nil)
-            recv (or (extract-flag-value clean-tokens "--receiver" nil)
-                     (extract-flag-value clean-tokens "--recipient" nil)
-                     (extract-flag-value clean-tokens "--to" nil))
-            payer (extract-flag-value clean-tokens "--payer" nil)
-            dh (extract-flag-value clean-tokens "--deliverable-hash" nil)
-            ph (extract-flag-value clean-tokens "--puzzle-hash" nil)
-            to-ep (or (extract-long-flag clean-tokens "--timeout-epoch" nil)
-                      (extract-long-flag clean-tokens "--expires-epoch" nil))
-            ep (extract-long-flag clean-tokens "--epoch" nil)
-            iid (or (extract-flag-value clean-tokens "--intent-id" nil)
-                    (extract-flag-value clean-tokens "--escrow-id" nil))
-            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            m {"cmd" "puzzle-eval"}]
-        (cond-> m
-          psrc (assoc "puzzle_source" psrc)
-          sol (assoc "solution" sol)
-          amt (assoc "amount" amt)
-          recv (assoc "receiver" recv)
-          payer (assoc "payer" payer)
-          dh (assoc "deliverable_hash" dh)
-          ph (assoc "puzzle_hash" ph)
-          to-ep (assoc "timeout_epoch" to-ep)
-          ep (assoc "epoch" ep)
-          iid (assoc "intent_id" iid)
-          sub (assoc "subnet_id" sub)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "puzzle-eval"}
+       [["puzzle_source" :str "--puzzle-source"] ["solution" :str "--solution"] ["amount" :long "--amount"]
+        ["receiver" :str "--receiver" "--recipient" "--to"] ["payer" :str "--payer"]
+        ["deliverable_hash" :str "--deliverable-hash"] ["puzzle_hash" :str "--puzzle-hash"]
+        ["timeout_epoch" :long "--timeout-epoch" "--expires-epoch"] ["epoch" :long "--epoch"]
+        ["intent_id" :str "--intent-id" "--escrow-id"] ["subnet_id" :str "--subnet-id" "--subnet"]])
 
       "bip-submit"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            bip-id (extract-flag-value clean-tokens "--bip-id" nil)
-            title (extract-flag-value clean-tokens "--title" nil)
-            spec-edn (extract-flag-value clean-tokens "--spec-edn" nil)
-            spec-file (extract-flag-value clean-tokens "--spec-file" nil)
-            policy-edn (extract-flag-value clean-tokens "--policy-edn" nil)
-            defspec-vars (extract-flag-value clean-tokens "--defspec-vars" nil)
-            oracle-edn (extract-flag-value clean-tokens "--oracle-receipts-edn" nil)
-            act-ep (extract-long-flag clean-tokens "--activate-at-epoch" nil)
-            inv-diff (or (extract-flag-value clean-tokens "--invariant-diff-edn" nil)
-                         (extract-flag-value clean-tokens "--invariant-diff" nil))
-            juris-map (or (extract-flag-value clean-tokens "--jurisdiction-map" nil)
-                          (extract-flag-value clean-tokens "--jurisdiction" nil))
-            sunset (or (extract-long-flag clean-tokens "--human-anchor-sunset" nil)
-                       (extract-long-flag clean-tokens "--sunset" nil))
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "bip-submit"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          bip-id (assoc "bip_id" bip-id)
-          title (assoc "title" title)
-          spec-edn (assoc "spec_edn" spec-edn)
-          spec-file (assoc "spec_file" spec-file)
-          policy-edn (assoc "policy_edn" policy-edn)
-          defspec-vars (assoc "defspec_vars" defspec-vars)
-          oracle-edn (assoc "oracle_receipts_edn" oracle-edn)
-          (some? act-ep) (assoc "activate_at_epoch" act-ep)
-          inv-diff (assoc "invariant-diff-edn" inv-diff "invariant_diff_edn" inv-diff)
-          juris-map (assoc "jurisdiction-map" juris-map "jurisdiction_map" juris-map)
-          (some? sunset) (assoc "human-anchor-sunset" sunset "human_anchor_sunset" sunset)
-          (some? b) (assoc "burn" b)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "bip-submit"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["title" :str "--title"]
+        ["spec_edn" :str "--spec-edn"] ["spec_file" :str "--spec-file"]
+        ["policy_edn" :str "--policy-edn"] ["defspec_vars" :str "--defspec-vars"]
+        ["oracle_receipts_edn" :str "--oracle-receipts-edn"] ["activate_at_epoch" :long "--activate-at-epoch"]
+        [["invariant-diff-edn" "invariant_diff_edn"] :str "--invariant-diff-edn" "--invariant-diff"]
+        [["jurisdiction-map" "jurisdiction_map"] :str "--jurisdiction-map" "--jurisdiction"]
+        [["human-anchor-sunset" "human_anchor_sunset"] :long "--human-anchor-sunset" "--sunset"]
+        ["burn" :long "--burn"]])
 
       "bip-consent"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            bip-id (extract-flag-value clean-tokens "--bip-id" nil)
-            circle (extract-flag-value clean-tokens "--circle" nil)
-            w (extract-long-flag clean-tokens "--weight" nil)
-            comment-str (extract-flag-value clean-tokens "--comment" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "bip-consent"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          bip-id (assoc "bip_id" bip-id)
-          circle (assoc "circle" circle)
-          (some? w) (assoc "weight" w)
-          comment-str (assoc "comment" comment-str)
-          (some? b) (assoc "burn" b)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "bip-consent"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["circle" :str "--circle"]
+        ["weight" :long "--weight"] ["comment" :str "--comment"] ["burn" :long "--burn"]])
 
       "bip-object"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            bip-id (extract-flag-value clean-tokens "--bip-id" nil)
-            circle (extract-flag-value clean-tokens "--circle" nil)
-            ce-edn (extract-flag-value clean-tokens "--counterexample-edn" nil)
-            w (extract-long-flag clean-tokens "--weight" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            m {"cmd" "bip-object"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          bip-id (assoc "bip_id" bip-id)
-          circle (assoc "circle" circle)
-          ce-edn (assoc "counterexample_edn" ce-edn)
-          (some? w) (assoc "weight" w)
-          (some? b) (assoc "burn" b)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "bip-object"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["circle" :str "--circle"]
+        ["counterexample_edn" :str "--counterexample-edn"] ["weight" :long "--weight"] ["burn" :long "--burn"]])
 
       "bip-status"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            bip-id (extract-flag-value clean-tokens "--bip-id" nil)
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            m {"cmd" "bip-status"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          bip-id (assoc "bip_id" bip-id)
-          (some? sync-v) (assoc "sync" sync-v)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "bip-status"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["sync" :ebool "--sync"]])
 
       "bounties"
       (build-bounty-list-cmd-map clean-tokens "bounties")
@@ -2066,537 +1474,179 @@
       (build-bounty-settle-cmd-map clean-tokens)
 
       "artifact-put-chunked"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "devnet.bitecho.org")
-            path (extract-flag-value clean-tokens "--path" nil)
-            file (extract-flag-value clean-tokens "--file" nil)
-            chunk-size (extract-long-flag clean-tokens "--chunk-size" nil)
-            concurrency (extract-long-flag clean-tokens "--concurrency" nil)
-            grace-epochs (extract-long-flag clean-tokens "--grace-epochs" nil)
-            max-bytes (extract-long-flag clean-tokens "--max-bytes" nil)
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            owner-pk (extract-flag-value clean-tokens "--owner-pubkey" nil)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            m {"cmd" "artifact-put-chunked" "subnet_id" sub}]
-        (-> (cond-> m
-              path (assoc "path" path)
-              file (assoc "file" file)
-              chunk-size (assoc "chunk_size" chunk-size)
-              concurrency (assoc "concurrency" concurrency)
-              grace-epochs (assoc "grace_epochs" grace-epochs)
-              max-bytes (assoc "max_bytes" max-bytes)
-              relay-url (assoc "relay_url" relay-url)
-              owner-pk (assoc "owner_pubkey" owner-pk)
-              (some? seq-num) (assoc "seq" seq-num))
-            (assoc-relay-pool-flags clean-tokens)))
+      (-> (extract-cmd-fields
+           clean-tokens {"cmd" "artifact-put-chunked" "subnet_id" "devnet.bitecho.org"}
+           [["subnet_id" :str "--subnet-id" "--subnet"] ["path" :str "--path"] ["file" :str "--file"]
+            ["chunk_size" :long "--chunk-size"] ["concurrency" :long "--concurrency"]
+            ["grace_epochs" :long "--grace-epochs"] ["max_bytes" :long "--max-bytes"]
+            ["relay_url" :str "--relay-url"] ["owner_pubkey" :str "--owner-pubkey"] ["seq" :long "--seq"]])
+          (assoc-relay-pool-flags clean-tokens))
 
       "artifact-get-chunked"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "devnet.bitecho.org")
-            cid (extract-flag-value clean-tokens "--cid" nil)
-            path (extract-flag-value clean-tokens "--path" nil)
-            out-file (or (extract-flag-value clean-tokens "--out" nil)
-                         (extract-flag-value clean-tokens "--out-file" nil)
-                         (extract-flag-value clean-tokens "--file" nil))
-            chunk-size (extract-long-flag clean-tokens "--chunk-size" nil)
-            concurrency (extract-long-flag clean-tokens "--concurrency" nil)
-            resume-dir (extract-flag-value clean-tokens "--resume-dir" nil)
-            max-bytes (extract-long-flag clean-tokens "--max-bytes" nil)
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            m {"cmd" "artifact-get-chunked" "subnet_id" sub}]
-        (-> (cond-> m
-              cid (assoc "cid" cid)
-              path (assoc "path" path)
-              out-file (assoc "out_file" out-file)
-              chunk-size (assoc "chunk_size" chunk-size)
-              concurrency (assoc "concurrency" concurrency)
-              resume-dir (assoc "resume_dir" resume-dir)
-              max-bytes (assoc "max_bytes" max-bytes)
-              relay-url (assoc "relay_url" relay-url))
-            (assoc-relay-pool-flags clean-tokens)))
+      (-> (extract-cmd-fields
+           clean-tokens {"cmd" "artifact-get-chunked" "subnet_id" "devnet.bitecho.org"}
+           [["subnet_id" :str "--subnet-id" "--subnet"] ["cid" :str "--cid"] ["path" :str "--path"]
+            ["out_file" :str "--out" "--out-file" "--file"] ["chunk_size" :long "--chunk-size"]
+            ["concurrency" :long "--concurrency"] ["resume_dir" :str "--resume-dir"]
+            ["max_bytes" :long "--max-bytes"] ["relay_url" :str "--relay-url"]])
+          (assoc-relay-pool-flags clean-tokens))
 
       "artifact-manifest-verify"
-      (let [cid (extract-flag-value clean-tokens "--cid" nil)
-            file (extract-flag-value clean-tokens "--file" nil)
-            owner-pk (extract-flag-value clean-tokens "--owner-pubkey" nil)
-            max-bytes (extract-long-flag clean-tokens "--max-bytes" nil)
-            grace-epochs (extract-long-flag clean-tokens "--grace-epochs" nil)
-            m {"cmd" "artifact-manifest-verify"}]
-        (cond-> m
-          cid (assoc "cid" cid)
-          file (assoc "file" file)
-          owner-pk (assoc "owner_pubkey" owner-pk)
-          max-bytes (assoc "max_bytes" max-bytes)
-          grace-epochs (assoc "grace_epochs" grace-epochs)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "artifact-manifest-verify"}
+       [["cid" :str "--cid"] ["file" :str "--file"] ["owner_pubkey" :str "--owner-pubkey"]
+        ["max_bytes" :long "--max-bytes"] ["grace_epochs" :long "--grace-epochs"]])
 
-      "web-release-publish"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "bitecho.org/infra")
-            file (extract-flag-value clean-tokens "--file" nil)
-            release-cid (extract-flag-value clean-tokens "--release-cid" nil)
-            genesis-cid (extract-flag-value clean-tokens "--genesis-anchor-cid" nil)
-            lkg-cid (extract-flag-value clean-tokens "--lkg-release-cid" nil)
-            headers-cid (extract-flag-value clean-tokens "--headers-config-cid" nil)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            max-bytes (extract-long-flag clean-tokens "--max-bytes" nil)
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            m {"cmd" "web-release-publish" "subnet_id" sub}]
-        (cond-> m
-          file (assoc "file" file)
-          release-cid (assoc "release_cid" release-cid)
-          genesis-cid (assoc "genesis_anchor_cid" genesis-cid)
-          lkg-cid (assoc "lkg_release_cid" lkg-cid)
-          headers-cid (assoc "headers_config_cid" headers-cid)
-          seq-num (assoc "seq" seq-num)
-          max-bytes (assoc "max_bytes" max-bytes)
-          relay-url (assoc "relay_url" relay-url)))
-
-      "web-release-rollback"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "bitecho.org/infra")
-            file (extract-flag-value clean-tokens "--file" nil)
-            release-cid (extract-flag-value clean-tokens "--release-cid" nil)
-            genesis-cid (extract-flag-value clean-tokens "--genesis-anchor-cid" nil)
-            lkg-cid (extract-flag-value clean-tokens "--lkg-release-cid" nil)
-            headers-cid (extract-flag-value clean-tokens "--headers-config-cid" nil)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            m {"cmd" "web-release-rollback" "subnet_id" sub}]
-        (cond-> m
-          file (assoc "file" file)
-          release-cid (assoc "release_cid" release-cid)
-          genesis-cid (assoc "genesis_anchor_cid" genesis-cid)
-          lkg-cid (assoc "lkg_release_cid" lkg-cid)
-          headers-cid (assoc "headers_config_cid" headers-cid)
-          seq-num (assoc "seq" seq-num)
-          relay-url (assoc "relay_url" relay-url)))
-
-      "web-release-verify"
-      (let [file (extract-flag-value clean-tokens "--file" nil)
-            release-cid (extract-flag-value clean-tokens "--release-cid" nil)
-            genesis-cid (extract-flag-value clean-tokens "--genesis-anchor-cid" nil)
-            lkg-cid (extract-flag-value clean-tokens "--lkg-release-cid" nil)
-            headers-cid (extract-flag-value clean-tokens "--headers-config-cid" nil)
-            max-bytes (extract-long-flag clean-tokens "--max-bytes" nil)
-            m {"cmd" "web-release-verify"}]
-        (cond-> m
-          file (assoc "file" file)
-          release-cid (assoc "release_cid" release-cid)
-          genesis-cid (assoc "genesis_anchor_cid" genesis-cid)
-          lkg-cid (assoc "lkg_release_cid" lkg-cid)
-          headers-cid (assoc "headers_config_cid" headers-cid)
-          max-bytes (assoc "max_bytes" max-bytes)))
+      ("web-release-publish" "web-release-rollback" "web-release-verify")
+      (extract-cmd-fields
+       clean-tokens
+       (cond-> {"cmd" verb} (not= verb "web-release-verify") (assoc "subnet_id" "bitecho.org/infra"))
+       (cond-> [["file" :str "--file"] ["release_cid" :str "--release-cid"]
+                ["genesis_anchor_cid" :str "--genesis-anchor-cid"] ["lkg_release_cid" :str "--lkg-release-cid"]
+                ["headers_config_cid" :str "--headers-config-cid"]]
+         (not= verb "web-release-verify") (into [["subnet_id" :str "--subnet-id" "--subnet"] ["seq" :long "--seq"] ["relay_url" :str "--relay-url"]])
+         (not= verb "web-release-rollback") (conj ["max_bytes" :long "--max-bytes"])))
 
       "artifact-put"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "devnet.bitecho.org")
-            path (extract-flag-value clean-tokens "--path" nil)
-            file (extract-flag-value clean-tokens "--file" nil)
-            text (or (extract-flag-value clean-tokens "--text" nil)
-                     (extract-flag-value clean-tokens "--data" nil))
-            hex (or (extract-flag-value clean-tokens "--hex" nil)
-                    (extract-flag-value clean-tokens "--data-hex" nil))
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            auth (or (extract-flag-value clean-tokens "--authority" nil)
-                     (extract-flag-value clean-tokens "--pubkey" nil))
-            cid (extract-flag-value clean-tokens "--cid" nil)
-            media-type (extract-flag-value clean-tokens "--media-type" nil)
-            m {"cmd" "artifact-put" "subnet_id" sub}]
-        (-> (cond-> m
-              path (assoc "path" path)
-              file (assoc "file" file)
-              text (assoc "text" text "data" text)
-              hex (assoc "hex" hex "data_hex" hex)
-              seq-num (assoc "seq" seq-num)
-              (some? b) (assoc "burn" b)
-              relay-url (assoc "relay_url" relay-url)
-              auth (assoc "authority" auth)
-              cid (assoc "cid" cid)
-              media-type (assoc "media_type" media-type))
-            (assoc-relay-pool-flags clean-tokens)))
+      (-> (extract-cmd-fields
+           clean-tokens {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org"}
+           [["subnet_id" :str "--subnet-id" "--subnet"] ["path" :str "--path"] ["file" :str "--file"]
+            [["text" "data"] :str "--text" "--data"] [["hex" "data_hex"] :str "--hex" "--data-hex"]
+            ["seq" :long "--seq"] ["burn" :long "--burn"] ["relay_url" :str "--relay-url"]
+            ["authority" :str "--authority" "--pubkey"] ["cid" :str "--cid"] ["media_type" :str "--media-type"]])
+          (assoc-relay-pool-flags clean-tokens))
 
       "artifact-get"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "devnet.bitecho.org")
-            path (extract-flag-value clean-tokens "--path" nil)
-            cid (extract-flag-value clean-tokens "--cid" nil)
-            auth (or (extract-flag-value clean-tokens "--authority" nil)
-                     (extract-flag-value clean-tokens "--pubkey" nil))
-            out-file (or (extract-flag-value clean-tokens "--out" nil)
-                         (extract-flag-value clean-tokens "--out-file" nil)
-                         (extract-flag-value clean-tokens "--file" nil))
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            local-only-v (explicit-bool-flag clean-tokens "--local-only")
-            no-sync-v (explicit-bool-flag clean-tokens "--no-sync")
-            m {"cmd" "artifact-get" "subnet_id" sub}]
-        (-> (cond-> m
-              path (assoc "path" path)
-              cid (assoc "cid" cid)
-              auth (assoc "authority" auth)
-              out-file (assoc "out_file" out-file)
-              relay-url (assoc "relay_url" relay-url)
-              (some? sync-v) (assoc "sync" sync-v)
-              (some? local-only-v) (assoc "local_only" local-only-v)
-              (some? no-sync-v) (assoc "no_sync" no-sync-v))
-            (assoc-relay-pool-flags clean-tokens)))
+      (-> (extract-cmd-fields
+           clean-tokens {"cmd" "artifact-get" "subnet_id" "devnet.bitecho.org"}
+           [["subnet_id" :str "--subnet-id" "--subnet"] ["path" :str "--path"] ["cid" :str "--cid"]
+            ["authority" :str "--authority" "--pubkey"] ["out_file" :str "--out" "--out-file" "--file"]
+            ["relay_url" :str "--relay-url"] ["sync" :ebool "--sync"]
+            ["local_only" :ebool "--local-only"] ["no_sync" :ebool "--no-sync"]])
+          (assoc-relay-pool-flags clean-tokens))
 
       "artifact-list"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            prefix (or (extract-flag-value clean-tokens "--prefix" nil)
-                       (extract-flag-value clean-tokens "--path" nil))
-            auth (or (extract-flag-value clean-tokens "--authority" nil)
-                     (extract-flag-value clean-tokens "--pubkey" nil))
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            sync-v (explicit-bool-flag clean-tokens "--sync")
-            local-only-v (explicit-bool-flag clean-tokens "--local-only")
-            m {"cmd" "artifact-list"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub)
-          prefix (assoc "prefix" prefix "path" prefix)
-          auth (assoc "authority" auth)
-          relay-url (assoc "relay_url" relay-url)
-          (some? sync-v) (assoc "sync" sync-v)
-          (some? local-only-v) (assoc "local_only" local-only-v)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "artifact-list"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] [["prefix" "path"] :str "--prefix" "--path"]
+        ["authority" :str "--authority" "--pubkey"] ["relay_url" :str "--relay-url"]
+        ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
 
       "artifact-revoke"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil)
-                    "devnet.bitecho.org")
-            path (extract-flag-value clean-tokens "--path" nil)
-            seq-num (extract-long-flag clean-tokens "--seq" nil)
-            b (extract-long-flag clean-tokens "--burn" nil)
-            relay-url (extract-flag-value clean-tokens "--relay-url" nil)
-            auth (or (extract-flag-value clean-tokens "--authority" nil)
-                     (extract-flag-value clean-tokens "--pubkey" nil))
-            m {"cmd" "artifact-revoke" "subnet_id" sub}]
-        (cond-> m
-          path (assoc "path" path)
-          seq-num (assoc "seq" seq-num)
-          (some? b) (assoc "burn" b)
-          relay-url (assoc "relay_url" relay-url)
-          auth (assoc "authority" auth)))
+      (extract-cmd-fields
+       clean-tokens {"cmd" "artifact-revoke" "subnet_id" "devnet.bitecho.org"}
+       [["subnet_id" :str "--subnet-id" "--subnet"] ["path" :str "--path"] ["seq" :long "--seq"]
+        ["burn" :long "--burn"] ["relay_url" :str "--relay-url"] ["authority" :str "--authority" "--pubkey"]])
 
       ;; -----------------------------------------------------------------------
       ;; Canonical 12 Verbs Flag-Driven Desugaring (BIP-005 / Milestone D31)
       ;; -----------------------------------------------------------------------
       "put"
-      (let [domain-verb
-            (cond
-              (and (has-flag? clean-tokens "--bip-id")
-                   (has-flag? clean-tokens "--circle")
-                   (has-flag? clean-tokens "--counterexample-edn"))
-              "bip-object"
-
-              (and (has-flag? clean-tokens "--bip-id")
-                   (has-flag? clean-tokens "--circle"))
-              "bip-consent"
-
-              (has-flag? clean-tokens "--bip-id")
-              "bip-submit"
-
-              (or (has-flag? clean-tokens "--capability-id")
-                  (has-flag? clean-tokens "--cap-id"))
-              "capability-publish"
-
-              (or (has-flag? clean-tokens "--slot-id")
-                  (has-flag? clean-tokens "--slot"))
-              "storage-put"
-
-              (and (has-flag? clean-tokens "--petname")
-                   (has-flag? clean-tokens "--remove"))
-              "petname-remove"
-
-              (has-flag? clean-tokens "--petname")
-              "petname-set"
-
-              (or (has-flag? clean-tokens "--nickname")
-                  (has-flag? clean-tokens "--name"))
-              "directory-register"
-
-              (or (has-flag? clean-tokens "--child-subnet")
-                  (has-flag? clean-tokens "--parent-subnet")
-                  (has-flag? clean-tokens "--child-epoch"))
-              "anchor-subnet"
-
-              (and (has-flag? clean-tokens "--spend-dac")
-                   (has-flag? clean-tokens "--revoke"))
-              "spend-dac-revoke"
-
-              (has-flag? clean-tokens "--spend-dac")
-              "spend-dac-issue"
-
-              (or (has-flag? clean-tokens "--revocation")
-                  (has-flag? clean-tokens "--revocation-file")
-                  (and (has-flag? clean-tokens "--dac")
-                       (has-flag? clean-tokens "--revoke")))
-              "dac-revoke"
-
-              (or (has-flag? clean-tokens "--dac-file")
-                  (has-flag? clean-tokens "--dac")
-                  (has-flag? clean-tokens "--attach"))
-              "dac-attach"
-
-              (or (has-flag? clean-tokens "--tombstone")
-                  (has-flag? clean-tokens "--revoke"))
-              "artifact-revoke"
-
-              :else
-              "artifact-put")]
-        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "put"))
+      (assoc (build-cmd-map-inner
+              (pick-verb clean-tokens
+                         [[["--bip-id" "--circle" "--counterexample-edn"] "bip-object"]
+                          [["--bip-id" "--circle"] "bip-consent"]
+                          ["--bip-id" "bip-submit"]
+                          [#{"--capability-id" "--cap-id"} "capability-publish"]
+                          [#{"--slot-id" "--slot"} "storage-put"]
+                          [["--petname" "--remove"] "petname-remove"]
+                          ["--petname" "petname-set"]
+                          [#{"--nickname" "--name"} "directory-register"]
+                          [#{"--child-subnet" "--parent-subnet" "--child-epoch"} "anchor-subnet"]
+                          [["--spend-dac" "--revoke"] "spend-dac-revoke"]
+                          ["--spend-dac" "spend-dac-issue"]
+                          [#{"--revocation" "--revocation-file"} "dac-revoke"]
+                          [["--dac" "--revoke"] "dac-revoke"]
+                          [#{"--dac-file" "--dac" "--attach"} "dac-attach"]
+                          [#{"--tombstone" "--revoke"} "artifact-revoke"]]
+                         "artifact-put")
+              clean-tokens)
+             "canonical_cmd" "put")
 
       "get"
       (let [domain-verb
-            (cond
-              (has-flag? clean-tokens "--bip-id")
-              "bip-status"
-
-              (or (has-flag? clean-tokens "--capability-id")
-                  (has-flag? clean-tokens "--cap-id"))
-              "capability-resolve"
-
-              (or (has-flag? clean-tokens "--slot-id")
-                  (has-flag? clean-tokens "--slot"))
-              "storage-get"
-
-              (has-flag? clean-tokens "--petname")
-              "petname-resolve"
-
-              (and (or (has-flag? clean-tokens "--nickname")
-                       (has-flag? clean-tokens "--name"))
-                   (has-flag? clean-tokens "--verify"))
-              "directory-verify"
-
-              (or (has-flag? clean-tokens "--nickname")
-                  (has-flag? clean-tokens "--name"))
-              "directory-lookup"
-
-              (or (has-flag? clean-tokens "--child-subnet")
-                  (has-flag? clean-tokens "--parent-subnet"))
-              "verify-subnet-anchor"
-
-              (or (has-flag? clean-tokens "--path")
-                  (has-flag? clean-tokens "--cid"))
-              "artifact-get"
-
-              (or (has-flag? clean-tokens "--sync")
-                  (has-flag? clean-tokens "--balance")
-                  (has-flag? clean-tokens "--account"))
-              "account"
-
-              (has-flag? clean-tokens "--identity")
-              "identity"
-
-              (has-flag? clean-tokens "--chain-state")
-              "query-chain-state"
-
-              (has-flag? clean-tokens "--domain")
-              "unsupported-cli-flag"
-
-              :else
-              "status")]
+            (pick-verb clean-tokens
+                       [["--bip-id" "bip-status"]
+                        [#{"--capability-id" "--cap-id"} "capability-resolve"]
+                        [#{"--slot-id" "--slot"} "storage-get"]
+                        ["--petname" "petname-resolve"]
+                        [[#{"--nickname" "--name"} "--verify"] "directory-verify"]
+                        [#{"--nickname" "--name"} "directory-lookup"]
+                        [#{"--child-subnet" "--parent-subnet"} "verify-subnet-anchor"]
+                        [#{"--path" "--cid"} "artifact-get"]
+                        [#{"--sync" "--balance" "--account"} "account"]
+                        ["--identity" "identity"]
+                        ["--chain-state" "query-chain-state"]
+                        ["--domain" "unsupported-cli-flag"]]
+                       "status")]
         (cond-> (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "get")
           (= "unsupported-cli-flag" domain-verb)
           (assoc "unsupported_flag" "--domain"
                  "hint" "Directory lookup uses 'get --name <domain/nickname>' (or 'get --nickname <n> --domain <d>'); '--domain' alone is not valid for 'get'.")))
 
       "list"
-      (let [domain-verb
-            (cond
-              (or (has-flag? clean-tokens "--subnets")
-                  (has-flag? clean-tokens "--subscribe-subnets"))
-              "subscribe-subnets"
-
-              (or (has-flag? clean-tokens "--capability-type")
-                  (has-flag? clean-tokens "--capabilities"))
-              "capability-list"
-
-              (has-flag? clean-tokens "--bounties")
-              "bounties"
-
-              (has-flag? clean-tokens "--escrows")
-              "escrows"
-
-              (or (has-flag? clean-tokens "--dacs")
-                  (has-flag? clean-tokens "--spend-dacs"))
-              "spend-dac-list"
-
-              (has-flag? clean-tokens "--petnames")
-              "petname-list"
-
-              (has-flag? clean-tokens "--slots")
-              "storage-list"
-
-              (has-flag? clean-tokens "--discover")
-              "discover"
-
-              :else
-              "artifact-list")]
-        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "list"))
+      (assoc (build-cmd-map-inner
+              (pick-verb clean-tokens
+                         [[#{"--subnets" "--subscribe-subnets"} "subscribe-subnets"]
+                          [#{"--capability-type" "--capabilities"} "capability-list"]
+                          ["--bounties" "bounties"] ["--escrows" "escrows"]
+                          [#{"--dacs" "--spend-dacs"} "spend-dac-list"]
+                          ["--petnames" "petname-list"] ["--slots" "storage-list"]
+                          ["--discover" "discover"]]
+                         "artifact-list")
+              clean-tokens)
+             "canonical_cmd" "list")
 
       "lock"
-      (let [domain-verb (cond
-                          (or (has-flag? clean-tokens "--vault")
-                              (has-flag? clean-tokens "--vault-id"))
-                          "vault-create"
-
-                          (has-flag? clean-tokens "--bounty-id")
-                          "bounty-create"
-
-                          :else
-                          "lock-intent")]
-        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "lock"))
+      (assoc (build-cmd-map-inner
+              (pick-verb clean-tokens [[#{"--vault" "--vault-id"} "vault-create"] ["--bounty-id" "bounty-create"]] "lock-intent")
+              clean-tokens)
+             "canonical_cmd" "lock")
 
       "spend"
-      (let [domain-verb
-            (cond
-              (has-flag? clean-tokens "--bounty-id")
-              "bounty-settle"
-
-              (has-flag? clean-tokens "--refund")
-              "refund-intent"
-
-              (has-flag? clean-tokens "--eval-only")
-              "puzzle-eval"
-
-              (has-flag? clean-tokens "--hash-only")
-              "puzzle-hash"
-
-              (has-flag? clean-tokens "--vouchers")
-              "submit-vouchers"
-
-              (or (has-flag? clean-tokens "--spend-dac")
-                  (has-flag? clean-tokens "--dac-id"))
-              "spend-dac-spend"
-
-              (or (has-flag? clean-tokens "--escrow-id")
-                  (has-flag? clean-tokens "--intent-id")
-                  (has-flag? clean-tokens "--preimage")
-                  (has-flag? clean-tokens "--solution"))
-              "release-intent"
-
-              :else
-              "settle-intent")]
-        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "spend"))
+      (assoc (build-cmd-map-inner
+              (pick-verb clean-tokens
+                         [["--bounty-id" "bounty-settle"] ["--refund" "refund-intent"]
+                          ["--eval-only" "puzzle-eval"] ["--hash-only" "puzzle-hash"]
+                          ["--vouchers" "submit-vouchers"] [#{"--spend-dac" "--dac-id"} "spend-dac-spend"]
+                          [#{"--escrow-id" "--intent-id" "--preimage" "--solution"} "release-intent"]]
+                         "settle-intent")
+              clean-tokens)
+             "canonical_cmd" "spend")
 
       "connect"
-      (let [domain-verb
-            (cond
-              (has-flag? clean-tokens "--connected")
-              "p2p-channel-state"
-
-              (and (or (has-flag? clean-tokens "--candidates")
-                       (has-flag? clean-tokens "--endpoint"))
-                   (has-flag? clean-tokens "--answer"))
-              "p2p-answer"
-
-              (or (has-flag? clean-tokens "--candidates")
-                  (has-flag? clean-tokens "--endpoint"))
-              "p2p-offer"
-
-              (and (has-flag? clean-tokens "--leave")
-                   (or (has-flag? clean-tokens "--subnet")
-                       (has-flag? clean-tokens "--subnet-id")
-                       (has-flag? clean-tokens "--subnets")))
-              "unsubscribe-subnets"
-
-              (or (has-flag? clean-tokens "--subnet")
-                  (has-flag? clean-tokens "--subnet-id")
-                  (has-flag? clean-tokens "--subnets"))
-              "subscribe-subnets"
-
-              (has-flag? clean-tokens "--close")
-              "close"
-
-              (or (has-flag? clean-tokens "--session-id")
-                  (has-flag? clean-tokens "--session"))
-              "accept"
-
-              (has-flag? clean-tokens "--nodes")
-              "register-home-set"
-
-              (has-flag? clean-tokens "--offer-hash")
-              "rendezvous-accept"
-
-              (or (has-flag? clean-tokens "--allowlist")
-                  (has-flag? clean-tokens "--min-burn")
-                  (has-flag? clean-tokens "--auto-accept"))
-              "rendezvous-policy"
-
-              (has-flag? clean-tokens "--topic")
-              "rendezvous-offer"
-
-              (has-flag? clean-tokens "--offline")
-              "export-offer"
-
-              :else
-              "offer")]
-        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "connect"))
+      (assoc (build-cmd-map-inner
+              (pick-verb clean-tokens
+                         [["--connected" "p2p-channel-state"]
+                          [[#{"--candidates" "--endpoint"} "--answer"] "p2p-answer"]
+                          [#{"--candidates" "--endpoint"} "p2p-offer"]
+                          [["--leave" #{"--subnet" "--subnet-id" "--subnets"}] "unsubscribe-subnets"]
+                          [#{"--subnet" "--subnet-id" "--subnets"} "subscribe-subnets"]
+                          ["--close" "close"] [#{"--session-id" "--session"} "accept"]
+                          ["--nodes" "register-home-set"] ["--offer-hash" "rendezvous-accept"]
+                          [#{"--allowlist" "--min-burn" "--auto-accept"} "rendezvous-policy"]
+                          ["--topic" "rendezvous-offer"] ["--offline" "export-offer"]]
+                         "offer")
+              clean-tokens)
+             "canonical_cmd" "connect")
 
       "query"
       (let [domain-verb
-            (cond
-              (or (has-flag? clean-tokens "--datalog")
-                  (has-flag? clean-tokens "--query"))
-              "datalog-query"
-
-              (has-flag? clean-tokens "--puzzle-hash")
-              "puzzle-hash"
-
-              (has-flag? clean-tokens "--puzzle-eval")
-              "puzzle-eval"
-
-              (has-flag? clean-tokens "--discover")
-              "discover"
-
-              (has-flag? clean-tokens "--protocols")
-              "protocols"
-
-              (has-flag? clean-tokens "--chain-state")
-              "query-chain-state"
-
-              (has-flag? clean-tokens "--verify-name")
-              "directory-verify"
-
-              (has-flag? clean-tokens "--verify-anchor")
-              "verify-subnet-anchor"
-
-              (or (has-flag? clean-tokens "--capability")
-                  (has-flag? clean-tokens "--capability-id"))
-              "capability-resolve"
-
-              (has-flag? clean-tokens "--help")
-              "help"
-
-              :else
-              "datalog-query")
-            remapped-tokens
-            (case domain-verb
-              "puzzle-hash"
-              (let [src (extract-flag-value clean-tokens "--puzzle-hash" nil)]
-                (cond-> clean-tokens
-                  (and src (not (has-flag? clean-tokens "--puzzle-source")))
-                  (into ["--puzzle-source" src])))
-              "puzzle-eval"
-              (let [src (extract-flag-value clean-tokens "--puzzle-eval" nil)]
-                (cond-> clean-tokens
-                  (and src (not (has-flag? clean-tokens "--puzzle-source")))
-                  (into ["--puzzle-source" src])))
-              "directory-verify"
-              (let [nm (extract-flag-value clean-tokens "--verify-name" nil)]
-                (cond-> clean-tokens
-                  (and nm (not (has-flag? clean-tokens "--name")))
-                  (into ["--name" nm])))
-              clean-tokens)]
+            (pick-verb clean-tokens
+                       [[#{"--datalog" "--query"} "datalog-query"] ["--puzzle-hash" "puzzle-hash"]
+                        ["--puzzle-eval" "puzzle-eval"] ["--discover" "discover"]
+                        ["--protocols" "protocols"] ["--chain-state" "query-chain-state"]
+                        ["--verify-name" "directory-verify"] ["--verify-anchor" "verify-subnet-anchor"]
+                        [#{"--capability" "--capability-id"} "capability-resolve"] ["--help" "help"]]
+                       "datalog-query")
+            [src-fl dst-fl] (case domain-verb
+                              "puzzle-hash" ["--puzzle-hash" "--puzzle-source"]
+                              "puzzle-eval" ["--puzzle-eval" "--puzzle-source"]
+                              "directory-verify" ["--verify-name" "--name"]
+                              nil)
+            remapped-tokens (if-let [v (when src-fl (extract-flag-value clean-tokens src-fl nil))]
+                              (cond-> clean-tokens (not (has-flag? clean-tokens dst-fl)) (into [dst-fl v]))
+                              clean-tokens)]
         (assoc (build-cmd-map-inner domain-verb remapped-tokens) "canonical_cmd" "query"))
 
       "serve"
@@ -2608,133 +1658,70 @@
       "wait-event"
       (assoc (build-cmd-map-inner "wait" clean-tokens) "canonical_cmd" "wait")
 
-      "provision-kem-keys"
-      (let [ks-pw-file (extract-flag-value clean-tokens "--keystore-passphrase-file" nil)
-            pw-file (extract-flag-value clean-tokens "--passphrase-file" nil)
-            pw (extract-flag-value clean-tokens "--passphrase" nil)
-            kem-seq-raw (or (extract-flag-value clean-tokens "--kem-seq" nil)
-                            (extract-flag-value clean-tokens "--seq" nil))
-            kem-seq-num (or (extract-long-flag clean-tokens "--kem-seq" nil)
-                            (extract-long-flag clean-tokens "--seq" nil))
-            kem-seq (or kem-seq-num kem-seq-raw)
-            rotate? (has-flag? clean-tokens "--rotate")
-            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            rurl (extract-flag-value clean-tokens "--relay-url" nil)]
-        (cond-> {"cmd" "provision-kem-keys"
-                 "canonical_cmd" "ctl"
-                 "rotate" (boolean rotate?)}
-          ks-pw-file (assoc "keystore_passphrase_file" ks-pw-file)
-          pw-file (assoc "passphrase_file" pw-file)
-          pw (assoc "passphrase" pw)
-          (some? kem-seq) (assoc "kem_seq" (if (integer? kem-seq) (long kem-seq) (str kem-seq)))
-          sub (assoc "subnet_id" sub)
-          rurl (assoc "relay_url" rurl)))
-
-      "rotate-kem-keys"
-      (-> (build-cmd-map-inner "provision-kem-keys" clean-tokens)
-          (assoc "cmd" "rotate-kem-keys" "rotate" true))
+      ("provision-kem-keys" "rotate-kem-keys")
+      (let [kem-seq (or (some #(extract-long-flag clean-tokens % nil) ["--kem-seq" "--seq"])
+                        (some #(extract-flag-value clean-tokens % nil) ["--kem-seq" "--seq"]))]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" verb "canonical_cmd" "ctl"
+                               "rotate" (or (= verb "rotate-kem-keys") (has-flag? clean-tokens "--rotate"))}
+                 [["keystore_passphrase_file" :str "--keystore-passphrase-file"]
+                  ["passphrase_file" :str "--passphrase-file"] ["passphrase" :str "--passphrase"]
+                  ["subnet_id" :str "--subnet-id" "--subnet"] ["relay_url" :str "--relay-url"]])
+          (some? kem-seq) (assoc "kem_seq" (if (integer? kem-seq) (long kem-seq) (str kem-seq)))))
 
       "vcs"
-      (let [sub (when (and (seq clean-tokens)
-                           (not (str/starts-with? (str (first clean-tokens)) "--")))
-                  (str (first clean-tokens)))
-            tcid (or (extract-flag-value clean-tokens "--tree-cid" nil)
-                     (when (= sub "fetch")
-                       (extract-flag-value clean-tokens "--cid" nil)))
-            btcid (extract-flag-value clean-tokens "--base-tree-cid" nil)
-            exp-cid (extract-flag-value clean-tokens "--expected-result-tree-cid" nil)
-            odir (extract-flag-value clean-tokens "--out-dir" nil)
-            idir (extract-flag-value clean-tokens "--in-dir" nil)
-            ofile (extract-flag-value clean-tokens "--out" nil)
-            pstr (extract-flag-value clean-tokens "--patch" nil)
-            pfile (extract-flag-value clean-tokens "--patch-file" nil)
-            ptr-path (extract-flag-value clean-tokens "--path" nil)
-            seq-val (extract-flag-value clean-tokens "--seq" nil)
-            burn-val (extract-flag-value clean-tokens "--burn" nil)
-            local-only? (boolean (explicit-bool-flag clean-tokens "--local-only"))
-            sync? (boolean (explicit-bool-flag clean-tokens "--sync"))
-            mcap (extract-flag-value clean-tokens "--max-checkout-bytes" nil)
-            sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                       (extract-flag-value clean-tokens "--subnet" nil))]
-        (cond-> {"cmd" "vcs"
-                 "canonical_cmd" "get"
-                 "tokens" (into ["vcs"] (map str clean-tokens))}
-          sub (assoc "subcommand" sub)
-          tcid (assoc "tree_cid" tcid)
-          btcid (assoc "base_tree_cid" btcid)
-          exp-cid (assoc "expected_result_tree_cid" exp-cid)
-          odir (assoc "out_dir" odir)
-          idir (assoc "in_dir" idir)
-          ofile (assoc "out" ofile)
-          pstr (assoc "patch" pstr)
-          pfile (assoc "patch_file" pfile)
-          ptr-path (assoc "path" ptr-path)
-          (some? seq-val) (assoc "seq" seq-val)
-          (some? burn-val) (assoc "burn" burn-val)
-          local-only? (assoc "local_only" true)
-          sync? (assoc "sync" true)
-          mcap (assoc "max_checkout_bytes" mcap)
-          sub-id (assoc "subnet_id" sub-id)))
+      (let [sub (subcommand-token clean-tokens)]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "vcs" "canonical_cmd" "get" "tokens" (into ["vcs"] (map str clean-tokens))}
+                 [(into ["tree_cid" :str "--tree-cid"] (when (= sub "fetch") ["--cid"]))
+                  ["base_tree_cid" :str "--base-tree-cid"]
+                  ["expected_result_tree_cid" :str "--expected-result-tree-cid"]
+                  ["out_dir" :str "--out-dir"]
+                  ["in_dir" :str "--in-dir"]
+                  ["out" :str "--out"]
+                  ["patch" :str "--patch"]
+                  ["patch_file" :str "--patch-file"]
+                  ["path" :str "--path"]
+                  ["seq" :str "--seq"]
+                  ["burn" :str "--burn"]
+                  ["local_only" :tebool "--local-only"]
+                  ["sync" :tebool "--sync"]
+                  ["max_checkout_bytes" :str "--max-checkout-bytes"]
+                  ["subnet_id" :str "--subnet-id" "--subnet"]])
+          sub (assoc "subcommand" sub)))
 
       "plugin"
-      (let [sub (when (and (seq clean-tokens)
-                           (not (str/starts-with? (str (first clean-tokens)) "--")))
-                  (str (first clean-tokens)))
-            svc (extract-flag-value clean-tokens "--name" nil)
-            mfile (extract-flag-value clean-tokens "--file" nil)
-            sfile (extract-flag-value clean-tokens "--in" nil)
-            mcid (extract-flag-value clean-tokens "--cid" nil)
-            auth (extract-flag-value clean-tokens "--authority" nil)
-            ptr-path (extract-flag-value clean-tokens "--path" nil)
-            local-only? (some #{"--local-only"} clean-tokens)
-            sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                       (extract-flag-value clean-tokens "--subnet" nil))
-            caps (extract-flag-value clean-tokens "--mode" nil)
-            price-ech (extract-flag-value clean-tokens "--price-ech" nil)
-            settle-mode (extract-flag-value clean-tokens "--settlement-mode" nil)
-            rec-principal (extract-flag-value clean-tokens "--recipient-principal" nil)
-            advertise? (boolean (some #{"--advertise"} clean-tokens))
-            no-advertise? (boolean (some #{"--no-advertise"} clean-tokens))]
-        (cond-> {"cmd" "plugin"
-                 "canonical_cmd" "ctl"
-                 "tokens" (into ["plugin"] (map str clean-tokens))}
+      (let [sub (subcommand-token clean-tokens)
+            adv? (has-flag? clean-tokens "--advertise")
+            no-adv? (has-flag? clean-tokens "--no-advertise")]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "plugin" "canonical_cmd" "ctl" "tokens" (into ["plugin"] (map str clean-tokens))}
+                 [["service_id" :str "--name"]
+                  ["manifest_file" :str "--file"]
+                  ["source_file" :str "--in"]
+                  ["manifest_cid" :str "--cid"]
+                  ["authority" :str "--authority"]
+                  ["pointer_path" :str "--path"]
+                  ["local_only" :bool "--local-only"]
+                  ["subnet_id" :str "--subnet-id" "--subnet"]
+                  ["grant_caps" :str "--mode"]
+                  ["price_ech" :str "--price-ech"]
+                  ["settlement_mode" :str "--settlement-mode"]
+                  ["recipient_principal" :str "--recipient-principal"]])
           sub (assoc "subcommand" sub)
-          svc (assoc "service_id" svc)
-          mfile (assoc "manifest_file" mfile)
-          sfile (assoc "source_file" sfile)
-          mcid (assoc "manifest_cid" mcid)
-          auth (assoc "authority" auth)
-          ptr-path (assoc "pointer_path" ptr-path)
-          local-only? (assoc "local_only" true)
-          sub-id (assoc "subnet_id" sub-id)
-          caps (assoc "grant_caps" caps)
-          price-ech (assoc "price_ech" price-ech)
-          settle-mode (assoc "settlement_mode" settle-mode)
-          rec-principal (assoc "recipient_principal" rec-principal)
-          advertise? (assoc "advertise" true)
-          (and no-advertise? (not advertise?)) (assoc "advertise" false)))
+          adv? (assoc "advertise" true)
+          (and no-adv? (not adv?)) (assoc "advertise" false)))
 
       "service"
-      (let [sub (when (and (seq clean-tokens)
-                           (not (str/starts-with? (str (first clean-tokens)) "--")))
-                  (str (first clean-tokens)))
-            peer (extract-flag-value clean-tokens "--peer" nil)
-            svc (or (extract-flag-value clean-tokens "--service" nil)
-                    (extract-flag-value clean-tokens "--name" nil))
-            op (extract-flag-value clean-tokens "--op" nil)
-            sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                       (extract-flag-value clean-tokens "--subnet" nil))
-            all? (boolean (some #{"--all"} clean-tokens))]
-        (cond-> {"cmd" "service"
-                 "canonical_cmd" "ctl"
-                 "tokens" (into ["service"] (map str clean-tokens))}
-          sub (assoc "subcommand" sub)
-          peer (assoc "peer" peer)
-          svc (assoc "service_id" svc)
-          op (assoc "op" op)
-          sub-id (assoc "subnet_id" sub-id)
-          all? (assoc "all" true)))
+      (let [sub (subcommand-token clean-tokens)]
+        (cond-> (extract-cmd-fields
+                 clean-tokens {"cmd" "service" "canonical_cmd" "ctl" "tokens" (into ["service"] (map str clean-tokens))}
+                 [["peer" :str "--peer"]
+                  ["service_id" :str "--service" "--name"]
+                  ["op" :str "--op"]
+                  ["subnet_id" :str "--subnet-id" "--subnet"]
+                  ["all" :bool "--all"]])
+          sub (assoc "subcommand" sub)))
 
       (if-let [spec (or (get command-specs verb)
                         (get domain-command-specs verb))]

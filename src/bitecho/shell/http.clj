@@ -23,6 +23,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.defense.core :as defense]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
@@ -2102,21 +2103,33 @@
                   q-str (str (or (get-in req [:request/uri :query]) ""))
                   wants-json? (or (str/includes? accept-hdr "application/json") (str/includes? q-str "format=json"))
                   env2-m (when relay-atom (:env2-metrics @relay-atom))
-                  env2-sz (server-shared/server-env2-metrics->statusz-map env2-m)]
+                  env2-sz (server-shared/server-env2-metrics->statusz-map env2-m)
+                  vst (when-let [sa (or (get-in subnet-runtime [:validator-node :state-atom])
+                                        (:state-atom subnet-runtime)
+                                        (get-in config [:validator-node :state-atom])
+                                        (:state-atom config))]
+                        @sa)
+                  cs-pol (server-shared/resolve-server-cell-shadow-policy config)
+                  cs-mode (or (get-in vst [:cell-shadow :mode])
+                              (when (:ok? cs-pol) (:cell-shadow-mode cs-pol))
+                              :disabled)
+                  cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode)]
               (if wants-json?
                 (let [payload (status-core/merge-full-node-statusz-contract
                                {"role" role-s "leader" leader-s "term" term-n "epoch" (or (:epoch st) 0)
                                 "healthy" healthy-n "egress_bytes" egress "jvm_heap_used" heap-used
                                 "jvm_direct_buf_bytes" direct-bytes "jvm_direct_buf_count" direct-count
-                                "envelope_v2" env2-sz "diagnostics" env2-sz}
-                               {:storage-rpc-metering m-sum})]
+                                "cell_shadow" cs-sz "envelope_v2" env2-sz "diagnostics" env2-sz}
+                               {:storage-rpc-metering m-sum
+                                :cell-shadow-mode cs-mode})]
                   (send-http-ok! exchange method "application/json; charset=utf-8" (json/write-str payload)))
-                (let [body (str (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d"
+                (let [body (str (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d cell_shadow_mode=%s"
                                         role-s leader-s (str term-n) (str (or (:epoch st) :none))
                                         healthy-n egress heap-used direct-bytes direct-count
                                         (:mode m-sum) (long (:total_requests m-sum)) (long (:would_charge_count m-sum))
                                         (long (:charged_count m-sum)) (long (:rejected_unpaid_count m-sum))
-                                        (long (:dedupe_hits m-sum)) (long (:dedupe_entries m-sum)) (long (:total_ech_metered m-sum)))
+                                        (long (:dedupe_hits m-sum)) (long (:dedupe_entries m-sum)) (long (:total_ech_metered m-sum))
+                                        (get cs-sz "mode"))
                                 (server-shared/format-validator-env2-statusz-suffix env2-m)
                                 "\n")]
                   (send-http-ok! exchange method "text/plain; charset=utf-8" body))))

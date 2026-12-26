@@ -2038,6 +2038,7 @@
         has-flag? #(boolean (some #{%} v))
         env2-flags (flags/parse-envelope-v2-flags v)
         ck-flags (flags/parse-pre-auth-cookie-flags v)
+        cs-flags (flags/parse-cell-shadow-flags v)
         explicit-cli-keys (set (keep (fn [[flag k]]
                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v) k))
                                      [["--envelope-v2-read" :envelope-v2-read?]
@@ -2046,13 +2047,17 @@
                                       ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]
                                       ["--envelope-v2-unpin-epoch" :envelope-v2-unpin-epoch]
                                       ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?]
-                                      ["--pre-auth-cookie-force" :pre-auth-cookie-force?]]))]
+                                      ["--pre-auth-cookie-force" :pre-auth-cookie-force?]
+                                      ["--cell-shadow-mode" :cell-shadow-mode]]))]
     (when-not (:ok? env2-flags)
       (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags))) env2-flags)))
     (when-not (:ok? ck-flags)
       (throw (ex-info (str "Invalid pre-auth cookie CLI flag " (:flag ck-flags) ": " (pr-str (:value ck-flags))) ck-flags)))
+    (when-not (:ok? cs-flags)
+      (throw (ex-info (str "Invalid cell-shadow CLI flag " (:flag cs-flags) ": " (pr-str (:value cs-flags))) cs-flags)))
     (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce? :envelope-v2-pin-persist?])
-                   (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?]))
+                   (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
+                   (select-keys cs-flags [:cell-shadow-mode]))
       (seq explicit-cli-keys) (assoc :explicit-cli-keys explicit-cli-keys)
       (some? (:envelope-v2-unpin-epoch env2-flags)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
       principal-id (assoc :principal-id principal-id)
@@ -2085,6 +2090,11 @@
       :config-pointer-override (merge (when-let [d (:defense cfg)] (when (map? d) d))
                                       (when-let [d (get-in cfg [:domains :defense])] (when (map? d) d)))
       :cookie-secret cookie-secret})))
+
+(def resolve-server-cell-shadow-policy
+  "Wave 50: Resolves effective full-node `--cell-shadow-mode` policy from `config`
+   (`CLI > :domains :cell-shadow / :cell-shadow > :disabled`), failing closed on held modes."
+  flags/resolve-config-cell-shadow-policy)
 
 (defn apply-pre-auth-cookie-policy-to-defense-state
   "Merges resolved `:pre-auth-cookie-enforce?` and `:pre-auth-cookie-force?` into `defense-state`."
