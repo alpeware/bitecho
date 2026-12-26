@@ -41,6 +41,9 @@
 (defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 (defn- map-get [m sk kk] (or (get m sk) (kk m)))
 
+(def ^:private inc0 (fnil inc 0))
+(defn- long0 [x] (long (or x 0)))
+
 (defn make-atom-cursor
   "Zero-atom `IDeref`/`IAtom` (JVM) or `IDeref`/`IReset`/`ISwap` (CLJS) lens into a
    single-authority root atom at nested `path`."
@@ -729,7 +732,7 @@
 (defn next-agent-conn-generation
   "Computes the next strictly monotonic generation number (`>= 1`) above all entries in `conns-map`."
   [conns-map]
-  (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or conns-map {})))))))
+  (inc (long (reduce max 0 (map #(long0 (:generation %)) (vals (or conns-map {})))))))
 
 (defn build-agent-unwrap-opts
   "Builds canonical options map for `unwrap-authenticated-agent-event` from node config `cfg`."
@@ -815,10 +818,10 @@
 (defn compute-counter-rate-deltas
   "Computes non-negative counter deltas between `prev-rates` (or `nil`) and `cur-rates`."
   [prev-rates cur-rates]
-  (let [next-rates (into {} (map (fn [[k v]] [k (long (or v 0))])) cur-rates)
+  (let [next-rates (into {} (map (fn [[k v]] [k (long0 v)])) cur-rates)
         deltas (into {} (map (fn [[k v]]
                                [k (if prev-rates
-                                    (max 0 (- v (long (or (get prev-rates k) 0))))
+                                    (max 0 (- v (long0 (get prev-rates k))))
                                     0)]))
                      next-rates)]
     {:deltas deltas :next-rates next-rates}))
@@ -827,16 +830,16 @@
   "Computes next strictly monotonic telemetry pointer sequence above `prev-seq`, `prev-on-chain`, and epoch seconds."
   ([prev-seq now-ms] (next-monotonic-telemetry-seq prev-seq now-ms 0))
   ([prev-seq now-ms prev-on-chain]
-   (max (inc (long (or prev-seq 0)))
-        (inc (long (or prev-on-chain 0)))
-        (quot (long (or now-ms 0)) 1000))))
+   (max (inc (long0 prev-seq))
+        (inc (long0 prev-on-chain))
+        (quot (long0 now-ms) 1000))))
 
 (defn build-node-telemetry-runtime-summary
   "Builds canonical runtime-summary telemetry map from sampled memory, event-loop lag, and snapshot metrics."
   [{:keys [rss-bytes heap-used-bytes heap-total-bytes heap-slope-bytes-per-min
            v8-heap-headroom-pct lag-samples rtm runtime]}]
-  (let [cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
-        wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
+  (let [cpu-ms (long0 (:snapshot-encode-cpu-ms rtm))
+        wall-ms (long0 (:snapshot-encode-wall-ms rtm))
         ratio-eval (status-core/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
     {:rss-bytes rss-bytes
      :heap-used-bytes heap-used-bytes
@@ -845,7 +848,7 @@
      :v8-heap-headroom-pct v8-heap-headroom-pct
      :event-loop-lag-p99-ms (obs/p99-ms lag-samples)
      :event-loop-lag-max-ms (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
-     :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
+     :last-snapshot-encode-ms (long0 (:last-snapshot-encode-ms rtm))
      :snapshot-encode-cpu-ms cpu-ms
      :snapshot-encode-wall-ms wall-ms
      :snapshot-encode-cpu-wall-ratio (:ratio ratio-eval)
@@ -974,8 +977,8 @@
         idempotent? (boolean (and (not accepted?)
                                   existing
                                   (= (:pointer/target existing) (:pointer/target ptr))
-                                  (>= (long (or (:pointer/seq existing) 0))
-                                      (long (or (:pointer/seq ptr) 0)))))]
+                                  (>= (long0 (:pointer/seq existing))
+                                      (long0 (:pointer/seq ptr)))))]
     (cond
       accepted?
       {:status 200
@@ -1103,60 +1106,51 @@
                     "rpc_res_hex" (:rpc-res-hex rpc-out)}
              (:error rpc-res) (assoc "error" (name (:error rpc-res))))}))
 
-(defn parse-relay-poll-inputs
-  "Pure cross-platform parser for `/relay/v1/poll` body, query params, and HTTP headers."
-  [{:keys [body-json query-params header-fn]}]
-  (let [hdr (or header-fn (constantly nil))
-        pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
-        since-seq (parse-long-safe
-                   (or (get body-json "since_seq") (get body-json "since-seq")
-                       (get query-params "since_seq") (get query-params "since-seq")
-                       (hdr "x-bitecho-since-seq")) 0)
-        since-bseq (parse-long-safe
-                    (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
-                        (get query-params "since_broadcast_seq") (get query-params "since-broadcast-seq")
-                        (hdr "x-bitecho-since-broadcast-seq")) 0)
+(defn- parse-relay-pop-inputs
+  [body-json query-params hdr]
+  (let [pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
         raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
         ts-ms (parse-long-safe
                (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
                    (get body-json "ts") (hdr "x-bitecho-timestamp-ms")) 0)
         nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
         sig (or (get body-json "signature") (get body-json "sig") (hdr "x-bitecho-signature"))
-        raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
-                     (get body-json "timeout_ms") (get body-json "timeout-ms")
-                     (get query-params "wait_ms") (get query-params "wait-ms")
-                     (get query-params "timeout_ms") (get query-params "timeout-ms")
-                     (hdr "x-bitecho-wait-ms"))
-        parsed-wait (parse-long-strict raw-wait)
-        invalid-wait? (or (= parsed-wait :invalid)
-                          (and (number? parsed-wait) (or (neg? parsed-wait) (> parsed-wait 25000))))
-        wait-ms-clamped (min 25000 (max 0 (parse-long-safe raw-wait 0)))
-        raw-subs (or (get body-json "subnets") (get query-params "subnets") (hdr "x-bitecho-subnets"))
-        subs (let [v (cond
-                       (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
-                       (non-blank-str? raw-subs)
-                       (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
-                       :else nil)]
-               (when (seq v) v))
         query-pop? (boolean (and (map? query-params)
                                  (some #(contains? query-params %)
-                                       ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"])))
-        missing-query-pop? (boolean (and query-pop? (or (str/blank? (str sig))
-                                                        (str/blank? (str nonce))
-                                                        (and (zero? ts-ms) (nil? raw-poll-epoch)))))]
+                                       ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"])))]
     {:pubkey pubkey
-     :since-seq since-seq
-     :since-broadcast-seq since-bseq
      :raw-poll-epoch raw-poll-epoch
      :timestamp-ms ts-ms
      :nonce nonce
      :signature sig
-     :subnets subs
-     :sub-filter-set (when (seq subs) (set subs))
-     :parsed-wait parsed-wait
-     :invalid-wait? invalid-wait?
-     :wait-ms-clamped wait-ms-clamped
-     :missing-query-pop? missing-query-pop?}))
+     :missing-query-pop? (boolean (and query-pop? (or (str/blank? (str sig))
+                                                      (str/blank? (str nonce))
+                                                      (and (zero? ts-ms) (nil? raw-poll-epoch)))))}))
+
+(defn parse-relay-poll-inputs
+  "Pure cross-platform parser for `/relay/v1/poll` body, query params, and HTTP headers."
+  [{:keys [body-json query-params header-fn]}]
+  (let [hdr (or header-fn (constantly nil))
+        pop (parse-relay-pop-inputs body-json query-params hdr)
+        since-seq (parse-long-safe (first-present-key body-json query-params hdr ["since_seq" "since-seq"] "x-bitecho-since-seq") 0)
+        since-bseq (parse-long-safe (first-present-key body-json query-params hdr ["since_broadcast_seq" "since-broadcast-seq"] "x-bitecho-since-broadcast-seq") 0)
+        raw-wait (first-present-key body-json query-params hdr ["wait_ms" "wait-ms" "timeout_ms" "timeout-ms"] "x-bitecho-wait-ms")
+        parsed-wait (parse-long-strict raw-wait)
+        raw-subs (or (get body-json "subnets") (get query-params "subnets") (hdr "x-bitecho-subnets"))
+        subs (let [v (cond
+                       (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
+                       (non-blank-str? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
+                       :else nil)]
+               (when (seq v) v))]
+    (assoc pop
+           :since-seq since-seq
+           :since-broadcast-seq since-bseq
+           :subnets subs
+           :sub-filter-set (when (seq subs) (set subs))
+           :parsed-wait parsed-wait
+           :invalid-wait? (or (= parsed-wait :invalid)
+                              (and (number? parsed-wait) (or (neg? parsed-wait) (> parsed-wait 25000))))
+           :wait-ms-clamped (min 25000 (max 0 (parse-long-safe raw-wait 0))))))
 
 (defn build-relay-poll-wakeup-response
   "Builds canonical `/relay/v1/poll` JSON response map after a long-poll waiter wakes or times out."
@@ -1182,38 +1176,10 @@
 (defn parse-relay-ack-inputs
   "Pure cross-platform parser for `/relay/v1/ack` body, query params, and HTTP headers."
   [{:keys [body-json query-params header-fn]}]
-  (let [hdr (or header-fn (constantly nil))
-        pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
-        ack-seq (parse-long-safe
-                 (or (get body-json "ack_seq") (get body-json "ack-seq")
-                     (get body-json "up_to_seq") (get body-json "up-to-seq")
-                     (get query-params "ack_seq") (get query-params "ack-seq")
-                     (get query-params "up_to_seq") (get query-params "up-to-seq")
-                     (hdr "x-bitecho-ack-seq")) 0)
-        ack-bseq (parse-long-safe
-                  (or (get body-json "ack_broadcast_seq") (get body-json "ack-broadcast-seq")
-                      (get query-params "ack_broadcast_seq") (get query-params "ack-broadcast-seq")
-                      (hdr "x-bitecho-ack-broadcast-seq")) 0)
-        raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
-        ts-ms (parse-long-safe
-               (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
-                   (get body-json "ts") (hdr "x-bitecho-timestamp-ms")) 0)
-        nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
-        sig (or (get body-json "signature") (get body-json "sig") (hdr "x-bitecho-signature"))
-        query-pop? (boolean (and (map? query-params)
-                                 (some #(contains? query-params %)
-                                       ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"])))
-        missing-query-pop? (boolean (and query-pop? (or (str/blank? (str sig))
-                                                        (str/blank? (str nonce))
-                                                        (and (zero? ts-ms) (nil? raw-poll-epoch)))))]
-    {:pubkey pubkey
-     :ack-seq ack-seq
-     :ack-broadcast-seq ack-bseq
-     :raw-poll-epoch raw-poll-epoch
-     :timestamp-ms ts-ms
-     :nonce nonce
-     :signature sig
-     :missing-query-pop? missing-query-pop?}))
+  (let [hdr (or header-fn (constantly nil))]
+    (assoc (parse-relay-pop-inputs body-json query-params hdr)
+           :ack-seq (parse-long-safe (first-present-key body-json query-params hdr ["ack_seq" "ack-seq" "up_to_seq" "up-to-seq"] "x-bitecho-ack-seq") 0)
+           :ack-broadcast-seq (parse-long-safe (first-present-key body-json query-params hdr ["ack_broadcast_seq" "ack-broadcast-seq"] "x-bitecho-ack-broadcast-seq") 0))))
 
 (defn parse-relay-chain-state-inputs
   "Pure cross-platform parser for `/relay/v1/chain-state` body, query params, and HTTP headers."
@@ -1248,7 +1214,7 @@
   "Countersigns a validated directory PoP, constructs its descriptor blob, and signs its record pointer."
   [{:keys [rt inst net-uri ptr-path pop-map current-epoch now-ms fressian? encode-json-bytes-fn]}]
   (let [sid (or (get-in inst [:policy :subnet/id]) net-uri)
-        prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
+        prev-seq (long0 (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]))
         resolved-auth (core-infra/resolve-directory-authority rt)
         kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid)))
         auth-priv (or (:auth-priv resolved-auth) (:private kp))
@@ -1346,7 +1312,7 @@
              :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
              :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
              :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
-             :epoch (long (or epoch 0))}
+             :epoch (long0 epoch)}
       (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
       (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
       (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
@@ -1673,9 +1639,9 @@
   "Resolves effective `:max-chunk-store-bytes` from config maps and runs `chunk-const/evaluate-chunk-quota`."
   [{:keys [committed-bytes staged-unhashed-bytes incoming-bytes config rt-config]}]
   (chunk-const/evaluate-chunk-quota
-   {:committed-bytes (long (or committed-bytes 0))
-    :staged-unhashed-bytes (long (or staged-unhashed-bytes 0))
-    :incoming-bytes (long (or incoming-bytes 0))
+   {:committed-bytes (long0 committed-bytes)
+    :staged-unhashed-bytes (long0 staged-unhashed-bytes)
+    :incoming-bytes (long0 incoming-bytes)
     :max-quota-bytes (or (get-in config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes config)
                          (get-in rt-config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes rt-config)
                          chunk-const/default-infra-chunk-quota-bytes)}))
@@ -1802,7 +1768,7 @@
             sorted-eps (->> snaps (filter #(contains? agreed-set (map-get % "validator_pubkey" :validator-pubkey)))
                             (keep #(map-get % "finalized_epoch" :finalized-epoch)) (map long) sort vec)
             agreed (if (seq sorted-eps) (nth sorted-eps (max 0 (- (count sorted-eps) q-thresh)))
-                       (long (or (get-in q-res [:snapshot :finalized-epoch]) 0)))]
+                       (long0 (get-in q-res [:snapshot :finalized-epoch])))]
         (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
           {:ok? false :error :validator-epoch-regressive :current cur-ep :proposed agreed
            :diagnose {:type :diagnose :reason :validator-epoch-regressive :current cur-ep :proposed agreed}}
@@ -1920,7 +1886,7 @@
                       (and per? (not= prev-e2 next-e2)) (assoc :shadow-pins-dirty? true)
                       dg-diag (assoc :last-downgrade-diag dg-diag)
                       (and dg-fx ev-t) (assoc :last-downgrade-event-type ev-t)
-                      rej? (update :env2-rejected-count (fnil inc 0)))]
+                      rej? (update :env2-rejected-count inc0))]
          {:metrics next-m :downgrade-rejected? rej? :downgrade-diag dg-diag})))))
 
 (defn record-server-env2-metric-detailed
@@ -1934,7 +1900,7 @@
        (pass base)
        (case (:type evt)
          :tx-v2
-         (pass (update base :env2-tx-count (fnil inc 0)))
+         (pass (update base :env2-tx-count inc0))
 
          :rx-v2
          (let [pid (:peer-id evt)
@@ -1948,7 +1914,7 @@
                        (assoc (dissoc caps (first (keys caps))) root {:min-v 1 :max-v 2})
                        :else (assoc caps root {:min-v 1 :max-v 2}))
                next-base (-> base
-                             (update :env2-rx-count (fnil inc 0))
+                             (update :env2-rx-count inc0)
                              (assoc :env2-peer-caps caps'))]
            (apply-server-shadow-pin-obs-detailed
             next-base :v2 root (if (contains? evt :authenticated?) (:authenticated? evt) (some? root)) policy))
@@ -1958,13 +1924,13 @@
 
          :fallback-v1
          (let [spec (classify-env2-wire-error (:reason evt))]
-           (pass (cond-> (update base :env2-fallback-v1-count (fnil inc 0))
-                   (= spec :env2-sign-failed) (update :env2-sign-failed (fnil inc 0)))))
+           (pass (cond-> (update base :env2-fallback-v1-count inc0)
+                   (= spec :env2-sign-failed) (update :env2-sign-failed inc0))))
 
          :rejected-v2
          (let [spec (classify-env2-wire-error (:error evt))]
-           (pass (cond-> (update base :env2-rejected-count (fnil inc 0))
-                   spec (update spec (fnil inc 0)))))
+           (pass (cond-> (update base :env2-rejected-count inc0)
+                   spec (update spec inc0))))
 
          (pass base))))))
 
@@ -2054,7 +2020,7 @@
    either `force?` is true or `now-ms - last-saved-ms >= 15000`."
   [rt-metrics policy now-ms force?]
   (let [e2 (:env2-metrics rt-metrics)
-        last-ms (long (or (:shadow-pins-last-saved-ms rt-metrics) 0))]
+        last-ms (long0 (:shadow-pins-last-saved-ms rt-metrics))]
     (if (and (true? (:pin-persist? policy))
              (true? (:shadow-pins-dirty? e2))
              (or force? (>= (- (long now-ms) last-ms) 15000)))
@@ -2072,49 +2038,102 @@
                        (nth v (inc idx)))))
         principal-id (flag-val "--principal-id")
         sig-alg (flag-val "--sig-alg")
-        require-pqc-identity? (boolean (some #{"--require-pqc-identity"} v))
-        require-pqc? (boolean (some #{"--require-pqc"} v))
-        require-pqc-validator-qc? (boolean (some #{"--require-pqc-validator-qc"} v))
-        enable-peer-devops-admin? (boolean (some #{"--enable-peer-devops-admin"} v))
+        has-flag? #(boolean (some #{%} v))
         env2-flags (flags/parse-envelope-v2-flags v)
-        explicit-env2-keys (set (keep (fn [[flag k]]
-                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v)
-                                          k))
-                                      [["--envelope-v2-read" :envelope-v2-read?]
-                                       ["--envelope-v2-emit" :envelope-v2-emit?]
-                                       ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
-                                       ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]
-                                       ["--envelope-v2-unpin-epoch" :envelope-v2-unpin-epoch]]))]
+        ck-flags (flags/parse-pre-auth-cookie-flags v)
+        explicit-cli-keys (set (keep (fn [[flag k]]
+                                       (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v) k))
+                                     [["--envelope-v2-read" :envelope-v2-read?]
+                                      ["--envelope-v2-emit" :envelope-v2-emit?]
+                                      ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
+                                      ["--envelope-v2-pin-persist" :envelope-v2-pin-persist?]
+                                      ["--envelope-v2-unpin-epoch" :envelope-v2-unpin-epoch]
+                                      ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?]
+                                      ["--pre-auth-cookie-force" :pre-auth-cookie-force?]]))]
     (when-not (:ok? env2-flags)
-      (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags)))
-                      env2-flags)))
-    (cond-> {:envelope-v2-read? (boolean (:envelope-v2-read? env2-flags))
-             :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-flags))
-             :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-flags))
-             :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-flags))}
-      (seq explicit-env2-keys)
-      (assoc :explicit-cli-keys explicit-env2-keys)
-      (some? (:envelope-v2-unpin-epoch env2-flags))
-      (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
+      (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags))) env2-flags)))
+    (when-not (:ok? ck-flags)
+      (throw (ex-info (str "Invalid pre-auth cookie CLI flag " (:flag ck-flags) ": " (pr-str (:value ck-flags))) ck-flags)))
+    (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce? :envelope-v2-pin-persist?])
+                   (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?]))
+      (seq explicit-cli-keys) (assoc :explicit-cli-keys explicit-cli-keys)
+      (some? (:envelope-v2-unpin-epoch env2-flags)) (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch env2-flags))
       principal-id (assoc :principal-id principal-id)
       sig-alg (assoc :sig-alg sig-alg)
-      require-pqc-identity? (assoc :require-pqc-identity? true)
-      require-pqc? (assoc :require-pqc? true)
-      require-pqc-validator-qc? (assoc :require-pqc-validator-qc? true)
-      enable-peer-devops-admin? (assoc :enable-peer-devops-admin? true))))
+      (has-flag? "--require-pqc-identity") (assoc :require-pqc-identity? true)
+      (has-flag? "--require-pqc") (assoc :require-pqc? true)
+      (has-flag? "--require-pqc-validator-qc") (assoc :require-pqc-validator-qc? true)
+      (has-flag? "--enable-peer-devops-admin") (assoc :enable-peer-devops-admin? true))))
+
+(defn should-bypass-agent-pre-auth-cookie?
+  "Wave 47 (Gate 4): Returns true when an incoming agent connection has already proved
+   return-routability via TCP 3-way handshake (`:transport :tcp` / `:return-routable? true`)
+   or was already evaluated by the pre-allocation UDP gate (`:pre-auth-verified? true` or
+   `:pre-auth-checked? true` in shadow/nominal mode, preventing shadow double-counting)."
+  [agent-node]
+  (boolean (and (map? agent-node)
+                (or (= :tcp (:transport agent-node))
+                    (true? (:return-routable? agent-node))
+                    (true? (:pre-auth-verified? agent-node))
+                    (true? (:pre-auth-checked? agent-node))))))
+
+(defn resolve-server-pre-auth-cookie-policy
+  "Wave 47 (Gate 4): Resolves effective full-node pre-auth cookie policy from `config`
+   (`CLI > :domains :defense / :defense > default-OFF`) against `cookie-secret`."
+  [config cookie-secret]
+  (let [cfg (if (map? config) config {})]
+    (flags/resolve-effective-pre-auth-cookie-policy
+     (select-keys cfg [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
+     {:explicit-cli-keys (:explicit-cli-keys cfg)
+      :config-pointer-override (merge (when-let [d (:defense cfg)] (when (map? d) d))
+                                      (when-let [d (get-in cfg [:domains :defense])] (when (map? d) d)))
+      :cookie-secret cookie-secret})))
+
+(defn apply-pre-auth-cookie-policy-to-defense-state
+  "Merges resolved `:pre-auth-cookie-enforce?` and `:pre-auth-cookie-force?` into `defense-state`."
+  [defense-state policy]
+  (-> (or defense-state (defense/init-defense-state))
+      (assoc-in [:policy :pre-auth-cookie-enforce?] (boolean (:pre-auth-cookie-enforce? policy)))
+      (assoc-in [:policy :pre-auth-cookie-force?] (boolean (:pre-auth-cookie-force? policy)))))
+
+(defn make-pre-auth-cookie-callback
+  "Wave 47 (Gate 4): Returns a stateless `:pre-auth-cookie-fn` callback for `api/listen!`
+   that updates adaptive pressure and evaluates `defense/evaluate-dtls-pre-auth-cookie`
+   (binding `:ch1-hash-hex`) against the single-authority `:defense-state` in `defense-atom`."
+  [{:keys [defense-atom active-conns-fn on-diagnose!]}]
+  (fn [{:keys [transport-ip cookie ch1-hash-hex now-ms]}]
+    (let [now (long (or now-ms #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
+          active-cnt (long (if (fn? active-conns-fn) (or (active-conns-fn) 0) 0))
+          res-box (volatile! nil)]
+      (swap! defense-atom update :defense-state
+             (fn [dst]
+               (let [d0 (or dst (defense/init-defense-state))
+                     [d1 _ p-effs] (defense/update-adaptive-pressure
+                                    d0 {:relay-legs-active active-cnt :now-ms now})
+                     [d2 dec ck-effs] (defense/evaluate-dtls-pre-auth-cookie
+                                       d1 {:transport-ip transport-ip
+                                           :cookie cookie
+                                           :ch1-hash-hex ch1-hash-hex
+                                           :now-ms now})]
+                 (vreset! res-box [dec (into (vec p-effs) ck-effs)])
+                 d2)))
+      (let [[dec effs] @res-box]
+        (when (fn? on-diagnose!)
+          (doseq [eff effs] (on-diagnose! eff)))
+        dec))))
 
 (defn server-env2-metrics->statusz-map
   "Formats server Envelope v2 counters & shadow pin summary into the canonical Wave 30/39 wire JSON keys."
   [metrics-map]
   (let [m (if (map? metrics-map) metrics-map {})
         sh (env2/shadow-pin-status-summary (:env2-state m))]
-    {"env2_tx_count" (long (or (:env2-tx-count m) 0))
-     "env2_rx_count" (long (or (:env2-rx-count m) 0))
-     "env2_fallback_v1_count" (long (or (:env2-fallback-v1-count m) 0))
-     "env2_rejected_count" (long (or (:env2-rejected-count m) 0))
-     "env2_forbidden_wire_backref" (long (or (:env2-forbidden-wire-backref m) 0))
-     "env2_sign_failed" (long (or (:env2-sign-failed m) 0))
-     "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded m) 0))
+    {"env2_tx_count" (long0 (:env2-tx-count m))
+     "env2_rx_count" (long0 (:env2-rx-count m))
+     "env2_fallback_v1_count" (long0 (:env2-fallback-v1-count m))
+     "env2_rejected_count" (long0 (:env2-rejected-count m))
+     "env2_forbidden_wire_backref" (long0 (:env2-forbidden-wire-backref m))
+     "env2_sign_failed" (long0 (:env2-sign-failed m))
+     "wire_bounds_exceeded" (long0 (:wire-bounds-exceeded m))
      "env2_pin_persisted_count" (:persisted-count sh)
      "env2_would_reject_downgrade_count" (:would-reject-downgrade-count sh)
      "env2_unpinned_v1_rx_count" (:unpinned-v1-rx-count sh)

@@ -7,6 +7,7 @@
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -31,7 +32,11 @@
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
            [java.nio.file OpenOption StandardOpenOption]
+           [java.security SecureRandom]
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
+
+(def ^:private inc0 (fnil inc 0))
+(defn- safe-close-dc! [x] (try (api/close! x) (catch Exception _ nil)))
 
 (defn log-mesh-error
   "Logs an error message and exception with context for mesh operations."
@@ -242,7 +247,7 @@
                                   (init-mesh-conn-state {:now-ms (System/currentTimeMillis)}))]
                       (assoc m conn-key
                              (-> cur
-                                 (update :ignored-stale (fnil inc 0))
+                                 (update :ignored-stale inc0)
                                  (push-mesh-diagnostic eff))))))
            conn-key))))
 
@@ -966,11 +971,25 @@
        (reset! (:selector agent-node) nil))
      (let [active-agent-cnt (if agent-conns
                               (core-mesh/live-agent-conns-count @agent-conns)
-                              0)]
-       (if (>= active-agent-cnt state-root/default-max-agent-conns)
+                              0)
+           ck-blocked? (and (not (server-shared/should-bypass-agent-pre-auth-cookie? agent-node))
+                            (some? (:defense-state @jvm-mesh-runtime-atom))
+                            (let [ip (defense/extract-transport-ip
+                                      (or (when-let [ra (:remote-addr agent-node)]
+                                            (if (instance? clojure.lang.IDeref ra) @ra ra))
+                                          (:routing-key agent-node)))
+                                  ck-cb (server-shared/make-pre-auth-cookie-callback
+                                         {:defense-atom jvm-mesh-runtime-atom
+                                          :active-conns-fn (constantly active-agent-cnt)})
+                                  dec (ck-cb {:transport-ip ip :cookie (:pre-auth-cookie agent-node)})]
+                              (not= :allow (:action dec))))]
+       (if (or ck-blocked? (>= active-agent-cnt state-root/default-max-agent-conns))
          (do
-           (log-mesh-error (str "Agent conn cap exceeded (" active-agent-cnt "/" state-root/default-max-agent-conns "), closing incoming node") nil)
-           (try (api/close! agent-node) (catch Exception _ nil)))
+           (log-mesh-error (if ck-blocked?
+                             "Agent rejected by pre-auth cookie gate"
+                             (str "Agent conn cap exceeded (" active-agent-cnt "/" state-root/default-max-agent-conns "), closing incoming node"))
+                           nil)
+           (safe-close-dc! agent-node))
          (let [init-gen (server-shared/next-agent-conn-generation (when agent-conns @agent-conns))
                agent-meta-atom (atom {:conn-key [:anon (System/identityHashCode agent-node)]
                                       :node-gen init-gen})
@@ -1065,7 +1084,7 @@
                                            (when agent-conns
                                              (apply-mesh-conn-event! agent-conns @conn-key
                                                                      {:type :on-close :generation @node-gen :node agent-node}))
-                                           (try (api/close! agent-node) (catch Exception _ nil))))
+                                           (safe-close-dc! agent-node)))
 
                                        :else
                                        (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
@@ -1094,17 +1113,40 @@
                           (apply-mesh-conn-event! agent-conns @conn-key
                                                   {:type :on-close :generation @node-gen :node agent-node}))))))))))
 
+(defn- ensure-jvm-defense-state!
+  "Initializes single-authority `:defense-state` (with CSPRNG 32B `:cookie-secret`) inside
+   `jvm-mesh-runtime-atom` (0 new atoms) and applies resolved Wave 47 pre-auth cookie policy."
+  [cfg]
+  (let [cur-secret (get-in @jvm-mesh-runtime-atom [:defense-state :policy :cookie-secret])
+        secret (or cur-secret
+                   (let [bs (byte-array 32)]
+                     (.nextBytes (SecureRandom.) bs)
+                     (fressian/bytes->hex bs)))
+        pol (server-shared/resolve-server-pre-auth-cookie-policy cfg secret)]
+    (when-not (:ok? pol)
+      (throw (ex-info (str "Invalid pre-auth cookie policy: " (name (or (:error pol) :invalid-pre-auth-cookie-policy))) pol)))
+    (swap! jvm-mesh-runtime-atom update :defense-state
+           #(-> (or % (defense/init-defense-state {:cookie-secret secret}))
+                (server-shared/apply-pre-auth-cookie-policy-to-defense-state pol)))
+    pol))
+
 (defn- init-agent-listener!
   "Starts agent ingress listener when enabled.
    Sanitizes incoming agent messages using unwrap-authenticated-agent-event."
   [config identity shell-node transport agent-conns peer-ice-pwds]
   (when (and (= transport :datachannel)
              (get-in config [:cluster :listen-agents?] false))
+    (ensure-jvm-defense-state! config)
     (let [port (int (get-in config [:cluster :agent-port] 5010))
+          cookie-fn (server-shared/make-pre-auth-cookie-callback
+                     {:defense-atom jvm-mesh-runtime-atom
+                      :active-conns-fn #(if agent-conns (core-mesh/live-agent-conns-count @agent-conns) 0)
+                      :on-diagnose! #(log-mesh-error (str "pre-auth-cookie: " (pr-str %)) nil)})
           listen-opts {:port port
                        :cert-data (:cert-data identity)
                        :ice-creds (:ice-creds identity)
-                       :peer-ice-pwds peer-ice-pwds}]
+                       :peer-ice-pwds peer-ice-pwds
+                       :pre-auth-cookie-fn cookie-fn}]
       (api/listen! listen-opts
                    {:on-connection (make-agent-connection-handler shell-node agent-conns peer-ice-pwds identity)}))))
 
@@ -1228,7 +1270,7 @@
                            {:exception t}))]
                (if-let [t (:exception res)]
                  (let [new-state (-> state
-                                     (update :event-errors-count (fnil inc 0))
+                                     (update :event-errors-count inc0)
                                      (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))]
                    (reset! state-atom new-state)
                    (recur new-state))
@@ -1238,7 +1280,7 @@
                    (when (and persist? persist-every?)
                      (async/put! persist-ch new-state))
                    (recur new-state))))
-             (let [new-state (update state :dropped-network-events-count (fnil inc 0))]
+             (let [new-state (update state :dropped-network-events-count inc0)]
                (reset! state-atom new-state)
                (recur new-state)))
 
@@ -1252,7 +1294,7 @@
                          {:exception t}))]
              (if-let [t (:exception res)]
                (let [new-state (-> state
-                                   (update :event-errors-count (fnil inc 0))
+                                   (update :event-errors-count inc0)
                                    (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))]
                  (reset! state-atom new-state)
                  (recur new-state))
@@ -1294,9 +1336,9 @@
   (when-let [exec (:ticker-executor mesh-node)]
     (try (.shutdownNow ^java.util.concurrent.ExecutorService exec) (catch Exception _ nil)))
   (when-let [al (:agent-listener mesh-node)]
-    (try (api/close! al) (catch Exception _ nil)))
+    (safe-close-dc! al))
   (when-let [atl (:agent-tcp-listener mesh-node)]
-    (try (api/close! atl) (catch Exception _ nil)))
+    (safe-close-dc! atl))
   (when-let [pcs (:peer-conns mesh-node)]
     (doseq [[peer-hex _] @pcs]
       (apply-mesh-conn-event! pcs peer-hex {:type :shutdown})))
@@ -1366,7 +1408,7 @@
                                   [{:registry/name :shell/mesh-agent-conns
                                     :registry/bound {:max-entries state-root/default-max-agent-conns :max-bytes nil :eviction :oldest-idle}
                                     :registry/reaper {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
-                                    :registry/destroy! (fn [conn] (when-let [n (:node conn)] (try (api/close! n) (catch Exception _ nil))))}
+                                    :registry/destroy! (fn [conn] (when-let [n (:node conn)] (safe-close-dc! n)))}
                                    {:registry/name :shell/mesh-peer-ice-pwds
                                     :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
                                     :registry/reaper {:on-insert-evict true}

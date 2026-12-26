@@ -285,7 +285,23 @@
     :shells all-shells
     :security-relevant? true
     :wired? true
-    :status :shadow-wired}])
+    :status :shadow-wired}
+   {:flag "--pre-auth-cookie-enforce"
+    :config-key :pre-auth-cookie-enforce?
+    :type :boolean
+    :default false
+    :shells #{:full-node}
+    :security-relevant? true
+    :wired? true
+    :status :enforcing}
+   {:flag "--pre-auth-cookie-force"
+    :config-key :pre-auth-cookie-force?
+    :type :boolean
+    :default false
+    :shells #{:full-node}
+    :security-relevant? true
+    :wired? true
+    :status :enforcing}])
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -463,7 +479,8 @@
            trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier
            principal-id sig-alg require-pqc-identity? require-pqc?
            require-pqc-validator-qc? validator-pqc-qc-ready?
-           envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce? envelope-v2-pin-persist?]}]
+           envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce? envelope-v2-pin-persist?
+           pre-auth-cookie-enforce? pre-auth-cookie-force?]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
@@ -489,18 +506,27 @@
      :envelope-v2-pin-status (cond
                                (true? envelope-v2-pin-enforce?) :enforcing
                                (true? envelope-v2-pin-persist?) :shadow-active
-                               :else :shadow-disabled)}))
+                               :else :shadow-disabled)
+     :pre-auth-cookie-enforce? (boolean pre-auth-cookie-enforce?)
+     :pre-auth-cookie-force? (boolean pre-auth-cookie-force?)
+     :pre-auth-cookie-status (cond
+                               (true? pre-auth-cookie-force?) :forced
+                               (true? pre-auth-cookie-enforce?) :enforcing
+                               :else :shadow)}))
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
   [sf]
   (let [echo (if (contains? sf :keystore-security-tier) sf (build-security-flags-echo sf))
+        b #(boolean (get echo %))
         dac (:trusted-dac-anchors echo)
         dep (:trusted-deploy-authorities echo)
-        pin-enf? (boolean (:envelope-v2-pin-enforce? echo))
-        pin-per? (boolean (:envelope-v2-pin-persist? echo))]
+        pin-enf? (b :envelope-v2-pin-enforce?)
+        pin-per? (b :envelope-v2-pin-persist?)
+        ck-enf? (b :pre-auth-cookie-enforce?)
+        ck-frc? (b :pre-auth-cookie-force?)]
     {"subnet_id" (:subnet-id echo)
-     "subnet_id_overridden" (boolean (:subnet-id-overridden? echo))
+     "subnet_id_overridden" (b :subnet-id-overridden?)
      "trusted_dac_anchors" (if (= dac :none) "none" (vec dac))
      "trusted_dac_anchors_provenance" (name (or (:trusted-dac-anchors-provenance echo) :default))
      "trusted_deploy_authorities" (if (= dep :none) "none" (vec dep))
@@ -509,15 +535,18 @@
      "keystore_security_tier" (name (or (:keystore-security-tier echo) :legacy-file-0600))
      "principal_id" (:principal-id echo)
      "sig_alg" (:sig-alg echo)
-     "require_pqc_identity" (boolean (:require-pqc-identity? echo))
-     "require_pqc" (boolean (:require-pqc? echo))
-     "require_pqc_validator_qc" (boolean (:require-pqc-validator-qc? echo))
-     "validator_pqc_qc_ready" (boolean (:validator-pqc-qc-ready? echo))
-     "env2_read" (if (contains? echo :envelope-v2-read?) (boolean (:envelope-v2-read? echo)) true)
-     "env2_emit" (boolean (:envelope-v2-emit? echo))
+     "require_pqc_identity" (b :require-pqc-identity?)
+     "require_pqc" (b :require-pqc?)
+     "require_pqc_validator_qc" (b :require-pqc-validator-qc?)
+     "validator_pqc_qc_ready" (b :validator-pqc-qc-ready?)
+     "env2_read" (if (contains? echo :envelope-v2-read?) (b :envelope-v2-read?) true)
+     "env2_emit" (b :envelope-v2-emit?)
      "env2_pin_enforce" pin-enf?
      "env2_pin_persist" pin-per?
-     "env2_pin_status" (cond pin-enf? "enforcing" pin-per? "shadow-active" :else "shadow-disabled")}))
+     "env2_pin_status" (cond pin-enf? "enforcing" pin-per? "shadow-active" :else "shadow-disabled")
+     "pre_auth_cookie_enforce" ck-enf?
+     "pre_auth_cookie_force" ck-frc?
+     "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")}))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),
@@ -565,14 +594,33 @@
     "status" "send" "broadcast" "put" "get" "list" "inbox" "wait"
     "connect" "lock" "query" "spend" "transfer" "faucet-claim"})
 
+(defn- parse-strict-bool-token-step
+  "Shared strict boolean CLI flag matcher for `parse-envelope-v2-flags` and `parse-pre-auth-cookie-flags`.
+   Returns `[:recur next-i next-acc]`, `[:error err-map]`, or `nil` when `tok` does not match `bool-specs`."
+  [argv n i tok bool-specs acc err-kw]
+  (cond
+    (contains? bool-specs tok)
+    (let [k (get bool-specs tok)
+          nxt (when (< (inc i) n) (str (nth argv (inc i))))]
+      (if (or (nil? nxt)
+              (str/starts-with? nxt "-")
+              (contains? known-cli-verbs-for-bool-guard (str/lower-case (str/trim nxt))))
+        [:recur (inc i) (assoc acc k true)]
+        (let [nxt-bool (parse-strict-bool-token nxt)]
+          (if (boolean? nxt-bool)
+            [:recur (+ i 2) (assoc acc k nxt-bool)]
+            [:error {:ok? false :error err-kw :flag tok :value nxt}]))))
+
+    (some #(str/starts-with? tok (str % "=")) (keys bool-specs))
+    (let [[flag raw-val] (str/split tok #"=" 2)
+          parsed (parse-strict-bool-token raw-val)]
+      (if (= :invalid parsed)
+        [:error {:ok? false :error err-kw :flag flag :value raw-val}]
+        [:recur (inc i) (assoc acc (get bool-specs flag) parsed)]))))
+
 (defn parse-envelope-v2-flags
   "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-emit`,
-   `--envelope-v2-pin-enforce`, `--envelope-v2-pin-persist`, `--envelope-v2-unpin-epoch`).
-   - Defaults enforce the S5-1 hold: `:envelope-v2-read? true`, `:envelope-v2-emit? false`,
-     `:envelope-v2-pin-enforce? false`, `:envelope-v2-pin-persist? false`, `:envelope-v2-unpin-epoch nil`.
-   - Fails closed with `{:ok? false :error :invalid-envelope-v2-flag :flag ... :value ...}`
-     on any malformed boolean (including space-separated typos like `--envelope-v2-emit fasle` / `0` / `no`,
-     per `Lumen M2b`) or negative/non-integer unpin epoch."
+   `--envelope-v2-pin-enforce`, `--envelope-v2-pin-persist`, `--envelope-v2-unpin-epoch`)."
   [args]
   (let [argv (vec (or args []))
         n (count argv)
@@ -581,118 +629,120 @@
                     "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?
                     "--envelope-v2-pin-persist" :envelope-v2-pin-persist?}]
     (loop [i 0
-           acc {:ok? true
-                :envelope-v2-read? true
-                :envelope-v2-emit? false
-                :envelope-v2-pin-enforce? false
-                :envelope-v2-pin-persist? false
+           acc {:ok? true :envelope-v2-read? true :envelope-v2-emit? false
+                :envelope-v2-pin-enforce? false :envelope-v2-pin-persist? false
                 :envelope-v2-unpin-epoch nil}]
       (if (>= i n)
         acc
         (let [tok (str (nth argv i))]
-          (cond
-            (contains? bool-specs tok)
-            (let [k (get bool-specs tok)
-                  nxt (when (< (inc i) n) (str (nth argv (inc i))))]
-              (cond
-                (or (nil? nxt)
-                    (str/starts-with? nxt "-")
-                    (contains? known-cli-verbs-for-bool-guard (str/lower-case (str/trim nxt))))
-                (recur (inc i) (assoc acc k true))
+          (if-let [[tag a b] (parse-strict-bool-token-step argv n i tok bool-specs acc :invalid-envelope-v2-flag)]
+            (if (= tag :error) a (recur a b))
+            (cond
+              (= tok "--envelope-v2-unpin-epoch")
+              (if (>= (inc i) n)
+                {:ok? false :error :invalid-envelope-v2-flag :flag tok :value nil}
+                (let [raw-val (str (nth argv (inc i)))
+                      parsed (parse-strict-nat-int-token raw-val)]
+                  (if (= :invalid parsed)
+                    {:ok? false :error :invalid-envelope-v2-flag :flag tok :value raw-val}
+                    (recur (+ i 2) (assoc acc :envelope-v2-unpin-epoch parsed)))))
 
-                :else
-                (let [nxt-bool (parse-strict-bool-token nxt)]
-                  (if (boolean? nxt-bool)
-                    (recur (+ i 2) (assoc acc k nxt-bool))
-                    {:ok? false :error :invalid-envelope-v2-flag :flag tok :value nxt}))))
-
-            (some #(str/starts-with? tok (str % "=")) (keys bool-specs))
-            (let [[flag raw-val] (str/split tok #"=" 2)
-                  k (get bool-specs flag)
-                  parsed (parse-strict-bool-token raw-val)]
-              (if (= :invalid parsed)
-                {:ok? false :error :invalid-envelope-v2-flag :flag flag :value raw-val}
-                (recur (inc i) (assoc acc k parsed))))
-
-            (= tok "--envelope-v2-unpin-epoch")
-            (if (>= (inc i) n)
-              {:ok? false :error :invalid-envelope-v2-flag :flag tok :value nil}
-              (let [raw-val (str (nth argv (inc i)))
+              (str/starts-with? tok "--envelope-v2-unpin-epoch=")
+              (let [[flag raw-val] (str/split tok #"=" 2)
                     parsed (parse-strict-nat-int-token raw-val)]
                 (if (= :invalid parsed)
-                  {:ok? false :error :invalid-envelope-v2-flag :flag tok :value raw-val}
-                  (recur (+ i 2) (assoc acc :envelope-v2-unpin-epoch parsed)))))
+                  {:ok? false :error :invalid-envelope-v2-flag :flag flag :value raw-val}
+                  (recur (inc i) (assoc acc :envelope-v2-unpin-epoch parsed))))
 
-            (str/starts-with? tok "--envelope-v2-unpin-epoch=")
-            (let [[flag raw-val] (str/split tok #"=" 2)
-                  parsed (parse-strict-nat-int-token raw-val)]
-              (if (= :invalid parsed)
-                {:ok? false :error :invalid-envelope-v2-flag :flag flag :value raw-val}
-                (recur (inc i) (assoc acc :envelope-v2-unpin-epoch parsed))))
+              :else (recur (inc i) acc))))))))
 
-            :else
+(defn parse-pre-auth-cookie-flags
+  "Pure Wave 47 strict CLI parser for `--pre-auth-cookie-enforce` & `--pre-auth-cookie-force`
+   (both default `false`). Fails closed on malformed boolean values."
+  [args]
+  (let [argv (vec (or args []))
+        n (count argv)
+        bool-specs {"--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?
+                    "--pre-auth-cookie-force" :pre-auth-cookie-force?}]
+    (loop [i 0
+           acc {:ok? true :pre-auth-cookie-enforce? false :pre-auth-cookie-force? false}]
+      (if (>= i n)
+        acc
+        (let [tok (str (nth argv i))]
+          (if-let [[tag a b] (parse-strict-bool-token-step argv n i tok bool-specs acc :invalid-pre-auth-cookie-flag)]
+            (if (= tag :error) a (recur a b))
             (recur (inc i) acc)))))))
+
+(defn- merge-bool-config-override
+  "Shared strict config-pointer override validator & merger (`CLI > override > defaults`)."
+  [base ovr explicit bool-keys extra-keys err-kw]
+  (let [ovr-m (or ovr {})
+        exp-set (set (or explicit #{}))]
+    (cond
+      (not (map? ovr-m))
+      {:ok? false :error err-kw :value ovr-m}
+
+      :else
+      (if-let [bad-k (first (filter #(and (contains? ovr-m %) (not (boolean? (get ovr-m %)))) bool-keys))]
+        {:ok? false :error err-kw :key bad-k :value (get ovr-m bad-k)}
+        (reduce (fn [acc k]
+                  (if (and (contains? ovr-m k) (not (contains? exp-set k)))
+                    (assoc acc k (get ovr-m k))
+                    acc))
+                base
+                (into (vec bool-keys) extra-keys))))))
+
+(defn resolve-effective-pre-auth-cookie-policy
+  "Pure Wave 47 Gate 4 resolver uniting CLI flags with optional `:domains :defense` config-pointer
+   override (`CLI > config-pointer-override > default-OFF`). Fails closed when enforce/force is
+   requested without a non-blank `:cookie-secret`."
+  [cli-flags {:keys [explicit-cli-keys config-pointer-override cookie-secret]}]
+  (let [base (merge {:ok? true :pre-auth-cookie-enforce? false :pre-auth-cookie-force? false}
+                    (when (map? cli-flags) cli-flags))]
+    (if-not (true? (:ok? base))
+      base
+      (let [res (merge-bool-config-override base config-pointer-override explicit-cli-keys
+                                            [:pre-auth-cookie-enforce? :pre-auth-cookie-force?]
+                                            nil :invalid-pre-auth-cookie-config-override)]
+        (if-not (true? (:ok? res))
+          res
+          (let [enf? (true? (:pre-auth-cookie-enforce? res))
+                frc? (true? (:pre-auth-cookie-force? res))]
+            (if (and (or enf? frc?) (or (not (string? cookie-secret)) (str/blank? cookie-secret)))
+              {:ok? false :error :missing-cookie-secret
+               :pre-auth-cookie-enforce? false :pre-auth-cookie-force? false :pre-auth-cookie-status :shadow}
+              (assoc res :pre-auth-cookie-enforce? enf? :pre-auth-cookie-force? frc?
+                     :pre-auth-cookie-status (cond frc? :forced enf? :enforcing :else :shadow)))))))))
 
 (defn resolve-effective-envelope-v2-policy
   "Pure Wave 16B resolver uniting parsed CLI flags (`parse-envelope-v2-flags`) with an optional
-   config-pointer override map (e.g. `:domains :envelope-v2`).
-   - Defaults enforce the S5 hold: `:envelope-v2-read? true`, `:envelope-v2-emit? false`,
-     `:envelope-v2-pin-enforce? false`, `:envelope-v2-pin-persist? false`, `:envelope-v2-unpin-epoch nil`.
-   - Explicit CLI flags take precedence over config-pointer overrides; config-pointer overrides
-     take precedence over defaults.
-   - Fails closed (`{:ok? false :error :invalid-envelope-v2-config-override ...}`) on any
-     non-boolean flag override or negative/non-integer `:envelope-v2-unpin-epoch`.
-   - Fails closed (`{:ok? false :error :envelope-v2-pin-requires-emit}`) if `:envelope-v2-pin-enforce?`
-     or `:envelope-v2-pin-persist?` is true while effective `:envelope-v2-emit?` is false."
+   config-pointer override map (e.g. `:domains :envelope-v2`)."
   [cli-flags {:keys [explicit-cli-keys config-pointer-override]}]
-  (let [base (merge {:ok? true
-                     :envelope-v2-read? true
-                     :envelope-v2-emit? false
-                     :envelope-v2-pin-enforce? false
-                     :envelope-v2-pin-persist? false
+  (let [base (merge {:ok? true :envelope-v2-read? true :envelope-v2-emit? false
+                     :envelope-v2-pin-enforce? false :envelope-v2-pin-persist? false
                      :envelope-v2-unpin-epoch nil}
                     (when (map? cli-flags) cli-flags))]
     (if-not (true? (:ok? base))
       base
       (let [ovr (or config-pointer-override {})
-            explicit (set (or explicit-cli-keys #{}))
-            bool-keys [:envelope-v2-read? :envelope-v2-emit?
-                       :envelope-v2-pin-enforce? :envelope-v2-pin-persist?]]
-        (cond
-          (not (map? ovr))
-          {:ok? false :error :invalid-envelope-v2-config-override :value ovr}
-
-          (some (fn [k] (and (contains? ovr k) (not (boolean? (get ovr k))))) bool-keys)
-          (let [bad-k (first (filter #(and (contains? ovr %) (not (boolean? (get ovr %)))) bool-keys))]
-            {:ok? false :error :invalid-envelope-v2-config-override :key bad-k :value (get ovr bad-k)})
-
-          (and (contains? ovr :envelope-v2-unpin-epoch)
-               (let [v (:envelope-v2-unpin-epoch ovr)]
-                 (and (some? v) (not (and (integer? v) (>= (long v) 0))))))
-          {:ok? false
-           :error :invalid-envelope-v2-config-override
-           :key :envelope-v2-unpin-epoch
-           :value (:envelope-v2-unpin-epoch ovr)}
-
-          :else
-          (let [resolved (reduce (fn [acc k]
-                                   (if (and (contains? ovr k) (not (contains? explicit k)))
-                                     (assoc acc k (get ovr k))
-                                     acc))
-                                 base
-                                 (conj bool-keys :envelope-v2-unpin-epoch))
-                enf? (true? (:envelope-v2-pin-enforce? resolved))
-                per? (true? (:envelope-v2-pin-persist? resolved))]
-            (if (and (or enf? per?) (not (true? (:envelope-v2-emit? resolved))))
-              {:ok? false
-               :error :envelope-v2-pin-requires-emit
-               :pin-status :shadow-disabled
-               :envelope-v2-read? (boolean (:envelope-v2-read? resolved))
-               :envelope-v2-emit? false
-               :envelope-v2-pin-enforce? false
-               :envelope-v2-pin-persist? false
-               :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch resolved)}
-              (assoc resolved
-                     :envelope-v2-pin-enforce? enf?
-                     :envelope-v2-pin-persist? per?
-                     :pin-status (cond enf? :enforcing per? :shadow-active :else :shadow-disabled)))))))))
+            unpin-v (when (map? ovr) (:envelope-v2-unpin-epoch ovr))]
+        (if (and (map? ovr) (contains? ovr :envelope-v2-unpin-epoch)
+                 (some? unpin-v) (not (and (integer? unpin-v) (>= (long unpin-v) 0))))
+          {:ok? false :error :invalid-envelope-v2-config-override
+           :key :envelope-v2-unpin-epoch :value unpin-v}
+          (let [resolved (merge-bool-config-override
+                          base ovr explicit-cli-keys
+                          [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce? :envelope-v2-pin-persist?]
+                          [:envelope-v2-unpin-epoch]
+                          :invalid-envelope-v2-config-override)]
+            (if-not (true? (:ok? resolved))
+              resolved
+              (let [enf? (true? (:envelope-v2-pin-enforce? resolved))
+                    per? (true? (:envelope-v2-pin-persist? resolved))]
+                (if (and (or enf? per?) (not (true? (:envelope-v2-emit? resolved))))
+                  {:ok? false :error :envelope-v2-pin-requires-emit :pin-status :shadow-disabled
+                   :envelope-v2-read? (boolean (:envelope-v2-read? resolved))
+                   :envelope-v2-emit? false :envelope-v2-pin-enforce? false
+                   :envelope-v2-pin-persist? false :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch resolved)}
+                  (assoc resolved :envelope-v2-pin-enforce? enf? :envelope-v2-pin-persist? per?
+                         :pin-status (cond enf? :enforcing per? :shadow-active :else :shadow-disabled)))))))))))

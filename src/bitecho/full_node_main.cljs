@@ -132,6 +132,7 @@
    (server-shared/make-atom-cursor root (if (vector? path-or-k) path-or-k [path-or-k]))))
 
 (def ^:private inc0 (fnil inc 0))
+(defn- long0 [x] (long (or x 0)))
 (defn- inc-diag!
   ([k] (inc-diag! runtime-metrics-atom k))
   ([a k] (when a (swap! a update-in [:diagnostics k] inc0))))
@@ -141,9 +142,18 @@
 (defn- a-get [a & ks] (get-in @a ks))
 (defn- fail-cb! [cb err] (cb {:ok? false :error err}))
 (defn- try-nil [f] (try (f) (catch :default _ nil)))
-(defn- safe-close! [x] (try-nil #(.close x)))
-(defn- safe-destroy! [x] (try-nil #(.destroy x)))
+(defn- safe-close! [x] (try (.close x) (catch :default _ nil)))
+(defn- safe-close-dc! [x] (try (api/close! x) (catch :default _ nil)))
+(defn- safe-destroy! [x] (try (.destroy x) (catch :default _ nil)))
 (defn- gget [o k] (when o (gobj/get o k)))
+
+(defn- apply-pre-auth-cookie-config!
+  [cfg]
+  (let [secret (get-in @runtime-metrics-atom [:defense-state :policy :cookie-secret])
+        ck-pol (server-shared/resolve-server-pre-auth-cookie-policy cfg secret)]
+    (when-not (:ok? ck-pol)
+      (throw (ex-info (str "Invalid pre-auth cookie policy: " (name (err-or ck-pol :invalid-pre-auth-cookie-policy))) ck-pol)))
+    (swap! runtime-metrics-atom update :defense-state server-shared/apply-pre-auth-cookie-policy-to-defense-state ck-pol)))
 
 (defn- resolve-shadow-pin-policy
   [policy-ctx]
@@ -168,7 +178,7 @@
                  #(-> % (assoc :shadow-pins-last-saved-ms now-ms)
                       (assoc-in [:env2-metrics :shadow-pins-dirty?] false)))
           (if force?
-            (try-nil #(node-shell/atomic-write-file! dest body 0600))
+            (try (node-shell/atomic-write-file! dest body 0600) (catch :default _ nil))
             (-> (node-shell/atomic-write-file-async! dest body 0600)
                 (.catch (fn [_] nil)))))))))
 
@@ -193,7 +203,7 @@
    (if-not (map? metric-event)
      {:downgrade-rejected? false :downgrade-diag nil}
      (let [pol (resolve-shadow-pin-policy policy-ctx)
-           prev-wr (long (or (get-in @runtime-metrics-atom [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]) 0))
+           prev-wr (long0 (get-in @runtime-metrics-atom [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]))
            res-box (volatile! {:downgrade-rejected? false :downgrade-diag nil})
            next-rt (swap! runtime-metrics-atom
                           (fn [rtm]
@@ -201,7 +211,7 @@
                               (vreset! res-box det)
                               (assoc rtm :env2-metrics (:metrics det)))))
            det @res-box
-           next-wr (long (or (get-in next-rt [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]) 0))]
+           next-wr (long0 (get-in next-rt [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]))]
        (when (and (> next-wr prev-wr) (or (<= next-wr 20) (zero? (mod next-wr 10))))
          (when-let [d (or (:downgrade-diag det) (get-in next-rt [:env2-metrics :last-downgrade-diag]))]
            (log-diagnostic! d)))
@@ -359,7 +369,7 @@
               relay-rec (obs/collect-relay-metric
                          {:node-id node-id
                           :poll-queue-depth (long (:poll-count poll-t 0))
-                          :active-waiters (long (or active-waiters 0))
+                          :active-waiters (long0 active-waiters)
                           :dropped (long (get-in @runtime-metrics-atom [:obs-router :dropped] 0))})]
           (swap! runtime-metrics-atom
                  (fn [rm]
@@ -394,10 +404,10 @@
       (when (and spaces (array? spaces))
         (mapv (fn [^js sp]
                 {:space_name (str (or (gobj/get sp "space_name") ""))
-                 :space_size (long (or (gobj/get sp "space_size") 0))
-                 :space_used_size (long (or (gobj/get sp "space_used_size") 0))
-                 :space_available_size (long (or (gobj/get sp "space_available_size") 0))
-                 :physical_space_size (long (or (gobj/get sp "physical_space_size") 0))})
+                 :space_size (long0 (gobj/get sp "space_size"))
+                 :space_used_size (long0 (gobj/get sp "space_used_size"))
+                 :space_available_size (long0 (gobj/get sp "space_available_size"))
+                 :physical_space_size (long0 (gobj/get sp "physical_space_size"))})
               (array-seq spaces))))
     (catch :default _ nil)))
 
@@ -747,7 +757,7 @@
    (read-disk-blob-slice-async! state-dirs cid offset length shell-atom nil cb))
   ([state-dirs cid offset length shell-atom opts cb]
    (let [ncid (core-infra/normalize-cid cid)
-         off (max 0 (long (or offset 0)))
+         off (max 0 (long0 offset))
          max-len (long (or (:max-len opts) deploy/default-mesh-chunk-size-bytes))
          req-len (max 1 (min max-len (long (or length deploy/default-mesh-chunk-size-bytes))))
          dirs (vec (distinct (remove str/blank? (if (sequential? state-dirs) state-dirs [state-dirs]))))
@@ -756,7 +766,7 @@
        (empty? paths)
        (cb-not-found! cb)
 
-       (>= (long (or (:mesh-chunk-read-active @runtime-metrics-atom) 0)) max-concurrent-mesh-chunk-reads)
+       (>= (long0 (:mesh-chunk-read-active @runtime-metrics-atom)) max-concurrent-mesh-chunk-reads)
        (do
          (when shell-atom
            (apply-shell-event! shell-atom {:type :diagnose :reason :mesh-chunk-read-throttled :cid ncid}))
@@ -769,7 +779,7 @@
                release! (fn []
                           (when-not @released?
                             (vreset! released? true)
-                            (swap! runtime-metrics-atom update :mesh-chunk-read-active #(max 0 (dec (long (or % 0)))))))
+                            (swap! runtime-metrics-atom update :mesh-chunk-read-active #(max 0 (dec (long0 %))))))
                try-path! (fn try-path! [idx]
                            (if (>= idx (count paths))
                              (do
@@ -1794,7 +1804,7 @@
                         (:last-executed-finalized-epoch rst)
                         (:finalized-epoch rst)
                         0))
-        rt-ep (long (or (when-let [ea (:epoch-atom rt)] @ea) 0))]
+        rt-ep (long0 (when-let [ea (:epoch-atom rt)] @ea))]
     (max v-fin rt-ep)))
 
 (defn- count-proc-self-fds []
@@ -1862,7 +1872,7 @@
         dc-q-bytes (if vnode
                      (let [sum-attr (fn [obj]
                                       (if obj
-                                        (long (or (:total-bytes (try (api/memory-attribution obj) (catch :default _ nil))) 0))
+                                        (long0 (:total-bytes (try (api/memory-attribution obj) (catch :default _ nil))))
                                         0))
                            peer-sum (reduce + 0 (map (fn [c] (sum-attr (:node c)))
                                                      (status-core/active-conn-entries (when (:peer-conns vnode) @(:peer-conns vnode)))))
@@ -1916,11 +1926,11 @@
                     :dc-total-ab-bytes dc-b
                     :now-ms ab-now-ms})
             [st-b dc-b]))
-        dc-sess-ab-bytes (max 0 (- dc-total-ab-bytes (long (or dc-q-bytes 0))))
-        tls-ab-bytes (long (or (:tls-static-ab-bytes rt-metrics) 0))
-        app-buckets-sum (+ (long (or hot-blob-bytes 0))
-                           (long (or relay-q-bytes 0))
-                           (long (or dc-q-bytes 0))
+        dc-sess-ab-bytes (max 0 (- dc-total-ab-bytes (long0 dc-q-bytes)))
+        tls-ab-bytes (long0 (:tls-static-ab-bytes rt-metrics))
+        app-buckets-sum (+ (long0 hot-blob-bytes)
+                           (long0 relay-q-bytes)
+                           (long0 dc-q-bytes)
                            scratch-ab-bytes
                            st-ab-bytes
                            dc-sess-ab-bytes
@@ -1947,7 +1957,7 @@
                          app-buckets-sum)
         runtime-base-ab-eff0 (if mem-raw0
                                (min runtime-base-ab
-                                    (max 0 (- (long (or (:array-buffers-bytes memory0) 0)) app-buckets-sum)))
+                                    (max 0 (- (long0 (:array-buffers-bytes memory0)) app-buckets-sum)))
                                runtime-base-ab)
         live-attr-sum0 (+ app-buckets-sum runtime-base-ab-eff0)
         gc-anchor (maybe-refresh-post-gc-anchor! live-attr-sum0 (when mem-raw0 (:array-buffers-bytes memory0)))
@@ -1962,7 +1972,7 @@
                          (true? (:just-ran-gc? gc-anchor)))
         runtime-base-ab-eff (if mem-raw
                               (min runtime-base-ab
-                                   (max 0 (- (long (or (:array-buffers-bytes memory) 0)) app-buckets-sum)))
+                                   (max 0 (- (long0 (:array-buffers-bytes memory)) app-buckets-sum)))
                               runtime-base-ab)
         live-attr-sum (+ app-buckets-sum runtime-base-ab-eff)
         pending-gc-ab (state-root/compute-v8-pending-gc-ab-bytes
@@ -2005,7 +2015,7 @@
               :node_id (name (or (:node-id rt) :ns3))
               :role (name (or (:role le) :standalone))
               :leader (str (or (:leader-id le) :none))
-              :term (long (or (:term le) 0))
+              :term (long0 (:term le))
               :epoch fin-ep
               :finalized_epoch fin-ep
               :healthy (count (or (:healthy-nodes le) #{}))
@@ -2057,7 +2067,9 @@
                                    :envelope-v2-read? (boolean (:envelope-v2-read? env2-pol true))
                                    :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol false))
                                    :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol false))
-                                   :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-pol false))})))
+                                   :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? env2-pol false))
+                                   :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
+                                   :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))})))
               :envelope_v2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
               :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                 (deploy/statusz-config-pointer-summary @sa))
@@ -2074,8 +2086,8 @@
                                :snapshot_encode_backoff_shedding (dg :snapshot-encode-backoff-shedding)
                                :pointer_snapshot_backoff_shedding (dg :pointer-snapshot-backoff-shedding)
                                :pointer_snapshot_shutdown_flushed (dg :pointer-snapshot-shutdown-flushed)
-                               :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
-                               :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
+                               :snapshot_encode_cpu_ms (long0 (:snapshot-encode-cpu-ms rt-metrics))
+                               :snapshot_encode_wall_ms (long0 (:snapshot-encode-wall-ms rt-metrics))
                                :snapshot_encode_cpu_wall_ratio (:snapshot-encode-cpu-wall-ratio rt-metrics)
                                :cpu_throttle_suspected (boolean (:cpu-throttle-suspected? rt-metrics))
                                :host_cpu_throttle_detected (dg :host-cpu-throttle-detected)
@@ -2120,12 +2132,12 @@
                              :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)
                              :missing-sources all-missing}
       :storage {:state-bytes (long (:last-snapshot-bytes rt-metrics 0))
-                :cache-bytes (long (or hot-blob-bytes 0))
+                :cache-bytes (long0 hot-blob-bytes)
                 :cache-entries (count (or (:entries blob-store) {}))
-                :cache-budget-bytes (long (or (:max-hot-bytes blob-store) 0))}
+                :cache-budget-bytes (long0 (:max-hot-bytes blob-store))}
       :defense (defense/defense-status-summary
                  (:defense-state rt-metrics)
-                 {:relay-legs-active (long (or live-agent-conns-cnt 0))
+                 {:relay-legs-active (long0 live-agent-conns-cnt)
                   :now-ms (.now js/Date)})
       :storage-rpc-metering (transport-rpc/storage-metering-status-summary
                              (if-let [ma (:storage-metering-atom rt)] @ma (:default-storage-metering rt-metrics))
@@ -2375,7 +2387,7 @@
   ([_rt method replicated? now-ms opts]
    (let [m0 @runtime-metrics-atom
          samples (:loop-lag-samples m0)
-         latest-lag (long (or (last samples) 0))
+         latest-lag (long0 (last samples))
          prev-samples (if (> (count samples) 1) (butlast samples) [])
          fd-util (double (or (:fd-utilization-pct opts)
                              (get-in m0 [:os-telemetry :fd_utilization_pct])
@@ -3849,7 +3861,7 @@
                                                    :ewma-rtt-ms 0.0
                                                    :finalized-epoch fin-ep})
                                                 peers)
-                                   rel-seq (long (or (get-in sub [:data :pointers ["bitecho.org/infra" "web/app/release"] :pointer/seq]) 0))
+                                   rel-seq (long0 (get-in sub [:data :pointers ["bitecho.org/infra" "web/app/release"] :pointer/seq]))
                                    snap (incident/build-status-snapshot
                                          {:finalized-epoch fin-ep
                                           :release-seq rel-seq
@@ -3991,7 +4003,7 @@
         clear-timer! (fn []
                        (let [prev (swap-prev! drain-atom assoc :timer nil)]
                          (when-let [t (:timer prev)]
-                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long (or % 0)))))
+                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long0 %))))
                            (js/clearTimeout t))))
         cleanup-pair! (fn []
                         (clear-timer!)
@@ -4084,7 +4096,7 @@
                                      (fn []
                                        (let [prev (swap-prev! drain-atom assoc :timer nil)]
                                          (when (:timer prev)
-                                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long (or % 0)))))))
+                                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long0 %))))))
                                        (step! {:type :drain-timeout :side side :generation 1}))
                                      ms)]
                           (when (.-unref t) (.unref t))
@@ -4468,18 +4480,18 @@
          cur (:post-gc-anchor @runtime-metrics-atom)
          ran-gc? (and (fn? gc-fn)
                       (or (nil? (:last-post-gc-ab cur))
-                          (>= (- now-ms (long (or (:last-gc-ms cur) 0))) 30000)))]
+                          (>= (- now-ms (long0 (:last-gc-ms cur))) 30000)))]
      (cond
        ran-gc?
        (try
          (gc-fn)
          (gc-fn)
-         (let [post-ab (long (or (.-arrayBuffers (.memoryUsage js/process)) 0))]
+         (let [post-ab (long0 (.-arrayBuffers (.memoryUsage js/process)))]
            (swap! runtime-metrics-atom
                   status-core/transition-full-node-runtime-metrics
                   {:type :post-gc-anchor-reset
                    :ab post-ab
-                   :attr (long (or attributed-bytes 0))
+                   :attr (long0 attributed-bytes)
                    :now-ms now-ms}))
          (catch :default _ nil))
 
@@ -4490,7 +4502,7 @@
               status-core/transition-full-node-runtime-metrics
               {:type :post-gc-anchor-snap-down
                :ab (long current-ab)
-               :attr (long (or attributed-bytes 0))})
+               :attr (long0 attributed-bytes)})
 
        :else nil)
      (assoc (:post-gc-anchor @runtime-metrics-atom) :just-ran-gc? (boolean ran-gc?)))))
@@ -4511,7 +4523,7 @@
                          :app-buckets-bytes app-buckets-bytes
                          :now-ms now-ms
                          :post-gc? (boolean post-gc?)})]
-     (long (or (get-in updated [:runtime-baseline-ab :bytes]) 0)))))
+     (long0 (get-in updated [:runtime-baseline-ab :bytes])))))
 
 (defn- measure-ab-bytes-dedup
   "BIP-028 Phase 4: Bounded, ArrayBuffer-identity-deduplicated walker that sums live
@@ -4525,7 +4537,7 @@
         add-ab! (fn [ab]
                   (when (and ab (not (.has seen-bufs ab)))
                     (.add seen-bufs ab)
-                    (vswap! total + (long (or (.-byteLength ab) 0)))))]
+                    (vswap! total + (long0 (.-byteLength ab)))))]
     (letfn [(walk! [x depth]
               (when (and (some? x) (< depth 20) (< @visited max-nodes))
                 (vswap! visited inc)
@@ -4783,7 +4795,7 @@
              now-ms (.now js/Date)
              rm-snap @runtime-metrics-atom
              prev-entry (get-in rm-snap [:last-saved-snapshots path-key])
-             last-saved-ms (long (or (:saved-at-ms prev-entry) 0))
+             last-saved-ms (long0 (:saved-at-ms prev-entry))
              curr-fin-ep (long (or (:last-executed-finalized-epoch state) (:epoch state) 0))
              dec-res (obs/decide-validator-snapshot-persistence
                       {:force? force?
@@ -5112,16 +5124,19 @@
                          (core-mesh/live-agent-conns-count @agent-conns)
                          0)
             now-ms (.now js/Date)
+            bypass-ck? (server-shared/should-bypass-agent-pre-auth-cookie? agent-node)
             conn-def-box (volatile! nil)
             _ (swap! runtime-metrics-atom update :defense-state
                      (fn [dst]
                        (let [[dst0 _ p-effs] (defense/update-adaptive-pressure
                                               dst {:relay-legs-active active-cnt
                                                    :now-ms now-ms})
-                             [dst1 ck-dec ck-effs] (defense/evaluate-dtls-pre-auth-cookie
-                                                    dst0 {:transport-ip remote-ip
-                                                          :cookie (:pre-auth-cookie agent-node)
-                                                          :now-ms now-ms})]
+                             [dst1 ck-dec ck-effs] (if bypass-ck?
+                                                     [dst0 {:action :allow :cookie-required? false} []]
+                                                     (defense/evaluate-dtls-pre-auth-cookie
+                                                      dst0 {:transport-ip remote-ip
+                                                            :cookie (:pre-auth-cookie agent-node)
+                                                            :now-ms now-ms}))]
                          (if (not= :allow (:action ck-dec))
                            (do
                              (vreset! conn-def-box [ck-dec (into (vec p-effs) ck-effs)])
@@ -5137,12 +5152,12 @@
                 (log-diagnostic! eff))]
         (cond
           (contains? #{:drop :ban :challenge} (:action conn-dec))
-          (try (api/close! agent-node) (catch :default _ nil))
+          (safe-close-dc! agent-node)
 
           (>= active-cnt state-root/default-max-agent-conns)
           (do
             (log-diag! :agent-conn-cap-exceeded :active active-cnt :cap state-root/default-max-agent-conns)
-            (try (api/close! agent-node) (catch :default _ nil)))
+            (safe-close-dc! agent-node))
 
           :else
           (let [conn-key (make-io-cell [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq inc0))])
@@ -5203,7 +5218,7 @@
                                 (doseq [eff effects]
                                   (log-diagnostic! eff))
                                 (when close?
-                                  (try (api/close! agent-node) (catch :default _ nil))))
+                                  (safe-close-dc! agent-node)))
                               (let [unwrap-opts (server-shared/build-agent-unwrap-opts (:config ctx))
                                     u-res (server-shared/unwrap-server-agent-event-and-track payload unwrap-opts)
                                     m-res (record-node-env2-metric! (:metric-event u-res) ctx)
@@ -5227,7 +5242,7 @@
                                         (doseq [eff (concat inv-effs effects)]
                                           (log-diagnostic! eff))
                                         (when close?
-                                          (try (api/close! agent-node) (catch :default _ nil)))))
+                                          (safe-close-dc! agent-node))))
                                     (when agent-conns
                                       (apply-mesh-conn-event! agent-conns @conn-key
                                                               {:type :invalid-frame :generation @node-gen :node agent-node :error "invalid-agent-envelope"})))
@@ -5301,7 +5316,7 @@
                                                               agent-conns expected-k
                                                               {:type :reap :generation expected-gen :now-ms (.now js/Date)}
                                                               {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
-                                                           (try (api/close! agent-node) (catch :default _ nil)))
+                                                           (safe-close-dc! agent-node))
                                                          (log-diag! :ignored-stale-ephemeral-close
                                                                     :detail (:reason dec)
                                                                     :conn-key expected-k
@@ -5501,20 +5516,20 @@
                                   (cond-> {:pubkey pubkey
                                            :account (when-let [a (get (:ledger st) pubkey)] (into (sorted-map) a))
                                            :spendable (sm/spendable-balance st pubkey)
-                                           :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))}
+                                           :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
                                     snap (assoc :snapshot snap))
 
                                   include-escrows?
                                   {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
                                    :escrows (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:escrows st)))
-                                   :failed-receipts-count (long (or (:failed-receipts-count st) 0))
+                                   :failed-receipts-count (long0 (:failed-receipts-count st))
                                    :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                                   :epoch (long (or (:epoch st) 0))
-                                   :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))}
+                                   :epoch (long0 (:epoch st))
+                                   :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
 
                                   :else
                                   {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
-                                   :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))})]
+                                   :finalized-epoch (long0 (:last-executed-finalized-epoch st))})]
                        (send-text! res 200 (str (pr-str resp) "\n") method))
 
                      :else
@@ -5681,18 +5696,18 @@
       :initial-delay-ms 15000
       :read-epochs-fn (fn []
                         (let [st @state-atom]
-                          {:head-epoch (long (or (:epoch st) 0))
-                           :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))}))
+                          {:head-epoch (long0 (:epoch st))
+                           :finalized-epoch (long0 (:last-executed-finalized-epoch st))}))
       :auth-fn (fn [] {:auth-pub (:pubkey-hex identity) :auth-priv (:privkey-bytes identity)})
       :build-metrics-fn
       (fn [rtm]
         (let [st @state-atom
               peers-up (count (filter (fn [[_ v]] (= :open (:phase v))) @peer-conns))
               conn-diag (core-mesh/mesh-conn-diagnostics-summary @peer-conns nil)
-              failed-now (long (or (:failed-receipts-count st) 0))
-              verr-now (long (or (:validator-event-error-count rtm) 0))]
-          {:head-epoch (long (or (:epoch st) 0))
-           :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))
+              failed-now (long0 (:failed-receipts-count st))
+              verr-now (long0 (:validator-event-error-count rtm))]
+          {:head-epoch (long0 (:epoch st))
+           :finalized-epoch (long0 (:last-executed-finalized-epoch st))
            :rate-counters {:failed failed-now :verr verr-now}
            :service-counters-fn
            (fn [d]
@@ -5702,12 +5717,12 @@
               :failed-receipts-last-60s (:failed d)
               :validator-event-errors verr-now
               :validator-event-errors-last-60s (:verr d)
-              :notarized-count (+ (count (:notarized-blocks st)) (long (or (:pruned-notarized-count st) 0)))
-              :finalized-count (+ (count (:finalized-blocks st)) (long (or (:pruned-finalized-count st) 0)))})
+              :notarized-count (+ (count (:notarized-blocks st)) (long0 (:pruned-notarized-count st)))
+              :finalized-count (+ (count (:finalized-blocks st)) (long0 (:pruned-finalized-count st)))})
            :defense-counters
            {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) 0))
             :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) 0))
-            :corrupt-block-depth-repaired (long (or (get-in st [:diagnostics :corrupt-block-depth-repaired]) 0))}}))
+            :corrupt-block-depth-repaired (long0 (get-in st [:diagnostics :corrupt-block-depth-repaired]))}}))
       :publish-fn
       (fn [{:keys [nid now-ms auth-pub auth-priv pub-atom pub head-epoch finalized-epoch]}]
         (let [blob (data/make-blob (:edn-bytes pub) "application/edn")
@@ -6212,7 +6227,7 @@
                                                           :status (:status res)
                                                           :reason (err-or res :http-fetch-failed)
                                                           :aborted-mid-body? (true? (:aborted-mid-body? res))
-                                                          :received-bytes (long (or (:received-bytes res) 0))
+                                                          :received-bytes (long0 (:received-bytes res))
                                                           :generation gen}
                                                    (:total-bytes res) (assoc :total-bytes (:total-bytes res))
                                                    (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
@@ -6373,7 +6388,7 @@
              (if loaded-state
                (swap! runtime-metrics-atom update :last-saved-snapshots assoc (str snapshot-file)
                       {:saved-at-ms (.now js/Date)
-                       :finalized-epoch (long (or (:last-executed-finalized-epoch initial-state) 0))
+                       :finalized-epoch (long0 (:last-executed-finalized-epoch initial-state))
                        :saved-count 0})
                (save-validator-state-to-disk!
                 snapshot-file @state-atom true
@@ -6456,9 +6471,15 @@
                                      (not= (int ingress-tcp-port-raw) agent-tcp-port))
                             (int ingress-tcp-port-raw))
          peer-ice-pwds (root-path-cursor validator-root-atom :peer-ice-pwds)
+         _ (when-not (:embedded? opts) (apply-pre-auth-cookie-config! config))
          agent-listen-base {:cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
          agent-conn-cb {:on-connection (make-node-agent-connection-handler ctx peer-ice-pwds)}
-         agent-listener (when listen-agents? (api/listen! (assoc agent-listen-base :port agent-port) agent-conn-cb))
+         agent-cookie-fn (server-shared/make-pre-auth-cookie-callback
+                          {:defense-atom runtime-metrics-atom
+                           :active-conns-fn #(if agent-conns (core-mesh/live-agent-conns-count @agent-conns) 0)
+                           :on-diagnose! log-diagnostic!})
+         agent-listener (when listen-agents?
+                          (api/listen! (assoc agent-listen-base :port agent-port :pre-auth-cookie-fn agent-cookie-fn) agent-conn-cb))
          agent-tcp-listener (when listen-agents? (api/listen-tcp! (assoc agent-listen-base :port agent-tcp-port) agent-conn-cb))
          ingress-tcp-listener (when (and listen-agents? ingress-tcp-port)
                                 (api/listen-tcp! (assoc agent-listen-base :port ingress-tcp-port) agent-conn-cb))
@@ -6498,9 +6519,9 @@
                  (js/clearTimeout init-timer)
                  (when-let [iv @interval-atom] (js/clearInterval iv))
                  (when-let [srv @http-srv-atom] (safe-close! srv))
-                 (when agent-listener (try (api/close! agent-listener) (catch :default _ nil)))
-                 (when agent-tcp-listener (try (api/close! agent-tcp-listener) (catch :default _ nil)))
-                 (when ingress-tcp-listener (try (api/close! ingress-tcp-listener) (catch :default _ nil)))
+                 (when agent-listener (safe-close-dc! agent-listener))
+                 (when agent-tcp-listener (safe-close-dc! agent-tcp-listener))
+                 (when ingress-tcp-listener (safe-close-dc! ingress-tcp-listener))
                  (when-let [sf (a-get val-aux-atom :stun-handle :stop-fn)] (try (sf) (catch :default _ nil)))
                  (doseq [[peer-hex _] @peer-conns]
                    (apply-mesh-conn-event! peer-conns peer-hex {:type :shutdown}))
@@ -6694,16 +6715,16 @@
               conn-diag (when v-peer-conns (core-mesh/mesh-conn-diagnostics-summary v-peer-conns nil))
               rt-shell (when-let [sa (:shell-atom rt)] @sa)
               active-waiters (if waiters-atom (reduce-kv (fn [acc _ s] (+ acc (count s))) 0 @waiters-atom) 0)
-              failed-now (long (or (:failed-receipts-count vst) 0))
-              verr-now (long (or (:validator-event-error-count rtm) 0))
-              http-5xx-now (long (or (:http-5xx-count rtm) 0))]
+              failed-now (long0 (:failed-receipts-count vst))
+              verr-now (long0 (:validator-event-error-count rtm))
+              http-5xx-now (long0 (:http-5xx-count rtm))]
           {:head-epoch (long (or (:epoch vst) (:epoch inst) 0))
            :finalized-epoch (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
            :rate-counters {:failed failed-now :verr verr-now :http-5xx http-5xx-now}
            :service-counters-fn
            (fn [d]
              {:pointer-count (count (get-in inst [:data :pointers] {}))
-              :poll-count (long (or (get-in rtm [:poll-telemetry :poll-count]) 0))
+              :poll-count (long0 (get-in rtm [:poll-telemetry :poll-count]))
               :active-waiters active-waiters
               :http-5xx-last-60s (:http-5xx d)
               :validator-event-errors verr-now
@@ -6768,7 +6789,7 @@
                  pressure-state (or (get-in m [:defense-state :pressure-state]) :nominal)
                  hb-state (or (:peer-heartbeat-state m) {})
                  max-backed-off (reduce (fn [acc [_ v]]
-                                          (max acc (long (or (:backed-off-interval-ms v) 0))))
+                                          (max acc (long0 (:backed-off-interval-ms v))))
                                         0 hb-state)
                  eff-hb-timeout (core-infra/effective-heartbeat-timeout-ms
                                  {:pressure-state pressure-state
@@ -6783,7 +6804,7 @@
                      p-rec (get hb-state pid)
                      plan (core-infra/plan-peer-heartbeat-probe
                            {:pressure-state pressure-state
-                            :consecutive-failures (long (or (:consecutive-failures p-rec) 0))
+                            :consecutive-failures (long0 (:consecutive-failures p-rec))
                             :base-interval-ms hb-ms
                             :last-probe-ms (:last-probe-ms p-rec)
                             :now-ms now-ms})]
@@ -7069,6 +7090,39 @@
         (finally (.closeSync ^js node-fs fd)))
       (try (.chmodSync ^js node-fs wfile 0600) (catch :default _ nil)))))
 
+(defn- install-graceful-shutdown!
+  "BIP-025 §4.4 5s hard-exit watchdog + SIGTERM/SIGINT graceful shutdown installer."
+  [{:keys [mark-shutting-down? on-pre-stop! on-stop! on-exit!]}]
+  (let [env-ms (fn [k d]
+                 (let [raw (aget (.-env js/process) k)
+                       parsed (if raw (js/parseInt raw 10) 0)]
+                   (if (pos-parsed? parsed) (long parsed) d)))
+        watchdog-ms (env-ms "BITECHO_SHUTDOWN_WATCHDOG_MS" 5000)
+        hang-ms (env-ms "BITECHO_TEST_HANG_SHUTDOWN_MS" 0)
+        shutting-down? (make-io-cell false)
+        shutdown! (fn []
+                    (when (compare-and-set! shutting-down? false true)
+                      (when mark-shutting-down?
+                        (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :mark-shutting-down}))
+                      (let [wd (js/setTimeout
+                                (fn []
+                                  (try-nil #(.write (.-stderr js/process)
+                                                    (str (.stringify js/JSON #js {:event "diagnose" :reason "shutdown-watchdog-forced-exit" :timeout_ms watchdog-ms}) "\n")))
+                                  (.exit js/process 124))
+                                watchdog-ms)
+                            pre-p (if (pos? hang-ms)
+                                    (js/Promise. (fn [resolve _] (js/setTimeout #(resolve true) hang-ms)))
+                                    (js/Promise.resolve true))]
+                        (-> pre-p
+                            (.then (fn [_] (if on-pre-stop! (on-pre-stop!) true)))
+                            (.then (fn [_]
+                                     (when on-stop! (on-stop!))
+                                     (js/clearTimeout wd)
+                                     (.exit js/process 0)))))))]
+    (when on-exit! (.on js/process "exit" (fn [_] (on-exit!))))
+    (.on js/process "SIGTERM" shutdown!)
+    (.on js/process "SIGINT" shutdown!)))
+
 (defn start-infra-node!
   "Starts the complete Node.js infra-node stack (`runtime`, `dns`, `http`, `https`+`CONNECT`, `smtp`, `diag`, `heartbeat`).
    Enforces OS-atomic `serve.lock` single-instance guard (BIP-022 Stage B Row 10)."
@@ -7076,6 +7130,7 @@
   (let [state-dir (or (:state-dir config) ".bitecho-node-infra")
         _ (when-not (.existsSync node-fs state-dir)
             (.mkdirSync node-fs state-dir #js {:recursive true}))
+        _ (apply-pre-auth-cookie-config! config)
         tr-boot (verify-full-node-boot-trusted-root! (assoc config :state-dir state-dir))
         lock-res (when (:ok? tr-boot)
                    (if (:skip-single-instance-lock? config)
@@ -7186,7 +7241,7 @@
                        :max-smtp-line-bytes state-root/default-max-smtp-line-bytes}
                       {:http-waiters (fn [wake-fn] (when (fn? wake-fn) (try (wake-fn) (catch :default _ nil))))
                        :http-passthrough (fn [destroy-fn] (when (fn? destroy-fn) (try (destroy-fn) (catch :default _ nil))))
-                       :mesh-agent-conns (fn [conn] (when-let [n (:node conn)] (try (api/close! n) (catch :default _ nil))))
+                       :mesh-agent-conns (fn [conn] (when-let [n (:node conn)] (safe-close-dc! n)))
                        :mesh-peer-ice-pwds (fn [x]
                                              (when-let [pwds-atom (a-get rt-atom :validator-node :peer-ice-pwds)]
                                                (when-let [u (if (map? x) (:ufrag x) x)]
@@ -7386,7 +7441,7 @@
           (when (:auto-update-pointer config)
             (when-let [stop-upd (start-full-node-auto-updater!
                                  node-id config
-                                 #(doseq [f @stop-fns] (try (f) (catch :default _ nil)))
+                                 #(doseq [f @stop-fns] (try-nil f))
                                  {:rt rt})]
               (swap! stop-fns conj stop-upd)))
 
@@ -7515,51 +7570,15 @@
             (maybe-emit-ready!))
 
       ;; Graceful shutdown on SIGTERM / SIGINT / exit with BIP-025 §4.4 5s hard exit watchdog (V4)
-          (let [watchdog-ms (let [raw (aget (.-env js/process) "BITECHO_SHUTDOWN_WATCHDOG_MS")
-                                  parsed (if raw (js/parseInt raw 10) 0)]
-                              (if (pos-parsed? parsed)
-                                (long parsed)
-                                5000))
-                hang-ms (let [raw (aget (.-env js/process) "BITECHO_TEST_HANG_SHUTDOWN_MS")
-                              parsed (if raw (js/parseInt raw 10) 0)]
-                          (if (pos-parsed? parsed)
-                            (long parsed)
-                            0))
-                shutting-down? (make-io-cell false)
-                shutdown! (fn []
-                            (when (compare-and-set! shutting-down? false true)
-                              (swap! runtime-metrics-atom
-                                     status-core/transition-full-node-runtime-metrics
-                                     {:type :mark-shutting-down})
-                              (let [wd (js/setTimeout
-                                        (fn []
-                                          (try
-                                            (.write (.-stderr js/process)
-                                                    (str (.stringify js/JSON
-                                                                     #js {:event "diagnose"
-                                                                          :reason "shutdown-watchdog-forced-exit"
-                                                                          :timeout_ms watchdog-ms})
-                                                         "\n"))
-                                            (catch :default _ nil))
-                                          (.exit js/process 124))
-                                        watchdog-ms)
-                                    pre-flush-p (if (pos? hang-ms)
-                                                  (js/Promise. (fn [resolve _] (js/setTimeout #(resolve true) hang-ms)))
-                                                  (js/Promise.resolve true))]
-                                (-> pre-flush-p
-                                    (.then (fn [_]
-                                             (persist-env2-shadow-pins! (resolve-shadow-pin-policy @rt-atom) true)
-                                             (-> (flush-pending-pointer-snapshot!)
-                                                 (.catch (fn [_] nil)))))
-                                    (.then (fn [_]
-                                             (doseq [f @stop-fns]
-                                               (try (f) (catch :default _ nil)))
-                                             (release-full-node-lock! state-dir my-lock-pid my-lock-token)
-                                             (js/clearTimeout wd)
-                                             (.exit js/process 0)))))))]
-            (.on js/process "exit" (fn [_] (release-full-node-lock! state-dir my-lock-pid my-lock-token)))
-            (.on js/process "SIGTERM" shutdown!)
-            (.on js/process "SIGINT" shutdown!)))))))
+          (install-graceful-shutdown!
+           {:mark-shutting-down? true
+            :on-pre-stop! (fn []
+                            (persist-env2-shadow-pins! (resolve-shadow-pin-policy @rt-atom) true)
+                            (-> (flush-pending-pointer-snapshot!) (.catch (fn [_] nil))))
+            :on-stop! (fn []
+                        (doseq [f @stop-fns] (try-nil f))
+                        (release-full-node-lock! state-dir my-lock-pid my-lock-token))
+            :on-exit! #(release-full-node-lock! state-dir my-lock-pid my-lock-token)}))))))
 
 ;; =============================================================================
 ;; 10. Deterministic `--self-test` & CLI Entry Point
@@ -7706,43 +7725,11 @@
                (let [r (apply-startup-cold-root-recovery! sa (:state-dir cfg) rec-cid cfg)]
                  (when-not (:ok? r)
                    (js/console.error (str "FATAL: --cold-root-recovery-cid failed verification: " (name (err-or r :cold-root-recovery-rejected))))
-                   (.exit js/process 1)))))
-         watchdog-ms (let [raw (aget (.-env js/process) "BITECHO_SHUTDOWN_WATCHDOG_MS")
-                           parsed (if raw (js/parseInt raw 10) 0)]
-                       (if (pos-parsed? parsed)
-                         (long parsed)
-                         5000))
-         hang-ms (let [raw (aget (.-env js/process) "BITECHO_TEST_HANG_SHUTDOWN_MS")
-                       parsed (if raw (js/parseInt raw 10) 0)]
-                   (if (pos-parsed? parsed)
-                     (long parsed)
-                     0))
-         shutting-down? (make-io-cell false)
-         shutdown! (fn []
-                     (when (compare-and-set! shutting-down? false true)
-                       (let [wd (js/setTimeout
-                                 (fn []
-                                   (try
-                                     (.write (.-stderr js/process)
-                                             (str (.stringify js/JSON
-                                                              #js {:event "diagnose"
-                                                                   :reason "shutdown-watchdog-forced-exit"
-                                                                   :timeout_ms watchdog-ms})
-                                                  "\n"))
-                                     (catch :default _ nil))
-                                   (.exit js/process 124))
-                                 watchdog-ms)
-                             pre-flush-p (if (pos? hang-ms)
-                                           (js/Promise. (fn [resolve _] (js/setTimeout #(resolve true) hang-ms)))
-                                           (js/Promise.resolve true))]
-                         (-> pre-flush-p
-                             (.then (fn [_]
-                                      (println "Shutting down Bitecho node...")
-                                      (try ((:stop! node)) (catch :default _ nil))
-                                      (js/clearTimeout wd)
-                                      (.exit js/process 0)))))))]
-     (.on js/process "SIGTERM" shutdown!)
-     (.on js/process "SIGINT" shutdown!))))
+                   (.exit js/process 1)))))]
+     (install-graceful-shutdown!
+      {:on-stop! (fn []
+                   (println "Shutting down Bitecho node...")
+                   (try-nil #((:stop! node))))}))))
 
 (defn- cmd-print-identity!
   [config-file]

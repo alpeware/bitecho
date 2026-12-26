@@ -322,6 +322,7 @@
    "--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc" "--require-pqc-validator-qc"
    "--envelope-v2-read" "--envelope-v2-emit" "--envelope-v2-pin-enforce"
    "--envelope-v2-pin-persist" "--envelope-v2-unpin-epoch"
+   "--pre-auth-cookie-enforce" "--pre-auth-cookie-force"
    "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"
    "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
