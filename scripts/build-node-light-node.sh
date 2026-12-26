@@ -134,10 +134,15 @@ fi
 TMP_STATE_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_STATE_DIR}"' EXIT
 
-SMOKE_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" identity --state-dir "${TMP_STATE_DIR}")
+SMOKE_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" get --state-dir "${TMP_STATE_DIR}" --ephemeral-keystore)
 echo "Smoke check output: ${SMOKE_OUT}"
 if [[ "${SMOKE_OUT}" != *'"ok":true'* || "${SMOKE_OUT}" != *'"pubkey":'* ]]; then
   echo "ERROR: Smoke check failed for dist/bitecho-light-node.cjs!" >&2
+  exit 1
+fi
+DEPRECATED_OUT=$("${NODE_BIN}" "dist/bitecho-light-node.cjs" identity --state-dir "${TMP_STATE_DIR}" --ephemeral-keystore 2>&1 || true)
+if [[ "${DEPRECATED_OUT}" != *'"deprecated-top-level-verb"'* ]]; then
+  echo "ERROR: Deprecated top-level verb 'identity' did not fail closed!" >&2
   exit 1
 fi
 
@@ -157,7 +162,7 @@ Node: node1 (local-smoke)
   ICE Credentials:   ufrag=1ec0ae74 pwd=d928f1aac56a0d6e6fdda551
 EOF
 
-SERVE_OUT=$( (sleep 0.5; echo '{"cmd":"storage-put","subnet_id":"bitecho.org/smoke","slot":"smoke-slot","text":"hello-advanced","local_only":true}'; sleep 0.5; echo '{"cmd":"status"}'; sleep 0.5) | timeout 8 "${NODE_BIN}" "dist/bitecho-light-node.cjs" serve --state-dir "${TMP_STATE_DIR}" --bootstrap "${TMP_STATE_DIR}/bootstrap.txt" --transport tcp --ingress-tcp-port 0 2>&1 || true)
+SERVE_OUT=$( (sleep 0.5; echo '{"cmd":"storage-put","subnet_id":"bitecho.org/smoke","slot":"smoke-slot","text":"hello-advanced","local_only":true}'; sleep 0.5; echo '{"cmd":"status"}'; sleep 0.5) | timeout 8 "${NODE_BIN}" "dist/bitecho-light-node.cjs" serve --state-dir "${TMP_STATE_DIR}" --bootstrap "${TMP_STATE_DIR}/bootstrap.txt" --ephemeral-keystore --transport tcp --ingress-tcp-port 0 2>&1 || true)
 echo "Serve smoke check output: ${SERVE_OUT}"
 if [[ "${SERVE_OUT}" == *"descriptor-file-not-found"* || "${SERVE_OUT}" == *"IWithMeta"* || "${SERVE_OUT}" == *"alter-meta!"* || "${SERVE_OUT}" == *"TypeError"* ]]; then
   echo "ERROR: Serve smoke check failed for dist/bitecho-light-node.cjs!" >&2
