@@ -231,12 +231,14 @@
 
 #?(:clj
    (deftest ^:fast test-lgb1-node-ephemeral-memory-wired
-     (testing "L-GB-1 Node.js light-node and full-node :ephemeral-memory branches call id-shared/generate-ephemeral-pqc-and-kem"
+     (testing "L-GB-1 Node.js light-node and full-node :ephemeral-memory branches delegate via id-shared/load-or-create-keystore-identity! -> generate-ephemeral-pqc-and-kem"
        (let [ln-src (slurp "src/bitecho/node_main.cljs")
              fn-src (slurp "src/bitecho/full_node_main.cljs")
+             id-shared-src (slurp "src/bitecho/shell/identity_shared.cljc")
              id-src (slurp "src/bitecho/shell/identity.clj")]
-         (is (str/includes? ln-src "id-shared/generate-ephemeral-pqc-and-kem"))
-         (is (str/includes? fn-src "id-shared/generate-ephemeral-pqc-and-kem"))
+         (is (str/includes? ln-src "id-shared/load-or-create-keystore-identity!"))
+         (is (str/includes? fn-src "id-shared/load-or-create-keystore-identity!"))
+         (is (str/includes? id-shared-src "generate-ephemeral-pqc-and-kem"))
          (is (str/includes? id-src "id-shared/generate-ephemeral-pqc-and-kem"))))))
 
 ;; =============================================================================

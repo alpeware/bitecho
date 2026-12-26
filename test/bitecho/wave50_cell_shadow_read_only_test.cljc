@@ -26,18 +26,18 @@
 (def ^:private gen-pos-amt
   (gen/choose 100 500000))
 
-(defspec ^{:doc "Wave 50: --cell-shadow-mode defaults to :disabled, accepts :shadow-read-only, and FAILS CLOSED on :genesis-reserved / :active-cutover."}
+(defspec ^{:doc "Wave 50 / Gate G-C2a: --cell-shadow-mode defaults to :disabled, accepts all 4 modes (:disabled, :shadow-read-only, :genesis-reserved, :active-cutover), enforces CLI > config-pointer precedence, and fails closed on invalid modes."}
   prop-wave50-cell-shadow-flag-parser-and-hold-enforcement 50
-  (prop/for-all [held-mode (gen/elements ["genesis-reserved" "active-cutover"])
+  (prop/for-all [cutover-mode (gen/elements ["genesis-reserved" "active-cutover"])
                  bad-mode (gen/elements ["shadow" "enabled" "true" "cutover" "" "active"])
                  sep (gen/elements ["=" " "])]
                 (let [mk-argv (fn [v] (if (= sep "=") [(str "--cell-shadow-mode=" v)] ["--cell-shadow-mode" v]))
                       p-def (flags/parse-cell-shadow-flags [])
                       p-dis (flags/parse-cell-shadow-flags (mk-argv "disabled"))
                       p-ro (flags/parse-cell-shadow-flags (mk-argv "shadow-read-only"))
-                      p-held (flags/parse-cell-shadow-flags (mk-argv held-mode))
+                      p-cut (flags/parse-cell-shadow-flags (mk-argv cutover-mode))
                       p-bad (flags/parse-cell-shadow-flags (mk-argv bad-mode))
-                      ;; Policy precedence: CLI > config-pointer > :disabled, held modes fail closed
+                      ;; Policy precedence: CLI > config-pointer > :disabled, invalid modes fail closed
                       r-ptr (flags/resolve-effective-cell-shadow-policy
                              {:cell-shadow-mode :disabled}
                              {:explicit-cli-keys #{}
@@ -46,18 +46,23 @@
                                   {:cell-shadow-mode :disabled}
                                   {:explicit-cli-keys #{:cell-shadow-mode}
                                    :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
-                      r-ptr-held (flags/resolve-effective-cell-shadow-policy
-                                  {:cell-shadow-mode :disabled}
-                                  {:explicit-cli-keys #{}
-                                   :config-pointer-override {:cell-shadow-mode (keyword held-mode)}})]
+                      r-ptr-cut (flags/resolve-effective-cell-shadow-policy
+                                 {:cell-shadow-mode :disabled}
+                                 {:explicit-cli-keys #{}
+                                  :config-pointer-override {:cell-shadow-mode (keyword cutover-mode)}})
+                      r-ptr-bad (flags/resolve-effective-cell-shadow-policy
+                                 {:cell-shadow-mode :disabled}
+                                 {:explicit-cli-keys #{}
+                                  :config-pointer-override {:cell-shadow-mode :bogus-mode}})]
                   (and (true? (:ok? p-def)) (= :disabled (:cell-shadow-mode p-def))
                        (true? (:ok? p-dis)) (= :disabled (:cell-shadow-mode p-dis))
                        (true? (:ok? p-ro)) (= :shadow-read-only (:cell-shadow-mode p-ro))
-                       (false? (:ok? p-held)) (= :cell-shadow-mode-held (:error p-held))
+                       (true? (:ok? p-cut)) (= (keyword cutover-mode) (:cell-shadow-mode p-cut))
                        (false? (:ok? p-bad))
                        (true? (:ok? r-ptr)) (= :shadow-read-only (:cell-shadow-mode r-ptr))
                        (true? (:ok? r-cli-wins)) (= :disabled (:cell-shadow-mode r-cli-wins))
-                       (false? (:ok? r-ptr-held)) (= :cell-shadow-mode-held (:error r-ptr-held))))))
+                       (true? (:ok? r-ptr-cut)) (= (keyword cutover-mode) (:cell-shadow-mode r-ptr-cut))
+                       (false? (:ok? r-ptr-bad))))))
 
 (defspec ^{:doc "Wave 50: Hydration & O(1) identical?-gated mirror preserve zero divergence across arbitrary legacy locked-value states."}
   prop-wave50-hydration-and-o1-mirror-zero-divergence 30
@@ -153,23 +158,25 @@
                                      (get-in (:state r1-on) [:rollup-ledger :escrows]))))
              (long (get-in sh1 [:totals-by-origin [:voucher-channel :ECHO]] 0))))))
 
-  (testing "server-shared/parse-window1-pqc-cli-flags & resolve-server-cell-shadow-policy wire --cell-shadow-mode fail-closed"
+  (testing "server-shared/parse-window1-pqc-cli-flags & resolve-server-cell-shadow-policy wire all 4 --cell-shadow-mode values and fail closed on invalid values"
     (let [def-cli (server-shared/parse-window1-pqc-cli-flags [])
           ro-cli (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=shadow-read-only"])
+          gr-cli (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=genesis-reserved"])
+          ac-cli (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=active-cutover"])
           ro-pol (server-shared/resolve-server-cell-shadow-policy ro-cli)
           sf (flags/security-flags->wire (flags/build-security-flags-echo {:cell-shadow-mode :shadow-read-only}))]
       (is (= :disabled (:cell-shadow-mode def-cli)))
       (is (= :shadow-read-only (:cell-shadow-mode ro-cli)))
+      (is (= :genesis-reserved (:cell-shadow-mode gr-cli)))
+      (is (= :active-cutover (:cell-shadow-mode ac-cli)))
       (is (contains? (:explicit-cli-keys ro-cli) :cell-shadow-mode))
       (is (true? (:ok? ro-pol)))
       (is (= :shadow-read-only (:cell-shadow-mode ro-pol)))
       (is (= "shadow-read-only" (get sf "cell_shadow_mode")))
       (is (thrown? #?(:clj Exception :cljs js/Error)
-                   (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=genesis-reserved"])))
-      (is (thrown? #?(:clj Exception :cljs js/Error)
-                   (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=active-cutover"])))))
+                   (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=bogus"])))))
 
-  (testing "core-mesh/build-initial-node-state & rebind-restored-state hydrate :cell-shadow in :shadow-read-only and fail closed on held modes"
+  (testing "core-mesh/build-initial-node-state & rebind-restored-state hydrate :cell-shadow in :shadow-read-only and fail closed on Schema v1 cutover / invalid modes"
     (let [kp (crypto/generate-keypair "w50-boot-node")
           pk (basalt/bytes->hex (:public kp))
           ident {:node-id :ns3 :pubkey-hex pk :keypair kp}
@@ -184,26 +191,27 @@
       (is (= :shadow-read-only (get-in reb-on [:cell-shadow :mode])))
       (is (= 2500 (get-in reb-on [:cell-shadow :totals-by-origin [:escrow :ECHO]])))
       (is (nil? (:cell-shadow reb-off)))
+      ;; Schema v1 state MUST fail closed on :active-cutover
       (is (thrown? #?(:clj Exception :cljs js/Error)
                    (core-mesh/build-initial-node-state {:node/id :ns3 :cell-shadow-mode :active-cutover} ident)))
-      ;; Lumen 785 M2: held mode in base EDN or :cell-shadow MUST NOT be masked by :disabled override
+      ;; Invalid mode in base EDN or :cell-shadow MUST NOT be masked by :disabled override
       (is (thrown? #?(:clj Exception :cljs js/Error)
                    (core-mesh/build-initial-node-state
-                    {:node/id :ns3 :cell-shadow-mode :active-cutover :domains {:cell-shadow {:cell-shadow-mode :disabled}}}
+                    {:node/id :ns3 :cell-shadow-mode :bogus :domains {:cell-shadow {:cell-shadow-mode :disabled}}}
                     ident)))
       (is (thrown? #?(:clj Exception :cljs js/Error)
                    (core-mesh/build-initial-node-state
-                    {:node/id :ns3 :cell-shadow {:cell-shadow-mode :genesis-reserved} :domains {:cell-shadow {:cell-shadow-mode :disabled}}}
+                    {:node/id :ns3 :cell-shadow {:cell-shadow-mode :bogus} :domains {:cell-shadow {:cell-shadow-mode :disabled}}}
                     ident)))
-      (is (= :cell-shadow-mode-held
+      (is (= :invalid-cell-shadow-config-override
              (:error (server-shared/resolve-server-cell-shadow-policy
-                      {:cell-shadow {:cell-shadow-mode :active-cutover}
+                      {:cell-shadow {:cell-shadow-mode :bogus}
                        :domains {:cell-shadow {:cell-shadow-mode :disabled}}}))))
-      (is (= :cell-shadow-mode-held
+      (is (= :invalid-cell-shadow-config-override
              (:error (flags/resolve-effective-cell-shadow-policy
                       {:cell-shadow-mode :disabled}
                       {:explicit-cli-keys #{:cell-shadow-mode}
-                       :config-pointer-override {:cell-shadow-mode :genesis-reserved}}))))))
+                       :config-pointer-override {:cell-shadow-mode :bogus}}))))))
 
   (testing "Vector 2007 M1 & M3: authoritative legacy record field names (:payer, :maintainer-pubkey, :owner-principal-id, :created-epoch, :expires-epoch, :expiry-epoch, :puzzle-hash), vault puzzle rotation, and statusz security_flags.cell_shadow_mode"
     (let [ph1 "1111111111111111111111111111111111111111111111111111111111111111"

@@ -1886,11 +1886,15 @@
                                    :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
                                    :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
                                    :cell-shadow-mode (or (get-in live-st [:cell-shadow :mode])
+                                                         (:cell-shadow-mode live-st)
+                                                         (get-in live-st [:config :cell-shadow-mode])
                                                          (:cell-shadow-mode cfg)
                                                          :disabled)})))
               :cell_shadow (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
                                            @sa)
                                  cs-mode (or (get-in live-st [:cell-shadow :mode])
+                                             (:cell-shadow-mode live-st)
+                                             (get-in live-st [:config :cell-shadow-mode])
                                              (get-in rt [:config :cell-shadow-mode])
                                              :disabled)]
                              (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode))
@@ -7638,6 +7642,18 @@
                   (cb {:sync_atomic_write_ok sync-ok?
                        :async_atomic_write_ok false}))))))
 
+(defn- cmd-genesis-reset!
+  "Offline Option B storage-preserving genesis reset snapshot transform (`GATE-C2A`)."
+  [args]
+  (server-shared/run-genesis-reset-cli!
+   args
+   {:read-file! #(let [b (.readFileSync node-fs %)] [(buf->u8 b) (.toString b "utf8")])
+    :write-file! #(node-shell/atomic-write-file! %1 (u8->buf %2) 0600)
+    :emit! #(println (js/JSON.stringify (clj->js %)))
+    :exit! #(.exit js/process %)
+    :apply-fn deploy/apply-option-b-genesis-reset-snapshot
+    :sanitize-fn state-root/sanitize-state-root-for-persistence}))
+
 (defn -main
   "CLI entry point for the Node.js full validator & infrastructure node."
   [& args]
@@ -7682,7 +7698,7 @@
                      :help true
                      :runtime "nodejs"
                      :version full-node-version
-                     :commands #js ["run" "infra-node" "print-identity" "print-fingerprint" "provision-mldsa65" "rotate-identity" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]}))
+                     :commands #js ["run" "infra-node" "genesis-reset" "print-identity" "print-fingerprint" "provision-mldsa65" "rotate-identity" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]}))
 
       (= first-arg "run")
       (try
@@ -7712,6 +7728,9 @@
 
       (= first-arg "validate-config")
       (cmd-validate-config! (second argv))
+
+      (= first-arg "genesis-reset")
+      (cmd-genesis-reset! (rest argv))
 
       (= first-arg "gen-keypair")
       (cmd-gen-keypair! (second argv))

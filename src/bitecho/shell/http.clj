@@ -2103,6 +2103,8 @@
                         @sa)
                   cs-pol (server-shared/resolve-server-cell-shadow-policy config)
                   cs-mode (or (get-in vst [:cell-shadow :mode])
+                              (:cell-shadow-mode vst)
+                              (get-in vst [:config :cell-shadow-mode])
                               (when (:ok? cs-pol) (:cell-shadow-mode cs-pol))
                               :disabled)
                   cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode)]

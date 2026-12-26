@@ -301,7 +301,7 @@
     :shells #{:full-node}
     :security-relevant? true
     :wired? true
-    :status :shadow-wired}
+    :status :enforcing}
    {:flag "--ephemeral-keystore"
     :config-key :ephemeral-keystore?
     :type :boolean
@@ -480,6 +480,9 @@
             :effects []
             :stdout-events []}))))))
 
+(def ^:private held-cell-shadow-modes #{})
+(def ^:private allowed-cell-shadow-modes #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
+
 (defn build-security-flags-echo
   "Constructs the canonical EDN `:security-flags` echo map required at startup and in
    `ctl/status` / `/statusz` (BIP-022 §4.1 A.1 + Step 3 Ceremony Window 1)."
@@ -520,7 +523,7 @@
                                (true? pre-auth-cookie-force?) :forced
                                (true? pre-auth-cookie-enforce?) :enforcing
                                :else :shadow)
-     :cell-shadow-mode (if (contains? #{:disabled :shadow-read-only} cell-shadow-mode)
+     :cell-shadow-mode (if (contains? allowed-cell-shadow-modes cell-shadow-mode)
                          cell-shadow-mode
                          :disabled)}))
 
@@ -556,7 +559,7 @@
      "pre_auth_cookie_enforce" ck-enf?
      "pre_auth_cookie_force" ck-frc?
      "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")
-     "cell_shadow_mode" (name (if (contains? #{:disabled :shadow-read-only} (:cell-shadow-mode echo))
+     "cell_shadow_mode" (name (if (contains? allowed-cell-shadow-modes (:cell-shadow-mode echo))
                                 (:cell-shadow-mode echo)
                                 :disabled))}))
 
@@ -698,18 +701,14 @@
               (assoc res :pre-auth-cookie-enforce? enf? :pre-auth-cookie-force? frc?
                      :pre-auth-cookie-status (cond frc? :forced enf? :enforcing :else :shadow)))))))))
 
-(def ^:private held-cell-shadow-modes #{:genesis-reserved :active-cutover})
-(def ^:private allowed-cell-shadow-modes #{:disabled :shadow-read-only})
-
 (defn- normalize-cell-shadow-mode
   [raw]
   (let [s (cond (keyword? raw) (name raw) (string? raw) (str/lower-case (str/trim raw)))]
     (when (and s (not (str/blank? s))) (keyword s))))
 
 (defn parse-cell-shadow-flags
-  "Pure Wave 50 strict CLI parser for `--cell-shadow-mode` (`disabled` | `shadow-read-only`,
-   default `:disabled`). Strictly FAILS CLOSED with `:cell-shadow-mode-held` on `genesis-reserved`
-   or `active-cutover` until explicit human hold lift."
+  "Pure Gate G-C2a strict CLI parser for `--cell-shadow-mode` (`disabled` | `shadow-read-only` |
+   `genesis-reserved` | `active-cutover`, default `:disabled`). Fails closed on unknown values."
   [args]
   (let [argv (vec (or args []))
         n (count argv)]
@@ -731,17 +730,18 @@
                   :else {:ok? false :error :invalid-cell-shadow-flag :flag "--cell-shadow-mode" :value raw})))))))))
 
 (defn resolve-effective-cell-shadow-policy
-  "Pure Wave 50 resolver uniting CLI `--cell-shadow-mode` with optional `:domains :cell-shadow`
-   config-pointer override (`CLI > config-pointer-override > :disabled`). Strictly fails closed
-   on `:genesis-reserved` / `:active-cutover` (`:cell-shadow-mode-held`) whether requested in
-   CLI/EDN config or in any config-pointer override (never masked by `:disabled`)."
+  "Pure Gate G-C2a resolver uniting CLI `--cell-shadow-mode` with optional `:domains :cell-shadow`
+   config-pointer override (`CLI > config-pointer-override > :disabled`). Fails closed on invalid
+   or held modes in any layer (never masked by `:disabled`)."
   [cli-flags {:keys [explicit-cli-keys config-pointer-override]}]
-  (let [base-mode (if-let [m (when (map? cli-flags) (:cell-shadow-mode cli-flags))]
-                    (normalize-cell-shadow-mode m) :disabled)
+  (let [has-base? (and (map? cli-flags) (contains? cli-flags :cell-shadow-mode) (some? (:cell-shadow-mode cli-flags)))
+        base-raw (when has-base? (:cell-shadow-mode cli-flags))
+        base-mode (if has-base? (normalize-cell-shadow-mode base-raw) :disabled)
         exp-set (set (or explicit-cli-keys #{}))
         ovr (when (map? config-pointer-override) config-pointer-override)
-        ovr-kw (when (and ovr (contains? ovr :cell-shadow-mode) (some? (:cell-shadow-mode ovr)))
-                 (normalize-cell-shadow-mode (:cell-shadow-mode ovr)))
+        has-ovr? (and ovr (contains? ovr :cell-shadow-mode) (some? (:cell-shadow-mode ovr)))
+        ovr-raw (when has-ovr? (:cell-shadow-mode ovr))
+        ovr-kw (when has-ovr? (normalize-cell-shadow-mode ovr-raw))
         eff-raw (if (and ovr (contains? ovr :cell-shadow-mode) (not (exp-set :cell-shadow-mode)))
                   (:cell-shadow-mode ovr) base-mode)
         eff-kw (if (nil? eff-raw) :disabled (normalize-cell-shadow-mode eff-raw))]
@@ -750,6 +750,8 @@
       (held-cell-shadow-modes base-mode) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested base-mode}
       (held-cell-shadow-modes ovr-kw) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested ovr-kw}
       (held-cell-shadow-modes eff-kw) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested eff-kw}
+      (and has-base? (not (allowed-cell-shadow-modes base-mode))) {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value base-raw}
+      (and has-ovr? (not (allowed-cell-shadow-modes ovr-kw))) {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value ovr-raw}
       (allowed-cell-shadow-modes eff-kw) {:ok? true :cell-shadow-mode eff-kw}
       :else {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value eff-raw})))
 

@@ -233,6 +233,7 @@
    :known-receipt-ids
    :executed-receipt-ids
    :settled-escrow-ids
+   :chartered-vaults
    :voted-epochs
    :equivocated-voters
    :global-echo-sample
@@ -1061,64 +1062,77 @@
 (defn extract-top-level-overrides
   "Extracts and normalizes treasury, custody, validator-keys, and ledger overrides from config."
   [cfg cluster-cfg]
-  (let [resolve-opt-bytes (fn [v] (when v (resolve-pubkey-bytes v)))
-        tp-raw (or (:treasury-privkey cfg)
-                   (get-in cfg [:protocol :treasury-privkey])
-                   (get-in cluster-cfg [:treasury-privkey]))
-        cp-raw (or (:custody-privkey cfg)
-                   (get-in cfg [:protocol :custody-privkey])
-                   (get-in cluster-cfg [:custody-privkey]))
-        vk-raw (or (:validator-keys cfg)
-                   (get-in cfg [:protocol :validator-keys])
-                   (get-in cluster-cfg [:validator-keys]))
-        req-pqc-qc? (boolean (or (:require-pqc-validator-qc? cfg)
-                                 (get-in cfg [:protocol :require-pqc-validator-qc?])
-                                 (get-in cluster-cfg [:require-pqc-validator-qc?])))]
-    (cond-> {:require-pqc-validator-qc? req-pqc-qc?}
-      vk-raw (assoc :validator-keys (sm/normalize-validator-keys vk-raw))
-      (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger]))
-      (assoc :genesis-ledger (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger])))
+  (let [pick (fn [k] (or (get cfg k) (get-in cfg [:protocol k]) (get cluster-cfg k) (get-in cluster-cfg [:protocol k])))
+        tp (pick :treasury-privkey)
+        cp (pick :custody-privkey)
+        vk (pick :validator-keys)]
+    (reduce (fn [m k] (if-let [v (or (get cfg k) (get cluster-cfg k))] (assoc m k v) m))
+            (cond-> {:require-pqc-validator-qc? (boolean (pick :require-pqc-validator-qc?))}
+              vk (assoc :validator-keys (sm/normalize-validator-keys vk))
+              tp (assoc :treasury-privkey (resolve-pubkey-bytes tp))
+              cp (assoc :custody-privkey (resolve-pubkey-bytes cp))
+              (pick :bootstrap-sunset-epoch) (assoc :bootstrap-sunset-epoch (pick :bootstrap-sunset-epoch)))
+            [:genesis-ledger :treasury-pubkey :custody-pubkey :custody-allocations])))
 
-      (or (:treasury-pubkey cfg) (get-in cluster-cfg [:treasury-pubkey]))
-      (assoc :treasury-pubkey (or (:treasury-pubkey cfg) (get-in cluster-cfg [:treasury-pubkey])))
-
-      tp-raw (assoc :treasury-privkey (resolve-opt-bytes tp-raw))
-
-      (or (:custody-pubkey cfg) (get-in cluster-cfg [:custody-pubkey]))
-      (assoc :custody-pubkey (or (:custody-pubkey cfg) (get-in cluster-cfg [:custody-pubkey])))
-
-      cp-raw (assoc :custody-privkey (resolve-opt-bytes cp-raw))
-
-      (or (:custody-allocations cfg) (get-in cluster-cfg [:custody-allocations]))
-      (assoc :custody-allocations (or (:custody-allocations cfg) (get-in cluster-cfg [:custody-allocations])))
-
-      (or (:bootstrap-sunset-epoch cfg)
-          (get-in cfg [:protocol :bootstrap-sunset-epoch])
-          (get-in cluster-cfg [:bootstrap-sunset-epoch])
-          (get-in cluster-cfg [:protocol :bootstrap-sunset-epoch]))
-      (assoc :bootstrap-sunset-epoch
-             (or (:bootstrap-sunset-epoch cfg)
-                 (get-in cfg [:protocol :bootstrap-sunset-epoch])
-                 (get-in cluster-cfg [:bootstrap-sunset-epoch])
-                 (get-in cluster-cfg [:protocol :bootstrap-sunset-epoch]))))))
+(defn- parse-cluster-topology
+  [cluster-cfg]
+  (let [nodes-cfg (get cluster-cfg :nodes {})
+        node-pk #(if (keyword? %) (get-in nodes-cfg [% :pubkey]) %)
+        validators (vec (sort (keep node-pk (or (:validators cluster-cfg) (keys nodes-cfg)))))
+        raw-mesh (:mesh-nodes cluster-cfg)
+        cfg-mesh (cond
+                   (map? raw-mesh) (into {} (keep (fn [[k w]] (when-let [pk (node-pk k)] [pk (double (or w 1.0))]))) raw-mesh)
+                   (coll? raw-mesh) (into {} (keep (fn [v] (when-let [pk (node-pk v)] [pk 1.0]))) raw-mesh)
+                   :else nil)
+        peer-entries (for [[_ ninfo] nodes-cfg
+                           :let [pk (:pubkey ninfo) pk-bytes (resolve-pubkey-bytes pk)]
+                           :when (some? pk-bytes)]
+                       [(if (string? pk) pk (basalt/bytes->hex pk-bytes)) pk-bytes])]
+    {:nodes-cfg nodes-cfg :validators validators :cfg-mesh cfg-mesh :peer-entries peer-entries}))
 
 (declare rebind-restored-state)
 
 (defn- apply-cell-shadow-boot-policy
-  "Wave 50: Resolves `--cell-shadow-mode` (`CLI > :domains :cell-shadow / :cell-shadow > :disabled`),
-   failing closed on held/invalid modes, hydrating ephemeral `:cell-shadow` when `:shadow-read-only`,
-   or stripping `:cell-shadow` when `:disabled`."
+  "Gate G-C2a: Resolves `--cell-shadow-mode` across all 4 modes (`:disabled`, `:shadow-read-only`,
+   `:genesis-reserved`, `:active-cutover`), stamping `[:config :cell-shadow-mode]` and `:cell-shadow-mode`,
+   and enforcing Schema v2 + 64-hex `:network-genesis-cid` + fail-closed parity on cutover."
   [state cfg]
   (let [pol (flags/resolve-config-cell-shadow-policy cfg)]
     (when-not (:ok? pol)
       (throw (ex-info (str "Cell-shadow policy rejected: " (name (or (:error pol) :invalid-cell-shadow-policy))) pol)))
-    (if (= :shadow-read-only (:cell-shadow-mode pol))
-      (let [[sh _] (cell-shadow/hydrate-shadow-from-legacy-state
-                    state
-                    {:mode :shadow-read-only
-                     :network-uri (or (get-in state [:config :network-uri]) (:network-uri state) "devnet.bitecho.org")})]
-        (assoc state :cell-shadow sh))
-      (dissoc state :cell-shadow))))
+    (let [mode (:cell-shadow-mode pol)
+          net-uri (or (get-in state [:config :network-uri]) (:network-uri state) "devnet.bitecho.org")
+          gen-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
+          schema-ver (long (or (get-in state [:config :snapshot-schema-version]) (:snapshot-schema-version state) 1))
+          st0 (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))]
+      (if (= :disabled mode)
+        (dissoc st0 :cell-shadow)
+        (do
+          (when (and (#{:genesis-reserved :active-cutover} mode) (< schema-ver 2))
+            (throw (ex-info (str "Cell-shadow " mode " requires Snapshot Schema v2")
+                            {:error (if (= :active-cutover mode) :active-cutover-requires-schema-v2 :genesis-reserved-requires-schema-v2)
+                             :snapshot-schema-version schema-ver})))
+          (when (and (= :active-cutover mode)
+                     (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
+            (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
+                            {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
+          (let [norm-cid (if (= :active-cutover mode) (str/lower-case (str/trim gen-cid)) gen-cid)
+                has-cons? (and (= :active-cutover mode)
+                               (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0))))
+                opts {:mode mode :network-uri net-uri :network-genesis-cid norm-cid}
+                [sh fx] (if has-cons?
+                          (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
+                          (cell-shadow/hydrate-shadow-from-legacy-state st0 opts))]
+            (when (and (= :active-cutover mode)
+                       (or (not (true? (:healthy? sh)))
+                           (pos? (long (or (:divergence-count sh) 0)))
+                           (pos? (long (or (:conservation-error-count sh) 0)))
+                           (seq fx)))
+              (throw (ex-info "Cell-shadow :active-cutover boot parity check failed"
+                              {:error :active-cutover-boot-parity-mismatch :effects fx})))
+            (cond-> (assoc st0 :cell-shadow sh)
+              (and (= :active-cutover mode) (not has-cons?))
+              (assoc :cells (or (:cells sh) {}) :cell-nullifiers (or (:nullifiers sh) {}) :rev-by-origin (or (:rev-by-origin sh) {})))))))))
 
 (defn build-initial-node-state
   "Constructs initial Bitecho state from cluster config and node identity
@@ -1126,36 +1140,11 @@
   ([cfg identity]
    (let [node-id (or (:node/id cfg) (:node-id cfg) (:node-id identity))
          pubkey-hex (:pubkey-hex identity)
-         pubkey-bytes (resolve-pubkey-bytes (or (get-in identity [:keypair :public])
-                                                (:pubkey-bytes identity)
-                                                pubkey-hex))
-         privkey-bytes (resolve-pubkey-bytes (or (get-in identity [:keypair :private])
-                                                 (:privkey-bytes identity)
-                                                 (:privkey-hex identity)))
+         pubkey-bytes (resolve-pubkey-bytes (or (get-in identity [:keypair :public]) (:pubkey-bytes identity) pubkey-hex))
+         privkey-bytes (resolve-pubkey-bytes (or (get-in identity [:keypair :private]) (:privkey-bytes identity) (:privkey-hex identity)))
          cluster-cfg (get cfg :cluster {})
-         nodes-cfg (get cluster-cfg :nodes {})
-         raw-validators (or (:validators cluster-cfg) (keys nodes-cfg))
-         validators (vec (sort (keep (fn [v] (if (keyword? v) (get-in nodes-cfg [v :pubkey]) v)) raw-validators)))
-         raw-mesh (:mesh-nodes cluster-cfg)
-         mesh-nodes (cond
-                      (map? raw-mesh)
-                      (into {} (keep (fn [[k w]]
-                                       (let [pk (if (keyword? k) (get-in nodes-cfg [k :pubkey]) k)]
-                                         (when pk [pk (double (or w 1.0))])))
-                                     raw-mesh))
-                      (coll? raw-mesh)
-                      (into {} (keep (fn [v]
-                                       (let [pk (if (keyword? v) (get-in nodes-cfg [v :pubkey]) v)]
-                                         (when pk [pk 1.0])))
-                                     raw-mesh))
-                      :else
-                      (into {} (map (fn [pk] [pk 1.0]) validators)))
-         peer-entries (for [[_ ninfo] nodes-cfg
-                            :let [pk (:pubkey ninfo)
-                                  pk-bytes (resolve-pubkey-bytes pk)]
-                            :when (some? pk-bytes)]
-                        [(if (string? pk) pk (basalt/bytes->hex pk-bytes))
-                         pk-bytes])
+         {:keys [nodes-cfg validators cfg-mesh peer-entries]} (parse-cluster-topology cluster-cfg)
+         mesh-nodes (or cfg-mesh (into {} (map (fn [pk] [pk 1.0]) validators)))
          peers-map (into {pubkey-hex pubkey-bytes} peer-entries)
          initial-peers (vec (for [[nid ninfo] nodes-cfg
                                   :when (not= nid node-id)
@@ -1248,55 +1237,21 @@
                                    loaded-ledger
                                    genesis-ledger)
                         loaded-ledger)
-        pubkey-bytes (resolve-pubkey-bytes (or (get-in identity [:keypair :public])
-                                               (:pubkey-bytes identity)
-                                               pubkey-hex))
-        nodes-cfg (get cluster-cfg :nodes {})
-        raw-validators (or (:validators cluster-cfg) (keys nodes-cfg))
-        cfg-validators (vec (sort (keep (fn [v] (if (keyword? v) (get-in nodes-cfg [v :pubkey]) v)) raw-validators)))
+        pubkey-bytes (resolve-pubkey-bytes (or (get-in identity [:keypair :public]) (:pubkey-bytes identity) pubkey-hex))
+        {:keys [nodes-cfg peer-entries] cfg-validators :validators cfg-mesh-nodes :cfg-mesh} (parse-cluster-topology cluster-cfg)
         effective-validators (cond
-                               (:force-config-validators? cluster-cfg)
-                               cfg-validators
-
-                               (seq (:validators loaded-state))
-                               (vec (sort (distinct (into (vec (:validators loaded-state)) cfg-validators))))
-
-                               (seq cfg-validators)
-                               cfg-validators
-
-                               :else
-                               (:validators loaded-state))
-        raw-mesh (:mesh-nodes cluster-cfg)
-        cfg-mesh-nodes (cond
-                         (map? raw-mesh)
-                         (into {} (keep (fn [[k w]]
-                                          (let [pk (if (keyword? k) (get-in nodes-cfg [k :pubkey]) k)]
-                                            (when pk [pk (double (or w 1.0))])))
-                                        raw-mesh))
-                         (coll? raw-mesh)
-                         (into {} (keep (fn [v]
-                                          (let [pk (if (keyword? v) (get-in nodes-cfg [v :pubkey]) v)]
-                                            (when pk [pk 1.0])))
-                                        raw-mesh))
-                         :else nil)
+                               (:force-config-validators? cluster-cfg) cfg-validators
+                               (seq (:validators loaded-state)) (vec (sort (distinct (into (vec (:validators loaded-state)) cfg-validators))))
+                               (seq cfg-validators) cfg-validators
+                               :else (:validators loaded-state))
         loaded-mesh (when (map? (:mesh-nodes loaded-state)) (:mesh-nodes loaded-state))
-        base-validator-mesh (when (seq effective-validators)
-                              (into {} (map (fn [pk] [pk 1.0]) effective-validators)))
+        base-validator-mesh (when (seq effective-validators) (into {} (map (fn [pk] [pk 1.0]) effective-validators)))
         effective-mesh-nodes (if (:force-config-validators? cluster-cfg)
-                               (or (when (seq cfg-mesh-nodes) cfg-mesh-nodes)
-                                   base-validator-mesh
-                                   loaded-mesh)
+                               (or (when (seq cfg-mesh-nodes) cfg-mesh-nodes) base-validator-mesh loaded-mesh)
                                (let [merged-mesh (merge base-validator-mesh loaded-mesh cfg-mesh-nodes)]
                                  (when (seq merged-mesh) merged-mesh)))
-        peer-entries (for [[_ ninfo] nodes-cfg
-                           :let [pk (:pubkey ninfo)
-                                 pk-bytes (resolve-pubkey-bytes pk)]
-                           :when (some? pk-bytes)]
-                       [(if (string? pk) pk (basalt/bytes->hex pk-bytes))
-                        pk-bytes])
         effective-peers-map (into (or (:peers-map loaded-state) {})
-                                  (cond-> peer-entries
-                                    pubkey-bytes (conj [pubkey-hex pubkey-bytes])))
+                                  (cond-> peer-entries pubkey-bytes (conj [pubkey-hex pubkey-bytes])))
         exec-receipt-ids (or (:executed-receipt-ids loaded-state) #{})
         curr-ep (long (max (or (:epoch loaded-state) 0)
                            (or (:last-executed-finalized-epoch loaded-state) 0)))

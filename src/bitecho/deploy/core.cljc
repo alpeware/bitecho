@@ -19,6 +19,9 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
+            [bitecho.economy.burn :as burn]
+            [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.edn :as edn]
@@ -1785,17 +1788,21 @@
 (defn canonical-genesis-reset-payload
   "Canonical signing payload for a 2f+1 quorum-authorized balance-preserving genesis reset pointer."
   [{:keys [network seq from-generation to-generation preserved-accounts-cid
-           policy-theta ratified-bip-cid network-genesis-cid]}]
+           policy-theta ratified-bip-cid network-genesis-cid lifted-cells-cid]}]
   (cond-> ["bitecho-genesis-reset-v1"
            (str (or network "devnet"))
            (long (or seq 1))
            (long (or from-generation 1))
            (long (or to-generation 2))
            (or (normalize-hex preserved-accounts-cid) "")
-           (into (sorted-map) (or policy-theta ratified-theta-star))
+           (into (sorted-map)
+                 (map (fn [[k v]] [k (if (and (float? v) (== v (long v))) (long v) v)]))
+                 (or policy-theta ratified-theta-star))
            (or (normalize-hex ratified-bip-cid) "")]
     (some? network-genesis-cid)
-    (conj (or (normalize-hex network-genesis-cid) ""))))
+    (conj (or (normalize-hex network-genesis-cid) ""))
+    (some? lifted-cells-cid)
+    (conj [:lifted-cells-cid (or (normalize-hex lifted-cells-cid) "")])))
 
 (defn build-signed-genesis-reset-pointer
   "Signs a genesis reset pointer across a quorum of `{:pubkey :privkey}` signers."
@@ -2055,6 +2062,284 @@
                                  [:escrows :bounty-escrows :vaults :vault-spend-dacs
                                   :rollup-ledger :settled-escrow-ids]))
          (update-in [:durable :bridge/htlc] #(or % (bridge-htlc/init-htlc-ledger)))))))
+
+(defn canonical-membership-mesh
+  "Normalizes a mesh-nodes map or collection into a sorted map of `{pubkey-str weight-double}`."
+  [mesh-nodes]
+  (cond
+    (map? mesh-nodes)
+    (into (sorted-map)
+          (map (fn [[k v]]
+                 [(if (keyword? k) (name k) (str k))
+                  (double (if (number? v) v 1.0))])
+               mesh-nodes))
+    (coll? mesh-nodes)
+    (into (sorted-map)
+          (map (fn [k] [(if (keyword? k) (name k) (str k)) 1.0]) mesh-nodes))
+    :else (sorted-map)))
+
+(defn- canonicalize-v2-val
+  [v]
+  (cond
+    (map? v) (into (sorted-map-by fressian/canonical-compare) (map (fn [[k iv]] [k (canonicalize-v2-val iv)])) v)
+    (set? v) (vec (sort fressian/canonical-compare (map canonicalize-v2-val v)))
+    (or (vector? v) (seq? v)) (mapv canonicalize-v2-val v)
+    :else v))
+
+(defn- canonicalize-sorted-map-values
+  [m]
+  (into (sorted-map) (map (fn [[k v]] [(str k) (canonicalize-v2-val v)])) (or m {})))
+
+(defn- sorted-str-vec [coll] (vec (sort (map str (or coll #{})))))
+(defn- sorted-long-map [m] (into (sorted-map) (map (fn [[k v]] [(str k) (long v)])) (or m {})))
+(defn- sorted-rev-map [m] (into (sorted-map) (map (fn [[[k id] r]] [[(name k) (str id)] (long r)])) (or m {})))
+
+(defn compute-checkpoint-state-digest
+  "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields.
+   - Schema v1 (`nil` or `1`, pre-genesis default): bit-for-bit identical to `924152e` (`N`/`N-1` safe);
+     ephemeral `[:cell-shadow]` is NEVER included.
+   - Schema v2 (`:snapshot-schema-version 2`, genesis+): domain-separated `\"bitecho-state-checkpoint-v2\"`
+     covering `:bounty-escrows`, `:vault-spend-dacs`, `:chartered-vaults`, `:root-unallocated`,
+     `:rollup-ledger`, `:settled-escrow-ids`, `[:durable :bridge/htlc]`, active Cells (`:cells`,
+     `:cell-nullifiers`, `:rev-by-origin`), and BIP-058 fee-controller state."
+  [snapshot]
+  (let [l0 #(long (or % 0))
+        sm-vals #(into (sorted-map) (map (fn [[k v]] [(str k) (into (sorted-map) v)])) (or % {}))
+        schema-ver (long (or (:snapshot-schema-version snapshot) (get-in snapshot [:config :snapshot-schema-version]) 1))
+        canon-vals (vec (sort (map #(if (keyword? %) (name %) (str %))
+                                   (or (:validators snapshot) (get-in snapshot [:config :validators]) []))))
+        payload-v1 (cond-> {:ledger (into (sorted-map)
+                                          (map (fn [[k v]] [(str k) {:balance (l0 (:balance v)) :seq (l0 (:seq v)) :deps (vec (or (:deps v) []))}]))
+                                          (or (:ledger snapshot) {}))
+                            :escrows (sm-vals (:escrows snapshot))
+                            :total-minted (l0 (:total-minted snapshot))
+                            :mint-dust (l0 (:mint-dust snapshot))
+                            :unclaimed-mint (l0 (:unclaimed-mint snapshot))
+                            :sunset-custody-burned (l0 (:sunset-custody-burned snapshot))
+                            :validators canon-vals
+                            :mesh-nodes (canonical-membership-mesh (or (:mesh-nodes snapshot) (get-in snapshot [:config :mesh-nodes]) canon-vals))}
+                     (pos? (l0 (:total-burned snapshot))) (assoc :total-burned (long (:total-burned snapshot)))
+                     (seq (:vaults snapshot)) (assoc :vaults (sm-vals (:vaults snapshot)))
+                     (seq (:validator-set-history snapshot))
+                     (assoc :validator-set-history
+                            (into (sorted-map)
+                                  (map (fn [[ep e]] [(long ep) {:committee (sorted-str-vec (:committee e)) :quorum-threshold (l0 (:quorum-threshold e)) :descriptor-cid (str (or (:descriptor-cid e) ""))}]))
+                                  (:validator-set-history snapshot))))]
+    (if (= 2 schema-ver)
+      (let [htlc-dur (or (get-in snapshot [:durable :bridge/htlc]) {})
+            payload-v2 (assoc payload-v1
+                              :snapshot-schema-version 2
+                              :bounty-escrows (canonicalize-sorted-map-values (:bounty-escrows snapshot))
+                              :vault-spend-dacs (canonicalize-sorted-map-values (:vault-spend-dacs snapshot))
+                              :chartered-vaults (sorted-str-vec (:chartered-vaults snapshot))
+                              :root-unallocated (l0 (:root-unallocated snapshot))
+                              :rollup-ledger {:escrows (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :escrows]))
+                                              :channels (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :channels]))}
+                              :settled-escrow-ids (sorted-str-vec (:settled-escrow-ids snapshot))
+                              :bridge/htlc {:htlcs (canonicalize-sorted-map-values (:htlcs htlc-dur))
+                                            :balances (into (sorted-map-by fressian/canonical-compare) (map (fn [[[p a] amt]] [[(str p) a] (l0 amt)])) (or (:balances htlc-dur) {}))
+                                            :used-hashlocks (sorted-str-vec (:used-hashlocks htlc-dur))
+                                            :used-hashlock-expiries (sorted-long-map (:used-hashlock-expiries htlc-dur))}
+                              :cells (canonicalize-sorted-map-values (:cells snapshot))
+                              :cell-nullifiers (sorted-long-map (:cell-nullifiers snapshot))
+                              :rev-by-origin (sorted-rev-map (:rev-by-origin snapshot))
+                              :fee-scale-bps (long (or (get-in snapshot [:treasury :fee-scale-bps]) (:fee-scale-bps snapshot) burn/default-fee-scale-bps))
+                              :top-fee-scale-bps (when (some? (:fee-scale-bps snapshot)) (long (:fee-scale-bps snapshot)))
+                              :treasury (canonicalize-v2-val (or (:treasury snapshot) {})))]
+        (sha256-hex ["bitecho-state-checkpoint-v2" payload-v2]))
+      (sha256-hex payload-v1))))
+
+(def transient-legacy-statuses
+  "Transient in-flight statuses that MUST fail closed before Option B cell lift (`Lumen 830/842`)."
+  #{:release-submitted :refund-submitted :settling :claiming})
+
+(defn compute-lifted-cells-cid
+  "Computes deterministic 64-hex SHA-256 over canonical Fressian encoding of lifted
+   `[:cells :rev-by-origin]` for `W4_MS 0x04` quorum commitment (`GC2A-3`)."
+  [cells rev-by-origin]
+  (sha256-hex ["bitecho-lifted-cells-v1" (canonicalize-sorted-map-values cells) (sorted-rev-map rev-by-origin)]))
+
+(defn- scan-transient-legacy-statuses
+  [st]
+  (let [htlcs (or (some #(when (and (map? %) (seq %)) %)
+                        [(:htlcs st) (get-in st [:htlc-ledger :htlcs])
+                         (get-in st [:bridge/htlc :htlcs]) (get-in st [:durable :bridge/htlc :htlcs])])
+                  {})]
+    (vec (for [[ok m] [[:escrow (:escrows st)] [:bounty-escrow (:bounty-escrows st)]
+                       [:vault (:vaults st)] [:htlc htlcs]
+                       [:voucher-channel (get-in st [:rollup-ledger :escrows])]]
+               [id v] (when (map? m) m)
+               :when (and (map? v) (contains? transient-legacy-statuses (:status v)))]
+           {:origin-kind ok :origin-id (str id) :status (:status v)}))))
+
+(defn- rebase-entry-epochs
+  [m pre-ep]
+  (let [p (long pre-ep)
+        zero-k (fn [acc k] (if (contains? acc k) (assoc acc k 0) acc))
+        reb-k (fn [acc k]
+                (if-let [e (get acc k)]
+                  (let [el (long e)]
+                    (assoc acc k (if (< el p) 0 (max 1 (- el p)))))
+                  acc))]
+    (-> (reduce zero-k m [:created-epoch :epoch :issued-epoch])
+        (reb-k :expires-epoch)
+        (reb-k :timelock-epoch)
+        (reb-k :expiry-epoch))))
+
+(defn- extract-live-rebased-legacy
+  [gen1-state pre-ep]
+  (let [keep-m (fn [m p] (into {} (keep (fn [[k v]] (when (and (map? v) (p v)) [k (rebase-entry-epochs v pre-ep)]))) (or m {})))
+        live-vlt (keep-m (:vaults gen1-state) #(and (not (#{:dissolved :sunset-burned} (:status %))) (pos? (long (or (:balance %) 0)))))
+        raw-htlcs (or (some #(when (and (map? %) (seq %)) %)
+                            [(get-in gen1-state [:durable :bridge/htlc :htlcs]) (:htlcs gen1-state) (get-in gen1-state [:htlc-ledger :htlcs])])
+                      {})
+        live-htlcs (keep-m raw-htlcs #(and (= :locked (:status %)) (>= (long (or (:amount %) 0)) 0)))]
+    {:escrows (keep-m (:escrows gen1-state) #(and (= :locked (:status %)) (>= (long (or (:amount %) 0)) 0)))
+     :bounty-escrows (keep-m (:bounty-escrows gen1-state) #(and (#{:open :locked} (:status %)) (>= (long (or (some % [:gross-amount :reward-amount :amount]) 0)) 0)))
+     :vaults live-vlt
+     :chartered-vaults (into #{} (filter #(contains? live-vlt %)) (or (:chartered-vaults gen1-state) #{}))
+     :vault-spend-dacs (keep-m (:vault-spend-dacs gen1-state)
+                               #(and (not (:revoked? %)) (contains? live-vlt (:vault-id %))
+                                     (or (nil? (:expires-epoch %)) (>= (long (:expires-epoch %)) pre-ep))))
+     :bridge-htlc (assoc (bridge-htlc/init-htlc-ledger)
+                         :htlcs live-htlcs
+                         :used-hashlocks (into #{} (keep :hashlock) (vals live-htlcs))
+                         :used-hashlock-expiries (into {} (keep (fn [[_ v]] (when (and (:hashlock v) (some? (:timelock-epoch v)))
+                                                                              [(:hashlock v) (:timelock-epoch v)])))
+                                                       live-htlcs))
+     :rollup-escrows (keep-m (get-in gen1-state [:rollup-ledger :escrows])
+                             #(and (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO))
+                                   (pos? (- (long (or (:cap %) 0)) (long (or (:spent %) 0))))))}))
+
+(defn- optb-fail
+  [err detail]
+  {:ok? false
+   :error err
+   :detail detail
+   :effects [(merge {:fx/type :fx/diagnose :type :diagnose :effect :diagnose :code err :reason err :severity :error}
+                    detail)]})
+
+(defn apply-option-b-genesis-reset-snapshot
+  "Pure Gate G-C2a Option B storage-preserving genesis reset snapshot transform (`OB-4`/`OB-5`/`GC2A-1..3`):
+   1. Enforces fail-closed transient-status guard across all 5 legacy ledgers (`:transient-legacy-status-present`).
+   2. Hydrates Gen-1 live locks into Cell-Shadow, verifies health/parity, and lifts Cells under Gen-2
+      `:network-genesis-cid` with epoch/expiry rebasing (`pre-reset-epoch -> 0`).
+   3. Verifies optional `W4_MS` quorum-committed `:lifted-cells-cid` fail-closed (`:lifted-cells-cid-mismatch`).
+   4. Executes `execute-balance-preserving-genesis-reset` + `reserve-genesis-v2-cell-state`.
+   5. Installs lifted `:cells`/`:rev-by-origin`/`:cell-nullifiers {}` + dual-carried rebased live legacy entries
+      (incl. `:chartered-vaults` and active `:vault-spend-dacs`) for `<60s` rollback parity.
+   6. Asserts exact pre == post == rollback `total-supply-ech` conservation and 0 parity diffs, then computes
+      the deterministic Schema v2 `compute-checkpoint-state-digest`."
+  ([gen1-state reset-pointer preserved-accounts-blob]
+   (apply-option-b-genesis-reset-snapshot gen1-state reset-pointer preserved-accounts-blob nil))
+  ([gen1-state reset-pointer preserved-accounts-blob opts]
+   (let [target-mode (or (:target-mode opts) :active-cutover)
+         preserve-live? (if (contains? opts :preserve-live-cells?) (boolean (:preserve-live-cells? opts)) true)
+         pre-ep (long (or (:pre-reset-epoch opts) (:epoch gen1-state) (:last-executed-finalized-epoch gen1-state) 0))
+         pre-supply (treasury/total-supply-ech gen1-state)
+         net-uri (or (:network-uri opts) (:network-uri gen1-state) (get-in gen1-state [:config :network-uri]) "devnet.bitecho.org")
+         gen2-cid (normalize-hex (:network-genesis-cid reset-pointer))
+         transients (scan-transient-legacy-statuses gen1-state)
+         pos-htlc-bal? (boolean (some #(and (number? %) (pos? (long %)))
+                                      (vals (or (get-in gen1-state [:durable :bridge/htlc :balances]) {}))))]
+     (cond
+       (not (contains? #{:genesis-reserved :active-cutover} target-mode))
+       (optb-fail :invalid-target-cell-shadow-mode {:target-mode target-mode})
+
+       (seq transients)
+       (optb-fail :transient-legacy-status-present {:entries transients})
+
+       pos-htlc-bal?
+       (optb-fail :non-zero-bridge-htlc-balances {:balances (get-in gen1-state [:durable :bridge/htlc :balances])})
+
+       (not (valid-cid-64? gen2-cid))
+       (optb-fail :invalid-network-genesis-cid {:network-genesis-cid (:network-genesis-cid reset-pointer)})
+
+       :else
+       (let [lift-step
+             (if-not preserve-live?
+               {:ok? true :cells {} :rev-by-origin {} :lifted-cells-cid (compute-lifted-cells-cid {} {})}
+               (let [[sh hyd-fx] (cell-shadow/hydrate-shadow-from-legacy-state
+                                  gen1-state {:mode :shadow-read-only
+                                              :network-uri net-uri
+                                              :network-genesis-cid (or (:network-genesis-cid gen1-state)
+                                                                       (get-in gen1-state [:config :network-genesis-cid])
+                                                                       "")})]
+                 (if (or (not (true? (:healthy? sh)))
+                         (pos? (long (or (:divergence-count sh) 0)))
+                         (pos? (long (or (:conservation-error-count sh) 0)))
+                         (seq hyd-fx))
+                   (optb-fail :gen1-shadow-unhealthy {:effects hyd-fx})
+                   (let [lr (cell-shadow/lift-shadow-to-genesis-cells
+                             sh {:network-uri net-uri :network-genesis-cid gen2-cid :pre-reset-epoch pre-ep})]
+                     (if-not (:ok? lr)
+                       {:ok? false :error (:error lr) :effects (:effects lr)}
+                       (assoc lr :lifted-cells-cid (compute-lifted-cells-cid (:cells lr) (:rev-by-origin lr))))))))]
+         (if-not (:ok? lift-step)
+           lift-step
+           (let [lifted-cid (:lifted-cells-cid lift-step)
+                 exp-lifted-cid (normalize-hex (:lifted-cells-cid reset-pointer))]
+             (if (and (some? (:lifted-cells-cid reset-pointer)) (not= exp-lifted-cid lifted-cid))
+               (optb-fail :lifted-cells-cid-mismatch {:expected exp-lifted-cid :actual lifted-cid})
+               (let [reset-res (execute-balance-preserving-genesis-reset gen1-state reset-pointer preserved-accounts-blob)]
+                 (if-not (:ok? reset-res)
+                   reset-res
+                   (let [st-v2 (reserve-genesis-v2-cell-state (:state reset-res) {:network-genesis-cid gen2-cid})
+                         carried (when preserve-live? (extract-live-rebased-legacy gen1-state pre-ep))
+                         st-inst (cond-> (-> st-v2
+                                             (assoc :cell-shadow-mode target-mode
+                                                    :cells (:cells lift-step)
+                                                    :cell-nullifiers {}
+                                                    :rev-by-origin (:rev-by-origin lift-step))
+                                             (assoc-in [:config :cell-shadow-mode] target-mode))
+                                   carried
+                                   (-> (assoc :escrows (:escrows carried)
+                                              :bounty-escrows (:bounty-escrows carried)
+                                              :vaults (:vaults carried)
+                                              :chartered-vaults (:chartered-vaults carried)
+                                              :vault-spend-dacs (:vault-spend-dacs carried)
+                                              :rollup-ledger {:escrows (:rollup-escrows carried) :channels {}})
+                                       (assoc-in [:durable :bridge/htlc] (:bridge-htlc carried))))
+                         [sh-post p-fx] (if (seq (:cells st-inst))
+                                          (cell-shadow/rehydrate-shadow-from-consensus-cells
+                                           st-inst {:mode target-mode :network-uri net-uri :network-genesis-cid gen2-cid})
+                                          (cell-shadow/hydrate-shadow-from-legacy-state
+                                           st-inst {:mode target-mode :network-uri net-uri :network-genesis-cid gen2-cid}))
+                         post-supply (treasury/total-supply-ech st-inst)
+                         rb-supply (treasury/total-supply-ech
+                                    (-> st-inst
+                                        (assoc :cell-shadow-mode :shadow-read-only)
+                                        (assoc-in [:config :cell-shadow-mode] :shadow-read-only)))]
+                     (if (or (not= pre-supply post-supply)
+                             (not= pre-supply rb-supply)
+                             (not (true? (:healthy? sh-post)))
+                             (pos? (long (or (:divergence-count sh-post) 0)))
+                             (seq p-fx))
+                       (optb-fail :option-b-conservation-or-parity-failed
+                                  {:total-supply-pre pre-supply
+                                   :total-supply-post post-supply
+                                   :rollback-supply rb-supply
+                                   :parity-effects p-fx})
+                       (let [st-final (assoc st-inst
+                                             :cell-shadow sh-post
+                                             :genesis-custody-supply post-supply
+                                             :total-minted 0
+                                             :total-burned 0
+                                             :sunset-custody-burned 0)
+                             digest (compute-checkpoint-state-digest st-final)]
+                         {:ok? true
+                          :state st-final
+                          :state-digest digest
+                          :lifted-cells-cid lifted-cid
+                          :summary {:network-generation (:network-generation st-final)
+                                    :network-genesis-cid gen2-cid
+                                    :cell-shadow-mode target-mode
+                                    :active-cells (count (:cells st-final))
+                                    :total-supply-pre pre-supply
+                                    :total-supply-post post-supply
+                                    :preserved-accounts (count (:ledger st-final))
+                                    :lifted-cells-cid lifted-cid
+                                    :state-digest digest}})))))))))))))
 
 (defn validate-envelope-network-generation
   "Rejects any stale pre-reset envelope carrying an explicit `:network-generation` strictly older

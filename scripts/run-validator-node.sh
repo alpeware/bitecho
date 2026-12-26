@@ -71,6 +71,11 @@ check_node_preflight() {
   return 0
 }
 
+VALIDATOR_FLAGS=()
+if [[ -n "${BITECHO_CELL_SHADOW_MODE:-}" ]]; then
+  VALIDATOR_FLAGS+=("--cell-shadow-mode=${BITECHO_CELL_SHADOW_MODE}")
+fi
+
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"
   if check_node_preflight "${RESOLVED_NODE}"; then
@@ -78,7 +83,7 @@ if [[ "${RUNTIME}" == "nodejs" ]]; then
     # P-OBS-5 (BIP-013 / F-SOAK-1 interim mitigation): cap V8 old-space heap to 384 MiB
     NODE_MAX_OLD_SPACE_MB="${BITECHO_NODE_MAX_OLD_SPACE_MB:-384}"
     # Exit 75 triggers OpenRC supervise-daemon respawn after unified pointer advance (P-HOST-6)
-    exec "${RESOLVED_NODE}" "--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}" "${NODE_BUNDLE}" run "${CONFIG_FILE}"
+    exec "${RESOLVED_NODE}" "--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}" "${NODE_BUNDLE}" run "${CONFIG_FILE}" ${VALIDATOR_FLAGS[@]+"${VALIDATOR_FLAGS[@]}"}
   else
     echo '{"event":"runtime-fallback","from":"nodejs","to":"jvm"}' >&2
     RUNTIME="jvm"
@@ -99,4 +104,4 @@ exec "${JAVA_BIN}" \
   --enable-native-access=ALL-UNNAMED \
   --add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED \
   --add-exports=java.base/sun.security.x509=ALL-UNNAMED \
-  -jar "${JVM_JAR}" run "${CONFIG_FILE}"
+  -jar "${JVM_JAR}" run "${CONFIG_FILE}" ${VALIDATOR_FLAGS[@]+"${VALIDATOR_FLAGS[@]}"}

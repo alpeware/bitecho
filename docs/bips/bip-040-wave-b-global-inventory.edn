@@ -2,7 +2,7 @@
  :verified-head "7c899ce"
  :sunset-date "2026-12-21"
  :compat-shim-status :removed-wave-1
- :total-literals 147
+ :total-literals 146
  :files {
          "src/bitecho/backup/core.cljc" {:class :compat-wire :count 2}
          "src/bitecho/browser_cli.cljc" {:class :reject-guard :count 1}
@@ -35,6 +35,6 @@
          "src/bitecho/shell/browser.cljc" {:class :compat-wire :count 3}
          "src/bitecho/shell/light_node_shared.cljc" {:class :compat-wire :count 3}
          "src/bitecho/shell/server_shared.cljc" {:class :compat-wire :count 1}
-         "src/bitecho/state_machine.cljc" {:class :compat-wire :count 4}
+         "src/bitecho/state_machine.cljc" {:class :compat-wire :count 3}
          "src/bitecho/status/core.cljc" {:class :compat-wire :count 3}
         }}

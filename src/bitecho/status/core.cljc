@@ -137,6 +137,7 @@
                       :envelope-v2-pin-enforce? eff-pin-enf?
                       :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
                                             (safe-map-get state :cell-shadow-mode)
+                                            (safe-map-get (safe-map-get state :config) :cell-shadow-mode)
                                             (safe-map-get (safe-map-get state :cell-shadow) :mode)
                                             :disabled)}))
         wire (flags/security-flags->wire base-echo)]
