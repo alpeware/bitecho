@@ -8,7 +8,11 @@
    3. Pure cross-platform keystore/identity load & migration state machine
       (`bitecho.shell.identity-shared`).
    4. Static purity & atom-reduction ratchet."
-  (:require #?(:clj [clojure.java.io :as io])
+  (:require #?(:clj [bitecho.shell.http :as http-shell])
+            #?(:clj [bitecho.shell.identity :as shell-id])
+            #?(:clj [clojure.java.io :as io])
+            #?(:cljs [bitecho.shell.node :as node-shell])
+            #?(:cljs [bitecho.shell.server-shared :as server-shared])
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.runtime :as runtime]
@@ -240,3 +244,135 @@
                                 src-files)]
          (is (<= atom-count 300)
              (str "BIP-059-S6-4 atom ratchet violated: expected <= 300 (down from 325), got " atom-count))))))
+
+(deftest g-d1a-load-or-create-keystore-identity-all-4-modes-test
+  (let [base-io (fn [disk-atom diag-atom]
+                  {:ensure-dir! (fn [] nil)
+                   :read-encrypted-keystore! (fn [] @disk-atom)
+                   :write-encrypted-keystore! (fn [m] (reset! disk-atom m))
+                   :on-diag! (fn [d] (swap! diag-atom conj d))
+                   :normalize-fingerprint (fn [fp] (str/upper-case (str fp)))
+                   :generate-cert! (fn [] {:cert-pem "CERT-GEN" :key-pem "KEY-GEN" :fingerprint sample-fp})
+                   :generate-ice-creds! (fn [_fp] {:ufrag "ufrag123" :pwd "abcdefghijklmnopqrstuvwx"})})]
+    (testing "Branch 0: fail-closed when encrypted keystore exists and passphrase is missing"
+      (let [disk (atom {:v 1})
+            diags (atom [])]
+        (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                              #"Keystore load failed"
+                              (id-shared/load-or-create-keystore-identity!
+                               {:has-encrypted? true :passphrase nil :now-ms 1000}
+                               (base-io disk diags))))
+        (is (seq @diags))))
+
+    (testing "Branch 1: :ephemeral-memory generates Ed25519 + ML-DSA-65 + KEM with zero disk writes"
+      (let [disk (atom nil)
+            diags (atom [])
+            res (id-shared/load-or-create-keystore-identity!
+                 {:has-encrypted? false :ephemeral-keystore? true :now-ms 1000}
+                 (base-io disk diags))]
+        (is (nil? @disk) "Ephemeral memory must perform zero disk writes")
+        (is (= :ephemeral-memory (:mode res)))
+        (is (= :ephemeral-memory (:tier res)))
+        (is (true? (:ephemeral-keystore? res)))
+        (is (some? (:mldsa65-keypair res)))
+        (is (some? (get-in res [:pqc-live :principal-id])))
+        (is (some? (get-in res [:kem-live :kem-keys])))
+        (is (= "CERT-GEN" (:cert-pem res)))))
+
+    (testing "Branch 2 & 4: :create-encrypted seals keystore and :unlock-encrypted unlocks or fails closed"
+      (let [disk (atom nil)
+            diags (atom [])
+            created (id-shared/load-or-create-keystore-identity!
+                     {:has-encrypted? false
+                      :passphrase "g-d1a-pass-1"
+                      :kdf-iterations kp/min-kdf-iterations
+                      :generate-pqc-on-create? true
+                      :now-ms 2000}
+                     (base-io disk diags))
+            unlocked (id-shared/load-or-create-keystore-identity!
+                      {:has-encrypted? true
+                       :passphrase "g-d1a-pass-1"
+                       :now-ms 2001}
+                      (base-io disk diags))]
+        (is (map? @disk))
+        (is (= :create-encrypted (:mode created)))
+        (is (= :unlock-encrypted (:mode unlocked)))
+        (is (= (:pubkey-hex created) (:pubkey-hex unlocked)))
+        (is (= (:cert-pem created) (:cert-pem unlocked)))
+        (is (= (get-in created [:pqc-live :principal-id])
+               (get-in unlocked [:pqc-live :principal-id])))
+        (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                              #"Keystore unlock failed"
+                              (id-shared/load-or-create-keystore-identity!
+                               {:has-encrypted? true
+                                :passphrase "wrong-pass"
+                                :now-ms 2002}
+                               (base-io disk diags))))))
+
+    (testing "Branch 3: :migrate-legacy-to-encrypted seals, verifies round-trip open, emits diagnostic, and enforces required fields"
+      (let [kp-map (crypto/generate-keypair)
+            pub-hex (boot-codec/bytes->lower-hex (:public kp-map))
+            priv-hex (boot-codec/bytes->lower-hex (:private kp-map))
+            legacy {:pubkey-hex pub-hex
+                    :privkey-hex priv-hex
+                    :cert-pem "LEGACY-CERT"
+                    :key-pem "LEGACY-KEY"
+                    :fingerprint sample-fp
+                    :ice-creds {:ufrag "legufrag" :pwd "legacy-pwd-12345678901234"}}
+            disk (atom nil)
+            diags (atom [])
+            migrated (id-shared/load-or-create-keystore-identity!
+                      {:has-encrypted? false
+                       :has-legacy-plaintext? true
+                       :passphrase "g-d1a-migrate-pass"
+                       :kdf-iterations kp/min-kdf-iterations
+                       :legacy-map legacy
+                       :enc-file-path "/tmp/keystore.enc.edn"
+                       :require-legacy-dtls-ice? true
+                       :now-ms 3000}
+                      (base-io disk diags))]
+        (is (= :migrate-legacy-to-encrypted (:mode migrated)))
+        (is (= pub-hex (:pubkey-hex migrated)))
+        (is (= "LEGACY-CERT" (:cert-pem migrated)))
+        (is (some #(= :keystore-migrated-to-encrypted (:reason %)) @diags))
+        (is (true? (:ok? (kp/open-keystore-edn @disk "g-d1a-migrate-pass"))))
+        (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                              #"Corrupt node-identity.edn"
+                              (id-shared/load-or-create-keystore-identity!
+                               {:has-encrypted? false
+                                :has-legacy-plaintext? true
+                                :passphrase "g-d1a-migrate-pass"
+                                :legacy-map {:pubkey-hex pub-hex :privkey-hex priv-hex}
+                                :require-legacy-dtls-ice? true
+                                :now-ms 3001}
+                               (base-io disk diags))))))))
+
+#?(:cljs
+   (deftest g-d1a-shared-io-cell-and-node-lock-helpers-test
+     (testing "server-shared/make-io-cell supports IDeref, IReset, and all ISwap arities"
+       (let [c (server-shared/make-io-cell 10)]
+         (is (= 10 @c))
+         (is (= 20 (reset! c 20)))
+         (is (= 21 (swap! c inc)))
+         (is (= 26 (swap! c + 5)))
+         (is (= 36 (swap! c + 4 6)))
+         (is (= 46 (swap! c + 1 2 3 4)))))
+     (testing "node-shell/pid-alive? detects current process and rejects invalid pids"
+       (is (true? (node-shell/pid-alive? (.-pid js/process))))
+       (is (false? (node-shell/pid-alive? 0)))
+       (is (false? (node-shell/pid-alive? -1)))
+       (is (false? (node-shell/pid-alive? nil))))))
+
+#?(:clj
+   (deftest g-d1a-shared-parse-private-key-pem-test
+     (testing "http-shell/parse-private-key-pem delegates to shell-id/parse-private-key-pem and parses EC, Ed25519, and RSA PKCS#8 PEMs"
+       (is (identical? shell-id/parse-private-key-pem http-shell/parse-private-key-pem))
+       (doseq [alg ["EC" "Ed25519" "RSA"]]
+         (let [kpg (java.security.KeyPairGenerator/getInstance alg)
+               _ (when (= alg "RSA") (.initialize kpg 2048))
+               kp (.generateKeyPair kpg)
+               pem (shell-id/encode-private-key-pem (.getPrivate kp))
+               parsed (shell-id/parse-private-key-pem pem)]
+           (is (some? parsed) (str "Failed to parse " alg " PKCS#8 PEM"))
+           (is (java.util.Arrays/equals (.getEncoded (.getPrivate kp))
+                                        (.getEncoded ^java.security.PrivateKey parsed))))))))

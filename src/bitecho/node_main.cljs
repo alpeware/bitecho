@@ -79,36 +79,7 @@
 (def ^:private inc0 (fnil inc 0))
 (def ^:private non-blank-str? ln-shared/non-blank-str?)
 
-(defn- make-io-cell
-  "BIP-039 Wave A: Ephemeral single-request IO callback cell (IDeref/IReset/ISwap).
-   Used strictly for per-request timer/socket/settled guards — never for domain or
-   daemon lifecycle state (which lives in `process-runtime-atom` / `runtime-atom`)."
-  [init]
-  (let [box (array init)]
-    (reify
-      IDeref
-      (-deref [_] (aget box 0))
-      IReset
-      (-reset! [_ new-val]
-        (aset box 0 new-val)
-        new-val)
-      ISwap
-      (-swap! [_ f]
-        (let [nv (f (aget box 0))]
-          (aset box 0 nv)
-          nv))
-      (-swap! [_ f a]
-        (let [nv (f (aget box 0) a)]
-          (aset box 0 nv)
-          nv))
-      (-swap! [_ f a b]
-        (let [nv (f (aget box 0) a b)]
-          (aset box 0 nv)
-          nv))
-      (-swap! [_ f a b xs]
-        (let [nv (apply f (aget box 0) a b xs)]
-          (aset box 0 nv)
-          nv)))))
+(def ^:private make-io-cell server-shared/make-io-cell)
 
 (defn- cas!
   "Single-threaded JS compare-and-set! that works uniformly on atoms, cursors, and IO cells."
@@ -2151,10 +2122,7 @@
 
 (def load-or-create-light-identity!
   "Loads or creates persistent light-node identity in `<state-dir>/identity/` with `0600` permissions,
-   supporting Row 11 Phase 1 encrypted `keystore.enc.edn`, passphrase-authenticated migration from legacy
-   `node-identity.edn`, and zero-passphrase `--ephemeral-keystore` (`:ephemeral-memory`) probes.
-   Delegates ML-DSA-65 + KEM birth (`kp/generate-fresh-mldsa65-metadata` + `kp/generate-fresh-kem-keys-metadata`)
-   to `id-shared/generate-ephemeral-pqc-and-kem`. Refuses plaintext legacy keystore fallback fail-closed (Gate G-B2b)."
+   delegating all 4 `kp/resolve-keystore-load-mode` branches to `id-shared/load-or-create-keystore-identity!`."
   (fn
     ([state-dir]
      (load-or-create-light-identity! state-dir {}))
@@ -2164,139 +2132,36 @@
            identity-file (.join node-path identity-dir "node-identity.edn")
            norm-opts (ln-shared/normalize-keystore-opts opts)
            {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! norm-opts)
-           plan (kp/resolve-keystore-load-mode {:has-encrypted? (.existsSync node-fs enc-file)
-                                                :has-legacy-plaintext? (.existsSync node-fs identity-file)
-                                                :passphrase passphrase
-                                                :ephemeral-keystore? (true? (:ephemeral-keystore? norm-opts))})
-           kdf-iters (long (or (:kdf-iterations norm-opts) kp/min-kdf-iterations))]
-       (cond
-         (not (:ok? plan))
-         (throw (ex-info (str "Keystore load failed: " (name (:error plan))
-                              (when (:hint plan) (str " — " (:hint plan))))
-                         {:error (:error plan)
-                          :detail (:detail plan)
-                          :hint (:hint plan)
-                          :diagnostics (into (vec diagnostics) (:diagnostics plan))}))
-
-         (= :ephemeral-memory (:mode plan))
-         (let [eph-pqc (id-shared/generate-ephemeral-pqc-and-kem)]
-           (when-not (:ok? eph-pqc)
-             (throw (ex-info "Ephemeral ML-DSA-65/KEM key generation failed"
-                             {:error (:error eph-pqc)
-                              :diagnostics (into (vec diagnostics) (:diagnostics eph-pqc))})))
-           (let [cert-data (dtls/generate-cert)
-                 fp (normalize-fingerprint (:fingerprint cert-data))
-                 kp-map (crypto/generate-keypair)
-                 seed (kp/extract-ed25519-seed (:private kp-map))
-                 provider (kp/make-memory-key-provider seed :ephemeral-memory)]
-             (build-node-light-identity-map
-              provider :ephemeral-memory (kp/public-key provider)
-              (basalt/bytes->hex (:public kp-map)) (basalt/bytes->hex (:private kp-map))
-              (:private kp-map) kp-map fp (generate-random-ice-creds :light-node fp)
-              {:cert (:cert-pem cert-data) :key (:key-pem cert-data) :fingerprint fp}
-              (:pqc-live eph-pqc) (:kem-live eph-pqc) diagnostics
-              {:ephemeral-keystore? true
-               :mldsa65-keypair (:mldsa65-keypair eph-pqc)})))
-
-         ;; Case 1: Encrypted keystore exists -> fail-closed unlock via shared identity-shared
-         (= :unlock-encrypted (:mode plan))
-         (let [_ (.mkdirSync node-fs identity-dir #js {:recursive true})
-               ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8")) (catch :default _ nil))
-               res (id-shared/unlock-encrypted-keystore-map ks-map passphrase)]
-           (when-not (:ok? res)
-             (throw (ex-info (str "Keystore unlock failed: " (name (or (:detail res) (:error res) :invalid-passphrase-or-corrupt)))
-                             {:error (or (:error res) :keystore-unlock-failed)
-                              :detail (:detail res)
-                              :diagnostics (into (vec diagnostics) (:diagnostics res))})))
-           (let [meta-m (:metadata res)
-                 gen-cert (when-not (and (string? (:cert-pem meta-m)) (string? (:key-pem meta-m)))
-                            (dtls/generate-cert))
-                 cert-pem (or (:cert-pem meta-m) (:cert-pem gen-cert))
-                 key-pem (or (:key-pem meta-m) (:key-pem gen-cert))
-                 fp (normalize-fingerprint (or (:fingerprint meta-m) (:fingerprint gen-cert)))
-                 ice-creds (or (id-shared/resolve-persisted-ice-creds meta-m)
-                               (generate-random-ice-creds :light-node fp))
-                 mldsa-res (:mldsa65-res res)
-                 kem-res (:kem-res res)
-                 pqc-live (when (:present? mldsa-res)
-                            {:principal-id (:principal-id mldsa-res)
-                             :sig-alg (:sig-alg mldsa-res)
-                             :mldsa65-pk-hex (:pk-hex mldsa-res)
-                             :mldsa65-privkey-bytes (:private-key mldsa-res)})
-                 kem-live (when (:present? kem-res)
-                            {:kem-keys (:kem-keys kem-res)
-                             :kem-member-keys (:member-keys kem-res)})]
-             (build-node-light-identity-map
-              (:key-provider res) :encrypted-keystore-0600 (:raw-pubkey-hex res)
-              (:pubkey-hex res) (:privkey-hex res) (:privkey-bytes res) (:keypair res)
-              fp ice-creds {:cert cert-pem :key key-pem :fingerprint fp}
-              pqc-live kem-live diagnostics
-              (when (seq (:archival-keyboxes res)) {:archival-keyboxes (:archival-keyboxes res)}))))
-
-         ;; Case 2: Legacy node-identity.edn exists + passphrase supplied -> migrate to keystore.enc.edn
-         (= :migrate-legacy-to-encrypted (:mode plan))
-         (let [_ (.mkdirSync node-fs identity-dir #js {:recursive true})
-               edn-data (edn/read-string (.readFileSync node-fs identity-file "utf8"))]
-           (when-not (and (map? edn-data)
-                          (:pubkey-hex edn-data)
-                          (:privkey-hex edn-data)
-                          (:cert-pem edn-data)
-                          (:key-pem edn-data)
-                          (:fingerprint edn-data)
-                          (:ice-creds edn-data))
-             (throw (ex-info "Corrupt node-identity.edn file: missing required fields"
-                             {:file identity-file})))
-           (let [pub-bytes (basalt/hex->bytes (:pubkey-hex edn-data))
-                 priv-bytes (basalt/hex->bytes (:privkey-hex edn-data))
-                 seed (kp/extract-ed25519-seed priv-bytes)
-                 fp (normalize-fingerprint (:fingerprint edn-data))
-                 verify-open (write-sealed-keystore! enc-file
-                                                     {:pubkey (:pubkey-hex edn-data) :seed-bytes seed
-                                                      :passphrase passphrase :iterations kdf-iters
-                                                      :created-ms (.now js/Date)
-                                                      :metadata {:cert-pem (:cert-pem edn-data) :key-pem (:key-pem edn-data)
-                                                                 :fingerprint fp :ice-creds (:ice-creds edn-data)}}
-                                                     true)]
-             (when-not (:ok? verify-open)
-               (throw (ex-info "Keystore migration verification failed" {:error :keystore-unlock-failed})))
-             (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
-               (build-node-light-identity-map
-                provider :encrypted-keystore-0600 (kp/public-key provider)
-                (:pubkey-hex edn-data) (:privkey-hex edn-data) priv-bytes
-                {:public pub-bytes :private priv-bytes} fp (:ice-creds edn-data)
-                {:cert (:cert-pem edn-data) :key (:key-pem edn-data) :fingerprint fp}
-                nil nil
-                (conj (vec diagnostics) {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file})
-                nil))))
-
-         ;; Case 3: Fresh state-dir + passphrase supplied -> create encrypted keystore.enc.edn
-         :else
-         (let [_ (.mkdirSync node-fs identity-dir #js {:recursive true})
-               fresh (id-shared/generate-ephemeral-pqc-and-kem)]
-           (when-not (:ok? fresh)
-             (throw (ex-info "ML-DSA-65/KEM key generation failed during fresh encrypted keystore birth"
-                             {:error (:error fresh)
-                              :diagnostics (into (vec diagnostics) (:diagnostics fresh))})))
-           (let [cert-data (dtls/generate-cert)
-                 fp (normalize-fingerprint (:fingerprint cert-data))
-                 ice-creds (generate-random-ice-creds :light-node fp)
-                 kp-map (crypto/generate-keypair)
-                 seed (kp/extract-ed25519-seed (:private kp-map))
-                 pub-hex (basalt/bytes->hex (:public kp-map))
-                 priv-hex (basalt/bytes->hex (:private kp-map))
-                 meta-m (merge {:cert-pem (:cert-pem cert-data) :key-pem (:key-pem cert-data)
-                                :fingerprint fp :ice-creds ice-creds}
-                               (:metadata-patch fresh))
-                 _ (write-sealed-keystore! enc-file
-                                           {:pubkey pub-hex :seed-bytes seed :passphrase passphrase
-                                            :iterations kdf-iters :created-ms (.now js/Date) :metadata meta-m}
-                                           false)
-                 provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
-             (build-node-light-identity-map
-              provider :encrypted-keystore-0600 (kp/public-key provider)
-              pub-hex priv-hex (:private kp-map) kp-map fp ice-creds
-              {:cert (:cert-pem cert-data) :key (:key-pem cert-data) :fingerprint fp}
-              (:pqc-live fresh) (:kem-live fresh) diagnostics nil))))))))
+           has-enc? (.existsSync node-fs enc-file)
+           has-leg? (.existsSync node-fs identity-file)
+           read-edn (fn [p] (try (edn/read-string (.readFileSync node-fs p "utf8")) (catch :default _ nil)))
+           res (id-shared/load-or-create-keystore-identity!
+                {:has-encrypted? has-enc?
+                 :has-legacy-plaintext? has-leg?
+                 :passphrase passphrase
+                 :ephemeral-keystore? (true? (:ephemeral-keystore? norm-opts))
+                 :kdf-iterations (long (or (:kdf-iterations norm-opts) kp/min-kdf-iterations))
+                 :initial-diagnostics diagnostics
+                 :enc-file-path enc-file
+                 :legacy-file-path identity-file
+                 :legacy-map (when (and (not has-enc?) has-leg?) (read-edn identity-file))
+                 :require-legacy-dtls-ice? true
+                 :generate-pqc-on-create? true
+                 :now-ms (.now js/Date)}
+                {:ensure-dir! #(.mkdirSync node-fs identity-dir #js {:recursive true})
+                 :read-encrypted-keystore! #(read-edn enc-file)
+                 :write-encrypted-keystore! #(node-shell/atomic-write-file! enc-file (pr-str %) 0600)
+                 :normalize-fingerprint normalize-fingerprint
+                 :generate-cert! dtls/generate-cert
+                 :generate-ice-creds! #(generate-random-ice-creds :light-node %)})]
+       (build-node-light-identity-map
+        (:key-provider res) (:tier res) (:raw-pubkey-hex res)
+        (:pubkey-hex res) (:privkey-hex res) (:privkey-bytes res) (:keypair res)
+        (:fingerprint res) (:ice-creds res) (:cert-data res)
+        (:pqc-live res) (:kem-live res) (:diagnostics res)
+        (cond-> nil
+          (:ephemeral-keystore? res) (assoc :ephemeral-keystore? true :mldsa65-keypair (:mldsa65-keypair res))
+          (seq (:archival-keyboxes res)) (assoc :archival-keyboxes (:archival-keyboxes res))))))))
 
 (declare pack-node-encrypted-backup restore-node-encrypted-backup)
 
@@ -4473,11 +4338,8 @@
            policy-path (when (non-blank-str? state-dir)
                          (.join node-path state-dir "updater-policy.edn"))
            persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
-                           (try
-                             (let [raw (edn/read-string (.readFileSync node-fs policy-path "utf8"))]
-                               (or (deploy/parse-persisted-updater-policy raw)
-                                   {:corrupt-fields [:unparseable]}))
-                             (catch :default _ {:corrupt-fields [:read-error]})))
+                           (deploy/parse-persisted-updater-policy-str
+                            (try (.readFileSync node-fs policy-path "utf8") (catch :default _ "{:unclosed"))))
            read-cur-epoch (fn []
                             (let [ep (get-in @light-runtime-telemetry-atom [:sync :finalized-epoch])]
                               (when (and (integer? ep) (pos? ep)) ep)))
@@ -4488,29 +4350,30 @@
                      :last-check-ms (.now js/Date)
                      :last-error nil
                      :disabled-reason nil})
+           init-cfg (deploy/build-updater-init-config
+                     {:node-id (or (:peer-id identity) "light-node")
+                      :artifact-role :light-node
+                      :current-version config/version
+                      :current-cid current-cid
+                      :pointer-url pointer-url
+                      :force-http? (:auto-update-force-http? opts)
+                      :prefer-manifest-first? true
+                      :trusted-deploy-authorities trusted-auths
+                      :pinned-version (:pin-version opts)
+                      :proxy-url proxy-url
+                      :poll-interval-ms poll-ms
+                      :crl-url (:deploy-crl-url opts)
+                      :last-applied-seq (:last-applied-seq opts)
+                      :require-pqc-identity? (:require-pqc-identity? opts)
+                      :enforce-deploy-quorum? (:enforce-deploy-quorum? opts)
+                      :deploy-channel (:deploy-channel opts)
+                      :deploy-grace-until-epoch (:deploy-grace-until-epoch opts)
+                      :max-config-seq-floor-jump (:max-config-seq-floor-jump opts)
+                      :revoked-deploy-authorities (:revoked-deploy-authorities opts)
+                      :min-config-seq-floor (:min-config-seq-floor opts)
+                      :persisted-policy persisted-pol})
            _ (swap! process-runtime-atom assoc :updater
-                    {:state (deploy/init-light-updater-state
-                             (cond-> {:node-id (or (:peer-id identity) "light-node")
-                                      :artifact-role :light-node
-                                      :current-version config/version
-                                      :current-cid current-cid
-                                      :pointer-url pointer-url
-                                      :force-http? (boolean (:auto-update-force-http? opts))
-                                      :prefer-manifest-first? true
-                                      :trusted-deploy-authorities trusted-auths
-                                      :pinned-version (:pin-version opts)
-                                      :proxy-url proxy-url
-                                      :poll-interval-ms poll-ms}
-                               (some? (:deploy-crl-url opts)) (assoc :crl-url (:deploy-crl-url opts))
-                               (some? (:last-applied-seq opts)) (assoc :last-applied-seq (:last-applied-seq opts))
-                               (some? (:require-pqc-identity? opts)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                               (some? (:enforce-deploy-quorum? opts)) (assoc :enforce-deploy-quorum? (boolean (:enforce-deploy-quorum? opts)))
-                               (some? (:deploy-channel opts)) (assoc :deploy-channel (:deploy-channel opts))
-                               (some? (:deploy-grace-until-epoch opts)) (assoc :deploy-grace-until-epoch (:deploy-grace-until-epoch opts))
-                               (some? (:max-config-seq-floor-jump opts)) (assoc :max-config-seq-floor-jump (:max-config-seq-floor-jump opts))
-                               (seq (:revoked-deploy-authorities opts)) (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities opts)))
-                               (some? (:min-config-seq-floor opts)) (assoc :min-config-seq-floor (:min-config-seq-floor opts))
-                               (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
+                    {:state (deploy/init-light-updater-state init-cfg)
                      :staged-bytes nil
                      :staged-path nil
                      :stage-write-promise nil
@@ -4520,359 +4383,179 @@
            staged-path-atom (cursor process-runtime-atom [:updater :staged-path])
            stage-write-promise-atom (cursor process-runtime-atom [:updater :stage-write-promise])
            retry-timer-atom (cursor process-runtime-atom [:updater :retry-timer])
-           dispatch! (fn dispatch! [ev]
-                       (let [effs (state-root/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
-                         (doseq [eff effs]
-                           (case (:effect eff)
-                             :fetch-pointer
-                             (let [gen (:generation eff)]
-                               (http-get-bytes!
-                                pointer-url (:proxy-url eff) 15000
-                                (fn [res]
-                                  (let [now-ms (.now js/Date)]
-                                    (if (:ok? res)
-                                      (let [txt (fressian/bytes->utf8 (:bytes res))
-                                            ptr (try (edn/read-string txt) (catch :default _ nil))]
-                                        (if (map? ptr)
-                                          (let [mesh-ok? (boolean (and conn-atom (fn? (:send-fn @conn-atom))))
-                                                cur-ep (read-cur-epoch)]
-                                            (swap! light-runtime-telemetry-atom update :auto-update
-                                                   status-core/record-auto-update-check now-ms nil)
-                                            (when (and (:state-atom opts)
-                                                       (:ok? (deploy/verify-config-pointer
-                                                              {:trusted-deploy-authorities trusted-auths}
-                                                              ptr {:check-seq? false})))
-                                              (ln-shared/apply-config-pointer-env2-override! (:state-atom opts) ptr)
-                                              (when-let [rurl (:relay-url opts)]
-                                                (ln-shared/maybe-probe-relay-env2-cap!
-                                                 (:state-atom opts) opts rurl now-ms
-                                                 (fn [probe-url cb]
-                                                   (query-statusz!
-                                                    (:state-atom opts)
-                                                    {:relay-url probe-url
-                                                     :relay-only? (boolean (:relay-only? opts))}
-                                                    cb)))))
-                                            (dispatch! (cond-> {:type :pointer-seen
-                                                                :pointer ptr
-                                                                :pointer-url pointer-url
-                                                                :mesh-connected? mesh-ok?
-                                                                :generation gen}
-                                                         (integer? cur-ep) (assoc :epoch cur-ep))))
-                                          (do
-                                            (swap! light-runtime-telemetry-atom update :auto-update
-                                                   status-core/record-auto-update-check now-ms "malformed-pointer-edn")
-                                            (emit-json-line! {"event" "auto-update-diagnose"
-                                                              "reason" "malformed-pointer-edn"
-                                                              "url" pointer-url}
-                                                             events-out))))
-                                      (let [err-str (or (:error res) (str "fetch-pointer-http-" (or (:status res) "err")))]
-                                        (swap! light-runtime-telemetry-atom update :auto-update
-                                               status-core/record-auto-update-check now-ms err-str)
-                                        (emit-json-line! {"event" "auto-update-diagnose"
-                                                          "reason" "fetch-pointer-failed"
-                                                          "status" (:status res)
-                                                          "error" (:error res)}
-                                                         events-out)))))))
-
-                             :fetch-crl
-                             (let [gen (:generation eff)
-                                   from-poll? (boolean (:from-poll? eff))
-                                   crl-url (:crl-url eff)]
-                               (when (non-blank-str? crl-url)
-                                 (http-get-bytes!
-                                  crl-url (:proxy-url eff) 15000
-                                  (fn [res]
-                                    (let [cur-ep (read-cur-epoch)]
-                                      (if (:ok? res)
-                                        (let [txt (fressian/bytes->utf8 (:bytes res))
-                                              crl (try (edn/read-string txt) (catch :default _ nil))]
-                                          (if (map? crl)
-                                            (dispatch! (cond-> {:type :apply-crl
-                                                                :crl crl
-                                                                :from-poll? from-poll?
-                                                                :generation gen}
-                                                         (some? cur-ep) (assoc :epoch cur-ep)))
-                                            (do
-                                              (emit-json-line! {"event" "auto-update-diagnose"
-                                                                "reason" "malformed-crl-edn"
-                                                                "url" crl-url}
-                                                               events-out)
-                                              (dispatch! (cond-> {:type :crl-fetch-failed
-                                                                  :reason :malformed-crl-edn
-                                                                  :url crl-url
-                                                                  :from-poll? from-poll?
-                                                                  :generation gen}
-                                                           (some? cur-ep) (assoc :epoch cur-ep))))))
-                                        (do
-                                          (emit-json-line! {"event" "auto-update-diagnose"
-                                                            "reason" "fetch-crl-failed"
-                                                            "url" crl-url
-                                                            "status" (:status res)
-                                                            "error" (:error res)}
-                                                           events-out)
-                                          (dispatch! (cond-> {:type :crl-fetch-failed
-                                                              :reason (or (:error res) :fetch-crl-failed)
-                                                              :url crl-url
-                                                              :from-poll? from-poll?
-                                                              :generation gen}
-                                                       (some? cur-ep) (assoc :epoch cur-ep))))))))))
-
-                             :persist-updater-policy
-                             (when (and policy-path (map? (:policy eff)))
-                               (try
-                                 (let [tmp-path (str policy-path ".tmp")]
-                                   (.mkdirSync node-fs state-dir #js {:recursive true})
-                                   (.writeFileSync node-fs tmp-path (pr-str (:policy eff)) #js {:encoding "utf8" :mode 0600})
-                                   (.renameSync node-fs tmp-path policy-path))
-                                 (catch :default e
-                                   (emit-json-line! {"event" "auto-update-diagnose"
-                                                     "reason" "persist-updater-policy-failed"
-                                                     "error" (str e)}
-                                                    events-out))))
-
-                             :fetch-bundle-mesh-chunks
-                             (let [gen (:generation eff)
-                                   cid (:cid eff)
-                                   chunk-bytes (or (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
-                                   probe-ms (or (:probe-timeout-ms eff) 3000)
-                                   chunk-ms (or (:chunk-timeout-ms eff) 5000)
-                                   total-ms (or (:total-timeout-ms eff) 15000)
-                                   send-fn (when conn-atom (:send-fn @conn-atom))]
-                               (if-not (fn? send-fn)
-                                 (dispatch! {:type :mesh-fetch-failed
-                                             :cid cid
-                                             :reason :mesh-disconnected
-                                             :generation gen})
-                                 (let [req-id (str "mesh-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (.now js/Date))
-                                       asm-atom (make-io-cell (deploy/init-mesh-chunk-assembly cid chunk-bytes))
-                                       settled? (make-io-cell false)
-                                       chunk-timer (make-io-cell nil)
-                                       total-timer (make-io-cell nil)
-                                       cleanup! (fn []
-                                                  (swap! mesh-chunk-handlers-atom dissoc req-id)
-                                                  (when-let [t @chunk-timer]
-                                                    (js/clearTimeout t)
-                                                    (reset! chunk-timer nil))
-                                                  (when-let [t @total-timer]
-                                                    (js/clearTimeout t)
-                                                    (reset! total-timer nil)))
-                                       fail! (fn [reason]
-                                               (when (cas! settled? false true)
-                                                 (cleanup!)
-                                                 (dispatch! {:type :mesh-fetch-failed
-                                                             :cid cid
-                                                             :reason reason
-                                                             :generation gen})))
-                                       send-chunk! (fn send-chunk! [offset length timeout-ms retried?]
-                                                     (when-let [t @chunk-timer]
-                                                       (js/clearTimeout t))
-                                                     (reset! chunk-timer
-                                                             (js/setTimeout
-                                                              (fn []
-                                                                (if (and (not @settled?) (not retried?))
-                                                                  (send-chunk! offset length chunk-ms true)
-                                                                  (fail! :mesh-chunk-timeout)))
-                                                              timeout-ms))
-                                                     (try
-                                                       (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
-                                                             pk-hex (or (:pubkey-hex identity) (:pubkey identity))
-                                                             wire (hub-dispatch/wrap-agent-event-with-opts
-                                                                   core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
-                                                                   (ln-shared/build-outbound-env2-opts (:state-atom opts) identity opts opts))]
-                                                         (send-fn wire))
-                                                       (catch :default _
-                                                         (fail! :mesh-send-failed))))
-                                       on-chunk-res (fn [res]
-                                                      (when (and (not @settled?)
-                                                                 (= req-id (:req-id res)))
-                                                        (let [step (deploy/reduce-mesh-chunk-response @asm-atom res)]
-                                                          (cond
-                                                            (not (:ok? step))
-                                                            (fail! (or (:error step) :mesh-chunk-error))
-
-                                                            (:done? step)
-                                                            (when (cas! settled? false true)
-                                                              (cleanup!)
-                                                              (reset! staged-bytes-atom (:bytes step))
-                                                              (dispatch! {:type :blob-fetched
-                                                                          :cid cid
-                                                                          :bytes (:bytes step)
-                                                                          :source :mesh
-                                                                          :generation gen}))
-
-                                                            :else
-                                                            (do
-                                                              (reset! asm-atom (:state step))
-                                                              (send-chunk! (get-in step [:next-req :offset])
-                                                                           (get-in step [:next-req :length])
-                                                                           chunk-ms
-                                                                           false))))))]
-                                   (swap! mesh-chunk-handlers-atom assoc req-id on-chunk-res)
-                                   (reset! total-timer (js/setTimeout #(fail! :mesh-total-timeout) total-ms))
-                                   (send-chunk! 0 chunk-bytes probe-ms false))))
-
-                             :schedule-http-retry
-                             (let [gen (:generation eff)
-                                   delay-ms (max 100 (long (or (:delay-ms eff) 1000)))]
-                               (when-let [prev @retry-timer-atom]
-                                 (js/clearTimeout prev))
-                               (reset! retry-timer-atom
-                                       (js/setTimeout #(dispatch! {:type :http-retry-timer-fired :generation gen})
-                                                      delay-ms)))
-
-                             :fetch-bundle-blob
-                             (let [gen (:generation eff)
-                                   cid (:cid eff)
-                                   range-vec (:range eff)
-                                   blob-url (or (:url eff) (deploy/build-blob-fetch-url pointer-url cid))
-                                   timeout-ms (if range-vec 15000 30000)]
-                               (http-get-bytes!
-                                blob-url (:proxy-url eff) timeout-ms
-                                {:range range-vec :total-timeout-ms timeout-ms}
-                                (fn [res]
-                                  (cond
-                                    (and range-vec (:ok? res) (= 206 (:status res)))
-                                    (if-let [cr (deploy/parse-content-range (:content-range res))]
-                                      (dispatch! {:type :http-range-chunk-fetched
-                                                  :status 206
-                                                  :start (:start cr)
-                                                  :end (:end cr)
-                                                  :total-bytes (:total-bytes cr)
-                                                  :bytes (:bytes res)
-                                                  :etag (:etag res)
-                                                  :generation gen})
-                                      (dispatch! {:type :blob-fetch-failed
-                                                  :cid cid
-                                                  :status 206
-                                                  :reason :malformed-content-range
-                                                  :generation gen}))
-
-                                    (and range-vec (:ok? res) (= 200 (:status res)))
-                                    (do
-                                      (reset! staged-bytes-atom (:bytes res))
-                                      (dispatch! {:type :http-range-chunk-fetched
-                                                  :status 200
-                                                  :bytes (:bytes res)
-                                                  :generation gen}))
-
-                                    (:ok? res)
-                                    (do
-                                      (reset! staged-bytes-atom (:bytes res))
-                                      (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes res) :generation gen}))
-
-                                    :else
-                                    (do
-                                      (emit-json-line! {"event" "auto-update-diagnose"
-                                                        "reason" "fetch-bundle-blob-failed"
-                                                        "cid" cid
-                                                        "url" blob-url
-                                                        "status" (:status res)
-                                                        "error" (:error res)}
-                                                       events-out)
-                                      (dispatch! (cond-> {:type :blob-fetch-failed
-                                                          :cid cid
-                                                          :status (:status res)
-                                                          :reason (or (:error res) :http-fetch-failed)
-                                                          :aborted-mid-body? (true? (:aborted-mid-body? res))
-                                                          :received-bytes (long (or (:received-bytes res) 0))
-                                                          :generation gen}
-                                                   (:total-bytes res) (assoc :total-bytes (:total-bytes res))
-                                                   (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
-                                                   (:etag res) (assoc :etag (:etag res)))))))))
-
-                             :stage-light-bundle
+           updater-io
+           {:pointer-url pointer-url
+            :trusted-deploy-authorities trusted-auths
+            :read-epoch read-cur-epoch
+            :mesh-connected? #(boolean (and conn-atom (fn? (:send-fn @conn-atom))))
+            :fetch-http! (fn [url {:keys [proxy-url timeout-ms range]} cb]
+                           (http-get-bytes! url proxy-url timeout-ms {:range range :total-timeout-ms timeout-ms} cb))
+            :on-pointer-ok! (fn [{:keys [pointer verified-config-pointer?]}]
+                              (let [now-ms (.now js/Date)]
+                                (swap! light-runtime-telemetry-atom update :auto-update
+                                       status-core/record-auto-update-check now-ms nil)
+                                (when (and (:state-atom opts) verified-config-pointer?)
+                                  (ln-shared/apply-config-pointer-env2-override! (:state-atom opts) pointer)
+                                  (when-let [rurl (:relay-url opts)]
+                                    (ln-shared/maybe-probe-relay-env2-cap!
+                                     (:state-atom opts) opts rurl now-ms
+                                     (fn [probe-url cb]
+                                       (query-statusz!
+                                        (:state-atom opts)
+                                        {:relay-url probe-url
+                                         :relay-only? (boolean (:relay-only? opts))}
+                                        cb)))))))
+            :on-pointer-error! (fn [{:keys [reason error-str status error url]}]
+                                 (swap! light-runtime-telemetry-atom update :auto-update
+                                        status-core/record-auto-update-check (.now js/Date) error-str)
+                                 (emit-json-line!
+                                  (if (= :malformed-pointer-edn reason)
+                                    {"event" "auto-update-diagnose" "reason" "malformed-pointer-edn" "url" url}
+                                    {"event" "auto-update-diagnose" "reason" "fetch-pointer-failed" "status" status "error" error})
+                                  events-out))
+            :on-crl-error! (fn [{:keys [reason url status error]}]
+                             (emit-json-line!
+                              (if (= :malformed-crl-edn reason)
+                                {"event" "auto-update-diagnose" "reason" "malformed-crl-edn" "url" url}
+                                {"event" "auto-update-diagnose" "reason" "fetch-crl-failed" "url" url "status" status "error" error})
+                              events-out))
+            :persist-policy! (fn [pol]
+                               (when policy-path
+                                 (try
+                                   (node-shell/atomic-write-file! policy-path (pr-str pol) 0600)
+                                   (catch :default e
+                                     (emit-json-line! {"event" "auto-update-diagnose"
+                                                       "reason" "persist-updater-policy-failed"
+                                                       "error" (str e)}
+                                                      events-out)))))
+            :fetch-mesh-chunks! (fn [eff dispatch!]
+                                  (let [gen (:generation eff)
+                                        cid (:cid eff)
+                                        chunk-bytes (or (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
+                                        probe-ms (or (:probe-timeout-ms eff) 3000)
+                                        chunk-ms (or (:chunk-timeout-ms eff) 5000)
+                                        total-ms (or (:total-timeout-ms eff) 15000)
+                                        send-fn (when conn-atom (:send-fn @conn-atom))]
+                                    (if-not (fn? send-fn)
+                                      (dispatch! {:type :mesh-fetch-failed :cid cid :reason :mesh-disconnected :generation gen})
+                                      (let [req-id (str "mesh-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (.now js/Date))
+                                            asm-atom (make-io-cell (deploy/init-mesh-chunk-assembly cid chunk-bytes))
+                                            settled? (make-io-cell false)
+                                            chunk-timer (make-io-cell nil)
+                                            total-timer (make-io-cell nil)
+                                            cleanup! (fn []
+                                                       (swap! mesh-chunk-handlers-atom dissoc req-id)
+                                                       (when-let [t @chunk-timer] (js/clearTimeout t) (reset! chunk-timer nil))
+                                                       (when-let [t @total-timer] (js/clearTimeout t) (reset! total-timer nil)))
+                                            fail! (fn [reason]
+                                                    (when (cas! settled? false true)
+                                                      (cleanup!)
+                                                      (dispatch! {:type :mesh-fetch-failed :cid cid :reason reason :generation gen})))
+                                            send-chunk! (fn send-chunk! [offset length timeout-ms retried?]
+                                                          (when-let [t @chunk-timer] (js/clearTimeout t))
+                                                          (reset! chunk-timer
+                                                                  (js/setTimeout
+                                                                   #(if (and (not @settled?) (not retried?))
+                                                                      (send-chunk! offset length chunk-ms true)
+                                                                      (fail! :mesh-chunk-timeout))
+                                                                   timeout-ms))
+                                                          (try
+                                                            (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
+                                                                  pk-hex (or (:pubkey-hex identity) (:pubkey identity))
+                                                                  wire (hub-dispatch/wrap-agent-event-with-opts
+                                                                        core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
+                                                                        (ln-shared/build-outbound-env2-opts (:state-atom opts) identity opts opts))]
+                                                              (send-fn wire))
+                                                            (catch :default _ (fail! :mesh-send-failed))))
+                                            on-chunk-res (fn [res]
+                                                           (when (and (not @settled?) (= req-id (:req-id res)))
+                                                             (let [step (deploy/reduce-mesh-chunk-response @asm-atom res)]
+                                                               (cond
+                                                                 (not (:ok? step)) (fail! (or (:error step) :mesh-chunk-error))
+                                                                 (:done? step)
+                                                                 (when (cas! settled? false true)
+                                                                   (cleanup!)
+                                                                   (reset! staged-bytes-atom (:bytes step))
+                                                                   (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes step) :source :mesh :generation gen}))
+                                                                 :else
+                                                                 (do
+                                                                   (reset! asm-atom (:state step))
+                                                                   (send-chunk! (get-in step [:next-req :offset])
+                                                                                (get-in step [:next-req :length])
+                                                                                chunk-ms false))))))]
+                                        (swap! mesh-chunk-handlers-atom assoc req-id on-chunk-res)
+                                        (reset! total-timer (js/setTimeout #(fail! :mesh-total-timeout) total-ms))
+                                        (send-chunk! 0 chunk-bytes probe-ms false)))))
+            :schedule-retry! (fn [delay-ms f]
+                               (when-let [prev @retry-timer-atom] (js/clearTimeout prev))
+                               (reset! retry-timer-atom (js/setTimeout f delay-ms)))
+            :set-staged-bytes! #(reset! staged-bytes-atom %)
+            :on-blob-error! (fn [{:keys [cid url status error]}]
+                              (emit-json-line! {"event" "auto-update-diagnose" "reason" "fetch-bundle-blob-failed"
+                                                "cid" cid "url" url "status" status "error" error}
+                                               events-out))
+            :stage-bundle! (fn [eff]
                              (let [bs (or (:bytes eff) @staged-bytes-atom)]
                                (when (and bundle-path bs)
                                  (reset! staged-bytes-atom bs)
                                  (let [dir (.dirname node-path bundle-path)
                                        cid8 (subs (str (:cid eff)) 0 (min 8 (count (str (:cid eff)))))
                                        tmp-p (.join node-path dir (str ".bitecho-update-" cid8 ".cjs.tmp"))
-                                       buf (.from js/Buffer (.-buffer bs)
-                                                  (.-byteOffset bs)
-                                                  (.-byteLength bs))]
+                                       buf (.from js/Buffer (.-buffer bs) (.-byteOffset bs) (.-byteLength bs))]
                                    (reset! staged-path-atom tmp-p)
                                    (reset! stage-write-promise-atom
                                            (-> (.writeFile node-fsp tmp-p buf #js {:mode 0755})
                                                (.catch (fn [e]
-                                                         (emit-json-line! {"event" "auto-update-diagnose"
-                                                                           "reason" "stage-write-failed"
-                                                                           "detail" (.-message e)}
-                                                                          events-out)
-                                                         (throw e))))))))
-
-                             :atomic-swap-and-restart-light-node
-                             (let [gen (:generation eff)
-                                   cid (:cid eff)
-                                   tmp-p @staged-path-atom
-                                   write-p (or @stage-write-promise-atom (js/Promise.resolve nil))]
-                               (when (and bundle-path tmp-p)
-                                 (-> write-p
-                                     (.then (fn [_]
-                                              (let [active-tr (or (:manifest (verify-node-boot-trusted-root! opts))
-                                                                  state-root/bundled-trusted-root-manifest)
-                                                    staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
-                                                    pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
-                                                (if-not (:ok? pupd-res)
-                                                  (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
-                                                    (inc-diag! err-k)
-                                                    (emit-json-line! {"event" "auto-update-diagnose"
-                                                                      "reason" (name err-k)
-                                                                      "preserve_active" true
-                                                                      "preserve_lkg" true}
-                                                                     events-out)
-                                                    (dispatch! {:type :health-check-result :healthy? false :generation gen}))
-                                                  (.execFile node-child-process
-                                                             (.-execPath js/process)
-                                                             (clj->js (light-rt/build-node-spawn-args
-                                                                       (array-seq (.-execArgv js/process))
-                                                                       tmp-p
-                                                                       ["--help"]))
-                                                             #js {:timeout 10000}
-                                                             (fn [err _stdout _stderr]
-                                                               (if err
-                                                                 (dispatch! {:type :health-check-result :healthy? false :generation gen})
-                                                                 (let [lkg-p (str bundle-path ".lkg")]
-                                                                   (-> (.copyFile node-fsp bundle-path lkg-p)
-                                                                       (.catch (fn [_] nil))
-                                                                       (.then (fn [_] (.rename node-fsp tmp-p bundle-path)))
-                                                                       (.then (fn [_]
-                                                                                (when save-state-fn! (save-state-fn!))
-                                                                                (when stop-all! (stop-all!))
-                                                                                (emit-json-line! {"event" "auto-update-applied"
-                                                                                                  "cid" cid
-                                                                                                  "restarting" true}
-                                                                                                 events-out)
-                                                                                (.exit js/process 0)))
-                                                                       (.catch (fn [e]
-                                                                                 (emit-json-line! {"event" "auto-update-diagnose"
-                                                                                                   "reason" "atomic-swap-failed"
-                                                                                                   "detail" (.-message e)}
-                                                                                                  events-out)
-                                                                                 (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))))))))
-                                     (.catch (fn [_]
-                                               (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))
-
-                             :restore-lkg-light-bundle
-                             (do
-                               (when-let [tmp-p @staged-path-atom]
-                                 (-> (.unlink node-fsp tmp-p) (.catch (fn [_] nil))))
-                               (emit-json-line! {"event" "auto-update-rolled-back"
-                                                 "lkg_version" (:lkg-version eff)
-                                                 "lkg_cid" (:lkg-cid eff)}
-                                                events-out))
-
-                             :diagnose
-                             (emit-json-line! {"event" "auto-update-diagnose"
-                                               "reason" (name (or (:reason eff) :unknown))
-                                               "cause" (when (:cause eff) (name (:cause eff)))}
-                                              events-out)
-
-                             :obs-record
-                             (emit-json-line! {"event" "auto-update-obs"
-                                               "transition" (name (or (get-in eff [:record :data :transition]) :unknown))}
-                                              events-out)
-
-                             nil))))
+                                                         (emit-json-line! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.-message e)} events-out)
+                                                         (throw e)))))))))
+            :atomic-swap! (fn [eff dispatch!]
+                            (let [gen (:generation eff)
+                                  cid (:cid eff)
+                                  tmp-p @staged-path-atom
+                                  write-p (or @stage-write-promise-atom (js/Promise.resolve nil))]
+                              (when (and bundle-path tmp-p)
+                                (-> write-p
+                                    (.then (fn [_]
+                                             (let [active-tr (or (:manifest (verify-node-boot-trusted-root! opts))
+                                                                 state-root/bundled-trusted-root-manifest)
+                                                   staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
+                                                   pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
+                                               (if-not (:ok? pupd-res)
+                                                 (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
+                                                   (inc-diag! err-k)
+                                                   (emit-json-line! {"event" "auto-update-diagnose" "reason" (name err-k) "preserve_active" true "preserve_lkg" true} events-out)
+                                                   (dispatch! {:type :health-check-result :healthy? false :generation gen}))
+                                                 (.execFile node-child-process
+                                                            (.-execPath js/process)
+                                                            (clj->js (light-rt/build-node-spawn-args (array-seq (.-execArgv js/process)) tmp-p ["--help"]))
+                                                            #js {:timeout 10000}
+                                                            (fn [err _stdout _stderr]
+                                                              (if err
+                                                                (dispatch! {:type :health-check-result :healthy? false :generation gen})
+                                                                (-> (.copyFile node-fsp bundle-path (str bundle-path ".lkg"))
+                                                                    (.catch (fn [_] nil))
+                                                                    (.then (fn [_] (.rename node-fsp tmp-p bundle-path)))
+                                                                    (.then (fn [_]
+                                                                             (when save-state-fn! (save-state-fn!))
+                                                                             (when stop-all! (stop-all!))
+                                                                             (emit-json-line! {"event" "auto-update-applied" "cid" cid "restarting" true} events-out)
+                                                                             (.exit js/process 0)))
+                                                                    (.catch (fn [e]
+                                                                              (emit-json-line! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.-message e)} events-out)
+                                                                              (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))))))
+                                    (.catch (fn [_] (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))
+            :restore-lkg! (fn [eff]
+                            (when-let [tmp-p @staged-path-atom]
+                              (-> (.unlink node-fsp tmp-p) (.catch (fn [_] nil))))
+                            (emit-json-line! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version eff) "lkg_cid" (:lkg-cid eff)} events-out))
+            :on-diagnose! (fn [eff]
+                            (emit-json-line! {"event" "auto-update-diagnose" "reason" (name (or (:reason eff) :unknown)) "cause" (when (:cause eff) (name (:cause eff)))} events-out))
+            :on-obs-record! (fn [eff]
+                              (emit-json-line! {"event" "auto-update-obs" "transition" (name (or (get-in eff [:record :data :transition]) :unknown))} events-out))}
+           dispatch! (fn dispatch! [ev]
+                       (let [effs (state-root/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
+                         (doseq [eff effs]
+                           (deploy/dispatch-updater-effect! eff updater-io dispatch!))))
            t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 15000)
            iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
        (fn []
@@ -4882,15 +4565,7 @@
            (js/clearTimeout rt)
            (reset! retry-timer-atom nil)))))))
 
-(defn- node-pid-alive?
-  [pid]
-  (if (and (number? pid) (pos? pid))
-    (try
-      (.kill js/process (int pid) 0)
-      true
-      (catch :default e
-        (= "EPERM" (.-code e))))
-    false))
+(def ^:private node-pid-alive? node-shell/pid-alive?)
 
 (defn- generate-node-lock-token
   []
@@ -4899,27 +4574,7 @@
     (catch :default _
       (str (.now js/Date) "-" (.-pid js/process)))))
 
-(defn- node-write-lock-exclusive!
-  "OS-atomic O_CREAT|O_EXCL|O_WRONLY (mode 0600) write + fsyncSync + closeSync.
-   Returns `:created` or `:exists`."
-  [lock-path payload-map]
-  (let [consts (.-constants ^js node-fs)
-        flags (bit-or (.-O_CREAT ^js consts)
-                      (.-O_EXCL ^js consts)
-                      (.-O_WRONLY ^js consts))
-        data (pr-str payload-map)]
-    (try
-      (let [fd (.openSync ^js node-fs lock-path flags 0600)]
-        (try
-          (.writeSync ^js node-fs fd data nil "utf8")
-          (.fsyncSync ^js node-fs fd)
-          (finally
-            (.closeSync ^js node-fs fd))))
-      :created
-      (catch :default e
-        (if (= "EEXIST" (.-code e))
-          :exists
-          (throw e))))))
+(def ^:private node-write-lock-exclusive! node-shell/write-lock-exclusive!)
 
 (defn- node-read-existing-lock-holder
   [lock-path ctrl-path]

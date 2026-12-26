@@ -128,22 +128,20 @@
       (first (vec (.generateCertificates cf in))))))
 
 (defn parse-private-key-pem
-  "Parses a PKCS#8 PrivateKey from a PEM string (EC with fallback to RSA)."
+  "Parses a PKCS#8 PrivateKey from a PEM string (EC, Ed25519, or RSA)."
   [pem-str]
   (when (and pem-str (not (str/blank? pem-str)))
     (let [cleaned (-> pem-str
-                      (str/replace #"-----BEGIN [A-Z ]+-----" "")
-                      (str/replace #"-----END [A-Z ]+-----" "")
+                      (str/replace #"-----BEGIN [A-Z0-9 ]+-----" "")
+                      (str/replace #"-----END [A-Z0-9 ]+-----" "")
                       (str/replace #"\s+" ""))
-          decoder (Base64/getDecoder)
-          key-bytes (.decode decoder ^String cleaned)
-          spec (PKCS8EncodedKeySpec. key-bytes)]
-      (try
-        (let [kf (KeyFactory/getInstance "EC")]
-          (.generatePrivate kf spec))
-        (catch Exception _
-          (let [kf (KeyFactory/getInstance "RSA")]
-            (.generatePrivate kf spec)))))))
+          spec (PKCS8EncodedKeySpec. (.decode (Base64/getDecoder) ^String cleaned))
+          try-alg (fn [^String alg]
+                    (try (.generatePrivate (KeyFactory/getInstance alg) spec)
+                         (catch Exception _ nil)))]
+      (or (try-alg "EC")
+          (try-alg "Ed25519")
+          (.generatePrivate (KeyFactory/getInstance "RSA") spec)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Identity Storage & Key Generation

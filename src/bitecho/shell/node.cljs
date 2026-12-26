@@ -116,6 +116,39 @@
     (write-atomic-fsync! dest-path buf (.toString (.randomBytes node-crypto 6) "hex"))
     dest-path))
 
+(defn pid-alive?
+  "Returns true iff OS process `pid` is alive on Node.js (signal 0 probe; EPERM counts as alive)."
+  [pid]
+  (if (and (number? pid) (pos? pid))
+    (try
+      (.kill js/process (int pid) 0)
+      true
+      (catch :default e
+        (= "EPERM" (.-code e))))
+    false))
+
+(defn write-lock-exclusive!
+  "OS-atomic `O_CREAT|O_EXCL|O_WRONLY` (mode `0600`) write + `fsyncSync` + `closeSync`.
+   Returns `:created` or `:exists`."
+  [lock-path payload-map]
+  (let [consts (.-constants ^js node-fs)
+        flags (bit-or (.-O_CREAT ^js consts)
+                      (.-O_EXCL ^js consts)
+                      (.-O_WRONLY ^js consts))
+        data (pr-str payload-map)]
+    (try
+      (let [fd (.openSync ^js node-fs lock-path flags 0600)]
+        (try
+          (.writeSync ^js node-fs fd data nil "utf8")
+          (.fsyncSync ^js node-fs fd)
+          (finally
+            (.closeSync ^js node-fs fd))))
+      :created
+      (catch :default e
+        (if (= "EEXIST" (.-code e))
+          :exists
+          (throw e))))))
+
 (defn atomic-write-file-async!
   "BIP-048 §5.2 shared NodeShell helper: zero-sync-IO async atomic write via `fs.promises`
    (mkdir -> writeFile -> chmod -> rename). Returns a JS Promise resolving to `dest-path`."

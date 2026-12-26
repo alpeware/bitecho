@@ -89,6 +89,38 @@
   (swap! root-atom assoc-in (vec path) initial-val)
   (make-atom-cursor root-atom path))
 
+#?(:cljs
+   (defn make-io-cell
+     "Ephemeral single-request/single-socket IO callback cell (`IDeref`/`IReset`/`ISwap`)
+      shared by `node_main.cljs` and `full_node_main.cljs`. Used strictly for per-request
+      timer/socket/settled guards (never for persistent domain or daemon lifecycle state)."
+     [init]
+     (let [box (array init)]
+       (reify
+         IDeref
+         (-deref [_] (aget box 0))
+         IReset
+         (-reset! [_ new-val]
+           (aset box 0 new-val)
+           new-val)
+         ISwap
+         (-swap! [_ f]
+           (let [nv (f (aget box 0))]
+             (aset box 0 nv)
+             nv))
+         (-swap! [_ f a]
+           (let [nv (f (aget box 0) a)]
+             (aset box 0 nv)
+             nv))
+         (-swap! [_ f a b]
+           (let [nv (f (aget box 0) a b)]
+             (aset box 0 nv)
+             nv))
+         (-swap! [_ f a b xs]
+           (let [nv (apply f (aget box 0) a b xs)]
+             (aset box 0 nv)
+             nv))))))
+
 (defn step-atom-pair!
   "Applies a pure `[st' res]` transition function `f` atomically to `a` and returns `res`."
   [a f]

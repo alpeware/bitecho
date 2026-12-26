@@ -18,14 +18,14 @@
   ([conns-atom k event execute-effects!]
    (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
   ([conns-atom k event execute-effects! opts]
-   (let [effects-ref (atom [])
+   (let [effects-ref (volatile! [])
          max-tomb (long (or (:max-tombstones opts) 64))]
      (swap! conns-atom
             (fn [conns]
               (let [conn (get conns k)
                     [new-conn effects] (core-mesh/transition-mesh-conn conn event)
                     updated (assoc conns k new-conn)]
-                (reset! effects-ref effects)
+                (vreset! effects-ref effects)
                 (core-mesh/prune-closed-conn-tombstones updated max-tomb))))
      (when execute-effects!
        (execute-effects! @effects-ref opts))
@@ -37,12 +37,12 @@
   ([agent-conns anon-key sender-hex cid now-ms execute-effects!]
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
   ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
-   (let [effects-ref (atom [])
+   (let [effects-ref (volatile! [])
          max-tomb (long (or (:max-tombstones opts) 64))]
      (swap! agent-conns
             (fn [conns]
               (let [[new-conns effects] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
-                (reset! effects-ref effects)
+                (vreset! effects-ref effects)
                 (core-mesh/prune-closed-conn-tombstones new-conns max-tomb))))
      (when execute-effects!
        (execute-effects! @effects-ref opts))

@@ -2914,11 +2914,10 @@
    delegating shared orchestration to `bitecho.shell.light-node-shared/handle-serve-line!`."
   [cmd-or-line ctx]
   (let [{:keys [out-writer events-out]} ctx
-        conn-atom (or (:conn-atom ctx) (atom nil))
         emit! (fn [payload] (emit-json-line! out-writer payload events-out))]
     (ln-shared/handle-serve-line!
      cmd-or-line
-     (assoc ctx :conn-atom conn-atom)
+     ctx
      (merge
       (make-jvm-artifact-io-callbacks #(hash-map :id (:identity ctx) :state-atom (:state-atom ctx)))
       {:emit! emit!

@@ -14,7 +14,6 @@
   (:import [java.io ByteArrayOutputStream InputStream]
            [java.net URI]
            [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
-           [java.nio.charset StandardCharsets]
            [java.nio.file CopyOption Files Path StandardCopyOption]
            [java.time Duration]
            [java.util.concurrent Executors ScheduledExecutorService TimeUnit]))
@@ -230,12 +229,7 @@
   (when (and (string? state-dir) (not (str/blank? state-dir)))
     (let [f (io/file state-dir "updater-policy.edn")]
       (when (.exists f)
-        (try
-          (let [raw (edn/read-string (slurp f))]
-            (or (deploy/parse-persisted-updater-policy raw)
-                {:corrupt-fields [:unparseable]}))
-          (catch Exception _
-            {:corrupt-fields [:read-error]}))))))
+        (deploy/parse-persisted-updater-policy-str (try (slurp f) (catch Exception _ "{:unclosed")))))))
 
 (defn- persist-updater-policy-jvm!
   [state-dir policy]
@@ -282,28 +276,29 @@
                                 (let [ep (current-epoch-fn)]
                                   (when (and (integer? ep) (pos? ep)) ep))
                                 (catch Exception _ nil))))
-          updater-root-atom (atom {:updater (deploy/init-light-updater-state
-                                             (cond-> {:node-id (or node-id "jvm-node")
-                                                      :artifact-role :jvm-jar
-                                                      :current-version (or current-version config/version)
-                                                      :current-cid cur-cid
-                                                      :pointer-url pointer-url
-                                                      :force-http? (boolean force-http?)
-                                                      :prefer-manifest-first? (boolean prefer-manifest-first?)
-                                                      :trusted-deploy-authorities eff-trusted
-                                                      :pinned-version pinned-version
-                                                      :poll-interval-ms poll-ms}
-                                               (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
-                                               (some? relay-origins) (assoc :relay-origins relay-origins)
-                                               (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
-                                               (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
-                                               (some? enforce-deploy-quorum?) (assoc :enforce-deploy-quorum? (boolean enforce-deploy-quorum?))
-                                               (some? deploy-channel) (assoc :deploy-channel deploy-channel)
-                                               (some? deploy-grace-until-epoch) (assoc :deploy-grace-until-epoch deploy-grace-until-epoch)
-                                               (some? max-config-seq-floor-jump) (assoc :max-config-seq-floor-jump max-config-seq-floor-jump)
-                                               (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities))
-                                               (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
-                                               (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
+          init-cfg (deploy/build-updater-init-config
+                    {:node-id (or node-id "jvm-node")
+                     :artifact-role :jvm-jar
+                     :current-version (or current-version config/version)
+                     :current-cid cur-cid
+                     :pointer-url pointer-url
+                     :force-http? force-http?
+                     :prefer-manifest-first? (boolean prefer-manifest-first?)
+                     :trusted-deploy-authorities eff-trusted
+                     :pinned-version pinned-version
+                     :poll-interval-ms poll-ms
+                     :crl-url crl-url
+                     :relay-origins relay-origins
+                     :last-applied-seq last-applied-seq
+                     :require-pqc-identity? require-pqc-identity?
+                     :enforce-deploy-quorum? enforce-deploy-quorum?
+                     :deploy-channel deploy-channel
+                     :deploy-grace-until-epoch deploy-grace-until-epoch
+                     :max-config-seq-floor-jump max-config-seq-floor-jump
+                     :revoked-deploy-authorities revoked-deploy-authorities
+                     :min-config-seq-floor min-config-seq-floor
+                     :persisted-policy persisted-pol})
+          updater-root-atom (atom {:updater (deploy/init-light-updater-state init-cfg)
                                    :staged-bytes nil
                                    :staged-path nil})
           updater-atom (server-shared/make-atom-cursor updater-root-atom [:updater])
@@ -316,207 +311,94 @@
              (newThread [_ r]
                (doto (Thread. r "bitecho-jvm-auto-updater")
                  (.setDaemon true)))))
+          updater-io
+          {:pointer-url pointer-url
+           :trusted-deploy-authorities eff-trusted
+           :read-epoch read-epoch
+           :mesh-connected? #(boolean (and mesh-connected-fn (mesh-connected-fn)))
+           :fetch-http! (fn [url {:keys [timeout-ms range]} cb]
+                          (cb (fetch-bytes! client url timeout-ms {:range range})))
+           :on-pointer-ok! (fn [{:keys [pointer verified-config-pointer?]}]
+                             (when (and (fn? on-verified-pointer) verified-config-pointer?)
+                               (try (on-verified-pointer pointer) (catch Exception _ nil))))
+           :on-pointer-error! (fn [{:keys [reason error]}]
+                                (emit! (cond-> {"event" "auto-update-diagnose" "reason" (name reason)}
+                                         (some? error) (assoc "error" error))))
+           :on-crl-error! (fn [{:keys [reason url error]}]
+                            (emit! (cond-> {"event" "auto-update-diagnose" "reason" (name reason) "url" url}
+                                     (some? error) (assoc "error" error))))
+           :persist-policy! (fn [pol]
+                              (when-not (persist-updater-policy-jvm! state-dir pol)
+                                (emit! {"event" "auto-update-diagnose" "reason" "persist-updater-policy-failed"})))
+           :fetch-mesh-chunks! (fn [eff dispatch!]
+                                 (let [gen (:generation eff)
+                                       cid (:cid eff)]
+                                   (if (fn? mesh-chunk-fetch-fn)
+                                     (let [mres (try (mesh-chunk-fetch-fn cid eff)
+                                                     (catch Exception e {:ok? false :reason (.getMessage e)}))]
+                                       (if (and (:ok? mres) (bytes? (:bytes mres)))
+                                         (do
+                                           (reset! staged-bytes-atom (:bytes mres))
+                                           (dispatch! {:type :blob-fetched
+                                                       :cid cid
+                                                       :bytes (:bytes mres)
+                                                       :source (or (:source mres) :mesh)
+                                                       :generation gen}))
+                                         (dispatch! {:type :mesh-fetch-failed
+                                                     :cid cid
+                                                     :reason (or (:reason mres) (:error mres) :mesh-chunk-fetch-failed)
+                                                     :generation gen})))
+                                     (dispatch! {:type :mesh-fetch-failed
+                                                 :cid cid
+                                                 :reason :mesh-chunk-unavailable-jvm
+                                                 :generation gen}))))
+           :schedule-retry! (fn [delay-ms f]
+                              (.schedule exec ^Runnable (fn [] (try (f) (catch Exception _ nil)))
+                                         (long delay-ms) TimeUnit/MILLISECONDS))
+           :set-staged-bytes! #(reset! staged-bytes-atom %)
+           :on-blob-error! (fn [{:keys [cid status error]}]
+                             (emit! {"event" "auto-update-diagnose" "reason" "fetch-bundle-blob-failed"
+                                     "cid" cid "status" status "error" error}))
+           :stage-bundle! (fn [eff]
+                            (let [bs (or (:bytes eff) @staged-bytes-atom)]
+                              (when (and jar-path bs)
+                                (reset! staged-bytes-atom bs)
+                                (try
+                                  (let [dir (.getParent ^Path jar-path)
+                                        cid8 (subs (str (:cid eff)) 0 (min 8 (count (str (:cid eff)))))
+                                        tmp-p (.resolve dir (str ".bitecho-update-" cid8 ".jar.tmp"))]
+                                    (Files/write tmp-p ^bytes bs (into-array java.nio.file.OpenOption []))
+                                    (reset! staged-path-atom tmp-p))
+                                  (catch Exception e
+                                    (emit! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.getMessage e)}))))))
+           :atomic-swap! (fn [eff dispatch!]
+                           (let [gen (:generation eff)
+                                 cid (:cid eff)
+                                 ^Path tmp-p @staged-path-atom]
+                             (when (and jar-path tmp-p)
+                               (if-not (verify-staged-jar! tmp-p)
+                                 (dispatch! {:type :health-check-result :healthy? false :generation gen})
+                                 (try
+                                   (let [lkg-p (Path/of (str jar-path ".lkg") (into-array String []))]
+                                     (Files/copy ^Path jar-path lkg-p (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING]))
+                                     (Files/move tmp-p ^Path jar-path (into-array java.nio.file.CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+                                     (emit! {"event" "auto-update-applied" "cid" cid "restarting" true})
+                                     (when stop-node-fn! (try (stop-node-fn!) (catch Exception _ nil)))
+                                     (System/exit 0))
+                                   (catch Exception e
+                                     (emit! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.getMessage e)})
+                                     (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))
+           :restore-lkg! (fn [eff]
+                           (when-let [^Path tmp-p @staged-path-atom]
+                             (try (Files/deleteIfExists tmp-p) (catch Exception _ nil)))
+                           (emit! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version eff) "lkg_cid" (:lkg-cid eff)}))
+           :on-diagnose! (fn [eff] (emit! {"event" "auto-update-diagnose" "reason" (name (or (:reason eff) :unknown))}))
+           :on-obs-record! (fn [eff] (emit! {"event" "auto-update-obs" "transition" (name (or (get-in eff [:record :data :transition]) :unknown))}))}
           dispatch!
           (fn dispatch! [ev]
             (let [effs (server-shared/step-atom-pair! updater-atom #(deploy/reduce-light-update-tick % ev))]
               (doseq [eff effs]
-                (case (:effect eff)
-                  :fetch-pointer
-                  (let [gen (:generation eff)
-                        res (fetch-bytes! client pointer-url 15000)]
-                    (if (:ok? res)
-                      (let [txt (String. ^bytes (:bytes res) StandardCharsets/UTF_8)
-                            ptr (try (edn/read-string txt) (catch Exception _ nil))]
-                        (if (map? ptr)
-                          (do
-                            (when (and (fn? on-verified-pointer)
-                                       (:ok? (deploy/verify-config-pointer
-                                              {:trusted-deploy-authorities eff-trusted}
-                                              ptr {:check-seq? false})))
-                              (try (on-verified-pointer ptr) (catch Exception _ nil)))
-                            (dispatch! (cond-> {:type :pointer-seen
-                                                :pointer ptr
-                                                :pointer-url pointer-url
-                                                :mesh-connected? (boolean (and mesh-connected-fn (mesh-connected-fn)))
-                                                :generation gen}
-                                         (integer? (read-epoch)) (assoc :epoch (read-epoch)))))
-                          (emit! {"event" "auto-update-diagnose" "reason" "malformed-pointer-edn"})))
-                      (emit! {"event" "auto-update-diagnose" "reason" "fetch-pointer-failed" "error" (:error res)})))
-
-                  :fetch-crl
-                  (let [gen (:generation eff)
-                        from-poll? (boolean (:from-poll? eff))
-                        fetch-url (:crl-url eff)
-                        cur-ep (read-epoch)
-                        res (when (and (string? fetch-url) (not (str/blank? fetch-url)))
-                              (fetch-bytes! client fetch-url 15000))]
-                    (cond
-                      (and (:ok? res) (bytes? (:bytes res)))
-                      (let [txt (String. ^bytes (:bytes res) StandardCharsets/UTF_8)
-                            crl (try (edn/read-string txt) (catch Exception _ nil))]
-                        (if (map? crl)
-                          (dispatch! (cond-> {:type :apply-crl
-                                              :crl crl
-                                              :from-poll? from-poll?
-                                              :generation gen}
-                                       (some? cur-ep) (assoc :epoch cur-ep)))
-                          (do
-                            (emit! {"event" "auto-update-diagnose" "reason" "malformed-crl-edn" "url" fetch-url})
-                            (dispatch! (cond-> {:type :crl-fetch-failed
-                                                :reason :malformed-crl-edn
-                                                :url fetch-url
-                                                :from-poll? from-poll?
-                                                :generation gen}
-                                         (some? cur-ep) (assoc :epoch cur-ep))))))
-
-                      :else
-                      (do
-                        (emit! {"event" "auto-update-diagnose"
-                                "reason" "fetch-crl-failed"
-                                "url" fetch-url
-                                "error" (:error res)})
-                        (dispatch! (cond-> {:type :crl-fetch-failed
-                                            :reason (or (:error res) :fetch-crl-failed)
-                                            :url fetch-url
-                                            :from-poll? from-poll?
-                                            :generation gen}
-                                     (some? cur-ep) (assoc :epoch cur-ep))))))
-
-                  :persist-updater-policy
-                  (when-not (persist-updater-policy-jvm! state-dir (:policy eff))
-                    (emit! {"event" "auto-update-diagnose" "reason" "persist-updater-policy-failed"}))
-
-                  :fetch-bundle-mesh-chunks
-                  (let [gen (:generation eff)
-                        cid (:cid eff)]
-                    (if (fn? mesh-chunk-fetch-fn)
-                      (let [mres (try
-                                   (mesh-chunk-fetch-fn cid eff)
-                                   (catch Exception e
-                                     {:ok? false :reason (.getMessage e)}))]
-                        (if (and (:ok? mres) (bytes? (:bytes mres)))
-                          (do
-                            (reset! staged-bytes-atom (:bytes mres))
-                            (dispatch! {:type :blob-fetched
-                                        :cid cid
-                                        :bytes (:bytes mres)
-                                        :source (or (:source mres) :mesh)
-                                        :generation gen}))
-                          (dispatch! {:type :mesh-fetch-failed
-                                      :cid cid
-                                      :reason (or (:reason mres) (:error mres) :mesh-chunk-fetch-failed)
-                                      :generation gen})))
-                      (dispatch! {:type :mesh-fetch-failed
-                                  :cid cid
-                                  :reason :mesh-chunk-unavailable-jvm
-                                  :generation gen})))
-
-                  :schedule-http-retry
-                  (let [gen (:generation eff)
-                        delay-ms (max 100 (long (or (:delay-ms eff) 1000)))]
-                    (.schedule exec
-                               ^Runnable (fn []
-                                           (try
-                                             (dispatch! {:type :http-retry-timer-fired :generation gen})
-                                             (catch Exception _ nil)))
-                               delay-ms
-                               TimeUnit/MILLISECONDS))
-
-                  :fetch-bundle-blob
-                  (let [gen (:generation eff)
-                        cid (:cid eff)
-                        range-vec (:range eff)
-                        blob-url (or (:url eff) (deploy/build-blob-fetch-url pointer-url cid))
-                        timeout-ms (if range-vec 15000 30000)
-                        res (fetch-bytes! client blob-url timeout-ms {:range range-vec})]
-                    (cond
-                      (and range-vec (:ok? res) (= 206 (:status res)))
-                      (if-let [cr (deploy/parse-content-range (:content-range res))]
-                        (dispatch! {:type :http-range-chunk-fetched
-                                    :status 206
-                                    :start (:start cr)
-                                    :end (:end cr)
-                                    :total-bytes (:total-bytes cr)
-                                    :bytes (:bytes res)
-                                    :etag (:etag res)
-                                    :generation gen})
-                        (dispatch! {:type :blob-fetch-failed
-                                    :cid cid
-                                    :status 206
-                                    :reason :malformed-content-range
-                                    :generation gen}))
-
-                      (and range-vec (:ok? res) (= 200 (:status res)))
-                      (do
-                        (reset! staged-bytes-atom (:bytes res))
-                        (dispatch! {:type :http-range-chunk-fetched
-                                    :status 200
-                                    :bytes (:bytes res)
-                                    :generation gen}))
-
-                      (:ok? res)
-                      (do
-                        (reset! staged-bytes-atom (:bytes res))
-                        (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes res) :generation gen}))
-
-                      :else
-                      (do
-                        (emit! {"event" "auto-update-diagnose" "reason" "fetch-bundle-blob-failed" "cid" cid "status" (:status res) "error" (:error res)})
-                        (dispatch! (cond-> {:type :blob-fetch-failed
-                                            :cid cid
-                                            :status (:status res)
-                                            :reason (or (:error res) :http-fetch-failed)
-                                            :aborted-mid-body? (true? (:aborted-mid-body? res))
-                                            :received-bytes (long (or (:received-bytes res) 0))
-                                            :generation gen}
-                                     (:total-bytes res) (assoc :total-bytes (:total-bytes res))
-                                     (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
-                                     (:etag res) (assoc :etag (:etag res)))))))
-
-                  :stage-light-bundle
-                  (let [bs (or (:bytes eff) @staged-bytes-atom)]
-                    (when (and jar-path bs)
-                      (reset! staged-bytes-atom bs)
-                      (try
-                        (let [dir (.getParent ^Path jar-path)
-                              cid8 (subs (str (:cid eff)) 0 (min 8 (count (str (:cid eff)))))
-                              tmp-p (.resolve dir (str ".bitecho-update-" cid8 ".jar.tmp"))]
-                          (Files/write tmp-p ^bytes bs (into-array java.nio.file.OpenOption []))
-                          (reset! staged-path-atom tmp-p))
-                        (catch Exception e
-                          (emit! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.getMessage e)})))))
-
-                  :atomic-swap-and-restart-light-node
-                  (let [gen (:generation eff)
-                        cid (:cid eff)
-                        ^Path tmp-p @staged-path-atom]
-                    (when (and jar-path tmp-p)
-                      (if-not (verify-staged-jar! tmp-p)
-                        (dispatch! {:type :health-check-result :healthy? false :generation gen})
-                        (try
-                          (let [lkg-p (Path/of (str jar-path ".lkg") (into-array String []))]
-                            (Files/copy ^Path jar-path lkg-p (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING]))
-                            (Files/move tmp-p ^Path jar-path (into-array java.nio.file.CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
-                            (emit! {"event" "auto-update-applied" "cid" cid "restarting" true})
-                            (when stop-node-fn! (try (stop-node-fn!) (catch Exception _ nil)))
-                            (System/exit 0))
-                          (catch Exception e
-                            (emit! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.getMessage e)})
-                            (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))
-
-                  :restore-lkg-light-bundle
-                  (do
-                    (when-let [^Path tmp-p @staged-path-atom]
-                      (try (Files/deleteIfExists tmp-p) (catch Exception _ nil)))
-                    (emit! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version eff) "lkg_cid" (:lkg-cid eff)}))
-
-                  :diagnose
-                  (emit! {"event" "auto-update-diagnose" "reason" (name (or (:reason eff) :unknown))})
-
-                  :obs-record
-                  (emit! {"event" "auto-update-obs" "transition" (name (or (get-in eff [:record :data :transition]) :unknown))})
-
-                  nil))))]
+                (deploy/dispatch-updater-effect! eff updater-io dispatch!))))]
       (.scheduleAtFixedRate exec
                             ^Runnable (fn [] (try (dispatch! {:type :poll-tick}) (catch Exception _ nil)))
                             15000

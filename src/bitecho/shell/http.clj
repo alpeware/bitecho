@@ -27,6 +27,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
+            [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.mesh :as mesh]
@@ -51,9 +52,8 @@
            [java.nio.charset StandardCharsets]
            [java.nio.file CopyOption Files OpenOption StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute PosixFilePermissions]
-           [java.security KeyFactory KeyPair MessageDigest PrivateKey SecureRandom Signature]
+           [java.security KeyPair MessageDigest PrivateKey SecureRandom Signature]
            [java.security.cert CertificateFactory X509Certificate]
-           [java.security.spec PKCS8EncodedKeySpec]
            [java.text SimpleDateFormat]
            [java.time Duration]
            [java.util Arrays Base64 Date]
@@ -158,18 +158,9 @@
           in (ByteArrayInputStream. (.getBytes ^String pem-str StandardCharsets/US_ASCII))]
       (vec (.generateCertificates cf in)))))
 
-(defn parse-private-key-pem
-  "Parses a PKCS#8 `PrivateKey` from PEM (EC, Ed25519, or RSA)."
-  [pem-str]
-  (when (and pem-str (not (str/blank? pem-str)))
-    (let [cleaned (-> pem-str
-                      (str/replace #"-----BEGIN [A-Z0-9 ]+-----" "")
-                      (str/replace #"-----END [A-Z0-9 ]+-----" "")
-                      (str/replace #"\s+" ""))
-          spec (PKCS8EncodedKeySpec. (.decode (Base64/getDecoder) ^String cleaned))]
-      (or (try-nil #(.generatePrivate (KeyFactory/getInstance "EC") spec))
-          (try-nil #(.generatePrivate (KeyFactory/getInstance "Ed25519") spec))
-          (.generatePrivate (KeyFactory/getInstance "RSA") spec)))))
+(def parse-private-key-pem
+  "Parses a PKCS#8 `PrivateKey` from PEM (EC, Ed25519, or RSA); delegates to `bitecho.shell.identity/parse-private-key-pem`."
+  identity/parse-private-key-pem)
 
 (defn- cert-covers-domain?
   [^X509Certificate cert ^String expected-domain]

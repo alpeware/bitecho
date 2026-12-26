@@ -20,6 +20,7 @@
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
@@ -3630,4 +3631,270 @@
                           obs-eff]]))))))
 
         [state []]))))
+
+;; =============================================================================
+;; 12. Shared 3-Shell Auto-Updater Config, Response Classifiers & Dispatcher
+;; =============================================================================
+
+(defn parse-persisted-updater-policy-str
+  "Parses a persisted `updater-policy.edn` UTF-8 string across Node.js and JVM shells.
+   Returns nil when `raw-str` is nil, a validated policy map on success, or
+   `{:corrupt-fields [:unparseable|:read-error]}` on failure."
+  [raw-str]
+  (when (some? raw-str)
+    (try
+      (let [raw (edn/read-string raw-str)]
+        (or (parse-persisted-updater-policy raw)
+            {:corrupt-fields [:unparseable]}))
+      (catch #?(:clj Exception :cljs :default) _
+        {:corrupt-fields [:read-error]}))))
+
+(defn build-updater-init-config
+  "Normalizes Node light-node, Node full-node, and JVM updater options into the map
+   consumed by `init-light-updater-state`."
+  [{:keys [node-id artifact-role current-version current-cid pointer-url
+           force-http? prefer-manifest-first? trusted-deploy-authorities
+           pinned-version proxy-url poll-interval-ms crl-url relay-origins
+           last-applied-seq require-pqc-identity? enforce-deploy-quorum?
+           deploy-channel deploy-grace-until-epoch max-config-seq-floor-jump
+           revoked-deploy-authorities min-config-seq-floor persisted-policy]}]
+  (cond-> {:node-id (if (keyword? node-id) (name node-id) (str (or node-id "node")))
+           :artifact-role (or artifact-role :light-node)
+           :current-version current-version
+           :current-cid current-cid
+           :pointer-url pointer-url
+           :force-http? (boolean force-http?)
+           :trusted-deploy-authorities trusted-deploy-authorities
+           :pinned-version pinned-version
+           :poll-interval-ms (max 5000 (long (or poll-interval-ms 60000)))}
+    (some? prefer-manifest-first?) (assoc :prefer-manifest-first? (boolean prefer-manifest-first?))
+    (some? proxy-url) (assoc :proxy-url proxy-url)
+    (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
+    (some? relay-origins) (assoc :relay-origins relay-origins)
+    (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
+    (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
+    (some? enforce-deploy-quorum?) (assoc :enforce-deploy-quorum? (boolean enforce-deploy-quorum?))
+    (some? deploy-channel) (assoc :deploy-channel deploy-channel)
+    (some? deploy-grace-until-epoch) (assoc :deploy-grace-until-epoch deploy-grace-until-epoch)
+    (some? max-config-seq-floor-jump) (assoc :max-config-seq-floor-jump max-config-seq-floor-jump)
+    (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities))
+    (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
+    (some? persisted-policy) (assoc :persisted-policy persisted-policy)))
+
+(defn classify-updater-pointer-response
+  "Pure classifier for `:fetch-pointer` HTTP responses shared across Node light/full and JVM shells."
+  [{:keys [res pointer-url trusted-deploy-authorities mesh-connected? epoch generation]}]
+  (if (and (:ok? res) (bytes? (:bytes res)))
+    (let [ptr (try (edn/read-string (fressian/bytes->utf8 (:bytes res)))
+                   (catch #?(:clj Exception :cljs :default) _ nil))]
+      (if (map? ptr)
+        {:ok? true
+         :pointer ptr
+         :verified-config-pointer? (boolean (:ok? (verify-config-pointer
+                                                   {:trusted-deploy-authorities trusted-deploy-authorities}
+                                                   ptr {:check-seq? false})))
+         :event (cond-> {:type :pointer-seen
+                         :pointer ptr
+                         :pointer-url pointer-url
+                         :mesh-connected? (boolean mesh-connected?)
+                         :generation generation}
+                  (and (integer? epoch) (pos? epoch)) (assoc :epoch epoch))}
+        {:ok? false
+         :reason :malformed-pointer-edn
+         :error-str "malformed-pointer-edn"
+         :url pointer-url}))
+    {:ok? false
+     :reason :fetch-pointer-failed
+     :error-str (or (:error res) (str "fetch-pointer-http-" (or (:status res) "err")))
+     :status (:status res)
+     :error (:error res)
+     :url pointer-url}))
+
+(defn classify-updater-crl-response
+  "Pure classifier for `:fetch-crl` HTTP responses shared across Node light/full and JVM shells."
+  [{:keys [res crl-url from-poll? epoch generation]}]
+  (let [fp? (boolean from-poll?)
+        with-ep (fn [ev] (cond-> ev (some? epoch) (assoc :epoch epoch)))]
+    (if (and (:ok? res) (bytes? (:bytes res)))
+      (let [crl (try (edn/read-string (fressian/bytes->utf8 (:bytes res)))
+                     (catch #?(:clj Exception :cljs :default) _ nil))]
+        (if (map? crl)
+          {:ok? true
+           :crl crl
+           :event (with-ep {:type :apply-crl
+                            :crl crl
+                            :from-poll? fp?
+                            :generation generation})}
+          {:ok? false
+           :reason :malformed-crl-edn
+           :url crl-url
+           :event (with-ep {:type :crl-fetch-failed
+                            :reason :malformed-crl-edn
+                            :url crl-url
+                            :from-poll? fp?
+                            :generation generation})}))
+      {:ok? false
+       :reason :fetch-crl-failed
+       :url crl-url
+       :status (:status res)
+       :error (:error res)
+       :event (with-ep {:type :crl-fetch-failed
+                        :reason (or (:error res) :fetch-crl-failed)
+                        :url crl-url
+                        :from-poll? fp?
+                        :generation generation})})))
+
+(defn classify-updater-blob-response
+  "Pure classifier for `:fetch-bundle-blob` HTTP responses (206 Content-Range, 200 fallback,
+   direct blob, or error/mid-body abort) shared across Node light/full and JVM shells."
+  [{:keys [res cid range-vec generation url]}]
+  (cond
+    (and range-vec (:ok? res) (= 206 (:status res)))
+    (if-let [cr (parse-content-range (:content-range res))]
+      {:ok? true
+       :stage-bytes? false
+       :event {:type :http-range-chunk-fetched
+               :status 206
+               :start (:start cr)
+               :end (:end cr)
+               :total-bytes (:total-bytes cr)
+               :bytes (:bytes res)
+               :etag (:etag res)
+               :generation generation}}
+      {:ok? false
+       :stage-bytes? false
+       :diagnose? false
+       :event {:type :blob-fetch-failed
+               :cid cid
+               :status 206
+               :reason :malformed-content-range
+               :generation generation}})
+
+    (and range-vec (:ok? res) (= 200 (:status res)))
+    {:ok? true
+     :stage-bytes? true
+     :bytes (:bytes res)
+     :event {:type :http-range-chunk-fetched
+             :status 200
+             :bytes (:bytes res)
+             :generation generation}}
+
+    (:ok? res)
+    {:ok? true
+     :stage-bytes? true
+     :bytes (:bytes res)
+     :event {:type :blob-fetched
+             :cid cid
+             :bytes (:bytes res)
+             :generation generation}}
+
+    :else
+    {:ok? false
+     :stage-bytes? false
+     :diagnose? true
+     :diagnose-detail {:reason :fetch-bundle-blob-failed
+                       :cid cid
+                       :url url
+                       :status (:status res)
+                       :error (:error res)}
+     :event (cond-> {:type :blob-fetch-failed
+                     :cid cid
+                     :status (:status res)
+                     :reason (or (:error res) :http-fetch-failed)
+                     :aborted-mid-body? (true? (:aborted-mid-body? res))
+                     :received-bytes (long (or (:received-bytes res) 0))
+                     :generation generation}
+              (:total-bytes res) (assoc :total-bytes (:total-bytes res))
+              (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
+              (:etag res) (assoc :etag (:etag res)))}))
+
+(defn dispatch-updater-effect!
+  "Shared IO-injected effect dispatcher for `reduce-light-update-tick` across Node light-node,
+   Node full-node, and JVM updater shells. All platform I/O (HTTP, disk, timers, mesh, swap)
+   is injected via Clojure map `io` (zero JS interop, zero atoms, zero wall-clock calls)."
+  [eff io dispatch!]
+  (let [read-ep #(when-let [f (:read-epoch io)] (f))]
+    (case (:effect eff)
+      :fetch-pointer
+      (let [gen (:generation eff)
+            p-url (:pointer-url io)]
+        ((:fetch-http! io)
+         p-url {:proxy-url (:proxy-url eff) :timeout-ms 15000}
+         (fn [res]
+           (let [cls (classify-updater-pointer-response
+                      {:res res
+                       :pointer-url p-url
+                       :trusted-deploy-authorities (:trusted-deploy-authorities io)
+                       :mesh-connected? (boolean (when-let [f (:mesh-connected? io)] (f)))
+                       :epoch (read-ep)
+                       :generation gen})]
+             (if (:ok? cls)
+               (do
+                 (when-let [f (:on-pointer-ok! io)] (f cls))
+                 (dispatch! (:event cls)))
+               (when-let [f (:on-pointer-error! io)] (f cls)))))))
+
+      :fetch-crl
+      (let [crl-url (:crl-url eff)]
+        (when (and (string? crl-url) (not (str/blank? crl-url)))
+          ((:fetch-http! io)
+           crl-url {:proxy-url (:proxy-url eff) :timeout-ms 15000}
+           (fn [res]
+             (let [cls (classify-updater-crl-response
+                        {:res res
+                         :crl-url crl-url
+                         :from-poll? (:from-poll? eff)
+                         :epoch (read-ep)
+                         :generation (:generation eff)})]
+               (when-not (:ok? cls)
+                 (when-let [f (:on-crl-error! io)] (f cls)))
+               (dispatch! (:event cls)))))))
+
+      :persist-updater-policy
+      (when (and (map? (:policy eff)) (:persist-policy! io))
+        ((:persist-policy! io) (:policy eff)))
+
+      :fetch-bundle-mesh-chunks
+      (when-let [f (:fetch-mesh-chunks! io)]
+        (f eff dispatch!))
+
+      :schedule-http-retry
+      (let [gen (:generation eff)
+            delay-ms (max 100 (long (or (:delay-ms eff) 1000)))]
+        (when-let [f (:schedule-retry! io)]
+          (f delay-ms #(dispatch! {:type :http-retry-timer-fired :generation gen}))))
+
+      :fetch-bundle-blob
+      (let [gen (:generation eff)
+            cid (:cid eff)
+            range-vec (:range eff)
+            blob-url (or (:url eff) (build-blob-fetch-url (:pointer-url io) cid))
+            timeout-ms (if range-vec 15000 30000)]
+        ((:fetch-http! io)
+         blob-url {:proxy-url (:proxy-url eff) :timeout-ms timeout-ms :range range-vec}
+         (fn [res]
+           (let [cls (classify-updater-blob-response
+                      {:res res :cid cid :range-vec range-vec :generation gen :url blob-url})]
+             (when (:stage-bytes? cls)
+               (when-let [f (:set-staged-bytes! io)] (f (:bytes cls))))
+             (when (:diagnose? cls)
+               (when-let [f (:on-blob-error! io)] (f (:diagnose-detail cls))))
+             (dispatch! (:event cls))))))
+
+      :stage-light-bundle
+      (when-let [f (:stage-bundle! io)] (f eff))
+
+      :atomic-swap-and-restart-light-node
+      (when-let [f (:atomic-swap! io)] (f eff dispatch!))
+
+      :restore-lkg-light-bundle
+      (when-let [f (:restore-lkg! io)] (f eff))
+
+      :diagnose
+      (when-let [f (:on-diagnose! io)] (f eff))
+
+      :obs-record
+      (when-let [f (:on-obs-record! io)] (f eff))
+
+      nil)))
 

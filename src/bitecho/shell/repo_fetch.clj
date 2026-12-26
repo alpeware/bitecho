@@ -413,7 +413,7 @@
                   staged-unpack (io/file tmp "unpack-verify")
                   mirror-target (io/file (or cache-dir staged-mirror))
                   unpack-file (when unpack-dir (io/file unpack-dir))
-                  committed? (atom false)]
+                  committed? (volatile! false)]
               (try
                 (.mkdirs staged-mirror)
                 (let [init-res (run-proc! "git" "init" "--bare" (.getAbsolutePath staged-mirror))]
@@ -503,7 +503,7 @@
                                             (commit-staged-dir! staged-mirror mirror-target))
                                           (when (and unpack-file (:unpacked? unpack-check))
                                             (commit-staged-dir! staged-unpack unpack-file))
-                                          (reset! committed? true)
+                                          (vreset! committed? true)
                                           {:ok? true
                                            :head-sha resolved-sha
                                            :chain-length (count (:bundle-chain plan))

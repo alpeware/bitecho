@@ -877,21 +877,238 @@
        (let [node-src (slurp "src/bitecho/node_main.cljs")
              args-src (slurp "src/bitecho/light_node/args.cljc")]
          (is (str/includes? node-src "\"aborted\""))
-         (is (str/includes? node-src ":schedule-http-retry"))
-         (is (str/includes? node-src ":http-range-chunk-fetched"))
+         (is (str/includes? node-src "deploy/dispatch-updater-effect!"))
          (is (or (str/includes? node-src "--auto-update-force-http")
                  (str/includes? args-src "--auto-update-force-http")))
          (is (str/includes? node-src "(if tls-sock")
              "F8: http-get-bytes! must NOT set agent: false alongside createConnection when tls-sock is active")))
-     (testing "JVM callers (shell/light_node.clj & main.clj) wire :mesh-connected-fn, :mesh-chunk-fetch-fn, and ByteArrayOutputStream partial-prefix preservation"
+     (testing "JVM callers (shell/light_node.clj & main.clj) wire :mesh-connected-fn, :mesh-chunk-fetch-fn, and ByteArrayOutputStream partial-prefix preservation, and shared deploy/core.cljc handles retry/range"
        (let [ln-src (slurp "src/bitecho/shell/light_node.clj")
              main-src (slurp "src/bitecho/main.clj")
-             upd-src (slurp "src/bitecho/shell/updater.clj")]
+             upd-src (slurp "src/bitecho/shell/updater.clj")
+             full-src (slurp "src/bitecho/full_node_main.cljs")
+             deploy-src (slurp "src/bitecho/deploy/core.cljc")]
          (is (str/includes? ln-src ":mesh-connected-fn"))
          (is (str/includes? ln-src ":mesh-chunk-fetch-fn"))
          (is (str/includes? main-src ":mesh-connected-fn"))
          (is (str/includes? main-src ":mesh-chunk-fetch-fn"))
          (is (str/includes? main-src "mesh/fetch-mesh-chunks-from-peers!"))
          (is (str/includes? upd-src "ByteArrayOutputStream"))
-         (is (str/includes? upd-src ":schedule-http-retry"))
-         (is (str/includes? upd-src ":http-range-chunk-fetched"))))))
+         (is (str/includes? upd-src "deploy/dispatch-updater-effect!"))
+         (is (str/includes? full-src "deploy/dispatch-updater-effect!"))
+         (is (str/includes? deploy-src ":schedule-http-retry"))
+         (is (str/includes? deploy-src ":http-range-chunk-fetched"))
+         (is (not (str/includes? deploy-src "sci.core"))
+             "deploy/core.cljc must never require sci.core")))))
+
+;; =============================================================================
+;; G-D1a Shared 3-Shell Auto-Updater Helpers (Strict TDD Properties & Unit Tests)
+;; =============================================================================
+
+(defspec ^{:doc "G-D1a property: build-updater-init-config clamps poll-interval-ms >= 5000, normalizes node-id, omits blank crl-url, and initializes valid updater state."}
+  prop-g-d1a-build-updater-init-config 40
+  (prop/for-all [role (gen/elements [:light-node :full-node :jvm-jar])
+                 poll-ms (gen/choose -1000 120000)
+                 force-http? gen/boolean
+                 prefer-manifest? gen/boolean
+                 crl-url (gen/elements [nil "" "   " "https://bitecho.org/config/devnet/deploy-crl.edn"])
+                 revoked (gen/vector (gen/elements ["auth-a" "auth-b" "auth-c"]) 0 3)
+                 floor-seq (gen/one-of [(gen/return nil) (gen/choose 0 500)])]
+                (let [cfg (deploy/build-updater-init-config
+                           {:node-id :node-1
+                            :artifact-role role
+                            :current-version "0.24.0"
+                            :current-cid (apply str (repeat 64 "a"))
+                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
+                            :force-http? force-http?
+                            :prefer-manifest-first? prefer-manifest?
+                            :trusted-deploy-authorities #{"auth-a"}
+                            :poll-interval-ms poll-ms
+                            :crl-url crl-url
+                            :revoked-deploy-authorities revoked
+                            :min-config-seq-floor floor-seq})
+                      st (deploy/init-light-updater-state cfg)]
+                  (and (= "node-1" (:node-id cfg))
+                       (= role (:artifact-role cfg))
+                       (>= (:poll-interval-ms cfg) 5000)
+                       (= force-http? (:force-http? cfg))
+                       (= prefer-manifest? (:prefer-manifest-first? cfg))
+                       (if (and (string? crl-url) (not (str/blank? crl-url)))
+                         (= crl-url (:crl-url cfg))
+                         (not (contains? cfg :crl-url)))
+                       (if (seq revoked)
+                         (= (set revoked) (:revoked-deploy-authorities cfg))
+                         (not (contains? cfg :revoked-deploy-authorities)))
+                       (= :watching (:phase st))))))
+
+(defspec ^{:doc "G-D1a property: classify-updater-blob-response accurately classifies 206 valid/malformed Content-Range, 200 range fallback, direct ok, and error/aborted responses."}
+  prop-g-d1a-classify-updater-blob-response 50
+  (prop/for-all [start (gen/choose 0 4096)
+                 chunk-len (gen/choose 1 2048)
+                 extra-tail (gen/choose 0 4096)
+                 gen-num (gen/choose 1 100)
+                 etag (gen/elements [nil "\"etag-1\"" "W/\"etag-2\""])]
+                (let [end (+ start (dec chunk-len))
+                      total (+ end 1 extra-tail)
+                      cid (apply str (repeat 64 "b"))
+                      bs (fressian/utf8->bytes "chunk-data")
+                      url (str "https://bitecho.org/artifact/v1/blob/" cid)
+                      ;; 1. 206 valid Content-Range
+                      r206 (deploy/classify-updater-blob-response
+                            {:res {:ok? true :status 206 :bytes bs :etag etag
+                                   :content-range (str "bytes " start "-" end "/" total)}
+                             :cid cid :range-vec [start end] :generation gen-num :url url})
+                      ;; 2. 206 malformed Content-Range
+                      r206-bad (deploy/classify-updater-blob-response
+                                {:res {:ok? true :status 206 :bytes bs :content-range "invalid-range"}
+                                 :cid cid :range-vec [start end] :generation gen-num :url url})
+                      ;; 3. 200 range fallback
+                      r200 (deploy/classify-updater-blob-response
+                            {:res {:ok? true :status 200 :bytes bs}
+                             :cid cid :range-vec [start end] :generation gen-num :url url})
+                      ;; 4. Direct non-range ok
+                      r-dir (deploy/classify-updater-blob-response
+                             {:res {:ok? true :status 200 :bytes bs}
+                              :cid cid :range-vec nil :generation gen-num :url url})
+                      ;; 5. Mid-body abort error
+                      r-err (deploy/classify-updater-blob-response
+                             {:res {:ok? false :status 200 :error "truncated-body"
+                                    :aborted-mid-body? true :received-bytes chunk-len
+                                    :total-bytes total :partial-bytes bs :etag etag}
+                              :cid cid :range-vec [start end] :generation gen-num :url url})]
+                  (and (true? (:ok? r206))
+                       (false? (:stage-bytes? r206))
+                       (= :http-range-chunk-fetched (get-in r206 [:event :type]))
+                       (= 206 (get-in r206 [:event :status]))
+                       (= start (get-in r206 [:event :start]))
+                       (= end (get-in r206 [:event :end]))
+                       (= total (get-in r206 [:event :total-bytes]))
+                       (= gen-num (get-in r206 [:event :generation]))
+                       (false? (:ok? r206-bad))
+                       (= :blob-fetch-failed (get-in r206-bad [:event :type]))
+                       (= :malformed-content-range (get-in r206-bad [:event :reason]))
+                       (true? (:ok? r200))
+                       (true? (:stage-bytes? r200))
+                       (= 200 (get-in r200 [:event :status]))
+                       (true? (:ok? r-dir))
+                       (true? (:stage-bytes? r-dir))
+                       (= :blob-fetched (get-in r-dir [:event :type]))
+                       (false? (:ok? r-err))
+                       (true? (:diagnose? r-err))
+                       (= :blob-fetch-failed (get-in r-err [:event :type]))
+                       (true? (get-in r-err [:event :aborted-mid-body?]))
+                       (= chunk-len (get-in r-err [:event :received-bytes]))
+                       (= total (get-in r-err [:event :total-bytes]))))))
+
+(deftest g-d1a-pointer-crl-policy-and-dispatcher-test
+  (testing "parse-persisted-updater-policy-str handles nil, valid policy, unparseable, and read error"
+    (is (nil? (deploy/parse-persisted-updater-policy-str nil)))
+    (let [valid-str (pr-str {:v 1 :crl-seq 3 :min-config-seq-floor 42 :revoked-deploy-authorities #{"a"}})
+          parsed (deploy/parse-persisted-updater-policy-str valid-str)]
+      (is (= 3 (:crl-seq parsed)))
+      (is (= 42 (:min-config-seq-floor parsed))))
+    (is (= {:corrupt-fields [:unparseable]}
+           (deploy/parse-persisted-updater-policy-str "42")))
+    (is (= {:corrupt-fields [:read-error]}
+           (deploy/parse-persisted-updater-policy-str "{:unclosed"))))
+
+  (testing "classify-updater-pointer-response and classify-updater-crl-response classify ok, malformed, and error"
+    (let [auth-kp (gen-kp "g-d1a-ptr-cls")
+          pub (:pub-hex auth-kp)
+          ptr-url "https://bitecho.org/config/devnet/active.edn"
+          crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
+          signed-ptr (make-signed-ptr auth-kp {:seq 7 :target-version "0.24.7"
+                                               :light-node-cid (apply str (repeat 64 "c"))})
+          p-ok (deploy/classify-updater-pointer-response
+                {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str signed-ptr))}
+                 :pointer-url ptr-url
+                 :trusted-deploy-authorities #{pub}
+                 :mesh-connected? true
+                 :epoch 500
+                 :generation 4})
+          p-mal (deploy/classify-updater-pointer-response
+                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes "not-a-map")}
+                  :pointer-url ptr-url :trusted-deploy-authorities #{pub} :generation 4})
+          p-err (deploy/classify-updater-pointer-response
+                 {:res {:ok? false :status 503 :error "upstream-503"}
+                  :pointer-url ptr-url :trusted-deploy-authorities #{pub} :generation 4})
+          c-ok (deploy/classify-updater-crl-response
+                {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:crl-seq 2}))}
+                 :crl-url crl-url :from-poll? true :epoch 500 :generation 5})
+          c-mal (deploy/classify-updater-crl-response
+                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes "[1 2 3]")}
+                  :crl-url crl-url :from-poll? false :epoch 500 :generation 5})
+          c-err (deploy/classify-updater-crl-response
+                 {:res {:ok? false :status 500 :error "crl-timeout"}
+                  :crl-url crl-url :from-poll? true :epoch 500 :generation 5})]
+      (is (true? (:ok? p-ok)))
+      (is (true? (:verified-config-pointer? p-ok)))
+      (is (= {:type :pointer-seen :pointer signed-ptr :pointer-url ptr-url
+              :mesh-connected? true :generation 4 :epoch 500}
+             (:event p-ok)))
+      (is (false? (:ok? p-mal)))
+      (is (= :malformed-pointer-edn (:reason p-mal)))
+      (is (false? (:ok? p-err)))
+      (is (= :fetch-pointer-failed (:reason p-err)))
+      (is (= "upstream-503" (:error-str p-err)))
+      (is (true? (:ok? c-ok)))
+      (is (= :apply-crl (get-in c-ok [:event :type])))
+      (is (= 500 (get-in c-ok [:event :epoch])))
+      (is (false? (:ok? c-mal)))
+      (is (= :malformed-crl-edn (get-in c-mal [:event :reason])))
+      (is (false? (:ok? c-err)))
+      (is (= "crl-timeout" (get-in c-err [:event :reason])))))
+
+  (testing "dispatch-updater-effect! routes all shared updater effects through injected io"
+    (let [events (atom [])
+          log (atom [])
+          staged (atom nil)
+          cid (apply str (repeat 64 "d"))
+          bs (fressian/utf8->bytes "hello-bundle")
+          io-map {:pointer-url "https://bitecho.org/config/devnet/active.edn"
+                  :trusted-deploy-authorities #{}
+                  :mesh-connected? (constantly true)
+                  :read-epoch (constantly 99)
+                  :fetch-http! (fn [url opts cb]
+                                 (swap! log conj [:http url (:range opts)])
+                                 (cond
+                                   (str/ends-with? url "active.edn")
+                                   (cb {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:seq 1}))})
+                                   (str/ends-with? url "crl.edn")
+                                   (cb {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:crl-seq 1}))})
+                                   :else
+                                   (cb {:ok? true :status 200 :bytes bs})))
+                  :on-pointer-ok! #(swap! log conj [:ptr-ok (:verified-config-pointer? %)])
+                  :persist-policy! #(swap! log conj [:persist %])
+                  :fetch-mesh-chunks! (fn [eff _d] (swap! log conj [:mesh (:cid eff)]))
+                  :schedule-retry! (fn [ms f] (swap! log conj [:retry ms]) (f))
+                  :set-staged-bytes! #(reset! staged %)
+                  :stage-bundle! #(swap! log conj [:stage (:cid %)])
+                  :atomic-swap! (fn [eff _d] (swap! log conj [:swap (:cid eff)]))
+                  :restore-lkg! #(swap! log conj [:restore (:lkg-cid %)])
+                  :on-diagnose! #(swap! log conj [:diag (:reason %)])
+                  :on-obs-record! #(swap! log conj [:obs (get-in % [:record :data :transition])])}
+          dispatch! #(swap! events conj %)]
+      (doseq [eff [{:effect :fetch-pointer :generation 1}
+                   {:effect :fetch-crl :crl-url "https://bitecho.org/crl.edn" :from-poll? true :generation 1}
+                   {:effect :persist-updater-policy :policy {:crl-seq 1}}
+                   {:effect :fetch-bundle-mesh-chunks :cid cid :generation 2}
+                   {:effect :schedule-http-retry :delay-ms 50 :generation 2}
+                   {:effect :fetch-bundle-blob :cid cid :generation 2}
+                   {:effect :stage-light-bundle :cid cid}
+                   {:effect :atomic-swap-and-restart-light-node :cid cid :generation 2}
+                   {:effect :restore-lkg-light-bundle :lkg-cid cid}
+                   {:effect :diagnose :reason :test-diag}
+                   {:effect :obs-record :record {:data {:transition :staged}}}]]
+        (deploy/dispatch-updater-effect! eff io-map dispatch!))
+      (is (= [:pointer-seen :apply-crl :http-retry-timer-fired :blob-fetched]
+             (mapv :type @events)))
+      (is (= bs @staged))
+      (is (some #(= [:retry 100] %) @log) "schedule-http-retry clamps delay-ms >= 100")
+      (is (some #(= [:persist {:crl-seq 1}] %) @log))
+      (is (some #(= [:mesh cid] %) @log))
+      (is (some #(= [:stage cid] %) @log))
+      (is (some #(= [:swap cid] %) @log))
+      (is (some #(= [:restore cid] %) @log))
+      (is (some #(= [:diag :test-diag] %) @log))
+      (is (some #(= [:obs :staged] %) @log)))))

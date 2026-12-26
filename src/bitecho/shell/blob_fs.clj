@@ -150,13 +150,13 @@
         blobs-root (io/file store-dir "blobs")]
     (if-not (.exists blobs-root)
       {:deleted-count 0 :deleted []}
-      (let [deleted (atom [])]
+      (let [deleted (volatile! [])]
         (doseq [^File shard (or (.listFiles blobs-root) [])
                 :when (.isDirectory shard)
                 ^File f (or (.listFiles shard) [])
                 :let [nm (.getName f)]
                 :when (and (.isFile f) (valid-cid? nm) (not (contains? keep-set nm)))]
           (delete-blob! store-dir nm)
-          (swap! deleted conj nm))
+          (vswap! deleted conj nm))
         {:deleted-count (count @deleted)
          :deleted @deleted}))))

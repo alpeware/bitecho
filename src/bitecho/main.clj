@@ -297,11 +297,11 @@
                :network-uri (or (:network-uri cfg) (:network-uri @state-atom))
                :network-genesis-cid (or (:network-genesis-cid cfg) (:network-genesis-cid @state-atom))
                :advisory-twin-pubkeys (:advisory-twin-pubkeys @state-atom)}
-          res-box (atom nil)]
+          res-box (volatile! nil)]
       (swap! state-atom
              (fn [st]
                (let [r (circle/verify-and-apply-cold-root-recovery-by-cid st norm-cid raw-bytes ctx)]
-                 (reset! res-box r)
+                 (vreset! res-box r)
                  (if (:ok? r)
                    (:state r)
                    (update-in st [:diagnostics (or (:error r) :cold-root-recovery-rejected)] (fnil inc 0))))))

@@ -197,7 +197,7 @@
   [agent-idx validator-cfg timeout-ms]
   (try
     (let [node (api/create-node {:port 0 :setup "active"})
-          channel-id (atom nil)
+          channel-id (volatile! nil)
           ready-prom (promise)
           remote-sdp {:ip (:ip validator-cfg)
                       :port (int (or (:agent-port validator-cfg) 5010))
@@ -207,10 +207,10 @@
           callbacks {:on-open (fn [evt]
                                 (let [cid (or (:channel-id evt)
                                               (api/create-data-channel! node "bitecho" {:ordered true}))]
-                                  (reset! channel-id cid)
+                                  (vreset! channel-id cid)
                                   (deliver ready-prom true)))
                      :on-close (fn [_]
-                                 (reset! channel-id nil))
+                                 (vreset! channel-id nil))
                      :on-message (fn [_] nil)}]
       (api/start! node remote-sdp callbacks)
       (let [connected? (deref ready-prom timeout-ms false)]
@@ -221,7 +221,7 @@
     (catch Exception e
       {:agent-id agent-idx
        :node nil
-       :channel-id (atom nil)
+       :channel-id (volatile! nil)
        :connected? false
        :error (.getMessage e)})))
 
@@ -252,7 +252,7 @@
         active-count (count active-conns)]
     (if (zero? active-count)
       0
-      (let [sent (atom 0)]
+      (let [sent (volatile! 0)]
         (dotimes [i message-count]
           (let [conn (nth active-conns (mod i active-count))
                 cid @(:channel-id conn)]
@@ -266,7 +266,7 @@
                     frozen (fressian/encode-wire envelope)]
                 (try
                   (api/send! (:node conn) frozen cid)
-                  (swap! sent inc)
+                  (vswap! sent inc)
                   (catch Exception _ nil)))))
           (Thread/sleep (long pacing-ms)))
         @sent))))
