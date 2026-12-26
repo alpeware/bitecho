@@ -653,32 +653,51 @@
         h (basalt/bytes->hex (crypto/sha256 b))]
     (subs h 0 16)))
 
+(def ^:private treasury-cfg-keys
+  [:emission-mode :fee-controller-enabled? :active-duty-only? :active-duty-weight-fn
+   :validator-stake-saturation-bps :fee-controller-target-annual-bps :fee-controller-max-step-bps
+   :fee-controller-deadband-bps :min-fee-scale-bps :max-fee-scale-bps :epochs-per-year
+   :k-bps :k-base-bps :k-max-bps :supply-floor-ech :supply-ramp-upper-ech
+   :base-k-bps :recycle-max-k-bps :recycle-floor-ech :recycle-glide-band-ech :custody-pubkeys
+   :sub-units-per-ech :hard-cap-atomic :cell-shadow-mode
+   :validators :mesh-nodes :custody-pubkey :custody-privkey :custody-allocations
+   :treasury-pubkey :treasury-privkey])
+
+(def ^:private treasury-state-override-keys
+  [:validators :mesh-nodes :custody-pubkey :custody-privkey :custody-allocations
+   :treasury-pubkey :treasury-privkey :validator-attested-work :mesh-attested-work
+   :bounty-escrows :vaults :chartered-vaults :rollup-ledger :root-unallocated :durable :cells])
+
 (defn- build-tick-treasury-ctx
   "Extracts trailing revenues and builds the treasury context for an epoch tick boundary."
   [state new-epoch cfg]
   (let [n (or (:treasury-trailing-epochs cfg) 168)
-        trailing-revs (treasury/extract-trailing-revenues state new-epoch n)
-        custody-pk (or (:custody-pubkey state) (:custody-pubkey cfg))
-        custody-sk (or (:custody-privkey state) (:custody-privkey cfg))]
-    {:epoch new-epoch
-     :n-epochs n
-     :trailing-burns trailing-revs
-     :total-minted (or (:total-minted state) 0)
-     :ledger (or (:ledger state) {})
-     :carry-dust (or (:mint-dust state) 0)
-     :validators (or (:validators state) (:validators cfg))
-     :mesh-nodes (or (:mesh-nodes state) (:mesh-nodes cfg))
-     :custody-pubkey custody-pk
-     :custody-privkey custody-sk
-     :custody-allocations (or (:custody-allocations state) (:custody-allocations cfg))
-     :bootstrap-sunset-epoch (treasury/effective-bootstrap-sunset-epoch
-                              (or (:bootstrap-sunset-epoch state)
-                                  (:bootstrap-sunset-epoch cfg))
-                              (or (:epoch-length-ms cfg)
-                                  (:tick-interval-ms cfg)))
-     :sunset-custody-burned (or (:sunset-custody-burned state) 0)
-     :treasury-pubkey (or (:treasury-pubkey state) (:treasury-pubkey cfg))
-     :treasury-privkey (or (:treasury-privkey state) (:treasury-privkey cfg))}))
+        tr (:treasury state)
+        fc (:fee-controller tr)
+        fscale (or (:fee-scale-bps tr) (:fee-scale-bps state) (:fee-scale-bps cfg))
+        state-ov (into {} (filter (comp some? val)) (select-keys state treasury-state-override-keys))]
+    (cond-> (merge (select-keys cfg treasury-cfg-keys)
+                   state-ov
+                   {:epoch new-epoch
+                    :n-epochs n
+                    :trailing-burns (treasury/extract-trailing-revenues state new-epoch n)
+                    :total-minted (or (:total-minted state) 0)
+                    :ledger (or (:ledger state) {})
+                    :escrows (or (:escrows state) {})
+                    :carry-dust (or (:mint-dust state) 0)
+                    :bootstrap-sunset-epoch (treasury/effective-bootstrap-sunset-epoch
+                                             (or (:bootstrap-sunset-epoch state)
+                                                 (:bootstrap-sunset-epoch cfg))
+                                             (or (:epoch-length-ms cfg)
+                                                 (:tick-interval-ms cfg)))
+                    :sunset-custody-burned (or (:sunset-custody-burned state) 0)})
+      (and (not (contains? cfg :fee-controller-enabled?)) (some? (:fee-controller-enabled? state)))
+      (assoc :fee-controller-enabled? (:fee-controller-enabled? state))
+      (and (not (contains? cfg :emission-mode)) (some? (:emission-mode state)))
+      (assoc :emission-mode (:emission-mode state))
+      (some? fscale) (assoc :fee-scale-bps fscale)
+      (:direction fc) (assoc :direction (:direction fc))
+      (:direction-flips fc) (assoc :direction-flips (:direction-flips fc)))))
 
 (defn- node-in-home-set?
   "Checks if a home-node is present in the registered home set."
@@ -805,14 +824,23 @@
             mint-dust (or (:mint-dust res) 0)
             unclaimed-mint (or (:unclaimed-mint res) 0)
             all-mint-shares (or (:all-mint-shares res) {})
-            state-with-custody (-> (if-let [l (:ledger res)]
-                                     (assoc state :ledger l)
-                                     state)
-                                   (assoc :skipped-custody-allocations
-                                          (or (:skipped-allocations res) []))
-                                   (assoc :sunset-custody-burned
-                                          (max (long (or (:sunset-custody-burned res) 0))
-                                               (long (or (:sunset-custody-burned state) 0)))))
+            last-fc-ep (long (or (get-in state [:treasury :last-fee-controller-epoch]) -1))
+            step-fc? (and (:fee-controller res) (> (long new-epoch) last-fc-ep))
+            state-with-custody (cond-> (-> (if-let [l (:ledger res)]
+                                             (assoc state :ledger l)
+                                             state)
+                                           (assoc :skipped-custody-allocations
+                                                  (or (:skipped-allocations res) []))
+                                           (assoc :sunset-custody-burned
+                                                  (max (long (or (:sunset-custody-burned res) 0))
+                                                       (long (or (:sunset-custody-burned state) 0)))))
+                                 step-fc?
+                                 (-> (assoc :fee-scale-bps (:fee-scale-bps res))
+                                     (update :treasury merge {:fee-scale-bps (:fee-scale-bps res)
+                                                              :fee-controller (:fee-controller res)
+                                                              :last-fee-controller-epoch (long new-epoch)}))
+                                 (and (:effective-k-bps res) (> (long new-epoch) last-fc-ep))
+                                 (assoc-in [:treasury :last-k-bps] (:effective-k-bps res)))
             t-priv (or (:treasury-privkey state) (get-in state [:config :treasury-privkey]))
             t-pub (or (:treasury-pubkey state) (get-in state [:config :treasury-pubkey]))]
         (cond
@@ -830,8 +858,11 @@
           (and (seq all-mint-shares) (pos? actual-minted) t-pub)
           ;; JEP-04: Deterministic SMR follower or consensus epoch boundary without local treasury private key
           (let [total-minted (or (:total-minted state-with-custody) 0)
-                max-cap treasury/max-conditional-mint-supply]
-            (if (<= (+ total-minted actual-minted) max-cap)
+                cap-ok? (if (= :burn-and-recycle (or (:emission-mode cfg) (:emission-mode state-with-custody)))
+                          (<= (+ (treasury/total-supply-ech state-with-custody) actual-minted)
+                              (treasury/effective-hard-cap state-with-custody))
+                          (<= (+ total-minted actual-minted) treasury/max-conditional-mint-supply))]
+            (if cap-ok?
               (let [new-ledger (account/apply-mint (or (:ledger state-with-custody) {}) all-mint-shares)]
                 (-> state-with-custody
                     (assoc :ledger new-ledger)
@@ -5079,11 +5110,50 @@
                          (:state staged))]
         {:state next-state :commands []}))))
 
+(defn- canonicalize-v2-val
+  [v]
+  (cond
+    (map? v)
+    (into (sorted-map-by fressian/canonical-compare)
+          (map (fn [[k iv]] [k (canonicalize-v2-val iv)]))
+          v)
+    (set? v)
+    (vec (sort fressian/canonical-compare (map canonicalize-v2-val v)))
+    (or (vector? v) (seq? v))
+    (mapv canonicalize-v2-val v)
+    :else v))
+
 (defn- canonicalize-sorted-map-values
   [m]
   (into (sorted-map)
-        (map (fn [[k v]] [(str k) (if (map? v) (into (sorted-map) v) v)]))
+        (map (fn [[k v]] [(str k) (canonicalize-v2-val v)]))
         (or m {})))
+
+(defn- extract-defaulted-fields
+  [m map-ks long-ks set-ks]
+  (merge (into {} (map (fn [k] [k (or (get m k) {})])) map-ks)
+         (into {} (map (fn [k] [k (long (or (get m k) 0))])) long-ks)
+         (into {} (map (fn [k] [k (set (or (get m k) #{}))])) set-ks)))
+
+(defn- extract-v1-checkpoint-fields
+  [m]
+  (extract-defaulted-fields
+   m
+   [:escrows :bounty-escrows :vaults :validator-set-history :home-sets :voucher-seqs
+    :epoch-burns :epoch-settlement-takes :epoch-mint-dust :epoch-unclaimed-mint]
+   [:total-minted :mint-dust :unclaimed-mint :total-burned :sunset-custody-burned]
+   [:settled-voucher-tuples :minted-epochs]))
+
+(defn- extract-v2-checkpoint-fields
+  [m]
+  (cond-> (assoc (extract-defaulted-fields
+                  m
+                  [:vault-spend-dacs :cells :cell-nullifiers :rev-by-origin]
+                  [:root-unallocated]
+                  [:chartered-vaults :settled-escrow-ids])
+                 :rollup-ledger (or (:rollup-ledger m) {:escrows {} :channels {}}))
+    (some? (:fee-scale-bps m)) (assoc :fee-scale-bps (long (:fee-scale-bps m)))
+    (map? (:treasury m)) (assoc :treasury (:treasury m))))
 
 (defn compute-checkpoint-state-digest
   "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields.
@@ -5091,9 +5161,12 @@
      ephemeral `[:cell-shadow]` is NEVER included.
    - Schema v2 (`:snapshot-schema-version 2`, genesis+): domain-separated `\"bitecho-state-checkpoint-v2\"`
      covering `:bounty-escrows`, `:vault-spend-dacs`, `:chartered-vaults`, `:root-unallocated`,
-     `:rollup-ledger`, `:settled-escrow-ids`, reserved `:cells`, `:cell-nullifiers`, and `:rev-by-origin`."
+     `:rollup-ledger`, `:settled-escrow-ids`, `[:durable :bridge/htlc]`, active Cells (`:cells`,
+     `:cell-nullifiers`, `:rev-by-origin`), and BIP-058 fee-controller state."
   [snapshot]
-  (let [schema-ver (long (or (:snapshot-schema-version snapshot) 1))
+  (let [schema-ver (long (or (:snapshot-schema-version snapshot)
+                             (get-in snapshot [:config :snapshot-schema-version])
+                             1))
         canon-ledger (into (sorted-map)
                            (map (fn [[k v]]
                                   [(str k)
@@ -5137,7 +5210,16 @@
                                            :descriptor-cid (str (or (:descriptor-cid entry) ""))}]))
                                   (:validator-set-history snapshot))))]
     (if (= 2 schema-ver)
-      (let [canon-rollup {:escrows (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :escrows]))
+      (let [htlc-dur (or (get-in snapshot [:durable :bridge/htlc]) {})
+            canon-htlc {:htlcs (canonicalize-sorted-map-values (:htlcs htlc-dur))
+                        :balances (into (sorted-map-by fressian/canonical-compare)
+                                        (map (fn [[[p a] amt]] [[(str p) a] (long (or amt 0))]))
+                                        (or (:balances htlc-dur) {}))
+                        :used-hashlocks (vec (sort (map str (or (:used-hashlocks htlc-dur) #{}))))
+                        :used-hashlock-expiries (into (sorted-map)
+                                                      (map (fn [[k v]] [(str k) (long v)]))
+                                                      (or (:used-hashlock-expiries htlc-dur) {}))}
+            canon-rollup {:escrows (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :escrows]))
                           :channels (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :channels]))}
             canon-rev (into (sorted-map)
                             (map (fn [[[k id] r]] [[(name k) (str id)] (long r)]))
@@ -5150,11 +5232,18 @@
                               :root-unallocated (long (or (:root-unallocated snapshot) 0))
                               :rollup-ledger canon-rollup
                               :settled-escrow-ids (vec (sort (map str (or (:settled-escrow-ids snapshot) #{}))))
+                              :bridge/htlc canon-htlc
                               :cells (canonicalize-sorted-map-values (:cells snapshot))
                               :cell-nullifiers (into (sorted-map)
                                                      (map (fn [[k v]] [(str k) (long v)]))
                                                      (or (:cell-nullifiers snapshot) {}))
-                              :rev-by-origin canon-rev)]
+                              :rev-by-origin canon-rev
+                              :fee-scale-bps (long (or (get-in snapshot [:treasury :fee-scale-bps])
+                                                       (:fee-scale-bps snapshot)
+                                                       burn/default-fee-scale-bps))
+                              :top-fee-scale-bps (when (some? (:fee-scale-bps snapshot))
+                                                   (long (:fee-scale-bps snapshot)))
+                              :treasury (canonicalize-v2-val (or (:treasury snapshot) {})))]
         (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical ["bitecho-state-checkpoint-v2" payload-v2]))))
       (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical payload-v1))))))
 
@@ -5242,41 +5331,19 @@
         schema-ver (long (or (get-in state [:config :snapshot-schema-version])
                              (:snapshot-schema-version state)
                              1))
-        snap (cond-> {:finalized-epoch fin-epoch
-                      :latest-finalized-block-hash b-hash
-                      :latest-finalized-block (when block (into {} block))
-                      :depth (long (or (get-in state [:block-depths b-hash]) fin-epoch 1))
-                      :ledger (into {} (map (fn [[k v]] [k (into {} v)]) (or (:ledger state) {})))
-                      :escrows (or (:escrows state) {})
-                      :bounty-escrows (or (:bounty-escrows state) {})
-                      :vaults (or (:vaults state) {})
-                      :validator-set-history (or (:validator-set-history state) {})
-                      :home-sets (or (:home-sets state) {})
-                      :voucher-seqs (or (:voucher-seqs state) {})
-                      :settled-voucher-tuples (or (:settled-voucher-tuples state) #{})
-                      :total-minted (long (or (:total-minted state) 0))
-                      :mint-dust (long (or (:mint-dust state) 0))
-                      :unclaimed-mint (long (or (:unclaimed-mint state) 0))
-                      :total-burned (long (or (:total-burned state) 0))
-                      :sunset-custody-burned (long (or (:sunset-custody-burned state) 0))
-                      :epoch-burns (or (:epoch-burns state) {})
-                      :epoch-settlement-takes (or (:epoch-settlement-takes state) {})
-                      :epoch-mint-dust (or (:epoch-mint-dust state) {})
-                      :epoch-unclaimed-mint (or (:epoch-unclaimed-mint state) {})
-                      :minted-epochs (or (:minted-epochs state) #{})
-                      :last-pruned-mint-epoch (long (or (:last-pruned-mint-epoch state) -1))
-                      :validators vals-vec
-                      :mesh-nodes mesh-map}
+        snap (cond-> (merge (extract-v1-checkpoint-fields state)
+                            {:finalized-epoch fin-epoch
+                             :latest-finalized-block-hash b-hash
+                             :latest-finalized-block (when block (into {} block))
+                             :depth (long (or (get-in state [:block-depths b-hash]) fin-epoch 1))
+                             :ledger (into {} (map (fn [[k v]] [k (into {} v)]) (or (:ledger state) {})))
+                             :last-pruned-mint-epoch (long (or (:last-pruned-mint-epoch state) -1))
+                             :validators vals-vec
+                             :mesh-nodes mesh-map})
                (= 2 schema-ver)
-               (assoc :snapshot-schema-version 2
-                      :vault-spend-dacs (or (:vault-spend-dacs state) {})
-                      :chartered-vaults (set (or (:chartered-vaults state) #{}))
-                      :root-unallocated (long (or (:root-unallocated state) 0))
-                      :rollup-ledger (or (:rollup-ledger state) {:escrows {} :channels {}})
-                      :settled-escrow-ids (set (or (:settled-escrow-ids state) #{}))
-                      :cells (or (:cells state) {})
-                      :cell-nullifiers (or (:cell-nullifiers state) {})
-                      :rev-by-origin (or (:rev-by-origin state) {})))
+               (merge (extract-v2-checkpoint-fields state)
+                      {:snapshot-schema-version 2
+                       :durable {:bridge/htlc (or (get-in state [:durable :bridge/htlc]) {})}}))
         digest (compute-checkpoint-state-digest snap)
         my-pub (:node-pubkey state)
         my-priv (or (:node-private-key state) (get-in state [:keypair :private]))
@@ -5531,24 +5598,8 @@
                                   (long (or (:last-pruned-mint-epoch snapshot) -1)))
             snap-ver (long (or (:snapshot-schema-version snapshot) 1))]
         {:state (cond-> (-> state
+                            (merge (extract-v1-checkpoint-fields snapshot))
                             (assoc :ledger restored-ledger
-                                   :escrows (or (:escrows snapshot) {})
-                                   :bounty-escrows (or (:bounty-escrows snapshot) {})
-                                   :vaults (or (:vaults snapshot) {})
-                                   :validator-set-history (or (:validator-set-history snapshot) {})
-                                   :home-sets (or (:home-sets snapshot) {})
-                                   :voucher-seqs (or (:voucher-seqs snapshot) {})
-                                   :settled-voucher-tuples (set (or (:settled-voucher-tuples snapshot) #{}))
-                                   :total-minted (long (or (:total-minted snapshot) 0))
-                                   :mint-dust (long (or (:mint-dust snapshot) 0))
-                                   :unclaimed-mint (long (or (:unclaimed-mint snapshot) 0))
-                                   :total-burned (long (or (:total-burned snapshot) 0))
-                                   :sunset-custody-burned (long (or (:sunset-custody-burned snapshot) 0))
-                                   :epoch-burns (or (:epoch-burns snapshot) {})
-                                   :epoch-settlement-takes (or (:epoch-settlement-takes snapshot) {})
-                                   :epoch-mint-dust (or (:epoch-mint-dust snapshot) {})
-                                   :epoch-unclaimed-mint (or (:epoch-unclaimed-mint snapshot) {})
-                                   :minted-epochs (set (or (:minted-epochs snapshot) #{}))
                                    :last-pruned-mint-epoch next-last-pruned
                                    :validators new-vals
                                    :mesh-nodes new-mesh
@@ -5570,14 +5621,9 @@
                             (assoc-in [:config :peers-map] next-peers-map)
                             (update-in [:diagnostics :checkpoints-applied] (fnil inc 0)))
                   (= 2 snap-ver)
-                  (assoc :vault-spend-dacs (or (:vault-spend-dacs snapshot) {})
-                         :chartered-vaults (set (or (:chartered-vaults snapshot) #{}))
-                         :root-unallocated (long (or (:root-unallocated snapshot) 0))
-                         :rollup-ledger (or (:rollup-ledger snapshot) {:escrows {} :channels {}})
-                         :settled-escrow-ids (set (or (:settled-escrow-ids snapshot) #{}))
-                         :cells (or (:cells snapshot) {})
-                         :cell-nullifiers (or (:cell-nullifiers snapshot) {})
-                         :rev-by-origin (or (:rev-by-origin snapshot) {})))
+                  (-> (dissoc :fee-scale-bps :treasury)
+                      (merge (extract-v2-checkpoint-fields snapshot))
+                      (assoc-in [:durable :bridge/htlc] (or (get-in snapshot [:durable :bridge/htlc]) {}))))
          :commands []}))))
 
 (defn canonical-ledger-map

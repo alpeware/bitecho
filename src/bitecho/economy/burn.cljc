@@ -67,24 +67,35 @@
              scaled (scale-mul-div-floor safe-base eff-scale)]
          (max safe-min scaled))))))
 
-(defn- fee-controller-enabled?
-  [state]
-  (boolean (if (and (map? (:config state)) (contains? (:config state) :fee-controller-enabled?))
-             (get-in state [:config :fee-controller-enabled?])
-             (if (contains? state :fee-controller-enabled?)
-               (:fee-controller-enabled? state)
-               (get-in state [:bootstrap :fee-controller-enabled?] false)))))
+(defn- resolve-flag
+  [state k default]
+  (let [cfg (:config state)]
+    (boolean (cond
+               (and (map? cfg) (contains? cfg k)) (get cfg k)
+               (contains? state k) (get state k)
+               :else (get-in state [:bootstrap k] default)))))
 
 (defn resolve-fee-scale-bps
   "Resolves the effective clamped EIP-1559 fee scale in basis points for `state`
-   (default `10000` bps = `1.00x`)."
+   (default `10000` bps = `1.00x`). Prefers live state/treasury `:fee-scale-bps`
+   over static `:config` / `:bootstrap` genesis defaults."
   [state]
-  (let [raw (or (pos-long (get-in state [:config :fee-scale-bps]))
-                (pos-long (:fee-scale-bps state))
-                (pos-long (get-in state [:treasury :fee-scale-bps]))
-                (pos-long (get-in state [:bootstrap :fee-scale-bps]))
+  (let [raw (or (some pos-long [(get-in state [:treasury :fee-scale-bps])
+                                (:fee-scale-bps state)
+                                (get-in state [:config :fee-scale-bps])
+                                (get-in state [:bootstrap :fee-scale-bps])])
                 default-fee-scale-bps)]
     (max min-fee-scale-bps (min max-fee-scale-bps (long raw)))))
+
+(defn- base-signaling-burn-floor
+  [state]
+  (if-not (resolve-flag state :economy-enabled? true)
+    0
+    (let [cfg (:config state)
+          boot (:bootstrap state)]
+      (or (some pos-long [(:min-signaling-burn cfg) (:min-signaling-burn state) (:min-signaling-burn boot)
+                          (:burn-floor cfg) (:burn-floor state) (:burn-floor boot)])
+          min-signaling-burn))))
 
 (defn scaled-signaling-burn-floor
   "Pure helper computing `(scale-burn-amount base-floor fee-scale-bps min-floor)`
@@ -94,21 +105,8 @@
   ([state fee-scale-bps]
    (scaled-signaling-burn-floor state fee-scale-bps 1))
   ([state fee-scale-bps min-floor]
-   (let [econ? (boolean (if (and (map? (:config state)) (contains? (:config state) :economy-enabled?))
-                          (get-in state [:config :economy-enabled?])
-                          (if (contains? state :economy-enabled?)
-                            (:economy-enabled? state)
-                            (get-in state [:bootstrap :economy-enabled?] true))))]
-     (if-not econ?
-       0
-       (let [base-floor (long (or (pos-long (get-in state [:config :min-signaling-burn]))
-                                  (pos-long (:min-signaling-burn state))
-                                  (pos-long (get-in state [:bootstrap :min-signaling-burn]))
-                                  (pos-long (get-in state [:config :burn-floor]))
-                                  (pos-long (:burn-floor state))
-                                  (pos-long (get-in state [:bootstrap :burn-floor]))
-                                  min-signaling-burn))]
-         (scale-burn-amount base-floor fee-scale-bps min-floor))))))
+   (let [base-floor (base-signaling-burn-floor state)]
+     (if (zero? base-floor) 0 (scale-burn-amount base-floor fee-scale-bps min-floor)))))
 
 (defn effective-signaling-burn-floor
   "Computes the effective signaling burn floor for a validator or light-node state map.
@@ -118,26 +116,16 @@
    to `min-signaling-burn` (100). When `:fee-controller-enabled?` is true, scales that
    floor deterministically by `resolve-fee-scale-bps` (>= `:min-scaled-burn-floor` / 1)."
   [state]
-  (let [econ? (boolean (if (and (map? (:config state)) (contains? (:config state) :economy-enabled?))
-                         (get-in state [:config :economy-enabled?])
-                         (if (contains? state :economy-enabled?)
-                           (:economy-enabled? state)
-                           (get-in state [:bootstrap :economy-enabled?] true))))]
-    (if-not econ?
-      0
-      (let [base-floor (long (or (pos-long (get-in state [:config :min-signaling-burn]))
-                                 (pos-long (:min-signaling-burn state))
-                                 (pos-long (get-in state [:bootstrap :min-signaling-burn]))
-                                 (pos-long (get-in state [:config :burn-floor]))
-                                 (pos-long (:burn-floor state))
-                                 (pos-long (get-in state [:bootstrap :burn-floor]))
-                                 min-signaling-burn))]
-        (if (fee-controller-enabled? state)
-          (let [min-scaled (long (or (pos-long (get-in state [:config :min-scaled-burn-floor]))
-                                     (pos-long (:min-scaled-burn-floor state))
-                                     1))]
-            (scale-burn-amount base-floor (resolve-fee-scale-bps state) min-scaled))
-          base-floor)))))
+  (let [base-floor (base-signaling-burn-floor state)]
+    (cond
+      (zero? base-floor) 0
+      (resolve-flag state :fee-controller-enabled? false)
+      (scale-burn-amount base-floor
+                         (resolve-fee-scale-bps state)
+                         (or (some pos-long [(get-in state [:config :min-scaled-burn-floor])
+                                             (:min-scaled-burn-floor state)])
+                             1))
+      :else base-floor)))
 
 (defn- deduct-account-burn
   [account-state burn-amount]

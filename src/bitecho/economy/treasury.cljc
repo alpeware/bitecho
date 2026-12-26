@@ -200,38 +200,62 @@
                            :cljs (js/Uint8Array. (clj->js k)))))
     :else nil))
 
+(defn- sum-kv
+  [m f]
+  (if (map? m)
+    (reduce-kv (fn [acc k v] (+ acc (max 0 (long (or (f k v) 0))))) 0 m)
+    0))
+
 (defn- ledger-balance-sum
   [ledger]
-  (if (map? ledger)
-    (reduce-kv (fn [acc _ acct]
-                 (let [bal (if (map? acct) (or (:balance acct) 0) (or acct 0))]
-                   (+ acc (max 0 (long bal)))))
-               0
-               ledger)
-    0))
+  (sum-kv ledger (fn [_ v] (if (map? v) (or (:balance v) (:amount v)) v))))
 
-(defn- locked-escrow-sum
-  [escrows]
-  (if (map? escrows)
-    (reduce-kv (fn [acc _ esc]
-                 (if (and (map? esc) (= :locked (:status esc)))
-                   (+ acc (max 0 (long (or (:amount esc) 0))))
-                   acc))
-               0
-               escrows)
-    0))
+(defn- sum-map-kv
+  [m f]
+  (sum-kv m (fn [k v] (when (map? v) (f k v)))))
+
+(defn- echo-asset?
+  [x]
+  (= :ECHO (or (:asset-id x) :ECHO)))
 
 (defn total-supply-ech
-  "Computes total supply across `:ledger` balances plus active `:locked` `:escrows`
-   (or returns explicit `:total-supply-ech` when provided). Clamped >= 0."
+  "Computes total live ECHO supply (clamped >= 0; returns explicit `:total-supply-ech` when provided):
+   - In `:active-cutover` (`:cell-shadow-mode`), sums `:ledger` + live non-chartered `:ECHO` `:cells`
+     + `:root-unallocated` (never double-counting legacy ledgers, surviving G-C2b 5-ledger deletion).
+   - Otherwise sums `:ledger` + locked `:escrows` + open/locked `:bounty-escrows` + active non-chartered
+     `:vaults` + unspent `:ECHO` `[:rollup-ledger :escrows]` + locked `:ECHO` `[:durable :bridge/htlc :htlcs]`
+     + `:root-unallocated`."
   [state-or-ctx]
   (cond
     (integer? state-or-ctx) (max 0 (long state-or-ctx))
     (map? state-or-ctx)
     (if (integer? (:total-supply-ech state-or-ctx))
       (max 0 (long (:total-supply-ech state-or-ctx)))
-      (+ (ledger-balance-sum (:ledger state-or-ctx))
-         (locked-escrow-sum (:escrows state-or-ctx))))
+      (let [active-cells? (= :active-cutover
+                             (or (:cell-shadow-mode state-or-ctx)
+                                 (get-in state-or-ctx [:config :cell-shadow-mode])))
+            chartered (or (:chartered-vaults state-or-ctx) #{})
+            locked (if active-cells?
+                     (sum-map-kv (:cells state-or-ctx)
+                                 #(when (and (= :live (:status %2)) (not (:chartered? %2)) (echo-asset? %2))
+                                    (:amount %2)))
+                     (+ (sum-map-kv (:escrows state-or-ctx) #(when (= :locked (:status %2)) (:amount %2)))
+                        (sum-map-kv (:bounty-escrows state-or-ctx)
+                                    #(when (#{:open :locked} (:status %2))
+                                       (or (:gross-amount %2) (:reward-amount %2) (:amount %2))))
+                        (sum-map-kv (:vaults state-or-ctx)
+                                    #(when (and (not= :dissolved (:status %2))
+                                                (not (:chartered? %2)) (not (contains? chartered %1)))
+                                       (or (:balance %2) (:amount %2))))
+                        (sum-map-kv (get-in state-or-ctx [:rollup-ledger :escrows])
+                                    #(when (and (not (:refunded? %2)) (echo-asset? %2))
+                                       (- (long (or (:cap %2) 0)) (long (or (:spent %2) 0)))))
+                        (sum-map-kv (get-in state-or-ctx [:durable :bridge/htlc :htlcs])
+                                    #(when (and (= :locked (:status %2)) (echo-asset? %2))
+                                       (:amount %2)))))]
+        (+ (ledger-balance-sum (:ledger state-or-ctx))
+           locked
+           (max 0 (long (or (:root-unallocated state-or-ctx) 0))))))
     :else 0))
 
 (defn circulating-supply-ech
@@ -279,11 +303,25 @@
              (max 0 (long (or locked-custody 0)))
              (max 0 (long (or locked-escrow 0)))))))
 
+(defn effective-hard-cap
+  "Returns effective ECHO supply hard cap in ledger units:
+   explicit positive `:hard-cap-atomic` > `hard-cap * max(1, :sub-units-per-ech)` > `hard-cap` (42B)."
+  [opts]
+  (let [o (or opts {})
+        cfg (:config o)
+        hc-atom (or (:hard-cap-atomic o) (:hard-cap-atomic cfg))
+        sub (or (:sub-units-per-ech o) (:sub-units-per-ech cfg) 1)]
+    (if (and (integer? hc-atom) (pos? (long hc-atom)))
+      (long hc-atom)
+      (* hard-cap (max 1 (long sub))))))
+
 (defn conditional-reserve-room
-  "BIP-058 §1 / §3 burn-and-recycle conditional reserve: `max(0, HARD_CAP - total_supply)`.
+  "BIP-058 §1 / §3 burn-and-recycle conditional reserve: `max(0, effective-hard-cap - total_supply)`.
    Burns replenish this reserve rather than exhausting a one-time pool."
-  [total-supply]
-  (max 0 (- hard-cap (max 0 (long (or total-supply 0))))))
+  ([total-supply]
+   (conditional-reserve-room total-supply nil))
+  ([total-supply opts]
+   (max 0 (- (effective-hard-cap opts) (max 0 (long (or total-supply 0)))))))
 
 (defn recycle-floor-k-bps
   "BIP-058 §3 pure integer-bps smoothstep floor curve `k(S_circ)` via exact BigInt intermediates
@@ -291,17 +329,25 @@
    - Locked at `:base-k-bps` (default 5000 = 0.50) whenever `S_circ >= floor + glide-band` (default 6B).
    - Glides via cubic smoothstep `3t^2 - 2t^3` toward `:recycle-max-k-bps` (normatively capped <= 9900 bps
      = 0.99, strictly < 1.0 anti-Sybil H1 bound) as `S_circ` compresses toward `:recycle-floor-ech` (default 3B).
+   - Scales whole-ECH floor/ramp parameters by `:sub-units-per-ech` (when > 1 and explicit atomic
+     `:recycle-floor-ech`/`:recycle-glide-band-ech` are not supplied).
    - Pinned endpoints (defaults): 6B -> 5000, 5.25B -> 5765, 4.5B -> 7450, 3.75B -> 9134, 3B -> 9900."
   ([s-circ-ech]
    (recycle-floor-k-bps s-circ-ech {}))
   ([s-circ-ech opts]
    (let [o (or opts {})
-         raw-base (or (:base-k-bps o) (:k-bps o) recycle-base-k-bps)
+         sub (max 1 (long (or (:sub-units-per-ech o) (get-in o [:config :sub-units-per-ech]) 1)))
+         raw-base (or (:base-k-bps o) (:k-base-bps o) (:k-bps o) recycle-base-k-bps)
          base-k (max 0 (min recycle-max-k-bps (long raw-base)))
-         raw-max (or (:recycle-max-k-bps o) recycle-max-k-bps)
+         raw-max (or (:recycle-max-k-bps o) (:k-max-bps o) recycle-max-k-bps)
          max-k (max base-k (min recycle-max-k-bps (long raw-max)))
-         fl (max 0 (long (or (:recycle-floor-ech o) default-recycle-floor-ech)))
-         band (max 1 (long (or (:recycle-glide-band-ech o) default-recycle-glide-band-ech)))
+         fl-whole (long (or (:supply-floor-ech o) default-recycle-floor-ech))
+         fl (max 0 (long (or (:recycle-floor-ech o) (* fl-whole sub))))
+         band (max 1 (long (or (:recycle-glide-band-ech o)
+                               (* (if (:supply-ramp-upper-ech o)
+                                    (- (long (:supply-ramp-upper-ech o)) fl-whole)
+                                    default-recycle-glide-band-ech)
+                                  sub))))
          s (max 0 (long (or s-circ-ech 0)))
          hi (+ fl band)]
      (cond
@@ -484,7 +530,7 @@
   ([total-amount attested-work opts]
    (let [o (or opts {})
          safe-amt (max 0 (long (or total-amount 0)))
-         weight-fn (or (:weight-fn o) :isqrt)
+         weight-fn (or (:weight-fn o) (:active-duty-weight-fn o) :isqrt)
          s-max-bps (max 1 (min active-duty-s-max-bps
                                (long (or (:s-max-bps o) (:validator-stake-saturation-bps o) active-duty-s-max-bps))))
          entries (normalize-active-duty-entries attested-work weight-fn)]
@@ -596,70 +642,35 @@
                               (seq trailing) (reduce (fn [acc x] (+ acc (max 0 (long (or x 0))))) 0 trailing)
                               :else 0)))
         prev-dir (:direction c)
-        prev-flips (max 0 (long (or (:direction-flips c) 0)))]
-    (if (<= target 0)
-      {:fee-scale-bps cur-sc
-       :prev-fee-scale-bps cur-sc
-       :delta-bps 0
-       :action :hold
-       :in-deadband? true
-       :direction prev-dir
-       :direction-flips prev-flips
-       :target-burn target
-       :actual-burn actual
-       :low-threshold 0
-       :high-threshold 0}
-      (let [low-th (mul-div-floor target (- 10000 deadband-bps) 10000)
-            high-th (mul-div-floor target (+ 10000 deadband-bps) 10000)]
-        (cond
-          (and (>= actual low-th) (<= actual high-th))
-          {:fee-scale-bps cur-sc
-           :prev-fee-scale-bps cur-sc
-           :delta-bps 0
-           :action :hold
-           :in-deadband? true
-           :direction prev-dir
-           :direction-flips prev-flips
-           :target-burn target
-           :actual-burn actual
-           :low-threshold low-th
-           :high-threshold high-th}
-
-          (> actual high-th)
-          (let [err-bps (mul-div-floor (- actual target) 10000 target)
-                step-bps (min max-step-bps (max 1 (mul-div-floor err-bps max-step-bps 10000)))
-                mag (max 1 (mul-div-floor cur-sc step-bps 10000))
-                next-sc (max min-sc (- cur-sc mag))
-                flipped? (= :up prev-dir)]
-            {:fee-scale-bps next-sc
-             :prev-fee-scale-bps cur-sc
-             :delta-bps (- next-sc cur-sc)
-             :action :lower
-             :in-deadband? false
-             :direction :down
-             :direction-flips (+ prev-flips (if flipped? 1 0))
-             :target-burn target
-             :actual-burn actual
-             :low-threshold low-th
-             :high-threshold high-th})
-
-          :else
-          (let [err-bps (mul-div-floor (- target actual) 10000 target)
-                step-bps (min max-step-bps (max 1 (mul-div-floor err-bps max-step-bps 10000)))
-                mag (max 1 (mul-div-floor cur-sc step-bps 10000))
-                next-sc (min max-sc (+ cur-sc mag))
-                flipped? (= :down prev-dir)]
-            {:fee-scale-bps next-sc
-             :prev-fee-scale-bps cur-sc
-             :delta-bps (- next-sc cur-sc)
-             :action :raise
-             :in-deadband? false
-             :direction :up
-             :direction-flips (+ prev-flips (if flipped? 1 0))
-             :target-burn target
-             :actual-burn actual
-             :low-threshold low-th
-             :high-threshold high-th}))))))
+        prev-flips (max 0 (long (or (:direction-flips c) 0)))
+        low-th (if (pos? target) (mul-div-floor target (- 10000 deadband-bps) 10000) 0)
+        high-th (if (pos? target) (mul-div-floor target (+ 10000 deadband-bps) 10000) 0)
+        base {:fee-scale-bps cur-sc
+              :prev-fee-scale-bps cur-sc
+              :delta-bps 0
+              :action :hold
+              :in-deadband? true
+              :direction prev-dir
+              :direction-flips prev-flips
+              :target-burn target
+              :actual-burn actual
+              :low-threshold low-th
+              :high-threshold high-th}]
+    (if (or (<= target 0) (and (>= actual low-th) (<= actual high-th)))
+      base
+      (let [over? (> actual high-th)
+            err-bps (mul-div-floor (if over? (- actual target) (- target actual)) 10000 target)
+            step-bps (min max-step-bps (max 1 (mul-div-floor err-bps max-step-bps 10000)))
+            mag (max 1 (mul-div-floor cur-sc step-bps 10000))
+            next-sc (if over? (max min-sc (- cur-sc mag)) (min max-sc (+ cur-sc mag)))
+            dir (if over? :down :up)]
+        (assoc base
+               :fee-scale-bps next-sc
+               :delta-bps (- next-sc cur-sc)
+               :action (if over? :lower :raise)
+               :in-deadband? false
+               :direction dir
+               :direction-flips (+ prev-flips (if (= prev-dir (if over? :up :down)) 1 0)))))))
 
 (defn evaluate-burn-and-recycle-controllers
   "BIP-058 §3 normative controller precedence evaluator:
@@ -902,7 +913,10 @@
                        (if (or (integer? (:total-supply-ech treasury-ctx))
                                (map? (:ledger treasury-ctx)))
                          (total-supply-ech treasury-ctx)
-                         genesis-custody-supply))
+                         (* genesis-custody-supply
+                            (max 1 (long (or (:sub-units-per-ech treasury-ctx)
+                                             (get-in treasury-ctx [:config :sub-units-per-ech])
+                                             1))))))
         s-circ (when burn-and-recycle?
                  (circulating-supply-ech treasury-ctx))
         eff-k-bps (if burn-and-recycle?
@@ -914,7 +928,7 @@
         carry-dust (max 0 (or (:carry-dust treasury-ctx) (:mint-dust treasury-ctx) 0))
         total-minted (or (:total-minted treasury-ctx) 0)
         cap-room (if burn-and-recycle?
-                   (conditional-reserve-room total-supply)
+                   (conditional-reserve-room total-supply treasury-ctx)
                    (max 0 (- max-conditional-mint-supply total-minted)))
         m-t (min (+ demand-gate carry-dust) cap-room)
         streamlet-pct (:streamlet-share-pct treasury-ctx streamlet-share-pct)
@@ -1055,19 +1069,18 @@
    {}
    genesis-custody-shares))
 
+(defn- sign-mint-payload
+  [treasury-priv payload]
+  (let [priv-bytes (if (string? treasury-priv) (basalt/hex->bytes treasury-priv) treasury-priv)]
+    (basalt/bytes->hex (crypto/sign-canonical priv-bytes payload))))
+
 (defn sign-epoch-mint
   "Cryptographically signs an epoch mint context using the treasury private key.
    Supports 3-arity (epoch and allocations) and 4-arity (binding mint-dust)."
   ([treasury-priv epoch allocations]
-   (let [sorted-allocs (into (sorted-map) allocations)
-         priv-bytes (if (string? treasury-priv) (basalt/hex->bytes treasury-priv) treasury-priv)
-         sig-bytes (crypto/sign-canonical priv-bytes [epoch sorted-allocs])]
-     (basalt/bytes->hex sig-bytes)))
+   (sign-mint-payload treasury-priv [epoch (into (sorted-map) allocations)]))
   ([treasury-priv epoch allocations mint-dust]
-   (let [sorted-allocs (into (sorted-map) allocations)
-         priv-bytes (if (string? treasury-priv) (basalt/hex->bytes treasury-priv) treasury-priv)
-         sig-bytes (crypto/sign-canonical priv-bytes [epoch sorted-allocs mint-dust])]
-     (basalt/bytes->hex sig-bytes))))
+   (sign-mint-payload treasury-priv [epoch (into (sorted-map) allocations) mint-dust])))
 
 (defn- normalize-key-hex
   "Normalizes a public key representation (string, byte array, or seqable bytes) to a hex string."
@@ -1089,34 +1102,27 @@
     (seqable? x) (empty? x)
     :else false))
 
+(defn- verify-mint-payload
+  [expected-pub sig payload]
+  (try
+    (let [pub-bytes (if (string? expected-pub) (basalt/hex->bytes expected-pub) expected-pub)
+          sig-bytes (cond
+                      (string? sig) (basalt/hex->bytes sig)
+                      (fressian/bytes? sig) sig
+                      :else #?(:clj (byte-array (map byte sig))
+                               :cljs (js/Uint8Array. (clj->js sig))))]
+      (crypto/verify-canonical pub-bytes payload sig-bytes))
+    (catch #?(:clj Exception :cljs :default) _
+      false)))
+
 (defn verify-mint-signature
   "Cryptographically verifies the treasury signature on epoch mint allocations,
    optionally binding mint-dust into the signed payload.
    Supports N/N-1 rolling verification (v2 canonical Fressian with v1 pr-str fallback)."
   ([expected-pub sig epoch allocations]
-   (try
-     (let [pub-bytes (if (string? expected-pub) (basalt/hex->bytes expected-pub) expected-pub)
-           sig-bytes (cond
-                       (string? sig) (basalt/hex->bytes sig)
-                       (fressian/bytes? sig) sig
-                       :else #?(:clj (byte-array (map byte sig))
-                                :cljs (js/Uint8Array. (clj->js sig))))
-           sorted-allocs (into (sorted-map) allocations)]
-       (boolean (crypto/verify-canonical pub-bytes [epoch sorted-allocs] sig-bytes)))
-     (catch #?(:clj Exception :cljs :default) _
-       false)))
+   (verify-mint-payload expected-pub sig [epoch (into (sorted-map) allocations)]))
   ([expected-pub sig epoch allocations mint-dust]
-   (try
-     (let [pub-bytes (if (string? expected-pub) (basalt/hex->bytes expected-pub) expected-pub)
-           sig-bytes (cond
-                       (string? sig) (basalt/hex->bytes sig)
-                       (fressian/bytes? sig) sig
-                       :else #?(:clj (byte-array (map byte sig))
-                                :cljs (js/Uint8Array. (clj->js sig))))
-           sorted-allocs (into (sorted-map) allocations)]
-       (boolean (crypto/verify-canonical pub-bytes [epoch sorted-allocs mint-dust] sig-bytes)))
-     (catch #?(:clj Exception :cljs :default) _
-       false))))
+   (verify-mint-payload expected-pub sig [epoch (into (sorted-map) allocations) mint-dust])))
 
 (defn apply-epoch-mint
   "Applies an authorized, capped epoch demand-gated mint to state.
@@ -1197,7 +1203,10 @@
 
           ;; 7. Hard supply cap check
           (if (= :burn-and-recycle (or (:emission-mode mint-ctx) (get-in state [:config :emission-mode])))
-            (> (+ (total-supply-ech state) actual-minted) hard-cap)
+            (> (+ (total-supply-ech state) actual-minted)
+               (effective-hard-cap (if (or (:hard-cap-atomic mint-ctx) (:sub-units-per-ech mint-ctx))
+                                     mint-ctx
+                                     state)))
             (> (+ total-minted actual-minted) max-conditional-mint-supply))
           state
 
