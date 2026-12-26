@@ -4146,28 +4146,15 @@
         resolved (flags/resolve-effective-envelope-v2-policy
                   cli-flags
                   {:explicit-cli-keys explicit-keys
-                   :config-pointer-override ptr-ovr})
-        pin-enforce-requested? (true? (:envelope-v2-pin-enforce? resolved))]
-    (cond
-      (not (true? (:ok? resolved)))
+                   :config-pointer-override ptr-ovr})]
+    (if-not (true? (:ok? resolved))
       (assoc default-browser-env2-policy
-             :env2-pin-status (if (= :envelope-v2-pinning-not-yet-wired (:error resolved))
-                                "unwired-disabled"
-                                "shadow-disabled")
+             :env2-pin-status "shadow-disabled"
              :policy-error (or (:error resolved) :invalid-env2-policy))
-
-      pin-enforce-requested?
-      (assoc resolved
-             :envelope-v2-pin-enforce? false
-             :envelope-v2-pin-persist? false
-             :envelope-v2-unpin-epoch nil
-             :env2-pin-status "unwired-disabled"
-             :policy-error :envelope-v2-pinning-not-yet-wired)
-
-      :else
-      (assoc resolved :env2-pin-status (if (true? (:envelope-v2-pin-persist? resolved))
-                                         "shadow-active"
-                                         "shadow-disabled")))))
+      (assoc resolved :env2-pin-status (cond
+                                         (true? (:envelope-v2-pin-enforce? resolved)) "enforcing"
+                                         (true? (:envelope-v2-pin-persist? resolved)) "shadow-active"
+                                         :else "shadow-disabled")))))
 
 (defn build-browser-mldsa65-signer
   "Returns canonical unlocked ML-DSA-65 signer map (aligned with Vector seq 1786):
@@ -4403,11 +4390,13 @@
                  (long (or (:env2-mixed-subnet-v1-gossip-allowed diag) 0)))
         explicit (set (or (:envelope-v2-explicit-cli-keys light-st) #{}))
         ptr-ov (:config-pointer-env2-override light-st)
-        pin-per? (if (and (map? ptr-ov)
-                          (contains? ptr-ov :envelope-v2-pin-persist?)
-                          (not (contains? explicit :envelope-v2-pin-persist?)))
-                   (boolean (:envelope-v2-pin-persist? ptr-ov))
-                   (boolean (:envelope-v2-pin-persist? light-st)))]
+        pol (flags/resolve-effective-envelope-v2-policy
+             (select-keys light-st [:envelope-v2-read? :envelope-v2-emit?
+                                    :envelope-v2-pin-enforce? :envelope-v2-pin-persist?
+                                    :envelope-v2-unpin-epoch])
+             {:explicit-cli-keys explicit :config-pointer-override ptr-ov})
+        pin-enf? (and (true? (:ok? pol)) (true? (:envelope-v2-pin-enforce? pol)))
+        pin-per? (and (true? (:ok? pol)) (true? (:envelope-v2-pin-persist? pol)))]
     {"env2_tx_count" (long (or (:env2-tx-count diag) 0))
      "env2_rx_count" (long (or (:env2-rx-count diag) 0))
      "env2_fallback_v1_count" (long (or (:env2-fallback-v1-count diag) 0))
@@ -4420,7 +4409,7 @@
      "env2_unpinned_v1_rx_count" unp
      "env2_mixed_subnet_v1_gossip_allowed_count" mxg
      "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
-     "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}))
+     "env2_pin_status" (cond pin-enf? "enforcing" pin-per? "shadow-active" :else "shadow-disabled")}))
 
 (defn env2-rejection-detail-counter
   "Maps a bounded-decode or Envelope v2 error keyword to its specific W5 counter key, or `nil`."

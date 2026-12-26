@@ -84,10 +84,12 @@
       (is (= "shadow-disabled" (get wire-def "env2_pin_status")))
       (is (false? (get wire-def "env2_pin_persist")))
       (is (false? (get wire-def "env2_pin_enforce")))
-      ;; pin-enforce MUST still fail closed as unwired-disabled!
-      (is (false? (:ok? eff-enf)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:error eff-enf)))
-      (is (contains? flags/unwired-envelope-v2-pin-flags "--envelope-v2-pin-enforce"))
+      ;; Wave 46: pin-enforce is now wired when emit=true (and fails closed when emit=false)
+      (is (true? (:ok? eff-enf)))
+      (is (true? (:envelope-v2-pin-enforce? eff-enf)))
+      (is (= :enforcing (:pin-status eff-enf)))
+      (is (empty? flags/unwired-envelope-v2-pin-flags))
+      (is (not (contains? flags/unwired-envelope-v2-pin-flags "--envelope-v2-pin-enforce")))
       (is (not (contains? flags/unwired-envelope-v2-pin-flags "--envelope-v2-pin-persist")))
       (is (not (contains? flags/unwired-envelope-v2-pin-flags "--envelope-v2-unpin-epoch")))
       ;; pin-persist requires emit=true

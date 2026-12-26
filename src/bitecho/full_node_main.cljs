@@ -140,8 +140,9 @@
 (defn- err-or [m d] (or (:error m) d))
 (defn- a-get [a & ks] (get-in @a ks))
 (defn- fail-cb! [cb err] (cb {:ok? false :error err}))
-(defn- safe-close! [x] (try (.close x) (catch :default _ nil)))
-(defn- safe-destroy! [x] (try (.destroy x) (catch :default _ nil)))
+(defn- try-nil [f] (try (f) (catch :default _ nil)))
+(defn- safe-close! [x] (try-nil #(.close x)))
+(defn- safe-destroy! [x] (try-nil #(.destroy x)))
 (defn- gget [o k] (when o (gobj/get o k)))
 
 (defn- resolve-shadow-pin-policy
@@ -167,7 +168,7 @@
                  #(-> % (assoc :shadow-pins-last-saved-ms now-ms)
                       (assoc-in [:env2-metrics :shadow-pins-dirty?] false)))
           (if force?
-            (try (node-shell/atomic-write-file! dest body 0600) (catch :default _ nil))
+            (try-nil #(node-shell/atomic-write-file! dest body 0600))
             (-> (node-shell/atomic-write-file-async! dest body 0600)
                 (.catch (fn [_] nil)))))))))
 
@@ -176,8 +177,7 @@
   (let [state-dir (:state-dir policy)
         fpath (when (string? state-dir) (.join node-path state-dir "env2-shadow-pins.edn"))
         persisted (when (and (true? (:pin-persist? policy)) fpath (.existsSync node-fs fpath))
-                    (try (edn/read-string (.readFileSync node-fs fpath "utf8"))
-                         (catch :default _ nil)))]
+                    (try-nil #(edn/read-string (.readFileSync node-fs fpath "utf8"))))]
     (swap! runtime-metrics-atom update :env2-metrics
            server-shared/hydrate-server-env2-pins
            persisted
@@ -186,19 +186,29 @@
 (declare log-diagnostic!)
 
 (defn- record-node-env2-metric!
-  "Records a Wave 30A/39 Envelope v2 metric event & shadow pin into `runtime-metrics-atom` (0 new atoms)."
+  "Records a Wave 30A/39/46 Envelope v2 metric event & pin observation into `runtime-metrics-atom` (0 new atoms).
+   Returns `{:downgrade-rejected? bool :downgrade-diag map-or-nil}`."
   ([metric-event] (record-node-env2-metric! metric-event nil))
   ([metric-event policy-ctx]
-   (when (map? metric-event)
+   (if-not (map? metric-event)
+     {:downgrade-rejected? false :downgrade-diag nil}
      (let [pol (resolve-shadow-pin-policy policy-ctx)
            prev-wr (long (or (get-in @runtime-metrics-atom [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]) 0))
-           next-rt (swap! runtime-metrics-atom update :env2-metrics server-shared/record-server-env2-metric metric-event pol)
+           res-box (volatile! {:downgrade-rejected? false :downgrade-diag nil})
+           next-rt (swap! runtime-metrics-atom
+                          (fn [rtm]
+                            (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics rtm) metric-event pol)]
+                              (vreset! res-box det)
+                              (assoc rtm :env2-metrics (:metrics det)))))
+           det @res-box
            next-wr (long (or (get-in next-rt [:env2-metrics :env2-state :shadow-pin-stats :would-reject-downgrade-count]) 0))]
        (when (and (> next-wr prev-wr) (or (<= next-wr 20) (zero? (mod next-wr 10))))
-         (when-let [d (get-in next-rt [:env2-metrics :last-downgrade-diag])]
+         (when-let [d (or (:downgrade-diag det) (get-in next-rt [:env2-metrics :last-downgrade-diag]))]
            (log-diagnostic! d)))
        (when (true? (:pin-persist? pol))
-         (persist-env2-shadow-pins! pol false))))))
+         (persist-env2-shadow-pins! pol false))
+       {:downgrade-rejected? (boolean (:downgrade-rejected? det))
+        :downgrade-diag (:downgrade-diag det)}))))
 
 (defn- init-cursor!
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
@@ -1729,7 +1739,7 @@
 (defn- parse-node-json-buf
   [body-buf]
   (when (and body-buf (pos? (.-length body-buf)))
-    (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil))))
+    (try-nil #(js->clj (js/JSON.parse (.toString body-buf "utf8"))))))
 
 (defn- with-node-bounded-body!
   ([req res max-bytes on-ok!] (with-node-bounded-body! req res max-bytes nil on-ok!))
@@ -1778,20 +1788,16 @@
     (max v-fin rt-ep)))
 
 (defn- count-proc-self-fds []
-  (try
-    (when (.existsSync node-fs "/proc/self/fd")
-      (alength (.readdirSync node-fs "/proc/self/fd")))
-    (catch :default _ nil)))
+  (try-nil #(when (.existsSync node-fs "/proc/self/fd")
+              (alength (.readdirSync node-fs "/proc/self/fd")))))
 
 (defn- count-tcp-socket-wraps []
-  (try
-    (when (fn? (aget js/process "_getActiveHandles"))
-      (let [handles (.call (aget js/process "_getActiveHandles") js/process)]
-        (count (filter (fn [h]
-                         (let [ctor (some-> h .-constructor .-name)]
-                           (or (= ctor "Socket") (= ctor "TCPSocketWrap"))))
-                       (array-seq handles)))))
-    (catch :default _ nil)))
+  (try-nil #(when (fn? (aget js/process "_getActiveHandles"))
+              (let [handles (.call (aget js/process "_getActiveHandles") js/process)]
+                (count (filter (fn [h]
+                                 (let [ctor (some-> h .-constructor .-name)]
+                                   (or (= ctor "Socket") (= ctor "TCPSocketWrap"))))
+                               (array-seq handles)))))))
 
 (declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor!)
 
@@ -1801,14 +1807,12 @@
         le (:leader-election sub)
         fin-ep (current-finalized-epoch rt)
         egress (long (get-in @limiter-atom [:egress-by-month (current-month-key)] 0))
-        mem-raw (try
-                  (let [m (.memoryUsage js/process)]
-                    {:rss-bytes (.-rss m)
-                     :heap-used-bytes (.-heapUsed m)
-                     :heap-total-bytes (.-heapTotal m)
-                     :external-bytes (.-external m)
-                     :array-buffers-bytes (.-arrayBuffers m)})
-                  (catch :default _ nil))
+        mem-raw (try-nil #(let [m (.memoryUsage js/process)]
+                            {:rss-bytes (.-rss m)
+                             :heap-used-bytes (.-heapUsed m)
+                             :heap-total-bytes (.-heapTotal m)
+                             :external-bytes (.-external m)
+                             :array-buffers-bytes (.-arrayBuffers m)}))
         max-old-space-mb (sample-v8-max-old-space-mb)
         rt-metrics @runtime-metrics-atom
         pt-reg (:passthrough-registry rt-metrics)
@@ -2856,10 +2860,11 @@
              (let [rt-cfg (:config rt)
                    env2-opts (server-shared/build-agent-unwrap-opts rt-cfg)
                    u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
-                   _ (record-node-env2-metric! (:metric-event u-res) rt)
+                   m-res (record-node-env2-metric! (:metric-event u-res) rt)
                    _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
-                   unwrapped (:unwrapped u-res)
-                   inner-ev (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env))
+                   unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))
+                   inner-ev (when-not (:downgrade-rejected? m-res)
+                              (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env)))
                    sender-pk (when (map? inner-ev)
                                (or (:sender inner-ev)
                                    (:agent-pubkey env)
@@ -2989,49 +2994,51 @@
                 (send-429-action! res def-action))
 
             :else
-            (let [_ (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
-                      (record-node-env2-metric! v1-ev rt))
-                  async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                  rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
-                  rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
-                           env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts rt-cfg async-rpc?))]
-              (if (:handled? rpc-out)
+            (let [v1-res (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
+                           (record-node-env2-metric! v1-ev rt))]
+              (if (:downgrade-rejected? v1-res)
+                (send-err! res 403 "env2-downgrade-rejected")
+                (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
+                      rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
+                      rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
+                               env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts rt-cfg async-rpc?))]
+                  (if (:handled? rpc-out)
                ;; BIP-039 Wave E: strict inline XOR async /poll; NEVER replicate-relay-to-peers!
-                (if (:enqueue-poll? rpc-out)
-                  (let [now-ms (.now js/Date)
-                        rpc-res (:rpc-res rpc-out)
-                        norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
-                    (swap! relay-atom
-                           (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                    (wake-relay-waiters! waiters-atom norm-sender false)
-                    (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
-                  (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
-                    (send-json! res status body)))
-                (let [now-ms (.now js/Date)
-                      rot-reg (live-rotation-registry rt)
-                      r (reduce-relay-atom! relay-atom (cond-> {:type :relay-submit :envelope env
-                                                                :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
-                                                         (map? rot-reg) (assoc :rotation-registry rot-reg)))]
-                  (if (:ok? r)
-                    (do
-                      (when rt
-                        (server-shared/ingest-artifact-envelope! #(submit-subnet-event! rt %) (:default-sender rt) env now-ms))
-                      (when-not (:replicated? rep-auth)
+                    (if (:enqueue-poll? rpc-out)
+                      (let [now-ms (.now js/Date)
+                            rpc-res (:rpc-res rpc-out)
+                            norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
+                        (swap! relay-atom
+                               (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                        (wake-relay-waiters! waiters-atom norm-sender false)
+                        (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
+                      (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
+                        (send-json! res status body)))
+                    (let [now-ms (.now js/Date)
+                          rot-reg (live-rotation-registry rt)
+                          r (reduce-relay-atom! relay-atom (cond-> {:type :relay-submit :envelope env
+                                                                    :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
+                                                             (map? rot-reg) (assoc :rotation-registry rot-reg)))]
+                      (if (:ok? r)
+                        (do
+                          (when rt
+                            (server-shared/ingest-artifact-envelope! #(submit-subnet-event! rt %) (:default-sender rt) env now-ms))
+                          (when-not (:replicated? rep-auth)
                        ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
                        ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
                        ;; reduce-relay envelope-id deduplication already prevents loops.
-                        (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
-                          (forward-relay-to-validator-mesh! rt eff false)))
-                      (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
-                        (forward-relay-agent-effect! rt eff))
-                      (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
-                        (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
-                      (wake-relay-waiters! waiters-atom
-                                           (or (get-in r [:response "recipient"])
-                                               (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
-                                           (boolean (get-in r [:response "broadcast"])))
-                      (send-json! res 200 (:response r)))
-                    (send-json! res (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))
+                            (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
+                              (forward-relay-to-validator-mesh! rt eff false)))
+                          (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
+                            (forward-relay-agent-effect! rt eff))
+                          (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
+                            (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
+                          (wake-relay-waiters! waiters-atom
+                                               (or (get-in r [:response "recipient"])
+                                                   (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
+                                               (boolean (get-in r [:response "broadcast"])))
+                          (send-json! res 200 (:response r)))
+                        (send-json! res (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
     (do
@@ -5192,9 +5199,9 @@
                                   (try (api/close! agent-node) (catch :default _ nil))))
                               (let [unwrap-opts (server-shared/build-agent-unwrap-opts (:config ctx))
                                     u-res (server-shared/unwrap-server-agent-event-and-track payload unwrap-opts)
-                                    _ (record-node-env2-metric! (:metric-event u-res) ctx)
+                                    m-res (record-node-env2-metric! (:metric-event u-res) ctx)
                                     _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
-                                    unwrapped (:unwrapped u-res)]
+                                    unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))]
                                 (if-not unwrapped
                                   (do
                                     (let [inv-box (volatile! nil)]

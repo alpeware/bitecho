@@ -198,10 +198,10 @@
                             :tx-seq 0
                             :outbox {}}))
           res (hub-dispatch/handle-command st
-                                         {"cmd" "send"
-                                          "session_id" "sess-classical"
-                                          "text" "must-not-seal-classical"}
-                                         (:private kp))]
+                                           {"cmd" "send"
+                                            "session_id" "sess-classical"
+                                            "text" "must-not-seal-classical"}
+                                           (:private kp))]
       (is (false? (get-in res [:response "ok"])))
       (is (= "pqc-suite-required" (get-in res [:response "error"])))
       (is (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected])))))
@@ -222,9 +222,9 @@
                             :burn 500
                             :price 10}))
           res (hub-dispatch/handle-command st
-                                         {"cmd" "accept"
-                                          "session_id" "sess-cls"}
-                                         (:private kp))]
+                                           {"cmd" "accept"
+                                            "session_id" "sess-cls"}
+                                           (:private kp))]
       (is (false? (get-in res [:response "ok"])))
       (is (= "pqc-suite-required" (get-in res [:response "error"])))
       (is (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected])))
@@ -296,9 +296,9 @@
                   (get (status-core/render-status st-loaded {:runtime :nodejs}) "security_flags")]]
         (is (false? (get sf "env2_read")))
         (is (true? (get sf "env2_emit")))
-        ;; Wave 36 (Rule 6): unwired pin-enforce never echoes true; pin-persist renders truthful shadow status
-        (is (false? (get sf "env2_pin_enforce")))
-        (is (contains? #{"shadow-active" "shadow-disabled"} (get sf "env2_pin_status")))))))
+        ;; Wave 46 (Rule 6): wired pin-enforce echoes true and renders truthful enforcing status
+        (is (true? (get sf "env2_pin_enforce")))
+        (is (= "enforcing" (get sf "env2_pin_status")))))))
 
 (defspec ^{:doc "Phase 4 Invariant: hydrate-startup-state refreshes stale persisted classical-only :crypto-suites to sealed/default-crypto-suites."}
   prop-hydrate-refreshes-stale-persisted-crypto-suites 20

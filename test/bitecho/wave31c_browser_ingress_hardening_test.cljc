@@ -66,17 +66,24 @@
       (is (false? (:envelope-v2-pin-enforce? pol)))
       (is (false? (:envelope-v2-pin-persist? pol)))))
 
-  (testing "Attempting to enable unwired pin-enforce fails closed; pin-persist with emit=true enters shadow-active"
+  (testing "Wave 46: pin-enforce with emit=true enters enforcing, fails closed without emit, and pin-persist enters shadow-active"
     (let [pol-enf (browser/resolve-browser-env2-policy
                    {:config-pointer-env2-override {:envelope-v2-emit? true
                                                    :envelope-v2-pin-enforce? true}
                     :light-state {}})
+          pol-enf-no-emit (browser/resolve-browser-env2-policy
+                           {:config-pointer-env2-override {:envelope-v2-emit? false
+                                                           :envelope-v2-pin-enforce? true}
+                            :light-state {}})
           pol-per (browser/resolve-browser-env2-policy
                    {:light-state {:envelope-v2-emit? true
                                   :envelope-v2-pin-persist? true}})]
-      (is (false? (:envelope-v2-pin-enforce? pol-enf)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:policy-error pol-enf)))
-      (is (= "unwired-disabled" (:env2-pin-status pol-enf)))
+      (is (true? (:envelope-v2-pin-enforce? pol-enf)))
+      (is (nil? (:policy-error pol-enf)))
+      (is (= "enforcing" (:env2-pin-status pol-enf)))
+      (is (false? (:envelope-v2-pin-enforce? pol-enf-no-emit)))
+      (is (= :envelope-v2-pin-requires-emit (:policy-error pol-enf-no-emit)))
+      (is (= "shadow-disabled" (:env2-pin-status pol-enf-no-emit)))
       (is (true? (:envelope-v2-pin-persist? pol-per)))
       (is (nil? (:policy-error pol-per)))
       (is (= "shadow-active" (:env2-pin-status pol-per))))))

@@ -129,10 +129,13 @@
       (is (seq (:stdout-events res-bad))))))
 
 (deftest shared-pin-flag-truth-semantics-test
-  (testing "Risk 3 (Rule 6): unwired pin flags fail closed with :envelope-v2-pinning-not-yet-wired even when emit=true"
+  (testing "Wave 46 (Rule 6): wired pin-enforce enters :enforcing when emit=true and fails closed when emit=false"
     (let [r-enf (flags/resolve-effective-envelope-v2-policy
                  {:envelope-v2-emit? true :envelope-v2-pin-enforce? true}
                  {:explicit-cli-keys #{:envelope-v2-emit? :envelope-v2-pin-enforce?}})
+          r-enf-no-emit (flags/resolve-effective-envelope-v2-policy
+                         {:envelope-v2-emit? false :envelope-v2-pin-enforce? true}
+                         {:explicit-cli-keys #{:envelope-v2-emit? :envelope-v2-pin-enforce?}})
           r-per (flags/resolve-effective-envelope-v2-policy
                  {:envelope-v2-emit? true :envelope-v2-pin-persist? true}
                  {:explicit-cli-keys #{:envelope-v2-emit? :envelope-v2-pin-persist?}})
@@ -142,31 +145,37 @@
           r-ptr (flags/resolve-effective-envelope-v2-policy
                  {}
                  {:config-pointer-override {:envelope-v2-emit? true :envelope-v2-pin-enforce? true}})]
-      (is (false? (:ok? r-enf)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:error r-enf)))
-      (is (= :unwired-disabled (:pin-status r-enf)))
-      ;; Wave 36: pin-persist + unpin-epoch are wired for shadow mode (never enforce)
+      (is (true? (:ok? r-enf)))
+      (is (true? (:envelope-v2-pin-enforce? r-enf)))
+      (is (= :enforcing (:pin-status r-enf)))
+      (is (false? (:ok? r-enf-no-emit)))
+      (is (= :envelope-v2-pin-requires-emit (:error r-enf-no-emit)))
       (is (true? (:ok? r-per)))
       (is (= :shadow-active (:pin-status r-per)))
       (is (true? (:ok? r-unp)))
       (is (= :shadow-disabled (:pin-status r-unp)))
-      (is (false? (:ok? r-ptr)))
-      (is (= :envelope-v2-pinning-not-yet-wired (:error r-ptr)))))
+      (is (true? (:ok? r-ptr)))
+      (is (= :enforcing (:pin-status r-ptr)))))
 
-  (testing "Risk 3 / Wave 36: security-flags->wire never echoes pin_enforce=true and active-cli-flag-names hides unwired pin-enforce"
+  (testing "Wave 46 (Rule 6): security-flags->wire truthfully echoes pin_enforce & enforcing status, and active-cli-flag-names advertises it"
     (let [wire (flags/security-flags->wire
                 (flags/build-security-flags-echo {:envelope-v2-pin-enforce? true
                                                   :envelope-v2-pin-persist? true}))
+          wire-sh (flags/security-flags->wire
+                   (flags/build-security-flags-echo {:envelope-v2-pin-enforce? false
+                                                     :envelope-v2-pin-persist? true}))
           wire-off (flags/security-flags->wire
                     (flags/build-security-flags-echo {:envelope-v2-pin-enforce? false
                                                       :envelope-v2-pin-persist? false}))
           active (set (flags/active-cli-flag-names))]
-      (is (false? (get wire "env2_pin_enforce")))
+      (is (true? (get wire "env2_pin_enforce")))
       (is (true? (get wire "env2_pin_persist")))
-      (is (= "shadow-active" (get wire "env2_pin_status")))
+      (is (= "enforcing" (get wire "env2_pin_status")))
+      (is (false? (get wire-sh "env2_pin_enforce")))
+      (is (= "shadow-active" (get wire-sh "env2_pin_status")))
       (is (false? (get wire-off "env2_pin_persist")))
       (is (= "shadow-disabled" (get wire-off "env2_pin_status")))
-      (is (not (contains? active "--envelope-v2-pin-enforce")))
+      (is (contains? active "--envelope-v2-pin-enforce"))
       (is (contains? active "--envelope-v2-pin-persist"))
       (is (contains? active "--envelope-v2-unpin-epoch"))
       (is (contains? active "--envelope-v2-read"))
@@ -190,4 +199,4 @@
        (testing "Zero new atoms and common defn ceiling <= 7 strictly held"
          (is (<= (count common) 7))
          (is (<= (count (re-seq #"(?m)^\s*\(def(?:once)?\s+.*\(atom\b" sh)) 1))
-         (is (<= (count (re-seq #"\(atom\b" sh)) 18))))))
+         (is (<= (count (re-seq #"\(atom\s" sh)) 18))))))

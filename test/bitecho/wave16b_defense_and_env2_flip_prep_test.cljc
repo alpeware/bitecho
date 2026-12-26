@@ -133,13 +133,8 @@
                                       (some? ptr-emit) ptr-emit
                                       :else false)]
                   (cond
-                    ;; Wave 36 (Rule 6): pin-enforce remains strictly unwired fail-closed
-                    (true? ptr-pin-enf)
-                    (and (false? (:ok? eff))
-                         (= :envelope-v2-pinning-not-yet-wired (:error eff)))
-
-                    ;; Wave 36: pin-persist shadow requires emit=true
-                    (and (true? ptr-pin-per) (not expected-emit))
+                    ;; Wave 46: pin-enforce or pin-persist requires emit=true
+                    (and (or (true? ptr-pin-enf) (true? ptr-pin-per)) (not expected-emit))
                     (and (false? (:ok? eff))
                          (= :envelope-v2-pin-requires-emit (:error eff)))
 
@@ -147,7 +142,7 @@
                     (and (true? (:ok? eff))
                          (= true (:envelope-v2-read? eff))
                          (= expected-emit (:envelope-v2-emit? eff))
-                         (false? (:envelope-v2-pin-enforce? eff))
+                         (= (boolean ptr-pin-enf) (:envelope-v2-pin-enforce? eff))
                          (= (boolean ptr-pin-per) (:envelope-v2-pin-persist? eff)))))))
 
 (deftest envelope-v2-policy-rejects-malformed-config-overrides-test

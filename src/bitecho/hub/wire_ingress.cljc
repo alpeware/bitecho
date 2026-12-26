@@ -943,70 +943,81 @@
                                            (boolean (:envelope-v2-read? state))
                                            true)})
          msg (when (:ok? unwrap-res) (:msg unwrap-res))
-         eff-pin-persist? (let [explicit (set (or (:envelope-v2-explicit-cli-keys state) #{}))
-                                ptr-ov (:config-pointer-env2-override state)]
-                            (if (and (map? ptr-ov)
-                                     (contains? ptr-ov :envelope-v2-pin-persist?)
-                                     (not (contains? explicit :envelope-v2-pin-persist?)))
-                              (boolean (:envelope-v2-pin-persist? ptr-ov))
-                              (boolean (:envelope-v2-pin-persist? state))))
-         eff-unpin-epoch (let [explicit (set (or (:envelope-v2-explicit-cli-keys state) #{}))
-                               ptr-ov (:config-pointer-env2-override state)]
-                           (if (and (map? ptr-ov)
-                                    (contains? ptr-ov :envelope-v2-unpin-epoch)
-                                    (not (contains? explicit :envelope-v2-unpin-epoch)))
-                             (:envelope-v2-unpin-epoch ptr-ov)
-                             (:envelope-v2-unpin-epoch state)))
-         state (if (and (:ok? unwrap-res) (= :v2 (:wire-version unwrap-res)))
-                 (let [pid (:peer-id unwrap-res)
-                       norm-pid (when (and (string? pid) (not (str/blank? pid)))
-                                  (str/lower-case (str/trim pid)))
-                       st1 (cond-> (hub-common/bump-diag state :env2-rx-count)
-                             norm-pid (assoc-in [:env2-state :peer-caps norm-pid] {:min-v 1 :max-v 2}))]
-                   (if (and eff-pin-persist? norm-pid)
-                     (let [[next-env2 _fx] (core-mesh/record-shadow-pin-observation
-                                            (:env2-state st1)
-                                            {:peer-id norm-pid
-                                             :wire-version :v2
-                                             :authenticated? true
-                                             :epoch (or (:epoch st1) (:finalized-epoch st1) 0)
-                                             :alias-registry (:rotation-registry st1)
-                                             :pin-persist? true
-                                             :unpin-epoch eff-unpin-epoch
-                                             :transport-tag (or (:transport transport-opts) :wire)})]
-                       (assoc st1 :env2-state next-env2))
-                     st1))
-                 (if (and (:ok? unwrap-res)
-                          (= :v1 (:wire-version unwrap-res))
-                          (string? (:authenticated-sender unwrap-res))
-                          (not (str/blank? (:authenticated-sender unwrap-res))))
-                   (if eff-pin-persist?
-                     (let [mixed-gossip? (core-mesh/v1-mixed-subnet-gossip-frame? msg)
-                           sub-id (when mixed-gossip? (core-mesh/extract-v1-mixed-gossip-subnet-id msg))
-                           sub-min-v (when (string? sub-id)
-                                       (get-in state [:subnet-policies sub-id :min-wire-version]))
-                           [next-env2 fx] (core-mesh/record-shadow-pin-observation
-                                           (:env2-state state)
-                                           (cond-> {:peer-id (:authenticated-sender unwrap-res)
-                                                    :wire-version :v1
-                                                    :authenticated? true
-                                                    :epoch (or (:epoch state) (:finalized-epoch state) 0)
-                                                    :alias-registry (:rotation-registry state)
-                                                    :pin-persist? true
-                                                    :unpin-epoch eff-unpin-epoch
-                                                    :v1-mixed-subnet-gossip? mixed-gossip?
-                                                    :transport-tag (or (:transport transport-opts) :wire)}
-                                             (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))
-                           downgrade? (some #(= :env2-would-reject-downgrade (:code %)) fx)
-                           mixed-allowed? (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx)]
-                       (-> (assoc state :env2-state next-env2)
-                           (hub-common/bump-diag (cond
-                                                   downgrade? :env2-would-reject-downgrade-count
-                                                   mixed-allowed? :env2-mixed-subnet-v1-gossip-allowed
-                                                   :else :env2-unpinned-v1-rx-count))))
-                     (hub-common/bump-diag state :env2-unpinned-v1-rx-count))
-                   state))]
-     (if-not (map? msg)
+         explicit-e2 (set (or (:envelope-v2-explicit-cli-keys state) #{}))
+         ptr-ov (:config-pointer-env2-override state)
+         wire-flag (fn [k]
+                     (if (and (map? ptr-ov) (contains? ptr-ov k) (not (contains? explicit-e2 k)))
+                       (get ptr-ov k)
+                       (get state k)))
+         eff-emit? (boolean (wire-flag :envelope-v2-emit?))
+         eff-pin-persist? (boolean (wire-flag :envelope-v2-pin-persist?))
+         eff-pin-enforce? (and eff-emit? (boolean (wire-flag :envelope-v2-pin-enforce?)))
+         eff-pin-track? (or eff-pin-persist? eff-pin-enforce?)
+         eff-unpin-epoch (wire-flag :envelope-v2-unpin-epoch)
+         [state downgrade-rejected?]
+         (if (and (:ok? unwrap-res) (= :v2 (:wire-version unwrap-res)))
+           (let [pid (:peer-id unwrap-res)
+                 norm-pid (when (and (string? pid) (not (str/blank? pid)))
+                            (str/lower-case (str/trim pid)))
+                 st1 (cond-> (hub-common/bump-diag state :env2-rx-count)
+                       norm-pid (assoc-in [:env2-state :peer-caps norm-pid] {:min-v 1 :max-v 2}))]
+             [(if (and eff-pin-track? norm-pid)
+                (let [[next-env2 _fx] (core-mesh/record-shadow-pin-observation
+                                       (:env2-state st1)
+                                       {:peer-id norm-pid
+                                        :wire-version :v2
+                                        :authenticated? true
+                                        :epoch (or (:epoch st1) (:finalized-epoch st1) 0)
+                                        :alias-registry (:rotation-registry st1)
+                                        :pin-persist? true
+                                        :unpin-epoch eff-unpin-epoch
+                                        :transport-tag (or (:transport transport-opts) :wire)})]
+                  (assoc st1 :env2-state next-env2))
+                st1)
+              false])
+           (if (and (:ok? unwrap-res)
+                    (= :v1 (:wire-version unwrap-res))
+                    (string? (:authenticated-sender unwrap-res))
+                    (not (str/blank? (:authenticated-sender unwrap-res))))
+             (if eff-pin-track?
+               (let [mixed-gossip? (core-mesh/v1-mixed-subnet-gossip-frame? msg)
+                     sub-id (when mixed-gossip? (core-mesh/extract-v1-mixed-gossip-subnet-id msg))
+                     sub-min-v (when (string? sub-id)
+                                 (get-in state [:subnet-policies sub-id :min-wire-version]))
+                     [next-env2 fx] (core-mesh/record-shadow-pin-observation
+                                     (:env2-state state)
+                                     (cond-> {:peer-id (:authenticated-sender unwrap-res)
+                                              :wire-version :v1
+                                              :authenticated? true
+                                              :epoch (or (:epoch state) (:finalized-epoch state) 0)
+                                              :alias-registry (:rotation-registry state)
+                                              :pin-persist? true
+                                              :unpin-epoch eff-unpin-epoch
+                                              :v1-mixed-subnet-gossip? mixed-gossip?
+                                              :transport-tag (or (:transport transport-opts) :wire)}
+                                       (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))
+                     downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
+                     mixed-allowed? (boolean (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx))
+                     rej? (and eff-pin-enforce? downgrade?)]
+                 [(cond-> (-> (assoc state :env2-state next-env2)
+                              (hub-common/bump-diag (cond
+                                                      downgrade? :env2-would-reject-downgrade-count
+                                                      mixed-allowed? :env2-mixed-subnet-v1-gossip-allowed
+                                                      :else :env2-unpinned-v1-rx-count)))
+                    rej? (hub-common/bump-diag :env2-rejected-count)
+                    rej? (hub-common/bump-diag :env2-downgrade-rejected))
+                  rej?])
+               [(hub-common/bump-diag state :env2-unpinned-v1-rx-count) false])
+             [state false]))]
+     (cond
+       downgrade-rejected?
+       {:state state
+        :net-envelopes []
+        :stdout-events [{"event" "wire-ingress-dropped"
+                         "reason" "env2-downgrade-rejected"
+                         "wire_version" "v1"}]}
+
+       (not (map? msg))
        (let [err (or (:error unwrap-res) :wire-ingress-decode-dropped)
              wv (or (:wire-version unwrap-res) :v1)
              new-state (cond-> state
@@ -1021,6 +1032,8 @@
          {:state new-state
           :net-envelopes []
           :stdout-events [diag-event]})
+
+       :else
        (let [v-chk (check-ver-fn msg)]
          (if-not (:ok? v-chk)
            (let [unsupported-ver (:version v-chk)

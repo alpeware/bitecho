@@ -80,6 +80,8 @@
 (def ^:private mime-encoder
   (Base64/getMimeEncoder 64 (.getBytes "\n" StandardCharsets/US_ASCII)))
 
+(defn- try-nil [f] (try (f) (catch Exception _ nil)))
+
 (defn generate-self-signed-cert
   "Generates a self-signed ECDSA (P-256) X.509 certificate and private key for `domain`."
   ([domain] (generate-self-signed-cert domain 30))
@@ -91,9 +93,7 @@
            exts (sun.security.x509.CertificateExtensions.)
            gn (sun.security.x509.GeneralNames.)
            _ (when (and domain (not (str/starts-with? domain "*")))
-               (try
-                 (.add gn (sun.security.x509.GeneralName. (sun.security.x509.DNSName. domain)))
-                 (catch Exception _ nil)))
+               (try-nil #(.add gn (sun.security.x509.GeneralName. (sun.security.x509.DNSName. domain)))))
            _ (.add gn (sun.security.x509.GeneralName. (sun.security.x509.DNSName. "localhost")))
            _ (.add gn (sun.security.x509.GeneralName. (sun.security.x509.IPAddressName. "127.0.0.1")))
            san-ext (sun.security.x509.SubjectAlternativeNameExtension. gn)
@@ -166,25 +166,21 @@
                       (str/replace #"-----END [A-Z0-9 ]+-----" "")
                       (str/replace #"\s+" ""))
           spec (PKCS8EncodedKeySpec. (.decode (Base64/getDecoder) ^String cleaned))]
-      (or (try (.generatePrivate (KeyFactory/getInstance "EC") spec) (catch Exception _ nil))
-          (try (.generatePrivate (KeyFactory/getInstance "Ed25519") spec) (catch Exception _ nil))
+      (or (try-nil #(.generatePrivate (KeyFactory/getInstance "EC") spec))
+          (try-nil #(.generatePrivate (KeyFactory/getInstance "Ed25519") spec))
           (.generatePrivate (KeyFactory/getInstance "RSA") spec)))))
 
 (defn- cert-covers-domain?
   [^X509Certificate cert ^String expected-domain]
   (let [expected (str/lower-case (str/trim expected-domain))
-        sans (try
-               (when-let [alt-names (.getSubjectAlternativeNames cert)]
-                 (keep (fn [entry]
-                         (when (= (first entry) 2)
-                           (str/lower-case (str (second entry)))))
-                       alt-names))
-               (catch Exception _ nil))
-        cn (try
-             (let [dn (.getName (.getSubjectX500Principal cert))]
-               (when-let [[_ cn-val] (re-find #"(?i)CN=([^,]+)" dn)]
-                 (str/lower-case (str/trim cn-val))))
-             (catch Exception _ nil))
+        sans (try-nil #(when-let [alt-names (.getSubjectAlternativeNames cert)]
+                         (keep (fn [entry]
+                                 (when (= (first entry) 2)
+                                   (str/lower-case (str (second entry)))))
+                               alt-names)))
+        cn (try-nil #(let [dn (.getName (.getSubjectX500Principal cert))]
+                       (when-let [[_ cn-val] (re-find #"(?i)CN=([^,]+)" dn)]
+                         (str/lower-case (str/trim cn-val)))))
         names (set (concat sans (when cn [cn])))]
     (boolean
      (or (contains? names expected)
@@ -1242,8 +1238,8 @@
                                           (some (fn [cand]
                                                   (let [r (infra/resolve-path-blob! subnet-runtime cand)]
                                                     (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
-                                                      (or (try (let [d (fressian/decode-wire bs)] (when (map? d) d)) (catch Exception _ nil))
-                                                          (try (hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8)) (catch Exception _ nil))))))
+                                                      (or (try-nil #(let [d (fressian/decode-wire bs)] (when (map? d) d)))
+                                                          (try-nil #(hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8)))))))
                                                 candidates))]
                                (if desc
                                  {:ok? true :data {:descriptor desc}}
@@ -1265,6 +1261,10 @@
         (.connectTimeout (java.time.Duration/ofSeconds 5))
         (.build))))
 
+(defn- inc-relay-diag!
+  [relay-atom k]
+  (when relay-atom (swap! relay-atom update-in [:diagnostics k] inc0)))
+
 (defn forward-upstream-validator-http!
   "BUG-OFFER-CONSENSUS-BURN (L1): Forwards signed `:wire-bytes` to each upstream
    validator `/relay/v1/send` URL using a shared `HttpClient`, incrementing
@@ -1281,11 +1281,9 @@
                        (.build))
               resp (.send client hreq (java.net.http.HttpResponse$BodyHandlers/discarding))]
           (when (>= (.statusCode resp) 400)
-            (when relay-atom
-              (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] inc0))))
+            (inc-relay-diag! relay-atom :peer-relay-validator-forward-failed)))
         (catch Exception _
-          (when relay-atom
-            (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] inc0)))))))
+          (inc-relay-diag! relay-atom :peer-relay-validator-forward-failed))))))
 
 (defn- send-http-json!
   ([exchange status body]
@@ -1296,11 +1294,30 @@
                    :response/headers (merge {"Content-Type" "application/json; charset=utf-8"} extra-headers)
                    :response/body (json/write-str body)})))
 
+(defn- send-http-err!
+  [exchange status err & kvs]
+  (send-http-json! exchange status (apply hash-map "ok" false "error" err kvs)))
+
+(defn- send-http-ok!
+  [exchange method content-type body]
+  (send-response exchange {:response/status 200
+                           :response/headers {"Content-Type" content-type}
+                           :response/body (when-not (= method :HEAD) body)}))
+
+(defn- send-http-429!
+  [exchange retry-s body]
+  (send-response exchange {:response/status 429
+                           :response/headers {"Retry-After" (str retry-s) "Content-Type" "text/plain; charset=utf-8"}
+                           :response/body body}))
+
+(defn- send-http-405!
+  [exchange allow]
+  (send-http-json! exchange 405 {"Allow" allow} {"ok" false "error" "method-not-allowed"}))
+
 (defn- parse-http-json-bytes
   [body-bytes]
   (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-    (try (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))
-         (catch Exception _ nil))))
+    (try-nil #(json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))))
 
 (defn- make-http-header-lookup
   [req]
@@ -1311,8 +1328,8 @@
 (defn- persist-jvm-faucet-nullifier!
   [target-rt r now-ms]
   (when (and target-rt (:subnet-atom target-rt) (:nullifier-blob r))
-    (try
-      (swap! (:subnet-atom target-rt)
+    (try-nil
+     #(swap! (:subnet-atom target-rt)
              (fn [inst]
                (let [nb (:nullifier-blob r)
                      nptr (:nullifier-pointer r)
@@ -1321,8 +1338,7 @@
                              (data/pin-blob (:blob/cid nb)))]
                  (cond-> (-> inst (assoc-in [:data :blobs] bs') (assoc :blob-store bs'))
                    nptr (-> (assoc-in [:data :pointers [(:pointer/subnet nptr) (:pointer/path nptr)]] nptr)
-                            (assoc-in [:pointers [(:pointer/path nptr)]] nptr))))))
-      (catch Exception _ nil))))
+                            (assoc-in [:pointers [(:pointer/path nptr)]] nptr)))))))))
 
 (defn- with-jvm-bounded-body!
   [^HttpExchange exchange max-bytes read? f]
@@ -1330,16 +1346,27 @@
                                  (with-open [is (.getRequestBody exchange)] (read-body-bounded is max-bytes))
                                  [nil false])]
     (if exceeded?
-      (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+      (send-http-err! exchange 413 "payload-too-large")
       (f body-bytes))))
 
 (defn- with-relay-rep-auth!
   [^HttpExchange exchange req relay-atom config endpoint body-bytes f]
   (let [rep-auth (verify-jvm-relay-replication-auth req config endpoint (or body-bytes (byte-array 0)))]
     (if-not (:ok? rep-auth)
-      (do (swap! relay-atom update-in [:diagnostics :unauthorized-replication] inc0)
-          (send-http-json! exchange 403 {"ok" false "error" "unauthorized-replication"}))
+      (do (inc-relay-diag! relay-atom :unauthorized-replication)
+          (send-http-err! exchange 403 "unauthorized-replication"))
       (f rep-auth))))
+
+(defn- record-http-env2-metric!
+  "Atomically applies a server Envelope v2 metric event to `relay-atom`, returning detailed outcome."
+  [relay-atom ev pol]
+  (let [box (volatile! nil)]
+    (swap! relay-atom
+           (fn [st]
+             (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics st) ev pol)]
+               (vreset! box det)
+               (assoc st :env2-metrics (:metrics det)))))
+    @box))
 
 (defn- handle-relay-send
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
@@ -1359,69 +1386,71 @@
                  env (if (map? parsed-json)
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
-                 _ (when-not replicated?
-                     (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
-                           pol (server-shared/resolve-server-shadow-pin-policy
-                                (assoc config :relay-state @relay-atom) live-st)
-                           rec! #(swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric % pol)
-                           auth-src (relay/extract-authenticated-relay-send-source
-                                     env (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")
-                                     {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
-                       (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
-                         (rec! v1-ev))))
-                 async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                 rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
-                             (assoc :trusted-socket-addr (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")))
-                 rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
-                          env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts config async-rpc?))]
-             (if (:handled? rpc-out)
-               (if (:enqueue-poll? rpc-out)
-                 (let [rpc-res (:rpc-res rpc-out)
-                       now-ms (System/currentTimeMillis)
-                       norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
-                   (swap! relay-atom
-                          (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                   (when-let [waiters (get @relay-waiters-atom norm-sender)] (doseq [p waiters] (deliver p true)))
-                   (send-http-json! exchange 200 {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)}))
-                 (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
-                   (send-http-json! exchange status body)))
-               (let [now-ms (System/currentTimeMillis)
-                     rot-reg (resolve-http-rot-reg subnet-runtime relay-atom nil config)
-                     r (swap-state-result! relay-atom
-                                           #(relay/reduce-relay
-                                             % (cond-> {:type :relay-submit :envelope env :now-ms now-ms}
-                                                 (map? rot-reg) (assoc :rotation-registry rot-reg))))]
-                 (if (:ok? r)
-                   (do
-                     (when subnet-runtime
-                       (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) env now-ms))
-                     (when-not replicated?
+                 v1-downgrade-rejected?
+                 (when-not replicated?
+                   (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
+                         pol (server-shared/resolve-server-shadow-pin-policy (assoc config :relay-state @relay-atom) live-st)
+                         rec! #(record-http-env2-metric! relay-atom % pol)
+                         auth-src (relay/extract-authenticated-relay-send-source
+                                   env (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")
+                                   {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
+                     (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
+                       (boolean (:downgrade-rejected? (rec! v1-ev))))))]
+             (if v1-downgrade-rejected?
+               (send-http-err! exchange 403 "env2-downgrade-rejected")
+               (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
+                     rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
+                                 (assoc :trusted-socket-addr (or (:request/socket-remote-ip req) (:request/remote-ip req) "127.0.0.1")))
+                     rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
+                              env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts config async-rpc?))]
+                 (if (:handled? rpc-out)
+                   (if (:enqueue-poll? rpc-out)
+                     (let [rpc-res (:rpc-res rpc-out)
+                           now-ms (System/currentTimeMillis)
+                           norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
+                       (swap! relay-atom
+                              (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                       (when-let [waiters (get @relay-waiters-atom norm-sender)] (doseq [p waiters] (deliver p true)))
+                       (send-http-json! exchange 200 {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)}))
+                     (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
+                       (send-http-json! exchange status body)))
+                   (let [now-ms (System/currentTimeMillis)
+                         rot-reg (resolve-http-rot-reg subnet-runtime relay-atom nil config)
+                         r (swap-state-result! relay-atom
+                                               #(relay/reduce-relay
+                                                 % (cond-> {:type :relay-submit :envelope env :now-ms now-ms}
+                                                     (map? rot-reg) (assoc :rotation-registry rot-reg))))]
+                     (if (:ok? r)
+                       (do
+                         (when subnet-runtime
+                           (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) env now-ms))
+                         (when-not replicated?
                      ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
                      ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
                      ;; reduce-relay envelope-id deduplication already prevents loops.
-                       (let [forwarder (:on-relay-forward config)]
-                         (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
-                           (if forwarder
-                             (try (forwarder eff) (catch Exception _ nil))
-                             (let [plan (relay/plan-upstream-validator-forwards config eff {:local-validator? false :upstream-forwarded? false})]
-                               (case (:mode plan)
-                                 :upstream-http (when-let [^bytes wb (:wire-bytes plan)]
-                                                  (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
-                                 (when-let [diag (:diagnose plan)]
-                                   (swap! relay-atom update-in [:diagnostics (:reason diag)] inc0))))))))
-                     (when-let [agent-forwarder (:on-agent-forward config)]
-                       (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
-                         (try (agent-forwarder eff) (catch Exception _ nil))))
-                     (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
-                       (replicate-relay-request! config "/relay/v1/send" body-bytes))
-                     (let [recip (or (get-in r [:response "recipient"])
-                                     (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
-                           broadcast? (boolean (get-in r [:response "broadcast"]))]
-                       (when (or recip broadcast?)
-                         (doseq [p (concat (when recip (get @relay-waiters-atom recip #{})) (get @relay-waiters-atom :broadcast #{}))]
-                           (deliver p :notified))))
-                     (send-http-json! exchange 200 (:response r)))
-                   (send-http-json! exchange (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))
+                           (let [forwarder (:on-relay-forward config)]
+                             (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
+                               (if forwarder
+                                 (try-nil #(forwarder eff))
+                                 (let [plan (relay/plan-upstream-validator-forwards config eff {:local-validator? false :upstream-forwarded? false})]
+                                   (case (:mode plan)
+                                     :upstream-http (when-let [^bytes wb (:wire-bytes plan)]
+                                                      (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
+                                     (when-let [diag (:diagnose plan)]
+                                       (inc-relay-diag! relay-atom (:reason diag)))))))))
+                         (when-let [agent-forwarder (:on-agent-forward config)]
+                           (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
+                             (try-nil #(agent-forwarder eff))))
+                         (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
+                           (replicate-relay-request! config "/relay/v1/send" body-bytes))
+                         (let [recip (or (get-in r [:response "recipient"])
+                                         (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
+                               broadcast? (boolean (get-in r [:response "broadcast"]))]
+                           (when (or recip broadcast?)
+                             (doseq [p (concat (when recip (get @relay-waiters-atom recip #{})) (get @relay-waiters-atom :broadcast #{}))]
+                               (deliver p :notified))))
+                         (send-http-json! exchange 200 (:response r)))
+                       (send-http-json! exchange (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))))
 
 (defn- handle-relay-poll
   [^HttpExchange exchange req relay-atom relay-waiters-atom config]
@@ -1438,12 +1467,12 @@
                   :query-params (parse-query-params (get-in req [:request/uri :query]))
                   :header-fn (make-http-header-lookup req)})]
             (cond
-              missing-query-pop? (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
-              invalid-wait? (send-http-json! exchange 400 {"ok" false "error" "invalid-wait-ms"})
+              missing-query-pop? (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
+              invalid-wait? (send-http-err! exchange 400 "invalid-wait-ms")
               :else
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
-                    server-ep (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil))) (:current-epoch config))
+                    server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
                     poll-event (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
                                         :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
                                         :nonce nonce :signature signature :now-ms now-ms}
@@ -1468,9 +1497,9 @@
                                                  :max-per-pubkey (long (or (:max-relay-waiters-per-pubkey config) 4))})]
                         (cond
                           (and (not admitted?) (= :http-waiter-global-cap-exceeded (:reason (first effs))))
-                          (send-http-json! exchange 429 {"ok" false "error" "too-many-waiters" "status" "rejected"})
+                          (send-http-err! exchange 429 "too-many-waiters" "status" "rejected")
                           (not admitted?)
-                          (send-http-json! exchange 429 {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"})
+                          (send-http-err! exchange 429 "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters")
                           :else
                           (do
                             (swap! relay-waiters-atom #(-> % (update norm-pk (fnil conj #{}) p) (update :broadcast (fnil conj #{}) p)))
@@ -1497,7 +1526,7 @@
                   :query-params (parse-query-params (get-in req [:request/uri :query]))
                   :header-fn (make-http-header-lookup req)})]
             (if missing-query-pop?
-              (send-http-json! exchange 403 {"ok" false "error" "missing-pop-headers" "status" "rejected"})
+              (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
               (let [server-ep (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil))) (:current-epoch config))
                     ack-event (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
                                        :timestamp-ms timestamp-ms :nonce nonce :signature signature :now-ms (System/currentTimeMillis)}
@@ -1538,7 +1567,7 @@
           (send-http-json! exchange (int (or (:status auth-ev) 403))
                            {"ok" false "error" (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})
           (if-not (or (nil? pubkey) (valid-pubkey-or-principal? pubkey))
-            (send-http-json! exchange 400 {"ok" false "error" "invalid-pubkey"})
+            (send-http-err! exchange 400 "invalid-pubkey")
             (let [chain-cache (or (:relay-chain-state-cache config)
                                   (when subnet-runtime (:chain-state-cache @(:subnet-atom subnet-runtime))))
                   now-ms (System/currentTimeMillis)
@@ -1623,7 +1652,7 @@
      (if (and limiter-atom
               (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                 (and rl-res (not (:allowed? rl-res)))))
-       (send-http-json! exchange 429 {"ok" false "error" "rate-limited"})
+       (send-http-err! exchange 429 "rate-limited")
        (cond
          (and (= method :POST) (= clean-path "/relay/v1/send"))
          (handle-relay-send exchange req relay-atom relay-waiters-atom config subnet-runtime)
@@ -1642,7 +1671,7 @@
           subnet-runtime)
 
          :else
-         (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path}))))))
+         (send-http-err! exchange 404 "not-found" "path" path))))))
 
 (defn handle-faucet-endpoint
   "Dispatches HTTP /faucet/v1/* endpoints:
@@ -1659,7 +1688,7 @@
     (if (and limiter-atom
              (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                (and rl-res (not (:allowed? rl-res)))))
-      (send-http-json! exchange 429 {"ok" false "error" "rate-limited"})
+      (send-http-err! exchange 429 "rate-limited")
       (cond
         (= clean-path "/faucet/v1/challenge")
         (let [query-params (parse-query-params (get-in req [:request/uri :query]))
@@ -1673,7 +1702,7 @@
 
         (= clean-path "/faucet/v1/claim")
         (if-not (= method :POST)
-          (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
+          (send-http-405! exchange "POST")
           (with-jvm-bounded-body!
             exchange 65536 true
             (fn [body-bytes]
@@ -1689,7 +1718,7 @@
 
         (= clean-path "/faucet/v1/spend-dac")
         (if-not (= method :POST)
-          (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
+          (send-http-405! exchange "POST")
           (with-jvm-bounded-body!
             exchange 65536 true
             (fn [body-bytes]
@@ -1705,7 +1734,7 @@
                 (send-http-json! exchange status body)))))
 
         :else
-        (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path})))))
+        (send-http-err! exchange 404 "not-found" "path" path)))))
 
 (defn handle-directory-endpoint
   "Dispatches HTTP /directory/v1/* endpoints:
@@ -1721,7 +1750,7 @@
     (cond
       (= method :POST)
       (if-not (and target-rt dir-path (hub-identity/valid-directory-path? dir-path))
-        (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-path" "path" dir-path})
+        (send-http-err! exchange 400 "invalid-directory-path" "path" dir-path)
         (with-jvm-bounded-body!
           exchange 65536 true
           (fn [body-bytes]
@@ -1730,7 +1759,7 @@
                                                 :body-bytes body-bytes
                                                 :parse-json-fn #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))})]
               (if-not (and (map? pop-map) (hub-identity/verify-directory-pop pop-map))
-                (send-http-json! exchange 400 {"ok" false "error" "invalid-directory-pop"})
+                (send-http-err! exchange 400 "invalid-directory-pop")
                 (let [built (server-shared/build-directory-signed-blob-and-pointer
                              {:rt target-rt :inst @(:subnet-atom target-rt) :net-uri net-uri
                               :ptr-path (str "dir/" net-uri "/" dir-path) :pop-map pop-map
@@ -1761,11 +1790,10 @@
             (send-response exchange {:response/status 200
                                      :response/headers {"Content-Type" ct "Cache-Control" "public, max-age=60"}
                                      :response/body (if (= method :HEAD) nil bs)}))
-          (send-http-json! exchange 404 {"ok" false "error" "nickname-not-found" "nickname" dir-path
-                                         "path" dir-path "network_uri" net-uri})))
+          (send-http-err! exchange 404 "nickname-not-found" "nickname" dir-path "path" dir-path "network_uri" net-uri)))
 
       :else
-      (send-http-json! exchange 405 {"Allow" "GET, HEAD, POST"} {"ok" false "error" "method-not-allowed"}))))
+      (send-http-405! exchange "GET, HEAD, POST"))))
 
 (defn- send-http-artifact-gate-rejected!
   [exchange target-rt kind gate]
@@ -1785,14 +1813,14 @@
         clean-path (str/replace path #"/+$" "")
         now-ms (System/currentTimeMillis)]
     (if-not target-rt
-      (send-http-json! exchange 503 {"ok" false "error" "subnet-runtime-unavailable"})
+      (send-http-err! exchange 503 "subnet-runtime-unavailable")
       (let [def-st (when-let [da (:defense-atom target-rt)] @da)
             meter-policy (transport-rpc/resolve-storage-metering-policy config)
             replicated? (= "true" (str/lower-case (str (or (first (get (:request/headers req) :header/x-bitecho-artifact-replicated)) ""))))]
         (cond
           (= clean-path "/artifact/v1/blob")
           (if-not (= method :POST)
-            (send-http-json! exchange 405 {"Allow" "POST"} {"ok" false "error" "method-not-allowed"})
+            (send-http-405! exchange "POST")
             (let [peer-auth-hdr (first (get (:request/headers req) :header/x-bitecho-artifact-auth))
                   {:keys [gate defer-peer-pressure?]}
                   (server-shared/evaluate-artifact-blob-pre-enforcement
@@ -1813,7 +1841,7 @@
                           [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                                         (read-body-bounded is max-blob))]
                       (if body-exceeded?
-                        (send-http-json! exchange 413 {"ok" false "error" "payload-too-large" "max_chunk_bytes" max-blob})
+                        (send-http-err! exchange 413 "payload-too-large" "max_chunk_bytes" max-blob)
                         (let [hdr (make-http-header-lookup req)
                               blob-res (server-shared/parse-artifact-blob-payload
                                         {:body-bytes body-bytes
@@ -1875,7 +1903,7 @@
 
           (str/starts-with? clean-path "/artifact/v1/blob/")
           (if-not (or (= method :GET) (= method :HEAD))
-            (send-http-json! exchange 405 {"Allow" "GET, HEAD"} {"ok" false "error" "method-not-allowed"})
+            (send-http-405! exchange "GET, HEAD")
             (let [req-cid (subs clean-path (count "/artifact/v1/blob/"))
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
                   qparams (parse-query-params (get-in req [:request/uri :query]))
@@ -1951,7 +1979,7 @@
                                      tier1? bs
                                      :else {:file disk-file :offset 0 :length total-size})]
                           (send-response exchange {:response/status (:status plan) :response/headers (:headers plan) :response/body body}))
-                        (send-http-json! exchange 404 {"ok" false "error" "blob-not-found" "cid" req-cid}))))))))
+                        (send-http-err! exchange 404 "blob-not-found" "cid" req-cid))))))))
 
           (= clean-path "/artifact/v1/pointer")
           (cond
@@ -1970,20 +1998,19 @@
                                          :response/body (when-not (= method :HEAD) (:body-edn pr))})))
 
             (not= method :POST)
-            (send-http-json! exchange 405 {"Allow" "GET, HEAD, POST"} {"ok" false "error" "method-not-allowed"})
+            (send-http-405! exchange "GET, HEAD, POST")
 
             :else
-            (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                                (read-body-bounded is 65536))]
-              (if body-exceeded?
-                (send-http-json! exchange 413 {"ok" false "error" "payload-too-large"})
+            (with-jvm-bounded-body!
+              exchange 65536 true
+              (fn [body-bytes]
                 (let [ptr (server-shared/parse-artifact-pointer-payload
                            {:body-bytes body-bytes
                             :body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
                                         (String. ^bytes body-bytes StandardCharsets/UTF_8))
                             :parse-json-fn #(json/read-str %)})]
                   (if-not ptr
-                    (send-http-json! exchange 400 {"ok" false "error" "invalid-pointer"})
+                    (send-http-err! exchange 400 "invalid-pointer")
                     (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
                               (hydrate-jvm-pointer-target! target-rt ptr now-ms false))
                           sub-res (infra/submit-event! target-rt
@@ -1999,20 +2026,18 @@
 
           (= clean-path "/artifact/v1/list")
           (if-not (or (= method :GET) (= method :HEAD))
-            (send-http-json! exchange 405 {"Allow" "GET, HEAD"} {"ok" false "error" "method-not-allowed"})
+            (send-http-405! exchange "GET, HEAD")
             (let [query-params (parse-query-params (get-in req [:request/uri :query]))
                   prefix (or (get query-params "prefix") (get query-params "path_prefix") "")]
-              (if (= method :HEAD)
-                (send-response exchange {:response/status 200
-                                         :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                         :response/body nil})
-                (send-http-json! exchange 200
-                                 (server-shared/build-artifact-list-payload
-                                  @(:subnet-atom target-rt)
-                                  {:prefix prefix :include-legacy-tombstones? true})))))
+              (send-http-ok! exchange method "application/json; charset=utf-8"
+                             (when-not (= method :HEAD)
+                               (json/write-str
+                                (server-shared/build-artifact-list-payload
+                                 @(:subnet-atom target-rt)
+                                 {:prefix prefix :include-legacy-tombstones? true}))))))
 
           :else
-          (send-http-json! exchange 404 {"ok" false "error" "not-found" "path" path}))))))
+          (send-http-err! exchange 404 "not-found" "path" path))))))
 
 (defn- dispatch-common-api-route!
   "Dispatches API routes shared across HTTP (:80) and HTTPS (:443) listeners. Returns truthy if handled."
@@ -2031,10 +2056,7 @@
     (do (handle-directory-endpoint exchange req config target-rt) true)
 
     (and (or (= method :GET) (= method :HEAD)) (= path "/healthz"))
-    (do (send-response exchange {:response/status 200
-                                 :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                                 :response/body (when-not (= method :HEAD) "ok\n")})
-        true)
+    (do (send-http-ok! exchange method "text/plain; charset=utf-8" "ok\n") true)
 
     :else false))
 
@@ -2051,24 +2073,24 @@
             (and (or (= method :GET) (= method :HEAD))
                  (str/starts-with? path "/.well-known/acme-challenge/"))
             (if-let [key-auth (lookup-acme-http01-key-auth subnet-runtime (subs path (count "/.well-known/acme-challenge/")) now-ms)]
-              (send-response exchange {:response/status 200
-                                       :response/headers {"Content-Type" "application/octet-stream"}
-                                       :response/body (when-not (= method :HEAD) key-auth)})
+              (send-http-ok! exchange method "application/octet-stream" key-auth)
               (send-response exchange (plain-text-response 404)))
 
             (and (or (= method :GET) (= method :HEAD))
                  (= path "/statusz")
                  (#{"127.0.0.1" "::1" "0:0:0:0:0:0:0:1"} (:request/remote-ip req)))
             (let [st (when subnet-runtime (infra/runtime-status subnet-runtime))
-                  month-key (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))
-                  egress (get-in @limiter-atom [:egress-by-month month-key] 0)
+                  role-s (name (or (:role st) :standalone))
+                  leader-s (str (or (:leader-id st) :none))
+                  term-n (long (or (:term st) 0))
+                  healthy-n (count (or (:healthy-nodes st) #{}))
+                  egress (long (get-in @limiter-atom [:egress-by-month (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))] 0))
                   rt-jvm (Runtime/getRuntime)
-                  heap-used (- (.totalMemory rt-jvm) (.freeMemory rt-jvm))
-                  direct-pool (try (first (filter #(= "direct" (.getName ^BufferPoolMXBean %))
-                                                  (ManagementFactory/getPlatformMXBeans BufferPoolMXBean)))
-                                   (catch Exception _ nil))
-                  direct-bytes (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0)
-                  direct-count (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0)
+                  heap-used (long (- (.totalMemory rt-jvm) (.freeMemory rt-jvm)))
+                  direct-pool (try-nil #(first (filter (fn [p] (= "direct" (.getName ^BufferPoolMXBean p)))
+                                                       (ManagementFactory/getPlatformMXBeans BufferPoolMXBean))))
+                  direct-bytes (long (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0))
+                  direct-count (long (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0))
                   meter-atom (or (:storage-metering-atom config) (:storage-metering-atom subnet-runtime) default-storage-metering-atom)
                   voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
                   m-sum (transport-rpc/storage-metering-status-summary
@@ -2080,30 +2102,21 @@
                   env2-sz (server-shared/server-env2-metrics->statusz-map env2-m)]
               (if wants-json?
                 (let [payload (status-core/merge-full-node-statusz-contract
-                               {"role" (name (or (:role st) :standalone)) "leader" (str (or (:leader-id st) :none))
-                                "term" (long (or (:term st) 0)) "epoch" (or (:epoch st) 0)
-                                "healthy" (count (or (:healthy-nodes st) #{})) "egress_bytes" (long egress)
-                                "jvm_heap_used" (long heap-used) "jvm_direct_buf_bytes" (long direct-bytes)
-                                "jvm_direct_buf_count" (long direct-count)
-                                "envelope_v2" env2-sz
-                                "diagnostics" env2-sz}
+                               {"role" role-s "leader" leader-s "term" term-n "epoch" (or (:epoch st) 0)
+                                "healthy" healthy-n "egress_bytes" egress "jvm_heap_used" heap-used
+                                "jvm_direct_buf_bytes" direct-bytes "jvm_direct_buf_count" direct-count
+                                "envelope_v2" env2-sz "diagnostics" env2-sz}
                                {:storage-rpc-metering m-sum})]
-                  (send-response exchange {:response/status 200
-                                           :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                           :response/body (when-not (= method :HEAD) (json/write-str payload))}))
+                  (send-http-ok! exchange method "application/json; charset=utf-8" (json/write-str payload)))
                 (let [body (str (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d"
-                                        (name (or (:role st) :standalone)) (str (or (:leader-id st) :none))
-                                        (str (or (:term st) 0)) (str (or (:epoch st) :none))
-                                        (count (or (:healthy-nodes st) #{})) (long egress)
-                                        (long heap-used) (long direct-bytes) (long direct-count)
+                                        role-s leader-s (str term-n) (str (or (:epoch st) :none))
+                                        healthy-n egress heap-used direct-bytes direct-count
                                         (:mode m-sum) (long (:total_requests m-sum)) (long (:would_charge_count m-sum))
                                         (long (:charged_count m-sum)) (long (:rejected_unpaid_count m-sum))
                                         (long (:dedupe_hits m-sum)) (long (:dedupe_entries m-sum)) (long (:total_ech_metered m-sum)))
                                 (server-shared/format-validator-env2-statusz-suffix env2-m)
                                 "\n")]
-                  (send-response exchange {:response/status 200
-                                           :response/headers {"Content-Type" "text/plain; charset=utf-8"}
-                                           :response/body (when-not (= method :HEAD) body)}))))
+                  (send-http-ok! exchange method "text/plain; charset=utf-8" body))))
 
             :else
             (let [host (get-in req [:request/uri :host] "localhost")
@@ -2130,9 +2143,7 @@
               (if-not (:allowed? rl-res)
                 (let [retry-s (max 1 (long (Math/ceil (/ (long (:retry-after-ms rl-res 1000)) 1000.0))))]
                   (infra/apply-shell-event! shell-atom {:type :drop :reason :https-rate-limited :detail subnet-key})
-                  (send-response exchange {:response/status 429
-                                           :response/headers {"Retry-After" (str retry-s) "Content-Type" "text/plain; charset=utf-8"}
-                                           :response/body "Too Many Requests\n"}))
+                  (send-http-429! exchange retry-s "Too Many Requests\n"))
                 (let [resp (-> (serve-subnet-request config shell-atom target-rt req now-ms)
                                (update :response/headers assoc
                                        "Strict-Transport-Security" "max-age=31536000; includeSubDomains"))
@@ -2148,9 +2159,7 @@
                       (if-not (:allowed? eg-res)
                         (do
                           (infra/apply-shell-event! shell-atom {:type :drop :reason :monthly-egress-exceeded})
-                          (send-response exchange {:response/status 429
-                                                   :response/headers {"Retry-After" "3600" "Content-Type" "text/plain; charset=utf-8"}
-                                                   :response/body "Monthly egress limit exceeded\n"}))
+                          (send-http-429! exchange 3600 "Monthly egress limit exceeded\n"))
                         (send-response exchange resp)))
                     (send-response exchange resp)))))))))))
 
@@ -2512,15 +2521,17 @@
                                                        (server-shared/agent-envelope-candidate? env)
                                                        (let [env2-opts (server-shared/build-agent-unwrap-opts config)
                                                              u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
-                                                             _ (when-let [me (:metric-event u-res)]
-                                                                 (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)]
-                                                                   (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me
-                                                                          (server-shared/resolve-server-shadow-pin-policy
-                                                                           (assoc config :relay-state @relay-atom) live-st))))
-                                                             _ (when-let [d (:diagnose u-res)]
+                                                             m-res (when-let [me (:metric-event u-res)]
+                                                                     (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)]
+                                                                       (record-http-env2-metric!
+                                                                        relay-atom me
+                                                                        (server-shared/resolve-server-shadow-pin-policy
+                                                                         (assoc config :relay-state @relay-atom) live-st))))
+                                                             _ (doseq [d (keep identity [(:downgrade-diag m-res) (:diagnose u-res)])]
                                                                  (infra/apply-shell-event! shell-atom d))
-                                                             unwrapped (:unwrapped u-res)
-                                                             inner-ev (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env))
+                                                             unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))
+                                                             inner-ev (when-not (:downgrade-rejected? m-res)
+                                                                        (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env)))
                                                              sender-pk (when (map? inner-ev)
                                                                          (or (:sender inner-ev)
                                                                              (:agent-pubkey env)
@@ -2531,7 +2542,7 @@
                                                              (async/put! net-in (assoc inner-ev :sender sender-pk)))))
 
                                                        :else
-                                                       (swap! relay-atom update-in [:diagnostics :relay-forward-unrecognized-envelope] inc0)))
+                                                       (inc-relay-diag! relay-atom :relay-forward-unrecognized-envelope)))
                                                  payload-to-send (if (and edge-pk edge-priv gossip-msg)
                                                                    (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
                                                                          env2-opts (server-shared/build-server-env2-wrap-opts

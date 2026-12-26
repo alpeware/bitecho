@@ -1880,55 +1880,61 @@
       (= err-kw :env2-sign-failed) :env2-sign-failed
       :else nil)))
 
-(defn- apply-server-shadow-pin-obs
+(defn- apply-server-shadow-pin-obs-detailed
   ([metrics-map wire-version peer-id authenticated? policy]
-   (apply-server-shadow-pin-obs metrics-map wire-version peer-id authenticated? policy nil))
+   (apply-server-shadow-pin-obs-detailed metrics-map wire-version peer-id authenticated? policy nil))
   ([metrics-map wire-version peer-id authenticated? policy extra]
-   (if-not (and (map? policy) (true? (:pin-persist? policy)))
-     metrics-map
-     (let [prev-e2 (:env2-state metrics-map)
-           sub-id (:subnet-id extra)
-           eff-sub-min-v (or (:subnet-min-version extra)
-                             (when (string? sub-id)
-                               (get-in policy [:subnet-policies sub-id :min-wire-version])))
-           [next-e2 fx] (env2/record-shadow-pin-observation
-                         prev-e2
-                         (cond-> {:peer-id peer-id
-                                  :wire-version wire-version
-                                  :authenticated? (true? authenticated?)
-                                  :epoch (:epoch policy)
-                                  :alias-registry (:alias-registry policy)
-                                  :pin-persist? true
-                                  :unpin-epoch (:unpin-epoch policy)
-                                  :transport-tag (or (:transport-tag policy) :server)}
-                           (true? (:v1-mixed-subnet-gossip? extra)) (assoc :v1-mixed-subnet-gossip? true)
-                           (some? eff-sub-min-v) (assoc :subnet-min-version eff-sub-min-v)))
-           dg-fx (some #(when (= :env2-would-reject-downgrade (:code %)) %) fx)
-           ev-t (when (keyword? (:event-type extra)) (:event-type extra))
-           dg-stats (:shadow-pin-stats next-e2)
-           dg-diag (when dg-fx
-                     (cond-> {:effect :diagnose
-                              :reason :env2-would-reject-downgrade
-                              :peer-hash (:last-downgrade-peer-hash dg-stats)
-                              :count (:would-reject-downgrade-count dg-stats)}
-                       ev-t (assoc :event-type ev-t)
-                       (keyword? (:op extra)) (assoc :op (:op extra))))]
-       (cond-> (assoc metrics-map :env2-state next-e2)
-         (not= prev-e2 next-e2) (assoc :shadow-pins-dirty? true)
-         dg-diag (assoc :last-downgrade-diag dg-diag)
-         (and dg-fx ev-t) (assoc :last-downgrade-event-type ev-t))))))
+   (let [enf? (and (map? policy) (true? (:pin-enforce? policy)))
+         per? (and (map? policy) (true? (:pin-persist? policy)))]
+     (if-not (or per? enf?)
+       {:metrics metrics-map :downgrade-rejected? false :downgrade-diag nil}
+       (let [prev-e2 (:env2-state metrics-map)
+             sub-id (:subnet-id extra)
+             eff-sub-min-v (or (:subnet-min-version extra)
+                               (when (string? sub-id)
+                                 (get-in policy [:subnet-policies sub-id :min-wire-version])))
+             [next-e2 fx] (env2/record-shadow-pin-observation
+                           prev-e2
+                           (cond-> {:peer-id peer-id
+                                    :wire-version wire-version
+                                    :authenticated? (true? authenticated?)
+                                    :epoch (:epoch policy)
+                                    :alias-registry (:alias-registry policy)
+                                    :pin-persist? true
+                                    :unpin-epoch (:unpin-epoch policy)
+                                    :transport-tag (or (:transport-tag policy) :server)}
+                             (true? (:v1-mixed-subnet-gossip? extra)) (assoc :v1-mixed-subnet-gossip? true)
+                             (some? eff-sub-min-v) (assoc :subnet-min-version eff-sub-min-v)))
+             dg-fx (some #(when (= :env2-would-reject-downgrade (:code %)) %) fx)
+             rej? (boolean (and enf? dg-fx))
+             ev-t (when (keyword? (:event-type extra)) (:event-type extra))
+             dg-stats (:shadow-pin-stats next-e2)
+             dg-diag (when dg-fx
+                       (cond-> {:effect :diagnose
+                                :reason (if rej? :env2-downgrade-rejected :env2-would-reject-downgrade)
+                                :peer-hash (:last-downgrade-peer-hash dg-stats)
+                                :count (:would-reject-downgrade-count dg-stats)}
+                         ev-t (assoc :event-type ev-t)
+                         (keyword? (:op extra)) (assoc :op (:op extra))))
+             next-m (cond-> (assoc metrics-map :env2-state next-e2)
+                      (and per? (not= prev-e2 next-e2)) (assoc :shadow-pins-dirty? true)
+                      dg-diag (assoc :last-downgrade-diag dg-diag)
+                      (and dg-fx ev-t) (assoc :last-downgrade-event-type ev-t)
+                      rej? (update :env2-rejected-count (fnil inc 0)))]
+         {:metrics next-m :downgrade-rejected? rej? :downgrade-diag dg-diag})))))
 
-(defn record-server-env2-metric
-  "Pure reducer applying a Wave 30A/39 metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`, `:fallback-v1`, `:rejected-v2`)
-   to `metrics-map`, optionally recording bounded shadow pins when `(:pin-persist? policy)` is `true`."
-  ([metrics-map evt] (record-server-env2-metric metrics-map evt nil))
+(defn record-server-env2-metric-detailed
+  "Pure Wave 30A/39/46 reducer applying a metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`, `:fallback-v1`,
+   `:rejected-v2`) to `metrics-map`, returning `{:metrics :downgrade-rejected? :downgrade-diag}`."
+  ([metrics-map evt] (record-server-env2-metric-detailed metrics-map evt nil))
   ([metrics-map evt policy]
-   (let [base (if (map? metrics-map) metrics-map (init-server-env2-metrics))]
+   (let [base (if (map? metrics-map) metrics-map (init-server-env2-metrics))
+         pass #(hash-map :metrics % :downgrade-rejected? false :downgrade-diag nil)]
      (if-not (map? evt)
-       base
+       (pass base)
        (case (:type evt)
          :tx-v2
-         (update base :env2-tx-count (fnil inc 0))
+         (pass (update base :env2-tx-count (fnil inc 0)))
 
          :rx-v2
          (let [pid (:peer-id evt)
@@ -1944,22 +1950,29 @@
                next-base (-> base
                              (update :env2-rx-count (fnil inc 0))
                              (assoc :env2-peer-caps caps'))]
-           (apply-server-shadow-pin-obs next-base :v2 root (if (contains? evt :authenticated?) (:authenticated? evt) (some? root)) policy))
+           (apply-server-shadow-pin-obs-detailed
+            next-base :v2 root (if (contains? evt :authenticated?) (:authenticated? evt) (some? root)) policy))
 
          :rx-v1
-         (apply-server-shadow-pin-obs base :v1 (:peer-id evt) (:authenticated? evt) policy evt)
+         (apply-server-shadow-pin-obs-detailed base :v1 (:peer-id evt) (:authenticated? evt) policy evt)
 
          :fallback-v1
          (let [spec (classify-env2-wire-error (:reason evt))]
-           (cond-> (update base :env2-fallback-v1-count (fnil inc 0))
-             (= spec :env2-sign-failed) (update :env2-sign-failed (fnil inc 0))))
+           (pass (cond-> (update base :env2-fallback-v1-count (fnil inc 0))
+                   (= spec :env2-sign-failed) (update :env2-sign-failed (fnil inc 0)))))
 
          :rejected-v2
          (let [spec (classify-env2-wire-error (:error evt))]
-           (cond-> (update base :env2-rejected-count (fnil inc 0))
-             spec (update spec (fnil inc 0))))
+           (pass (cond-> (update base :env2-rejected-count (fnil inc 0))
+                   spec (update spec (fnil inc 0)))))
 
-         base)))))
+         (pass base))))))
+
+(defn record-server-env2-metric
+  "Pure reducer applying a Wave 30A/39/46 metric event to `metrics-map`."
+  ([metrics-map evt] (record-server-env2-metric metrics-map evt nil))
+  ([metrics-map evt policy]
+   (:metrics (record-server-env2-metric-detailed metrics-map evt policy))))
 
 (defn export-server-env2-pins
   "Pure Wave 39 exporter for full-node `<state-dir>/env2-shadow-pins.edn` (`:env2-peer-pins/v1`),
@@ -2007,6 +2020,7 @@
                        (non-empty-map (:subnet-policies relay-st))
                        (non-empty-map (:subnet-policies cfg)))]
       (cond-> {:pin-persist? (boolean (and (:ok? pol) (:envelope-v2-pin-persist? pol)))
+               :pin-enforce? (boolean (and (:ok? pol) (:envelope-v2-pin-enforce? pol)))
                :unpin-epoch (:envelope-v2-unpin-epoch pol)
                :epoch (long (or (:last-executed-finalized-epoch live-st)
                                 (get-in live-st [:streamlet :finalized-epoch])
