@@ -4,6 +4,7 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -54,12 +55,45 @@
        (wrap-fn event pubkey privkey dac)
        (wrap-fn event pubkey privkey)))))
 
+(def ^:private routing-hint-keys
+  [:p2p-direct? :p2p-peer :p2p-session-id :p2p-broadcast? :mesh-broadcast?])
+
+(defn env-routing-hint
+  "Reads a P2P/mesh routing hint from `env` map keys or Clojure metadata (Wave 49 H2),
+   allowing `:v 2` wire envelopes to carry in-memory routing hints without polluting outer wire keys."
+  [env k]
+  (when (map? env)
+    (if (contains? env k)
+      (get env k)
+      (get (meta env) k))))
+
+(defn unwrap-p2p-link-bind-frame
+  "Wave 49 H1: Shared pure `:p2p-link-bind` detector/unwrapper for both raw `:v 1` and signed `:v 2`
+   (`:bitecho.env2/agent-event`) frames. Returns `nil` when `decoded` is not a `:p2p-link-bind`,
+   or `{:v2? bool :valid-v2? bool :event map-or-nil}`."
+  [decoded]
+  (when (map? decoded)
+    (cond
+      (and (= 2 (:v decoded))
+           (= :bitecho.env2/agent-event (get-in decoded [:body :op]))
+           (= :p2p-link-bind (get-in decoded [:body :payload :event :type])))
+      (let [u (try (core-mesh/unwrap-authenticated-agent-event decoded {:envelope-v2-read? true})
+                   (catch #?(:clj Throwable :cljs :default) _ nil))
+            ok? (and (map? u) (= 2 (:envelope-version u)))]
+        {:v2? true :valid-v2? ok? :event (when ok? u)})
+
+      :else
+      (let [ev (if (map? (:event decoded)) (:event decoded) decoded)]
+        (when (and (map? ev) (= :p2p-link-bind (or (:type ev) (:bitecho/type ev))))
+          {:v2? false :valid-v2? true :event ev})))))
+
 (defn maybe-upgrade-command-envelopes
-  "Wave 30B (Stage C Prerequisite W1–W3, strictly default-OFF):
+  "Wave 30B / Wave 49 H2:
    When `opts` has `:envelope-v2-emit? true` AND `:envelope-v2-encoder` fn, upgrades
-   non-deferred `:net-envelopes` through the caller-supplied canonical v2 encoder,
-   bumping `[:diagnostics :env2-tx-count]` on `:v2` and `[:diagnostics :env2-fallback-v1-count]`
-   (plus fallback reason) on `:v1` fallback. Zero-cost no-op when `:envelope-v2-emit?` is false."
+   non-deferred `:net-envelopes` through the caller-supplied canonical v2 encoder while preserving
+   routing hints (`:p2p-direct?`, `:p2p-peer`, `:p2p-session-id`, `:p2p-broadcast?`, `:mesh-broadcast?`)
+   on Clojure metadata (never polluting `:v 2` outer keys). Bumps `[:diagnostics :env2-tx-count]` on `:v2`
+   and `[:diagnostics :env2-fallback-v1-count]` on `:v1` fallback."
   [state envs privkey-bytes opts]
   (if-not (and (map? opts)
                (true? (:envelope-v2-emit? opts))
@@ -68,19 +102,29 @@
     {:state state :net-envelopes envs}
     (let [enc-fn (:envelope-v2-encoder opts)]
       (reduce (fn [{:keys [state net-envelopes]} env]
-                (if (and (map? env)
-                         (not= 2 (:v env))
-                         (not (:crypto-effect env))
-                         (map? (:event env)))
-                  (let [w (enc-fn (:event env) (:agent-pubkey env) privkey-bytes (:dac env) opts)]
-                    (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
-                      {:state (hub-common/bump-diag state :env2-tx-count)
-                       :net-envelopes (conj net-envelopes (:envelope w))}
-                      (let [reason (or (get-in w [:diagnose :reason]) (:fallback-reason w))]
-                        {:state (cond-> (hub-common/bump-diag state :env2-fallback-v1-count)
-                                  (keyword? reason) (hub-common/bump-diag reason))
-                         :net-envelopes (conj net-envelopes env)})))
-                  {:state state :net-envelopes (conj net-envelopes env)}))
+                (let [raw-bind? (and (map? env)
+                                     (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
+                                     (string? (:sender env)))]
+                  (if (and (map? env)
+                           (not= 2 (:v env))
+                           (not (:crypto-effect env))
+                           (or (map? (:event env)) raw-bind?))
+                    (let [inner (if raw-bind? env (:event env))
+                          pk (if raw-bind? (:sender env) (:agent-pubkey env))
+                          w (enc-fn inner pk privkey-bytes (:dac env) opts)]
+                      (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
+                        (let [rm (merge (select-keys (meta env) routing-hint-keys)
+                                        (select-keys env routing-hint-keys))
+                              up-env (if (seq rm)
+                                       (vary-meta (:envelope w) merge rm)
+                                       (:envelope w))]
+                          {:state (hub-common/bump-diag state :env2-tx-count)
+                           :net-envelopes (conj net-envelopes up-env)})
+                        (let [reason (or (get-in w [:diagnose :reason]) (:fallback-reason w))]
+                          {:state (cond-> (hub-common/bump-diag state :env2-fallback-v1-count)
+                                    (keyword? reason) (hub-common/bump-diag reason))
+                           :net-envelopes (conj net-envelopes env)})))
+                    {:state state :net-envelopes (conj net-envelopes env)})))
               {:state state :net-envelopes []}
               envs))))
 

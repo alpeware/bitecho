@@ -3479,7 +3479,11 @@
    `:p2p-link-bind`, signaling frames, broadcasts, and `:rpc-res`."
   [env]
   (when (map? env)
-    (let [raw-t (or (:type env) (:bitecho/type env) (get env "type") (get env "event"))
+    (let [raw-t (or (:type env) (:bitecho/type env) (get env "type") (get env "event")
+                    (when (= 2 (:v env))
+                      (or (get-in env [:body :msg-type])
+                          (get-in env [:body :payload :event :type])
+                          (get-in env [:event :type]))))
           norm-k (cond
                    (keyword? raw-t) (keyword (str/lower-case (name raw-t)))
                    (string? raw-t) (let [s (str/trim raw-t)]
@@ -4256,77 +4260,17 @@
           tb (or (:tier-b-pins e2) {})]
       (boolean (some #(or (contains? ta %) (contains? tb %)) aliases)))))
 
-(def ^:private browser-v1-gossip-types
-  #{:receive-gossip :broadcast :p2p-broadcast :p2p-encrypted-broadcast})
-
-(def ^:private browser-v1-inner-broadcast-types
-  #{:broadcast :p2p-broadcast :p2p-encrypted-broadcast})
-
-(def ^:private browser-v1-type-tag-keys
-  [:bitecho/type :type "bitecho/type" "type"])
-
-(def ^:private browser-v1-non-gossip-discriminators
-  [:transfer "transfer" :validator-pubkey "validator-pubkey" "validator_pubkey"
-   :rpc-req "rpc_req" :cmd "cmd" :op "op"])
-
-(defn- browser-v1-envelope-layers
-  [m]
-  (let [ev (when (map? (:event m)) (:event m))
-        msg (or (when (map? (:message m)) (:message m))
-                (when (and ev (map? (:message ev))) (:message ev)))
-        p-entry (some (fn [mp]
-                        (when (map? mp)
-                          (cond
-                            (contains? mp :payload) [:present (:payload mp)]
-                            (contains? mp "payload") [:present (get mp "payload")]
-                            :else nil)))
-                      [msg ev m])
-        raw-p (when p-entry (second p-entry))
-        inner (cond
-                (map? raw-p) raw-p
-                (fressian/bytes? raw-p)
-                (let [r (try (fressian/decode-wire-bounded raw-p fressian/default-v1-compat-decode-opts)
-                             (catch #?(:clj Exception :cljs :default) _ nil))]
-                  (when (and (map? r) (true? (:ok? r)) (map? (:value r)))
-                    (:value r)))
-                :else nil)]
-    {:ev ev :msg msg :has-payload? (some? p-entry) :inner inner}))
-
-(defn- browser-v1-mixed-subnet-gossip-frame?
-  "Pure S5 §5.7-acyclic mirror of `env2/v1-mixed-subnet-gossip-frame?` (Lumen 728 M1 + Vector 1942 M1)."
-  [m]
-  (boolean
-   (when (map? m)
-     (let [{:keys [ev msg has-payload? inner]} (browser-v1-envelope-layers m)
-           has-disc? (fn [mp] (and (map? mp) (some #(contains? mp %) browser-v1-non-gossip-discriminators)))
-           coerce-tag (fn [v]
-                        (cond
-                          (keyword? v) v
-                          (non-blank-str? v) (keyword (str/trim v))
-                          :else :invalid/non-tag))
-           tags-of (fn [mp] (when (map? mp) (keep #(when (contains? mp %) (coerce-tag (get mp %))) browser-v1-type-tag-keys)))]
-       (when-not (or (has-disc? m) (has-disc? ev) (has-disc? msg))
-         (let [outer-tags (concat (tags-of m) (tags-of ev) (tags-of msg))]
-           (when (and (seq outer-tags) (every? browser-v1-gossip-types outer-tags))
-             (if-not has-payload?
-               true
-               (and (map? inner)
-                    (not (has-disc? inner))
-                    (let [inner-tags (tags-of inner)]
-                      (and (seq inner-tags)
-                           (every? browser-v1-inner-broadcast-types inner-tags))))))))))))
-
-(defn- browser-v1-gossip-subnet-id
-  [m]
-  (when (map? m)
-    (let [{:keys [ev msg inner]} (browser-v1-envelope-layers m)
-          pick (fn [mp]
-                 (when (map? mp)
-                   (some (fn [k]
-                           (let [v (get mp k)]
-                             (when (non-blank-str? v) v)))
-                         [:subnet-id "subnet-id" "subnet_id"])))]
-      (some pick [inner msg ev m]))))
+(defn p2p-link-bind-admissible?
+  "Pure Wave 49 H1 predicate checking whether a verified `:p2p-link-bind` from `sender-pk`
+   matches an open session `sess` in an admissible P2P phase."
+  [sess sender-pk verified?]
+  (boolean (and verified?
+                (map? sess)
+                (= "open" (:state sess))
+                (string? (:peer sess))
+                (= sender-pk (str/lower-case (str/trim (:peer sess))))
+                (contains? #{:offered :offer-received :connecting :open :closed nil}
+                           (get-in sess [:p2p :phase])))))
 
 (defn record-browser-inbound-env2-event
   "Wave 41 D2 (`Lumen 711 L2`) + Wave 42 D1b (`Lumen 715 L2`): Pure browser inbound Envelope v2
@@ -4349,7 +4293,7 @@
          ls (:light-state node)
          alias-reg (or (:alias-registry opts-m) (:rotation-registry ls))
          pol (resolve-browser-env2-policy node)
-         base-node (assoc node :last-env2-downgrade-rejected? false)
+         base-node (assoc node :last-env2-downgrade-rejected? false :last-env2-downgrade-reason nil)
          enforce? (true? (:envelope-v2-pin-enforce? pol))
          can-obs? (fn [s] (and (fn? shadow-pin-obs-fn) (true? (:envelope-v2-pin-persist? pol)) (string? s) (not (str/blank? s))))
          obs-pin (fn [s wire-v extra]
@@ -4376,28 +4320,19 @@
        (if-not authenticated?
          (bump-browser-env2-counter base-node :env2-unauthenticated-v1-ignored)
          (let [sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
-               mixed-gossip? (browser-v1-mixed-subnet-gossip-frame? env)
-               sub-id (when mixed-gossip? (browser-v1-gossip-subnet-id env))
-               sub-min-v (or (:subnet-min-version opts-m)
-                             (when (string? sub-id) (get-in ls [:subnet-policies sub-id :min-wire-version])))
-               mixed-allowed? (and mixed-gossip? (not (and (integer? sub-min-v) (>= (long sub-min-v) 2))))
-               [e2' downgrade? gossip-ok?]
+               [e2' downgrade?]
                (if (can-obs? sender)
-                 (let [[next-e2 fx] (obs-pin sender :v1 (cond-> {:v1-mixed-subnet-gossip? mixed-gossip?}
-                                                          (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))]
-                   [next-e2
-                    (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
-                    (boolean (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx))])
-                 (let [pinned? (browser-sender-pinned? (:env2-state ls) sender alias-reg)]
-                   [nil (and pinned? (not mixed-allowed?)) (and pinned? mixed-allowed?)]))
+                 (let [[next-e2 fx] (obs-pin sender :v1 {:pin-enforce? enforce?})]
+                   [next-e2 (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))])
+                 [nil (browser-sender-pinned? (:env2-state ls) sender alias-reg)])
                n1 (-> base-node
-                      (bump-browser-env2-counter (cond
-                                                   downgrade? :env2-would-reject-downgrade-count
-                                                   gossip-ok? :env2-mixed-subnet-v1-gossip-allowed
-                                                   :else :env2-unpinned-v1-rx-count))
+                      (bump-browser-env2-counter (if downgrade? :env2-would-reject-downgrade-count :env2-unpinned-v1-rx-count))
                       (cond-> (some? e2') (assoc-in [:light-state :env2-state] e2')))]
-           (if (and enforce? downgrade?)
-             (-> n1 (bump-browser-env2-counter :env2-rejected-count) (assoc :last-env2-downgrade-rejected? true))
+           (if enforce?
+             (-> n1
+                 (bump-browser-env2-counter :env2-rejected-count)
+                 (assoc :last-env2-downgrade-rejected? true
+                        :last-env2-downgrade-reason (if downgrade? :env2-downgrade-rejected :env2-v1-wire-retired)))
              n1)))))))
 
 (defn build-browser-env2-counters
@@ -4425,7 +4360,7 @@
      "env2_pin_persisted_count" (+ (count (or (:tier-a-pins e2-st) {})) (count (or (:tier-b-pins e2-st) {})))
      "env2_would_reject_downgrade_count" (mx :would-reject-downgrade-count :env2-would-reject-downgrade-count)
      "env2_unpinned_v1_rx_count" (mx :unpinned-v1-rx-count :env2-unpinned-v1-rx-count)
-     "env2_mixed_subnet_v1_gossip_allowed_count" (mx :mixed-subnet-v1-gossip-allowed-count :env2-mixed-subnet-v1-gossip-allowed)
+     "env2_mixed_subnet_v1_gossip_allowed_count" 0
      "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
      "env2_pin_status" (cond (and ok-pol? (true? (:envelope-v2-pin-enforce? pol))) "enforcing"
                              (and ok-pol? (true? (:envelope-v2-pin-persist? pol))) "shadow-active"
@@ -4467,6 +4402,17 @@
            (some? (:private-key (:keypair node)))
            (fn? wrap-fn))
       (let [wrapped (wrap-fn (:event env) env-pk (:private-key (:keypair node)) (:dac env) wrap-opts)]
+        {:envelope (:envelope wrapped)
+         :counter-k (if (= :v2 (:wire-version wrapped))
+                      :env2-tx-count
+                      :env2-fallback-v1-count)})
+
+      (and (map? env)
+           (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
+           (string? (:sender env))
+           (some? (:private-key (:keypair node)))
+           (fn? wrap-fn))
+      (let [wrapped (wrap-fn env (:sender env) (:private-key (:keypair node)) nil wrap-opts)]
         {:envelope (:envelope wrapped)
          :counter-k (if (= :v2 (:wire-version wrapped))
                       :env2-tx-count

@@ -1855,31 +1855,30 @@
      (if-not (or per? enf?)
        {:metrics metrics-map :downgrade-rejected? false :downgrade-diag nil}
        (let [prev-e2 (:env2-state metrics-map)
-             sub-id (:subnet-id extra)
-             eff-sub-min-v (or (:subnet-min-version extra)
-                               (when (string? sub-id)
-                                 (get-in policy [:subnet-policies sub-id :min-wire-version])))
              [next-e2 fx] (env2/record-shadow-pin-observation
                            prev-e2
-                           (cond-> {:peer-id peer-id
-                                    :wire-version wire-version
-                                    :authenticated? (true? authenticated?)
-                                    :epoch (:epoch policy)
-                                    :alias-registry (:alias-registry policy)
-                                    :pin-persist? true
-                                    :unpin-epoch (:unpin-epoch policy)
-                                    :transport-tag (or (:transport-tag policy) :server)}
-                             (true? (:v1-mixed-subnet-gossip? extra)) (assoc :v1-mixed-subnet-gossip? true)
-                             (some? eff-sub-min-v) (assoc :subnet-min-version eff-sub-min-v)))
+                           {:peer-id peer-id
+                            :wire-version wire-version
+                            :authenticated? (true? authenticated?)
+                            :epoch (:epoch policy)
+                            :alias-registry (:alias-registry policy)
+                            :pin-persist? true
+                            :pin-enforce? enf?
+                            :unpin-epoch (:unpin-epoch policy)
+                            :transport-tag (or (:transport-tag policy) :server)})
              dg-fx (some #(when (= :env2-would-reject-downgrade (:code %)) %) fx)
-             rej? (boolean (and enf? dg-fx))
+             v1-ret-fx (some #(when (= :env2-v1-wire-retired (:code %)) %) fx)
+             rej? (boolean (and enf? (or dg-fx v1-ret-fx)))
              ev-t (when (keyword? (:event-type extra)) (:event-type extra))
              dg-stats (:shadow-pin-stats next-e2)
-             dg-diag (when dg-fx
+             dg-diag (when (or dg-fx (and enf? v1-ret-fx))
                        (cond-> {:effect :diagnose
-                                :reason (if rej? :env2-downgrade-rejected :env2-would-reject-downgrade)
-                                :peer-hash (:last-downgrade-peer-hash dg-stats)
-                                :count (:would-reject-downgrade-count dg-stats)}
+                                :reason (cond
+                                          (and enf? dg-fx) :env2-downgrade-rejected
+                                          (and enf? v1-ret-fx) :env2-v1-wire-retired
+                                          :else :env2-would-reject-downgrade)
+                                :peer-hash (if dg-fx (:last-downgrade-peer-hash dg-stats) (:peer-hash v1-ret-fx))
+                                :count (if dg-fx (:would-reject-downgrade-count dg-stats) (:unpinned-v1-rx-count dg-stats))}
                          ev-t (assoc :event-type ev-t)
                          (keyword? (:op extra)) (assoc :op (:op extra))))
              next-m (cond-> (assoc metrics-map :env2-state next-e2)
@@ -2009,9 +2008,7 @@
              (not (str/blank? (:source-pubkey auth-src))))
     (cond-> {:type :rx-v1
              :peer-id (:source-pubkey auth-src)
-             :authenticated? true
-             :v1-mixed-subnet-gossip? (true? (:v1-mixed-subnet-gossip? auth-src))}
-      (string? (:subnet-id auth-src)) (assoc :subnet-id (:subnet-id auth-src))
+             :authenticated? true}
       (keyword? (:event-type auth-src)) (assoc :event-type (:event-type auth-src)))))
 
 (defn plan-server-shadow-pin-persist
@@ -2319,15 +2316,11 @@
           {:unwrapped u
            :wire-version :v1
            :metric-event (when auth-snd?
-                           (let [mixed? (env2/v1-mixed-subnet-gossip-frame? u)
-                                 sub-id (when mixed? (env2/extract-v1-mixed-gossip-subnet-id u))]
-                             (cond-> {:type :rx-v1
-                                      :peer-id snd
-                                      :authenticated? true
-                                      :v1-mixed-subnet-gossip? mixed?}
-                               (string? sub-id) (assoc :subnet-id sub-id)
-                               (keyword? (:type u)) (assoc :event-type (:type u))
-                               (keyword? (:op u)) (assoc :op (:op u)))))}))
+                           (cond-> {:type :rx-v1
+                                    :peer-id snd
+                                    :authenticated? true}
+                             (keyword? (:type u)) (assoc :event-type (:type u))
+                             (keyword? (:op u)) (assoc :op (:op u))))}))
       (let [probe (when (or (fressian/bytes? raw-msg) (env2/envelope-v2-candidate-map? raw-msg))
                     (try (env2/decode-inbound-wire-v1-or-v2 raw-msg unwrap-opts)
                          (catch #?(:clj Exception :cljs :default) _ nil)))

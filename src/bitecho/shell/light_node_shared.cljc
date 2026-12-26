@@ -577,15 +577,6 @@
    (merge (identity->pqc-cmd-opts identity)
           (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id})))))
 
-(defn- direct-p2p-leg-open?
-  [env p2p-peers-atom ingress-peers-atom]
-  (when (and (map? env) (:p2p-direct? env))
-    (when-let [norm-target (hub-common/normalize-pubkey-hex (:p2p-peer env))]
-      (let [p2p-entry (when (atom-instance? p2p-peers-atom) (get @p2p-peers-atom norm-target))
-            ing-entry (when (atom-instance? ingress-peers-atom) (get @ingress-peers-atom norm-target))
-            ing-send (if (map? ing-entry) (:send-fn ing-entry) ing-entry)]
-        (boolean (or (:send-fn p2p-entry) ing-send))))))
-
 (defn- resolve-mesh-peer-id
   [st conn-res cli-opts explicit-peer-id]
   (or explicit-peer-id
@@ -625,13 +616,13 @@
                        changes))))))
 
 (defn upgrade-reactive-envelopes!
-  "Wave 45d (Finding E): Upgrades reactive/maintenance `:net-envelopes` (`retransmit-unacked-outbox`,
-   `handle-wire-payload` auto-replies, and relay poll follow-ups) to Envelope v2 when `:envelope-v2-emit?`
-   is enabled, merging per-key `:diagnostics` deltas into `state-atom` while preserving `D5` mixed-subnet
-   `:v 1` broadcasts and open direct P2P N-1 legs (with automatic `:v 2` upgrade on mesh fallback)."
+  "Wave 45d (Finding E) / Wave 49 H2: Upgrades ALL reactive/maintenance `:net-envelopes`
+   (`retransmit-unacked-outbox`, `handle-wire-payload` auto-replies, direct-P2P `:session-ack`/RTO,
+   and relay poll follow-ups) to Envelope v2 when `:envelope-v2-emit?` is enabled, preserving
+   P2P/mesh routing hints via Clojure metadata and merging `:diagnostics` deltas into `state-atom`."
   ([state-atom envs identity cli-opts peer-id]
    (upgrade-reactive-envelopes! state-atom envs identity cli-opts peer-id nil nil))
-  ([state-atom envs identity cli-opts peer-id p2p-peers-atom ingress-peers-atom]
+  ([state-atom envs identity cli-opts peer-id _p2p-peers-atom _ingress-peers-atom]
    (if-not (and (seq envs) (atom-instance? state-atom) (map? identity))
      envs
      (let [st @state-atom
@@ -639,22 +630,9 @@
            env2-opts (build-outbound-env2-opts st identity cli-opts (when eff-peer {:peer-id eff-peer}))]
        (if-not (true? (:envelope-v2-emit? env2-opts))
          envs
-         (let [priv (:privkey-bytes identity)
-               [st' out-envs]
-               (reduce (fn [[acc-st acc-envs] env]
-                         (if (direct-p2p-leg-open? env p2p-peers-atom ingress-peers-atom)
-                           [acc-st (conj acc-envs
-                                         (if (map? env)
-                                           (with-meta env {::mesh-fallback-upgrade
-                                                           #(first (upgrade-reactive-envelopes!
-                                                                    state-atom [%] identity cli-opts eff-peer))})
-                                           env))]
-                           (let [u (hub-dispatch/maybe-upgrade-command-envelopes acc-st [env] priv env2-opts)]
-                             [(:state u) (into acc-envs (:net-envelopes u))])))
-                       [st []]
-                       envs)]
-           (merge-diagnostics-deltas! state-atom (:diagnostics st) (:diagnostics st'))
-           out-envs))))))
+         (let [u (hub-dispatch/maybe-upgrade-command-envelopes st envs (:privkey-bytes identity) env2-opts)]
+           (merge-diagnostics-deltas! state-atom (:diagnostics st) (:diagnostics (:state u)))
+           (:net-envelopes u)))))))
 
 (defn- upgrade-raw-envelopes
   "Upgrades raw v1 session/recovery envelopes to Envelope v2 when emit is enabled."
@@ -740,16 +718,13 @@
                                        (atom-instance? send-fn-atom) @send-fn-atom
                                        (fn? send-fn-atom) send-fn-atom
                                        :else nil)]
-                          (let [mesh-env (if-let [up (when (map? env) (::mesh-fallback-upgrade (meta env)))]
-                                           (or (try-nil up env) env)
-                                           env)]
-                            (try
-                              (not (false? (sfn mesh-env)))
-                              (catch #?(:clj Throwable :cljs :default) _
-                                false)))
+                          (try
+                            (not (false? (sfn env)))
+                            (catch #?(:clj Throwable :cljs :default) _
+                              false))
                           false))]
     (cond
-      (:p2p-broadcast? env)
+      (hub-dispatch/env-routing-hint env :p2p-broadcast?)
       (let [p2p-sends (keep :send-fn (vals (or (when p2p-peers-atom @p2p-peers-atom) {})))
             ingress-sends (keep #(if (map? %) (:send-fn %) %)
                                 (vals (or (when ingress-peers-atom @ingress-peers-atom) {})))
@@ -768,18 +743,19 @@
          mesh-ok? (pos? p2p-sent) p2p-sent
          (when-not (or mesh-ok? (pos? p2p-sent)) "broadcast-route-failed")))
 
-      (:p2p-direct? env)
-      (let [norm-target (hub-common/normalize-pubkey-hex (:p2p-peer env))
+      (hub-dispatch/env-routing-hint env :p2p-direct?)
+      (let [norm-target (hub-common/normalize-pubkey-hex (hub-dispatch/env-routing-hint env :p2p-peer))
+            p2p-sid (hub-dispatch/env-routing-hint env :p2p-session-id)
             p2p-entry (when p2p-peers-atom (get @p2p-peers-atom norm-target))
             ingress-entry (when ingress-peers-atom (get @ingress-peers-atom norm-target))
             ingress-send (if (map? ingress-entry) (:send-fn ingress-entry) ingress-entry)
             direct-send (or (:send-fn p2p-entry) ingress-send)
             mark-disconnected! (fn [err-str]
-                                 (when (and state-atom (:p2p-session-id env))
+                                 (when (and state-atom p2p-sid)
                                    (let [cmd-res (hub-dispatch/handle-command
                                                   @state-atom
                                                   (light-rt/build-p2p-channel-state-cmd
-                                                   (:p2p-session-id env) false {:error err-str})
+                                                   p2p-sid false {:error err-str})
                                                   privkey-bytes)]
                                      (reset! state-atom (:state cmd-res)))))]
         (if direct-send
@@ -1536,12 +1512,16 @@
 
 (defn register-p2p-peer-and-bind!
   "Registers a newly connected P2P peer leg in `p2p-peers-atom`, sends the signed
-   link-bind envelope, and emits `p2p-channel-state` connected=true."
+   link-bind envelope (upgraded to Envelope v2 when `:envelope-v2-emit? true`, Wave 49 H1),
+   and emits `p2p-channel-state` connected=true."
   [state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
    peer-send! peer-close! extra-peer-meta assigned-gen-atom build-bind-env state-file save-state!]
   (let [my-gen (inc (long (or (when p2p-peers-atom (get-in @p2p-peers-atom [peer-pk :generation])) 0)))
-        local-pub (or (:pubkey @state-atom) "")
-        eff-tr (:transport extra-peer-meta)]
+        st (when state-atom @state-atom)
+        local-pub (or (:pubkey st) "")
+        env2-ctx (:env2-ctx extra-peer-meta)
+        stored-meta (if (map? extra-peer-meta) (dissoc extra-peer-meta :env2-ctx) extra-peer-meta)
+        eff-tr (:transport stored-meta)]
     (reset! assigned-gen-atom my-gen)
     (when p2p-peers-atom
       (swap! p2p-peers-atom assoc peer-pk
@@ -1549,9 +1529,13 @@
                      :close-fn peer-close!
                      :session-id sid
                      :generation my-gen}
-                    extra-peer-meta)))
+                    stored-meta)))
     (when build-bind-env
-      (peer-send! (build-bind-env local-pub privkey-bytes sid)))
+      (let [raw-bind (build-bind-env local-pub privkey-bytes sid)
+            ident (or (:identity env2-ctx) {:pubkey-hex local-pub :privkey-bytes privkey-bytes})
+            wire-bind (first (upgrade-reactive-envelopes!
+                              state-atom [raw-bind] ident (:opts env2-ctx) (or peer-pk (:peer-id env2-ctx))))]
+        (peer-send! wire-bind)))
     (emit-p2p-channel-state! state-atom privkey-bytes emit-event!
                              sid true (cond-> {:generation my-gen}
                                         eff-tr (assoc :transport eff-tr))
@@ -2142,7 +2126,7 @@
                 ((:send-routed-envelopes! io) envs (:send-fn conn-res)
                                               p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))
                 (when (and (not= :http-relay (:transport conn-res)) (:submit-relay! io))
-                  (doseq [env (remove :p2p-direct? envs)]
+                  (doseq [env (remove #(hub-dispatch/env-routing-hint % :p2p-direct?) envs)]
                     (try-nil #((:submit-relay! io) effective-relay-url env))))))))))
     {:new-mseq new-mseq
      :new-bseq new-bseq
@@ -2279,7 +2263,9 @@
                                  state-atom orig-envs identity ctx
                                  (resolve-mesh-peer-id @state-atom conn-val ctx nil)
                                  (:p2p-peers-atom ctx) (:ingress-peers-atom ctx))]
-                       (if (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) orig-envs)
+                       (if (some #(or (hub-dispatch/env-routing-hint % :p2p-direct?)
+                                      (hub-dispatch/env-routing-hint % :p2p-broadcast?))
+                                 envs)
                          ((:send-routed-envelopes! io) envs send-fn-atom
                                                        (:p2p-peers-atom ctx) (:ingress-peers-atom ctx) state-atom (:privkey-bytes identity))
                          ((:dispatch-auto-reply! io) envs send-fn-atom state-atom
@@ -4145,21 +4131,31 @@
               (swap! ingress-peer-state assoc :peer-cid cid)
               (when-let [payload (:payload evt)]
                 (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
-                      inner-ev (if (and (map? decoded) (map? (:event decoded))) (:event decoded) decoded)]
+                      bind-info (hub-dispatch/unwrap-p2p-link-bind-frame decoded)
+                      inner-ev (if bind-info (:event bind-info)
+                                   (if (and (map? decoded) (map? (:event decoded))) (:event decoded) decoded))]
                   (cond
-                    (and (map? inner-ev) (= :p2p-link-bind (or (:type inner-ev) (:bitecho/type inner-ev))))
-                    (let [norm-sender (hub-common/normalize-pubkey-hex (:sender inner-ev))
-                          sid (:session-id inner-ev)
-                          sess (when (and state-atom sid) (get-in @state-atom [:sessions sid]))
+                    bind-info
+                    (let [st (when state-atom @state-atom)
+                          pol (when st (resolve-light-node-effective-env2-policy st nil))
+                          enforce-v2? (boolean (and (:ok? pol) (:envelope-v2-pin-enforce? pol)))
+                          v2-bind? (:v2? bind-info)
+                          norm-sender (when (map? inner-ev) (hub-common/normalize-pubkey-hex (:sender inner-ev)))
+                          sid (when (map? inner-ev) (:session-id inner-ev))
+                          sess (when (and st sid) (get-in st [:sessions sid]))
                           expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
                           p2p-phase (when sess (get-in sess [:p2p :phase]))
-                          valid? (and ((or (:verify-p2p-link-bind io) hub-msg/verify-p2p-link-bind) inner-ev)
+                          valid? (and (:valid-v2? bind-info)
+                                      (or v2-bind? (not enforce-v2?))
+                                      (map? inner-ev)
+                                      ((or (:verify-p2p-link-bind io) hub-msg/verify-p2p-link-bind) inner-ev)
                                       (some? sess)
                                       (= "open" (:state sess))
                                       (= norm-sender expected-peer)
                                       (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))]
                       (if valid?
                         (let [my-gen (inc (long (or (when p2p-peers-atom (get-in @p2p-peers-atom [norm-sender :generation])) 0)))]
+                          (when (and v2-bind? state-atom) (swap! state-atom update-in [:diagnostics :env2-rx-count] inc0))
                           (swap! ingress-peer-state assoc :bound-sender norm-sender :bound-gen my-gen)
                           (when p2p-peers-atom
                             ((:admit-bounded-peer! io)
@@ -4168,7 +4164,9 @@
                              state-root/default-max-p2p-peers :shell/p2p-peers state-atom))
                           (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {:generation my-gen} nil nil))
                         (when state-atom
-                          (swap! state-atom update-in [:diagnostics :p2p-signaling-rejected] inc0))))
+                          (swap! state-atom #(cond-> (update-in % [:diagnostics :p2p-signaling-rejected] inc0)
+                                               (or (not (:valid-v2? bind-info)) (and (not v2-bind?) enforce-v2?))
+                                               (update-in [:diagnostics :env2-rejected-count] inc0))))))
 
                     (and (map? inner-ev) (= :query-chain-state (or (:type inner-ev) (:bitecho/type inner-ev))))
                     (let [st (if state-atom @state-atom {})
@@ -6052,7 +6050,7 @@
                 (not (str/blank? relay-url))
                 (not= :http-relay (:transport @conn-atom)))
      (on-done false)
-     (let [non-direct (vec (remove :p2p-direct? envs))]
+     (let [non-direct (vec (remove #(hub-dispatch/env-routing-hint % :p2p-direct?) envs))]
        (if (empty? non-direct)
          (on-done false)
          (let [inc-fail! #(swap! state-atom update-in [:diagnostics :relay-mirror-failed] inc0)]

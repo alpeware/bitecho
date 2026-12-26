@@ -32,13 +32,12 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Wave 45 monotonic structural compression ratchets (Gate 2 Findings A + B: full-node `:alias-registry`
-   rotated principal correlation + `D5` mixed-subnet `:v 1` gossip Rule-5 exemption + `G2-SIM-1/2` / `G2-LIVE-1`
-   scenario pack, zero new `src/` atoms).
-   Tighten monotonically at the exit of every wave."
+  "Wave 49 monotonic structural compression ratchets (`D5` mixed-subnet `:v 1` gossip &
+   `:v 1` outbound fallback hard-deletion + `:p2p-link-bind`/direct-P2P `:v 2` cutover,
+   `-350+` compound forms, zero new `src/` atoms). Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9678.0
-   :min-cljc-share 0.7685
+   :max-sexprs-per-cap 9669.0
+   :min-cljc-share 0.7695
    :max-ns-sexprs 16500
    :min-live-capabilities 35})
 

@@ -3029,7 +3029,7 @@
             (let [v1-res (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
                            (record-node-env2-metric! v1-ev rt))]
               (if (:downgrade-rejected? v1-res)
-                (send-err! res 403 "env2-downgrade-rejected")
+                (send-err! res 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-downgrade-rejected)))
                 (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                       rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
                       rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope

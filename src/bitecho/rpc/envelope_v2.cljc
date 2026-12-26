@@ -449,6 +449,7 @@
     :query-chain-state
     :artifact-blob-chunk-req
     :principal-rotate
+    :p2p-link-bind
     :receive-offer-header
     :receive-receipt
     :receive-summary
@@ -973,7 +974,9 @@
           (let [inner-ev (get-in body [:payload :event])]
             (when (and (map? inner-ev) (contains? v2-generic-agent-event-types (:type inner-ev)))
               (cond-> (assoc inner-ev :envelope-version 2)
-                (string? sender) (assoc :sender sender)
+                (and (string? sender)
+                     (or (not= :p2p-link-bind (:type inner-ev))
+                         (nil? (:sender inner-ev)))) (assoc :sender sender)
                 (and (nil? (:subnet-id inner-ev)) (some? (:subnet env))) (assoc :subnet-id (:subnet env)))))
           (let [base (internal-call->v1-req (assoc body :t :rpc/call))]
             (cond-> (assoc base :envelope-version 2)
@@ -1179,115 +1182,6 @@
           (and (= :rpc/call t) (contains? #{:blob-put-chunk :blob-put} op))
           (and (= :rpc/reply t) (contains? #{:blob-get-chunk :blob-get} op))))))
 
-(def v1-gossip-broadcast-types
-  "Canonical `:v 1` envelope/event `:type` values eligible for `D5` mixed-subnet `:v 1` gossip."
-  #{:receive-gossip :broadcast :p2p-broadcast :p2p-encrypted-broadcast})
-
-(def ^:private v1-inner-broadcast-types
-  "Canonical inner broadcast types allowed inside a `:receive-gossip` `:payload` (Vector 1942 M1)."
-  #{:broadcast :p2p-broadcast :p2p-encrypted-broadcast})
-
-(def ^:private v1-type-tag-keys
-  [:bitecho/type :type "bitecho/type" "type"])
-
-(def ^:private v1-non-gossip-discriminator-keys
-  [:transfer "transfer" :validator-pubkey "validator-pubkey" "validator_pubkey"
-   :rpc-req "rpc_req" :cmd "cmd" :op "op"])
-
-(defn- coerce-v1-type-tag
-  [v]
-  (cond
-    (keyword? v) v
-    (and (string? v) (not (str/blank? v))) (keyword (str/trim v))
-    :else :invalid/non-tag))
-
-(defn- has-non-gossip-disc?
-  [mp]
-  (boolean (and (map? mp) (some #(contains? mp %) v1-non-gossip-discriminator-keys))))
-
-(defn- collect-map-type-tags
-  [mp]
-  (when (map? mp)
-    (keep #(when (contains? mp %) (coerce-v1-type-tag (get mp %))) v1-type-tag-keys)))
-
-(defn- find-v1-raw-payload
-  [m ev msg]
-  (some (fn [mp]
-          (when (map? mp)
-            (cond
-              (contains? mp :payload) [:present (:payload mp)]
-              (contains? mp "payload") [:present (get mp "payload")]
-              :else nil)))
-        [msg ev m]))
-
-(defn- decode-v1-inner-payload
-  [raw-p]
-  (cond
-    (map? raw-p) raw-p
-    (fressian/bytes? raw-p)
-    (let [r (try (fressian/decode-wire-bounded raw-p fressian/default-v1-compat-decode-opts)
-                 (catch #?(:clj Exception :cljs :default) _ nil))]
-      (when (and (map? r) (true? (:ok? r)) (map? (:value r)))
-        (:value r)))
-    :else nil))
-
-(defn- resolve-v1-envelope-layers
-  [m]
-  (let [ev (when (map? (:event m)) (:event m))
-        msg (or (when (map? (:message m)) (:message m))
-                (when (and ev (map? (:message ev))) (:message ev)))
-        payload-entry (find-v1-raw-payload m ev msg)]
-    {:ev ev
-     :msg msg
-     :has-payload? (some? payload-entry)
-     :inner (when payload-entry (decode-v1-inner-payload (second payload-entry)))}))
-
-(defn v1-mixed-subnet-gossip-frame?
-  "Returns true strictly when decoded `:v 1` envelope `m` is an unambiguous gossip/broadcast
-   frame across ALL type-tag slots (`:bitecho/type`, `:type`, `\"bitecho/type\"`, `\"type\"`)
-   on top-level, nested `:event`, nested `:message`, AND thawed `:payload` inner map
-   (Lumen 728 M1 + Vector 1942 M1).
-   Fails closed (`false`) on any shadowed/conflicting tag, non-keyword/non-string tag,
-   non-gossip discriminator, corrupt `:payload`, or non-broadcast inner `:payload`
-   (such as `:sealed-message`, `:channel-offer`, `:transfer`, or `:storage-replicate`)."
-  [m]
-  (boolean
-   (when (map? m)
-     (let [{:keys [ev msg has-payload? inner]} (resolve-v1-envelope-layers m)]
-       (when-not (or (has-non-gossip-disc? m) (has-non-gossip-disc? ev) (has-non-gossip-disc? msg))
-         (let [outer-tags (concat (collect-map-type-tags m)
-                                  (collect-map-type-tags ev)
-                                  (collect-map-type-tags msg))]
-           (when (and (seq outer-tags) (every? v1-gossip-broadcast-types outer-tags))
-             (if-not has-payload?
-               true
-               (and (map? inner)
-                    (not (has-non-gossip-disc? inner))
-                    (let [inner-tags (collect-map-type-tags inner)]
-                      (and (seq inner-tags)
-                           (every? v1-inner-broadcast-types inner-tags))))))))))))
-
-(defn extract-v1-mixed-gossip-subnet-id
-  "Extracts canonical target `:subnet-id` for a `:v 1` mixed-subnet gossip frame, preferring
-   thawed inner `:payload` `:subnet-id`/`\"subnet-id\"`/`\"subnet_id\"` before outer `:message`,
-   `:event`, or top-level keys (Vector 1942 M1 corollary + Lumen 729 L2)."
-  [m]
-  (when (map? m)
-    (let [{:keys [ev msg inner]} (resolve-v1-envelope-layers m)
-          pick-sub (fn [mp]
-                     (when (map? mp)
-                       (some (fn [k]
-                               (let [v (get mp k)]
-                                 (when (and (string? v) (not (str/blank? v))) v)))
-                             [:subnet-id "subnet-id" "subnet_id"])))]
-      (some pick-sub [inner msg ev m]))))
-
-(defn- mixed-subnet-gossip-allowed?
-  [v1-mixed-subnet-gossip? subnet-min-version]
-  (and (true? v1-mixed-subnet-gossip?)
-       (not (and (schema/nat-int-val? subnet-min-version)
-                 (>= (long subnet-min-version) 2)))))
-
 (defn decode-inbound-wire-v1-or-v2
   "Pure single-entry dual-read inbound adapter (`BIP-059 S5-1b r2` + hygiene `L2`):
    - Accepts raw Fressian bytes (PREFERRED for all wire ingress callers) OR a pre-decoded map.
@@ -1315,9 +1209,8 @@
   ([raw-or-map {:keys [envelope-v2-read? net-uri allow-v0? dsa-provider
                        pin-state pin-enforce? alias-registry alias-fn epoch
                        generation dtls-attestation enforce-dtls-attestation?
-                       allow-record-put? channel subnet-min-version
-                       v1-authenticated-sender v1-sender-authenticated?
-                       v1-mixed-subnet-gossip?]
+                       allow-record-put? channel
+                       v1-authenticated-sender v1-sender-authenticated?]
                 :or {envelope-v2-read? true
                      allow-v0? false}}]
    (let [eff-net (or net-uri default-net-uri)
@@ -1464,22 +1357,17 @@
              (let [eff-reg (build-effective-alias-registry auth-v1-sender alias-registry alias-fn)
                    st0 (cond-> pin-state
                          (some? pin-enforce?) (assoc :pin-enforce? (boolean pin-enforce?)))
-                   mixed-gossip? (if (some? v1-mixed-subnet-gossip?)
-                                   (true? v1-mixed-subnet-gossip?)
-                                   (v1-mixed-subnet-gossip-frame? clean-v1))
                    [next-pin pin-fx] (transition-peer-wire-cap st0 {:type :inbound-frame
                                                                     :peer-id auth-v1-sender
                                                                     :wire-version :v1
                                                                     :authenticated? true
                                                                     :generation generation
                                                                     :epoch epoch
-                                                                    :alias-registry eff-reg
-                                                                    :v1-mixed-subnet-gossip? mixed-gossip?
-                                                                    :subnet-min-version subnet-min-version})
-                   downgrade? (some #(= :env2-downgrade-rejected (:code %)) pin-fx)]
-               (if downgrade?
+                                                                    :alias-registry eff-reg})
+                   rej-fx (some #(when (contains? #{:env2-downgrade-rejected :env2-v1-wire-retired} (:code %)) %) pin-fx)]
+               (if rej-fx
                  {:ok? false
-                  :error :env2-downgrade-rejected
+                  :error (:code rej-fx)
                   :pin-state next-pin
                   :effects (vec pin-fx)}
                  {:ok? true
@@ -1628,8 +1516,7 @@
    - Canonical Alias-Closure downgrade rejection (`:env2-downgrade-rejected`).
    - Two-tier non-evictable Tier A + bounded Tier B (`:env2-pin-evicted`).
    - Counted legacy AEAD / DAC / v1 telemetry."
-  [state {:keys [type peer-id wire-version authenticated? generation epoch cap alias-registry legacy-kind
-                 v1-mixed-subnet-gossip? subnet-min-version]}]
+  [state {:keys [type peer-id wire-version authenticated? generation epoch cap alias-registry legacy-kind]}]
   (let [root (resolve-canonical-peer-root peer-id alias-registry)]
     (case type
       :peer-generation-advanced
@@ -1670,10 +1557,10 @@
 
           (= :v1 wire-version)
           (let [pinned (peer-pin-version state peer-id alias-registry)]
-            (if (and (= :v2 pinned) (true? (:pin-enforce? state)))
-              (if (mixed-subnet-gossip-allowed? v1-mixed-subnet-gossip? subnet-min-version)
-                [state [(diag-fx :env2-mixed-subnet-v1-gossip-allowed :info {:peer peer-id :root root :epoch epoch})]]
-                [state [(diag-fx :env2-downgrade-rejected {:peer peer-id :root root :epoch epoch})]])
+            (if (true? (:pin-enforce? state))
+              (if (= :v2 pinned)
+                [state [(diag-fx :env2-downgrade-rejected {:peer peer-id :root root :epoch epoch})]]
+                [state [(diag-fx :env2-v1-wire-retired {:peer peer-id :root root :epoch epoch})]])
               [state [(diag-fx :env2-legacy-v1-rx :info {:peer root :epoch epoch})]]))
 
           :else
@@ -1741,8 +1628,7 @@
      16-char `:last-downgrade-peer-hash` (zero raw PII/IPs), emits counted `:env2-would-reject-downgrade`
      warning — NEVER rejects in shadow mode."
   [state {:keys [peer-id wire-version authenticated? epoch alias-registry
-                 pin-persist? pin-ttl-epochs unpin-epoch transport-tag
-                 v1-mixed-subnet-gossip? subnet-min-version]}]
+                 pin-persist? pin-enforce? pin-ttl-epochs unpin-epoch transport-tag]}]
   (if-not (true? pin-persist?)
     [state []]
     (let [base-st (if (and (map? state) (contains? state :tier-b-pins))
@@ -1775,23 +1661,21 @@
         (= :v1 wire-version)
         (if-not (true? authenticated?)
           [st0 []]
-          (let [pinned (peer-pin-version st0 peer-id alias-registry)]
+          (let [pinned (peer-pin-version st0 peer-id alias-registry)
+                ph (hash-peer-prefix root)]
             (if (= :v2 pinned)
-              (let [ph (hash-peer-prefix root)]
-                (if (mixed-subnet-gossip-allowed? v1-mixed-subnet-gossip? subnet-min-version)
-                  [(update-in st0 [:shadow-pin-stats :mixed-subnet-v1-gossip-allowed-count] (fnil inc 0))
-                   [(diag-fx :env2-mixed-subnet-v1-gossip-allowed :info
-                             {:peer-hash ph
-                              :epoch ep
-                              :transport (or transport-tag :unknown)})]]
-                  (let [st1 (-> st0
-                                (update-in [:shadow-pin-stats :would-reject-downgrade-count] (fnil inc 0))
-                                (assoc-in [:shadow-pin-stats :last-downgrade-peer-hash] ph))]
-                    [st1 [(diag-fx :env2-would-reject-downgrade :warning
-                                   {:peer-hash ph
-                                    :epoch ep
-                                    :transport (or transport-tag :unknown)})]])))
-              [(update-in st0 [:shadow-pin-stats :unpinned-v1-rx-count] (fnil inc 0)) []])))
+              (let [st1 (-> st0
+                            (update-in [:shadow-pin-stats :would-reject-downgrade-count] (fnil inc 0))
+                            (assoc-in [:shadow-pin-stats :last-downgrade-peer-hash] ph))]
+                [st1 [(diag-fx :env2-would-reject-downgrade :warning
+                               {:peer-hash ph
+                                :epoch ep
+                                :transport (or transport-tag :unknown)})]])
+              (let [st1 (update-in st0 [:shadow-pin-stats :unpinned-v1-rx-count] (fnil inc 0))]
+                [st1 (if (true? pin-enforce?)
+                       [(diag-fx :env2-v1-wire-retired :warning
+                                 {:peer-hash ph :epoch ep :transport (or transport-tag :unknown)})]
+                       [])]))))
 
         :else
         [st0 []]))))
@@ -1809,27 +1693,10 @@
      :last-downgrade-peer-hash (:last-downgrade-peer-hash stats)}))
 
 (defn select-outbound-wire-version
-  "Selects `:v2` or `:v1` for outbound encoding:
-   - Always `:v1` when `:emit-v2?` is false (`S5-1`).
-   - For `:gossip/msg` on mixed subnets (`D5`), emits `:v1` unless ALL active
-     `subnet-subscriber-ids` are pinned/advertising `:v2` (or `subnet-min-version >= 2`).
-   - For unicast peers, emits `:v2` only when peer is pinned `:v2` or advertises `:max-v >= 2`."
-  [state {:keys [family peer-id subnet-subscriber-ids subnet-min-version alias-registry unicast-gossip?]}]
-  (let [peer-v2? (fn [pid]
-                   (let [r (resolve-canonical-peer-root pid alias-registry)]
-                     (or (= :v2 (peer-pin-version state pid alias-registry))
-                         (>= (long (or (get-in state [:peer-caps r :max-v]) 0)) 2))))]
-    (cond
-      (not (true? (:emit-v2? state))) :v1
-
-      (and (= :gossip/msg family) (not (true? unicast-gossip?)))
-      (cond
-        (and (schema/nat-int-val? subnet-min-version) (>= (long subnet-min-version) 2)) :v2
-        (and (seq subnet-subscriber-ids) (every? peer-v2? subnet-subscriber-ids)) :v2
-        :else :v1)
-
-      (and peer-id (peer-v2? peer-id)) :v2
-      :else :v1)))
+  "Wave 49: Selects `:v2` unconditionally whenever `:emit-v2?` is true (`D5` mixed-subnet &
+   `:env2-peer-v1-only` fallbacks hard-deleted), or `:v1` when `:emit-v2?` is explicitly false."
+  [state _opts]
+  (if (true? (:emit-v2? state)) :v2 :v1))
 
 (defn v1-event->envelope-v2
   "Pure converter from a supported outbound Phase-A v1 agent event map into an unsigned
@@ -2026,27 +1893,13 @@
          :else
          {:ok? false :error :env2-unsupported-v1-event})))))
 
-(defn- build-outbound-selection-state
-  [opts]
-  (let [base (if (map? (:env2-state opts))
-               (assoc (:env2-state opts) :emit-v2? true)
-               (init-peer-wire-caps {:emit-v2? true}))
-        pid (:peer-id opts)]
-    (if (and (true? (:peer-supports-v2? opts))
-             (string? pid)
-             (not (str/blank? pid)))
-      (let [root (resolve-canonical-peer-root pid (:alias-registry opts))]
-        (assoc-in base [:peer-caps root] {:min-v 1 :max-v 2}))
-      base)))
-
 (defn maybe-wrap-outbound-envelope-v2
-  "Pure Wave 17B single-authority outbound Envelope v2 gate:
+  "Pure Wave 17B / Wave 49 single-authority outbound Envelope v2 gate:
    - Returns `{:ok? false :wire-version :v1 :reason :env2-emit-disabled}` whenever `:envelope-v2-emit?`
-     is not strictly `true` (default OFF).
-   - Translates `event` via `v1-event->envelope-v2`, selects wire version via
-     `select-outbound-wire-version` (honoring N-1 mixed-peer and mixed-subnet safety),
-     enforces PQC signer (`:allow-v0? false` default), signs via `sign-envelope-v2`,
-     and validates the signed frame fail-closed.
+     is not strictly `true`.
+   - Translates `event` via `v1-event->envelope-v2`, unconditionally emits `:v2` (Wave 49: zero
+     `:env2-peer-v1-only` or `D5` mixed-subnet fallback), enforces PQC signer (`:allow-v0? false`
+     default), signs via `sign-envelope-v2`, and validates the signed frame fail-closed.
    - Any signer/signing failure falls back safely to `:v1` with a Rule 5 `:diagnose` map."
   [event signer opts]
   (let [opts (if (map? opts) opts {})
@@ -2060,62 +1913,50 @@
       (let [conv (v1-event->envelope-v2 event opts)]
         (if-not (:ok? conv)
           {:ok? false :wire-version :v1 :reason (:error conv)}
-          (let [family (:family conv)
-                sel-state (build-outbound-selection-state opts)
-                chosen (select-outbound-wire-version
-                        sel-state
-                        {:family family
-                         :peer-id (:peer-id opts)
-                         :subnet-subscriber-ids (:subnet-subscriber-ids opts)
-                         :subnet-min-version (:subnet-min-version opts)
-                         :alias-registry (:alias-registry opts)
-                         :unicast-gossip? (and (= :receive-gossip (:type event))
-                                               (not (v1-mixed-subnet-gossip-frame? event)))})]
-            (if-not (= :v2 chosen)
-              {:ok? false :wire-version :v1 :reason :env2-peer-v1-only}
-              (cond
-                (not (and (map? signer)
-                          (keyword? (:signer-alg signer))
-                          (some? (:signer-pk signer))
-                          (some? (:signer-sk signer))))
-                {:ok? false
-                 :wire-version :v1
-                 :reason :env2-missing-signer
-                 :diagnose (fallback-diag :env2-missing-signer)}
+          (let [family (:family conv)]
+            (cond
+              (not (and (map? signer)
+                        (keyword? (:signer-alg signer))
+                        (some? (:signer-pk signer))
+                        (some? (:signer-sk signer))))
+              {:ok? false
+               :wire-version :v1
+               :reason :env2-missing-signer
+               :diagnose (fallback-diag :env2-missing-signer)}
 
-                (and (not (true? (:allow-v0? opts)))
-                     (not (principal/pqc-signer-alg? (:signer-alg signer))))
-                {:ok? false
-                 :wire-version :v1
-                 :reason :env2-pqc-signer-required
-                 :diagnose (fallback-diag :env2-pqc-signer-required)}
+              (and (not (true? (:allow-v0? opts)))
+                   (not (principal/pqc-signer-alg? (:signer-alg signer))))
+              {:ok? false
+               :wire-version :v1
+               :reason :env2-pqc-signer-required
+               :diagnose (fallback-diag :env2-pqc-signer-required)}
 
-                :else
-                (let [derived (principal/derive-principal-id (:signer-alg signer) (:signer-pk signer))
-                      from-pid (or (:from opts) (:principal-id derived))]
-                  (if-not (and (string? from-pid) (not (str/blank? from-pid)))
-                    {:ok? false
-                     :wire-version :v1
-                     :reason :env2-invalid-signer-principal
-                     :diagnose (fallback-diag :env2-invalid-signer-principal)}
-                    (let [unsigned (assoc (:envelope conv) :from from-pid)
-                          sres (sign-envelope-v2 unsigned signer opts)]
-                      (if-not (:ok? sres)
-                        {:ok? false
-                         :wire-version :v1
-                         :reason (or (:error sres) :env2-sign-failed)
-                         :diagnose (fallback-diag (or (:error sres) :env2-sign-failed))}
-                        (let [signed-env (:envelope sres)
-                              vres (validate-envelope-v2 signed-env {:from-wire? true})]
-                          (if-not (:ok? vres)
-                            {:ok? false
-                             :wire-version :v1
-                             :reason (or (:error vres) :env2-invalid-signed-envelope)
-                             :diagnose (fallback-diag (or (:error vres) :env2-invalid-signed-envelope))}
-                            {:ok? true
-                             :wire-version :v2
-                             :family family
-                             :envelope signed-env}))))))))))))))
+              :else
+              (let [derived (principal/derive-principal-id (:signer-alg signer) (:signer-pk signer))
+                    from-pid (or (:from opts) (:principal-id derived))]
+                (if-not (and (string? from-pid) (not (str/blank? from-pid)))
+                  {:ok? false
+                   :wire-version :v1
+                   :reason :env2-invalid-signer-principal
+                   :diagnose (fallback-diag :env2-invalid-signer-principal)}
+                  (let [unsigned (assoc (:envelope conv) :from from-pid)
+                        sres (sign-envelope-v2 unsigned signer opts)]
+                    (if-not (:ok? sres)
+                      {:ok? false
+                       :wire-version :v1
+                       :reason (or (:error sres) :env2-sign-failed)
+                       :diagnose (fallback-diag (or (:error sres) :env2-sign-failed))}
+                      (let [signed-env (:envelope sres)
+                            vres (validate-envelope-v2 signed-env {:from-wire? true})]
+                        (if-not (:ok? vres)
+                          {:ok? false
+                           :wire-version :v1
+                           :reason (or (:error vres) :env2-invalid-signed-envelope)
+                           :diagnose (fallback-diag (or (:error vres) :env2-invalid-signed-envelope))}
+                          {:ok? true
+                           :wire-version :v2
+                           :family family
+                           :envelope signed-env})))))))))))))
 
 (defn apply-unpin-epoch
   "Operator forward-fix hatch (`D4`, `--envelope-v2-unpin-epoch`): clears pins recorded at

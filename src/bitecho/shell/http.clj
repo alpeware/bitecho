@@ -1389,7 +1389,7 @@
                  env (if (map? parsed-json)
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
-                 v1-downgrade-rejected?
+                 v1-res
                  (when-not replicated?
                    (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
                          pol (server-shared/resolve-server-shadow-pin-policy (assoc config :relay-state @relay-atom) live-st)
@@ -1398,9 +1398,9 @@
                                    env (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")
                                    {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
                      (when-let [v1-ev (server-shared/auth-src->v1-metric-event auth-src)]
-                       (boolean (:downgrade-rejected? (rec! v1-ev))))))]
-             (if v1-downgrade-rejected?
-               (send-http-err! exchange 403 "env2-downgrade-rejected")
+                       (rec! v1-ev))))]
+             (if (:downgrade-rejected? v1-res)
+               (send-http-err! exchange 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-downgrade-rejected)))
                (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
                      rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
                                  (assoc :trusted-socket-addr (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")))

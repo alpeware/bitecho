@@ -1822,7 +1822,7 @@
         channels (:active-channels node)
         mesh-peers (get-in node [:mesh-conns :peers] {})
         relay-url (:relay-url node)
-        dual-relay? (boolean (and (:p2p-broadcast? env)
+        dual-relay? (boolean (and (hub-dispatch/env-routing-hint env :p2p-broadcast?)
                                   (string? relay-url)
                                   (not (str/blank? relay-url))))
         wire-bytes (encode-browser-wire-envelope! node-atom env nil)
@@ -1898,7 +1898,7 @@
                                            peer-id (assoc :peer-id peer-id))))
         mesh-fallback! #(assoc (send-to-all-channels! node-atom env) :p2p-direct? false :p2p-peers-targeted 0)]
     (cond
-      (:p2p-broadcast? env)
+      (hub-dispatch/env-routing-hint env :p2p-broadcast?)
       (let [open-chans (into [] (keep (fn [e] (when-let [dc (:channel e)] (when (= (.-readyState dc) "open") dc)))
                                       (vals (or (:p2p-channels @node-atom) {}))))
             wire-bytes (encode-browser-wire-envelope! node-atom env nil)
@@ -1917,8 +1917,9 @@
          :error (when-not (or (:mesh-submitted? mesh-res) (pos? p2p-sent))
                   (or (:error mesh-res) "broadcast-fanout-failed"))})
 
-      (:p2p-direct? env)
-      (let [peer-pk (hub-common/normalize-pubkey-hex (:p2p-peer env))
+      (hub-dispatch/env-routing-hint env :p2p-direct?)
+      (let [peer-pk (hub-common/normalize-pubkey-hex (hub-dispatch/env-routing-hint env :p2p-peer))
+            p2p-sid (hub-dispatch/env-routing-hint env :p2p-session-id)
             entry (get-in @node-atom [:p2p-channels peer-pk])
             dc (:channel entry)]
         (if (and dc (= (.-readyState dc) "open"))
@@ -1930,15 +1931,15 @@
             (if p2p-ok?
               (do
                 (apply-p2p-liveness-event! node-atom {:type :p2p-tx :peer-pk peer-pk
-                                                      :session-id (or (:p2p-session-id env) (:session-id entry))
+                                                      :session-id (or p2p-sid (:session-id entry))
                                                       :generation (long (or (:generation entry) 1))
                                                       :expects-ack? (browser/p2p-tx-expects-ack? env)
                                                       :now-ms (.now js/Date)})
                 {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil})
               (mesh-fallback!)))
           (do
-            (when (:p2p-session-id env)
-              (set-p2p-channel-state node-atom (:p2p-session-id env) false {:error "no-direct-route"}))
+            (when p2p-sid
+              (set-p2p-channel-state node-atom p2p-sid false {:error "no-direct-route"}))
             (mesh-fallback!))))
 
       :else (mesh-fallback!))))
@@ -2409,7 +2410,8 @@
           (emit-browser-event! node-atom (assoc (:diagnose decode-res) :timestamp-ms (.now js/Date)))
           nil)
         (let [env env-val
-              env2-kind (:env2-kind decode-res)]
+              env2-kind (:env2-kind decode-res)
+              bind-info (hub-dispatch/unwrap-p2p-link-bind-frame env)]
           (cond
             (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
             (do
@@ -2420,31 +2422,27 @@
                      {:authenticated? false})
               (resolve-wire-rpc! node-atom env))
 
-            (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
-            (let [sender-pk (hub-common/normalize-pubkey-hex (:sender env))
-                  sid (:session-id env)
-                  sess (ls-get node-atom :sessions sid)
-                  expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
-                  p2p-phase (when sess (get-in sess [:p2p :phase]))
-                  verified? (boolean (verify-p2p-link-bind env))
-                  updated (swap! node-atom browser/record-browser-inbound-env2-event
-                                 env env2-kind core-mesh/record-shadow-pin-observation
-                                 {:authenticated? verified?})]
-              (if (:last-env2-downgrade-rejected? updated)
-                (emit-browser-event! node-atom {:effect :diagnose :reason :env2-downgrade-rejected
-                                                :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)})
-                (if (and verified?
-                         (some? sess)
-                         (= "open" (:state sess))
-                         (= sender-pk expected-peer)
-                         (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
-                  (do
-                    (apply-p2p-liveness-event! node-atom {:type :p2p-open
-                                                          :session-id sid
-                                                          :peer sender-pk
-                                                          :now-ms (.now js/Date)})
-                    (set-p2p-channel-state node-atom sid true nil))
-                  (inc-ls-diag! node-atom :p2p-signaling-rejected))))
+            bind-info
+            (let [{:keys [v2? valid-v2?] bind-ev :event} bind-info
+                  sender-pk (when (map? bind-ev) (hub-common/normalize-pubkey-hex (:sender bind-ev)))
+                  sid (:session-id bind-ev)
+                  sess (when sid (ls-get node-atom :sessions sid))
+                  verified? (boolean (and valid-v2? (map? bind-ev) (verify-p2p-link-bind bind-ev)))]
+              (if-not valid-v2?
+                (do (swap! node-atom browser/bump-browser-env2-counter :env2-rejected-count)
+                    (inc-ls-diag! node-atom :p2p-signaling-rejected))
+                (let [pin-env (if v2? (assoc bind-ev :from (or (:from env) sender-pk)) bind-ev)
+                      updated (swap! node-atom browser/record-browser-inbound-env2-event
+                                     pin-env env2-kind core-mesh/record-shadow-pin-observation {:authenticated? verified?})]
+                  (cond
+                    (:last-env2-downgrade-rejected? updated)
+                    (emit-browser-event! node-atom {:effect :diagnose
+                                                    :reason (or (:last-env2-downgrade-reason updated) :env2-downgrade-rejected)
+                                                    :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)})
+                    (browser/p2p-link-bind-admissible? sess sender-pk verified?)
+                    (do (apply-p2p-liveness-event! node-atom {:type :p2p-open :session-id sid :peer sender-pk :now-ms (.now js/Date)})
+                        (set-p2p-channel-state node-atom sid true nil))
+                    :else (inc-ls-diag! node-atom :p2p-signaling-rejected)))))
 
             :else
             (let [node @node-atom

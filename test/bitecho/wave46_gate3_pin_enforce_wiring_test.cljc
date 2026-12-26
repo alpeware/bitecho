@@ -131,12 +131,12 @@
                                       (true? (:downgrade-rejected? r-enf))
                                       (= 1 (:env2-rejected-count (:metrics r-enf)))
                                       (= :env2-downgrade-rejected (get-in r-enf [:downgrade-diag :reason]))
-                                      (false? (:downgrade-rejected? r-gossip))
-                                      (= 0 (:env2-rejected-count (:metrics r-gossip)))
-                                      (false? (:downgrade-rejected? r-unp))
-                                      (= 0 (:env2-rejected-count (:metrics r-unp)))
-                                      (false? (:downgrade-rejected? r-unpin))
-                                      (= 0 (:env2-rejected-count (:metrics r-unpin))))))))]
+                                      (true? (:downgrade-rejected? r-gossip))
+                                      (= 1 (:env2-rejected-count (:metrics r-gossip)))
+                                      (true? (:downgrade-rejected? r-unp))
+                                      (= 1 (:env2-rejected-count (:metrics r-unp)))
+                                      (true? (:downgrade-rejected? r-unpin))
+                                      (= 1 (:env2-rejected-count (:metrics r-unpin))))))))]
       (is (true? (:pass? res)) (pr-str res)))))
 
 (deftest prop-wave46-light-node-wire-ingress-enforces-pinned-unicast-downgrade
@@ -153,7 +153,7 @@
                       pk-unp (:private-key kp-unp))
           v1-gossip-env (core-mesh/wrap-agent-event
                          {:type :receive-gossip :subnet-id "chat/simon-nexus-axiom"
-                          :message {:type :broadcast :subnet-id "chat/simon-nexus-axiom" :seq 1}}
+                          :message {:payload {:type :p2p-broadcast :subnet-id "chat/simon-nexus-axiom" :seq 1}}}
                          pk-pinned (:private-key kp-pinned))
           [pinned-e2 _] (env2/record-shadow-pin-observation
                          (env2/init-peer-wire-caps {:pin-persist? true})
@@ -182,8 +182,10 @@
           res-gossip (hub-wire/handle-wire-payload base-st v1-gossip-env nil {:transport :relay} cbs)]
       (is (= 1 (get-in res-pinned [:state :diagnostics :env2-rejected-count])))
       (is (= "env2-downgrade-rejected" (get (first (:stdout-events res-pinned)) "reason")))
-      (is (= 0 (long (or (get-in res-unp [:state :diagnostics :env2-rejected-count]) 0))))
-      (is (= 0 (long (or (get-in res-gossip [:state :diagnostics :env2-rejected-count]) 0)))))))
+      (is (= 1 (long (or (get-in res-unp [:state :diagnostics :env2-rejected-count]) 0))))
+      (is (= "env2-v1-wire-retired" (get (first (:stdout-events res-unp)) "reason")))
+      (is (= 1 (long (or (get-in res-gossip [:state :diagnostics :env2-rejected-count]) 0))))
+      (is (= "env2-downgrade-rejected" (get (first (:stdout-events res-gossip)) "reason"))))))
 
 (deftest wave46-browser-policy-alignment-test
   (testing "Browser policy aligns with Gate 3 enforcing status while default stays shadow-disabled / emit=false"

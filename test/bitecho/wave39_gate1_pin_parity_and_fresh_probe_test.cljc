@@ -208,9 +208,7 @@
                               (= :v1 sel))
                          (and fired?
                               (= 1 @probe-calls)
-                              (if relay-v2-read?
-                                (= :v2 sel)
-                                (= :v1 sel))))))))
+                              (= :v2 sel)))))))
 
 ;; =============================================================================
 ;; 4. Unit Tests: Unwrap v1 Metric Event, Hub Persistence & Ops Parity

@@ -2563,8 +2563,6 @@
          valid-v1-sig? (boolean (and (map? decoded)
                                      (not v2-candidate?)
                                      (verify-envelope-signature decoded)))
-         v1-mixed-gossip? (boolean (and valid-v1-sig? (env2/v1-mixed-subnet-gossip-frame? decoded)))
-         v1-sub-id (when v1-mixed-gossip? (env2/extract-v1-mixed-gossip-subnet-id decoded))
          v1-ev-type (when valid-v1-sig?
                       (let [et (or (get-in decoded [:event :type]) (:type decoded) (:bitecho/type decoded))]
                         (when (keyword? et) et)))
@@ -2580,8 +2578,6 @@
                 :traffic-class :zero-burn-relay-authenticated
                 :source-id (str "principal:" verified-principal)
                 :source-pubkey verified-principal}
-         (not v2-verified-sender) (assoc :v1-mixed-subnet-gossip? v1-mixed-gossip?)
-         (and (not v2-verified-sender) (string? v1-sub-id)) (assoc :subnet-id v1-sub-id)
          (and (not v2-verified-sender) (keyword? v1-ev-type)) (assoc :event-type v1-ev-type))
        {:authenticated? false
         :traffic-class :unauthenticated-ingress

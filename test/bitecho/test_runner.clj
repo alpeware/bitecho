@@ -288,6 +288,7 @@
             [bitecho.wave46b-relay-poll-backoff-test]
             [bitecho.wave47-gate4-pre-auth-cookie-test]
             [bitecho.wave48-browser-env2-cutover-test]
+            [bitecho.wave49-v1-wire-and-d5-deletion-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
             [bitecho.wave9a-ancestor-ingest-shortcircuit-test]
             [bitecho.wave9c-relay-poll-cursor-test]

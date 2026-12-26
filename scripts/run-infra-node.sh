@@ -71,6 +71,16 @@ check_node_preflight() {
   return 0
 }
 
+INFRA_FLAGS=(
+  --keystore-passphrase-file /var/lib/clj-web/identity/keystore.pass
+  --require-pqc
+  --require-pqc-validator-qc
+  --envelope-v2-emit=true
+  --envelope-v2-pin-persist=true
+  --envelope-v2-pin-enforce=true
+  --pre-auth-cookie-enforce=true
+)
+
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"
   if check_node_preflight "${RESOLVED_NODE}"; then
@@ -84,7 +94,7 @@ if [[ "${RUNTIME}" == "nodejs" ]]; then
     export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-16384}"
     NODE_MAX_OLD_SPACE_MB="${BITECHO_NODE_MAX_OLD_SPACE_MB:-384}"
     # Exit 75 triggers OpenRC supervise-daemon respawn after unified pointer advance (P-HOST-6)
-    exec "${RESOLVED_NODE}" --expose-gc "--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}" "${NODE_BUNDLE}" infra-node "${CONFIG_FILE}"
+    exec "${RESOLVED_NODE}" --expose-gc "--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}" "${NODE_BUNDLE}" infra-node "${CONFIG_FILE}" "${INFRA_FLAGS[@]}"
   else
     echo '{"event":"runtime-fallback","from":"nodejs","to":"jvm"}' >&2
     RUNTIME="jvm"
@@ -104,4 +114,4 @@ exec "${JAVA_BIN}" \
   --enable-native-access=ALL-UNNAMED \
   --add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED \
   --add-exports=java.base/sun.security.x509=ALL-UNNAMED \
-  -jar "${JVM_JAR}" infra-node "${CONFIG_FILE}"
+  -jar "${JVM_JAR}" infra-node "${CONFIG_FILE}" "${INFRA_FLAGS[@]}"

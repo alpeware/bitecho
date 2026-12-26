@@ -3379,7 +3379,7 @@
                       peer-close! #(try (on-close-fn {:type :on-close}) (catch :default _ nil))
                       my-gen (ln-shared/register-p2p-peer-and-bind!
                               state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                              peer-send! peer-close! {:transport "https" :relay-url active-url}
+                              peer-send! peer-close! {:transport "https" :relay-url active-url :env2-ctx (:env2-ctx dial-info)}
                               assigned-gen build-p2p-link-bind-envelope state-file save-light-state-async!)
                       since-mseq (make-io-cell 0)
                       since-bseq (make-io-cell 0)
@@ -3448,7 +3448,7 @@
                              (when-let [t @timer] (js/clearTimeout t) (reset! timer nil))
                              (ln-shared/register-p2p-peer-and-bind!
                               state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                              peer-send! peer-close! {:transport (name transport)}
+                              peer-send! peer-close! {:transport (name transport) :env2-ctx (:env2-ctx dial-info)}
                               assigned-gen build-p2p-link-bind-envelope state-file save-light-state-async!)
                              (on-result true)))
               callbacks {:on-open on-opened!

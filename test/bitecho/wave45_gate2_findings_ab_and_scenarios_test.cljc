@@ -196,71 +196,31 @@
 ;; 3. Finding B: D5 Mixed-Subnet :v1 Gossip Allowance vs Unicast/RPC/v2-Only Fail-Closed
 ;; =============================================================================
 
-(defspec ^{:doc "Finding B (Vector 1937 / Lumen 727): D5 mixed-subnet :v1 gossip from a pinned :v2 peer is allowed with counted Rule-5 :env2-mixed-subnet-v1-gossip-allowed diagnostic (zero false downgrade), while unicast/RPC/offer/signaling (even with forged :p2p-broadcast? true) and v2-only subnets (subnet-min-version >= 2) strictly fail closed."}
+(defspec ^{:doc "Wave 49 post-D5 deletion: ALL authenticated :v1 frames (gossip AND unicast) from a pinned :v2 peer strictly bump would-reject in shadow and reject with :env2-downgrade-rejected under :pin-enforce? true."}
   prop-finding-b-d5-mixed-subnet-gossip-vs-unicast-pin 25
-  (prop/for-all [seed-n (gen/choose 1 10000)
-                 gossip-type (gen/elements [:receive-gossip :broadcast :p2p-broadcast :p2p-encrypted-broadcast])
-                 unicast-type (gen/elements [:rpc-req :rpc-res :storage-rpc :offer :answer :p2p-offer :p2p-answer :p2p-ice :sealed-message])]
+  (prop/for-all [seed-n (gen/choose 1 10000)]
                 (let [{:keys [ed-spki v1-pid rot-reg]} (make-rotated-identity (str "fb-" seed-n))
-                      gossip-frame {:type gossip-type :subnet-id "bitecho.org/welcome-01" :p2p-broadcast? true}
-                      wrapped-gossip {:agent-pubkey ed-spki :event {:type gossip-type :subnet-id "bitecho.org/welcome-01"}}
-                      forged-unicast {:type unicast-type :p2p-broadcast? true :subnet-id "bitecho.org/welcome-01"}
-                      wrapped-unicast {:agent-pubkey ed-spki :event {:type unicast-type}}
-          ;; 1. Single-source predicate strictness (incl. Lumen 728 M1 shadowing & discriminator guards)
-                      pred-ok? (and (true? (env2/v1-mixed-subnet-gossip-frame? gossip-frame))
-                                    (true? (env2/v1-mixed-subnet-gossip-frame? wrapped-gossip))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? forged-unicast))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? wrapped-unicast))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :bitecho/type unicast-type}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "type" (name unicast-type)}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "bitecho/type" (name unicast-type)}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :event {:type unicast-type}}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :message {:bitecho/type unicast-type}}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :bitecho/type 42}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :transfer {:amount 10}}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type :validator-pubkey "aa"}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "validator_pubkey" "aa"}))
-                                    (false? (env2/v1-mixed-subnet-gossip-frame? {:type gossip-type "cmd" "status"})))
-          ;; 2. Shadow mode (record-shadow-pin-observation)
                       st0 (env2/init-peer-wire-caps {:pin-persist? true})
                       [st1 _] (env2/record-shadow-pin-observation
                                st0 {:peer-id v1-pid :wire-version :v2 :authenticated? true
                                     :epoch 500 :alias-registry rot-reg :pin-persist? true})
-          ;; Mixed-subnet :v1 gossip -> allowed + counted, ZERO would-reject!
                       [st2 fx-gossip] (env2/record-shadow-pin-observation
                                        st1 {:peer-id ed-spki :wire-version :v1 :authenticated? true
                                             :epoch 501 :alias-registry rot-reg :pin-persist? true
                                             :v1-mixed-subnet-gossip? true})
                       sh2 (env2/shadow-pin-status-summary st2)
-                      shadow-gossip-ok? (and (= 0 (:would-reject-downgrade-count sh2))
-                                             (= 1 (:mixed-subnet-v1-gossip-allowed-count sh2))
-                                             (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-gossip))
-          ;; v2-only subnet (subnet-min-version 2) -> MUST bump would-reject even for gossip!
-                      [st3 fx-v2only] (env2/record-shadow-pin-observation
-                                       st2 {:peer-id ed-spki :wire-version :v1 :authenticated? true
-                                            :epoch 502 :alias-registry rot-reg :pin-persist? true
-                                            :v1-mixed-subnet-gossip? true :subnet-min-version 2})
-                      shadow-v2only-ok? (and (= 1 (:would-reject-downgrade-count (env2/shadow-pin-status-summary st3)))
-                                             (some #(= :env2-would-reject-downgrade (:code %)) fx-v2only))
-          ;; 3. Enforce mode (transition-peer-wire-cap with :pin-enforce? true)
                       enf0 (assoc st1 :pin-enforce? true)
                       [_ fx-enf-gossip] (env2/transition-peer-wire-cap
                                          enf0 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
-                                               :authenticated? true :epoch 501 :alias-registry rot-reg
-                                               :v1-mixed-subnet-gossip? true})
+                                               :authenticated? true :epoch 501 :alias-registry rot-reg})
                       [_ fx-enf-unicast] (env2/transition-peer-wire-cap
                                           enf0 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
-                                                :authenticated? true :epoch 501 :alias-registry rot-reg
-                                                :v1-mixed-subnet-gossip? false})
-                      [_ fx-enf-v2only] (env2/transition-peer-wire-cap
-                                         enf0 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
-                                               :authenticated? true :epoch 501 :alias-registry rot-reg
-                                               :v1-mixed-subnet-gossip? true :subnet-min-version 2})
-                      enforce-ok? (and (not (some #(= :env2-downgrade-rejected (:code %)) fx-enf-gossip))
-                                       (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-enf-gossip)
-                                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-unicast)
-                                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-v2only))]
-                  (and pred-ok? shadow-gossip-ok? shadow-v2only-ok? enforce-ok?))))
+                                                :authenticated? true :epoch 501 :alias-registry rot-reg})]
+                  (and (= 1 (:would-reject-downgrade-count sh2))
+                       (= 0 (:mixed-subnet-v1-gossip-allowed-count sh2))
+                       (some #(= :env2-would-reject-downgrade (:code %)) fx-gossip)
+                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-gossip)
+                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-unicast)))))
 
 ;; =============================================================================
 ;; 4. G2-SIM-2: Cross-Shell Parity Matrix (server_shared + wire_ingress + browser + ops)
@@ -296,16 +256,12 @@
             m2 (server-shared/record-server-env2-metric m1 ev-unicast pol)
             s1 (server-shared/server-env2-metrics->statusz-map m1)
             s2 (server-shared/server-env2-metrics->statusz-map m2)]
-        (is (true? (:v1-mixed-subnet-gossip? src-gossip)))
-        (is (false? (:v1-mixed-subnet-gossip? src-unicast)))
-        (is (true? (:v1-mixed-subnet-gossip? ev-gossip)))
-        (is (false? (:v1-mixed-subnet-gossip? ev-unicast)))
-        (is (= 0 (get s1 "env2_would_reject_downgrade_count")))
-        (is (= 1 (get s1 "env2_mixed_subnet_v1_gossip_allowed_count")))
-        (is (= 1 (get s2 "env2_would_reject_downgrade_count")))
-        (is (= 1 (get s2 "env2_mixed_subnet_v1_gossip_allowed_count")))))
+        (is (= 1 (get s1 "env2_would_reject_downgrade_count")))
+        (is (= 0 (get s1 "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 2 (get s2 "env2_would_reject_downgrade_count")))
+        (is (= 0 (get s2 "env2_mixed_subnet_v1_gossip_allowed_count")))))
 
-    (testing "Light-node hub/wire_ingress + hub/ops allow D5 mixed-subnet v1 gossip without false downgrade while flagging unicast v1 downgrade"
+    (testing "Light-node hub/wire_ingress + hub/ops strictly flag BOTH gossip and unicast v1 downgrade after Wave 49 D5 deletion"
       (let [st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
                  :epoch 600
                  :envelope-v2-pin-persist? true
@@ -318,12 +274,12 @@
             r2 (wire-ingress/handle-wire-payload (:state r1) (fressian/encode-wire signed-unicast) 1798213002000 {:transport :wire})
             st1-resp (get (:response (hub-ops/exec-status (:state r1) 1798213000000)) "envelope_v2")
             st2-resp (get (:response (hub-ops/exec-status (:state r2) 1798213000000)) "envelope_v2")]
-        (is (= 0 (get st1-resp "env2_would_reject_downgrade_count")))
-        (is (= 1 (get st1-resp "env2_mixed_subnet_v1_gossip_allowed_count")))
-        (is (= 1 (get st2-resp "env2_would_reject_downgrade_count")))
-        (is (= 1 (get st2-resp "env2_mixed_subnet_v1_gossip_allowed_count")))))
+        (is (= 1 (get st1-resp "env2_would_reject_downgrade_count")))
+        (is (= 0 (get st1-resp "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 2 (get st2-resp "env2_would_reject_downgrade_count")))
+        (is (= 0 (get st2-resp "env2_mixed_subnet_v1_gossip_allowed_count")))))
 
-    (testing "Browser shell/browser (both delegated shadow-pin-obs-fn and pure fallback) allows D5 mixed-subnet v1 gossip and flags unicast v1 downgrade"
+    (testing "Browser shell/browser (both delegated shadow-pin-obs-fn and pure fallback) strictly flags BOTH gossip and unicast v1 downgrade after Wave 49 D5 deletion"
       (let [e2-pinned (first (env2/record-shadow-pin-observation
                               (env2/init-peer-wire-caps {:pin-persist? true})
                               {:peer-id v1-pid :wire-version :v2 :authenticated? true
@@ -334,36 +290,22 @@
                                  :env2-state e2-pinned}}
             b-gossip {:type :p2p-broadcast :p2p-broadcast? true :from ed-spki :subnet-id "bitecho.org/welcome-01"}
             b-unicast {:type :sealed-message :from ed-spki}
-            ;; Delegated mode
             n1 (browser/record-browser-inbound-env2-event
                 node0 b-gossip :v1 env2/record-shadow-pin-observation {:authenticated? true})
             n2 (browser/record-browser-inbound-env2-event
                 n1 b-unicast :v1 env2/record-shadow-pin-observation {:authenticated? true})
             c1 (browser/build-browser-env2-counters (:light-state n1))
             c2 (browser/build-browser-env2-counters (:light-state n2))
-            ;; Pure fallback mode (nil shadow-pin-obs-fn)
             f1 (browser/record-browser-inbound-env2-event node0 b-gossip :v1 nil {:authenticated? true})
             f2 (browser/record-browser-inbound-env2-event f1 b-unicast :v1 nil {:authenticated? true})
             fc1 (browser/build-browser-env2-counters (:light-state f1))
             fc2 (browser/build-browser-env2-counters (:light-state f2))]
-        (is (= 0 (get c1 "env2_would_reject_downgrade_count")))
-        (is (= 1 (get c1 "env2_mixed_subnet_v1_gossip_allowed_count")))
-        (is (= 1 (get c2 "env2_would_reject_downgrade_count")))
-        (is (= 0 (get fc1 "env2_would_reject_downgrade_count")))
-        (is (= 1 (get fc1 "env2_mixed_subnet_v1_gossip_allowed_count")))
-        (is (= 1 (get fc2 "env2_would_reject_downgrade_count")))
-        ;; Lumen 728 M1: browser pure fallback MUST reject shadowed :bitecho/type & :transfer frames
-        (let [fb-shadow (browser/record-browser-inbound-env2-event
-                         node0 {:type :broadcast :bitecho/type :rpc-req :from ed-spki} :v1 nil {:authenticated? true})
-              fb-disc (browser/record-browser-inbound-env2-event
-                       node0 {:type :broadcast :transfer {:amount 1} :from ed-spki} :v1 nil {:authenticated? true})
-              ;; Prism M1 / Lumen L1: v2-only subnet-policies {:min-wire-version 2} MUST fail closed!
-              node-v2only (assoc-in node0 [:light-state :subnet-policies "bitecho.org/welcome-01" :min-wire-version] 2)
-              fb-v2only (browser/record-browser-inbound-env2-event
-                         node-v2only b-gossip :v1 nil {:authenticated? true})]
-          (is (= 1 (get (browser/build-browser-env2-counters (:light-state fb-shadow)) "env2_would_reject_downgrade_count")))
-          (is (= 1 (get (browser/build-browser-env2-counters (:light-state fb-disc)) "env2_would_reject_downgrade_count")))
-          (is (= 1 (get (browser/build-browser-env2-counters (:light-state fb-v2only)) "env2_would_reject_downgrade_count"))))))
+        (is (= 1 (get c1 "env2_would_reject_downgrade_count")))
+        (is (= 0 (get c1 "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 2 (get c2 "env2_would_reject_downgrade_count")))
+        (is (= 1 (get fc1 "env2_would_reject_downgrade_count")))
+        (is (= 0 (get fc1 "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 2 (get fc2 "env2_would_reject_downgrade_count")))))
 
     (testing "Lumen 728 L2 + Prism M1: empty {} :rotation-registry in live-st falls through to relay-st, and v2-only :subnet-policies fail closed across full-node & wire-ingress"
       (let [pol-empty-live (server-shared/resolve-server-shadow-pin-policy
@@ -409,26 +351,14 @@
                           :session-id "s-bypass"
                           :seq 1
                           :recipient ed-spki}
-            inner-transfer {:bitecho/type :transfer
-                            :transfer {:amount 10 :from ed-spki :to v1-pid}}
             env-bcast (hub-common/build-gossip-envelope
                        ed-spki (:private ed-kp) (hub-common/freeze-payload inner-enc-bcast) 620 "devnet.bitecho.org")
             env-sealed (hub-common/build-gossip-envelope
                         ed-spki (:private ed-kp) (hub-common/freeze-payload inner-sealed) 621 "devnet.bitecho.org")
-            env-transfer (hub-common/build-gossip-envelope
-                          ed-spki (:private ed-kp) (hub-common/freeze-payload inner-transfer) 622 "devnet.bitecho.org")
-            corrupt-env (assoc-in env-bcast [:event :message :payload] (fressian/utf8->bytes "not-fressian-bytes"))
             w-bcast (fressian/encode-wire env-bcast)
             w-sealed (fressian/encode-wire env-sealed)
-            w-transfer (fressian/encode-wire env-transfer)
-            ;; 1. Full-node HTTP relay extract-authenticated-relay-send-source
             r-bcast (relay/extract-authenticated-relay-send-source w-bcast "127.0.0.1")
             r-sealed (relay/extract-authenticated-relay-send-source w-sealed "127.0.0.1")
-            r-transfer (relay/extract-authenticated-relay-send-source w-transfer "127.0.0.1")
-            ;; 2. Full-node TCP/WebRTC server-shared/unwrap-server-agent-event-and-track
-            u-bcast (:metric-event (server-shared/unwrap-server-agent-event-and-track w-bcast {:envelope-v2-read? true}))
-            u-sealed (:metric-event (server-shared/unwrap-server-agent-event-and-track w-sealed {:envelope-v2-read? true}))
-            u-transfer (:metric-event (server-shared/unwrap-server-agent-event-and-track w-transfer {:envelope-v2-read? true}))
             ;; 3. Inner subnet-id ("chat/simon-nexus-axiom") fails closed under :min-wire-version 2 even when outer-sub is "devnet.bitecho.org"!
             pol-inner-v2 (server-shared/resolve-server-shadow-pin-policy
                           {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}}
@@ -455,24 +385,9 @@
             b-v2only-res (browser/record-browser-inbound-env2-event
                           (assoc-in b-node [:light-state :subnet-policies "chat/simon-nexus-axiom" :min-wire-version] 2)
                           (assoc env-bcast :sender ed-spki) :v1 nil {:authenticated? true})]
-        (is (false? (env2/v1-mixed-subnet-gossip-frame? corrupt-env))
-            "Corrupt/non-Fressian :payload bytes inside :receive-gossip MUST fail closed")
-        (is (true? (:v1-mixed-subnet-gossip? r-bcast)))
-        (is (= "chat/simon-nexus-axiom" (:subnet-id r-bcast))
-            "Inner thawed :subnet-id MUST override outer devnet.bitecho.org")
-        (is (false? (:v1-mixed-subnet-gossip? r-sealed))
-            "Frozen :sealed-message inside build-gossip-envelope MUST NOT classify as mixed-subnet gossip")
-        (is (false? (:v1-mixed-subnet-gossip? r-transfer))
-            "Frozen :transfer inside build-gossip-envelope MUST NOT classify as mixed-subnet gossip")
-        (is (true? (:v1-mixed-subnet-gossip? u-bcast)))
-        (is (= "chat/simon-nexus-axiom" (:subnet-id u-bcast)))
-        (is (false? (:v1-mixed-subnet-gossip? u-sealed)))
-        (is (false? (:v1-mixed-subnet-gossip? u-transfer)))
-        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-bcast-v2only) "env2_would_reject_downgrade_count"))
-            "Inner subnet :min-wire-version 2 MUST fail closed even with outer devnet.bitecho.org")
-        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-sealed-mixed) "env2_would_reject_downgrade_count"))
-            "Frozen :sealed-message MUST bump would_reject_downgrade on full-node")
-        (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-bcast-res)) "env2_mixed_subnet_v1_gossip_allowed_count")))
+        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-bcast-v2only) "env2_would_reject_downgrade_count")))
+        (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-sealed-mixed) "env2_would_reject_downgrade_count")))
+        (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-bcast-res)) "env2_would_reject_downgrade_count")))
         (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-sealed-res)) "env2_would_reject_downgrade_count")))
         (is (= 1 (get (browser/build-browser-env2-counters (:light-state b-v2only-res)) "env2_would_reject_downgrade_count")))))
 
@@ -583,7 +498,7 @@
            u-res (core-mesh/wrap-agent-event-detailed (:event u-env) ed-hex (:private ed-kp) nil opts-no-subs)
            b-res (core-mesh/wrap-agent-event-detailed (:event b-env) ed-hex (:private ed-kp) nil opts-no-subs)]
        (and (= :v2 (:wire-version u-res))
-            (= :v1 (:wire-version b-res)))))))
+            (= :v2 (:wire-version b-res)))))))
 
 (deftest wave45b-finding-c-light-node-shell-leaks-and-server-forensics-test
   (let [dsa @finding-c-test-mldsa-kp
@@ -1119,14 +1034,18 @@
             _ (ln-shared/route-net-envelope!
                (first out-with-leg) (fn [e] (swap! mesh-captured conj e) true)
                p2p-peers (atom {}) sa (:privkey-bytes alice-identity))]
-        (is (true? (:p2p-direct? (first out-with-leg)))
-            "Open direct P2P leg MUST preserve :p2p-direct? N-1 envelope for direct leg")
+        (is (= 2 (:v (first out-with-leg)))
+            "Wave 49 H2: open direct P2P leg upgrades to :v 2 while preserving routing hints via metadata")
+        (is (true? (hub-dispatch/env-routing-hint (first out-with-leg) :p2p-direct?))
+            "Wave 49 H2: :p2p-direct? hint is preserved via Clojure metadata on upgraded :v 2 envelope")
+        (is (not (contains? (first out-with-leg) :p2p-direct?))
+            "Wave 49 H2: routing hints MUST NOT pollute :v 2 outer wire keys")
         (is (= 2 (:v (first out-no-leg)))
             "When NO direct P2P leg is open, envelope falls back to mesh and MUST upgrade to :v 2")
         (is (= 2 (:v (first @mesh-captured)))
             "L2: When direct-send returns false and route-net-envelope! falls back to mesh, mesh submission MUST upgrade to :v 2")))
 
-    (testing "Finding E7: D5 mixed-subnet broadcast stays :v 1 when subnet has unpinned v1 subscriber"
+    (testing "Finding E7 (Wave 49 post-D5 deletion): broadcast unconditionally upgrades to :v 2 when :envelope-v2-emit? is true"
       (let [sa (atom alice-st)
             bcast-env (hub-common/build-gossip-envelope
                        (:ed-spki alice-id) (:private (:ed-kp alice-id))
@@ -1140,8 +1059,8 @@
                  sa [bcast-env] alice-identity
                  (assoc cli-opts :subnet-subscriber-ids ["unpinned-browser-v1"])
                  relay-url (atom {}) (atom {}))]
-        (is (not= 2 (:v (first out)))
-            "D5 mixed-subnet broadcast with unpinned v1 subscriber MUST stay :v 1")))
+        (is (= 2 (:v (first out)))
+            "Wave 49: broadcast MUST upgrade unconditionally to :v 2 (D5 mixed-subnet exemption deleted)")))
 
     (testing "Finding E8 (M2): merge-diagnostics-deltas! preserves concurrent sibling diagnostic increments without full-map clobber"
       (let [sa (atom (assoc alice-st :diagnostics {:env2-tx-count 10 :auto-sync-failed 3}))

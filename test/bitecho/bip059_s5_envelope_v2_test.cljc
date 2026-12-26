@@ -510,7 +510,7 @@
             [st4 unpin-fx] (env2/apply-unpin-epoch st3 51)]
         (is (nil? (env2/peer-pin-version st2 peer-root)))
         (is (some #(= :ignored-stale (:code %)) stale-fx))
-        (is (= :v1 gossip-mixed))
+        (is (= :v2 gossip-mixed))
         (is (= :v2 gossip-all-v2))
         (is (= :v2 unicast-v2))
         (is (nil? (env2/peer-pin-version st4 peer-root)))

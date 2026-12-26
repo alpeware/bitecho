@@ -620,7 +620,10 @@
 
 (defn parse-envelope-v2-flags
   "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-emit`,
-   `--envelope-v2-pin-enforce`, `--envelope-v2-pin-persist`, `--envelope-v2-unpin-epoch`)."
+   `--envelope-v2-pin-enforce`, `--envelope-v2-pin-persist`, `--envelope-v2-unpin-epoch`).
+   Note (Wave 49): Under `--envelope-v2-pin-enforce=true`, clearing a `:v 2` peer pin via
+   `--envelope-v2-unpin-epoch` still rejects `:v 1` frames with `:env2-v1-wire-retired`;
+   only `--envelope-v2-pin-enforce=false` re-admits `:v 1` frames."
   [args]
   (let [argv (vec (or args []))
         n (count argv)

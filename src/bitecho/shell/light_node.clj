@@ -2103,7 +2103,7 @@
                               peer-close! #(try (on-close-fn {:type :on-close}) (catch Throwable _ nil))
                               my-gen (ln-shared/register-p2p-peer-and-bind!
                                       state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                                      peer-send! peer-close! {:transport "https" :relay-url relay-base-url}
+                                      peer-send! peer-close! {:transport "https" :relay-url relay-base-url :env2-ctx (:env2-ctx dial-info)}
                                       assigned-gen build-p2p-link-bind-envelope nil nil)]
                           (doto (Thread.
                                  ^Runnable
@@ -2160,7 +2160,7 @@
                       (if (= true (deref connected-prom 3000 :timeout))
                         (do (ln-shared/register-p2p-peer-and-bind!
                              state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                             peer-send! peer-close! {:transport (name transport)} assigned-gen build-p2p-link-bind-envelope nil nil)
+                             peer-send! peer-close! {:transport (name transport) :env2-ctx (:env2-ctx dial-info)} assigned-gen build-p2p-link-bind-envelope nil nil)
                             true)
                         (do (try (api/close! client-node) (catch Throwable _ nil)) false)))
                     (catch Throwable _

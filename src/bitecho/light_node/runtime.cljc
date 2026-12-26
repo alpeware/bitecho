@@ -501,7 +501,10 @@
      :import-shuttle-verb? import-shuttle-verb?
      :needs-net? needs-net?
      :deferred-forward? (boolean (and (not needs-net?) import-shuttle-verb? has-envs?))
-     :has-p2p-env? (boolean (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) envs))}))
+     :has-p2p-env? (boolean (some #(let [m (meta %)]
+                                     (or (:p2p-direct? %) (:p2p-broadcast? %)
+                                         (:p2p-direct? m) (:p2p-broadcast? m)))
+                                  envs))}))
 
 (defn merge-p2p-sessions-on-rollback
   "Rolls back light-node state to `prev-state` while preserving any `:p2p` sub-maps

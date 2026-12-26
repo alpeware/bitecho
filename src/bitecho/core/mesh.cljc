@@ -486,6 +486,7 @@
     :refund-intent
     :reconfigure-membership
     :principal-rotate
+    :p2p-link-bind
     :query-chain-state
     :artifact-blob-chunk-req
     :rpc-req
@@ -740,11 +741,16 @@
          (if (= 2 (:wire-version inbound))
            (when (and (map? (:v1-message inbound))
                       (contains? allowed-agent-events (:type (:v1-message inbound))))
-             (-> (:v1-message inbound)
-                 (dissoc :sender-pubkey-bytes :rng)
-                 (assoc :sender (:verified-sender inbound)
-                        :envelope-version 2
-                        :rng (make-event-rng))))
+             (let [v1-msg (:v1-message inbound)
+                   eff-sender (if (and (= :p2p-link-bind (:type v1-msg))
+                                       (string? (:sender v1-msg)))
+                                (:sender v1-msg)
+                                (:verified-sender inbound))]
+               (-> v1-msg
+                   (dissoc :sender-pubkey-bytes :rng)
+                   (assoc :sender eff-sender
+                          :envelope-version 2
+                          :rng (make-event-rng)))))
            (let [msg (when (:v1-message inbound)
                        (fressian/strip-untrusted-crypto-tags (:v1-message inbound)))]
              (when (and (map? msg)
@@ -2494,13 +2500,3 @@
   "Wave 36 pure thin wrapper delegating shadow pin observation to `bitecho.rpc.envelope-v2`."
   [env2-state obs]
   (env2/record-shadow-pin-observation env2-state obs))
-
-(defn v1-mixed-subnet-gossip-frame?
-  "Wave 45 Finding B thin wrapper delegating `:v 1` mixed-subnet gossip classification to `bitecho.rpc.envelope-v2`."
-  [m]
-  (env2/v1-mixed-subnet-gossip-frame? m))
-
-(defn extract-v1-mixed-gossip-subnet-id
-  "Wave 45 Finding B thin wrapper delegating inner-first `:subnet-id` extraction to `bitecho.rpc.envelope-v2`."
-  [m]
-  (env2/extract-v1-mixed-gossip-subnet-id m))

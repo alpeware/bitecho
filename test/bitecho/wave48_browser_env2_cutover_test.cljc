@@ -101,10 +101,10 @@
       (is (true? (:last-env2-downgrade-rejected? n2)))
       (is (= 1 (get-in n2 [:light-state :diagnostics :env2-rejected-count])))
       (is (= 1 (get-in n2 [:light-state :diagnostics :env2-would-reject-downgrade-count])))
-      (is (false? (:last-env2-downgrade-rejected? n3)))
+      (is (true? (:last-env2-downgrade-rejected? n3)))
       (is (= 1 (get-in n3 [:light-state :diagnostics :env2-unpinned-v1-rx-count])))
-      (is (false? (:last-env2-downgrade-rejected? n4)))
-      (is (= 1 (get-in n4 [:light-state :diagnostics :env2-mixed-subnet-v1-gossip-allowed])))
+      (is (true? (:last-env2-downgrade-rejected? n4)))
+      (is (nil? (get-in n4 [:light-state :diagnostics :env2-mixed-subnet-v1-gossip-allowed])))
       (is (false? (:last-env2-downgrade-rejected? s2)))
       (is (zero? (long (get-in s2 [:light-state :diagnostics :env2-rejected-count] 0)))))))
 

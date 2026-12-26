@@ -980,33 +980,27 @@
                     (string? (:authenticated-sender unwrap-res))
                     (not (str/blank? (:authenticated-sender unwrap-res))))
              (if eff-pin-track?
-               (let [mixed-gossip? (core-mesh/v1-mixed-subnet-gossip-frame? msg)
-                     sub-id (when mixed-gossip? (core-mesh/extract-v1-mixed-gossip-subnet-id msg))
-                     sub-min-v (when (string? sub-id)
-                                 (get-in state [:subnet-policies sub-id :min-wire-version]))
-                     [next-env2 fx] (core-mesh/record-shadow-pin-observation
+               (let [[next-env2 fx] (core-mesh/record-shadow-pin-observation
                                      (:env2-state state)
-                                     (cond-> {:peer-id (:authenticated-sender unwrap-res)
-                                              :wire-version :v1
-                                              :authenticated? true
-                                              :epoch (or (:epoch state) (:finalized-epoch state) 0)
-                                              :alias-registry (:rotation-registry state)
-                                              :pin-persist? true
-                                              :unpin-epoch eff-unpin-epoch
-                                              :v1-mixed-subnet-gossip? mixed-gossip?
-                                              :transport-tag (or (:transport transport-opts) :wire)}
-                                       (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))
+                                     {:peer-id (:authenticated-sender unwrap-res)
+                                      :wire-version :v1
+                                      :authenticated? true
+                                      :epoch (or (:epoch state) (:finalized-epoch state) 0)
+                                      :alias-registry (:rotation-registry state)
+                                      :pin-persist? true
+                                      :pin-enforce? eff-pin-enforce?
+                                      :unpin-epoch eff-unpin-epoch
+                                      :transport-tag (or (:transport transport-opts) :wire)})
                      downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
-                     mixed-allowed? (boolean (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx))
-                     rej? (and eff-pin-enforce? downgrade?)]
+                     v1-retired? (boolean (some #(= :env2-v1-wire-retired (:code %)) fx))
+                     rej-reason (when eff-pin-enforce?
+                                  (cond downgrade? :env2-downgrade-rejected
+                                        v1-retired? :env2-v1-wire-retired))]
                  [(cond-> (-> (assoc state :env2-state next-env2)
-                              (hub-common/bump-diag (cond
-                                                      downgrade? :env2-would-reject-downgrade-count
-                                                      mixed-allowed? :env2-mixed-subnet-v1-gossip-allowed
-                                                      :else :env2-unpinned-v1-rx-count)))
-                    rej? (hub-common/bump-diag :env2-rejected-count)
-                    rej? (hub-common/bump-diag :env2-downgrade-rejected))
-                  rej?])
+                              (hub-common/bump-diag (if downgrade? :env2-would-reject-downgrade-count :env2-unpinned-v1-rx-count)))
+                    rej-reason (hub-common/bump-diag :env2-rejected-count)
+                    rej-reason (hub-common/bump-diag rej-reason))
+                  rej-reason])
                [(hub-common/bump-diag state :env2-unpinned-v1-rx-count) false])
              [state false]))]
      (cond
@@ -1014,7 +1008,7 @@
        {:state state
         :net-envelopes []
         :stdout-events [{"event" "wire-ingress-dropped"
-                         "reason" "env2-downgrade-rejected"
+                         "reason" (name (if (keyword? downgrade-rejected?) downgrade-rejected? :env2-downgrade-rejected))
                          "wire_version" "v1"}]}
 
        (not (map? msg))
