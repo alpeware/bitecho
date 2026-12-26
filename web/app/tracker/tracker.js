@@ -541,6 +541,7 @@
   async function requestStandaloneReadOnly() {
     const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
     const customUrl = params && params.get("snapshot");
+    let sawForbidden = false;
     if (isSafeSnapshotUrl(customUrl)) {
       const r = await fetch(customUrl);
       if (r.ok) {
@@ -549,6 +550,7 @@
         await verifyCidSha256(text, cid);
         return { text: text, cid: cid, transport: "Standalone Snapshot" };
       }
+      if (r.status === 403) sawForbidden = true;
     }
 
     const origins = [];
@@ -564,20 +566,29 @@
       try {
         const ptrUrl = origin + "/artifact/v1/pointer?subnet=" + encodeURIComponent(TRACKER_SUBNET) + "&path=" + encodeURIComponent(TRACKER_PATH);
         const pr = await fetch(ptrUrl);
-        if (!pr.ok) continue;
+        if (!pr.ok) {
+          if (pr.status === 403) sawForbidden = true;
+          continue;
+        }
         const ptrText = await pr.text();
         let ptr = null;
         try { ptr = JSON.parse(ptrText); } catch (_) { ptr = parseEdn(ptrText); }
         const cid = ptr && (ptr.cid || ptr.target || (ptr.pointer && (ptr.pointer["pointer/target"] || ptr.pointer.target)));
         if (!cid) continue;
         const br = await fetch(origin + "/artifact/v1/blob/" + cid);
-        if (!br.ok) continue;
+        if (!br.ok) {
+          if (br.status === 403) sawForbidden = true;
+          continue;
+        }
         const text = await br.text();
         await verifyCidSha256(text, cid);
         return { text: text, cid: cid, transport: "Standalone Read-Only" };
       } catch (_) {
         // try next origin
       }
+    }
+    if (sawForbidden) {
+      throw new Error("Unlock and connect your member identity in /app/ (same browser) so the read-only MCP bridge can sign bitecho.org/dev tracker reads.");
     }
     throw new Error("Unable to load plans/tracker.edn via MCP bridge or standalone read-only endpoints.");
   }

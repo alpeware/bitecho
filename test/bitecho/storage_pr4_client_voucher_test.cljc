@@ -3,12 +3,15 @@
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
+            #?(:clj [clojure.java.shell :as sh])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -602,3 +605,220 @@
              core-src (slurp "src/bitecho/core/infra.cljc")]
          (is (str/includes? shell-src "(core-infra/default-infra-policy opts)"))
          (is (str/includes? core-src "{:pattern \"keys/*\"           :principal {:type :allowlist :signers doc-blog-signers}}"))))))
+
+(defspec ^{:doc "Bug B1: prepare/ensure-self-signed-storage-voucher binds :holder to :holder-id (echp1...) while keeping :issuer = Ed25519 anchor, re-provisions stale mismatched cached vouchers, and verifies cleanly for unrotated Envelope-v2 senders."}
+  prop-b1-self-signed-voucher-holder-id-env2-unrotated 25
+  (let [kp (crypto/generate-keypair "b1-holder-id-ed25519-seed")
+        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        priv (:private kp)
+        derived-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-hex
+                                                                        :privkey-bytes priv}))
+        other-kp (crypto/generate-keypair "b1-other-actor-seed")
+        other-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex (str/lower-case (basalt/bytes->hex (:public other-kp)))
+                                                                      :privkey-bytes (:private other-kp)}))]
+    (prop/for-all [ep (gen/choose 100 500000)
+                   cap (gen/choose 100 200000)
+                   op (gen/elements [:blob-get-chunk :blob-put-chunk :pointer-put :pointer-get])
+                   stale-cached? gen/boolean
+                   pass-holder-id? gen/boolean]
+                  (let [stale-dac (when stale-cached?
+                                    (spend-dac/issue-spend-dac
+                                     pub-hex priv
+                                     {:dac-id (rpc/auto-storage-voucher-dac-id "vdac-browser-storage" (max 1 (- ep 5)) pub-hex)
+                                      :holder pub-hex
+                                      :cap cap
+                                      :issued-epoch (max 1 (- ep 5))
+                                      :expiry-epoch (+ ep 1000)
+                                      :allowed-ops spend-dac/default-faucet-allowed-ops}))
+                        init-st (cond-> {:epoch ep}
+                                  stale-dac (assoc :spend-dacs {(:dac-id stale-dac) stale-dac}))
+                        opts (cond-> {:op op
+                                      :pubkey-hex pub-hex
+                                      :privkey-bytes priv
+                                      :current-epoch ep
+                                      :cap cap
+                                      :req-id "req-b1-1"
+                                      :dac-id-prefix "vdac-browser-storage"}
+                               pass-holder-id? (assoc :holder-id derived-pid))
+                        prep (rpc/prepare-self-signed-storage-voucher-unsigned init-st opts)
+                        ens (rpc/ensure-self-signed-storage-voucher init-st opts)
+                        v (:voucher ens)
+                        expected-holder (if pass-holder-id? derived-pid pub-hex)
+                        v-ok (rpc/verify-storage-rpc-voucher-balance
+                              v
+                              {:current-epoch ep
+                               :trusted-dac-anchors #{pub-hex}
+                               :op op
+                               :require-verified-sender? true
+                               :verified-sender expected-holder})
+                        v-wrong (rpc/verify-storage-rpc-voucher-balance
+                                 v
+                                 {:current-epoch ep
+                                  :trusted-dac-anchors #{pub-hex}
+                                  :op op
+                                  :require-verified-sender? true
+                                  :verified-sender other-pid})]
+                    (and (true? (:ok? prep))
+                         (true? (:ok? ens))
+                         (if pass-holder-id?
+                           (and (true? (:needs-sign? prep))
+                                (true? (:provisioned? ens))
+                                (= derived-pid (:holder v)))
+                           (= pub-hex (:holder v)))
+                         (= pub-hex (:issuer v))
+                         (true? (:ok? v-ok))
+                         (= cap (:balance v-ok))
+                         (false? (:ok? v-wrong))
+                         (= :holder-mismatch (:reason v-wrong)))))))
+
+(defspec ^{:doc "Bug B2: select-storage-rpc-voucher normalizes string-keyed JS explicit vouchers (kebab/snake/camel/wrapped) identically to keyword-keyed EDN vouchers."}
+  prop-b2-select-storage-rpc-voucher-string-keyed-explicit-voucher 30
+  (let [issuer (make-test-keypair)
+        holder (make-test-keypair)]
+    (prop/for-all [ep (gen/choose 100 500000)
+                   cap (gen/choose 50 10000)
+                   spent (gen/choose 0 40)
+                   req-n (gen/choose 1 99999)
+                   op (gen/elements [:blob-get-chunk :blob-put-chunk :pointer-put :pointer-get])
+                   key-style (gen/elements [:kebab-str :snake-str :camel-str :wrapped-kebab-str])
+                   colon-type? gen/boolean]
+                  (let [dac (spend-dac/issue-spend-dac
+                             (:pubkey-hex issuer)
+                             (:privkey-bytes issuer)
+                             {:dac-id (str "dac-b2-" req-n)
+                              :holder (:pubkey-hex holder)
+                              :cap cap
+                              :spent spent
+                              :issued-epoch (max 1 (- ep 10))
+                              :expiry-epoch (+ ep 500)
+                              :allowed-ops #{:blob-get-chunk :blob-put-chunk :pointer-put :pointer-get}})
+                        type-str (if colon-type? ":spend-dac" "spend-dac")
+                        ops-vec (mapv name (:allowed-ops dac))
+                        js-map (case key-style
+                                 :kebab-str
+                                 {"dac-id" (:dac-id dac)
+                                  "type" type-str
+                                  "issuer" (:issuer dac)
+                                  "holder" (:holder dac)
+                                  "cap" (:cap dac)
+                                  "issued-epoch" (:issued-epoch dac)
+                                  "expiry-epoch" (:expiry-epoch dac)
+                                  "spent" (:spent dac)
+                                  "revoked?" false
+                                  "allowed-ops" ops-vec
+                                  "signature" (:signature dac)}
+
+                                 :snake-str
+                                 {"dac_id" (:dac-id dac)
+                                  "type" type-str
+                                  "issuer" (:issuer dac)
+                                  "holder" (:holder dac)
+                                  "cap" (:cap dac)
+                                  "issued_epoch" (:issued-epoch dac)
+                                  "expiry_epoch" (:expiry-epoch dac)
+                                  "spent" (:spent dac)
+                                  "revoked" false
+                                  "allowed_ops" ops-vec
+                                  "signature" (:signature dac)}
+
+                                 :camel-str
+                                 {"dacId" (:dac-id dac)
+                                  "type" type-str
+                                  "issuer" (:issuer dac)
+                                  "holder" (:holder dac)
+                                  "cap" (:cap dac)
+                                  "issuedEpoch" (:issued-epoch dac)
+                                  "expiryEpoch" (:expiry-epoch dac)
+                                  "spent" (:spent dac)
+                                  "revoked" false
+                                  "allowedOps" ops-vec
+                                  "signature" (:signature dac)}
+
+                                 :wrapped-kebab-str
+                                 {"spend-dac"
+                                  {"dac-id" (:dac-id dac)
+                                   "type" type-str
+                                   "issuer" (:issuer dac)
+                                   "holder" (:holder dac)
+                                   "cap" (:cap dac)
+                                   "issued-epoch" (:issued-epoch dac)
+                                   "expiry-epoch" (:expiry-epoch dac)
+                                   "spent" (:spent dac)
+                                   "revoked?" false
+                                   "allowed-ops" ops-vec
+                                   "signature" (:signature dac)}})
+                        req-id (str "b2-req-" req-n)
+                        sel-edn (rpc/select-storage-rpc-voucher {} {:op op :explicit-voucher dac :current-epoch ep :req-id req-id})
+                        sel-js (rpc/select-storage-rpc-voucher {} {:op op :explicit-voucher js-map :current-epoch ep :req-id req-id})
+                        sel-bad (rpc/select-storage-rpc-voucher {} {:op op :explicit-voucher (assoc (if (= key-style :wrapped-kebab-str) (get js-map "spend-dac") js-map) "type" "admission-dac") :current-epoch ep :req-id req-id})
+                        ver (rpc/verify-storage-rpc-voucher-balance
+                             (:voucher sel-js)
+                             {:current-epoch ep
+                              :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                              :op op
+                              :require-verified-sender? true
+                              :verified-sender (:pubkey-hex holder)})]
+                    (and (true? (:ok? sel-edn))
+                         (true? (:ok? sel-js))
+                         (= :explicit (:source sel-js))
+                         (= (:voucher sel-edn) (:voucher sel-js))
+                         (= (:remaining-ech sel-edn) (:remaining-ech sel-js))
+                         (true? (:ok? ver))
+                         (= (- cap spent) (:balance ver))
+                         (false? (:ok? sel-bad))
+                         (= :storage-voucher-ineligible (:error sel-bad)))))))
+
+(deftest b1-b3-browser-voucher-helpers-wiring-and-tracker-403-ux-test
+  (testing "B1 pure helpers: merge-browser-storage-voucher-dacs evicts stale mismatched vdac-browser-storage-* while preserving unrelated entries; best-known-browser-epoch picks max epoch"
+    (let [kp (crypto/generate-keypair "b1-helper-seed")
+          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-hex
+                                                                  :privkey-bytes (:private kp)}))
+          stale-id "vdac-browser-storage-100-aaaaaaaaaaaa"
+          fresh-id "vdac-browser-storage-200-aaaaaaaaaaaa"
+          merged (browser/merge-browser-storage-voucher-dacs
+                  {stale-id {:dac-id stale-id :holder pub-hex :issuer pub-hex}
+                   "vdac-concurrent-existing-1" {:dac-id "vdac-concurrent-existing-1" :holder pub-hex}
+                   "faucet-dac-9" {:dac-id "faucet-dac-9" :holder pub-hex}}
+                  {fresh-id {:dac-id fresh-id :holder pid :issuer pub-hex}}
+                  pid)]
+      (is (not (contains? merged stale-id)) "Stale mismatched vdac-browser-storage-* must be evicted")
+      (is (contains? merged fresh-id) "Fresh echp1-bound voucher must be present")
+      (is (contains? merged "vdac-concurrent-existing-1") "Unrelated existing entry must not be clobbered")
+      (is (contains? merged "faucet-dac-9") "Faucet DAC must be preserved")
+      (is (= 365432 (browser/best-known-browser-epoch {:light-state {:epoch 0 :account {:finalized-epoch 365432}}})))
+      (is (= 365999 (browser/best-known-browser-epoch {:light-state {:epoch 100 :latest-checkpoint {:epoch 365999}}})))
+      (is (= 0 (browser/best-known-browser-epoch {:light-state {}})))))
+  #?(:clj
+     (testing "B1 browser_main.cljs wiring: :holder-id resolution, cold-refresh /statusz epoch fetch, and eager hydrate-browser-live-mldsa65! in init-node"
+       (let [bm-src (slurp "src/bitecho/browser_main.cljs")]
+         (is (str/includes? bm-src "browser/resolve-browser-principal-summary"))
+         (is (str/includes? bm-src ":holder-id"))
+         (is (str/includes? bm-src "browser/merge-browser-storage-voucher-dacs"))
+         (is (str/includes? bm-src "/statusz?format=json"))
+         (let [init-idx (.indexOf bm-src "(defn init-node")
+               poll-idx (.indexOf bm-src "(defn start-browser-relay-poll!")
+               init-body (when (and (>= init-idx 0) (> poll-idx init-idx))
+                           (subs bm-src init-idx poll-idx))]
+           (is (some? init-body))
+           (is (str/includes? init-body "(hydrate-browser-live-mldsa65! node-atom)")
+               "init-node must eagerly hydrate :live-mldsa65 when unlocked")))))
+  #?(:clj
+     (testing "B3 web/app/tracker/tracker.js shows actionable /app/ unlock/pair UX on HTTP 403 while preserving fallback error on non-403"
+       (let [js-script
+             (str "const t = require('./web/app/tracker/tracker.js');"
+                  "(async () => {"
+                  "  global.fetch = async () => ({ ok: false, status: 403, text: async () => 'forbidden' });"
+                  "  let err403 = null;"
+                  "  try { await t.requestStandaloneReadOnly(); } catch (e) { err403 = e.message; }"
+                  "  const expected403 = 'Unlock and connect your member identity in /app/ (same browser) so the read-only MCP bridge can sign bitecho.org/dev tracker reads.';"
+                  "  if (err403 !== expected403) throw new Error('Expected 403 UX message, got: ' + err403);"
+                  "  global.fetch = async () => ({ ok: false, status: 500, text: async () => 'err' });"
+                  "  let err500 = null;"
+                  "  try { await t.requestStandaloneReadOnly(); } catch (e) { err500 = e.message; }"
+                  "  const expected500 = 'Unable to load plans/tracker.edn via MCP bridge or standalone read-only endpoints.';"
+                  "  if (err500 !== expected500) throw new Error('Expected 500 fallback message, got: ' + err500);"
+                  "  console.log('TRACKER_403_UX_OK');"
+                  "})().catch((e) => { console.error(e); process.exit(1); });")
+             res (sh/sh "node" "-e" js-script)]
+         (is (= 0 (:exit res)) (str "tracker.js 403 UX check failed: " (:err res) " " (:out res)))))))

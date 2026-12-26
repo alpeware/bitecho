@@ -4790,6 +4790,34 @@
       :sig-alg eff-alg
       :hybrid-broadcast-pqc? live-ok?})))
 
+(defn best-known-browser-epoch
+  "Pure helper extracting the highest known non-negative consensus epoch from browser node/light-state."
+  [node-snap]
+  (let [ls (when (map? (:light-state node-snap)) (:light-state node-snap))]
+    (long (reduce max 0
+                  (keep #(when (integer? %) (long %))
+                        [(:epoch ls) (:finalized-epoch ls)
+                         (get-in ls [:account :finalized-epoch])
+                         (get-in ls [:latest-checkpoint :epoch])
+                         (:epoch node-snap) (:finalized-epoch node-snap)])))))
+
+(defn merge-browser-storage-voucher-dacs
+  "Pure helper merging newly provisioned `{dac-id dac}` into `:spend-dacs` while evicting
+   any stale self-signed `vdac-browser-storage-*` entry whose `:holder` disagrees with `eff-holder`."
+  [dacs entry eff-holder]
+  (let [base (if (map? dacs) dacs {})
+        kept (if (and (non-blank-str? eff-holder) (seq entry))
+               (into {}
+                     (remove (fn [[k v]]
+                               (and (str/starts-with? (str k) "vdac-browser-storage-")
+                                    (not (contains? entry k))
+                                    (map? v)
+                                    (non-blank-str? (:holder v))
+                                    (not (principal/principal-equal? eff-holder (:holder v))))))
+                     base)
+               base)]
+    (merge kept entry)))
+
 (defn build-browser-storage-rpc-opts
   "Gate G-A (`Axiom 3262`): Enriches browser Storage-RPC `base-opts` with hydrated
    `:mldsa65-signer` + effective `:envelope-v2-*` policy and preserves Envelope v2

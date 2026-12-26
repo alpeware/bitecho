@@ -338,34 +338,49 @@
 ;; 3. Tier 2 `:voucher` Cryptographic Spend-DAC Parity & Legacy HTTP Sunset (L3/L4)
 ;; =============================================================================
 
+(defn- norm-voucher-key
+  [k]
+  (-> (name k) (str/replace #"([a-z])([A-Z])" "$1-$2") str/lower-case (str/replace "_" "-") keyword))
+
+(defn- norm-kw-token
+  [x]
+  (cond
+    (keyword? x) x
+    (string? x) (when-let [s (not-empty (str/trim x))]
+                  (keyword (if (str/starts-with? s ":") (subs s 1) s)))
+    :else nil))
+
+(defn- normalize-voucher-keys
+  [m]
+  (reduce-kv (fn [acc k v]
+               (if (or (keyword? k) (string? k))
+                 (let [nk (norm-voucher-key k)]
+                   (if (and (contains? acc nk) (string? k)) acc (assoc acc nk v)))
+                 acc))
+             {} m))
+
 (defn- normalize-spend-dac-voucher
   "Normalizes a `:spend-dac` voucher map from either Fressian (keyword keys) or
-   JSON-decoded (`keywordize-json-keys`) form into the canonical record expected by
-   `bitecho.economy.spend-dac/verify-spend-dac-signature`."
+   JSON/JS-decoded (kebab-case, snake_case, or camelCase string/keyword keys) form into
+   the canonical record expected by `bitecho.economy.spend-dac/verify-spend-dac-signature`."
   [voucher]
   (when (map? voucher)
-    (let [raw-type (or (:type voucher) (get voucher "type"))
-          type-kw (cond
-                    (keyword? raw-type) raw-type
-                    (string? raw-type) (keyword raw-type)
-                    :else nil)
-          rev-raw (cond
-                    (contains? voucher :revoked?) (:revoked? voucher)
-                    (contains? voucher :revoked) (:revoked voucher)
-                    (contains? voucher "revoked") (get voucher "revoked")
-                    :else false)]
-      (cond-> {:dac-id (or (:dac-id voucher) (get voucher "dac_id"))
-               :type type-kw
-               :issuer (or (:issuer voucher) (get voucher "issuer"))
-               :holder (or (:holder voucher) (get voucher "holder"))
-               :cap (or (:cap voucher) (get voucher "cap"))
-               :issued-epoch (or (:issued-epoch voucher) (get voucher "issued_epoch") 0)
-               :expiry-epoch (or (:expiry-epoch voucher) (get voucher "expiry_epoch") 0)
-               :spent (or (:spent voucher) (get voucher "spent") 0)
-               :revoked? (boolean rev-raw)
-               :signature (or (:signature voucher) (get voucher "signature"))}
-        (some? (or (:allowed-ops voucher) (get voucher "allowed_ops")))
-        (assoc :allowed-ops (or (:allowed-ops voucher) (get voucher "allowed_ops")))))))
+    (let [m (normalize-voucher-keys voucher)
+          raw-ops (:allowed-ops m)
+          norm-ops (when (some? raw-ops) (into #{} (keep norm-kw-token) raw-ops))]
+      (cond-> {:dac-id (:dac-id m)
+               :type (norm-kw-token (:type m))
+               :issuer (:issuer m)
+               :holder (:holder m)
+               :cap (:cap m)
+               :issued-epoch (or (:issued-epoch m) 0)
+               :expiry-epoch (or (:expiry-epoch m) 0)
+               :spent (or (:spent m) 0)
+               :revoked? (boolean (if (contains? m :revoked?) (:revoked? m) (:revoked m)))
+               :signature (:signature m)}
+        (some? norm-ops) (assoc :allowed-ops norm-ops)
+        (some? (:nonce m)) (assoc :nonce (:nonce m))
+        (some? (:seq m)) (assoc :seq (:seq m))))))
 
 (defn valid-rpc-voucher?
   "BIP-039 Wave D (L3) + BIP-038 Gate 4 (N4): Real cryptographic Spend-DAC validator
@@ -1100,11 +1115,8 @@
 (defn- unwrap-client-spend-dac-entry
   [entry]
   (when (map? entry)
-    (let [inner (or (:spend-dac entry)
-                    (:signed-spend-dac entry)
-                    (get entry "spend_dac")
-                    (get entry "signed_spend_dac")
-                    entry)]
+    (let [m (normalize-voucher-keys entry)
+          inner (or (:spend-dac m) (:signed-spend-dac m) entry)]
       (when (map? inner)
         (normalize-spend-dac-voucher inner)))))
 
@@ -1113,14 +1125,16 @@
    that picks the best eligible signed `:spend-dac` voucher for a storage RPC op from
    explicit `explicit-voucher`, `(:spend-dacs state)`, or `(:faucet-spend-dacs state)`.
    - Filters out revoked, expired (`expiry-epoch < current-epoch`), exhausted (`remaining <= 0`
-     or `< required-ech`), and op-disallowed (`:allowed-ops` excluding `op`) vouchers.
+     or `< required-ech`), holder-mismatched (when `:holder-id` supplied), and op-disallowed
+     (`:allowed-ops` excluding `op`) vouchers.
+   - Normalizes string-keyed JS `explicit-voucher` maps identically to keyword-keyed EDN maps.
    - Stamps a per-RPC `:nonce` (`nonce` or `req-id`) so multi-chunk reads/writes never
      collide on the server's epoch-scoped `[dac-id nonce]` nullifier ledger.
    - Fails closed with counted `:diagnose` (`:storage-voucher-not-found` /
      `:storage-voucher-ineligible`) when no eligible voucher is available."
   ([state]
    (select-storage-rpc-voucher state {}))
-  ([state {:keys [op explicit-voucher spend-dac-id current-epoch required-ech req-id nonce trusted-dac-anchors]}]
+  ([state {:keys [op explicit-voucher spend-dac-id current-epoch required-ech req-id nonce trusted-dac-anchors holder-id]}]
    (let [eff-state (if (and (map? state) (map? (:light-state state)))
                      (:light-state state)
                      state)
@@ -1132,6 +1146,7 @@
                          (when (map? eff-state) (:trusted-dac-anchors eff-state)))
          trusted-set (when (seq raw-anchors)
                        (into #{} (keep norm-identity-str) raw-anchors))
+         holder-norm (norm-identity-str holder-id)
          min-ech (long (max 1 (long (or required-ech 1))))
          eff-nonce (let [n (or nonce req-id)]
                      (when (and (some? n) (not (str/blank? (str n))))
@@ -1142,6 +1157,7 @@
                        (let [rem-bal (remaining-voucher-balance dac)
                              exp (long (or (:expiry-epoch dac) 0))
                              issuer-lc (norm-identity-str (:issuer dac))
+                             holder-lc (norm-identity-str (:holder dac))
                              raw-ops (:allowed-ops dac)
                              ops-set (when (seq raw-ops)
                                        (set (map #(if (keyword? %) % (keyword (str %))) raw-ops)))
@@ -1150,11 +1166,14 @@
                                         (contains? ops-set op-kw))
                              not-expired? (or (nil? eff-ep) (<= eff-ep exp))
                              anchor-ok? (or (nil? trusted-set)
-                                            (and issuer-lc (contains? trusted-set issuer-lc)))]
+                                            (and issuer-lc (contains? trusted-set issuer-lc)))
+                             holder-ok? (or (nil? holder-norm)
+                                            (and holder-lc (principal/principal-equal? holder-norm holder-lc)))]
                          (and (not (:revoked? dac))
                               not-expired?
                               op-ok?
                               anchor-ok?
+                              holder-ok?
                               (>= rem-bal min-ech)
                               (some? issuer-lc)
                               (string? (:signature dac))
@@ -1235,20 +1254,23 @@
     (str prefix "-" ep "-" pk-tag)))
 
 (defn prepare-self-signed-storage-voucher-unsigned
-  "Wave 40 D1: Pure Sans-IO unsigned preparation for self-signed storage Spend-DAC vouchers
-   (supports both synchronous `ensure-self-signed-storage-voucher` and async WebCrypto/WebAuthn
-   providers where `:privkey-bytes` is `nil`)."
-  [state {:keys [op pubkey-hex current-epoch req-id cap expiry-epochs dac-id-prefix]}]
+  "Wave 40 D1 + Bug B1: Pure Sans-IO unsigned preparation for self-signed storage Spend-DAC
+   vouchers (supports both synchronous `ensure-self-signed-storage-voucher` and async
+   WebCrypto/WebAuthn providers where `:privkey-bytes` is `nil`). Accepts optional `:holder-id`
+   (e.g. derived `echp1...` ML-DSA-65 principal) while keeping `:issuer` = normalized `pubkey-hex`."
+  [state {:keys [op pubkey-hex holder-id current-epoch req-id cap expiry-epochs dac-id-prefix]}]
   (let [base-st (if (map? state) state {})
         eff-ep (long (max (long (or current-epoch 0))
                           (long (or (:epoch base-st) 0))
                           (long (or (:finalized-epoch base-st) 0))))
         op-kw (when op (if (keyword? op) op (keyword (str op))))
+        norm-holder (norm-identity-str holder-id)
         existing (select-storage-rpc-voucher
                   base-st
                   (cond-> {:op op-kw}
                     (pos? eff-ep) (assoc :current-epoch eff-ep)
-                    req-id (assoc :req-id req-id)))]
+                    req-id (assoc :req-id req-id)
+                    norm-holder (assoc :holder-id norm-holder)))]
     (if (:ok? existing)
       {:ok? true
        :provisioned? false
@@ -1291,7 +1313,7 @@
                 prep (spend-dac/prepare-spend-dac-unsigned
                       norm-pk
                       {:dac-id dac-id
-                       :holder norm-pk
+                       :holder (or norm-holder norm-pk)
                        :cap eff-cap
                        :issued-epoch eff-ep
                        :expiry-epoch (+ eff-ep eff-ttl)

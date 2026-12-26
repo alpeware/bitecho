@@ -966,6 +966,8 @@
                             (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
                           opts-map))]
      (reset! active-node-atom node-atom)
+     (when (some? (get-in @node-atom [:keypair :private-key]))
+       (hydrate-browser-live-mldsa65! node-atom))
      ;; BIP-025 (V-RT5): Trigger v1->v2 IDB blob migration before any persist-state overwrite can occur.
      (when-not (false? (:restore-persisted? opts-map))
        (try
@@ -6144,15 +6146,27 @@
                             (.catch (fn [_] resp)))))
                     resp)))))))
 
+(defn- fetch-cold-browser-epoch-async!
+  [na relay-base]
+  (let [base (relay/normalize-relay-base-url (or (not-empty relay-base) (when (deref-safe na) (:relay-url @na)) (default-relay-origin)))]
+    (if-not (and base (exists? js/fetch))
+      (js/Promise.resolve 0)
+      (-> (js/fetch (str base "/statusz?format=json") #js {:method "GET" :cache "no-store" :headers #js {"Accept" "application/json"}})
+          (.then #(when (and % (.-ok %)) (.json %)))
+          (.then (fn [d]
+                   (let [m (when d (js->clj d :keywordize-keys true))
+                         ep (long (max (or (:finalized_epoch m) (:finalized-epoch m) 0) (or (:epoch m) 0)))]
+                     (when (and (pos? ep) (deref-safe na)) (swap! na update-in [:light-state :epoch] #(max ep (or % 0))))
+                     ep)))
+          (.catch (constantly 0))))))
+
 (defn- commit-browser-storage-voucher!
-  [na ls eff-ep prov-res]
+  [na ls eff-ep prov-res eff-holder]
   (let [did (:dac-id prov-res)
         dac (get-in prov-res [:state :spend-dacs did])
         updated (when (and (:provisioned? prov-res) na @na)
-                  (let [entry (if (and (some? did) (map? dac))
-                                {did dac}
-                                (or (get-in prov-res [:state :spend-dacs]) {}))
-                        nn (swap! na update-in [:light-state :spend-dacs] #(merge (if (map? %) % {}) entry))]
+                  (let [entry (if (and (some? did) (map? dac)) {did dac} (or (get-in prov-res [:state :spend-dacs]) {}))
+                        nn (swap! na update-in [:light-state :spend-dacs] #(browser/merge-browser-storage-voucher-dacs % entry eff-holder))]
                     (persist-node-state! nn)
                     nn))
         eff-ls (or (:light-state updated) (when (:provisioned? prov-res) (:state prov-res)) ls)]
@@ -6165,21 +6179,20 @@
      :eff-ep eff-ep}))
 
 (defn- ensure-browser-storage-voucher-snapshot!
-  "BIP-059 Phase A Hygiene (T0-1): Ensures an unlocked browser node has an eligible
-   self-signed `:spend-dac` voucher for storage RPC `op` (`:blob-get-chunk`, `:blob-put-chunk`,
-   `:pointer-put`) even immediately after hard refresh when persisted `:spend-dacs` are stripped.
-   Returns `{:state-snap <map> :eff-ep <long>}`."
-  [na op rpc-pk rpc-sk explicit-v explicit-did]
+  "BIP-059 Phase A Hygiene (T0-1) + Bug B1: Ensures an unlocked browser node has an eligible
+   self-signed `:spend-dac` voucher bound to its effective `:holder-id` (`echp1...` when
+   ML-DSA-65 is hydrated, else `rpc-pk`) for storage RPC `op`."
+  [na op rpc-pk rpc-sk explicit-v explicit-did ep-override]
   (let [node-snap (when na @na)
         ls (let [x (or (:light-state node-snap) node-snap)] (when (map? x) x))
-        eff-ep (long (max (long (or (:epoch ls) 0)) (long (or (:finalized-epoch ls) 0))))
-        prov-res (when (and (nil? explicit-v) (nil? explicit-did)
-                            (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
+        eff-ep (long (max (long (or ep-override 0)) (browser/best-known-browser-epoch node-snap)))
+        eff-holder (or (:principal-id (browser/resolve-browser-principal-summary node-snap rpc-pk)) rpc-pk)
+        prov-res (when (and (nil? explicit-v) (nil? explicit-did) (not-empty rpc-pk) (some? rpc-sk))
                    (transport-rpc/ensure-self-signed-storage-voucher
                     (or ls {})
-                    {:op op :pubkey-hex rpc-pk :privkey-bytes rpc-sk
+                    {:op op :pubkey-hex rpc-pk :holder-id eff-holder :privkey-bytes rpc-sk
                      :current-epoch eff-ep :dac-id-prefix "vdac-browser-storage"}))]
-    (commit-browser-storage-voucher! na ls eff-ep prov-res)))
+    (commit-browser-storage-voucher! na ls eff-ep prov-res eff-holder)))
 
 (defn- fetch-artifact-raw-blob!
   "Fetches a single raw artifact blob (without BIP-017a chunk-manifest reassembly)
@@ -6280,37 +6293,42 @@
       (let [explicit-v (or (:voucher opts-clj) (get opts-clj "voucher"))
             explicit-did (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))
             _ (hydrate-browser-live-mldsa65! na)
-            {:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
-                                         na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did)
-            rpc-opts (browser/build-browser-storage-rpc-opts
-                      (when (deref-safe na) @na)
-                      {:pubkey-hex rpc-pk
-                       :privkey-bytes rpc-sk
-                       :relay-url rpc-base
-                       :relay-only? true
-                       :wire-available? false
-                       :current-epoch eff-ep
-                       :state-snapshot state-snap})]
-        (ln-shared/storage-rpc-get-blob!
-         nil
-         {:cid expected-cid
-          :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
-          :voucher explicit-v
-          :spend-dac-id explicit-did}
-         rpc-opts
-         {:send-http-rpc! browser-http-rpc-sender!
-          :emit-diagnose! (fn [diag]
-                            (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
-         (fn [rpc-res]
-           (if (:ok? rpc-res)
-             (on-done {:ok? true
-                       :cid (:cid rpc-res)
-                       :bytes (:bytes rpc-res)
-                       :content-type (or (:media-type rpc-res) "application/octet-stream")
-                       :base-url rpc-base
-                       :transport (name (or (:transport rpc-res) :http))
-                       :error nil})
-             (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed)))))))
+            run-rpc!
+            (fn [ep-override]
+              (let [{:keys [state-snap eff-ep]} (ensure-browser-storage-voucher-snapshot!
+                                                 na :blob-get-chunk rpc-pk rpc-sk explicit-v explicit-did ep-override)
+                    rpc-opts (browser/build-browser-storage-rpc-opts
+                              (when (deref-safe na) @na)
+                              {:pubkey-hex rpc-pk
+                               :privkey-bytes rpc-sk
+                               :relay-url rpc-base
+                               :relay-only? true
+                               :wire-available? false
+                               :current-epoch eff-ep
+                               :state-snapshot state-snap})]
+                (ln-shared/storage-rpc-get-blob!
+                 nil
+                 {:cid expected-cid
+                  :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
+                  :voucher explicit-v
+                  :spend-dac-id explicit-did}
+                 rpc-opts
+                 {:send-http-rpc! browser-http-rpc-sender!
+                  :emit-diagnose! (fn [diag]
+                                    (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
+                 (fn [rpc-res]
+                   (if (:ok? rpc-res)
+                     (on-done {:ok? true
+                               :cid (:cid rpc-res)
+                               :bytes (:bytes rpc-res)
+                               :content-type (or (:media-type rpc-res) "application/octet-stream")
+                               :base-url rpc-base
+                               :transport (name (or (:transport rpc-res) :http))
+                               :error nil})
+                     (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed))))))))]
+        (if (or explicit-v explicit-did (pos? (browser/best-known-browser-epoch (when (deref-safe na) @na))))
+          (run-rpc! nil)
+          (-> (fetch-cold-browser-epoch-async! na rpc-base) (.then run-rpc!))))
       (try-url! 0 nil))))
 
 (defn get-artifact-v1
@@ -7395,32 +7413,27 @@
                       (finish! {:ok? false :error (or (when e (.-message e)) :sign-rejected)}))))))))
 
 (defn- ensure-browser-storage-voucher-snapshot-async!
-  "Wave 40 D1 + Lumen 710 #2: Awaits async Spend-DAC voucher provisioning for non-extractable
-   WebCrypto/WebAuthn providers when `rpc-sk` is nil, caching the minted voucher in `:spend-dacs`."
+  "Wave 40 D1 + Lumen 710 #2 + Bug B1: Awaits async Spend-DAC voucher provisioning bound to
+   `:holder-id` for non-extractable providers when `rpc-sk` is nil, caching in `:spend-dacs`."
   [na provider op rpc-pk rpc-sk explicit-v explicit-did]
-  (if (or (some? rpc-sk) (some? explicit-v) (some? explicit-did) (nil? provider))
-    (js/Promise.resolve (ensure-browser-storage-voucher-snapshot! na op rpc-pk rpc-sk explicit-v explicit-did))
+  (if (or rpc-sk explicit-v explicit-did (nil? provider))
+    (js/Promise.resolve (ensure-browser-storage-voucher-snapshot! na op rpc-pk rpc-sk explicit-v explicit-did nil))
     (let [node-snap (when na @na)
           ls (let [x (or (:light-state node-snap) node-snap)] (when (map? x) x))
-          eff-ep (long (max (long (or (:epoch ls) 0)) (long (or (:finalized-epoch ls) 0))))
+          eff-ep (browser/best-known-browser-epoch node-snap)
+          eff-holder (or (:principal-id (browser/resolve-browser-principal-summary node-snap rpc-pk)) rpc-pk)
           prep (transport-rpc/prepare-self-signed-storage-voucher-unsigned
                 (or ls {})
-                {:op op :pubkey-hex rpc-pk :current-epoch eff-ep :dac-id-prefix "vdac-browser-storage"})
-          fail-snap (fn []
-                      (record-browser-backup-diag! na :storage-voucher-async-sign-failed {:op op})
-                      (commit-browser-storage-voucher! na ls eff-ep nil))]
+                {:op op :pubkey-hex rpc-pk :holder-id eff-holder :current-epoch eff-ep
+                 :dac-id-prefix "vdac-browser-storage"})
+          fail-snap #(do (record-browser-backup-diag! na :storage-voucher-async-sign-failed {:op op})
+                         (commit-browser-storage-voucher! na ls eff-ep nil eff-holder))]
       (if-not (and (:ok? prep) (:needs-sign? prep))
-        (js/Promise.resolve (commit-browser-storage-voucher! na ls eff-ep prep))
-        (-> (try
-              (js/Promise.resolve (kp/sign-async provider (:signing-bytes prep)))
-              (catch :default _
-                (js/Promise.resolve nil)))
-            (.then (fn [sig]
-                     (if (and (some? sig) (fressian/bytes? sig) (= 64 (fressian/count-bytes sig)))
-                       (commit-browser-storage-voucher!
-                        na ls eff-ep
-                        (transport-rpc/finalize-self-signed-storage-voucher (or ls {}) prep sig nil))
-                       (fail-snap))))
+        (js/Promise.resolve (commit-browser-storage-voucher! na ls eff-ep prep eff-holder))
+        (-> (try (js/Promise.resolve (kp/sign-async provider (:signing-bytes prep))) (catch :default _ (js/Promise.resolve nil)))
+            (.then #(if (and % (fressian/bytes? %) (= 64 (fressian/count-bytes %)))
+                      (commit-browser-storage-voucher! na ls eff-ep (transport-rpc/finalize-self-signed-storage-voucher (or ls {}) prep % nil) eff-holder)
+                      (fail-snap)))
             (.catch (fn [_] (fail-snap))))))))
 
 (defn- make-browser-wire-rpc-sender!
@@ -7445,12 +7458,12 @@
         rpc-io (cond-> {:send-http-rpc! browser-http-rpc-sender!}
                  wire-sender! (assoc :send-wire-rpc! wire-sender!)
                  (and (nil? sk) provider) (assoc :sign-bytes-async! (make-browser-async-signer! provider)))]
+    (hydrate-browser-live-mldsa65! na)
     (-> (ensure-browser-storage-voucher-snapshot-async! na provider op pk sk explicit-v explicit-did)
         (.then
          (fn [{:keys [state-snap eff-ep]}]
            (js/Promise.
             (fn [resolve reject]
-              (hydrate-browser-live-mldsa65! na)
               (let [rpc-ctx (browser/build-browser-storage-rpc-opts
                              (when (deref-safe na) @na)
                              {:pubkey-hex pk
