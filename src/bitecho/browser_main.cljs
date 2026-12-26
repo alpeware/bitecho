@@ -474,25 +474,28 @@
                            same-pub? (= curr-pub saved-pub)
                            explicit-sub (:explicit-subnet-id curr)
                            reset-net? (boolean (:reset-network-state? curr))
-                           base-light (assoc (:light-state clean-loaded)
+                           base-light (assoc (browser/preserve-restored-env2-light-state
+                                              curr (:light-state clean-loaded))
                                              :pubkey saved-pub
                                              :ephemeral-node? true)
                            rec (hub-dispatch/reconcile-startup-subnet-id
                                 base-light explicit-sub nil {:reset-network-state? reset-net?})
                            final-light (:state rec)
-                           final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)]
+                           final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)
+                           kept-env2-keys (:explicit-env2-keys curr)]
                        (when (:reconciled? rec)
                          (vreset! reconciled? true))
-                       (-> curr
-                           (merge clean-loaded)
-                           (assoc :subnet-id final-sub)
-                           (assoc-in [:conn :subnet-id] final-sub)
-                           (assoc :light-state final-light)
-                           (assoc :keypair (if same-pub?
-                                             curr-kp
-                                             {:public-key pub-bytes
-                                              :private-key nil}))
-                           (assoc :x25519 (when same-pub? (:x25519 curr)))))))
+                       (cond-> (-> curr
+                                   (merge clean-loaded)
+                                   (assoc :subnet-id final-sub)
+                                   (assoc-in [:conn :subnet-id] final-sub)
+                                   (assoc :light-state final-light)
+                                   (assoc :keypair (if same-pub?
+                                                     curr-kp
+                                                     {:public-key pub-bytes
+                                                      :private-key nil}))
+                                   (assoc :x25519 (when same-pub? (:x25519 curr))))
+                         (seq kept-env2-keys) (assoc :explicit-env2-keys kept-env2-keys)))))
             (when @reconciled?
               (persist-node-state! @node-atom)))
           (if @anchor-state-atom
@@ -906,62 +909,64 @@
                     (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
          mesh-conns (browser/initial-mesh-conns-state)
-         node-atom (atom (cond-> {:peer-id node-id
-                                  :subnet-id subnet-id
-                                  :explicit-subnet-id explicit-subnet-id
-                                  :default-subnet-id default-subnet-id
-                                  :reset-network-state? reset-network-state?
-                                  :relay-url relay-url
-                                  :sync-interval-ms sync-interval-ms
-                                  :stall-threshold-ms stall-threshold-ms
-                                  :keypair keypair
-                                  :x25519 x25519
-                                  :conn conn-state
-                                  :mesh-conns mesh-conns
-                                  :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id node-id})
-                                  :auto-sync (sync-core/init-sync-state
-                                              (cond-> {:generation 1}
-                                                sync-interval-ms (assoc :interval-ms sync-interval-ms)
-                                                stall-threshold-ms (assoc :stall-threshold-ms stall-threshold-ms)))
-                                  :instance-lock (lock-core/init-lock-state
-                                                  {:mode :web-lock
-                                                   :lock-id (str "bitecho-node-"
-                                                                 (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri)
-                                                                 "-"
-                                                                 (or (:pubkey light-st) "anon"))
-                                                   :self-id (str "tab-" (.now js/Date))
-                                                   :runtime "browser"
-                                                   :generation 1})
-                                  :light-state light-st
-                                  :petnames default-petnames
-                                  :petname-meta {}
-                                  :chat-history []
-                                  :active-channels {}
-                                  :p2p-channels {}
-                                  :state-root
-                                  (reduce (fn [r spec]
-                                            (first (state-root/register-resource-registry r spec)))
-                                          (state-root/register-persistence-sanitizer
-                                           (state-root/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
-                                           browser/sanitize-state-for-persistence)
-                                          [{:registry/name :shell/p2p-channels
-                                            :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
-                                            :registry/reaper {:on-close true :on-overwrite true}
-                                            :registry/destroy! (fn [entry]
-                                                                 (browser/close-p2p-channel-and-transport! entry))}
-                                           {:registry/name :shell/active-channels
-                                            :registry/bound {:max-entries 32 :max-bytes nil :eviction :reconnect-reset}
-                                            :registry/reaper {:on-reconnect true}
-                                            :registry/destroy! (fn [^js ch]
-                                                                 (when ch (try (.close ch) (catch :default _ nil))))}])
-                                  :sessions {}
-                                  :inbox []
-                                  :outbox []
-                                  :burned-ech 0
-                                  :autonomous? false}
-                           require-pqc? (assoc :require-pqc? true)
-                           require-pqc-id? (assoc :require-pqc-identity? true)
-                           (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths))))]
+         node-atom (atom (browser/apply-browser-env2-opts
+                          (cond-> {:peer-id node-id
+                                   :subnet-id subnet-id
+                                   :explicit-subnet-id explicit-subnet-id
+                                   :default-subnet-id default-subnet-id
+                                   :reset-network-state? reset-network-state?
+                                   :relay-url relay-url
+                                   :sync-interval-ms sync-interval-ms
+                                   :stall-threshold-ms stall-threshold-ms
+                                   :keypair keypair
+                                   :x25519 x25519
+                                   :conn conn-state
+                                   :mesh-conns mesh-conns
+                                   :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id node-id})
+                                   :auto-sync (sync-core/init-sync-state
+                                               (cond-> {:generation 1}
+                                                 sync-interval-ms (assoc :interval-ms sync-interval-ms)
+                                                 stall-threshold-ms (assoc :stall-threshold-ms stall-threshold-ms)))
+                                   :instance-lock (lock-core/init-lock-state
+                                                   {:mode :web-lock
+                                                    :lock-id (str "bitecho-node-"
+                                                                  (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri)
+                                                                  "-"
+                                                                  (or (:pubkey light-st) "anon"))
+                                                    :self-id (str "tab-" (.now js/Date))
+                                                    :runtime "browser"
+                                                    :generation 1})
+                                   :light-state light-st
+                                   :petnames default-petnames
+                                   :petname-meta {}
+                                   :chat-history []
+                                   :active-channels {}
+                                   :p2p-channels {}
+                                   :state-root
+                                   (reduce (fn [r spec]
+                                             (first (state-root/register-resource-registry r spec)))
+                                           (state-root/register-persistence-sanitizer
+                                            (state-root/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
+                                            browser/sanitize-state-for-persistence)
+                                           [{:registry/name :shell/p2p-channels
+                                             :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
+                                             :registry/reaper {:on-close true :on-overwrite true}
+                                             :registry/destroy! (fn [entry]
+                                                                  (browser/close-p2p-channel-and-transport! entry))}
+                                            {:registry/name :shell/active-channels
+                                             :registry/bound {:max-entries 32 :max-bytes nil :eviction :reconnect-reset}
+                                             :registry/reaper {:on-reconnect true}
+                                             :registry/destroy! (fn [^js ch]
+                                                                  (when ch (try (.close ch) (catch :default _ nil))))}])
+                                   :sessions {}
+                                   :inbox []
+                                   :outbox []
+                                   :burned-ech 0
+                                   :autonomous? false}
+                            require-pqc? (assoc :require-pqc? true)
+                            require-pqc-id? (assoc :require-pqc-identity? true)
+                            (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
+                          opts-map))]
      (reset! active-node-atom node-atom)
      ;; BIP-025 (V-RT5): Trigger v1->v2 IDB blob migration before any persist-state overwrite can occur.
      (when-not (false? (:restore-persisted? opts-map))
@@ -2421,22 +2426,25 @@
                   sess (ls-get node-atom :sessions sid)
                   expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
                   p2p-phase (when sess (get-in sess [:p2p :phase]))
-                  verified? (boolean (verify-p2p-link-bind env))]
-              (swap! node-atom browser/record-browser-inbound-env2-event
-                     env env2-kind core-mesh/record-shadow-pin-observation
-                     {:authenticated? verified?})
-              (if (and verified?
-                       (some? sess)
-                       (= "open" (:state sess))
-                       (= sender-pk expected-peer)
-                       (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
-                (do
-                  (apply-p2p-liveness-event! node-atom {:type :p2p-open
-                                                        :session-id sid
-                                                        :peer sender-pk
-                                                        :now-ms (.now js/Date)})
-                  (set-p2p-channel-state node-atom sid true nil))
-                (inc-ls-diag! node-atom :p2p-signaling-rejected)))
+                  verified? (boolean (verify-p2p-link-bind env))
+                  updated (swap! node-atom browser/record-browser-inbound-env2-event
+                                 env env2-kind core-mesh/record-shadow-pin-observation
+                                 {:authenticated? verified?})]
+              (if (:last-env2-downgrade-rejected? updated)
+                (emit-browser-event! node-atom {:effect :diagnose :reason :env2-downgrade-rejected
+                                                :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)})
+                (if (and verified?
+                         (some? sess)
+                         (= "open" (:state sess))
+                         (= sender-pk expected-peer)
+                         (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
+                  (do
+                    (apply-p2p-liveness-event! node-atom {:type :p2p-open
+                                                          :session-id sid
+                                                          :peer sender-pk
+                                                          :now-ms (.now js/Date)})
+                    (set-p2p-channel-state node-atom sid true nil))
+                  (inc-ls-diag! node-atom :p2p-signaling-rejected))))
 
             :else
             (let [node @node-atom
@@ -2761,6 +2769,19 @@
     (swap! browser-runtime-atom assoc-in [:keepalive-timers nid] timer-id))
   (notify-ui-listeners!))
 
+(defn- fail-connect-mesh!
+  [err-diag cause-str]
+  (when-let [na @active-node-atom]
+    (swap! na (fn [st]
+                (-> st
+                    (update-in [:light-state :diagnostics err-diag] (fnil inc 0))
+                    (assoc-in [:light-state :diagnostics :last-error]
+                              (if (= err-diag :untrusted-bootstrap-descriptor)
+                                (str "untrusted-bootstrap-descriptor:" cause-str)
+                                cause-str)))))
+    (notify-ui-listeners!))
+  (clj->js {:ok false :error (name err-diag) :cause cause-str}))
+
 (defn connect-mesh
   "Connects live browser light-node to Bitecho devnet mesh via WebRTC DataChannels.
    Routes all 6 validator connections through single-authority `[:mesh-conns]` inside `node-atom`
@@ -2792,41 +2813,24 @@
                 (select-keys v-opts [:require-pqc-identity?]))]
      (cond
        (not (:ok? tr-boot))
-       (let [err-key (:error tr-boot)
-             cause-str (if (keyword? err-key) (name err-key) (str (or err-key "trusted-root-manifest-unavailable")))]
-         (when-let [na @active-node-atom]
-           (swap! na (fn [st]
-                       (-> st
-                           (update-in [:light-state :diagnostics :trusted-root-manifest-unavailable] (fnil inc 0))
-                           (assoc-in [:light-state :diagnostics :last-error] cause-str))))
-           (notify-ui-listeners!))
-         (clj->js {:ok false :error "trusted-root-manifest-unavailable" :cause cause-str}))
+       (let [err-key (:error tr-boot)]
+         (fail-connect-mesh! :trusted-root-manifest-unavailable
+                             (if (keyword? err-key) (name err-key) (str (or err-key "trusted-root-manifest-unavailable")))))
 
        (not (:ok? v-res))
-       (let [err-key (:error v-res)
-             cause-str (cond
-                         (keyword? err-key) (name err-key)
-                         (string? err-key) err-key
-                         (some? err-key) (str err-key)
-                         :else "unknown")]
-         (when-let [na @active-node-atom]
-           (swap! na (fn [st]
-                       (-> st
-                           (update-in [:light-state :diagnostics :untrusted-bootstrap-descriptor] (fnil inc 0))
-                           (assoc-in [:light-state :diagnostics :last-error]
-                                     (str "untrusted-bootstrap-descriptor:" cause-str)))))
-           (notify-ui-listeners!))
-         (clj->js {:ok false :error "untrusted-bootstrap-descriptor" :cause cause-str}))
+       (let [err-key (:error v-res)]
+         (fail-connect-mesh! :untrusted-bootstrap-descriptor
+                             (cond (keyword? err-key) (name err-key) (some? err-key) (str err-key) :else "unknown")))
 
        :else
        (let [node-atom (or @active-node-atom (init-node nil))
-             _opts-map opts-map
              _ (clear-mesh-timers!)
              _ (close-all-mesh-peer-transports! node-atom "connect-mesh-reset")
              _ (swap! node-atom (fn [curr]
                                   (let [prev-tgen (long (or (get-in curr [:redial-state :timer-generation]) 0))
                                         vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")]
                                     (-> curr
+                                        (browser/apply-browser-env2-opts opts-map)
                                         (assoc :active-channels {}
                                                :user-disconnected? false
                                                :redial-state (browser/initial-redial-state
@@ -4093,6 +4097,24 @@
   [error-str diagnose]
   (clj->js (cond-> {:ok false :error error-str} diagnose (assoc :diagnose diagnose))))
 
+(defn- with-prf-mldsa65-assertion!
+  "Touches the hardware key via WebAuthn PRF, derives the ephemeral ML-DSA-65
+   keypair, invokes `(on-derived derived assertion resolve)`, and always zeroizes
+   the derived private key in `finally`."
+  [rp-id resolve on-derived]
+  (webauthn/get-prf-mldsa65-assertion!
+   {:rp-id rp-id}
+   (fn [err assertion]
+     (if err
+       (resolve (prf-error-js (or (:error err) "prf-assertion-failed") nil))
+       (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
+         (try
+           (if (:ok? derived)
+             (on-derived derived assertion resolve)
+             (resolve (prf-error-js (name (or (:error derived) :prf-output-missing)) (:diagnose derived))))
+           (finally
+             (zeroize-u8! (:private-key derived)))))))))
+
 (defn derive-prf-mldsa65-seat
   "Window 3 (Gate W3-0/W3-1): Touches the hardware key via WebAuthn PRF
    (`extensions.prf.eval.first = SHA-256('bitecho-mldsa65-prf-v1')`), strictly
@@ -4101,28 +4123,19 @@
    zeroizes the private key in memory, and returns a Promise."
   ([] (derive-prf-mldsa65-seat nil))
   ([opts]
-   (let [rp-id (or (when opts (gobj/get opts "rpId"))
-                   (current-hostname))]
+   (let [rp-id (or (when opts (gobj/get opts "rpId")) (current-hostname))]
      (js/Promise.
       (fn [resolve _reject]
-        (webauthn/get-prf-mldsa65-assertion!
-         {:rp-id rp-id}
-         (fn [err assertion]
-           (if err
-             (resolve (prf-error-js (or (:error err) "prf-assertion-failed") nil))
-             (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
-               (try
-                 (if (:ok? derived)
-                   (resolve (clj->js {:ok true
-                                      :principalId (:principal-id derived)
-                                      :pkHex (:pk-hex derived)
-                                      :pkSha256 (:pk-sha256 derived)
-                                      :alg "mldsa65"
-                                      :recoverySource "webauthn-prf"
-                                      :credentialId (when assertion (gobj/get assertion "id"))}))
-                   (resolve (prf-error-js (name (or (:error derived) :prf-output-missing)) (:diagnose derived))))
-                 (finally
-                   (zeroize-u8! (:private-key derived)))))))))))))
+        (with-prf-mldsa65-assertion!
+          rp-id resolve
+          (fn [derived assertion resolve]
+            (resolve (clj->js {:ok true
+                               :principalId (:principal-id derived)
+                               :pkHex (:pk-hex derived)
+                               :pkSha256 (:pk-sha256 derived)
+                               :alg "mldsa65"
+                               :recoverySource "webauthn-prf"
+                               :credentialId (when assertion (gobj/get assertion "id"))})))))))))
 
 (defn sign-prf-mldsa65-proof
   "Window 3 (Gate W3-1/W3-3): Touches the hardware key via WebAuthn PRF,
@@ -4130,11 +4143,9 @@
    `payloadHex` under `context` (:pointer or :tx), verifies locally, immediately
    zeroizes the private key in `finally`, and returns a Promise with `proofEdn`."
   [opts]
-  (let [rp-id (or (when opts (gobj/get opts "rpId"))
-                  (current-hostname))
+  (let [rp-id (or (when opts (gobj/get opts "rpId")) (current-hostname))
         payload-hex (str/trim (str (or (when opts (gobj/get opts "payloadHex")) "")))
-        ctx-raw (str/lower-case (str/trim (str (or (when opts (gobj/get opts "context")) "pointer"))))
-        ctx-kw (case ctx-raw
+        ctx-kw (case (str/lower-case (str/trim (str (or (when opts (gobj/get opts "context")) "pointer"))))
                  ("tx" ":tx") :tx
                  ("pointer" ":pointer") :pointer
                  nil)]
@@ -4148,45 +4159,30 @@
          (resolve (js-err "invalid-context-must-be-pointer-or-tx"))
 
          :else
-         (webauthn/get-prf-mldsa65-assertion!
-          {:rp-id rp-id}
-          (fn [err assertion]
-            (if err
-              (resolve (prf-error-js (or (:error err) "prf-assertion-failed") nil))
-              (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
-                (try
-                  (if-not (:ok? derived)
-                    (resolve (prf-error-js (name (or (:error derived) :prf-output-missing)) (:diagnose derived)))
-                    (let [payload-bytes (fressian/hex->bytes payload-hex)
-                          pr-res (principal/sign-principal-proof
-                                  {:signer-alg :mldsa65
-                                   :signer-pk (:public-key derived)
-                                   :signer-sk (:private-key derived)
-                                   :context ctx-kw}
-                                  payload-bytes)]
-                      (if-not (:ok? pr-res)
-                        (resolve (js-err (name (or (:error pr-res) :sign-failed))))
-                        (let [raw-proof (:proof pr-res)
-                              ver-res (principal/verify-principal-proof
-                                       (:principal-id derived)
-                                       payload-bytes
-                                       raw-proof
-                                       (pqc/default-mldsa65-provider)
-                                       {:context ctx-kw :allow-v0? false})
-                              edn-proof (reduce-kv (fn [m k v]
-                                                     (assoc m k (if (instance? js/Uint8Array v)
-                                                                  (fressian/bytes->hex v)
-                                                                  v)))
-                                                   {:principal-id (:principal-id derived)}
-                                                   raw-proof)]
-                          (resolve (clj->js {:ok (boolean (:ok? ver-res))
-                                             :verified (boolean (:ok? ver-res))
-                                             :principalId (:principal-id derived)
-                                             :pkHex (:pk-hex derived)
-                                             :context (name ctx-kw)
-                                             :proofEdn (pr-str edn-proof)}))))))
-                  (finally
-                    (zeroize-u8! (:private-key derived)))))))))))))
+         (with-prf-mldsa65-assertion!
+           rp-id resolve
+           (fn [derived _assertion resolve]
+             (let [payload-bytes (fressian/hex->bytes payload-hex)
+                   pr-res (principal/sign-principal-proof
+                           {:signer-alg :mldsa65
+                            :signer-pk (:public-key derived)
+                            :signer-sk (:private-key derived)
+                            :context ctx-kw}
+                           payload-bytes)]
+               (if-not (:ok? pr-res)
+                 (resolve (js-err (name (or (:error pr-res) :sign-failed))))
+                 (let [raw-proof (:proof pr-res)
+                       ver-res (principal/verify-principal-proof
+                                (:principal-id derived) payload-bytes raw-proof
+                                (pqc/default-mldsa65-provider) {:context ctx-kw :allow-v0? false})
+                       edn-proof (reduce-kv #(assoc %1 %2 (if (instance? js/Uint8Array %3) (fressian/bytes->hex %3) %3))
+                                            {:principal-id (:principal-id derived)} raw-proof)]
+                   (resolve (clj->js {:ok (boolean (:ok? ver-res))
+                                      :verified (boolean (:ok? ver-res))
+                                      :principalId (:principal-id derived)
+                                      :pkHex (:pk-hex derived)
+                                      :context (name ctx-kw)
+                                      :proofEdn (pr-str edn-proof)}))))))))))))
 
 (defn- record-rotation-failure!
   "Records a counted diagnostic on `node-atom` (Rule 5) and returns a JS error payload."

@@ -4121,6 +4121,46 @@
    :envelope-v2-unpin-epoch nil
    :env2-pin-status "shadow-disabled"})
 
+(def ^:private browser-env2-opt-specs
+  [[:envelope-v2-read? :envelopeV2Read true]
+   [:envelope-v2-emit? :envelopeV2Emit true]
+   [:envelope-v2-pin-persist? :envelopeV2PinPersist true]
+   [:envelope-v2-pin-enforce? :envelopeV2PinEnforce true]
+   [:envelope-v2-unpin-epoch :envelopeV2UnpinEpoch false]])
+
+(defn apply-browser-env2-opts
+  "Pure Wave 48 helper: applies any explicitly provided kebab-case or camelCase Envelope v2
+   options from `opts-map` onto `[:light-state]`, `[:explicit-env2-keys]`, and
+   `[:light-state :envelope-v2-explicit-cli-keys]` (no-op on omitted keys or nil booleans)."
+  [node opts-map]
+  (if-not (and (map? node) (map? opts-map))
+    node
+    (reduce (fn [acc [k camel bool?]]
+              (if-not (or (contains? opts-map k) (contains? opts-map camel))
+                acc
+                (let [raw (if (contains? opts-map k) (get opts-map k) (get opts-map camel))]
+                  (if (and bool? (nil? raw))
+                    acc
+                    (-> acc
+                        (assoc-in [:light-state k] (if bool? (boolean raw) raw))
+                        (update :explicit-env2-keys (fnil conj #{}) k)
+                        (update-in [:light-state :envelope-v2-explicit-cli-keys] (fnil conj #{}) k))))))
+            node
+            browser-env2-opt-specs)))
+
+(defn preserve-restored-env2-light-state
+  "Preserves active boot/explicit Envelope v2 flags from `curr` onto a restored `loaded-light`
+   (IndexedDB / backup restore) so pre-Wave-48 persisted snapshots never clobber boot cutover
+   or `?env2=false` rollback flags."
+  [curr loaded-light]
+  (let [ks (set (or (:explicit-env2-keys curr)
+                    (get-in curr [:light-state :envelope-v2-explicit-cli-keys])))]
+    (if (seq ks)
+      (merge loaded-light
+             (select-keys (:light-state curr) ks)
+             {:envelope-v2-explicit-cli-keys ks})
+      loaded-light)))
+
 (defn resolve-browser-env2-policy
   "Resolves effective browser Envelope v2 policy uniting explicit local/CLI flags
    with an optional verified 2-of-3 `:config-pointer-env2-override` (`:domains :envelope-v2`).
@@ -4129,18 +4169,13 @@
   [node]
   (let [light-st (when (map? node) (:light-state node))
         explicit-keys (set (or (:explicit-env2-keys node)
-                               (:explicit-env2-keys light-st)))
-        cli-flags (cond-> {}
-                    (contains? light-st :envelope-v2-read?)
-                    (assoc :envelope-v2-read? (boolean (:envelope-v2-read? light-st)))
-                    (contains? light-st :envelope-v2-emit?)
-                    (assoc :envelope-v2-emit? (boolean (:envelope-v2-emit? light-st)))
-                    (contains? light-st :envelope-v2-pin-enforce?)
-                    (assoc :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? light-st)))
-                    (contains? light-st :envelope-v2-pin-persist?)
-                    (assoc :envelope-v2-pin-persist? (boolean (:envelope-v2-pin-persist? light-st)))
-                    (contains? light-st :envelope-v2-unpin-epoch)
-                    (assoc :envelope-v2-unpin-epoch (:envelope-v2-unpin-epoch light-st)))
+                               (:explicit-env2-keys light-st)
+                               (:envelope-v2-explicit-cli-keys light-st)))
+        cli-flags (reduce (fn [m [k _ b?]]
+                            (if (contains? light-st k)
+                              (assoc m k (if b? (boolean (get light-st k)) (get light-st k)))
+                              m))
+                          {} browser-env2-opt-specs)
         ptr-ovr (or (when (map? node) (:config-pointer-env2-override node))
                     (when (map? light-st) (:config-pointer-env2-override light-st)))
         resolved (flags/resolve-effective-envelope-v2-policy
@@ -4186,16 +4221,15 @@
    When effective `:envelope-v2-emit?` is `false` (default), returns `{:envelope-v2-emit? false}`."
   ([node] (build-browser-env2-opts node nil))
   ([node extra-opts]
-   (let [policy (resolve-browser-env2-policy node)]
+   (let [policy (resolve-browser-env2-policy node)
+         e2 (or (:env2-state node) (get-in node [:light-state :env2-state]))]
      (if-not (true? (:envelope-v2-emit? policy))
        {:envelope-v2-emit? false}
-       (cond-> {:envelope-v2-emit? true
-                :mldsa65-signer (build-browser-mldsa65-signer node)}
-         (map? (:env2-state node)) (assoc :env2-state (:env2-state node))
-         (some? (:peer-id extra-opts)) (assoc :peer-id (:peer-id extra-opts))
-         (contains? extra-opts :peer-supports-v2?) (assoc :peer-supports-v2? (:peer-supports-v2? extra-opts))
-         (some? (:net-uri extra-opts)) (assoc :net-uri (:net-uri extra-opts))
-         (some? (:epoch extra-opts)) (assoc :epoch (:epoch extra-opts)))))))
+       (merge {:envelope-v2-emit? true
+               :mldsa65-signer (build-browser-mldsa65-signer node)}
+              (when (map? e2) {:env2-state e2})
+              (into {} (filter (fn [[k v]] (or (some? v) (= k :peer-supports-v2?)))
+                               (select-keys extra-opts [:peer-id :peer-supports-v2? :net-uri :epoch]))))))))
 
 (defn bump-browser-env2-counter
   "Increments a counted Envelope v2 diagnostic counter in `[:light-state :diagnostics]`."
@@ -4314,102 +4348,88 @@
          authenticated? (true? (:authenticated? opts-m))
          ls (:light-state node)
          alias-reg (or (:alias-registry opts-m) (:rotation-registry ls))
-         pol (resolve-browser-env2-policy node)]
+         pol (resolve-browser-env2-policy node)
+         base-node (assoc node :last-env2-downgrade-rejected? false)
+         enforce? (true? (:envelope-v2-pin-enforce? pol))
+         can-obs? (fn [s] (and (fn? shadow-pin-obs-fn) (true? (:envelope-v2-pin-persist? pol)) (string? s) (not (str/blank? s))))
+         obs-pin (fn [s wire-v extra]
+                   (shadow-pin-obs-fn
+                    (:env2-state ls)
+                    (merge {:peer-id s :wire-version wire-v :authenticated? true
+                            :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
+                            :alias-registry alias-reg :pin-persist? true
+                            :unpin-epoch (:envelope-v2-unpin-epoch pol) :transport-tag :browser}
+                           extra)))]
      (case env2-kind
        :v2
        (if-not authenticated?
-         (bump-browser-env2-counter node :env2-unauthenticated-v2-ignored)
-         (let [n1 (bump-browser-env2-counter node :env2-rx-count)
+         (bump-browser-env2-counter base-node :env2-unauthenticated-v2-ignored)
+         (let [n1 (bump-browser-env2-counter base-node :env2-rx-count)
                sender (when (map? env) (or (:from env) (:sender env) (:agent-pubkey env)))]
-           (if (and (fn? shadow-pin-obs-fn)
-                    (true? (:envelope-v2-pin-persist? pol))
-                    (string? sender)
-                    (not (str/blank? sender)))
-             (let [[e2' _] (shadow-pin-obs-fn
-                            (:env2-state ls)
-                            {:peer-id sender :wire-version :v2 :authenticated? true
-                             :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
-                             :alias-registry alias-reg
-                             :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
-                             :transport-tag :browser})]
-               (assoc-in n1 [:light-state :env2-state] e2'))
+           (if (can-obs? sender)
+             (assoc-in n1 [:light-state :env2-state] (first (obs-pin sender :v2 nil)))
              n1)))
 
        :rejected
-       (bump-browser-env2-counter node :env2-rejected-count)
+       (bump-browser-env2-counter base-node :env2-rejected-count)
 
        (if-not authenticated?
-         (bump-browser-env2-counter node :env2-unauthenticated-v1-ignored)
-         (let [e2 (:env2-state ls)
-               sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
+         (bump-browser-env2-counter base-node :env2-unauthenticated-v1-ignored)
+         (let [sender (when (map? env) (or (:sender env) (:agent-pubkey env) (:from env)))
                mixed-gossip? (browser-v1-mixed-subnet-gossip-frame? env)
                sub-id (when mixed-gossip? (browser-v1-gossip-subnet-id env))
                sub-min-v (or (:subnet-min-version opts-m)
                              (when (string? sub-id) (get-in ls [:subnet-policies sub-id :min-wire-version])))
-               mixed-allowed? (and mixed-gossip? (not (and (integer? sub-min-v) (>= (long sub-min-v) 2))))]
-           (if (and (fn? shadow-pin-obs-fn)
-                    (true? (:envelope-v2-pin-persist? pol))
-                    (string? sender)
-                    (not (str/blank? sender)))
-             (let [[e2' fx] (shadow-pin-obs-fn
-                             e2
-                             (cond-> {:peer-id sender :wire-version :v1 :authenticated? true
-                                      :epoch (long (or (:finalized-epoch ls) (:epoch ls) 0))
-                                      :alias-registry alias-reg
-                                      :pin-persist? true :unpin-epoch (:envelope-v2-unpin-epoch pol)
-                                      :v1-mixed-subnet-gossip? mixed-gossip?
-                                      :transport-tag :browser}
-                               (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))
-                   downgrade? (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
-                   gossip-ok? (boolean (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx))]
-               (-> node
-                   (bump-browser-env2-counter (cond
-                                                downgrade? :env2-would-reject-downgrade-count
-                                                gossip-ok? :env2-mixed-subnet-v1-gossip-allowed
-                                                :else :env2-unpinned-v1-rx-count))
-                   (assoc-in [:light-state :env2-state] e2')))
-             (bump-browser-env2-counter node (if (browser-sender-pinned? e2 sender alias-reg)
-                                               (if mixed-allowed?
-                                                 :env2-mixed-subnet-v1-gossip-allowed
-                                                 :env2-would-reject-downgrade-count)
-                                               :env2-unpinned-v1-rx-count)))))))))
+               mixed-allowed? (and mixed-gossip? (not (and (integer? sub-min-v) (>= (long sub-min-v) 2))))
+               [e2' downgrade? gossip-ok?]
+               (if (can-obs? sender)
+                 (let [[next-e2 fx] (obs-pin sender :v1 (cond-> {:v1-mixed-subnet-gossip? mixed-gossip?}
+                                                          (some? sub-min-v) (assoc :subnet-min-version sub-min-v)))]
+                   [next-e2
+                    (boolean (some #(= :env2-would-reject-downgrade (:code %)) fx))
+                    (boolean (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx))])
+                 (let [pinned? (browser-sender-pinned? (:env2-state ls) sender alias-reg)]
+                   [nil (and pinned? (not mixed-allowed?)) (and pinned? mixed-allowed?)]))
+               n1 (-> base-node
+                      (bump-browser-env2-counter (cond
+                                                   downgrade? :env2-would-reject-downgrade-count
+                                                   gossip-ok? :env2-mixed-subnet-v1-gossip-allowed
+                                                   :else :env2-unpinned-v1-rx-count))
+                      (cond-> (some? e2') (assoc-in [:light-state :env2-state] e2')))]
+           (if (and enforce? downgrade?)
+             (-> n1 (bump-browser-env2-counter :env2-rejected-count) (assoc :last-env2-downgrade-rejected? true))
+             n1)))))))
 
 (defn build-browser-env2-counters
   "Returns unified W5 wire-JSON Envelope v2 counter map for `getStatus()` (aligned with 30B/31B)."
   [light-st]
   (let [diag (or (:diagnostics light-st) {})
         e2-st (:env2-state light-st)
-        pin-cnt (+ (count (or (:tier-a-pins e2-st) {}))
-                   (count (or (:tier-b-pins e2-st) {})))
         sh-stats (or (:shadow-pin-stats e2-st) {})
-        wrc (max (long (or (:would-reject-downgrade-count sh-stats) 0))
-                 (long (or (:env2-would-reject-downgrade-count diag) 0)))
-        unp (max (long (or (:unpinned-v1-rx-count sh-stats) 0))
-                 (long (or (:env2-unpinned-v1-rx-count diag) 0)))
-        mxg (max (long (or (:mixed-subnet-v1-gossip-allowed-count sh-stats) 0))
-                 (long (or (:env2-mixed-subnet-v1-gossip-allowed diag) 0)))
-        explicit (set (or (:envelope-v2-explicit-cli-keys light-st) #{}))
-        ptr-ov (:config-pointer-env2-override light-st)
+        lv #(long (or (get %1 %2) 0))
+        mx #(max (lv sh-stats %1) (lv diag %2))
+        explicit (set (or (:envelope-v2-explicit-cli-keys light-st) (:explicit-env2-keys light-st) #{}))
         pol (flags/resolve-effective-envelope-v2-policy
              (select-keys light-st [:envelope-v2-read? :envelope-v2-emit?
                                     :envelope-v2-pin-enforce? :envelope-v2-pin-persist?
                                     :envelope-v2-unpin-epoch])
-             {:explicit-cli-keys explicit :config-pointer-override ptr-ov})
-        pin-enf? (and (true? (:ok? pol)) (true? (:envelope-v2-pin-enforce? pol)))
-        pin-per? (and (true? (:ok? pol)) (true? (:envelope-v2-pin-persist? pol)))]
-    {"env2_tx_count" (long (or (:env2-tx-count diag) 0))
-     "env2_rx_count" (long (or (:env2-rx-count diag) 0))
-     "env2_fallback_v1_count" (long (or (:env2-fallback-v1-count diag) 0))
-     "env2_rejected_count" (long (or (:env2-rejected-count diag) 0))
-     "env2_forbidden_wire_backref" (long (or (:env2-forbidden-wire-backref diag) 0))
-     "env2_sign_failed" (long (or (:env2-sign-failed diag) 0))
-     "wire_bounds_exceeded" (long (or (:wire-bounds-exceeded diag) 0))
-     "env2_pin_persisted_count" pin-cnt
-     "env2_would_reject_downgrade_count" wrc
-     "env2_unpinned_v1_rx_count" unp
-     "env2_mixed_subnet_v1_gossip_allowed_count" mxg
+             {:explicit-cli-keys explicit :config-pointer-override (:config-pointer-env2-override light-st)})
+        ok-pol? (true? (:ok? pol))]
+    {"env2_tx_count" (lv diag :env2-tx-count)
+     "env2_rx_count" (lv diag :env2-rx-count)
+     "env2_fallback_v1_count" (lv diag :env2-fallback-v1-count)
+     "env2_rejected_count" (lv diag :env2-rejected-count)
+     "env2_forbidden_wire_backref" (lv diag :env2-forbidden-wire-backref)
+     "env2_sign_failed" (lv diag :env2-sign-failed)
+     "wire_bounds_exceeded" (lv diag :wire-bounds-exceeded)
+     "env2_pin_persisted_count" (+ (count (or (:tier-a-pins e2-st) {})) (count (or (:tier-b-pins e2-st) {})))
+     "env2_would_reject_downgrade_count" (mx :would-reject-downgrade-count :env2-would-reject-downgrade-count)
+     "env2_unpinned_v1_rx_count" (mx :unpinned-v1-rx-count :env2-unpinned-v1-rx-count)
+     "env2_mixed_subnet_v1_gossip_allowed_count" (mx :mixed-subnet-v1-gossip-allowed-count :env2-mixed-subnet-v1-gossip-allowed)
      "last_downgrade_peer_hash" (:last-downgrade-peer-hash sh-stats)
-     "env2_pin_status" (cond pin-enf? "enforcing" pin-per? "shadow-active" :else "shadow-disabled")}))
+     "env2_pin_status" (cond (and ok-pol? (true? (:envelope-v2-pin-enforce? pol))) "enforcing"
+                             (and ok-pol? (true? (:envelope-v2-pin-persist? pol))) "shadow-active"
+                             :else "shadow-disabled")}))
 
 (defn env2-rejection-detail-counter
   "Maps a bounded-decode or Envelope v2 error keyword to its specific W5 counter key, or `nil`."

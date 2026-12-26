@@ -2302,8 +2302,13 @@ function getBootInitOpts() {
     ? new URLSearchParams(window.location.search)
     : null;
   const explicitUrlSubnet = urlParams && (urlParams.get("explicitSubnetId") || urlParams.get("subnet") || "").trim();
+  const env2Param = urlParams ? (urlParams.get("env2") || "").trim().toLowerCase() : "";
+  const env2Enabled = env2Param !== "false" && env2Param !== "0";
   const opts = {
     defaultSubnetId: "bitecho.org/welcome-01",
+    envelopeV2Emit: env2Enabled,
+    envelopeV2PinPersist: env2Enabled,
+    envelopeV2PinEnforce: env2Enabled,
     relayUrls: [
       "https://ns1.bitecho.org",
       "https://ns2.bitecho.org",
@@ -2392,7 +2397,7 @@ async function connectNode() {
     if (api.reconnect) {
       await api.reconnect(initOpts);
     } else if (browser && browser.connectMesh) {
-      browser.connectMesh();
+      browser.connectMesh(initOpts);
     }
     await syncDefaultSubnets(api);
     if (api.exec) {
