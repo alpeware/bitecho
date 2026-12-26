@@ -152,6 +152,7 @@
             [bitecho.fast-test-plan-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
+            [bitecho.gate-e-pre-deletion-hardening-test]
             [bitecho.http-compression-test]
             [bitecho.hub-persistence-test]
             [bitecho.hub-wire-ingress-test]
@@ -488,6 +489,7 @@
                'bitecho.wave48-browser-env2-cutover-test
                'bitecho.wave49-v1-wire-and-d5-deletion-test
                'bitecho.wave50-cell-shadow-read-only-test
+               'bitecho.gate-e-pre-deletion-hardening-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

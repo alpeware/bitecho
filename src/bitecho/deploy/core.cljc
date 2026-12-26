@@ -198,79 +198,52 @@
               next-stage (if (and apply-to-view? (:stage p))
                            (:stage p)
                            active-stage)
+              upd-node (fn [f]
+                         (if-let [nid (:node-id p)]
+                           (update nodes-map nid #(merge {:node-id nid} % (f %)))
+                           nodes-map))
               next-nodes
               (if-not apply-to-view?
                 nodes-map
                 (case ev-type
                   :bip-ratified
-                  (let [init-nodes (or (:initial-nodes p) {})]
-                    (reduce-kv (fn [acc nid ninfo]
-                                 (assoc acc nid
-                                        {:node-id nid
-                                         :runtime (:runtime ninfo :jvm)
-                                         :active-code-cid (:active-code-cid ninfo)
-                                         :active-config-hash (:active-config-hash ninfo)
-                                         :authorizing-bip-cid (or (:ratified-bip-cid p) next-bip)
-                                         :stage :baseline}))
-                               nodes-map
-                               init-nodes))
+                  (reduce-kv (fn [acc nid ninfo]
+                               (assoc acc nid
+                                      {:node-id nid :runtime (:runtime ninfo :jvm)
+                                       :active-code-cid (:active-code-cid ninfo)
+                                       :active-config-hash (:active-config-hash ninfo)
+                                       :authorizing-bip-cid (or (:ratified-bip-cid p) next-bip)
+                                       :stage :baseline}))
+                             nodes-map (or (:initial-nodes p) {}))
 
                   :node-switched
-                  (let [nid (:node-id p)]
-                    (if nid
-                      (update nodes-map nid
-                              (fn [prev]
-                                (merge {:node-id nid}
-                                       prev
-                                       {:active-code-cid (or (:code-cid p) (:active-code-cid prev))
-                                        :active-config-hash (or (:config-hash p) (:active-config-hash prev))
-                                        :authorizing-bip-cid (or (:ratified-bip-cid p) next-bip (:authorizing-bip-cid prev))
-                                        :stage (or (:stage p) next-stage)})))
-                      nodes-map))
+                  (upd-node #(do {:active-code-cid (or (:code-cid p) (:active-code-cid %))
+                                  :active-config-hash (or (:config-hash p) (:active-config-hash %))
+                                  :authorizing-bip-cid (or (:ratified-bip-cid p) next-bip (:authorizing-bip-cid %))
+                                  :stage (or (:stage p) next-stage)}))
 
                   :config-activated
-                  (let [nid (:node-id p)
-                        cfg-h (:active-config-hash p)]
-                    (if nid
+                  (let [cfg-h (:active-config-hash p)]
+                    (if-let [nid (:node-id p)]
                       (assoc-in nodes-map [nid :active-config-hash] cfg-h)
-                      (into {}
-                            (map (fn [[k v]] [k (assoc v :active-config-hash cfg-h)]))
-                            nodes-map)))
+                      (update-vals nodes-map #(assoc % :active-config-hash cfg-h))))
 
                   :auto-rollback
-                  (let [lkg-code (:last-known-good-code-cid p)
-                        lkg-cfg (:last-known-good-config-hash p)]
-                    (into {}
-                          (map (fn [[nid v]]
-                                 [nid (assoc v
-                                             :active-code-cid (or lkg-code (:active-code-cid v))
-                                             :active-config-hash (or lkg-cfg (:active-config-hash v))
-                                             :stage :rolled-back)]))
-                          nodes-map))
+                  (update-vals nodes-map
+                               #(assoc %
+                                       :active-code-cid (or (:last-known-good-code-cid p) (:active-code-cid %))
+                                       :active-config-hash (or (:last-known-good-config-hash p) (:active-config-hash %))
+                                       :stage :rolled-back))
 
                   :unified-rollout-applied
-                  (let [nid (:node-id p)]
-                    (if nid
-                      (update nodes-map nid
-                              (fn [prev]
-                                (merge {:node-id nid}
-                                       prev
-                                       {:active-code-cid (or (:code-cid p) (:active-code-cid prev))
-                                        :system-merkle-root (or (:system-merkle-root p) (:system-merkle-root prev))
-                                        :stage (or (:stage p) next-stage)})))
-                      nodes-map))
+                  (upd-node #(do {:active-code-cid (or (:code-cid p) (:active-code-cid %))
+                                  :system-merkle-root (or (:system-merkle-root p) (:system-merkle-root %))
+                                  :stage (or (:stage p) next-stage)}))
 
                   :unified-rollout-rolled-back
-                  (let [nid (:node-id p)]
-                    (if nid
-                      (update nodes-map nid
-                              (fn [prev]
-                                (merge {:node-id nid}
-                                       prev
-                                       {:active-code-cid (or (:last-known-good-code-cid p) (:active-code-cid prev))
-                                        :system-merkle-root (or (:last-known-good-merkle-root p) (:system-merkle-root prev))
-                                        :stage :rolled-back})))
-                      nodes-map))
+                  (upd-node #(do {:active-code-cid (or (:last-known-good-code-cid p) (:active-code-cid %))
+                                  :system-merkle-root (or (:last-known-good-merkle-root p) (:system-merkle-root %))
+                                  :stage :rolled-back}))
 
                   nodes-map))]
           (recur (subvec rem-recs 1)
@@ -286,46 +259,61 @@
 ;; 2. P-DEPLOY-1: Config-as-Pointers with Atomic Epoch-Boundary Activation
 ;; =============================================================================
 
+(def ^:private manifest-cid-keys
+  [:light-node-manifest-cid :full-node-manifest-cid
+   :jvm-jar-manifest-cid :browser-manifest-cid :chunk-manifest-cid :manifest-cid])
+
+(defn- norm-cid-val [v] (or (normalize-hex v) (str v)))
+
+(defn- extract-manifest-cids [m]
+  (into {} (keep (fn [k] (when-let [v (get m k)] [k (norm-cid-val v)])) manifest-cid-keys)))
+
+(defn- manifest-cids-consistent?
+  "G-E (`E1` / `Nexus 2745`): Ensures top-level `:*manifest-cid` values match signed `:artifacts`."
+  [m]
+  (let [arts (:artifacts m)]
+    (or (not (map? arts))
+        (every? (fn [[k v]] (let [a (get arts k)] (or (nil? a) (= v (norm-cid-val a)))))
+                (extract-manifest-cids m)))))
+
+(defn- sorted-map-keys-in [m ks]
+  (reduce (fn [acc k] (if-let [v (get m k)] (assoc acc k (into (sorted-map) v)) acc)) {} ks))
+
 (defn canonical-config-pointer-map
-  "Normalizes a per-network config pointer manifest map (excluding `:signature`) for deterministic signing."
+  "Normalizes a per-network config pointer manifest map (excluding `:signature`) for deterministic signing.
+   G-E (`E1`): Role manifest CIDs (`:light-node-manifest-cid`, etc.) are folded into signed `:artifacts`."
   [pointer-map]
-  (cond-> {:network (str (or (:network pointer-map) "devnet"))
-           :seq (long (or (:seq pointer-map) 1))
-           :activate-at-epoch (long (or (:activate-at-epoch pointer-map) 0))
-           :code-target-cid (str (or (:code-target-cid pointer-map) ""))
-           :domains (into (sorted-map) (or (:domains pointer-map) {}))
-           :policy-theta (into (sorted-map) (or (:policy-theta pointer-map) {}))
-           :author-pubkey (or (normalize-hex (:author-pubkey pointer-map)) "")}
-    (:node-runtimes pointer-map)
-    (assoc :node-runtimes (into (sorted-map) (:node-runtimes pointer-map)))
-    (:artifacts pointer-map)
-    (assoc :artifacts (into (sorted-map) (:artifacts pointer-map)))
-    (:host-target pointer-map)
-    (assoc :host-target (into (sorted-map) (:host-target pointer-map)))
-    (:system-merkle-root pointer-map)
-    (assoc :system-merkle-root (or (normalize-hex (:system-merkle-root pointer-map)) ""))))
+  (let [tm (extract-manifest-cids pointer-map)
+        arts (when (or (:artifacts pointer-map) (seq tm))
+               (into (sorted-map) (merge tm (:artifacts pointer-map))))]
+    (cond-> (merge {:network (str (or (:network pointer-map) "devnet"))
+                    :seq (long (or (:seq pointer-map) 1))
+                    :activate-at-epoch (long (or (:activate-at-epoch pointer-map) 0))
+                    :code-target-cid (str (or (:code-target-cid pointer-map) ""))
+                    :domains (into (sorted-map) (or (:domains pointer-map) {}))
+                    :policy-theta (into (sorted-map) (or (:policy-theta pointer-map) {}))
+                    :author-pubkey (or (normalize-hex (:author-pubkey pointer-map)) "")}
+                   (sorted-map-keys-in pointer-map [:node-runtimes :host-target]))
+      arts (assoc :artifacts arts)
+      (:system-merkle-root pointer-map) (assoc :system-merkle-root (or (normalize-hex (:system-merkle-root pointer-map)) "")))))
 
 (defn canonical-config-pointer-signing-payload
   "Domain-separated canonical payload for signing a config pointer."
   [pointer-map]
   ["bitecho-config-pointer-v1" (canonical-config-pointer-map pointer-map)])
 
+(def ^:private sign-extra-keys
+  [:target-version :light-node-cid :full-node-cid :jvm-jar-cid :browser-cid :artifact-size-bytes])
+
 (defn sign-config-pointer
   "Signs a config pointer manifest map with `authority-privkey`."
   [authority-privkey pointer-map]
   (let [canon (canonical-config-pointer-map pointer-map)
-        payload (canonical-config-pointer-signing-payload canon)
-        sig (crypto/sign-canonical authority-privkey payload)
+        sig (crypto/sign-canonical authority-privkey (canonical-config-pointer-signing-payload canon))
         sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
-    (cond-> (assoc canon
-                   :config-hash (sha256-hex canon)
-                   :signature sig-hex)
-      (:target-version pointer-map) (assoc :target-version (:target-version pointer-map))
-      (:light-node-cid pointer-map) (assoc :light-node-cid (:light-node-cid pointer-map))
-      (:full-node-cid pointer-map) (assoc :full-node-cid (:full-node-cid pointer-map))
-      (:jvm-jar-cid pointer-map) (assoc :jvm-jar-cid (:jvm-jar-cid pointer-map))
-      (:browser-cid pointer-map) (assoc :browser-cid (:browser-cid pointer-map))
-      (:artifact-size-bytes pointer-map) (assoc :artifact-size-bytes (:artifact-size-bytes pointer-map)))))
+    (merge (select-keys (:artifacts canon) manifest-cid-keys)
+           (into {} (filter (comp some? val)) (select-keys pointer-map sign-extra-keys))
+           (assoc canon :config-hash (sha256-hex canon) :signature sig-hex))))
 
 (def ^:private min-safe-long #?(:clj Long/MIN_VALUE :cljs -9007199254740991))
 (def ^:private max-safe-long #?(:clj Long/MAX_VALUE :cljs 9007199254740991))
@@ -556,15 +544,14 @@
 
 (defn- effective-revoked-authorities
   [state]
-  (into #{}
-        (keep normalize-hex
-              (concat (safe-seq-or-set (:revoked-deploy-authorities state))
-                      (safe-seq-or-set (get-in state [:config :revoked-deploy-authorities]))))))
+  (into #{} (keep normalize-hex
+                  (mapcat safe-seq-or-set
+                          [(:revoked-deploy-authorities state)
+                           (get-in state [:config :revoked-deploy-authorities])]))))
 
 (defn- effective-min-config-seq-floor
   [state]
-  (max (safe-long (:min-config-seq-floor state) 0)
-       (safe-long (get-in state [:config :min-config-seq-floor]) 0)))
+  (apply max (map #(safe-long % 0) [(:min-config-seq-floor state) (get-in state [:config :min-config-seq-floor])])))
 
 (defn- uniform-sortable-map-or-nil?
   [m]
@@ -575,15 +562,14 @@
                (every? string? (keys m))))))
 
 (defn- valid-config-pointer-shape?
-  [pointer-map]
-  (and (map? pointer-map)
-       (valid-int-or-nil? (:seq pointer-map))
-       (valid-int-or-nil? (:activate-at-epoch pointer-map))
-       (uniform-sortable-map-or-nil? (:domains pointer-map))
-       (uniform-sortable-map-or-nil? (:policy-theta pointer-map))
-       (uniform-sortable-map-or-nil? (:node-runtimes pointer-map))
-       (uniform-sortable-map-or-nil? (:artifacts pointer-map))
-       (uniform-sortable-map-or-nil? (:host-target pointer-map))))
+  [m]
+  (and (map? m)
+       (every? #(valid-int-or-nil? (get m %)) [:seq :activate-at-epoch])
+       (every? #(uniform-sortable-map-or-nil? (get m %))
+               [:domains :policy-theta :node-runtimes :artifacts :host-target])
+       (or (nil? (:artifacts m))
+           (empty? (extract-manifest-cids m))
+           (every? keyword? (keys (:artifacts m))))))
 
 (defn verify-config-pointer
   "Verifies authority membership, strict CRL, monotonic `:min-config-seq-floor`, channel-aware
@@ -595,8 +581,14 @@
   ([state pointer-map]
    (verify-config-pointer state pointer-map nil))
   ([state pointer-map opts]
-   (if-not (valid-config-pointer-shape? pointer-map)
+   (cond
+     (not (valid-config-pointer-shape? pointer-map))
      {:ok? false :error :malformed-config-pointer}
+
+     (not (manifest-cids-consistent? pointer-map))
+     {:ok? false :error :manifest-cid-mismatch}
+
+     :else
      (let [canon (canonical-config-pointer-map pointer-map)
            author (:author-pubkey canon)
            trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
@@ -644,11 +636,8 @@
   [crl]
   (and (map? crl)
        (valid-long? (:crl-seq crl))
-       (valid-int-or-nil? (:min-config-seq crl))
-       (valid-int-or-nil? (:effective-epoch crl))
-       (or (nil? (:revoked crl))
-           (set? (:revoked crl))
-           (sequential? (:revoked crl)))))
+       (every? #(valid-int-or-nil? (get crl %)) [:min-config-seq :effective-epoch])
+       (or (nil? (:revoked crl)) (set? (:revoked crl)) (sequential? (:revoked crl)))))
 
 (defn apply-deploy-authority-crl
   "Pure fail-closed reducer applying a signed deploy-authority CRL & monotonic `:min-config-seq` floor.
@@ -995,6 +984,26 @@
       (:min-signaling-burn merged)
       (assoc :burn-floor (long (:min-signaling-burn merged))))))
 
+(defn- activate-staged-config-pointer
+  [st due-ptr ep target-ep extra-payload effects]
+  (let [new-cfg (merge-config-pointer-into-config (:config st) due-ptr)
+        cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
+        audit-res (append-audit-record
+                   st
+                   {:epoch ep
+                    :event-type :config-activated
+                    :payload (merge {:seq (:seq due-ptr) :activate-at-epoch (long target-ep)
+                                     :active-config-hash cfg-hash :code-target-cid (:code-target-cid due-ptr)
+                                     :policy-theta (:policy-theta due-ptr)}
+                                    extra-payload)
+                    :signer (:author-pubkey due-ptr)})
+        st' (-> (:state audit-res)
+                (assoc :config new-cfg :active-config-hash cfg-hash :active-config-seq (:seq due-ptr)
+                       :burn-floor (long (or (:min-signaling-burn new-cfg) (:burn-floor new-cfg) 100)))
+                (update :staged-config-pointers dissoc target-ep))]
+    {:state st' :activated? true :active-config-hash cfg-hash
+     :effects (conj effects {:effect :audit-record :record (:record audit-res)})}))
+
 (defn apply-epoch-boundary-configs
   "Pure function (`P-DEPLOY-1`): at the exact epoch boundary (`new-epoch == :activate-at-epoch`),
    atomically activates staged config parameters, records `:active-config-hash`, and emits a
@@ -1019,19 +1028,12 @@
          [st-after-missed missed-effects]
          (reduce (fn [[st effs] missed-ep]
                    (let [m-ptr (get staged-map missed-ep)
-                         diag {:effect :diagnose
-                               :type :diagnose
-                               :reason :config-activation-missed
-                               :activate-at-epoch missed-ep
-                               :current-epoch ep
-                               :config-hash (:config-hash m-ptr)}
+                         diag {:effect :diagnose :type :diagnose :reason :config-activation-missed
+                               :activate-at-epoch missed-ep :current-epoch ep :config-hash (:config-hash m-ptr)}
                          audit-res (append-audit-record
-                                    st
-                                    {:epoch ep
-                                     :event-type :config-activation-missed
-                                     :payload {:activate-at-epoch missed-ep
-                                               :current-epoch ep
-                                               :config-hash (:config-hash m-ptr)}})
+                                    st {:epoch ep :event-type :config-activation-missed
+                                        :payload {:activate-at-epoch missed-ep :current-epoch ep
+                                                  :config-hash (:config-hash m-ptr)}})
                          st' (-> (:state audit-res)
                                  (update :staged-config-pointers dissoc missed-ep)
                                  (update-in [:diagnostics :config-activation-missed] (fnil inc 0)))]
@@ -1039,31 +1041,8 @@
                  [(assoc state :epoch ep) []]
                  missed-eps)]
      (if-not due-ptr
-       {:state st-after-missed
-        :activated? false
-        :effects missed-effects}
-       (let [new-cfg (merge-config-pointer-into-config (:config st-after-missed) due-ptr)
-             cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
-             audit-res (append-audit-record
-                        st-after-missed
-                        {:epoch ep
-                         :event-type :config-activated
-                         :payload {:seq (:seq due-ptr)
-                                   :activate-at-epoch ep
-                                   :active-config-hash cfg-hash
-                                   :code-target-cid (:code-target-cid due-ptr)
-                                   :policy-theta (:policy-theta due-ptr)}
-                         :signer (:author-pubkey due-ptr)})
-             st-activated (-> (:state audit-res)
-                              (assoc :config new-cfg
-                                     :active-config-hash cfg-hash
-                                     :active-config-seq (:seq due-ptr)
-                                     :burn-floor (long (or (:min-signaling-burn new-cfg) (:burn-floor new-cfg) 100)))
-                              (update :staged-config-pointers dissoc ep))]
-         {:state st-activated
-          :activated? true
-          :active-config-hash cfg-hash
-          :effects (conj missed-effects {:effect :audit-record :record (:record audit-res)})})))))
+       {:state st-after-missed :activated? false :effects missed-effects}
+       (activate-staged-config-pointer st-after-missed due-ptr ep ep nil missed-effects)))))
 
 (defn apply-finalized-epoch-configs
   "Pure Wave 16A finalized-boundary activation: deterministically activates any staged config
@@ -1078,32 +1057,9 @@
       {:state state :activated? false :effects []}
       (reduce
        (fn [{:keys [state effects]} target-ep]
-         (let [due-ptr (get-in state [:staged-config-pointers target-ep])]
-           (if-not due-ptr
-             {:state state :activated? true :effects effects}
-             (let [new-cfg (merge-config-pointer-into-config (:config state) due-ptr)
-                   cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
-                   audit-res (append-audit-record
-                              state
-                              {:epoch fin-ep
-                               :event-type :config-activated
-                               :payload {:seq (:seq due-ptr)
-                                         :activate-at-epoch (long target-ep)
-                                         :finalized-epoch fin-ep
-                                         :active-config-hash cfg-hash
-                                         :code-target-cid (:code-target-cid due-ptr)
-                                         :policy-theta (:policy-theta due-ptr)}
-                               :signer (:author-pubkey due-ptr)})
-                   st-activated (-> (:state audit-res)
-                                    (assoc :config new-cfg
-                                           :active-config-hash cfg-hash
-                                           :active-config-seq (:seq due-ptr)
-                                           :burn-floor (long (or (:min-signaling-burn new-cfg) (:burn-floor new-cfg) 100)))
-                                    (update :staged-config-pointers dissoc target-ep))]
-               {:state st-activated
-                :activated? true
-                :active-config-hash cfg-hash
-                :effects (conj effects {:effect :audit-record :record (:record audit-res)})}))))
+         (if-let [due-ptr (get-in state [:staged-config-pointers target-ep])]
+           (activate-staged-config-pointer state due-ptr fin-ep target-ep {:finalized-epoch fin-ep} effects)
+           {:state state :activated? true :effects effects}))
        {:state state :activated? false :effects []}
        due-eps))))
 
@@ -1114,30 +1070,19 @@
    authority pubkeys, principal IDs, signatures, or full pointer blobs."
   [state]
   (let [cfg (or (:config state) {})
+        tr (:treasury state)
         trusted (vec (sort (set (keep normalize-hex (or (:trusted-deploy-authorities state)
-                                                        (:trusted-deploy-authorities cfg)
-                                                        [])))))
-        auth-digest (when (seq trusted)
-                      (sha256-hex (str/join "," trusted)))
-        staged-map (or (:staged-config-pointers state) {})
-        staged-eps (vec (sort (map #(safe-long % 0) (keys staged-map))))
-        k-bps (or (get-in state [:treasury :last-k-bps])
-                  (:k-bps state)
-                  (:k-base-bps cfg)
-                  5000)
-        fee-scale-bps (or (get-in state [:treasury :fee-scale-bps])
-                          (:fee-scale-bps state)
-                          (:fee-scale-bps cfg)
-                          10000)]
+                                                        (:trusted-deploy-authorities cfg))))))
+        staged-eps (vec (sort (map #(safe-long % 0) (keys (:staged-config-pointers state)))))]
     {:active-config-hash (:active-config-hash state)
      :active-config-seq (safe-long (:active-config-seq state) 0)
      :staged-count (count staged-eps)
      :staged-epochs staged-eps
      :trusted-deploy-authorities-count (count trusted)
-     :trusted-deploy-authorities-digest auth-digest
+     :trusted-deploy-authorities-digest (when (seq trusted) (sha256-hex (str/join "," trusted)))
      :tokenomics-version (or (:tokenomics-version cfg) :v2.1)
-     :k-bps (safe-long k-bps 5000)
-     :fee-scale-bps (safe-long fee-scale-bps 10000)}))
+     :k-bps (safe-long (or (:last-k-bps tr) (:k-bps state) (:k-base-bps cfg)) 5000)
+     :fee-scale-bps (safe-long (or (:fee-scale-bps tr) (:fee-scale-bps state) (:fee-scale-bps cfg)) 10000)}))
 
 ;; =============================================================================
 ;; 3. P-DEPLOY-2: Code-as-Pointers: Two-Stage Self-Update & Verification
@@ -2164,20 +2109,21 @@
   [s]
   (boolean (and (string? s) (re-matches #"[0-9a-f]{64}" s))))
 
+(def ^:private role-target-cid-keys
+  {:light-node :light-node-cid :full-node :full-node-cid
+   :jvm-jar :jvm-jar-cid :browser :browser-cid})
+
+(def ^:private role-manifest-cid-keys
+  {:light-node :light-node-manifest-cid :full-node :full-node-manifest-cid
+   :jvm-jar :jvm-jar-manifest-cid :browser :browser-manifest-cid})
+
 (defn resolve-bundle-target-cid
   "Selects the role-specific artifact CID (`:light-node-cid`, `:full-node-cid`, `:jvm-jar-cid`,
    `:browser-cid`) from a signed pointer map, falling back to `:code-target-cid` and `:target-cid`."
   [pointer-map artifact-role]
   (when (map? pointer-map)
-    (let [role-key (case (keyword (or artifact-role :light-node))
-                     :light-node :light-node-cid
-                     :full-node :full-node-cid
-                     :jvm-jar :jvm-jar-cid
-                     :browser :browser-cid
-                     :code-target-cid)]
-      (or (normalize-hex (get pointer-map role-key))
-          (normalize-hex (:code-target-cid pointer-map))
-          (normalize-hex (:target-cid pointer-map))))))
+    (let [rk (get role-target-cid-keys (keyword (or artifact-role :light-node)) :code-target-cid)]
+      (some #(normalize-hex (get pointer-map %)) [rk :code-target-cid :target-cid]))))
 
 (defn resolve-bundle-manifest-cid
   "Selects the optional role-specific BIP-017a chunk manifest CID (`:light-node-manifest-cid`,
@@ -2186,17 +2132,12 @@
    Returns a normalized 64-hex string or `nil`; never overrides the signed final `:target-cid`."
   [pointer-map artifact-role]
   (when (map? pointer-map)
-    (let [role-key (case (keyword (or artifact-role :light-node))
-                     :light-node :light-node-manifest-cid
-                     :full-node :full-node-manifest-cid
-                     :jvm-jar :jvm-jar-manifest-cid
-                     :browser :browser-manifest-cid
-                     :chunk-manifest-cid)
-          cand (or (normalize-hex (get pointer-map role-key))
-                   (normalize-hex (:chunk-manifest-cid pointer-map))
-                   (normalize-hex (:manifest-cid pointer-map)))]
-      (when (valid-cid-64? cand)
-        cand))))
+    (let [rk (get role-manifest-cid-keys (keyword (or artifact-role :light-node)) :chunk-manifest-cid)
+          arts (:artifacts pointer-map)
+          cand (some normalize-hex [(get arts rk) (get pointer-map rk) (get arts :chunk-manifest-cid)
+                                    (:chunk-manifest-cid pointer-map) (get arts :manifest-cid)
+                                    (:manifest-cid pointer-map)])]
+      (when (valid-cid-64? cand) cand))))
 
 (def default-update-relay-origins
   "Default ordered multi-relay origins for BIP-022 Stage D.1 HTTP fallback failover."
@@ -2211,29 +2152,16 @@
    false-rejects identical content-addressed chunks."
   [etag]
   (when (and (string? etag) (not (str/blank? etag)))
-    (let [trimmed (str/trim etag)
-          no-weak (if (or (str/starts-with? trimmed "W/")
-                          (str/starts-with? trimmed "w/"))
-                    (str/trim (subs trimmed 2))
-                    trimmed)
-          unquoted (if (and (>= (count no-weak) 2)
-                            (= \" (first no-weak))
-                            (= \" (last no-weak)))
-                     (subs no-weak 1 (dec (count no-weak)))
-                     no-weak)
-          clean (str/lower-case (str/trim unquoted))]
-      (when-not (str/blank? clean)
-        clean))))
+    (let [clean (-> etag str/trim (str/replace #"(?i)^W/\s*" "") (str/replace #"^\"(.*)\"$" "$1") str/trim str/lower-case)]
+      (when-not (str/blank? clean) clean))))
 
 (defn parse-content-range
   "Parses an HTTP `Content-Range: bytes S-E/T` header into `{:start S :end E :total-bytes T}`.
    Returns nil when malformed or out of bounds."
   [header-val]
   (when (and (string? header-val) (not (str/blank? header-val)))
-    (when-let [[_ s-str e-str t-str] (re-matches #"(?i)\s*bytes\s+(\d+)-(\d+)/(\d+)\s*" (str/trim header-val))]
-      (let [s #?(:clj (Long/parseLong s-str) :cljs (js/parseInt s-str 10))
-            e #?(:clj (Long/parseLong e-str) :cljs (js/parseInt e-str 10))
-            t #?(:clj (Long/parseLong t-str) :cljs (js/parseInt t-str 10))]
+    (when-let [[_ & nums] (re-matches #"(?i)\s*bytes\s+(\d+)-(\d+)/(\d+)\s*" (str/trim header-val))]
+      (let [[s e t] (mapv #(#?(:clj Long/parseLong :cljs js/parseInt) % #?@(:cljs [10])) nums)]
         (when (and (>= s 0) (>= e s) (> t 0) (< e t))
           {:start s :end e :total-bytes t})))))
 

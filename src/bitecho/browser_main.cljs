@@ -2425,13 +2425,15 @@
             bind-info
             (let [{:keys [v2? valid-v2?] bind-ev :event} bind-info
                   sender-pk (when (map? bind-ev) (hub-common/normalize-pubkey-hex (:sender bind-ev)))
+                  alias-reg (ls-get node-atom :rotation-registry)
+                  from-ok? (browser/p2p-link-bind-outer-from-matches? v2? (:from env) sender-pk alias-reg)
                   sid (:session-id bind-ev)
                   sess (when sid (ls-get node-atom :sessions sid))
                   verified? (boolean (and valid-v2? (map? bind-ev) (verify-p2p-link-bind bind-ev)))]
-              (if-not valid-v2?
+              (if-not (and valid-v2? from-ok?)
                 (do (swap! node-atom browser/bump-browser-env2-counter :env2-rejected-count)
                     (inc-ls-diag! node-atom :p2p-signaling-rejected))
-                (let [pin-env (if v2? (assoc bind-ev :from (or (:from env) sender-pk)) bind-ev)
+                (let [pin-env (if v2? (assoc bind-ev :from (or sender-pk (:from env))) bind-ev)
                       updated (swap! node-atom browser/record-browser-inbound-env2-event
                                      pin-env env2-kind core-mesh/record-shadow-pin-observation {:authenticated? verified?})]
                   (cond

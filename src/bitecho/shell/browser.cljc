@@ -4240,25 +4240,36 @@
   [node counter-k]
   (update-in node [:light-state :diagnostics counter-k] (fnil inc 0)))
 
+(defn- browser-identity-aliases
+  [id alias-reg]
+  (when (non-blank-str? id)
+    (let [norm (str/lower-case (str/trim id))
+          r (or (get-in alias-reg [:aliases norm])
+                (when (map? alias-reg) (principal/resolve-authoritative-id alias-reg norm)))
+          root (when (non-blank-str? r) (str/lower-case (str/trim r)))
+          ids (if root [norm root] [norm])]
+      (into (set ids) (mapcat #(principal/identity-alias-set % alias-reg) ids)))))
+
 (defn- browser-sender-pinned?
   "Checks whether `sender` (or any canonical principal/rotation alias in `alias-reg`)
    is pinned in `e2` `:tier-a-pins` or `:tier-b-pins`."
   [e2 sender alias-reg]
-  (when (and (map? e2) (string? sender) (not (str/blank? sender)))
-    (let [norm (str/lower-case (str/trim sender))
-          mapped-root (or (when (map? (:aliases alias-reg))
-                            (when-let [r (get (:aliases alias-reg) norm)]
-                              (str/lower-case (str/trim (str r)))))
-                          (when (map? alias-reg)
-                            (when-let [r (principal/resolve-authoritative-id alias-reg norm)]
-                              (when (non-blank-str? r)
-                                (str/lower-case (str/trim r))))))
-          aliases (cond-> (conj (set (or (principal/identity-alias-set norm alias-reg) #{})) norm)
-                    mapped-root (into (conj (set (or (principal/identity-alias-set mapped-root alias-reg) #{}))
-                                            mapped-root)))
-          ta (or (:tier-a-pins e2) {})
-          tb (or (:tier-b-pins e2) {})]
-      (boolean (some #(or (contains? ta %) (contains? tb %)) aliases)))))
+  (when (map? e2)
+    (when-let [aliases (browser-identity-aliases sender alias-reg)]
+      (let [ta (or (:tier-a-pins e2) {})
+            tb (or (:tier-b-pins e2) {})]
+        (boolean (some #(or (contains? ta %) (contains? tb %)) aliases))))))
+
+(defn p2p-link-bind-outer-from-matches?
+  "G-E (`E3` / `Lumen 780 L1`): Ensures that for a `:v 2` `:p2p-link-bind` frame, the outer
+   envelope `:from` matches inner `:sender` (exact normalized match or `:rotation-registry`
+   canonical alias), preventing cross-principal pin/session spoofing."
+  [v2? outer-from inner-sender alias-reg]
+  (if-not v2?
+    true
+    (let [oa (browser-identity-aliases outer-from alias-reg)
+          ia (browser-identity-aliases inner-sender alias-reg)]
+      (boolean (and oa ia (some oa ia))))))
 
 (defn p2p-link-bind-admissible?
   "Pure Wave 49 H1 predicate checking whether a verified `:p2p-link-bind` from `sender-pk`

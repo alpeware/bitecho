@@ -86,16 +86,16 @@
           pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
           target-cid (apply str (repeat 64 "a"))
           man-cid (apply str (repeat 64 "b"))
-          ptr (assoc (deploy/sign-config-pointer
-                      (:private kp)
-                      {:network "devnet"
-                       :seq 42
-                       :activate-at-epoch 100
-                       :code-target-cid target-cid
-                       :light-node-cid target-cid
-                       :target-version "0.23.29"
-                       :author-pubkey pub-hex})
-                     :light-node-manifest-cid man-cid)
+          ptr (deploy/sign-config-pointer
+               (:private kp)
+               {:network "devnet"
+                :seq 42
+                :activate-at-epoch 100
+                :code-target-cid target-cid
+                :light-node-cid target-cid
+                :light-node-manifest-cid man-cid
+                :target-version "0.23.29"
+                :author-pubkey pub-hex})
           ;; Case A: force-http? true + prefer-manifest-first? true -> fetches man-cid directly!
           st0 (deploy/init-light-updater-state
                {:node-id "axiom"

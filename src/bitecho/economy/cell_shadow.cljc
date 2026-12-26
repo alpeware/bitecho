@@ -168,23 +168,27 @@
 ;; Lifecycle & Mode Config Validation
 ;; =============================================================================
 
+(def ^:private diag-counter-keys
+  {:cell-shadow-divergence :divergence-count
+   :cell-shadow-conservation-mismatch :conservation-error-count
+   :cell-shadow-puzzle-cid-drift :puzzle-cid-drift-count
+   :cell-shadow-mirror-error :mirror-error-count})
+
 (defn init-shadow-state
   "Initializes an ephemeral `[:cell-shadow]` state slice (`0` atoms, `0` I/O)."
   ([] (init-shadow-state {}))
   ([opts]
-   (let [mode (if (contains? valid-modes (:mode opts)) (:mode opts) :shadow-read-only)]
+   (let [l (fn [k d] (long (or (get opts k) d)))]
      {:schema-version 1
-      :mode mode
+      :mode (if (contains? valid-modes (:mode opts)) (:mode opts) :shadow-read-only)
       :network-uri (str (or (:network-uri opts) "devnet.bitecho.org"))
       :network-genesis-cid (str/lower-case (str (or (:network-genesis-cid opts) "")))
-      :max-active-cells-per-principal (long (or (:max-active-cells-per-principal opts)
-                                                default-max-active-cells-per-principal))
-      :max-active-cells-global (long (or (:max-active-cells-global opts)
-                                         default-max-active-cells-global))
-      :max-nullifiers (long (or (:max-nullifiers opts) default-max-nullifiers))
-      :max-settled-cells (long (or (:max-settled-cells opts) default-max-settled-cells))
-      :cell-horizon-epochs (long (or (:cell-horizon-epochs opts) default-cell-horizon-epochs))
-      :nullifier-retain-epochs (long (or (:nullifier-retain-epochs opts) default-nullifier-retain-epochs))
+      :max-active-cells-per-principal (l :max-active-cells-per-principal default-max-active-cells-per-principal)
+      :max-active-cells-global (l :max-active-cells-global default-max-active-cells-global)
+      :max-nullifiers (l :max-nullifiers default-max-nullifiers)
+      :max-settled-cells (l :max-settled-cells default-max-settled-cells)
+      :cell-horizon-epochs (l :cell-horizon-epochs default-cell-horizon-epochs)
+      :nullifier-retain-epochs (l :nullifier-retain-epochs default-nullifier-retain-epochs)
       :healthy? true
       :cells {}
       :by-origin {}
@@ -206,13 +210,8 @@
 
 (defn- latch-diag
   [sh code detail]
-  (let [sh' (-> sh
-                (assoc :healthy? false)
-                (cond->
-                 (= code :cell-shadow-divergence) (update :divergence-count (fnil inc 0))
-                 (= code :cell-shadow-conservation-mismatch) (update :conservation-error-count (fnil inc 0))
-                 (= code :cell-shadow-puzzle-cid-drift) (update :puzzle-cid-drift-count (fnil inc 0))
-                 (= code :cell-shadow-mirror-error) (update :mirror-error-count (fnil inc 0))))]
+  (let [ck (get diag-counter-keys code)
+        sh' (cond-> (assoc sh :healthy? false) ck (update ck (fnil inc 0)))]
     [sh' [(diag-fx code detail)]]))
 
 (defn- active-count-for-owner
@@ -607,6 +606,7 @@
       (when (some? amt)
         {:live? (boolean live?)
          :amount amt
+         :status (:status raw)
          :owner (str (or owner ""))
          :custody-bucket cb
          :puzzle-cid (or (normalize-hex-64 (:puzzle-cid raw))
@@ -728,7 +728,7 @@
        (latch-diag (init-shadow-state opts) :cell-shadow-mirror-error {:stage :hydrate :message (err-msg-str e)})))))
 
 (defn- mirror-entity-delta
-  [sh ok oid prev-info next-info ep sunset-delta?]
+  [sh ok oid prev-info next-info ep]
   (let [oid-s (str oid)
         next-live? (boolean (and next-info (:live? next-info)))
         cid (get-in sh [:by-origin [ok oid-s]])
@@ -738,38 +738,47 @@
       (apply-shadow-op sh (lock-op ok oid-s next-info (:epoch next-info)))
 
       (and cid (not next-live?))
-      (let [s? (and (= :vault ok) sunset-delta? (= :bootstrap (:custody-bucket prev-info)))]
+      (let [s? (and (= :vault ok) (= :bootstrap (:custody-bucket prev-info))
+                    (= :sunset-burned (:status next-info)))]
         (apply-shadow-op sh {:op :consume :origin-kind ok :origin-id oid-s
                              :spend-kind (if s? :sunset-burn :release)
                              :released-net (if s? 0 old-amt) :burn-amount (if s? old-amt 0) :epoch ep}))
 
       (and cid next-live?)
       (let [new-amt (long (:amount next-info))
-            old-p (get-in sh [:cells cid :puzzle-cid])
+            old-cell (get-in sh [:cells cid])
             new-p (:puzzle-cid next-info)
-            p-changed? (and new-p (not= old-p new-p))]
+            p-changed? (and new-p (not= (:puzzle-cid old-cell) new-p))
+            recreate! (fn []
+                        (let [[s1 f1] (apply-shadow-op sh {:op :consume :origin-kind ok :origin-id oid-s
+                                                           :spend-kind :spend :released-net old-amt :burn-amount 0 :epoch ep})
+                              [s2 f2] (apply-shadow-op s1 (lock-op ok oid-s next-info ep))]
+                          [s2 (into f1 f2)]))]
         (cond
           (= old-amt new-amt)
-          (if p-changed?
+          (cond
+            (or (not= (:owner old-cell) (:owner next-info))
+                (not= (:custody-bucket old-cell) (:custody-bucket next-info))
+                (not= (:expires-epoch old-cell) (:expires-epoch next-info)))
+            (recreate!)
+            p-changed?
             (apply-shadow-op sh {:op :relock :origin-kind ok :origin-id oid-s :spend-kind :spend
                                  :new-amount new-amt :released-net 0 :burn-amount 0 :next-puzzle-cid new-p :epoch ep})
-            [sh []])
+            :else [sh []])
 
           (< new-amt old-amt)
           (let [delta (- old-amt new-amt)
                 vc? (= :voucher-channel ok)
-                burn (if vc? (quot (+ delta 3) 4) 0)]
+                ps? (and (= :vault ok) (= :bootstrap (:custody-bucket prev-info))
+                         (boolean (#{:sunset-burned :partial-sunset} (:status next-info))))
+                burn (cond ps? delta vc? (quot (+ delta 3) 4) :else 0)]
             (apply-shadow-op sh (cond-> {:op :relock :origin-kind ok :origin-id oid-s
-                                         :spend-kind (if vc? :voucher-settle :spend)
+                                         :spend-kind (cond ps? :sunset-burn vc? :voucher-settle :else :spend)
                                          :new-amount new-amt :released-net (- delta burn) :burn-amount burn :epoch ep}
                                   vc? (assoc :gross-delta delta)
                                   p-changed? (assoc :next-puzzle-cid new-p))))
 
-          :else
-          (let [[sh1 fx1] (apply-shadow-op sh {:op :consume :origin-kind ok :origin-id oid-s
-                                               :spend-kind :spend :released-net old-amt :burn-amount 0 :epoch ep})
-                [sh2 fx2] (apply-shadow-op sh1 (lock-op ok oid-s next-info ep))]
-            [sh2 (into fx1 fx2)])))
+          :else (recreate!)))
 
       :else [sh []])))
 
@@ -795,9 +804,7 @@
                                  mirrored-origin-kinds)]
             (if (empty? changed)
               [(if (> next-ep prev-ep) (prune-shadow-state next-sh next-ep) next-sh) []]
-              (let [sun? (> (long (or (:sunset-custody-burned next-state) 0))
-                            (long (or (:sunset-custody-burned prev-state) 0)))
-                    [sh1 fx1]
+              (let [[sh1 fx1]
                     (reduce
                      (fn [acc ok]
                        (let [pm (legacy-submap prev-state ok)
@@ -808,7 +815,7 @@
                                        [s fx]
                                        (let [[s' f'] (mirror-entity-delta
                                                       s ok k (extract-legacy-entry ok pv prev-ep)
-                                                      (extract-legacy-entry ok nv next-ep) next-ep sun?)]
+                                                      (extract-legacy-entry ok nv next-ep) next-ep)]
                                          [s' (into fx f')]))))
                                  acc (into (set (keys pm)) (keys nm)))))
                      [next-sh []] changed)
@@ -822,27 +829,19 @@
   ([sh] (shadow-status-summary sh (or (:mode sh) :disabled)))
   ([sh mode]
    (let [eff (if (#{:disabled :shadow-read-only} mode) mode :disabled)
-         on? (and (= :shadow-read-only eff) (map? sh))
-         s (when on? sh)
+         s (when (and (= :shadow-read-only eff) (map? sh)) sh)
+         l0 #(long (or % 0))
          tbo (:totals-by-origin s)
-         tbc (:totals-by-custody s)
-         bt (:burn-totals s)
-         l0 #(long (or % 0))]
+         km (fn [m ks] (into {} (map (fn [k] [(str/replace (name k) "-" "_") (l0 (get m k))]) ks)))]
      {"mode" (name eff)
-      "healthy" (if on? (boolean (:healthy? s)) true)
+      "healthy" (if s (boolean (:healthy? s)) true)
       "active_cells" (count (:cells s))
       "settled_cells" (count (:settled-cells s))
       "nullifiers" (count (:nullifiers s))
-      "totals_by_origin" {"escrow" (l0 (get tbo [:escrow :ECHO]))
-                          "bounty_escrow" (l0 (get tbo [:bounty-escrow :ECHO]))
-                          "vault" (l0 (get tbo [:vault :ECHO]))
-                          "voucher_channel" (l0 (get tbo [:voucher-channel :ECHO]))}
-      "totals_by_custody" {"bootstrap" (l0 (:bootstrap tbc)) "team" (l0 (:team tbc))
-                           "partners" (l0 (:partners tbc)) "ecosystem" (l0 (:ecosystem tbc))
-                           "commercial" (l0 (:commercial tbc))}
-      "burn_totals" {"commercial_burn" (l0 (:commercial-burn bt))
-                     "custody_burn" (l0 (:custody-burn bt))
-                     "sunset_burn" (l0 (:sunset-burn bt))}
+      "totals_by_origin" (into {} (map (fn [k] [(str/replace (name k) "-" "_") (l0 (get tbo [k :ECHO]))])
+                                       mirrored-origin-kinds))
+      "totals_by_custody" (km (:totals-by-custody s) [:bootstrap :team :partners :ecosystem :commercial])
+      "burn_totals" (km (:burn-totals s) [:commercial-burn :custody-burn :sunset-burn])
       "divergence_count" (l0 (:divergence-count s))
       "conservation_error_count" (l0 (:conservation-error-count s))
       "puzzle_cid_drift_count" (l0 (:puzzle-cid-drift-count s))
