@@ -3413,12 +3413,12 @@
 
 (def ^:private enrich-artifact-cmd-map
   (fn [verb cmd-map]
-    (ln-shared/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io)))
+    (cli/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io)))
 
 (def maybe-write-artifact-out-file!
-  "Delegates verified `--out` atomic file writing to `ln-shared/maybe-write-artifact-out-file!`."
+  "Delegates verified `--out` atomic file writing to `cli/maybe-write-artifact-out-file!`."
   (fn [verb cmd-map resp state-atom]
-    (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io)))
+    (cli/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io)))
 
 (def ^:private post-artifact-to-relay!
   "Uploads raw binary blob bytes and pointer to `raw-relay-url` via `ln-shared/post-artifact-to-relay!`."
@@ -3971,7 +3971,7 @@
 (defn handle-node-vcs!
   "BIP-052 Phase A Node.js light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
   [cmd-map state-atom identity state-file relay-url on-done]
-  (ln-shared/execute-vcs-async!
+  (light-rt/execute-vcs-async!
    cmd-map state-atom identity state-file relay-url
    (make-node-vcs-io state-file state-atom identity)
    on-done))
@@ -6546,7 +6546,7 @@
                     :io io}))))))
 
 (defn run-mcp-http!
-  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `ln-shared/handle-mcp-http-request!`."
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `mcp/handle-mcp-http-request!`."
   [opts]
   (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))
         stderr-json! #(.write (.-stderr js/process) (str (write-json-str %) "\n"))]
@@ -6557,16 +6557,17 @@
         (init-mcp-context!
          opts
          (fn [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]}]
-           (let [server-cell (make-io-cell nil)
+           (let [mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+                 server-cell (make-io-cell nil)
                  send-json! (fn [^js res status payload origin]
-                              (.writeHead res status (clj->js (ln-shared/mcp-http-response-headers origin)))
+                              (.writeHead res status (clj->js (mcp/mcp-http-response-headers origin)))
                               (.end res (if (some? payload) (write-json-str payload) "")))
                  server
                  (.createServer
                   node-http
                   (fn [^js req ^js res]
                     (let [hdrs (.-headers req)]
-                      (ln-shared/handle-mcp-http-request!
+                      (mcp/handle-mcp-http-request!
                        {:method (str (or (.-method req) ""))
                         :path (str (or (.-url req) ""))
                         :origin (when hdrs (aget hdrs "origin"))
@@ -6578,16 +6579,16 @@
                         :emit-diag! stderr-json!
                         :send-json! (fn [status payload origin] (send-json! res status payload origin))
                         :send-cors-preflight! (fn [origin]
-                                                (.writeHead res 204 (clj->js (ln-shared/mcp-http-cors-preflight-headers origin)))
+                                                (.writeHead res 204 (clj->js (mcp/mcp-http-cors-preflight-headers origin)))
                                                 (.end res))
                         :send-empty! (fn [status] (.writeHead res status #js {"Content-Length" "0"}) (.end res))
                         :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async
                         :parse-json parse-json-safe
                         :write-json write-json-str
                         :exec-cmd-async! (fn [cmd-map on-cmd-resp]
-                                           (ln-shared/execute-mcp-command-async!
+                                           (mcp/execute-mcp-command-async!
                                             state-dir state-atom identity bootstrap effective-relay-url
-                                            cmd-map opts io on-cmd-resp))
+                                            cmd-map opts mcp-io on-cmd-resp))
                         :read-body-async!
                         (fn [max-bytes on-body]
                           (let [chunks (array)
@@ -6615,7 +6616,7 @@
                       (fn []
                         (let [actual-port (.-port (.address server))
                               snip (mcp/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
-                          (stderr-json! (ln-shared/mcp-http-ready-event
+                          (stderr-json! (mcp/mcp-http-ready-event
                                          {:host host :port actual-port :pubkey (:pubkey-hex identity)
                                           :url (:url snip) :http-config (:http-config snip)}))))))))))))
 
@@ -6641,12 +6642,13 @@
                     (swap! pending-lines #(subvec (vec %) 1))
                     (reset! processing? true)
                     (let [done-line! (fn [] (reset! processing? false) (step!) (maybe-exit!))
-                          {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} @ctx-cell]
-                      (ln-shared/handle-mcp-jsonrpc-line-async!
+                          {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} @ctx-cell
+                          mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)]
+                      (mcp/handle-mcp-jsonrpc-line-async!
                        next-line parse-json-safe write-json-str
                        (fn [cmd-map on-cmd-resp]
-                         (ln-shared/execute-mcp-command-async!
-                          state-dir state-atom identity bootstrap effective-relay-url cmd-map opts io on-cmd-resp))
+                         (mcp/execute-mcp-command-async!
+                          state-dir state-atom identity bootstrap effective-relay-url cmd-map opts mcp-io on-cmd-resp))
                        (fn [rpc-resp]
                          (try (when rpc-resp (emit-json-line! rpc-resp))
                               (finally (done-line!)))))))

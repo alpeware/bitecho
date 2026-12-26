@@ -8,6 +8,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.storage :as hub-storage]
+            [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as shared]
             #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -381,7 +382,7 @@
         (is (= (:cid @rpc-out) (get resp "manifest_blob_cid")))
         (is (= (byte-len raw) (get resp "size_bytes")))
         (let [written (atom nil)
-              wres (shared/maybe-write-artifact-out-file!
+              wres (cli/maybe-write-artifact-out-file!
                     "artifact-get"
                     {"cmd" "artifact-get" "out_file" "/tmp/axiom.edn"}
                     resp

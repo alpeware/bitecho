@@ -9,7 +9,8 @@
    - Fail-closed origin, source-identity, envelope, and subnet validation with counted
      `:diagnose` effects (Rule 5).
    100% pure `.cljc` portable across JVM and ClojureScript."
-  (:require [bitecho.light-node.mcp :as mcp]
+  (:require [bitecho.index.artifact-browser :as artifact-browser]
+            [bitecho.light-node.mcp :as mcp]
             [clojure.string :as str]))
 
 (def mcp-bridge-channel
@@ -835,3 +836,283 @@
                                   :mcp-bridge-mutation-denied
                                   {:tool tool-name :cmd (:cmd cls)})))))
          t-mode env-res)))))
+
+;; =============================================================================
+;; G-D2: Pure Browser MCP App Bridge Sanitizer, Planners & Attributed-App Policy
+;; =============================================================================
+
+(defn- safe-map-get
+  "CLJS-safe map lookup that never throws `CompareError` on string-keyed `sorted-map`s."
+  ([m k] (safe-map-get m k nil))
+  ([m k not-found]
+   (if-not (map? m)
+     not-found
+     (try (get m k not-found)
+          (catch #?(:clj ClassCastException :cljs :default) _ not-found)))))
+
+(defn sanitize-mcp-bridge-payload
+  "Pure sanitizer for MCP JSON-RPC responses: redacts sensitive keys recursively via
+   `sanitize-bridge-response` and also parses/sanitizes embedded JSON text items in
+   `[\"result\" \"content\"]` via injected `parse-json-fn` and `write-json-fn`."
+  [resp-clj parse-json-fn write-json-fn]
+  (let [s1 (sanitize-bridge-response resp-clj)
+        res-map (safe-map-get s1 "result")
+        content (safe-map-get res-map "content")]
+    (if-not (sequential? content)
+      s1
+      (assoc-in s1 ["result" "content"]
+                (mapv (fn [item]
+                        (if (and (map? item)
+                                 (= "text" (safe-map-get item "type"))
+                                 (string? (safe-map-get item "text"))
+                                 (let [t (str/trim (safe-map-get item "text"))]
+                                   (or (str/starts-with? t "{")
+                                       (str/starts-with? t "["))))
+                          (try
+                            (let [parsed (parse-json-fn (safe-map-get item "text"))
+                                  cleaned (sanitize-bridge-response parsed)]
+                              (assoc item "text" (write-json-fn cleaned)))
+                            (catch #?(:clj Exception :cljs :default) _ item))
+                          item))
+                      content)))))
+
+(defn record-bridge-decision-stats
+  "Pure reducer updating bridge stats counters and diagnostics from a bridge `decision`."
+  [stats decision]
+  (let [st1 (update (or stats {}) :requests (fnil inc 0))]
+    (if (:ok? decision)
+      (update st1 :allowed (fnil inc 0))
+      (-> st1
+          (update :denied (fnil inc 0))
+          (update :diagnostics (fnil into []) (or (:diagnostics decision) []))))))
+
+(defn plan-bridge-decision-action
+  "Pure planner translating an `evaluate-bridge-request` decision into an execution plan:
+   - `:ignore`
+   - `:reply` (`:envelope` already wrapped and sanitized)
+   - `:execute-rpc` (`:rpc-req`, `:req-id`)
+   - `:deny` (`:req-id`, `:code`, `:message`)
+   - `:confirm-and-execute` (`:req-id`, `:rpc-req`, `:confirm-payload`)"
+  [decision has-confirm-fn? parse-json-fn write-json-fn]
+  (case (:action decision)
+    (:ignore-notification :ignore-response)
+    {:plan :ignore}
+
+    (:reject :direct-response)
+    (if-let [resp (:rpc-response decision)]
+      {:plan :reply
+       :envelope (wrap-bridge-envelope (sanitize-mcp-bridge-payload resp parse-json-fn write-json-fn))}
+      {:plan :ignore})
+
+    :execute-rpc
+    {:plan :execute-rpc
+     :req-id (safe-map-get (:rpc-req decision) "id")
+     :rpc-req (:rpc-req decision)}
+
+    :confirm-and-execute
+    (let [req-id (safe-map-get (:rpc-req decision) "id")]
+      (if-not has-confirm-fn?
+        {:plan :deny
+         :req-id req-id
+         :code -32002
+         :message "User confirmation callback required for mutating MCP tool"}
+        {:plan :confirm-and-execute
+         :req-id req-id
+         :rpc-req (:rpc-req decision)
+         :confirm-payload {"tool" (:tool decision)
+                           "cmd" (:cmd decision)
+                           "cmdMap" (:cmd-map decision)
+                           "rpcReq" (:rpc-req decision)}}))
+
+    {:plan :ignore}))
+
+(defn attributed-bc-envelope?
+  "True iff `env-clj` is a same-origin attributed artifact-app BroadcastChannel envelope
+   with a valid scoped reply channel."
+  [env-clj src-origin self-origin]
+  (let [reply-ch (safe-map-get env-clj "reply_channel")]
+    (boolean
+     (and (map? env-clj)
+          (= mcp-bridge-channel (safe-map-get env-clj "channel"))
+          (or (some? (safe-map-get env-clj "app_origin"))
+              (some? (safe-map-get env-clj "app_cid")))
+          (= src-origin self-origin)
+          (valid-bc-reply-channel? reply-ch)))))
+
+(defn build-bc-scoped-reply
+  "Attaches optional `reply_channel` and `client_id` metadata onto a BroadcastChannel reply map."
+  [msg-map reply-ch client-id]
+  (cond-> msg-map
+    reply-ch (assoc "reply_channel" reply-ch)
+    client-id (assoc "client_id" client-id)))
+
+(defn plan-attributed-bc-request
+  "Pure planner for attributed artifact-app BroadcastChannel MCP requests.
+   Performs shape validation, host identity check verification, caller-field stripping,
+   scope classification, payment-field stripping, session-smuggling rejection, and
+   effective RPC preparation.
+   Returns one of:
+   - `{:plan :ignore}`
+   - `{:plan :deny :req-id ... :code ... :message ...}`
+   - `{:plan :execute :req-id ... :eff-req ...}`
+   - `{:plan :prompt-and-execute :req-id ... :eff-req ... :scope ... :modal-opts ...}`"
+  [{:keys [env-clj verify-app-fn allowed-paid-plugin-ops prepare-rpc-fn]}]
+  (let [raw-req (safe-map-get env-clj "payload")
+        shape (artifact-browser/validate-attributed-bc-request raw-req)]
+    (case (:action shape)
+      :ignore {:plan :ignore}
+
+      :reject
+      {:plan :deny
+       :req-id (when (map? raw-req) (safe-map-get raw-req "id"))
+       :code (:code shape)
+       :message (:message shape)}
+
+      :ok
+      (let [req-id (safe-map-get raw-req "id")
+            app-origin (str (or (safe-map-get env-clj "app_origin") ""))
+            app-cid (str (or (safe-map-get env-clj "app_cid") ""))
+            id-chk (verify-app-fn app-origin app-cid)]
+        (if-not (:ok? id-chk)
+          {:plan :deny
+           :req-id req-id
+           :code -32003
+           :message (str "App origin verification failed: " (name (:error id-chk)))}
+          (let [method (str (or (safe-map-get raw-req "method") ""))
+                raw-params (or (safe-map-get raw-req "params") {})
+                stripped-res (artifact-browser/strip-caller-app-fields raw-params)]
+            (if-not (:ok? stripped-res)
+              {:plan :deny
+               :req-id req-id
+               :code -32003
+               :message (name (:error stripped-res))}
+              (let [params (:value stripped-res)
+                    tool-name (str (or (safe-map-get params "name") ""))
+                    raw-args (or (safe-map-get params "arguments") {})
+                    scope (artifact-browser/classify-app-rpc-scope
+                           method tool-name raw-args
+                           {:allowed-paid-plugin-ops (or allowed-paid-plugin-ops #{})})
+                    safe-params (if (and (not= :paid-mutation scope) (map? (safe-map-get params "arguments")))
+                                  (assoc params "arguments" (artifact-browser/strip-payment-fields raw-args))
+                                  params)
+                    cmd (str (or (safe-map-get raw-args "cmd") ""))
+                    nested-args (or (safe-map-get raw-args "args") {})
+                    op (str (or (safe-map-get raw-args "op") (safe-map-get nested-args "op") ""))
+                    peer (str (or (safe-map-get nested-args "peer") (safe-map-get raw-args "peer") ""))
+                    sid-smuggle? (and (= tool-name "bitecho_ctl")
+                                      (= cmd "rpc")
+                                      (artifact-browser/contains-smuggled-session-key? raw-args))
+                    eff-req (prepare-rpc-fn raw-req safe-params tool-name cmd id-chk)]
+                (cond
+                  sid-smuggle?
+                  {:plan :deny
+                   :req-id req-id
+                   :code -32001
+                   :message "Explicit session_id/to not permitted on bridged artifact RPC"}
+
+                  (= :forbidden scope)
+                  {:plan :deny
+                   :req-id req-id
+                   :code -32003
+                   :message "Operation forbidden for artifact app"}
+
+                  (= :public-read scope)
+                  {:plan :execute
+                   :req-id req-id
+                   :eff-req eff-req}
+
+                  (contains? #{:sensitive-read :mutation :paid-mutation} scope)
+                  {:plan :prompt-and-execute
+                   :req-id req-id
+                   :eff-req eff-req
+                   :scope scope
+                   :modal-opts {:app-origin (:app-origin id-chk)
+                                :cid (:cid id-chk)
+                                :authority (:authority id-chk)
+                                :scope scope
+                                :tool tool-name
+                                :paid-summary (when (= :paid-mutation scope)
+                                                (artifact-browser/format-paid-mutation-confirm-summary raw-args))
+                                :cmd cmd
+                                :op op
+                                :peer peer}}
+
+                  :else
+                  {:plan :deny
+                   :req-id req-id
+                   :code -32003
+                   :message "Operation forbidden for artifact app"})))))))))
+
+(defn validate-artifact-app-launch
+  "Pure validation & mount-spec builder for `launchArtifactApp`."
+  [{:keys [opts computed-cid]}]
+  (let [m (if (map? opts) opts {})
+        html-str (str (or (:html m) ""))
+        claimed-cid (str/lower-case (str/trim (str (or (:cid m) ""))))
+        cid-match? (and (not (str/blank? claimed-cid))
+                        (= claimed-cid computed-cid))
+        art-chk (if-not cid-match?
+                  {:ok? false :error :artifact-cid-mismatch}
+                  (validate-hosted-html-artifact
+                   {:authority (or (:authority m) (:pubkey m))
+                    :path (:path m)
+                    :cid claimed-cid
+                    :media-type (or (:mediaType m) (:media-type m) (:media_type m) "text/html")
+                    :signature-verified? (boolean (or (:signatureVerified m) (:signature-verified? m)))
+                    :html html-str}))]
+    (if-not (:ok? art-chk)
+      {:ok? false :error (:error art-chk)}
+      {:ok? true
+       :art-chk art-chk
+       :wrapped-html (wrap-sandboxed-html-srcdoc html-str)})))
+
+(defn build-artifact-app-mount-spec
+  "Pure builder for `launchArtifactApp` mount options, iframe init message, and result extras."
+  [opts art-chk mount-nonce]
+  {:mount-opts (assoc opts
+                      :sandboxedNullOrigin true
+                      :appOrigin (:app-origin art-chk)
+                      :appCid (:cid art-chk)
+                      :mountNonce mount-nonce
+                      :allowedPeers (or (:allowedPeers opts) (:allowed-peers opts) [])
+                      :allowedOps (or (:allowedOps opts) (:allowed-ops opts) []))
+   :init-message {"channel" mcp-bridge-channel
+                  "type" "init"
+                  "mount_nonce" mount-nonce
+                  "app_origin" (:app-origin art-chk)
+                  "app_cid" (:cid art-chk)}
+   :result-extras {"appOrigin" (:app-origin art-chk)
+                   "cid" (:cid art-chk)
+                   "grantKey" (:grant-key art-chk)
+                   "mountNonce" mount-nonce
+                   "sandbox" "allow-scripts"}})
+
+(defn grant-modal-spec
+  "Pure UI spec for the Artifact App permission confirmation modal."
+  [scope body-text]
+  (let [paid? (= :paid-mutation scope)
+        accent (if paid? "#f59e0b" "#38bdf8")
+        btn-bg (if paid? "#d97706" "#0284c7")]
+    {:overlay-css "position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.78);display:flex;align-items:center;justify-content:center;font-family:ui-sans-serif,system-ui,sans-serif;"
+     :card-css (str "background:#0f172a;color:#e2e8f0;border:1px solid " accent ";border-radius:10px;padding:18px;max-width:520px;width:92%;box-shadow:0 16px 40px rgba(0,0,0,0.6);")
+     :title-css (str "margin:0 0 10px;font-size:15px;color:" accent ";")
+     :title-text (if paid? "BitEcho Paid RPC Confirmation (ONE-SHOT)"
+                     (str "BitEcho Artifact App Permission Request (" (str/upper-case (name scope)) ")"))
+     :body-css "font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;background:#0b1220;padding:10px;border-radius:6px;border:1px solid #334155;margin-bottom:14px;"
+     :body-text body-text
+     :btn-row-css "display:flex;gap:10px;justify-content:flex-end;"
+     :deny-css "padding:8px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font-weight:600;"
+     :allow-css (str "padding:8px 14px;border-radius:6px;border:1px solid " btn-bg ";background:" btn-bg ";color:#fff;cursor:pointer;font-weight:600;")
+     :allow-text (if paid? "Approve Paid Call (Once)" "Allow for Session (30m)")}))
+
+(defn verify-attributed-app-pointer
+  "Pure verifier for attributed artifact-app origin + CID against cached/light-state pointers."
+  [app-origin app-cid cached light-state match-ptr-fn verify-ptr-fn]
+  (let [norm-cid (when (string? app-cid) (str/lower-case (str/trim app-cid)))
+        parsed (artifact-browser/parse-app-origin app-origin)
+        all-ptrs (when light-state (concat (vals (:artifact-pointers light-state)) (vals (:pointers light-state))))
+        eff (match-ptr-fn parsed norm-cid all-ptrs cached verify-ptr-fn)]
+    (artifact-browser/verify-app-grant-identity
+     {:app-origin app-origin :app-cid norm-cid
+      :pointer-authority (:authority eff) :pointer-path (:path eff)
+      :pointer-target-cid (:target-cid eff) :pointer-sig-ok? (true? (:sig-ok? eff))})))

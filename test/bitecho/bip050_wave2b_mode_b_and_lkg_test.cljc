@@ -22,6 +22,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state.root :as sroot]
@@ -838,10 +839,10 @@
       (is (= "http://127.0.0.1:18892" (get cm-sync "relay_url")))
       (is (= "dac-dl-1" (get cm-sync "spend_dac_id")))
       (is (= 2500 (get cm-sync "timeout_ms")))
-      (is (true? (ln-shared/remote-mode-b-datalog-query? "datalog-query" cm-sync)))
+      (is (true? (light-rt/remote-mode-b-datalog-query? "datalog-query" cm-sync)))
       (is (true? (get cm-local "sync")))
       (is (true? (get cm-local "local_only")))
-      (is (false? (ln-shared/remote-mode-b-datalog-query? "datalog-query" cm-local)))))
+      (is (false? (light-rt/remote-mode-b-datalog-query? "datalog-query" cm-local)))))
 
   (testing "Shared execute-hydrated-command-async!, execute-mcp-command-async!, and handle-serve-line! Mode B roundtrip + fail-closed gates"
     (let [fix (make-mode-b-fixture :num-extra-datoms 0)
@@ -880,11 +881,12 @@
           ;; 2. Happy path through execute-mcp-command-async! with canonical "query"
           mcp-out (let [sa (atom base-st)
                         out (atom ::pending)]
-                    (ln-shared/execute-mcp-command-async!
+                    (mcp/execute-mcp-command-async!
                      nil sa id nil nil
                      {"cmd" "query" "datalog" (str "{:subnet-id \"" (:subnet-id fix) "\" :where [{:attr :cap/id :op := :val \"c1\"}]}") "sync" true}
                      {:no-poll? true :release-generation 2}
                      {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                      :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!
                       :send-wire-rpc! (:send-wire-rpc! (make-wire-io {:ok? true :data mode-b-ok}))}
                      #(reset! out %))
                     {:state @sa :resp @out})

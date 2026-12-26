@@ -153,14 +153,15 @@
       (is (= :read-only (:safety cls)))
       (is (= "tracker-live-fold" (:cmd cls)))))
   #?(:clj
-     (testing "H1 + Axiom M1 structural guard: browser_main.cljs exec-light-node-verb wires tracker-live-fold and persists high-water prev-seqs"
+     (testing "H1 + Axiom M1 structural guard: browser_main.cljs + shell/browser.cljc wire tracker-live-fold and persist high-water prev-seqs"
        (let [src (slurp "src/bitecho/browser_main.cljs")
+             bshell (slurp "src/bitecho/shell/browser.cljc")
              verb-fn-idx (.indexOf src "(defn exec-light-node-verb")
              verb-section (subs src verb-fn-idx (min (count src) (+ verb-fn-idx 3500)))]
          (is (.contains verb-section "(= norm-verb \"tracker-live-fold\")"))
          (is (.contains verb-section "(execute-tracker-live-fold! node-atom params-clj resolve)"))
          (is (.contains src ":tracker-actor-high-water-seqs"))
-         (is (.contains src "advance-actor-high-water-seqs")))))
+         (is (.contains (str src "\n" bshell) "advance-actor-high-water-seqs")))))
 
   (testing "FOLLOWUP-PROCESS-DOCS-CIRCLE-SIX-SEATS: optional :prism emits warning before expiry/publish and fails closed on expiry, rollback, or non-404 failure"
     (let [entries [(make-fetched-actor-entry
@@ -283,7 +284,8 @@
          (is (.contains browser-src "\"not_found\" true"))
          (is (.contains browser-src "saw-404?"))
          (is (.contains browser-src "(true? (get m \"not_found\"))"))
-         (is (.contains browser-src "(:error f) (assoc \"error\" (name (:error f)))"))
+         (is (.contains (str browser-src "\n" (slurp "src/bitecho/shell/browser.cljc"))
+                        "(:error f) (assoc \"error\" (name (:error f)))"))
          (let [js-script (str "const t = require('./web/app/tracker/tracker.js');"
                               "const okOpt = t.computePartialBannerText({"
                               "  partial: false,"

@@ -973,10 +973,13 @@
 
 (deftest browser-keybox-fetch-base-url-and-lazy-hydrate-test
   #?(:clj
-     (testing "FIX-BROWSER-KEYBOX-FETCH-BASE-URL-AND-LAZY-HYDRATE: browser_main.cljs declares browser-artifact-base-url, uses base URL fallback, lazily hydrates KEM keys, emits counted :keybox-fetch-skipped-no-member-keys, and passes {:subnet-id sub} so steward threshold derives cleanly"
-       (let [bsrc (slurp "src/bitecho/browser_main.cljs")]
+     (testing "FIX-BROWSER-KEYBOX-FETCH-BASE-URL-AND-LAZY-HYDRATE: browser_main.cljs + shell/browser.cljc declare browser-artifact-base-url, use base URL fallback, lazily hydrate KEM keys, emit counted :keybox-fetch-skipped-no-member-keys, and pass {:subnet-id sub} so steward threshold derives cleanly"
+       (let [bsrc (slurp "src/bitecho/browser_main.cljs")
+             bshell (slurp "src/bitecho/shell/browser.cljc")]
          (is (str/includes? bsrc "(declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)"))
-         (is (str/includes? bsrc "(browser-artifact-base-url raw-rurl)"))
+         (is (or (str/includes? bsrc "(browser-artifact-base-url raw-rurl)")
+                 (and (str/includes? bsrc "browser/resolve-keybox-artifact-base-url")
+                      (str/includes? bshell "(artifact-base-fn raw-rurl)"))))
          (is (str/includes? bsrc "(hydrate-browser-kem-member-keys! node-atom)"))
          (is (str/includes? bsrc ":keybox-fetch-skipped-no-member-keys"))
          (is (str/includes? bsrc ":verify-opts {:subnet-id sub}"))
@@ -1444,15 +1447,17 @@
          (is (nil? (get-in san [:light-state :epoch-master-key]))))))
 
   #?(:clj
-     (testing "Simon Web UI metadata request: chat.js renders encrypted/cleartext badge, epoch, and local timestamp next to seq; browser_main.cljs forwards :epoch, :encrypted, and :key-epoch"
+     (testing "Simon Web UI metadata request: chat.js renders encrypted/cleartext badge, epoch, and local timestamp next to seq; browser_main.cljs + shell/browser.cljc forward :epoch, :encrypted, and :key-epoch"
        (let [chat-js (slurp "resources/public/chat.js")
-             bmain (slurp "src/bitecho/browser_main.cljs")]
+             bmain (str (slurp "src/bitecho/browser_main.cljs") "\n" (slurp "src/bitecho/shell/browser.cljc"))]
          (is (str/includes? chat-js "data-e2ee-mode"))
          (is (str/includes? chat-js "cleartext"))
          (is (str/includes? chat-js "toLocaleTimeString"))
          (is (str/includes? chat-js "epoch "))
-         (is (str/includes? bmain ":epoch (or (:epoch b) (get b \"epoch\"))"))
-         (is (str/includes? bmain ":encrypted (true? (or (:encrypted b) (:encrypted? b) (get b \"encrypted\") (get b \"encrypted?\")))"))))))
+         (is (or (str/includes? bmain ":epoch (or (:epoch b) (get b \"epoch\"))")
+                 (str/includes? bmain "(kget m \"epoch\" :epoch)")))
+         (is (or (str/includes? bmain ":encrypted (true? (or (:encrypted b) (:encrypted? b) (get b \"encrypted\") (get b \"encrypted?\")))")
+                 (str/includes? bmain ":encrypted (true? (kget m \"encrypted\" \"encrypted?\" :encrypted :encrypted?))")))))))
 
 (deftest pre-unlock-keybox-hydration-and-kem-persistence-test
   (testing "Generative prop: locked pre-unlock missing-key replays record :keybox-known-epochs without burning rate-limit, and unlock :bypass-rate-limit? hydrates immediately"
@@ -1925,11 +1930,13 @@
       (is (= 2 (:key-epoch ev)))
       (is (true? (:encrypted ev-mixed)))))
   #?(:clj
-     (testing "browser_main.cljs and chat.js project :encrypted? and distinguish WebRTC degraded from HTTP relay fallback"
-       (let [bmain (slurp "src/bitecho/browser_main.cljs")
+     (testing "browser_main.cljs + shell/browser.cljc and chat.js project :encrypted? and distinguish WebRTC degraded from HTTP relay fallback"
+       (let [bmain (str (slurp "src/bitecho/browser_main.cljs") "\n" (slurp "src/bitecho/shell/browser.cljc"))
              chat-js (slurp "resources/public/chat.js")]
-         (is (str/includes? bmain "(:encrypted? b)"))
-         (is (str/includes? bmain "(:encrypted? m)"))
+         (is (or (str/includes? bmain "(:encrypted? b)")
+                 (str/includes? bmain "(kget m \"encrypted\" \"encrypted?\" :encrypted :encrypted?)")))
+         (is (or (str/includes? bmain "(:encrypted? m)")
+                 (str/includes? bmain "(kget m :encrypted :encrypted? \"encrypted\" \"encrypted?\")")))
          (is (str/includes? chat-js "m[\"encrypted?\"] === true"))
          (is (str/includes? chat-js "DEGRADED (${meshOpenPeers} WebRTC)"))))))
 

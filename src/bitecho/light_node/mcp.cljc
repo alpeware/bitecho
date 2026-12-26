@@ -953,3 +953,138 @@
                                              "args" ["light-node" "mcp"
                                                      "--state-dir" sdir
                                                      "--bootstrap" "https://bitecho.org/bootstrap.txt"]}}}}))
+
+;; =============================================================================
+;; G-D2: Shared MCP Stdio, Standalone Exec & Streamable HTTP Routing Helpers
+;; =============================================================================
+
+(defn- non-blank-str? [x]
+  (and (string? x) (not (str/blank? x))))
+
+(defn handle-mcp-jsonrpc-line-async!
+  "Async shared single-line MCP JSON-RPC 2.0 dispatcher calling `(on-done resp-map-or-nil)`."
+  [line parse-json write-json exec-cmd-async-fn on-done]
+  (let [trimmed (str/trim (str line))]
+    (if (str/blank? trimmed)
+      (on-done nil)
+      (let [req-map (parse-json trimmed)]
+        (if (map? req-map)
+          (handle-jsonrpc-request-async req-map exec-cmd-async-fn write-json on-done)
+          (on-done {"jsonrpc" "2.0"
+                    "id" nil
+                    "error" {"code" -32700 "message" "Parse error"}}))))))
+
+(defn execute-mcp-command-async!
+  "Shared cross-platform MCP tool execution orchestrator for `--mcp` mode.
+   1. Tries daemon delegation via `:try-delegate-to-daemon!` first so attached daemons stay authoritative.
+   2. In standalone mode, delegates to `(:execute-hydrated-command-async! io)` with MCP presync,
+      bounded wait polling, safe polling diagnostics, and fail-closed relay submission."
+  [state-dir state-atom identity bootstrap effective-relay-url raw-cmd-map opts io on-done]
+  (let [delegate-fn (or (:try-delegate-to-daemon! io) (:try-delegate! io))
+        exec-hydrated! (:execute-hydrated-command-async! io)
+        finish! (fn [resp] (when on-done (on-done resp)))]
+    (cond
+      (not delegate-fn)
+      (finish! {"ok" false "error" "missing-delegate-fn"})
+
+      (not (fn? exec-hydrated!))
+      (finish! {"ok" false "error" "missing-execute-hydrated-command-fn"})
+
+      :else
+      (delegate-fn
+       state-dir raw-cmd-map opts
+       (fn [delegated]
+         (if delegated
+           (finish! delegated)
+           (let [state-file (or (:state-file opts)
+                                (when-let [sfp (:state-file-path io)] (sfp state-dir))
+                                (when state-dir (str state-dir "/state.fressian")))
+                 mcp-opts (assoc (or opts {})
+                                 :mcp-presync? true
+                                 :mcp-wait-poll? true
+                                 :mcp-safe-poll? true
+                                 :relay-submit-only? true)]
+             (exec-hydrated!
+              state-dir state-atom state-file identity bootstrap effective-relay-url
+              raw-cmd-map mcp-opts io finish!))))))))
+
+(defn mcp-http-cors-preflight-headers
+  "Canonical CORS preflight headers for localhost Streamable HTTP MCP server."
+  [origin]
+  {"Access-Control-Allow-Origin" (if (non-blank-str? origin) origin "*")
+   "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
+   "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"})
+
+(defn mcp-http-response-headers
+  "Canonical JSON response headers (+ CORS when `origin` is non-blank) for MCP HTTP."
+  [origin]
+  (cond-> {"Content-Type" "application/json; charset=utf-8"
+           "Cache-Control" "no-store"}
+    (non-blank-str? origin)
+    (merge (mcp-http-cors-preflight-headers origin))))
+
+(defn mcp-http-healthz-payload
+  "Canonical `/healthz` JSON payload for localhost Streamable HTTP MCP server."
+  [host port pubkey subnet-id]
+  {"ok" true
+   "mode" "mcp-http"
+   "host" host
+   "port" port
+   "pubkey" pubkey
+   "subnet_id" subnet-id})
+
+(defn mcp-http-ready-event
+  "Canonical `mcp-http-ready` stderr JSON event emitted once MCP HTTP server binds."
+  [{:keys [host port pubkey url http-config]}]
+  {"event" "mcp-http-ready"
+   "ok" true
+   "url" url
+   "healthz" (str "http://" (if (= host "::1") "[::1]" host) ":" port "/healthz")
+   "host" host
+   "port" port
+   "pubkey" pubkey
+   "claude_http_config" http-config})
+
+(defn handle-mcp-http-request!
+  "Shared cross-platform Streamable HTTP MCP request router across Node.js & JVM.
+   Validates method/path/Origin/Content-Length via `validate-mcp-http-request`,
+   emits Rule 5 diagnostics on rejections, and dispatches `:healthz`, `:cors-preflight`,
+   and `:mcp-rpc`."
+  [{:keys [method path origin content-length]} io]
+  (let [cl-num (if (number? content-length) content-length (parse-mcp-content-length content-length))
+        pre (validate-mcp-http-request
+             {:method method :path path :origin origin :body-bytes cl-num})
+        handle-body! (or (:handle-jsonrpc-body-async io) handle-mcp-http-jsonrpc-body-async)]
+    (if-not (:ok? pre)
+      (do
+        (when (seq (:effects pre))
+          ((:emit-diag! io) {"event" "diagnose"
+                             "reason" (name (:error pre))
+                             "status" (:status pre)}))
+        ((:send-json! io) (:status pre) {"ok" false "error" (name (:error pre))} nil))
+      (case (:route pre)
+        :healthz
+        ((:send-json! io) 200
+                          (mcp-http-healthz-payload (:host io) ((:port-fn io)) (:pubkey io) ((:subnet-id-fn io)))
+                          origin)
+
+        :cors-preflight
+        ((:send-cors-preflight! io) origin)
+
+        :mcp-rpc
+        ((:read-body-async! io)
+         max-mcp-http-body-bytes
+         (fn [{:keys [ok? body bytes]}]
+           (if-not ok?
+             (do
+               ((:emit-diag! io) {"event" "diagnose" "reason" "mcp-http-body-too-large" "bytes" bytes})
+               ((:send-json! io) 413 {"ok" false "error" "mcp-http-body-too-large"} origin))
+             (handle-body!
+              body
+              (:parse-json io)
+              (:exec-cmd-async! io)
+              (:write-json io)
+              (fn [{:keys [status body]}]
+                (if (some? body)
+                  ((:send-json! io) status body origin)
+                  ((:send-empty! io) status)))))))))))

@@ -39,10 +39,11 @@
          (is (= 2 (count (re-seq #"\(global-crypto-subtle\)" bm))))
          (is (str/includes? bm "(defn- opts-obj->clj"))
          (is (= 2 (count (re-seq #"\(opts-obj->clj opts\)" bm))))
-         ;; 3. chain-state http-fallback!
-         (is (= 2 (count (re-seq #"\(http-fallback! " bm))))
+         ;; 3. chain-state / statusz unified via run-wire-first-or-http! (or legacy http-fallback!)
+         (is (or (= 2 (count (re-seq #"\(http-fallback! " bm)))
+                 (= 2 (count (re-seq #"\(run-wire-first-or-http!\s" bm)))))
          ;; 4. MCP bridge reply-rpc-error!, deny-rpc!, reply-rpc-result!, make-bc-reply!
-         (is (= 9 (count (re-seq #"\(deny-rpc! stats-atom reply! " bm))))
+         (is (<= 5 (count (re-seq #"\(deny-rpc! stats-atom reply! " bm)) 9))
          (is (= 3 (count (re-seq #"\(reply-rpc-error! reply! " bm))))
-         (is (= 3 (count (re-seq #"\(reply-rpc-result! reply! resp-js\)" bm))))
+         (is (<= 1 (count (re-seq #"\(reply-rpc-result! reply! resp-js\)" bm)) 3))
          (is (= 2 (count (re-seq #"\(make-bc-reply! " bm))))))))

@@ -770,3 +770,126 @@
                        (reset! browser-main/active-node-atom orig-node)
                        (done))))
                  100))))))
+
+;; =============================================================================
+;; G-D2: Generative & Unit Tests for Lifted Pure MCP Bridge Planners & Sanitizers
+;; =============================================================================
+
+(deftest prop-g-d2-mcp-bridge-sanitizers-and-stats-test
+  (testing "sanitize-mcp-bridge-payload is CLJS sorted-map safe and redacts nested JSON content secrets"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [secret gen/string-alphanumeric
+                              safe-v gen/string-alphanumeric]
+                             (let [sm (sorted-map "result" (sorted-map "content" [{"type" "text"
+                                                                                   "text" (str "{\"privkey_hex\":\"" secret "\",\"ok\":true}")}]
+                                                                       "safe" safe-v
+                                                                       "seed_hex" secret))
+                                   fake-parse (fn [s]
+                                                (if (str/includes? s "privkey_hex")
+                                                  {"privkey_hex" secret "ok" true}
+                                                  {}))
+                                   fake-write (fn [m] (str "{\"privkey_hex\":\"" (get m "privkey_hex") "\",\"ok\":" (get m "ok") "}"))
+                                   out (bridge/sanitize-mcp-bridge-payload sm fake-parse fake-write)]
+                               (and (= "[REDACTED]" (get-in out ["result" "seed_hex"]))
+                                    (= safe-v (get-in out ["result" "safe"]))
+                                    (str/includes? (get-in out ["result" "content" 0 "text"]) "[REDACTED]")))))]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "record-bridge-decision-stats maintains requests == allowed + denied and accumulates diagnostics"
+    (let [gen-dec (gen/let [ok? gen/boolean
+                            diag-k (gen/elements [:denied :forbidden :bad-origin])]
+                    (if ok?
+                      {:ok? true}
+                      {:ok? false :diagnostics [{:kind diag-k}]}))
+          res (tc/quick-check
+               50
+               (prop/for-all [decs (gen/vector gen-dec 0 25)]
+                             (let [final (reduce bridge/record-bridge-decision-stats {} decs)
+                                   exp-ok (count (filter :ok? decs))
+                                   exp-no (- (count decs) exp-ok)]
+                               (and (= (count decs) (or (:requests final) 0))
+                                    (= exp-ok (or (:allowed final) 0))
+                                    (= exp-no (or (:denied final) 0))
+                                    (= exp-no (count (:diagnostics final)))))))]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "plan-bridge-decision-action handles all decision actions deterministically"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [action (gen/elements [:ignore-notification :ignore-response :reject
+                                                    :direct-response :execute-rpc :confirm-and-execute :unknown])
+                              has-confirm? gen/boolean
+                              req-id gen/string-alphanumeric]
+                             (let [dec (case action
+                                         (:reject :direct-response) {:action action :rpc-response {"jsonrpc" "2.0" "id" req-id "result" {"ok" true}}}
+                                         :execute-rpc {:action :execute-rpc :rpc-req {"id" req-id "method" "ping"}}
+                                         :confirm-and-execute {:action :confirm-and-execute :tool "bitecho_send" :cmd "send"
+                                                               :cmd-map {"cmd" "send"} :rpc-req {"id" req-id}}
+                                         {:action action})
+                                   plan (bridge/plan-bridge-decision-action dec has-confirm? identity str)]
+                               (case action
+                                 (:ignore-notification :ignore-response :unknown) (= :ignore (:plan plan))
+                                 (:reject :direct-response) (and (= :reply (:plan plan)) (map? (:envelope plan)))
+                                 :execute-rpc (and (= :execute-rpc (:plan plan)) (= req-id (:req-id plan)))
+                                 :confirm-and-execute (if has-confirm?
+                                                        (and (= :confirm-and-execute (:plan plan)) (= req-id (:req-id plan)))
+                                                        (and (= :deny (:plan plan)) (= -32002 (:code plan))))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest test-g-d2-lifted-mcp-bridge-planners
+  (testing "attributed-bc-envelope? and build-bc-scoped-reply"
+    (let [valid-env {"channel" bridge/mcp-bridge-channel
+                     "app_origin" "app://demo"
+                     "reply_channel" "bitecho-mcp-v1/reply/abc12345"}]
+      (is (true? (bridge/attributed-bc-envelope? valid-env "https://bitecho.org" "https://bitecho.org")))
+      (is (false? (bridge/attributed-bc-envelope? valid-env "https://evil.test" "https://bitecho.org")))
+      (is (false? (bridge/attributed-bc-envelope? (dissoc valid-env "reply_channel") "https://bitecho.org" "https://bitecho.org")))
+      (is (= {"ok" true "reply_channel" "r1" "client_id" "c1"}
+             (bridge/build-bc-scoped-reply {"ok" true} "r1" "c1")))))
+
+  (testing "plan-attributed-bc-request fail-closed and scope routing"
+    (let [ok-verify (fn [o c] {:ok? true :app-origin o :cid c :authority "auth1"})
+          bad-verify (fn [_ _] {:ok? false :error :origin-mismatch})
+          prep (fn [req params _t _c _id] (assoc req "params" params))
+          base-env (fn [payload] {"channel" bridge/mcp-bridge-channel
+                                  "app_origin" "app://auth1/demo"
+                                  "app_cid" "aabbcc"
+                                  "payload" payload})]
+      (is (= :deny (:plan (bridge/plan-attributed-bc-request
+                           {:env-clj (base-env {"jsonrpc" "2.0" "id" "1" "method" "tools/call"
+                                                "params" {"name" "bitecho_discover" "arguments" {}}})
+                            :verify-app-fn bad-verify :prepare-rpc-fn prep}))))
+      (is (= :execute (:plan (bridge/plan-attributed-bc-request
+                              {:env-clj (base-env {"jsonrpc" "2.0" "id" "2" "method" "ping"})
+                               :verify-app-fn ok-verify :prepare-rpc-fn prep}))))
+      (is (= :deny (:plan (bridge/plan-attributed-bc-request
+                           {:env-clj (base-env {"jsonrpc" "2.0" "id" "3" "method" "tools/call"
+                                                "params" {"name" "bitecho_ctl"
+                                                          "arguments" {"cmd" "rpc" "args" {"session_id" "smuggled"}}}})
+                            :verify-app-fn ok-verify :prepare-rpc-fn prep}))))
+      (let [prompt-res (bridge/plan-attributed-bc-request
+                        {:env-clj (base-env {"jsonrpc" "2.0" "id" "4" "method" "tools/call"
+                                             "params" {"name" "bitecho_send"
+                                                       "arguments" {"subnet_id" "s1" "text" "hi"}}})
+                         :verify-app-fn ok-verify :prepare-rpc-fn prep})]
+        (is (= :prompt-and-execute (:plan prompt-res)))
+        (is (= :mutation (:scope prompt-res))))))
+
+  (testing "validate-artifact-app-launch, build-artifact-app-mount-spec, grant-modal-spec, verify-attributed-app-pointer"
+    (let [cid (apply str (repeat 64 "a"))
+          bad-launch (bridge/validate-artifact-app-launch {:opts {:cid cid :html "<h1>hi</h1>"} :computed-cid (apply str (repeat 64 "b"))})
+          ok-launch (bridge/validate-artifact-app-launch {:opts {:cid cid :authority (apply str (repeat 64 "c"))
+                                                                 :path "apps/hello.html" :signatureVerified true
+                                                                 :html "<html><body>hi</body></html>"}
+                                                          :computed-cid cid})]
+      (is (false? (:ok? bad-launch)))
+      (is (= :artifact-cid-mismatch (:error bad-launch)))
+      (is (true? (:ok? ok-launch)))
+      (let [ms (bridge/build-artifact-app-mount-spec {:allowed-peers ["p1"]} (:art-chk ok-launch) "nonce-1")]
+        (is (= "nonce-1" (get-in ms [:mount-opts :mountNonce])))
+        (is (= "allow-scripts" (get-in ms [:result-extras "sandbox"]))))
+      (is (str/includes? (:title-text (bridge/grant-modal-spec :paid-mutation "details")) "ONE-SHOT"))
+      (is (str/includes? (:title-text (bridge/grant-modal-spec :mutation "details")) "MUTATION"))
+      (let [v-fail (bridge/verify-attributed-app-pointer "invalid-origin" cid nil nil (fn [& _] nil) (fn [_] false))]
+        (is (false? (:ok? v-fail)))))))

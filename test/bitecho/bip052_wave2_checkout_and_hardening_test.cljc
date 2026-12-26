@@ -13,7 +13,6 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
-            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]
@@ -331,12 +330,12 @@
             sa (atom st0)
             cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid "--out" "/tmp/vcs.fi"])
             r-git (hub-dispatch/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
-            out-git (ln-shared/maybe-write-artifact-out-file!
+            out-git (cli/maybe-write-artifact-out-file!
                      "vcs" cm-git (:response r-git) sa
                      {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
             cm-chk (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
             r-chk (hub-dispatch/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
-            out-chk (ln-shared/maybe-write-artifact-out-file!
+            out-chk (cli/maybe-write-artifact-out-file!
                      "vcs" cm-chk (:response r-chk) sa
                      {:materialize-vcs-checkout! (fn [plan dest]
                                                    (swap! written assoc dest (count (:files plan)))

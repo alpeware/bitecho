@@ -4,6 +4,7 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
@@ -40,7 +41,7 @@
           pk-hex (fressian/bytes->hex (:public-key kp))
           sk (:private-key kp)
           st (assoc (hub-pers/init-light-state {:pubkey pk-hex} {:subnet-id "devnet.bitecho.org"
-                                                                   :epoch 42})
+                                                                 :epoch 42})
                     :home-set [:v1 :v2]
                     :rendezvous-policy {:price 15}
                     :ice-creds {:ufrag "u1" :pwd "p1"})]
@@ -119,14 +120,14 @@
     (is (= "https://ns2.bitecho.org"
            (ln-shared/artifact-endpoint-base-url "https://ns2.bitecho.org/artifact/v1")))
     (is (= "artifact-put"
-           (ln-shared/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"})))
+           (cli/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"})))
     (let [files {"payload.bin" "616263" "dac.json" "{\"ok\":true}"}
           seq-calls (atom [])
           io {:file-exists? #(contains? files %)
               :read-hex! #(get files %)
               :read-utf8! #(get files %)
               :fetch-relay-pointer-seq (fn [r p] (swap! seq-calls conj [r p]) 7)}
-          enriched (ln-shared/enrich-artifact-cmd-map
+          enriched (cli/enrich-artifact-cmd-map
                     "put"
                     {"cmd" "put" "path" "docs/a.txt" "file" "payload.bin"
                      "dac_file" "dac.json" "revocation_file" "missing.json"}
@@ -144,19 +145,19 @@
           written (atom nil)
           sa (atom {})
           io {:write-bytes-atomic! (fn [p bs] (reset! written [p (fressian/bytes->hex bs)]))}
-          ok-res (ln-shared/maybe-write-artifact-out-file!
+          ok-res (cli/maybe-write-artifact-out-file!
                   "get"
                   {"cmd" "get" "path" "docs/a.txt" "out_file" "/tmp/out.bin"}
                   {"ok" true "cid" cid "hex" hex "path" "docs/a.txt"}
                   sa
                   io)
-          bad-res (ln-shared/maybe-write-artifact-out-file!
+          bad-res (cli/maybe-write-artifact-out-file!
                    "get"
                    {"cmd" "get" "path" "docs/a.txt" "out_file" "/tmp/out.bin"}
                    {"ok" true "cid" (apply str (repeat 64 "0")) "hex" hex}
                    sa
                    io)
-          pass-res (ln-shared/maybe-write-artifact-out-file!
+          pass-res (cli/maybe-write-artifact-out-file!
                     "artifact-list"
                     {"cmd" "artifact-list"}
                     {"ok" true}

@@ -8,9 +8,9 @@
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [bitecho.hub.persistence :as hub-pers])
+            #?(:clj [bitecho.light-node.runtime :as light-rt])
             #?(:clj [bitecho.shell.identity :as identity])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
-            #?(:clj [bitecho.shell.light-node-shared :as ln-shared])
             #?(:clj [clojure.java.io :as io])
             [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
@@ -152,13 +152,15 @@
              (is (= (get-in rot-res [:response "principal_id"]) (:principal-id reloaded)))
              (is (= "mldsa65" (:sig-alg reloaded)))
              ;; Live in-process :live-mldsa65-atom updated without reloading keystore
-             (let [live-pqc (ln-shared/identity->pqc-cmd-opts loaded)]
+             (let [live-pqc (light-rt/identity->pqc-cmd-opts loaded)]
                (is (= (get-in rot-res [:response "principal_id"]) (:principal-id live-pqc)))
                (is (= (:mldsa65-pk-hex reloaded) (:mldsa65-pk-hex live-pqc)))
                (is (some? (:mldsa65-privkey-bytes live-pqc)))))
            (finally
              (delete-tree! tmp-dir)))))
 
-     (testing "Node.js node_main.cljs fresh encrypted keystore creation wires kp/generate-fresh-mldsa65-metadata"
-       (let [node-src (slurp "src/bitecho/node_main.cljs")]
-         (is (str/includes? node-src "kp/generate-fresh-mldsa65-metadata"))))))
+     (testing "Node.js node_main.cljs delegates fresh encrypted keystore creation (kp/generate-fresh-mldsa65-metadata) via shell/identity_shared.cljc"
+       (let [node-src (slurp "src/bitecho/node_main.cljs")
+             id-shared-src (slurp "src/bitecho/shell/identity_shared.cljc")]
+         (is (str/includes? node-src "id-shared/load-or-create-keystore-identity!"))
+         (is (str/includes? id-shared-src "kp/generate-fresh-mldsa65-metadata"))))))

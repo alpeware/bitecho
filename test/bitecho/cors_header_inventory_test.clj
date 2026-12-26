@@ -30,7 +30,10 @@
            set))))
 
 (def ^:private browser-headers
-  (delay (extract-browser-x-bitecho-headers (slurp "src/bitecho/browser_main.cljs"))))
+  (delay (extract-browser-x-bitecho-headers
+          (str (slurp "src/bitecho/browser_main.cljs")
+               "\n"
+               (slurp "src/bitecho/shell/browser.cljc")))))
 
 (def ^:private node-cors-headers
   (delay (extract-cors-allow-headers (slurp "src/bitecho/full_node_main.cljs"))))

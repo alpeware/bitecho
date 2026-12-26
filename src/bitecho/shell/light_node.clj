@@ -2442,9 +2442,9 @@
 
 (def ^:private enrich-artifact-cmd-map
   (fn
-    ([verb cmd-map] (ln-shared/enrich-artifact-cmd-map verb cmd-map nil jvm-artifact-io))
+    ([verb cmd-map] (cli/enrich-artifact-cmd-map verb cmd-map nil jvm-artifact-io))
     ([verb cmd-map default-relay-url]
-     (ln-shared/enrich-artifact-cmd-map verb cmd-map default-relay-url jvm-artifact-io))))
+     (cli/enrich-artifact-cmd-map verb cmd-map default-relay-url jvm-artifact-io))))
 
 (def ^:private post-artifact-to-relay!
   "Uploads blob + pointer to `raw-relay-url` via `ln-shared/post-artifact-to-relay!` (fail-closed, Rule 5)."
@@ -2494,7 +2494,7 @@
 
 (def ^:private maybe-write-artifact-out-file!
   (fn [verb cmd-map resp state-atom]
-    (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom jvm-artifact-io)))
+    (cli/maybe-write-artifact-out-file! verb cmd-map resp state-atom jvm-artifact-io)))
 
 (defn- jvm-upload-blob-with-retry!
   ([^HttpClient client base-url ^bytes raw-bytes content-type expected-cid max-retries]
@@ -2868,7 +2868,7 @@
   "BIP-052 Phase A JVM light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
   [cmd-map state-atom identity state-file relay-url]
   (let [p (promise)]
-    (ln-shared/execute-vcs-async!
+    (light-rt/execute-vcs-async!
      cmd-map state-atom identity state-file relay-url
      (make-jvm-vcs-io state-file state-atom identity)
      #(deliver p %))
@@ -2880,7 +2880,7 @@
    (fn
      ([verb m] (enrich-artifact-cmd-map verb m))
      ([verb m rurl]
-      (let [eff-v (ln-shared/effective-artifact-domain-verb verb m)
+      (let [eff-v (cli/effective-artifact-domain-verb verb m)
             art-io (if (= eff-v "artifact-put")
                      (dissoc jvm-artifact-io :fetch-relay-pointer-seq)
                      (assoc jvm-artifact-io
@@ -2888,7 +2888,7 @@
                             (fn [r p & [s]]
                               (let [{:keys [id state-atom]} (get-ctx-fn)]
                                 (fetch-relay-pointer-seq r p s {:state-atom state-atom :identity id})))))]
-        (ln-shared/enrich-artifact-cmd-map verb m rurl art-io))))
+        (cli/enrich-artifact-cmd-map verb m rurl art-io))))
    :fetch-remote-pointer-seq! (fn [rurl sub-id ptr-path cb]
                                 (let [{:keys [id state-atom]} (get-ctx-fn)]
                                   (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom state-atom :identity id}))))
@@ -4099,7 +4099,7 @@
             (recur (+ total n))))))))
 
 (defn run-mcp-http!
-  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `ln-shared/handle-mcp-http-request!`."
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `mcp/handle-mcp-http-request!`."
   [opts]
   (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))
         err-json! (fn [m] (binding [*out* *err*] (println (json/write-str m))))]
@@ -4109,6 +4109,7 @@
       (let [{:keys [host port]} bind-res
             {:keys [state-dir identity state-atom bootstrap effective-relay-url io]}
             (binding [*out* *err*] (init-jvm-mcp-context opts))
+            mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
             server (HttpServer/create (InetSocketAddress. ^String host (int port)) 0)
             actual-port (.getPort (.getAddress server))
             executor (Executors/newSingleThreadExecutor
@@ -4119,7 +4120,7 @@
                         (let [rh (.getResponseHeaders ex)]
                           (doseq [[k v] hdrs] (.set rh ^String k ^String v))))
             send-json! (fn [^com.sun.net.httpserver.HttpExchange exchange status payload origin]
-                         (set-hdrs! exchange (ln-shared/mcp-http-response-headers origin))
+                         (set-hdrs! exchange (mcp/mcp-http-response-headers origin))
                          (if (some? payload)
                            (let [bytes (.getBytes (json/write-str payload) StandardCharsets/UTF_8)]
                              (.sendResponseHeaders exchange (int status) (alength bytes))
@@ -4128,16 +4129,16 @@
             exec-cmd-sync! (fn [cmd-map on-cmd-resp]
                              (let [p (promise)]
                                (binding [*out* *err*]
-                                 (ln-shared/execute-mcp-command-async!
+                                 (mcp/execute-mcp-command-async!
                                   state-dir state-atom identity bootstrap effective-relay-url
-                                  cmd-map opts io #(deliver p %)))
+                                  cmd-map opts mcp-io #(deliver p %)))
                                (on-cmd-resp @p)))
             handler (reify HttpHandler
                       (handle [_ exchange]
                         (try
                           (let [req-headers (.getRequestHeaders exchange)
                                 uri (.getRequestURI exchange)]
-                            (ln-shared/handle-mcp-http-request!
+                            (mcp/handle-mcp-http-request!
                              {:method (str (or (.getRequestMethod exchange) ""))
                               :path (str (or (.getRawPath uri) (.getPath uri) ""))
                               :origin (.getFirst req-headers "Origin")
@@ -4149,7 +4150,7 @@
                               :emit-diag! err-json!
                               :send-json! (fn [status payload origin] (send-json! exchange status payload origin))
                               :send-cors-preflight! (fn [origin]
-                                                      (set-hdrs! exchange (ln-shared/mcp-http-cors-preflight-headers origin))
+                                                      (set-hdrs! exchange (mcp/mcp-http-cors-preflight-headers origin))
                                                       (.sendResponseHeaders exchange 204 -1))
                               :send-empty! (fn [status] (.sendResponseHeaders exchange (int status) -1))
                               :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async
@@ -4168,7 +4169,7 @@
         (.createContext server "/" handler)
         (.setExecutor server executor)
         (.start server)
-        (err-json! (ln-shared/mcp-http-ready-event
+        (err-json! (mcp/mcp-http-ready-event
                     {:host host :port actual-port :pubkey (:pubkey-hex identity)
                      :url (:url snip) :http-config (:http-config snip)}))
         (let [stop-fn (fn [] (.stop server 0) (.shutdownNow executor))]
@@ -4188,14 +4189,15 @@
         (binding [*out* *err*]
           (let [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]}
                 (init-jvm-mcp-context opts)
+                mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
                 exec-cmd-async! (fn [cmd-map on-done]
-                                  (ln-shared/execute-mcp-command-async!
+                                  (mcp/execute-mcp-command-async!
                                    state-dir state-atom identity bootstrap effective-relay-url
-                                   cmd-map opts io on-done))]
+                                   cmd-map opts mcp-io on-done))]
             (loop []
               (when-let [line (.readLine ^BufferedReader in-reader)]
                 (let [p (promise)]
-                  (ln-shared/handle-mcp-jsonrpc-line-async!
+                  (mcp/handle-mcp-jsonrpc-line-async!
                    line #(try (json/read-str %) (catch Exception _ nil)) json/write-str
                    exec-cmd-async! #(deliver p %))
                   (when-let [rpc-resp @p]

@@ -1261,4 +1261,140 @@
            (is (= 0 (:exit node-res)) (str "Node check failed: " (:err node-res) " " (:out node-res)))
            (is (str/includes? (:out node-res) "REFRESH_WIRING_OK:ech1")))))))
 
+;; =============================================================================
+;; G-D2: Generative & Unit Tests for Lifted Pure Browser Shell Helpers
+;; =============================================================================
 
+(defspec ^{:doc "G-D2: kget and resolve-petname-for-pubkey never throw on string-keyed sorted-maps with keyword probes."}
+  prop-g-d2-kget-and-petname-sorted-map-safe 50
+  (prop/for-all [k1 gen/string-alphanumeric
+                 k2 gen/string-alphanumeric
+                 v1 gen/string-alphanumeric
+                 v2 gen/string-alphanumeric]
+                (let [ek1 (str "a-" k1)
+                      ek2 (str "b-" k2)
+                      sm (sorted-map ek1 v1 ek2 v2)
+                      got (browser/kget sm :nonexistent-kw ek1)
+                      pname (browser/resolve-petname-for-pubkey sm v1)]
+                  (and (= v1 got)
+                       (string? pname)))))
+
+(defspec ^{:doc "G-D2: project-inbound-wire-chat-history is idempotent under duplicate [session-id seq] delivery and sorted-map safe."}
+  prop-g-d2-inbound-wire-chat-history-idempotent 50
+  (prop/for-all [sid gen/string-alphanumeric
+                 seq-n (gen/choose 1 500)
+                 txt gen/string-alphanumeric
+                 sender gen/string-alphanumeric]
+                (let [petnames (sorted-map "alice" sender)
+                      msg {:session-id (str "s-" sid) :seq seq-n :sender sender :text txt :encrypted true}
+                      h1 (browser/project-inbound-wire-chat-history [] [msg] petnames "2026-01-01T00:00:00Z")
+                      h2 (browser/project-inbound-wire-chat-history h1 [msg] petnames "2026-01-01T00:00:01Z")]
+                  (and (= 1 (count h1))
+                       (= h1 h2)
+                       (= "alice" (:peer (first h1)))
+                       (true? (:encrypted (first h1)))))))
+
+(defspec ^{:doc "G-D2: classify-directory-post-response commits on 2xx and non-retryable 4xx, retries on 408/429/5xx."}
+  prop-g-d2-classify-directory-post-response 50
+  (prop/for-all [status (gen/elements [200 201 204 400 403 404 408 429 500 502 503])]
+                (let [res (browser/classify-directory-post-response status "{}" {"descriptor" {:ok true} "error" "err"})]
+                  (cond
+                    (<= 200 status 299) (and (= :commit (:action res)) (true? (get-in res [:outcome :ok?])))
+                    (contains? #{408 429} status) (= :retry (:action res))
+                    (<= 400 status 499) (and (= :commit (:action res)) (false? (get-in res [:outcome :ok?])))
+                    :else (= :retry (:action res))))))
+
+(defspec ^{:doc "G-D2: parse-chunked-artifact-opts validates 64-hex manifest CIDs and normalizes case."}
+  prop-g-d2-parse-chunked-artifact-opts 40
+  (prop/for-all [hex-ch (gen/elements ["0" "a" "f" "A" "F"])
+                 bad-str (gen/elements ["" "abc" "zzzz" nil])]
+                (let [good-cid (apply str (repeat 64 hex-ch))
+                      ok-r (browser/parse-chunked-artifact-opts good-cid {:concurrency 4} ["https://ns1.bitecho.org"])
+                      bad-r (browser/parse-chunked-artifact-opts bad-str {} ["https://ns1.bitecho.org"])]
+                  (and (true? (:valid-cid? ok-r))
+                       (= (str/lower-case good-cid) (:raw-cid ok-r))
+                       (= 4 (:concurrency ok-r))
+                       (false? (:valid-cid? bad-r))))))
+
+(deftest test-g-d2-lifted-browser-wire-http-backup-and-tracker-helpers
+  (testing "keybox URL/pointer/commit and inbound wire event/decode projection"
+    (is (= "https://bitecho.org"
+           (browser/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil
+                                                     #(str/replace (str %) #"/relay/v1$" ""))))
+    (is (false? (:ok? (browser/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))))
+    (let [bcast (browser/build-broadcast-received-event {"from" "pk1" "text" "hi" "encrypted" true} "s1" 1000)]
+      (is (= "broadcast-received" (:type bcast)))
+      (is (= "s1" (:subnet-id bcast)))
+      (is (true? (:encrypted bcast))))
+    (let [n1 (browser/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid})]
+      (is (= 1 (get-in n1 [:light-state :diagnostics :env2-rejected-count]))))
+    (let [ev (browser/project-inbound-wire-events
+              {:prev-st {:pending-offers {} :sessions {} :inbox [] :broadcast-inbox []}
+               :new-st {:pending-offers {"o1" {:caller "bob" :price 5 :burn 50 :epoch 2}}
+                        :sessions {"s1" {:peer "bob" :state :open}}
+                        :inbox [{:session-id "s1" :sender "bob" :seq 1 :text "hello"}]
+                        :broadcast-inbox [{:from "bob" :text "bcast"}]}
+               :stdout-events [{"event" "peer-rpc-exec-request" "op" "sci-eval"}]
+               :now-ms 42})]
+      (is (= 2 (count (:new-msgs ev))))
+      (is (= 1 (count (:new-offers ev))))
+      (is (= 2 (count (:pre-routing-events ev))))
+      (is (= 1 (count (:sci-eval-requests ev))))))
+
+  (testing "chain-state verification fail-closed, statusz base URL, chunked manifest/emit formatters"
+    (let [r (browser/verify-and-apply-chain-state-response {:node {} :pk "aa" :nonce "n" :resp {:snapshots []} :transport-kw :http})]
+      (is (false? (:updated? r)))
+      (is (= "no-verified-relay-snapshots" (get-in r [:result :error]))))
+    (is (= "https://ns2.bitecho.org" (browser/resolve-statusz-base-url nil "ns2")))
+    (is (false? (:ok? (browser/validate-chunked-artifact-manifest
+                       {:raw-cid (apply str (repeat 64 "a")) :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))))
+    (is (true? (get (browser/format-chunked-artifact-emit-result
+                     {:event :chunked-artifact-complete}
+                     {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []}
+                     {:diagnostics {}} nil)
+                    "ok")))
+    (is (false? (get (browser/format-chunked-artifact-emit-result
+                      {:event :chunked-artifact-failed :reason :timeout}
+                      {:manifest-cid "m1" :diagnostics []}
+                      {:diagnostics {}} nil)
+                     "ok"))))
+
+  (testing "backup validation, upload headers, payment error, restore planner"
+    (is (false? (:ok? (browser/validate-backup-blob-sig {:ok? false :error :user-cancelled}))))
+    (is (true? (:ok? (browser/validate-backup-blob-sig (fressian/utf8->bytes "sig")))))
+    (let [hdrs (browser/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil (fressian/utf8->bytes "sig"))]
+      (is (= "cid1" (get hdrs "X-Bitecho-Blob-Cid"))))
+    (let [pe (browser/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402)]
+      (is (= "insufficient-balance" (get-in pe [:wire "rpc_error"]))))
+    (is (= :inline (:mode (browser/plan-backup-restore-request {} {:blob {} :pointer {}} nil))))
+    (is (= :hardware-unlock-required (:mode (browser/plan-backup-restore-request {} {} nil))))
+    (is (= :remote (:mode (browser/plan-backup-restore-request {} {} "pk1")))))
+
+  (testing "artifact RPC context, remote fallback planner/formatter, hardware faucet planner, tracker live-fold"
+    (let [node {:relay-url "https://bitecho.org" :keypair {:private-key (fressian/utf8->bytes "sk")}}
+          plan {:cid (apply str (repeat 64 "a")) :urls ["https://bitecho.org/artifact/v1/blob/a"]}
+          ctx (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan)
+          ctx-disabled (browser/resolve-artifact-rpc-context
+                        node
+                        {"preferStorageRpc" false :storage-rpc-identity {:pubkey "pk1"}}
+                        plan)
+          ctx-sorted-disabled (browser/resolve-artifact-rpc-context
+                               (assoc node :identity {:pubkey "pk1" :privkey-bytes (fressian/utf8->bytes "sk")})
+                               (sorted-map "preferStorageRpc" false)
+                               plan)]
+      (is (true? (:prefer-rpc? ctx)))
+      (is (false? (:prefer-rpc? ctx-disabled)))
+      (is (false? (:prefer-rpc? ctx-sorted-disabled))))
+    (is (= :conflict (:action (browser/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a")) "path" "x"} "https://bitecho.org"))))
+    (is (= :untrusted-base (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))))
+    (is (= :by-cid (:action (browser/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a"))} "https://bitecho.org"))))
+    (is (= :by-pointer (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))))
+    (let [fmt (browser/format-remote-artifact-fallback-response
+               {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
+      (is (true? (get-in fmt [:response "ok"])))
+      (is (false? (:sig-verified? fmt))))
+    (is (false? (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))))
+    (is (true? (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))))
+    (is (= :invalid-query (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)))
+    (let [tf (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})]
+      (is (map? (:response tf))))))

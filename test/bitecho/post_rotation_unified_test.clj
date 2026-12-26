@@ -533,11 +533,11 @@
             ;; 5. live :live-mldsa65-atom refresh (HIGH-2)
             live-atom (atom nil)
             ident-live {:pubkey-hex (:ed-pub-hex alice) :live-mldsa65-atom live-atom}
-            before-rot (ln-shared/identity->pqc-cmd-opts ident-live)
+            before-rot (light-rt/identity->pqc-cmd-opts ident-live)
             _ (reset! live-atom {:principal-id (:principal-id alice)
                                  :mldsa65-pk-hex (:mldsa-pk-hex alice)
                                  :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))})
-            after-rot (ln-shared/identity->pqc-cmd-opts ident-live)]
+            after-rot (light-rt/identity->pqc-cmd-opts ident-live)]
         (is (true? (sm/validate-gossiped-receipt? cons-st rhs-rcpt)))
         (is (true? (get-in ln-rel1 [:response "ok"])))
         (is (some? rcpt-rel1))

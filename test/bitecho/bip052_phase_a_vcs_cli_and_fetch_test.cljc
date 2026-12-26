@@ -190,7 +190,7 @@
       (reset! fail-on-cid (vcs-patch/blob-cid file-b))
       (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             out (atom nil)]
-        (ln-shared/execute-vcs-async!
+        (light-rt/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"}
          sa ident "/tmp/fake/state.fressian" "https://relay.example/relay/v1"
          (make-vcs-io scanned)
@@ -208,7 +208,7 @@
 
     (let [sa-pub (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
           imp-res (atom nil)]
-      (ln-shared/execute-vcs-async!
+      (light-rt/execute-vcs-async!
        {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"}
        sa-pub ident "/tmp/pub/state.fressian" "https://relay.example/relay/v1"
        (make-vcs-io scanned)
@@ -234,7 +234,7 @@
           (let [sa-dev (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                 app-res (atom nil)
                 diff-str "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-hello\n+hi\n world\n"]
-            (ln-shared/execute-vcs-async!
+            (light-rt/execute-vcs-async!
              {"cmd" "vcs" "subcommand" "apply" "base_tree_cid" t0-cid "patch" diff-str "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"}
              sa-dev ident "/tmp/dev/state.fressian" "https://relay.example/relay/v1"
              (make-vcs-io nil)
@@ -257,7 +257,7 @@
                       bad-fetch (atom nil)
                       good-fetch (atom nil)
                       chk-res (atom nil)]
-                  (ln-shared/execute-vcs-async!
+                  (light-rt/execute-vcs-async!
                    {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"}
                    sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1"
                    (make-vcs-io nil)
@@ -268,7 +268,7 @@
 
                   (reset! tamper-cid nil)
                   (reset! fetch-log [])
-                  (ln-shared/execute-vcs-async!
+                  (light-rt/execute-vcs-async!
                    {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"}
                    sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1"
                    (make-vcs-io nil)
@@ -281,7 +281,7 @@
                               (get-in @good-fetch [:response "cached_blobs"]))))
                   (is (= 3 (get-in @good-fetch [:response "files_count"])))
 
-                  (ln-shared/execute-vcs-async!
+                  (light-rt/execute-vcs-async!
                    {"cmd" "vcs" "subcommand" "checkout" "tree_cid" t1-cid "out_dir" "/tmp/out-repo" "local_only" true}
                    sa-fresh ident "/tmp/fresh/state.fressian" nil
                    (make-vcs-io nil)
@@ -296,7 +296,7 @@
                   (reset! fetch-log [])
                   (let [sa-fresh2 (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                         cold-fetch (atom nil)]
-                    (ln-shared/execute-vcs-async!
+                    (light-rt/execute-vcs-async!
                      {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"}
                      sa-fresh2 ident "/tmp/fresh2/state.fressian" "https://relay.example/relay/v1"
                      (make-vcs-io nil)
@@ -341,7 +341,7 @@
                  chk (jvm-shell/handle-jvm-vcs!
                       (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" (.getAbsolutePath checkout-dir) "--local-only"])
                       sa ident state-file nil)
-                 mat (ln-shared/maybe-write-artifact-out-file!
+                 mat (cli/maybe-write-artifact-out-file!
                       "vcs"
                       {"cmd" "vcs" "out_dir" (.getAbsolutePath checkout-dir)}
                       (:response chk)
@@ -467,7 +467,7 @@
                                                 (swap! uploads inc)
                                                 (cb {:ok? true}))
                         :walk-import-dir! (fn [_ _] {:ok? true :entries [{:path "a.txt" :bytes file-a :mode "100644"}]})}]
-        (ln-shared/execute-vcs-async!
+        (light-rt/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main"}
          sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1"
          io-bad-seq
@@ -477,7 +477,7 @@
         (is (zero? @uploads))
         (is (pos? (get-in @sa [:diagnostics :vcs-pointer-seq-lookup-failed] 0)))
 
-        (ln-shared/execute-vcs-async!
+        (light-rt/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main" "seq" 5}
          sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1"
          io-bad-seq
@@ -512,7 +512,7 @@
                                                            :detail {:cid cid :bytes (fressian/count-bytes bs) :max-bytes max-b}})
                                                       (cb {:ok? true :bytes bs}))
                                                     (cb {:ok? false :error-kw :vcs-missing-blob})))}]
-        (ln-shared/execute-vcs-async!
+        (light-rt/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" 20}
          sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1"
          io-cap
@@ -522,7 +522,7 @@
         (is (false? (contains? @disk-cache t-cid))
             "Tree blob itself exceeding max-checkout-bytes MUST fail closed BEFORE disk caching")
 
-        (ln-shared/execute-vcs-async!
+        (light-rt/execute-vcs-async!
          {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" cap-with-a}
          sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1"
          io-cap

@@ -41,9 +41,9 @@
   (let [kp (crypto/generate-keypair seed)
         pub (str/lower-case (fressian/bytes->hex (:public kp)))
         st (hub-pers/init-light-state {:pubkey pub}
-                                        {:subnet-id subnet-id
-                                         :subscribed-subnets #{subnet-id}
-                                         :epoch epoch})]
+                                      {:subnet-id subnet-id
+                                       :subscribed-subnets #{subnet-id}
+                                       :epoch epoch})]
     {:pubkey pub :pubkey-hex pub :privkey (:private kp) :privkey-bytes (:private kp) :state st}))
 
 (defn- make-signed-artifact
@@ -259,17 +259,17 @@
           calls-2 (atom [])
           io-3 {:fetch-relay-pointer-seq (fn [r p s] (swap! calls-3 conj [r p s]) 11)}
           io-2 {:fetch-relay-pointer-seq (fn [r p] (swap! calls-2 conj [r p]) 7)}
-          e-put (ln-shared/enrich-artifact-cmd-map
+          e-put (cli/enrich-artifact-cmd-map
                  "artifact-put"
                  {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "plans/a.md" "text" "hi"}
                  "https://ns1.bitecho.org/relay/v1"
                  io-3)
-          e-rev (ln-shared/enrich-artifact-cmd-map
+          e-rev (cli/enrich-artifact-cmd-map
                  "artifact-revoke"
                  {"cmd" "artifact-revoke" "subnet_id" "bitecho.org/team" "path" "plans/b.md"}
                  "https://ns1.bitecho.org/relay/v1"
                  io-3)
-          e-2arg (ln-shared/enrich-artifact-cmd-map
+          e-2arg (cli/enrich-artifact-cmd-map
                   "put"
                   {"cmd" "put" "subnet_id" "bitecho.org/dev" "path" "plans/c.md" "text" "hi"}
                   "https://ns1.bitecho.org/relay/v1"

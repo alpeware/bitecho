@@ -34,9 +34,11 @@
 (defn- call-mcp-sync
   [state-atom id cmd-map io & [opts]]
   (let [out (atom ::pending)]
-    (ln-shared/execute-mcp-command-async!
+    (mcp/execute-mcp-command-async!
      nil state-atom id nil "https://relay.example/relay/v1"
-     cmd-map (or opts {}) io #(reset! out %))
+     cmd-map (or opts {})
+     (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+     #(reset! out %))
     @out))
 
 (deftest test-execute-mcp-command-async-full-verb-class-parity
@@ -156,12 +158,12 @@
         (is (= (count mcp/curated-mcp-tools)
                (count (get-in @r200 [:body "result" "tools"]))))))
 
-    (testing "ln-shared/handle-mcp-jsonrpc-line-async! ignores blank lines, reports -32700, and dispatches async"
+    (testing "mcp/handle-mcp-jsonrpc-line-async! ignores blank lines, reports -32700, and dispatches async"
       (let [rb (atom ::unset) rm (atom nil) rc (atom nil)]
-        (ln-shared/handle-mcp-jsonrpc-line-async! "   \n" parse-json write-json async-exec #(reset! rb %))
-        (ln-shared/handle-mcp-jsonrpc-line-async! "bad" parse-json write-json async-exec #(reset! rm %))
-        (ln-shared/handle-mcp-jsonrpc-line-async! "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bitecho_identity\",\"arguments\":{\"action\":\"status\"}}}"
-                                                  parse-json write-json async-exec #(reset! rc %))
+        (mcp/handle-mcp-jsonrpc-line-async! "   \n" parse-json write-json async-exec #(reset! rb %))
+        (mcp/handle-mcp-jsonrpc-line-async! "bad" parse-json write-json async-exec #(reset! rm %))
+        (mcp/handle-mcp-jsonrpc-line-async! "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bitecho_identity\",\"arguments\":{\"action\":\"status\"}}}"
+                                            parse-json write-json async-exec #(reset! rc %))
         (is (nil? @rb))
         (is (= -32700 (get-in @rm ["error" "code"])))
         (is (= 9 (get @rc "id")))
@@ -283,8 +285,8 @@
              (testing "Axiom seq 2345 L1: single-thread executor serializes concurrent HTTP tools/call requests"
                (let [in-flight (atom 0)
                      max-in-flight (atom 0)
-                     orig-exec ln-shared/execute-mcp-command-async!]
-                 (with-redefs [ln-shared/execute-mcp-command-async!
+                     orig-exec mcp/execute-mcp-command-async!]
+                 (with-redefs [mcp/execute-mcp-command-async!
                                (fn [sd sa id bs rel cmd o io-map cb]
                                  (let [cur (swap! in-flight inc)]
                                    (swap! max-in-flight max cur)
@@ -359,12 +361,13 @@
    (deftest test-cross-runtime-mcp-orchestrator-wiring-parity
      (testing "Rule 6 structural parity guard across light_node_shared.cljc, light_node.clj, node_main.cljs, and browser_main.cljs"
        (let [shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))
+             mcp-src (slurp (io/file "src/bitecho/light_node/mcp.cljc"))
              jvm-src (slurp (io/file "src/bitecho/shell/light_node.clj"))
              node-src (slurp (io/file "src/bitecho/node_main.cljs"))
              browser-src (slurp (io/file "src/bitecho/browser_main.cljs"))
              jvm-mcp-http-section (subs jvm-src (.indexOf jvm-src "(defn run-mcp-http!"))]
          (is (str/includes? shared-src "defn execute-hydrated-command-async!"))
-         (is (str/includes? shared-src "defn handle-mcp-jsonrpc-line-async!"))
+         (is (str/includes? mcp-src "defn handle-mcp-jsonrpc-line-async!"))
          (is (= 1 (count (re-seq #"\(def \^:private mcp-presync-verbs" shared-src))))
          (is (= 1 (count (re-seq #"\(def \^:private mcp-readthrough-verbs" shared-src))))
          (is (str/includes? jvm-src "defn- build-light-node-io"))
@@ -373,12 +376,12 @@
          (is (not (str/includes? jvm-mcp-http-section "newCachedThreadPool")))
          (is (str/includes? jvm-src "mcp/parse-mcp-content-length"))
          (is (str/includes? jvm-src "mcp/handle-mcp-http-jsonrpc-body-async"))
-         (is (str/includes? jvm-src "ln-shared/handle-mcp-jsonrpc-line-async!"))
+         (is (str/includes? jvm-src "mcp/handle-mcp-jsonrpc-line-async!"))
          (is (str/includes? node-src "defn- build-light-node-io"))
          (is (str/includes? node-src "defn run-mcp-http!"))
          (is (str/includes? node-src "mcp/parse-mcp-content-length"))
          (is (str/includes? node-src "mcp/handle-mcp-http-jsonrpc-body-async"))
-         (is (str/includes? node-src "ln-shared/handle-mcp-jsonrpc-line-async!"))
+         (is (str/includes? node-src "mcp/handle-mcp-jsonrpc-line-async!"))
          (is (str/includes? browser-src "[bitecho.light-node.mcp :as mcp]"))
          (is (str/includes? browser-src "mcp/handle-jsonrpc-request-async"))
          (is (str/includes? browser-src "defn build-browser-mcp-adapter"))

@@ -113,14 +113,14 @@
 
   (testing "node_main.cljs wires run-mcp-http! and Bun packaging script, launcher & onboarding runbook exist"
     (let [node-src (slurp "src/bitecho/node_main.cljs")
-          shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
+          mcp-src (slurp "src/bitecho/light_node/mcp.cljc")
           build-sh (io/file "scripts/build-bun-mcp.sh")
           launcher (io/file "scripts/bun-mcp-launcher.cjs")
           doc-f (io/file "docs/runbooks/dave-macos-mcp-onboarding.md")]
       (is (str/includes? node-src "run-mcp-http!"))
       (is (str/includes? node-src "mcp/validate-mcp-http-bind"))
       (is (or (str/includes? node-src "mcp/validate-mcp-http-request")
-              (str/includes? shared-src "mcp/validate-mcp-http-request")))
+              (str/includes? mcp-src "validate-mcp-http-request")))
       (is (.exists build-sh) "scripts/build-bun-mcp.sh must exist")
       (is (.exists launcher) "scripts/bun-mcp-launcher.cjs must exist")
       (is (.exists doc-f) "docs/runbooks/dave-macos-mcp-onboarding.md must exist")

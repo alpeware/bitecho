@@ -29,10 +29,10 @@
     {:pubkey pk
      :privkey (:private kp)
      :state (-> (hub-pers/init-light-state {:pubkey-hex pk}
-                                             {:subnet-id "devnet.bitecho.org"
-                                              :subscribed-subnets #{"devnet.bitecho.org" "chat/simon-nexus-axiom"}
-                                              :bootstrap {:nodes {:node1 {:id :node1} :node2 {:id :node2} :node3 {:id :node3}}}
-                                              :epoch 10})
+                                           {:subnet-id "devnet.bitecho.org"
+                                            :subscribed-subnets #{"devnet.bitecho.org" "chat/simon-nexus-axiom"}
+                                            :bootstrap {:nodes {:node1 {:id :node1} :node2 {:id :node2} :node3 {:id :node3}}}
+                                            :epoch 10})
                 (assoc :account {:balance (long balance) :spendable (long balance) :seq 0 :nonce 0}))}))
 
 (defn- find-tool [tool-name]
@@ -121,6 +121,7 @@
                             sync-calls (atom 0)
                             read-calls (atom 0)
                             io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                                :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!
                                 :enrich-artifact-cmd-map (fn [_ m] m)
                                 :save-state-async! (fn [_ _] nil)
                                 :sync-account! (fn [sa' _ _ _ _ cb]
@@ -131,7 +132,7 @@
                                                                 (swap! read-calls inc)
                                                                 (on-done @sa'))
                                 :submit-relay-envelopes-async! (fn [_rurl _envs cb] (cb submit-res))}]
-                        (ln-shared/execute-mcp-command-async!
+                        (mcp/execute-mcp-command-async!
                          "/tmp/mcp-test-unused" state-box ident
                          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
                          cmd opts io #(deliver res-box %))
@@ -258,10 +259,12 @@
                 :submit-relay-envelopes-async! (fn [rurl envs cb]
                                                  (swap! submit-calls conj {:relay-url rurl :count (count envs)})
                                                  (cb {:ok? true}))}]
-        (ln-shared/execute-mcp-command-async!
+        (mcp/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
-         {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01"} {} io #(deliver res-box %))
+         {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01"} {}
+         (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+         #(deliver res-box %))
         (let [resp @res-box]
           (is (= 1 (count @poll-calls)))
           (is (false? (boolean (:peek? (:opts (first @poll-calls))))))
@@ -287,10 +290,12 @@
                                            {:from "greeter" :subnet-id "bitecho.org/welcome-01"
                                             :seq 41 :msg-id "welcome-41" :text "Peek reply"})
                                     (cb []))}]
-        (ln-shared/execute-mcp-command-async!
+        (mcp/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
-         {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01" "peek" true} {} io #(deliver res-box %))
+         {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01" "peek" true} {}
+         (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+         #(deliver res-box %))
         (let [resp @res-box]
           (is (true? (:peek? @poll-opts-seen)))
           (is (= 1 (count (get resp "broadcasts"))))
@@ -305,10 +310,12 @@
                 :enrich-artifact-cmd-map (fn [_ m] m)
                 :save-state-async! (fn [_ _] nil)
                 :poll-relay-once! (fn [_ _ _ _ _ cb] (swap! poll-calls inc) (cb []))}]
-        (ln-shared/execute-mcp-command-async!
+        (mcp/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
-         {"cmd" "inbox"} {:no-poll? true} io #(deliver res-box %))
+         {"cmd" "inbox"} {:no-poll? true}
+         (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+         #(deliver res-box %))
         (is (= 0 @poll-calls))
         (is (true? (get @res-box "ok"))))
 
@@ -326,11 +333,13 @@
                                       (when (= k 3)
                                         (swap! sa update :event-queue conj (make-bcast-ev 99 "Arrived on poll 3")))
                                       (cb [])))}]
-        (ln-shared/execute-mcp-command-async!
+        (mcp/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "wait" "timeout_ms" 5000 "subnet_id" "bitecho.org/welcome-01"}
-         {:mcp-wait-poll-interval-ms 500} io #(deliver res-box %))
+         {:mcp-wait-poll-interval-ms 500}
+         (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+         #(deliver res-box %))
         (let [resp @res-box]
           (is (= 3 @poll-calls))
           (is (= [500 500] @delays))
@@ -348,11 +357,13 @@
                 :save-state-async! (fn [_ _] nil)
                 :delay! (fn [ms f] (swap! delays conj ms) (f))
                 :poll-relay-once! (fn [_ _ _ _ _ cb] (swap! poll-calls inc) (cb []))}]
-        (ln-shared/execute-mcp-command-async!
+        (mcp/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "wait" "timeout_ms" 1200}
-         {:mcp-wait-poll-interval-ms 500} io #(deliver res-box %))
+         {:mcp-wait-poll-interval-ms 500}
+         (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+         #(deliver res-box %))
         (let [resp @res-box]
           (is (= 4 @poll-calls))
           (is (= [500 500 200] @delays))
@@ -369,10 +380,12 @@
                 :save-state-async! (fn [_ _] nil)
                 :on-diagnose! (fn [d] (swap! diags conj d))
                 :poll-relay-once! (fn [_ _ _ _ _ _cb] (throw (ex-info "relay-timeout" {:code 504})))}]
-        (ln-shared/execute-mcp-command-async!
+        (mcp/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
-         {"cmd" "inbox"} {} io #(deliver res-box %))
+         {"cmd" "inbox"} {}
+         (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
+         #(deliver res-box %))
         (is (= 1 (count @diags)))
         (is (= "mcp-standalone-poll-failed" (:reason (first @diags))))
         (is (true? (get @res-box "ok")))))))

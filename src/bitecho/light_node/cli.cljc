@@ -2,7 +2,11 @@
   "Shared pure Sans-IO CLI parser and verb inventory for Bitecho light-node and browser shells.
    Provides canonical verb list, pure string tokenizer, and structured command parser conforming
    to Rules 1, 2, 5, and 6."
-  (:require [bitecho.config.flags :as flags]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
+            [bitecho.crypto :as crypto]
+            [bitecho.errors.core :as errors]
+            [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -2390,3 +2394,159 @@
    "outcome_unobserved" true
    "timeout_ms" (long (or timeout-ms 0))
    "message" "Control channel timed out before observing session outcome; inspect `ctl status` for actual session state."})
+
+;; =============================================================================
+;; G-D2: Artifact CLI Enrichment & Verified `--out` Materialization Helpers
+;; =============================================================================
+
+(defn- cli-non-blank-str? [x]
+  (and (string? x) (not (str/blank? x))))
+
+(defn- cli-resp-ok? [resp]
+  (if (map? resp)
+    (true? (cond
+             (contains? resp :ok?) (:ok? resp)
+             (contains? resp :ok) (:ok resp)
+             :else (get resp "ok")))
+    (true? resp)))
+
+(defn effective-artifact-domain-verb
+  "Resolves CLI alias verbs (`put`/`get`/`list`/`lock`/`spend`/`connect`/`wait-event`)
+   to their effective domain verb via `desugar-cli-cmd-map`."
+  [verb cmd-map]
+  (let [v (str (or verb (get cmd-map "cmd") (:cmd cmd-map) ""))]
+    (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "wait-event"} v)
+      (str (get (desugar-cli-cmd-map (assoc (or cmd-map {}) "cmd" v)) "cmd" v))
+      v)))
+
+(defn enrich-artifact-cmd-map
+  "Enriches artifact / DAC CLI command maps by hydrating `--file` (`hex`/`data_hex`),
+   `--dac-file` (`dac`), `--revocation-file` (`revocation`), and optional relay pointer seq
+   lookups via platform `io` callbacks."
+  ([verb cmd-map io]
+   (enrich-artifact-cmd-map verb cmd-map nil io))
+  ([verb cmd-map default-relay-url {:keys [file-exists? read-hex! read-utf8! fetch-relay-pointer-seq]}]
+   (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
+         read-opt-file (fn [m k fk]
+                         (let [f (get m fk)]
+                           (if (and (nil? (get m k)) (cli-non-blank-str? f))
+                             (assoc m k (if (and file-exists? read-utf8! (file-exists? f)) (read-utf8! f) ""))
+                             m)))
+         m1 (if (and (= eff-verb "artifact-put")
+                     (not-any? #(some? (get cmd-map %)) ["hex" "data_hex" "text" "data"])
+                     (cli-non-blank-str? (get cmd-map "file")))
+              (let [f (get cmd-map "file")]
+                (if (and file-exists? read-hex! (file-exists? f))
+                  (let [h (read-hex! f)] (assoc cmd-map "hex" h "data_hex" h))
+                  cmd-map))
+              cmd-map)
+         m3 (-> m1 (read-opt-file "dac" "dac_file") (read-opt-file "revocation" "revocation_file"))
+         art-relay (or (get m3 "relay_url") (get m3 "relay-url") (:relay-url m3) default-relay-url)
+         sub-id (or (get m3 "subnet_id") (get m3 "subnet-id") (:subnet-id m3))
+         local-only? (boolean (or (true? (get m3 "local_only"))
+                                  (true? (get m3 "local-only"))
+                                  (true? (:local-only m3))
+                                  (true? (:local-only? m3))))]
+     (if (and fetch-relay-pointer-seq
+              (not local-only?)
+              (contains? #{"artifact-put" "artifact-revoke"} eff-verb)
+              (nil? (get m3 "seq"))
+              (nil? (:seq m3))
+              (string? art-relay)
+              (not (str/blank? art-relay)))
+       (let [ptr-path (or (get m3 "path") (:path m3))
+             r-seq (if (cli-non-blank-str? sub-id)
+                     #?(:clj (try
+                               (fetch-relay-pointer-seq art-relay ptr-path sub-id)
+                               (catch clojure.lang.ArityException _
+                                 (fetch-relay-pointer-seq art-relay ptr-path)))
+                        :cljs (try
+                                (fetch-relay-pointer-seq art-relay ptr-path sub-id)
+                                (catch :default _
+                                  (fetch-relay-pointer-seq art-relay ptr-path))))
+                     (fetch-relay-pointer-seq art-relay ptr-path))]
+         (if (and (integer? r-seq) (>= (long r-seq) 0))
+           (let [prev-rem (let [v (or (get m3 "min_remote_seq") (:min-remote-seq m3))]
+                            (if (integer? v) (long v) 0))]
+             (assoc m3 "min_remote_seq" (max prev-rem (long r-seq))))
+           m3))
+       m3))))
+
+(defn maybe-write-artifact-out-file!
+  "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
+   via `(:write-bytes-atomic! io)` (`0600` + `fsync` + `.tmp` rename on POSIX shells) and
+   returns `{:applied? true :ok? true :response <compact-receipt>}`.
+   On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
+   and counted Rule 5 `:diagnose` (zero silent catch)."
+  [verb cmd-map resp state-atom io]
+  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
+        out-file (or (get cmd-map "out_file") (get cmd-map "out"))
+        fail-out! (fn [detail]
+                    (let [err (errors/canonical-error :artifact-out-write-failed detail)]
+                      (when state-atom (swap! state-atom errors/record-error-diagnostic err))
+                      {:applied? true :ok? false :response (errors/canonical-error->wire err)}))
+        ex-msg (fn [e] #?(:clj (.getMessage ^Throwable e)
+                          :cljs (or (.-message e) (str e))))]
+    (cond
+      (and (= eff-verb "vcs")
+           (map? resp)
+           (cli-resp-ok? resp)
+           (= "export-git" (get resp "op"))
+           (cli-non-blank-str? (get resp "out"))
+           (string? (get resp "stream")))
+      (let [dest (get resp "out")]
+        (try
+          ((:write-bytes-atomic! io) dest (fressian/utf8->bytes (get resp "stream")))
+          {:applied? true
+           :ok? true
+           :response (-> resp (dissoc "stream") (assoc "written" true))}
+          (catch #?(:clj Throwable :cljs :default) e
+            (fail-out! {:out-file dest :message (ex-msg e)}))))
+
+      (and (= eff-verb "vcs")
+           (map? resp)
+           (cli-resp-ok? resp)
+           (= "checkout" (get resp "op"))
+           (map? (get resp "_vcs_plan"))
+           (string? (get resp "out_dir")))
+      (let [plan (get resp "_vcs_plan")
+            dest (get resp "out_dir")
+            mat-fn (:materialize-vcs-checkout! io)]
+        (if-not (fn? mat-fn)
+          {:applied? false :ok? true :response (dissoc resp "_vcs_plan")}
+          (try
+            (let [mres (mat-fn plan dest)]
+              (if (:ok? mres)
+                {:applied? true
+                 :ok? true
+                 :response (-> resp (dissoc "_vcs_plan") (assoc "materialized" true))}
+                (fail-out! {:out-dir dest :reason (name (or (:error mres) :vcs-checkout-failed))})))
+            (catch #?(:clj Throwable :cljs :default) e
+              (fail-out! {:out-dir dest :message (ex-msg e)})))))
+
+      (and (= eff-verb "artifact-get")
+           (map? resp)
+           (cli-resp-ok? resp)
+           (cli-non-blank-str? out-file)
+           (string? (get resp "hex")))
+      (try
+        (let [hex->bytes-fn (or (:hex->bytes io) basalt/hex->bytes)
+              raw-bytes (hex->bytes-fn (get resp "hex"))
+              expected-cid (or (get resp "total_sha256") (get resp "cid") (:cid resp))
+              actual-cid (when (cli-non-blank-str? expected-cid)
+                           (str/lower-case (or (when-let [sha-fn (:sha256-hex io)]
+                                                 (sha-fn raw-bytes))
+                                               (basalt/bytes->hex (crypto/sha256 raw-bytes)))))]
+          (if (and actual-cid (not= (str/lower-case expected-cid) actual-cid))
+            (fail-out! {:out-file out-file :reason "cid-mismatch"})
+            (do
+              ((:write-bytes-atomic! io) out-file raw-bytes)
+              {:applied? true
+               :ok? true
+               :response (flags/format-artifact-get-out-receipt
+                          resp out-file (basalt/count-bytes raw-bytes))})))
+        (catch #?(:clj Throwable :cljs :default) e
+          (fail-out! {:out-file out-file :message (ex-msg e)})))
+
+      :else
+      {:applied? false :ok? true :response (if (map? resp) (dissoc resp "_vcs_plan") resp)})))

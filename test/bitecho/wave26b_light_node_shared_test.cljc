@@ -6,6 +6,7 @@
    `bitecho.shell.light-node-shared`, plus static Northstar ratchets."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.mcp :as mcp]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -25,10 +26,10 @@
                                      (gen/return "http://localhost:8080")])
                  host (gen/elements ["127.0.0.1" "::1"])
                  port (gen/choose 1024 65535)]
-                (let [hdrs (ln-shared/mcp-http-response-headers origin)
-                      pre (ln-shared/mcp-http-cors-preflight-headers origin)
-                      hz (ln-shared/mcp-http-healthz-payload host port "pk-hex" "devnet.bitecho.org")
-                      rdy (ln-shared/mcp-http-ready-event
+                (let [hdrs (mcp/mcp-http-response-headers origin)
+                      pre (mcp/mcp-http-cors-preflight-headers origin)
+                      hz (mcp/mcp-http-healthz-payload host port "pk-hex" "devnet.bitecho.org")
+                      rdy (mcp/mcp-http-ready-event
                            {:host host :port port :pubkey "pk-hex"
                             :url (str "http://" host ":" port "/mcp")
                             :http-config {"mcpServers" {}}})]
@@ -155,7 +156,7 @@
                  :send-empty! (fn [status] (vreset! sent {:status status :empty? true}))}]
     (testing "GET /healthz returns canonical 200 payload"
       (vreset! sent nil)
-      (ln-shared/handle-mcp-http-request!
+      (mcp/handle-mcp-http-request!
        {:method "GET" :path "/healthz" :origin "http://localhost:3000" :content-length nil}
        base-io)
       (is (= 200 (:status @sent)))
@@ -164,7 +165,7 @@
 
     (testing "OPTIONS preflight dispatches 204 CORS headers"
       (vreset! sent nil)
-      (ln-shared/handle-mcp-http-request!
+      (mcp/handle-mcp-http-request!
        {:method "OPTIONS" :path "/mcp" :origin "http://localhost:3000" :content-length nil}
        base-io)
       (is (= 204 (:status @sent))))
@@ -172,7 +173,7 @@
     (testing "Evil Origin is rejected 403 with counted diagnose"
       (vreset! sent nil)
       (vreset! diags [])
-      (ln-shared/handle-mcp-http-request!
+      (mcp/handle-mcp-http-request!
        {:method "POST" :path "/mcp" :origin "https://evil.example.com" :content-length "10"}
        base-io)
       (is (= 403 (:status @sent)))
@@ -252,9 +253,9 @@
              (is (not (re-find pat nm)) (str sym " must not be a defn in node_main.cljs"))
              (is (not (re-find pat ln)) (str sym " must not be a defn in shell/light_node.clj")))))
 
-       (testing "both shells wire Wave 26B ln-shared MCP, relay, artifact, directory, and JSONL helpers"
-         (doseq [call ["ln-shared/handle-mcp-http-request!"
-                       "ln-shared/mcp-http-ready-event"
+       (testing "both shells wire Wave 26B MCP, relay, artifact, directory, and JSONL helpers"
+         (doseq [call ["mcp/handle-mcp-http-request!"
+                       "mcp/mcp-http-ready-event"
                        "ln-shared/submit-relay-envelope!"
                        "ln-shared/poll-relay-envelopes!"
                        "ln-shared/ack-relay-envelopes!"
@@ -266,6 +267,6 @@
            (is (str/includes? ln call) (str "Missing in shell/light_node.clj: " call))))
 
        (testing "zero new atoms across light-node shells and shared helper"
-         (is (<= (count (re-seq #"\(atom\b" nm)) 2))
-         (is (<= (count (re-seq #"\(atom\b" ln)) 8))
-         (is (<= (count (re-seq #"\(atom\b" sh)) 18))))))
+         (is (<= (count (re-seq #"\(atom(?:[\s\)]|$)" nm)) 2))
+         (is (<= (count (re-seq #"\(atom(?:[\s\)]|$)" ln)) 8))
+         (is (<= (count (re-seq #"\(atom(?:[\s\)]|$)" sh)) 2))))))

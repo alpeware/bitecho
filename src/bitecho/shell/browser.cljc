@@ -9,11 +9,14 @@
    - IndexedDB persistence with memory fallback (sanitizing sensitive keys).
    - Async WebCrypto boundary implementing ICryptoBoundary.
    - Deterministic multi-peer browser subnet simulation."
-  (:require [bitecho.basalt.core :as basalt]
+  (:require [bitecho.backup.core :as backup]
+            [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
@@ -22,13 +25,21 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.index.tracker :as tracker]
+            [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
+            [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.storage.chunk-fetch :as chunk-fetch]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -37,7 +48,13 @@
 ;; =============================================================================
 
 (declare decode-browser-wire-bounded)
+(def ^:private inc0 (fnil inc 0))
 (defn- non-blank-str? [v] (and (string? v) (not (str/blank? v))))
+(defn kget
+  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first truthy value across `ks`)."
+  [m & ks]
+  (when (map? m)
+    (some #(try (get m %) (catch #?(:clj ClassCastException :cljs :default) _ nil)) ks)))
 
 (def max-diagnostic-events
   "Maximum number of diagnostic lifecycle events retained in bounded ring buffers."
@@ -118,7 +135,7 @@
 
 (defn- bump-conn-diag
   [conn k]
-  (update conn :diagnostics #(update (or % {}) k (fnil inc 0))))
+  (update conn :diagnostics #(update (or % {}) k inc0)))
 
 (defn- close-transport-effect
   [transport channel cause]
@@ -179,7 +196,7 @@
                                  :event-gen event-gen}
                           ts-ms (assoc :timestamp-ms ts-ms))
             new-conn (cond-> (-> conn
-                                 (update-in [:diagnostics :ignored-stale] (fnil inc 0))
+                                 (update-in [:diagnostics :ignored-stale] inc0)
                                  (record-conn-diagnostic-event
                                   (cond-> {:kind :ignored-stale
                                            :peer-id peer-id
@@ -259,7 +276,7 @@
                                      (-> d
                                          (assoc :phase :closed
                                                 :last-error err)
-                                         (update :dial-failures (fnil inc 0)))))
+                                         (update :dial-failures inc0))))
                            (record-conn-diagnostic-event
                             (cond-> {:kind :dial-failed
                                      :peer-id peer-id
@@ -317,7 +334,7 @@
                                          (assoc :phase :closed
                                                 :generation next-gen
                                                 :last-error cause)
-                                         (update :close-count (fnil inc 0)))))
+                                         (update :close-count inc0))))
                            (record-conn-diagnostic-event
                             (cond-> {:kind :closed
                                      :peer-id peer-id
@@ -342,7 +359,7 @@
           (if-not (= (:phase conn) :open)
             ;; Rule 5: Dropped send when connection is not open
             (let [new-conn (-> conn
-                               (update-in [:diagnostics :dropped] (fnil inc 0))
+                               (update-in [:diagnostics :dropped] inc0)
                                (assoc-in [:diagnostics :last-error] "connection-not-open")
                                (record-conn-diagnostic-event
                                 (cond-> {:kind :dropped
@@ -374,7 +391,7 @@
             (not= (:phase conn) :open)
             ;; Dropped: message received while not open
             (let [new-conn (-> conn
-                               (update-in [:diagnostics :dropped] (fnil inc 0))
+                               (update-in [:diagnostics :dropped] inc0)
                                (assoc-in [:diagnostics :last-error] "message-received-when-not-open")
                                (record-conn-diagnostic-event
                                 (cond-> {:kind :dropped
@@ -394,7 +411,7 @@
             (not fmt-supported?)
             ;; Rule 5: Unsupported wire format dropped with counted diagnostic
             (let [new-conn (-> conn
-                               (update-in [:diagnostics :unsupported-format-dropped] (fnil inc 0))
+                               (update-in [:diagnostics :unsupported-format-dropped] inc0)
                                (assoc-in [:diagnostics :last-error] "unsupported-wire-format")
                                (record-conn-diagnostic-event
                                 (cond-> {:kind :unsupported-format
@@ -416,7 +433,7 @@
             ;; Valid incoming message. Record background throttle if hidden.
             (let [hidden? (= (:visibility-state conn) "hidden")
                   new-conn (if hidden?
-                             (update-in conn [:diagnostics :background-throttled-events] (fnil inc 0))
+                             (update-in conn [:diagnostics :background-throttled-events] inc0)
                              conn)
                   effects [{:type :deliver-message
                             :generation curr-gen
@@ -446,7 +463,7 @@
                                (assoc :phase next-phase)
                                (cond-> terminal? (assoc :channel nil :transport nil))
                                (assoc-in [:diagnostics :phase] next-phase)
-                               (update-in [:diagnostics :ice-disconnects] (fnil inc 0))
+                               (update-in [:diagnostics :ice-disconnects] inc0)
                                (assoc-in [:diagnostics :last-error] (name kind))
                                (record-conn-diagnostic-event
                                 (cond-> {:kind kind
@@ -477,7 +494,7 @@
                   new-conn (-> base-conn
                                (assoc :phase restored-phase)
                                (assoc-in [:diagnostics :phase] restored-phase)
-                               (update-in [:diagnostics :ice-reconnects] (fnil inc 0))
+                               (update-in [:diagnostics :ice-reconnects] inc0)
                                (assoc-in [:diagnostics :last-error] nil)
                                (record-conn-diagnostic-event
                                 (cond-> {:kind :ice-reconnected
@@ -574,7 +591,7 @@
 
         ;; Fallback for unhandled events: count drop, emit diagnose
         (let [new-conn (-> conn
-                           (update-in [:diagnostics :dropped] (fnil inc 0))
+                           (update-in [:diagnostics :dropped] inc0)
                            (assoc-in [:diagnostics :last-error] "unknown-event")
                            (record-conn-diagnostic-event
                             (cond-> {:kind :unknown-event
@@ -633,8 +650,7 @@
                                       :kind (:kind de)
                                       :generation (long (or (:generation de) (:generation next-conn) 0))
                                       :phase (:phase next-conn)
-                                      :reason (or (:reason de) (:error de) (:cause de)
-                                                  (when (:kind de) (name (:kind de))))}
+                                      :reason (or (kget de :reason :error :cause) (when (:kind de) (name (:kind de))))}
                                (:ice-state de) (assoc :ice-state (:ice-state de))
                                (:connection-state de) (assoc :connection-state (:connection-state de))
                                (:event-gen de) (assoc :event-gen (:event-gen de))
@@ -1001,7 +1017,7 @@
         sustain-ms (safe-clamped-long (:sustained-open-ms st0) default-redial-sustained-open-ms 1000 max-safe-redial-long)
         dial-to-ms (when (some? (:dial-timeout-ms st0)) (safe-clamped-long (:dial-timeout-ms st0) default-redial-dial-timeout-ms 1000 max-safe-redial-long))
         cur-tgen (safe-clamped-long (:timer-generation st0) 1 1 max-safe-redial-long)
-        bump-rd-diag (fn [s k] (update s :diagnostics #(update (or % {}) k (fnil inc 0))))
+        bump-rd-diag (fn [s k] (update s :diagnostics #(update (or % {}) k inc0)))
         diag-eff (fn [m] (sanitize-redial-diag-map (assoc m :type :diagnose)))
         default-peer (fn [p-id init-status]
                        {:peer-id p-id
@@ -1745,13 +1761,13 @@
   ([reason detail] (record-browser-cache-diagnostic! reason nil detail))
   ([reason state-atom _detail]
    (when (keyword? reason)
-     (swap! *browser-cache-diagnostics* update reason (fnil inc 0))
+     (swap! *browser-cache-diagnostics* update reason inc0)
      (when state-atom
        (swap! state-atom
               (fn [st]
                 (if (contains? st :light-state)
-                  (update-in st [:light-state :diagnostics reason] (fnil inc 0))
-                  (update-in st [:diagnostics reason] (fnil inc 0)))))))))
+                  (update-in st [:light-state :diagnostics reason] inc0)
+                  (update-in st [:diagnostics reason] inc0))))))))
 
 #?(:cljs
    (defn- idb-has-store?
@@ -2183,7 +2199,7 @@
                               :reason "dial-conn-already-closed"}
                         effs (cond-> [diag] stale-close (conj stale-close))]
                     (vreset! effects-box effs)
-                    (update-in st [:light-state :diagnostics :ignored-stale] (fnil inc 0)))
+                    (update-in st [:light-state :diagnostics :ignored-stale] inc0))
 
                   :else
                   (let [[next-conn effs] (transition-conn cur event)
@@ -2240,7 +2256,7 @@
   [node-cfg]
   (let [raw-ip (or (:ip node-cfg) "127.0.0.1")
         conn-ip (if (str/ends-with? (str/lower-case raw-ip) ".local") "127.0.0.1" raw-ip)
-        port (or (:agent-port node-cfg) (:port node-cfg) 9001)
+        port (or (kget node-cfg :agent-port :port) 9001)
         ufrag (or (:ice-ufrag node-cfg) "ufrag")
         pwd (or (:ice-pwd node-cfg) "pwd")
         fp (or (:fingerprint node-cfg) "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00")
@@ -2251,7 +2267,7 @@
                             (fn [idx cand]
                               (let [c-idx (inc idx)
                                     priority (- 2130706431 idx)
-                                    c-host (or (:host cand) (:ip cand) raw-ip)
+                                    c-host (or (kget cand :host :ip) raw-ip)
                                     c-port (or (:port cand) port)]
                                 (str "a=candidate:" c-idx " 1 UDP " priority " " c-host " " c-port " typ host\r\n")))
                             (:candidates node-cfg)))
@@ -2284,7 +2300,7 @@
                     (if (seq filtered) filtered all-cands))
         first-cand (first udp-cands)
         non-local-cand (some (fn [c]
-                               (let [h (or (:host c) (:ip c) "")]
+                               (let [h (or (kget c :host :ip) "")]
                                  (when-not (str/ends-with? (str/lower-case h) ".local")
                                    h)))
                              udp-cands)
@@ -2777,8 +2793,8 @@
         ev-gen (:generation event)]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       [(-> st
-           (update :ignored-stale (fnil inc 0))
-           (update-in [:diagnostics :stale-auto-sync-callback] (fnil inc 0)))
+           (update :ignored-stale inc0)
+           (update-in [:diagnostics :stale-auto-sync-callback] inc0))
        [{:effect :diagnose
          :type :diagnose
          :reason :stale-auto-sync-callback
@@ -2824,7 +2840,7 @@
         :timeout
         [(-> st
              (assoc :auto-sync-in-flight? false :last-error "auto-sync-timeout")
-             (update-in [:diagnostics :auto-sync-timeout] (fnil inc 0)))
+             (update-in [:diagnostics :auto-sync-timeout] inc0))
          [{:effect :diagnose
            :type :diagnose
            :reason :auto-sync-timeout
@@ -2905,7 +2921,7 @@
   "Returns explicit `:crypto-suites` from `opts-map` when non-empty, otherwise
    defaults to `sealed/default-crypto-suites` (hybrid X25519 + ML-KEM-768 preferred)."
   [opts-map]
-  (if-let [suites (or (:crypto-suites opts-map) (:cryptoSuites opts-map))]
+  (if-let [suites (kget opts-map :crypto-suites :cryptoSuites)]
     (if (seq suites) (vec suites) sealed/default-crypto-suites)
     sealed/default-crypto-suites))
 
@@ -2914,15 +2930,8 @@
    for browser bootstrap verification across explicit call `opts`, `node`, `[:light-state]`,
    and `default-authority-pubkey`."
   [node opts default-authority-pubkey]
-  (let [explicit-auths (or (:trusted-authority-pubkeys opts)
-                           (:trustedAuthorityPubkeys opts)
-                           (:trusted-authority-pubkeys node)
-                           (get-in node [:light-state :trusted-authority-pubkeys]))
-        single-auth (or (:authority-pubkey opts)
-                        (:authorityPubkey opts)
-                        (:trusted-directory-pubkey node)
-                        (get-in node [:light-state :trusted-directory-pubkey])
-                        default-authority-pubkey)
+  (let [explicit-auths (or (kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (get-in node [:light-state :trusted-authority-pubkeys]))
+        single-auth (or (kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (get-in node [:light-state :trusted-directory-pubkey]) default-authority-pubkey)
         auth (cond
                (and (coll? explicit-auths) (seq explicit-auths))
                (into #{} (keep (fn [x] (when (string? x) (str/trim x)))) explicit-auths)
@@ -2982,8 +2991,7 @@
                                                              (when (= :open (get-in state [:conn :phase])) 1)
                                                              0))
                                         conn-err (or (get-in state [:conn :last-error]) (:connection-error state))
-                                        relay-active? (boolean (or (:relay-fallback-healthy? state)
-                                                                   (:relay-fallback-active? state)))]
+                                        relay-active? (boolean (kget state :relay-fallback-healthy? :relay-fallback-active?))]
                                     (project-light-state-liveness base-target
                                                                   {:mesh-open-peers open-peers
                                                                    :relay-fallback-active? relay-active?
@@ -3036,13 +3044,10 @@
   ([state local-version remote-version-or-config]
    (let [st (or state {:diagnostics {}})
          remote-ver (if (map? remote-version-or-config)
-                      (or (:version remote-version-or-config)
-                          (:remote-version remote-version-or-config)
-                          (:browser-version remote-version-or-config))
+                      (kget remote-version-or-config :version :remote-version :browser-version)
                       (str remote-version-or-config))
          remote-cid (when (map? remote-version-or-config)
-                      (or (:browser-target-cid remote-version-or-config)
-                          (:target-cid remote-version-or-config)))
+                      (kget remote-version-or-config :browser-target-cid :target-cid))
          local-cid (when (map? st) (:local-bundle-cid st))
          local-tuple (or (parse-semver-tuple (str local-version)) [0 0 0])
          remote-tuple (or (parse-semver-tuple (str remote-ver)) local-tuple)
@@ -3067,7 +3072,7 @@
                            :local-version (str local-version)
                            :remote-version (str remote-ver)}
                     cid-stale? (assoc :local-cid local-cid :remote-cid remote-cid))
-             st' (update-in st [:diagnostics :stale-browser-bundle] (fnil inc 0))]
+             st' (update-in st [:diagnostics :stale-browser-bundle] inc0)]
          {:ok? false
           :fresh? false
           :local-version (str local-version)
@@ -3099,26 +3104,9 @@
           {:mode :invalid :error "missing-x25519-key" :session-id sid}))
 
       (map? offer-or-id)
-      (let [raw-sid (or (:session-id offer-or-id)
-                        (:sessionId offer-or-id)
-                        (:session_id offer-or-id)
-                        (:offer-id offer-or-id)
-                        (:offerId offer-or-id)
-                        (:id offer-or-id)
-                        (get offer-or-id "session_id")
-                        (get offer-or-id "sessionId")
-                        (get offer-or-id "offer_id")
-                        (get offer-or-id "offerId")
-                        (get offer-or-id "id"))
+      (let [raw-sid (kget offer-or-id :session-id :sessionId :session_id :offer-id :offerId :id "session_id" "sessionId" "offer_id" "offerId" "id")
             sid (when (some? raw-sid) (str/trim (str raw-sid)))
-            raw-x (or (:caller-x25519 offer-or-id)
-                      (:callerX25519 offer-or-id)
-                      (:caller-ephemeral-pub offer-or-id)
-                      (:callerEphemeralPub offer-or-id)
-                      (get offer-or-id "caller-x25519")
-                      (get offer-or-id "caller_x25519")
-                      (get offer-or-id "caller-ephemeral-pub")
-                      (get offer-or-id "caller_ephemeral_pub"))
+            raw-x (kget offer-or-id :caller-x25519 :callerX25519 :caller-ephemeral-pub :callerEphemeralPub "caller-x25519" "caller_x25519" "caller-ephemeral-pub" "caller_ephemeral_pub")
             has-x? (non-blank-str? raw-x)]
         (cond
           (and (non-blank-str? sid) (contains? pending sid))
@@ -3158,10 +3146,7 @@
                           0))
          snap-eps (keep (fn [[_ s]]
                           (when (map? s)
-                            (or (:finalized-epoch s)
-                                (:finalized_epoch s)
-                                (get s "finalized-epoch")
-                                (get s "finalized_epoch"))))
+                            (kget s :finalized-epoch :finalized_epoch "finalized-epoch" "finalized_epoch")))
                         (or (:chain-state-snapshots st) {}))
          max-snap-ep (reduce max 0 (map long snap-eps))
          best-ep (max curr-ep acc-ep max-snap-ep)
@@ -3169,7 +3154,7 @@
                              (keep (fn [x]
                                      (when (and (some? x) (not (str/blank? (str x))))
                                        (str/trim (str x)))))
-                             (or (:subscribed-subnets st) (:subnets st) []))
+                             (or (kget st :subscribed-subnets :subnets) []))
          merged-subs (into existing-subs (map str (or default-subnets #{})))]
      (cond-> (assoc st :subscribed-subnets merged-subs)
        (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true)))))
@@ -3229,7 +3214,7 @@
        :reason :webrtc-primary-active
        :next-state (-> st
                        (assoc :last-webrtc-open? true)
-                       (update :paused-ticks (fnil inc 0)))
+                       (update :paused-ticks inc0))
        :diagnose nil}
 
       webrtc-open?
@@ -3381,7 +3366,7 @@
             cause-str (normalize-statusz-cause (:cause diag))
             target (:target-peer-id diag)]
         (-> diags
-            (update reason (fnil inc 0))
+            (update reason inc0)
             (assoc :last_statusz_fallback
                    {:cause cause-str
                     :target_peer_id (when (some? target) (str target))})))
@@ -3499,11 +3484,10 @@
    `:p2p-link-bind`, signaling frames, broadcasts, and `:rpc-res`."
   [env]
   (when (map? env)
-    (let [raw-t (or (:type env) (:bitecho/type env) (get env "type") (get env "event")
-                    (when (= 2 (:v env))
-                      (or (get-in env [:body :msg-type])
-                          (get-in env [:body :payload :event :type])
-                          (get-in env [:event :type]))))
+    (let [raw-t (or (kget env :type :bitecho/type "type" "event") (when (= 2 (:v env))
+                                                                    (or (get-in env [:body :msg-type])
+                                                                        (get-in env [:body :payload :event :type])
+                                                                        (get-in env [:event :type]))))
           norm-k (cond
                    (keyword? raw-t) (keyword (str/lower-case (name raw-t)))
                    (string? raw-t) (let [s (str/trim raw-t)]
@@ -3518,24 +3502,24 @@
    (`chat.js`). Returns `nil` for unrelated events."
   [ev now-ms]
   (when (map? ev)
-    (let [ev-name (or (get ev "event") (:event ev))
-          sid (or (get ev "session_id") (get ev "session-id") (:session_id ev) (:session-id ev))
-          from (or (get ev "from") (:from ev))
-          from-pet (or (get ev "from_petname") (get ev "from-petname") (:from_petname ev) (:from-petname ev))
-          peer (or (get ev "peer") (:peer ev) from)
-          peer-pet (or (get ev "peer_petname") (get ev "peer-petname") (:peer_petname ev) (:peer-petname ev) from-pet)
-          offer-hash (or (get ev "offer_hash") (get ev "offer-hash") (:offer_hash ev) (:offer-hash ev))
-          burn-val (or (get ev "burn") (:burn ev))
-          topic-val (or (get ev "topic") (:topic ev))
-          sub-val (or (get ev "subnet_id") (get ev "subnet-id") (:subnet_id ev) (:subnet-id ev))
-          ts (long (or (get ev "timestamp_ms") (get ev "timestamp-ms") (:timestamp_ms ev) (:timestamp-ms ev) now-ms 0))]
+    (let [ev-name (kget ev "event" :event)
+          sid (kget ev "session_id" "session-id" :session_id :session-id)
+          from (kget ev "from" :from)
+          from-pet (kget ev "from_petname" "from-petname" :from_petname :from-petname)
+          peer (or (kget ev "peer" :peer) from)
+          peer-pet (or (kget ev "peer_petname" "peer-petname" :peer_petname :peer-petname) from-pet)
+          offer-hash (kget ev "offer_hash" "offer-hash" :offer_hash :offer-hash)
+          burn-val (kget ev "burn" :burn)
+          topic-val (kget ev "topic" :topic)
+          sub-val (kget ev "subnet_id" "subnet-id" :subnet_id :subnet-id)
+          ts (long (or (kget ev "timestamp_ms" "timestamp-ms" :timestamp_ms :timestamp-ms) now-ms 0))]
       (case ev-name
         "p2p-offer-received"
         (cond-> {:type "p2p-offer-received"
                  :session-id sid
                  :from from
-                 :transport (or (get ev "transport") (:transport ev) "webrtc")
-                 :candidates (vec (or (get ev "candidates") (:candidates ev) []))
+                 :transport (or (kget ev "transport" :transport) "webrtc")
+                 :candidates (vec (or (kget ev "candidates" :candidates) []))
                  :timestamp-ms ts}
           from-pet (assoc :from-petname from-pet))
 
@@ -3543,8 +3527,8 @@
         (cond-> {:type "p2p-connected"
                  :session-id sid
                  :peer peer
-                 :transport (or (get ev "transport") (:transport ev) "webrtc")
-                 :zero-burn (boolean (or (get ev "zero_burn") (get ev "zero-burn") (:zero_burn ev) (:zero-burn ev)))
+                 :transport (or (kget ev "transport" :transport) "webrtc")
+                 :zero-burn (boolean (kget ev "zero_burn" "zero-burn" :zero_burn :zero-burn))
                  :timestamp-ms ts}
           peer-pet (assoc :peer-petname peer-pet))
 
@@ -3552,7 +3536,7 @@
         (cond-> {:type "p2p-disconnected"
                  :session-id sid
                  :peer peer
-                 :reason (or (get ev "reason") (:reason ev) "disconnected")
+                 :reason (or (kget ev "reason" :reason) "disconnected")
                  :relay-fallback (boolean (if (contains? ev "relay_fallback")
                                             (get ev "relay_fallback")
                                             (get ev :relay-fallback true)))
@@ -3600,7 +3584,7 @@
       :p2p-open
       (let [prev (get-in st0 [:peers pid])]
         (if (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+          [(update-in st0 [:diagnostics :ignored-stale] inc0)
            [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
           (let [next-gen (max (long (or ev-gen 1)) (long (or (:generation prev) 0)))]
             [(assoc-in st0 [:peers pid]
@@ -3621,7 +3605,7 @@
             expects-ack? (not (false? (:expects-ack? event)))]
         (cond
           (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+          [(update-in st0 [:diagnostics :ignored-stale] inc0)
            [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
 
           (not= :open (:phase prev))
@@ -3643,7 +3627,7 @@
       (let [prev (get-in st0 [:peers pid])]
         (cond
           (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+          [(update-in st0 [:diagnostics :ignored-stale] inc0)
            [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
 
           (nil? prev)
@@ -3662,7 +3646,7 @@
             ice-s (str/lower-case (str (or (:state event) "")))]
         (cond
           (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+          [(update-in st0 [:diagnostics :ignored-stale] inc0)
            [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
 
           (nil? prev)
@@ -3674,7 +3658,7 @@
             (let [eff-sid (or sid (:session-id prev))]
               [(-> st0
                    (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
-                   (update-in [:diagnostics :ice-failovers] (fnil inc 0)))
+                   (update-in [:diagnostics :ice-failovers] inc0))
                [{:effect :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
                 {:effect :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
                 {:effect :diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
@@ -3713,7 +3697,7 @@
                  unacked?
                  [(-> acc-st
                       (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
-                      (update-in [:diagnostics :asymmetric-stall-failovers] (fnil inc 0)))
+                      (update-in [:diagnostics :asymmetric-stall-failovers] inc0))
                   (into acc-effs
                         [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
                          {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
@@ -3722,7 +3706,7 @@
                  ice-timed-out?
                  [(-> acc-st
                       (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
-                      (update-in [:diagnostics :ice-failovers] (fnil inc 0)))
+                      (update-in [:diagnostics :ice-failovers] inc0))
                   (into acc-effs
                         [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
                          {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
@@ -3748,7 +3732,7 @@
            (if was-open?
              [(-> acc-st
                   (assoc-in [:peers pk] p')
-                  (update-in [:diagnostics :reconnect-teardowns] (fnil inc 0)))
+                  (update-in [:diagnostics :reconnect-teardowns] inc0))
               (into acc-effs
                     [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
                      {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
@@ -3857,9 +3841,8 @@
    `hub-identity/split-qualified-directory-name`, validates nickname fail-closed, and returns
    ordered trusted candidate URLs."
   [cmd-map node-snap opts]
-  (let [raw-nick (or (get cmd-map "nickname") (:nickname cmd-map)
-                     (get cmd-map "name") (:name cmd-map))
-        raw-domain (or (get cmd-map "domain") (:domain cmd-map))
+  (let [raw-nick (kget cmd-map "nickname" :nickname "name" :name)
+        raw-domain (kget cmd-map "domain" :domain)
         [parsed-dom parsed-nick] (hub-identity/split-qualified-directory-name raw-nick raw-domain)]
     (if (or (nil? raw-nick)
             (str/includes? (str raw-nick) "..")
@@ -3872,10 +3855,7 @@
       (let [norm-nick (hub-identity/normalize-directory-path parsed-nick)
             norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
             path (str "/directory/v1/" norm-dom "/" norm-nick)
-            explicit-base (some-> (or (get cmd-map "base_url") (get cmd-map "baseUrl")
-                                      (:base-url cmd-map)
-                                      (get cmd-map "relay_url") (get cmd-map "relay-url")
-                                      (:relay-url cmd-map))
+            explicit-base (some-> (kget cmd-map "base_url" "baseUrl" :base-url "relay_url" "relay-url" :relay-url)
                                   str str/trim not-empty)
             primary-raw (or explicit-base
                             (:relay-url node-snap))]
@@ -3898,15 +3878,14 @@
    (`verify-directory-descriptor` — never weakens verification). Caches only verified descriptors
    and emits counted diagnostics on verification or HTTP failures (Rule 5)."
   [light-state cmd-map outcome]
-  (let [raw-nick (or (get cmd-map "nickname") (:nickname cmd-map)
-                     (get cmd-map "name") (:name cmd-map))
-        raw-domain (or (get cmd-map "domain") (:domain cmd-map))
+  (let [raw-nick (kget cmd-map "nickname" :nickname "name" :name)
+        raw-domain (kget cmd-map "domain" :domain)
         [parsed-dom parsed-nick] (hub-identity/split-qualified-directory-name raw-nick raw-domain)
         norm-nick (when (hub-identity/valid-directory-path? parsed-nick)
                     (hub-identity/normalize-directory-path parsed-nick))
         norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))]
     (if-not (true? (:ok? outcome))
-      (let [st' (update-in light-state [:diagnostics :directory-lookup-http-failed] (fnil inc 0))
+      (let [st' (update-in light-state [:diagnostics :directory-lookup-http-failed] inc0)
             err (or (:error outcome) "directory-entry-not-found")]
         {:ok? false
          :state st'
@@ -3916,15 +3895,13 @@
          :effects [{:effect :diagnose
                     :reason :directory-lookup-http-failed
                     :status (:status outcome)}]})
-      (let [raw-desc (or (:descriptor outcome)
-                         (get outcome "descriptor")
-                         (when (string? (:body-text outcome))
-                           (let [parsed (hub-identity/parse-directory-descriptor-text (:body-text outcome))]
-                             (if (and (map? parsed) (or (:descriptor parsed) (get parsed "descriptor")))
-                               (or (:descriptor parsed) (get parsed "descriptor"))
-                               parsed))))]
+      (let [raw-desc (or (kget outcome :descriptor "descriptor") (when (string? (:body-text outcome))
+                                                                   (let [parsed (hub-identity/parse-directory-descriptor-text (:body-text outcome))]
+                                                                     (if (and (map? parsed) (kget parsed :descriptor "descriptor"))
+                                                                       (kget parsed :descriptor "descriptor")
+                                                                       parsed))))]
         (if-not (and (map? raw-desc) (seq raw-desc) norm-nick)
-          (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] (fnil inc 0))]
+          (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] inc0)]
             {:ok? false
              :state st'
              :response {"ok" false
@@ -3932,10 +3909,7 @@
                         "failure_type" "protocol-mismatch"}
              :effects [{:effect :diagnose
                         :reason :directory-lookup-verify-failed}]})
-          (let [dir-pk (or (get cmd-map "directory_pubkey")
-                           (get cmd-map "directory-pubkey")
-                           (:directory-pubkey cmd-map)
-                           (:directory_pubkey cmd-map))
+          (let [dir-pk (kget cmd-map "directory_pubkey" "directory-pubkey" :directory-pubkey :directory_pubkey)
                 verify-cmd (cond-> {"cmd" "directory-lookup"
                                     "domain" norm-dom
                                     "nickname" norm-nick
@@ -3951,7 +3925,7 @@
                                         "verified" true)
                            (:url outcome) (assoc "source_url" (:url outcome)))
                :effects []}
-              (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] (fnil inc 0))]
+              (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] inc0)]
                 {:ok? false
                  :state st'
                  :response (assoc (or (:response v-res) {})
@@ -4014,7 +3988,7 @@
                          :guidance "Invalid echp1 principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}
              (let [norm-exp (:principal-id v1-chk)
                    pk (when (map? live-mldsa65)
-                        (or (:mldsa65-pk-hex live-mldsa65) (:public-key live-mldsa65)))
+                        (kget live-mldsa65 :mldsa65-pk-hex :public-key))
                    dsa-res (when (some? pk)
                              (try
                                (principal/derive-principal-id :mldsa65 pk)
@@ -4129,7 +4103,7 @@
          :diagnose (:diagnose chk)
          :node (-> node
                    (dissoc :live-mldsa65)
-                   (update-in [:light-state :diagnostics :live-mldsa65-principal-divergence] (fnil inc 0))
+                   (update-in [:light-state :diagnostics :live-mldsa65-principal-divergence] inc0)
                    (assoc-in [:light-state :last-live-mldsa65-error] (name (:error chk))))}))))
 
 ;; =============================================================================
@@ -4188,9 +4162,7 @@
    `env2-pin-status = \"enforcing\"`) at `t=0` and fails closed to `:v 2`-only on invalid overrides."
   [node]
   (let [light-st (when (map? node) (:light-state node))
-        explicit-keys (set (or (:explicit-env2-keys node)
-                               (:explicit-env2-keys light-st)
-                               (:envelope-v2-explicit-cli-keys light-st)))
+        explicit-keys (set (or (:explicit-env2-keys node) (kget light-st :explicit-env2-keys :envelope-v2-explicit-cli-keys)))
         cli-flags (reduce (fn [m [k _ b?]]
                             (if (contains? light-st k)
                               (assoc m k (if b? (boolean (get light-st k)) (get light-st k)))
@@ -4243,13 +4215,10 @@
                     (when-let [pk (get-in node [:keypair :public-key])]
                       (str/lower-case (basalt/bytes->hex pk))))
           chk (verify-live-mldsa65-principal-binding exp-pid live ed-pk)
-          pk-bytes (or (:mldsa65-pubkey-bytes live)
-                       (:public-key live)
-                       (when-let [hex (:mldsa65-pk-hex live)]
-                         (try (basalt/hex->bytes hex)
-                              (catch #?(:clj Throwable :cljs :default) _ nil))))
-          sk-bytes (or (:mldsa65-privkey-bytes live)
-                       (:private-key live))]
+          pk-bytes (or (kget live :mldsa65-pubkey-bytes :public-key) (when-let [hex (:mldsa65-pk-hex live)]
+                                                                       (try (basalt/hex->bytes hex)
+                                                                            (catch #?(:clj Throwable :cljs :default) _ nil))))
+          sk-bytes (kget live :mldsa65-privkey-bytes :private-key)]
       (when (and (:ok? chk) pk-bytes sk-bytes)
         (cond-> {:signer-alg :mldsa65
                  :signer-pk pk-bytes
@@ -4276,7 +4245,7 @@
 (defn bump-browser-env2-counter
   "Increments a counted Envelope v2 diagnostic counter in `[:light-state :diagnostics]`."
   [node counter-k]
-  (update-in node [:light-state :diagnostics counter-k] (fnil inc 0)))
+  (update-in node [:light-state :diagnostics counter-k] inc0))
 
 (defn- browser-identity-aliases
   [id alias-reg]
@@ -4348,7 +4317,7 @@
   [light-st]
   (let [diag (or (:diagnostics light-st) {})
         lv #(long (or (get %1 %2) 0))
-        explicit (set (or (:envelope-v2-explicit-cli-keys light-st) (:explicit-env2-keys light-st) #{}))
+        explicit (set (or (kget light-st :envelope-v2-explicit-cli-keys :explicit-env2-keys) #{}))
         pol (flags/resolve-effective-envelope-v2-policy
              (select-keys light-st [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
              {:explicit-cli-keys explicit :config-pointer-override (:config-pointer-env2-override light-st)})
@@ -4386,7 +4355,7 @@
    if PQC signer is missing or signing fails (NEVER falls back to `:v 1`)."
   [node env extra-opts wrap-fn]
   (let [wrap-opts (build-browser-env2-opts node extra-opts)
-        env-pk (when (map? env) (or (:agent-pubkey env) (:pubkey env)))
+        env-pk (when (map? env) (kget env :agent-pubkey :pubkey))
         fail (fn [err diag]
                {:ok? false
                 :envelope nil
@@ -4394,7 +4363,7 @@
                 :error (or err :env2-sign-failed)
                 :diagnose (or diag {:effect :diagnose :type :diagnose :reason (or err :env2-sign-failed)})})]
     (cond
-      (and (map? env) (= 2 (or (:v env) (:wire-version env))))
+      (and (map? env) (= 2 (kget env :v :wire-version)))
       {:ok? true :envelope env :counter-k :env2-tx-count}
 
       (and (map? env)
@@ -4404,16 +4373,16 @@
       (let [wrapped (wrap-fn (:event env) env-pk (get-in node [:keypair :private-key]) (:dac env) wrap-opts)]
         (if (and (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
           {:ok? true :envelope (:envelope wrapped) :counter-k :env2-tx-count}
-          (fail (or (:error wrapped) (:reason wrapped)) (:diagnose wrapped))))
+          (fail (kget wrapped :error :reason) (:diagnose wrapped))))
 
       (and (map? env)
-           (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
+           (= :p2p-link-bind (kget env :type :bitecho/type))
            (string? (:sender env))
            (fn? wrap-fn))
       (let [wrapped (wrap-fn env (:sender env) (get-in node [:keypair :private-key]) nil wrap-opts)]
         (if (and (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
           {:ok? true :envelope (:envelope wrapped) :counter-k :env2-tx-count}
-          (fail (or (:error wrapped) (:reason wrapped)) (:diagnose wrapped))))
+          (fail (kget wrapped :error :reason) (:diagnose wrapped))))
 
       :else
       (fail :env2-unsupported-outbound-envelope nil))))
@@ -4422,7 +4391,7 @@
   "Classifies an inbound envelope/result for W5 RX/rejection counting (`:v2`, `:rejected`, or `nil`)."
   [env]
   (when (map? env)
-    (let [v (or (:v env) (:wire-version env) (:envelope-version env))
+    (let [v (kget env :v :wire-version :envelope-version)
           err (:error env)]
       (cond
         (or (true? (:env2-rejected? env))
@@ -4541,10 +4510,7 @@
   "Returns true iff parsed `/statusz` map explicitly advertises `env2_read == true`."
   [statusz]
   (when (map? statusz)
-    (let [sf (or (:security_flags statusz)
-                 (get statusz "security_flags")
-                 (:security-flags statusz)
-                 (get statusz "security-flags"))]
+    (let [sf (kget statusz :security_flags "security_flags" :security-flags "security-flags")]
       (boolean
        (and (map? sf)
             (or (true? (:env2_read sf))
@@ -4566,9 +4532,9 @@
    Storage RPC, preferring the peer derived from `:relay-url` if open, else deterministic
    order `ns1 -> ns2 -> ns3`. Returns `nil` when `:relay-only?` is true or none are open."
   [open-peers opts]
-  (when-not (boolean (or (:relay-only? opts) (:relayOnly opts)))
+  (when-not (boolean (kget opts :relay-only? :relayOnly))
     (let [open-set (set (map #(if (keyword? %) (name %) (str %)) open-peers))
-          pref (when-let [ru (or (:relay-url opts) (:relay_url opts) (:relayUrl opts))]
+          pref (when-let [ru (kget opts :relay-url :relay_url :relayUrl)]
                  (relay-url->peer-id ru))]
       (cond
         (and pref (contains? open-set pref) (some #{pref} storage-rpc-relay-peer-order))
@@ -4589,8 +4555,8 @@
 (defn resolve-backup-endpoint
   "Extracts canonical `{:sub-id :relay-base}` for browser backup put/restore."
   [opts node]
-  {:sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
-   :relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))})
+  {:sub-id (or (kget opts :subnet-id :subnet_id :subnetId) "bitecho.org/infra")
+   :relay-base (browser-artifact-base-url (or (kget opts :relay-url :relay_url :relayUrl) (:relay-url node)))})
 
 (defn format-statusz-node-entry
   "Normalizes a raw CLJ/JS `query-statusz!` response map into a canonical CLI statusz entry."
@@ -4614,23 +4580,23 @@
 (defn backup-list-match->pointer-map
   "Converts a matched `/artifact/v1/list` pointer entry map into canonical `:pointer/*` map."
   [matched sub-id]
-  (let [cid (or (get matched "cid") (:cid matched))]
+  (let [cid (kget matched "cid" :cid)]
     {:cid cid
-     :pointer {:pointer/subnet (or (get matched "subnet") (:subnet matched) sub-id)
-               :pointer/path (or (get matched "path") (:path matched))
-               :pointer/authority (or (get matched "authority") (:authority matched))
-               :pointer/seq (long (or (get matched "seq") (:seq matched) 1))
-               :pointer/leader-term (long (or (get matched "leader_term") (:leader_term matched) 1))
+     :pointer {:pointer/subnet (or (kget matched "subnet" :subnet) sub-id)
+               :pointer/path (kget matched "path" :path)
+               :pointer/authority (kget matched "authority" :authority)
+               :pointer/seq (long (or (kget matched "seq" :seq) 1))
+               :pointer/leader-term (long (or (kget matched "leader_term" :leader_term) 1))
                :pointer/target cid
                :pointer/proof {:proof/type :self}
-               :pointer/sig (or (get matched "sig") (:sig matched))}}))
+               :pointer/sig (kget matched "sig" :sig)}}))
 
 (defn storage-rpc-error->http-status
   "Wave 42 D1a (`Lumen 715 L1`): Canonical fail-closed HTTP status mapper for Storage RPC errors:
    preserves explicit `:status`, defaults `429` for `:rate-limited`, `401` for
    `:storage-rpc-async-sign-failed`, and `402` otherwise."
   [rpc-res]
-  (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))]
+  (let [eff-rpc-err (kget rpc-res :rpc-error :error)]
     (or (:status rpc-res)
         (case eff-rpc-err
           :rate-limited 429
@@ -4640,7 +4606,7 @@
 (defn format-backup-restore-payment-error
   "Builds canonical fail-closed wire payload for a `402`/rate-limit/async-sign-refused backup restore RPC."
   [rpc-res]
-  (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
+  (let [eff-rpc-err (kget rpc-res :rpc-error :error)
         st-code (storage-rpc-error->http-status rpc-res)]
     {:status st-code
      :error-name (when eff-rpc-err (name eff-rpc-err))
@@ -4813,7 +4779,7 @@
          live-pid (when live-ok?
                     (or (when (non-blank-str? (:principal-id chk)) (:principal-id chk))
                         (when (non-blank-str? (:principal-id live)) (:principal-id live))
-                        (when-let [pk (or (:mldsa65-pk-hex live) (:public-key live))]
+                        (when-let [pk (kget live :mldsa65-pk-hex :public-key)]
                           (let [d (try (principal/derive-principal-id :mldsa65 pk)
                                        (catch #?(:clj Throwable :cljs :default) _ nil))]
                             (when (:ok? d) (:principal-id d))))))
@@ -4870,9 +4836,7 @@
                       (map? existing-snap) existing-snap
                       (seq env2-snap) env2-snap
                       :else nil)
-        eff-signer0 (or (:mldsa65-signer base)
-                        (:signer base)
-                        (:mldsa65-signer env2-opts))
+        eff-signer0 (or (kget base :mldsa65-signer :signer) (:mldsa65-signer env2-opts))
         eff-pk-sig (or (:mldsa65-pk-sig base)
                        (when (map? eff-signer0) (:mldsa65-pk-sig eff-signer0))
                        (when (map? node) (get-in node [:live-mldsa65 :mldsa65-pk-sig])))
@@ -5037,3 +5001,542 @@
     (if err-tok
       (str base ":" err-tok)
       base)))
+
+;; =============================================================================
+;; G-D2: Pure Inbound Wire Projection, Keybox Planning, Chain-State/Statusz,
+;;       Chunked Artifact v1.1 & Backup Validation Helpers
+;; =============================================================================
+
+(defn resolve-petname-for-pubkey
+  "CLJS-safe (`sorted-map`-safe) reverse petname lookup matching `sender-hex`."
+  [petnames sender-hex]
+  (when (and (map? petnames) (some? sender-hex))
+    (some (fn [[k v]]
+            (when (= v sender-hex)
+              (if (keyword? k) (name k) (str k))))
+          petnames)))
+
+(defn resolve-keybox-artifact-base-url
+  "Pure resolver for the artifact base URL used by browser `:http/fetch-keybox-bundle` effects."
+  [snap loc-origin artifact-base-fn]
+  (let [raw-rurl (some #(when (and (some? %) (not (str/blank? (str %)))) %)
+                       [(:relay-url snap)
+                        (get-in snap [:light-state :relay-url])
+                        (first (:relay-urls snap))
+                        (first (get-in snap [:light-state :relay-urls]))
+                        loc-origin])]
+    (artifact-base-fn raw-rurl)))
+
+(defn verify-keybox-pointer-payload
+  "Pure verifier for decoded keybox pointer response map."
+  [parsed sub path]
+  (let [raw-ptr (when (map? parsed) (or (:pointer parsed) parsed))
+        v (when raw-ptr (core-infra/verify-fetched-artifact-pointer raw-ptr sub path))]
+    (if (:ok? v)
+      (let [cid (:pointer/target (:pointer v))]
+        {:ok? true
+         :cid cid
+         :blob-path (str "/artifact/v1/blob/" cid)})
+      {:ok? false :error :keybox-bundle-pointer-failed})))
+
+(defn build-broadcast-received-event
+  "Unified pure builder for `broadcast-received` browser events across keybox replay and live wire."
+  [m fallback-sub now-ms]
+  (let [fp (kget m "from_petname" "from-petname" :from-petname :from_petname)
+        mid (kget m "msg_id" "msg-id" :msg-id :msg_id)
+        bseq (kget m "broadcast_seq" "broadcast-seq")
+        ep (kget m "epoch" :epoch)
+        kep (kget m "key_epoch" "key-epoch" :key-epoch :key_epoch)
+        sid (kget m "suite_id" "suite-id" :suite-id :suite_id)
+        sess-id (kget m :session-id :session_id)]
+    (cond-> {:type "broadcast-received"
+             :from (kget m "from" :sender :from :peer-id)
+             :seq (kget m "seq" "broadcast_seq" :seq)
+             :text (kget m "text" :text :message)
+             :subnet-id (or (kget m "subnet_id" "subnet-id" :subnet-id :subnet_id :subnet) fallback-sub)
+             :encrypted (true? (kget m "encrypted" "encrypted?" :encrypted :encrypted?))
+             :timestamp-ms (or (kget m "timestamp_ms" :timestamp-ms :timestamp_ms) now-ms)}
+      sess-id (assoc :session-id sess-id)
+      fp (assoc :from-petname fp)
+      mid (assoc :msg-id mid)
+      bseq (assoc :broadcast-seq bseq)
+      (some? ep) (assoc :epoch ep)
+      kep (assoc :key-epoch kep)
+      sid (assoc :suite-id sid))))
+
+(defn project-keybox-commit-outcome
+  "Pure projection of `hub-dispatch/commit-keybox-bundle-fetch-outcome` onto a browser node map,
+   returning `{:node next-node :commit-result c :browser-events [...] :diagnose-event diag-or-nil}`."
+  [curr eff outcome sub iso-ts now-ms default-petnames]
+  (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)
+        replayed-bcasts (filterv #(= "broadcast-received" (get % "event")) (:stdout-events c))
+        pnames (or (:petnames curr) (get-in curr [:light-state :petnames]) default-petnames)
+        base-hist (vec (or (:chat-history curr) []))
+        next-hist (if (seq replayed-bcasts)
+                    (let [seen-msg-ids (into #{} (keep :msgId base-hist))]
+                      (reduce
+                       (fn [acc ev]
+                         (let [sender-hex (get ev "from")
+                               m-seq (kget ev "seq" "broadcast_seq")
+                               msg-id (kget ev "msg_id" "msg-id")
+                               ev-sub (or (kget ev "subnet_id" "subnet-id") sub)
+                               pname (resolve-petname-for-pubkey pnames sender-hex)
+                               entry (cond-> {:timestamp iso-ts :direction :incoming
+                                              :peer (or (kget ev "from_petname" "from-petname") pname sender-hex "peer")
+                                              :text (or (get ev "text") "") :status :received
+                                              :encrypted (true? (get ev "encrypted"))}
+                                       ev-sub (assoc :subnetId ev-sub)
+                                       msg-id (assoc :msgId msg-id)
+                                       (some? m-seq) (assoc :seq m-seq))]
+                           (if (and msg-id (contains? seen-msg-ids msg-id)) acc (conj acc entry))))
+                       base-hist replayed-bcasts))
+                    base-hist)
+        diag-event (when (or (false? (:ok? c)) (:error c) (false? (:ok? outcome)))
+                     (let [err-k (or (:error c) (:error outcome) :keybox-bundle-fetch-failed)]
+                       {:kind (if (keyword? err-k) err-k :keybox-bundle-fetch-failed)
+                        :reason (if (keyword? err-k) (name err-k) (str err-k))
+                        :subnet-id sub}))]
+    {:node (-> curr (assoc :light-state (:state c) :chat-history next-hist))
+     :commit-result c
+     :browser-events (mapv #(build-broadcast-received-event % sub now-ms) replayed-bcasts)
+     :diagnose-event diag-event}))
+
+(defn record-inbound-wire-decode-failure
+  "Pure reducer updating browser node env2 rejection counters after a bounded wire decode failure."
+  [node decode-res]
+  (let [n1 (bump-browser-env2-counter node :env2-rejected-count)
+        detail-k (env2-rejection-detail-counter (:error decode-res))]
+    (if detail-k
+      (bump-browser-env2-counter n1 detail-k)
+      n1)))
+
+(defn project-inbound-wire-chat-history
+  "Pure chat-history projection appending newly received direct and broadcast messages
+   with `[sessionId seq]` deduplication and petname resolution."
+  [hist new-msgs petnames iso-ts]
+  (let [base-hist (vec (or hist []))
+        seen-keys (into #{}
+                        (keep #(when (and (= (:direction %) :incoming) (:sessionId %) (:seq %))
+                                 [(:sessionId %) (:seq %)]))
+                        base-hist)]
+    (reduce
+     (fn [acc m]
+       (let [sid (kget m :session-id :session_id)
+             m-seq (:seq m)
+             sender-hex (kget m :sender :from :peer-id)
+             pname (resolve-petname-for-pubkey petnames sender-hex)
+             m-encrypted? (true? (kget m :encrypted :encrypted? "encrypted" "encrypted?"))
+             m-key-epoch (kget m :key-epoch :key_epoch "key_epoch" "key-epoch")
+             m-suite-id (kget m :suite-id :suite_id "suite_id" "suite-id")
+             entry (cond-> {:timestamp iso-ts :direction :incoming
+                            :peer (or (kget m :from_petname :from-petname) pname sender-hex "peer")
+                            :text (or (kget m :text :message) (str m)) :status :received}
+                     sid (assoc :sessionId sid)
+                     (some? m-seq) (assoc :seq m-seq)
+                     m-encrypted? (assoc :encrypted true)
+                     (some? m-key-epoch) (assoc :keyEpoch m-key-epoch)
+                     m-suite-id (assoc :suiteId m-suite-id))]
+         (if (and sid (some? m-seq) (contains? seen-keys [sid m-seq])) acc (conj acc entry))))
+     base-hist new-msgs)))
+
+(defn project-inbound-wire-events
+  "Pure projector computing all browser UI/event-stream notifications, newly arrived
+   pending offers, and inbound `sci-eval` peer-RPC requests from an inbound wire step."
+  [{:keys [prev-st new-st stdout-events now-ms]}]
+  (let [prev-offers (or (:pending-offers prev-st) {})
+        curr-offers (or (:pending-offers new-st) {})
+        prev-sessions (or (:sessions prev-st) {})
+        curr-sessions (or (:sessions new-st) {})
+        prev-inbox (vec (get-in prev-st [:inbox] []))
+        curr-inbox (vec (get-in new-st [:inbox] []))
+        prev-bcasts (vec (get-in prev-st [:broadcast-inbox] []))
+        curr-bcasts (vec (get-in new-st [:broadcast-inbox] []))
+        new-direct-msgs (subvec curr-inbox (min (count prev-inbox) (count curr-inbox)))
+        new-bcast-msgs (subvec curr-bcasts (min (count prev-bcasts) (count curr-bcasts)))
+        new-offers (vec (for [[sid offer] curr-offers :when (not (contains? prev-offers sid))] [sid offer]))
+        offer-events (mapv (fn [[sid offer]]
+                             {:type "offer-received" :session-id sid :from (:caller offer)
+                              :price (or (:price offer) 10) :burn (or (:burn offer) 100)
+                              :epoch (or (:epoch offer) 0) :timestamp-ms now-ms})
+                           new-offers)
+        session-events (vec (for [[sid sess] curr-sessions
+                                  :when (not= (:state (get prev-sessions sid)) (:state sess))]
+                              {:type "session-updated" :session-id sid :from (:peer sess)
+                               :phase (:state sess) :text (str "session-" (or (:state sess) "updated"))
+                               :timestamp-ms now-ms}))
+        direct-events (mapv (fn [m]
+                              {:type "message-received"
+                               :session-id (kget m :session-id :session_id)
+                               :subnet-id (kget m :subnet-id :subnet_id)
+                               :from (kget m :sender :from :peer-id)
+                               :from-petname (kget m :from-petname :from_petname)
+                               :seq (:seq m)
+                               :text (kget m :text :message)
+                               :timestamp-ms (or (kget m :timestamp-ms :timestamp_ms) now-ms)})
+                            new-direct-msgs)
+        bcast-events (mapv #(build-broadcast-received-event % nil now-ms) new-bcast-msgs)
+        stdout-ui-events (vec (keep #(normalize-wire-stdout-browser-event % now-ms) stdout-events))
+        sci-eval-reqs (filterv #(and (= "peer-rpc-exec-request" (get % "event"))
+                                     (= "sci-eval" (get % "op")))
+                               stdout-events)]
+    {:new-msgs (into new-direct-msgs new-bcast-msgs)
+     :new-offers new-offers
+     :pre-routing-events (into offer-events session-events)
+     :post-routing-events (-> [] (into direct-events) (into bcast-events) (into stdout-ui-events))
+     :sci-eval-requests sci-eval-reqs}))
+
+(defn verify-and-apply-chain-state-response
+  "Pure 2f+1 chain-state quorum verifier and light-state applier for `fetch-relay-chain-state!`."
+  [{:keys [node pk nonce resp transport-kw default-bootstrap opts-map]}]
+  (let [raw-snaps (or (:snapshots resp) [])
+        signed-snaps (filterv #(or (:signature %) (:sig %)) raw-snaps)]
+    (if (and (map? node) (seq signed-snaps))
+      (let [light-st0 (or (:light-state node) {})
+            bootstrap (or (:bootstrap light-st0) default-bootstrap)
+            snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (:finalized_epoch %) 0)) signed-snaps))
+            light-st (assoc light-st0 :bootstrap bootstrap)
+            trusted (hub-sync/trusted-validators-for-epoch light-st snap-ep)
+            verify-opts {:expected-pubkey pk
+                         :expected-nonce nonce
+                         :trusted-validators trusted
+                         :min-network-generation (:network-generation light-st)
+                         :min-finalized-epoch (long (or (:min-finalized-epoch opts-map) 0))}
+            q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
+        (if (:ok? q-res)
+          (let [snap (:snapshot q-res)
+                fin-ep (long (or (:finalized-epoch snap) 0))
+                next-st (-> (hub-sync/apply-verified-chain-state-snapshot light-st0 snap)
+                            (assoc :epoch fin-ep :epoch-initialized? true))]
+            {:updated? true
+             :light-state next-st
+             :result (assoc resp :ok true :transport transport-kw :quorum-verified true :quorum-result q-res)})
+          {:updated? false
+           :result {:ok false :transport transport-kw :error (:error q-res)}}))
+      {:updated? false
+       :result (if (seq signed-snaps)
+                 (assoc resp :transport transport-kw)
+                 (if (map? node)
+                   {:ok false :transport transport-kw :error "no-verified-relay-snapshots"}
+                   (assoc resp :transport transport-kw)))})))
+
+(defn resolve-statusz-base-url
+  "Pure resolver mapping a relay URL or peer ID to its canonical HTTPS `/statusz` base URL."
+  [relay-url-or-peer target-peer]
+  (cond
+    (and (string? relay-url-or-peer) (str/starts-with? relay-url-or-peer "http"))
+    (relay/normalize-relay-base-url relay-url-or-peer)
+
+    (some? target-peer)
+    (str "https://" target-peer ".bitecho.org")
+
+    :else "https://ns1.bitecho.org"))
+
+(defn parse-chunked-artifact-opts
+  "Pure parser & validator for `get-chunked-artifact-v11` manifest CID and options."
+  [manifest-cid opts-clj default-mirrors]
+  (let [raw-cid (str/lower-case (str/trim (str (or manifest-cid ""))))
+        mirrors (vec (or (kget opts-clj :relay-urls "relayUrls" "relay_urls" :mirrors "mirrors" :base-urls "baseUrls") default-mirrors))
+        concurrency (long (or (kget opts-clj :concurrency "concurrency") chunk-const/default-fetch-concurrency))
+        max-bytes (kget opts-clj :max-bytes "maxBytes")
+        pre-manifest (kget opts-clj :manifest "manifest")
+        envelope (kget opts-clj :envelope "envelope")]
+    {:raw-cid raw-cid
+     :valid-cid? (boolean (re-matches #"^[0-9a-f]{64}$" raw-cid))
+     :mirrors mirrors
+     :concurrency concurrency
+     :max-bytes max-bytes
+     :pre-manifest pre-manifest
+     :envelope envelope}))
+
+(defn validate-chunked-artifact-manifest
+  "Pure validation & fetch-state initializer for `get-chunked-artifact-v11`:
+   validates manifest schema/caps, CID equality, optional detached owner envelope,
+   and initializes the `chunk-fetch` state machine."
+  [{:keys [raw-cid manifest max-bytes envelope-clj mirrors concurrency has-fetch?]}]
+  (let [val-res (chunk-const/validate-manifest manifest (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))
+        env-res (when (and (:ok? val-res) (some? envelope-clj))
+                  (chunk-const/verify-detached-owner-envelope (:manifest val-res) envelope-clj))]
+    (cond
+      (not (:ok? val-res))
+      {:ok? false :error (name (:error val-res)) :diagnostics (vec (:effects val-res))}
+
+      (not= raw-cid (:manifest-cid val-res))
+      {:ok? false
+       :error "manifest-cid-mismatch"
+       :extra {"actualCid" (:manifest-cid val-res)}
+       :diagnostics [{:kind :manifest-cid-mismatch :expected raw-cid :actual (:manifest-cid val-res)}]}
+
+      (and (some? env-res) (not (:ok? env-res)))
+      {:ok? false :error (name (:error env-res)) :diagnostics (vec (:effects env-res))}
+
+      (not has-fetch?)
+      {:ok? false :error "fetch-unavailable" :diagnostics []}
+
+      :else
+      (let [init-res (chunk-fetch/init-fetch-state {:manifest (:manifest val-res)
+                                                    :mirrors mirrors
+                                                    :concurrency concurrency
+                                                    :max-bytes max-bytes})]
+        (if-not (:ok? init-res)
+          {:ok? false :error (name (:error init-res)) :diagnostics []}
+          {:ok? true :init-res init-res :diagnostics []})))))
+
+(defn format-chunked-artifact-emit-result
+  "Pure formatter mapping `:chunked-artifact-complete` or `:chunked-artifact-failed`
+   effects into their canonical browser result map."
+  [eff st pool assembled-bytes]
+  (case (:event eff)
+    :chunked-artifact-complete
+    {"ok" true
+     "manifestCid" (:manifest-cid st)
+     "totalSha256" (:total-sha256 st)
+     "totalBytes" (:total-bytes st)
+     "bytes" assembled-bytes
+     "diagnostics" (:diagnostics st)
+     "relayPoolDiagnostics" (:diagnostics pool)}
+
+    :chunked-artifact-failed
+    {"ok" false
+     "error" (name (or (:reason eff) :chunked-artifact-failed))
+     "manifestCid" (:manifest-cid st)
+     "diagnostics" (:diagnostics st)
+     "relayPoolDiagnostics" (:diagnostics pool)}
+
+    nil))
+
+(defn validate-backup-blob-sig
+  "Pure validator for legacy browser backup blob-auth signature outcomes."
+  [blob-sig]
+  (if (or (nil? blob-sig)
+          (and (map? blob-sig) (false? (:ok? blob-sig)))
+          (not (fressian/bytes? blob-sig)))
+    (let [err-kw (or (when (and (map? blob-sig) (keyword? (:error blob-sig))) (:error blob-sig))
+                     :storage-publish-failed)]
+      {:ok? false :error-kw err-kw})
+    {:ok? true :sig blob-sig}))
+
+(defn build-backup-blob-upload-headers
+  "Pure builder for signed legacy backup `POST /artifact/v1/blob` HTTP headers."
+  [blob own-pk blob-ep blob-ts blob-sig]
+  (let [auth-hdrs (if blob-ep
+                    (core-infra/format-http-blob-auth-v2-headers own-pk blob-ep blob-sig)
+                    (core-infra/format-http-blob-auth-headers own-pk blob-ts blob-sig))]
+    (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
+            "X-Bitecho-Blob-Cid" (:blob/cid blob)}
+           auth-hdrs)))
+
+(defn format-backup-put-payment-error
+  "Pure formatter for fail-closed browser backup PUT Storage-RPC payment/enforce errors."
+  [rpc-res status]
+  (let [stage (or (:stage rpc-res) :storage-rpc)
+        eff-rpc-err (kget rpc-res :rpc-error :error)
+        err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
+    {:diag-detail {:stage stage :status status :error (when eff-rpc-err (name eff-rpc-err))}
+     :wire (cond-> (errors/canonical-error->wire err)
+             eff-rpc-err (assoc "rpc_error" (name eff-rpc-err)))}))
+
+(defn plan-backup-restore-request
+  "Pure planner for `browser-backup-restore-v1` deciding between `:inline`,
+   `:hardware-unlock-required`, and `:remote` restore flows."
+  [node opts own-pk]
+  (let [blob (:blob opts)
+        ptr (:pointer opts)]
+    (cond
+      (and (map? blob) (map? ptr))
+      {:mode :inline :blob blob :pointer ptr}
+
+      (str/blank? (str own-pk))
+      {:mode :hardware-unlock-required
+       :wire (errors/canonical-error->wire (errors/canonical-error :hardware-unlock-required {:stage "backup-restore"}))}
+
+      :else
+      (let [slot (or (:slot opts) backup/default-backup-slot)
+            path (backup/backup-pointer-path own-pk slot)
+            {:keys [sub-id relay-base]} (resolve-backup-endpoint opts node)]
+        {:mode :remote
+         :slot slot
+         :path path
+         :sub-id sub-id
+         :relay-base relay-base}))))
+
+(def trusted-artifact-origins
+  "Canonical trusted Bitecho artifact origins permitted for browser remote read-through."
+  #{"https://bitecho.org"
+    "https://ns1.bitecho.org"
+    "https://ns2.bitecho.org"
+    "https://ns3.bitecho.org"})
+
+(defn resolve-artifact-rpc-context
+  "Pure resolver extracting Storage-RPC credentials, base URL, and preference flag for raw blob fetches."
+  [node-snap opts-clj plan]
+  (let [urls (:urls plan)
+        expected-cid (:cid plan)
+        id-map (or (kget opts-clj :storage-rpc-identity) (:identity node-snap))
+        rpc-pk (or (kget id-map :pubkey-hex :pubkey) (get-in node-snap [:light-state :pubkey]) (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
+                                                                                                 (try (fressian/bytes->hex pub-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))
+        rpc-sk (or (:privkey-bytes id-map) (get-in node-snap [:keypair :private-key]))
+        rpc-base (or (kget opts-clj :relay-url "relayUrl" :base-url "baseUrl")
+                     (:relay-url node-snap)
+                     (when-let [u (first urls)]
+                       (second (re-matches #"^(https?://[^/]+).*$" (str u)))))
+        safe-false? (fn [k] (false? (try (when (map? opts-clj) (get opts-clj k))
+                                         (catch #?(:clj ClassCastException :cljs :default) _ nil))))]
+    {:rpc-pk rpc-pk
+     :rpc-sk rpc-sk
+     :rpc-base rpc-base
+     :prefer-rpc? (boolean (and (not (safe-false? :prefer-storage-rpc?))
+                                (not (safe-false? "preferStorageRpc"))
+                                (non-blank-str? expected-cid)
+                                (non-blank-str? rpc-pk)
+                                (some? rpc-sk)
+                                (non-blank-str? rpc-base)))}))
+
+(defn plan-remote-artifact-fallback
+  "Pure planner for browser `fetch-remote-artifact-fallback!`: validates explicit base URL,
+   resolves candidate origins, and classifies `:conflict`, `:untrusted-base`, `:by-cid`,
+   `:by-pointer`, or `:noop`."
+  [node-snap cmd-map self-origin]
+  (let [cid (some-> (kget cmd-map "cid" :cid) str str/trim not-empty)
+        raw-path (some-> (kget cmd-map "path" :path) str str/trim not-empty)
+        clean-path (when raw-path (str/replace raw-path #"^/+" ""))
+        sub (str (or (kget cmd-map "subnet_id" "subnet-id" :subnet-id)
+                     (get-in node-snap [:light-state :subnet-id])
+                     "bitecho.org/dev"))
+        explicit-base (some-> (kget cmd-map "base_url" "baseUrl") str str/trim not-empty)
+        raw-base (or explicit-base (kget cmd-map "relay_url") (:relay-url node-snap))
+        primary-base (when (and raw-base (not (str/blank? (str raw-base))))
+                       (-> (str raw-base) (str/replace #"/relay/v1/?$" "") (str/replace #"/+$" "")))
+        origin-ok? #(mcp-bridge/allowed-artifact-base-url? % {:self-origin self-origin :allowed-origins trusted-artifact-origins})
+        bases (vec (distinct (remove nil? [(when (and primary-base (origin-ok? primary-base)) primary-base)
+                                           self-origin
+                                           "https://bitecho.org" "https://ns1.bitecho.org"
+                                           "https://ns2.bitecho.org" "https://ns3.bitecho.org"])))]
+    (cond
+      (and cid clean-path)
+      {:action :conflict
+       :response {"ok" false "error" "conflicting-artifact-targets" "subnet_id" sub
+                  "path" clean-path "cid" (str/lower-case cid)
+                  "hint" "Pass either --cid <cid> or --path <path>, not both."}}
+
+      (and explicit-base (not (origin-ok? primary-base)))
+      {:action :untrusted-base}
+
+      (and cid (re-matches #"^[0-9a-fA-F]{64}$" cid))
+      {:action :by-cid :cid (str/lower-case cid) :sub sub :clean-path clean-path :base (first bases)}
+
+      (and clean-path (not (str/includes? clean-path "..")))
+      {:action :by-pointer :sub sub :clean-path clean-path :bases bases}
+
+      :else {:action :noop})))
+
+(defn format-remote-artifact-fallback-response
+  "Pure formatter for verified remote artifact fallback responses (derives `signature_verified`
+   strictly from `data/verify-pointer`)."
+  [{:keys [target-cid resolved-sub resolved-path ptr-meta blen txt b64 raw-ct
+           res-cid chunked? manifest-cid total-sha256 transport]}]
+  (let [mt (hub-storage/infer-artifact-media-type resolved-path raw-ct)
+        sig-verified? (boolean (and (map? ptr-meta) (true? (:ok? (data/verify-pointer ptr-meta)))))
+        eff-cid (str/lower-case (str (or res-cid target-cid "")))]
+    {:sig-verified? sig-verified?
+     :eff-cid eff-cid
+     :response (cond-> {"ok" true "cid" (or res-cid target-cid) "subnet_id" resolved-sub
+                        "bytes_length" blen "media_type" mt
+                        "signature_verified" sig-verified? "remote" true}
+                 resolved-path (assoc "path" resolved-path)
+                 (some? txt) (assoc "text" txt)
+                 (some? b64) (assoc "bytes_base64" b64)
+                 (:pointer/authority ptr-meta) (assoc "authority" (:pointer/authority ptr-meta))
+                 (some? (:pointer/seq ptr-meta)) (assoc "seq" (:pointer/seq ptr-meta))
+                 (true? chunked?) (assoc "chunked" true)
+                 (some? manifest-cid) (assoc "manifest_cid" manifest-cid)
+                 (some? total-sha256) (assoc "total_sha256" total-sha256)
+                 (some? transport) (assoc "transport" transport))}))
+
+(defn classify-directory-post-response
+  "Pure classifier for `POST /directory/v1/...` HTTP outcomes (`:commit` vs `:retry`)."
+  [status body-text parsed]
+  (cond
+    (and status (<= 200 status 299))
+    {:action :commit
+     :outcome {:ok? true :status status
+               :descriptor (when (map? parsed)
+                             (or (kget parsed "descriptor" :descriptor)
+                                 (when (kget parsed "directory_signature" "directory-signature") parsed)))}}
+
+    (and status (<= 400 status 499) (not (contains? #{408 429} status)))
+    {:action :commit
+     :outcome {:ok? false :status status
+               :error (or (kget parsed "error") "directory-register-failed")
+               :body body-text}}
+
+    :else
+    {:action :retry
+     :outcome {:ok? false :status status
+               :error (or (kget parsed "error") "directory-register-failed")
+               :body body-text}}))
+
+(defn plan-hardware-faucet-claim
+  "Pure planner for browser `claim-hardware-key-faucet!`."
+  [opts-map light-state anchor-pubkey default-petnames]
+  (let [local-pk (or (:pubkey light-state) anchor-pubkey)
+        raw-claimant (or (kget opts-map :claimant-pubkey :claimantPubkey :claimant_pubkey :pubkey) local-pk)
+        claimant-pk (when (non-blank-str? raw-claimant)
+                      (let [trimmed (str/trim raw-claimant)
+                            low (str/lower-case trimmed)]
+                        (or (kget (:petnames light-state) trimmed)
+                            (kget default-petnames low)
+                            low)))
+        cred-seed (or (kget opts-map :credential-id-hash :credentialIdHash :credential_id_hash)
+                      (when local-pk
+                        (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str "webauthn-yubikey-" local-pk))))))
+        net-uri (or (kget opts-map :network-uri :networkUri) (:network-uri light-state) "devnet.bitecho.org")
+        raw-base (or (kget opts-map :faucet-url :faucetUrl :relay-url :relayUrl) "")
+        base-url (if (str/blank? (str raw-base)) "" (str/replace (str/trim (str raw-base)) #"/+$" ""))]
+    (if (or (str/blank? (str claimant-pk)) (str/blank? (str cred-seed)))
+      {:ok? false :error "missing-claimant-or-credential"}
+      {:ok? true :local-pk local-pk :claimant-pk claimant-pk
+       :cred-seed cred-seed :net-uri net-uri :base-url base-url})))
+
+(defn parse-tracker-live-fold-query
+  "Pure query parser & length cap checker for browser `tracker-live-fold`."
+  [cmd-map read-edn-fn]
+  (let [raw-q (kget cmd-map "query" :query)]
+    (cond
+      (vector? raw-q) (if (> (count (pr-str raw-q)) tracker-dashboard/max-tracker-query-chars) :invalid-query raw-q)
+      (and (string? raw-q) (> (count raw-q) tracker-dashboard/max-tracker-query-chars)) :invalid-query
+      (non-blank-str? raw-q) (try (read-edn-fn raw-q) (catch #?(:clj Exception :cljs :default) _ :invalid-query))
+      :else nil)))
+
+(defn format-tracker-live-fold-response
+  "Pure fold + freshness response formatter for browser `tracker-live-fold`."
+  [entries {:keys [now-ms prev-seqs parsed-q]}]
+  (let [required-actors (set (keep (fn [[actor-str _]]
+                                     (let [kw (keyword actor-str)]
+                                       (when-not (tracker/optional-actor-tolerated? kw now-ms (some? (get prev-seqs kw)))
+                                         kw)))
+                                   tracker/canonical-actor-paths))
+        fold-res (tracker-dashboard/live-fold-pinned-actor-logs
+                  entries (cond-> {:now-ms now-ms :prev-seqs prev-seqs} (some? parsed-q) (assoc :query parsed-q)))
+        af (:actor-freshness fold-res)
+        next-seqs (tracker-dashboard/advance-actor-high-water-seqs prev-seqs af)
+        verified-cnt (count (filter :verified? (vals af)))
+        verified-req (count (filter (fn [[a f]] (and (contains? required-actors a) (:verified? f))) af))
+        freshness-out (into {}
+                            (map (fn [[a f]]
+                                   [(name a)
+                                    (cond-> {"seq" (:seq f) "cid" (:cid f)
+                                             "verified" (boolean (:verified? f)) "event_count" (:event-count f)}
+                                      (:optional? f) (assoc "optional" true)
+                                      (:missing? f) (assoc "missing" true)
+                                      (:error f) (assoc "error" (name (:error f))))]))
+                            af)]
+    {:next-seqs next-seqs
+     :changed? (not= next-seqs prev-seqs)
+     :response (cond-> {"ok" (boolean (:ok? fold-res))
+                        "partial" (< verified-req (count required-actors))
+                        "verified_actors" verified-cnt
+                        "actor_freshness" freshness-out
+                        "diagnostics_count" (count (:diagnostics fold-res))}
+                 (:snapshot fold-res) (assoc "text" (pr-str (:snapshot fold-res)))
+                 (:query-rows fold-res) (assoc "query_rows" (:query-rows fold-res))
+                 (:error fold-res) (assoc "error" (name (:error fold-res))))}))

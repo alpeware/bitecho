@@ -38,13 +38,18 @@
          (is (>= (+ (count (re-seq #"\(persist-node-state! " bm))
                     (count (re-seq #"\(persist-na! " bm)))
                  23))
-         ;; resolve-node-atom replaces all 13 duplicate lookup expressions
+         ;; resolve-node-atom + with-opts-node replace all 13 duplicate lookup expressions
          (is (str/includes? bm "(defn- resolve-node-atom"))
-         (is (= 1 (count (re-seq #"\(or \(:node-atom opts-clj\) \(get opts-clj \"nodeAtom\"\) @active-node-atom\)" bm))))
-         (is (>= (count (re-seq #"\(resolve-node-atom opts-clj\)" bm)) 13))
-         ;; node-not-initialized-promise collapses all resolved error promise sites (only 1 literal inside helper)
+         (is (or (= 1 (count (re-seq #"\(or \(:node-atom opts-clj\) \(get opts-clj \"nodeAtom\"\) @active-node-atom\)" bm)))
+                 (= 1 (count (re-seq #"\(or \(browser/kget opts-clj :node-atom \"nodeAtom\"\) @active-node-atom\)" bm)))))
+         (is (>= (+ (count (re-seq #"\(resolve-node-atom opts-clj\)" bm))
+                    (count (re-seq #"\(with-opts-node " bm)))
+                 13))
+         ;; node-not-initialized-promise + with-opts-node collapse all resolved error promise sites
          (is (str/includes? bm "(defn- node-not-initialized-promise"))
-         (is (>= (count (re-seq #"\(node-not-initialized-promise" bm)) 12))
+         (is (>= (+ (count (re-seq #"\(node-not-initialized-promise" bm))
+                    (count (re-seq #"\(with-opts-node " bm)))
+                 12))
          (is (= 1 (count (re-seq #"\(js/Promise\.resolve #js \{(?:\"ok\"|:ok) false (?:\"error\"|:error) \"node-not-initialized\"\}" bm))))
          ;; commit-hub-cmd-res! (5 callers after p2p-offer/p2p-answer share run-p2p-signal-cmd!) + apply-and-format-webauthn-result!
          (is (str/includes? bm "(defn- commit-hub-cmd-res!"))

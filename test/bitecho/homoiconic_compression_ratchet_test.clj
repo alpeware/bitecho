@@ -32,14 +32,14 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Gate G-A (Wave 49b) monotonic structural compression ratchets (hard-deletion of residual
-   `:v 1` agent wrap/decode/prescan & shadow-pin disk scaffolding, unconditional `:v 2` at `t=0`,
-   S-GC-1 economy + browser Storage-RPC `:v 2` cutover, zero new `src/` atoms).
+  "Gate G-D2 monotonic structural compression ratchets (browser_main.cljs &
+   shell/light_node_shared.cljc collapse below 15,000 s-exprs each; pure domain
+   clusters consolidated into existing .cljc namespaces; zero new namespaces or src/ atoms).
    Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9658.0
-   :min-cljc-share 0.7700
-   :max-ns-sexprs 16488
+   :max-sexprs-per-cap 9645.0
+   :min-cljc-share 0.7750
+   :max-ns-sexprs 15700
    :min-live-capabilities 35})
 
 (def ^:private parse-opts
