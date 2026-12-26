@@ -11,13 +11,16 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.circles.vault :as vault]
+            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.state-machine :as sm]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -134,10 +137,58 @@
      :notarized-blocks #{"blk-419"}
      :finalized-blocks #{"blk-419"}
      :executed-finalized-blocks #{"blk-419"}
+     :executed-finalized-blocks-order ["blk-419"]
+     :settled-escrow-order ["esc-settled-old"]
      :block-vote-proofs {"blk-419" {:qc true}}
      :future-votes {421 #{"v1"}}
      :latest-checkpoint {:epoch 419 :state-root (det-cid64 "old-root")}
+     :latest-finalized-block-hash "blk-419"
+     :latest-finalized-block {:epoch 419 :hash "blk-419"}
      :validator-set-history {0 {:committee (vec trusted-auths) :quorum-threshold 2}}
+     ;; Dirty Gen-1 treasury / mint / fee-controller & epoch-keyed trackers (H1 r2)
+     :last-pruned-mint-epoch 371400
+     :treasury {:last-fee-controller-epoch 371400 :fee-scale-bps 25000 :last-k-bps 8500}
+     :fee-scale-bps 25000
+     :minted-epochs #{371399}
+     :total-minted 999999
+     :total-burned 55555
+     :mint-dust 12
+     :unclaimed-mint 34
+     :sunset-custody-burned 77
+     :root-unallocated 88
+     :epoch-burns {371400 100}
+     :epoch-settlement-takes {371400 50}
+     :epoch-mint-dust {371400 3}
+     :epoch-unclaimed-mint {371400 4}
+     :skipped-custody-allocations [{:epoch 371400 :bucket :team}]
+     :block-votes {"b1" #{"v1"}}
+     :voted-epochs #{371400}
+     :epoch-voters {371400 #{"v1"}}
+     :block-depths {"b1" 419}
+     :executed-root-depths {"b1" 419}
+     :known-receipt-ids #{"r1"}
+     :known-receipt-order ["r1"]
+     :executed-receipt-ids #{"r1"}
+     :executed-receipt-order ["r1"]
+     :receipt-epochs {"r1" 371400}
+     :executed-receipts-by-epoch {371400 #{"r1"}}
+     :receipt-seq 999
+     :pruned-notarized-count 500
+     :pruned-finalized-count 400
+     :voucher-seqs {"v1" 10}
+     :pending-vouchers [{:epoch 371400}]
+     :settled-voucher-tuples #{["v1" 10]}
+     :failed-vouchers [{:epoch 371400}]
+     :epoch-participation {371400 #{"v1"}}
+     :attested-participation {371400 #{"v1"}}
+     :settled-transcript-pairs #{["a" "b"]}
+     :frozen-epoch-messages {371400 #{"m1"}}
+     :frozen-epoch-message-roles {371400 {:echo #{"m1"}}}
+     :peer-frozen-logs {"v1" {371400 []}}
+     :messages {"m1" {:epoch 371400}}
+     :message-epochs {"m1" 371400}
+     :epoch-to-messages {371400 #{"m1"}}
+     :epoch-to-message-roles {371400 {:echo #{"m1"}}}
      :pending-receipts [{:receipt-id "old-rcpt"}]
      :mempool [{:tx-id "old-tx"}]
      :head-hash "blk-419"}))
@@ -367,15 +418,63 @@
       (is (= {} (:rev-by-origin st1)))
       (is (= (bridge-htlc/init-htlc-ledger) (get-in st1 [:durable :bridge/htlc])))
       (is (nil? (:cell-shadow st1)))
-      ;; All Gen-1 BFT consensus caches cleanly zeroed
+      ;; All Gen-1 BFT consensus caches & epoch/FIFO trackers cleanly zeroed (H1 r2)
       (is (= {} (:blocks st1)))
       (is (= #{} (:notarized-blocks st1)))
       (is (= #{} (:finalized-blocks st1)))
       (is (= #{} (:executed-finalized-blocks st1)))
+      (is (= [] (:executed-finalized-blocks-order st1)))
+      (is (= [] (:settled-escrow-order st1)))
       (is (= {} (:block-vote-proofs st1)))
       (is (= {} (:future-votes st1)))
       (is (nil? (:latest-checkpoint st1)))
+      (is (nil? (:latest-finalized-block-hash st1)))
+      (is (nil? (:latest-finalized-block st1)))
       (is (= {} (:validator-set-history st1)))
+      (is (= {} (:block-votes st1)))
+      (is (= #{} (:voted-epochs st1)))
+      (is (= {} (:epoch-voters st1)))
+      (is (= {} (:block-depths st1)))
+      (is (= {} (:executed-root-depths st1)))
+      (is (= #{} (:known-receipt-ids st1)))
+      (is (= [] (:known-receipt-order st1)))
+      (is (= #{} (:executed-receipt-ids st1)))
+      (is (= [] (:executed-receipt-order st1)))
+      (is (= {} (:receipt-epochs st1)))
+      (is (= {} (:executed-receipts-by-epoch st1)))
+      (is (= 0 (:receipt-seq st1)))
+      (is (= 0 (:pruned-notarized-count st1)))
+      (is (= 0 (:pruned-finalized-count st1)))
+      ;; All Gen-1 treasury / mint / fee-controller & voucher/gossip epoch windows cleanly reset (H1 r2)
+      (is (= -1 (:last-pruned-mint-epoch st1)))
+      (is (= {} (:treasury st1)))
+      (is (not (contains? st1 :fee-scale-bps)))
+      (is (= #{} (:minted-epochs st1)))
+      (is (= 0 (:total-minted st1)))
+      (is (= 0 (:total-burned st1)))
+      (is (= 0 (:mint-dust st1)))
+      (is (= 0 (:unclaimed-mint st1)))
+      (is (= 0 (:sunset-custody-burned st1)))
+      (is (= 0 (:root-unallocated st1)))
+      (is (= {} (:epoch-burns st1)))
+      (is (= {} (:epoch-settlement-takes st1)))
+      (is (= {} (:epoch-mint-dust st1)))
+      (is (= {} (:epoch-unclaimed-mint st1)))
+      (is (= [] (:skipped-custody-allocations st1)))
+      (is (= {} (:voucher-seqs st1)))
+      (is (= [] (:pending-vouchers st1)))
+      (is (= #{} (:settled-voucher-tuples st1)))
+      (is (= [] (:failed-vouchers st1)))
+      (is (= {} (:epoch-participation st1)))
+      (is (= {} (:attested-participation st1)))
+      (is (= #{} (:settled-transcript-pairs st1)))
+      (is (= {} (:frozen-epoch-messages st1)))
+      (is (= {} (:frozen-epoch-message-roles st1)))
+      (is (= {} (:peer-frozen-logs st1)))
+      (is (= {} (:messages st1)))
+      (is (= {} (:message-epochs st1)))
+      (is (= {} (:epoch-to-messages st1)))
+      (is (= {} (:epoch-to-message-roles st1)))
       ;; :network-genesis-cid stamped at BOTH top-level and :config
       (is (= gen2-cid (:network-genesis-cid st1)))
       (is (= gen2-cid (get-in st1 [:config :network-genesis-cid])))
@@ -395,11 +494,69 @@
       (is (zero? (get-in cons-check [:buckets :bounties])))
       (is (zero? (get-in cons-check [:buckets :vaults])))
       (is (zero? (get-in cons-check [:buckets :rollup-escrows])))
-      ;; reserve-genesis-v2-cell-state initializes missing [:durable :bridge/htlc] and stamps top-level + :config :network-genesis-cid
-      (let [bare (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid (str/upper-case gen2-cid)})]
+      ;; reserve-genesis-v2-cell-state initializes missing [:durable :bridge/htlc], stamps valid 64-hex, and ignores invalid CID (L2 r2)
+      (let [bare (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid (str/upper-case gen2-cid)})
+            bad-cid (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid "not-a-valid-64-hex-cid"})]
         (is (= (bridge-htlc/init-htlc-ledger) (get-in bare [:durable :bridge/htlc])))
         (is (= gen2-cid (:network-genesis-cid bare)))
-        (is (= gen2-cid (get-in bare [:config :network-genesis-cid])))))))
+        (is (= gen2-cid (get-in bare [:config :network-genesis-cid])))
+        (is (nil? (:network-genesis-cid bad-cid)))
+        (is (nil? (get-in bad-cid [:config :network-genesis-cid]))))))
+
+  (testing "H1 r2: Gen-2 epoch-1 apply-epoch-treasury-boundary executes minting AND fee-controller stepping cleanly (not frozen by Gen-1 epoch 371400)"
+    (let [v0-kp (crypto/generate-keypair "ob5-r2-v0")
+          cust-kp (crypto/generate-keypair "ob5-r2-custody")
+          tr-kp (crypto/generate-keypair "ob5-r2-treasury")
+          v0 (str/lower-case (basalt/bytes->hex (:public v0-kp)))
+          cust (str/lower-case (basalt/bytes->hex (:public cust-kp)))
+          tr-pub (str/lower-case (basalt/bytes->hex (:public tr-kp)))
+          pre-ledger {cust (account/map->AccountState {:balance 10000000000 :seq 3 :deps ["d0"]})
+                      v0   (account/map->AccountState {:balance 4500000000 :seq 8 :deps ["d1"]})}
+          blob (deploy/make-preserved-accounts-blob pre-ledger)
+          gen2-cid (det-cid64 "ob5-r2-gen2-cid")
+          optb-theta (merge deploy/ratified-theta-star
+                            config/bip058-testnet-genesis-defaults
+                            {:custody-pubkeys #{cust}
+                             :emission-mode :burn-and-recycle
+                             :fee-controller-enabled? true
+                             :fee-scale-bps 10000
+                             :sub-units-per-ech 1
+                             :hard-cap-atomic treasury/hard-cap
+                             :treasury-trailing-epochs 1
+                             :treasury-pubkey tr-pub})
+          st0 (-> (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)} pre-ledger {})
+                  (assoc :validators [v0]
+                         :epoch 371400))
+          ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+                         (:descriptor fx-ms-2of3) [fx-s1 fx-s2]
+                         {:network "devnet"
+                          :seq 3
+                          :from-generation 1
+                          :to-generation 2
+                          :preserved-accounts-cid (:cid blob)
+                          :network-genesis-cid gen2-cid
+                          :policy-theta optb-theta}))
+          reset-res (deploy/execute-balance-preserving-genesis-reset st0 ptr blob)
+          st-reset (:state reset-res)
+          ;; Seed fresh Gen-2 epoch-0 burn + active-duty validator work and advance to Gen-2 epoch 1
+          st-gen2 (-> st-reset
+                      (assoc :epoch-burns {0 10000000}
+                             :validator-attested-work {v0 10}
+                             :mesh-nodes [{:pubkey v0 :weight 1}]
+                             :mesh-attested-work {v0 10}))
+          st-ep1 (sm/apply-epoch-treasury-boundary st-gen2 1)]
+      (is (true? (:ok? reset-res)))
+      (is (= -1 (:last-pruned-mint-epoch st-reset)))
+      (is (= {} (:treasury st-reset)))
+      (is (= 10000 (:fee-scale-bps st-reset)))
+      ;; Fee controller stepped cleanly at Gen-2 epoch 1 (NOT frozen at Gen-1 371400!)
+      (is (= 1 (get-in st-ep1 [:treasury :last-fee-controller-epoch])))
+      (is (some? (get-in st-ep1 [:treasury :fee-controller])))
+      (is (< (:fee-scale-bps st-ep1) 10000))
+      (is (= 7450 (get-in st-ep1 [:treasury :last-k-bps])))
+      ;; Epoch-1 treasury minting executed cleanly (NOT frozen by :last-pruned-mint-epoch 371400!)
+      (is (contains? (:minted-epochs st-ep1) 1))
+      (is (pos? (:total-minted st-ep1))))))
 
 ;; =============================================================================
 ;; Generative test.check Properties (Rule 1: Strict TDD)
@@ -502,7 +659,23 @@
                        (= {} (:block-vote-proofs st2))
                        (= {} (:future-votes st2))
                        (nil? (:latest-checkpoint st2))
+                       (nil? (:latest-finalized-block-hash st2))
                        (= {} (:validator-set-history st2))
+                       (= -1 (:last-pruned-mint-epoch st2))
+                       (= {} (:treasury st2))
+                       (not (contains? st2 :fee-scale-bps))
+                       (= #{} (:minted-epochs st2))
+                       (= 0 (:total-minted st2))
+                       (= 0 (:total-burned st2))
+                       (= {} (:epoch-burns st2))
+                       (= {} (:block-votes st2))
+                       (= #{} (:voted-epochs st2))
+                       (= #{} (:known-receipt-ids st2))
+                       (= [] (:known-receipt-order st2))
+                       (= {} (:receipt-epochs st2))
+                       (= 0 (:receipt-seq st2))
+                       (= [] (:pending-vouchers st2))
+                       (= {} (:messages st2))
                        (= gen2-cid (:network-genesis-cid st2))
                        (= gen2-cid (get-in st2 [:config :network-genesis-cid]))
                        (= (:storage st0) (:storage st2))

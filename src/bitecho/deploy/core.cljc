@@ -1858,6 +1858,30 @@
    :malformed-config-pointer :malformed-reset-pointer
    :nested-multisig-not-allowed :nested-multisig-not-allowed})
 
+(def ^:private gen1-reset-defaults
+  (into {:last-pruned-mint-epoch -1
+         :head-hash "genesis"
+         :rollup-ledger {:escrows {} :channels {}}
+         :cell-shadow nil
+         :latest-checkpoint nil}
+        (mapcat (fn [[v ks]] (map (fn [k] [k v]) ks))
+                [[{} [:escrows :bounty-escrows :vaults :vault-spend-dacs :cells :cell-nullifiers
+                      :rev-by-origin :blocks :block-vote-proofs :future-votes :validator-set-history
+                      :treasury :epoch-burns :epoch-settlement-takes :epoch-mint-dust :epoch-unclaimed-mint
+                      :block-votes :epoch-voters :block-depths :executed-root-depths :receipt-epochs
+                      :executed-receipts-by-epoch :voucher-seqs :epoch-participation :attested-participation
+                      :frozen-epoch-messages :frozen-epoch-message-roles :peer-frozen-logs
+                      :messages :message-epochs :epoch-to-messages :epoch-to-message-roles]]
+                 [#{} [:chartered-vaults :settled-escrow-ids :notarized-blocks :finalized-blocks
+                       :executed-finalized-blocks :minted-epochs :voted-epochs :known-receipt-ids
+                       :executed-receipt-ids :settled-voucher-tuples :settled-transcript-pairs]]
+                 [[] [:pending-receipts :mempool :known-receipt-order :executed-receipt-order
+                      :executed-finalized-blocks-order :settled-escrow-order :pending-vouchers
+                      :failed-vouchers :skipped-custody-allocations]]
+                 [0 [:epoch :last-executed-finalized-epoch :total-minted :total-burned :mint-dust
+                     :unclaimed-mint :sunset-custody-burned :root-unallocated :receipt-seq
+                     :pruned-notarized-count :pruned-finalized-count]]])))
+
 (defn execute-balance-preserving-genesis-reset
   "Pure function (`P-DEPLOY-9`, `OB-4`, `OB-5`):
    1. Verifies `W4_MS` (`0x04` `:multisig-mldsa65`) `:principal-proof` / `:principal-proofs`
@@ -1986,36 +2010,15 @@
                                    norm-ngc (assoc :network-genesis-cid norm-ngc))
                         :signer (:signer auth-res)})
             st-reset (cond-> (-> (:state audit-res)
-                                 (assoc :epoch 0
-                                        :last-executed-finalized-epoch 0
-                                        :network-generation to-gen
+                                 (dissoc :fee-scale-bps :latest-finalized-block-hash :latest-finalized-block)
+                                 (merge gen1-reset-defaults)
+                                 (assoc :network-generation to-gen
                                         :ledger restored-ledger
                                         :config new-cfg
                                         :active-config-hash cfg-hash
-                                        :burn-floor (long (or (:min-signaling-burn theta) 100))
-                                        :pending-receipts []
-                                        :mempool []
-                                        :head-hash "genesis"
-                                        :escrows {}
-                                        :bounty-escrows {}
-                                        :vaults {}
-                                        :vault-spend-dacs {}
-                                        :chartered-vaults #{}
-                                        :rollup-ledger {:escrows {} :channels {}}
-                                        :settled-escrow-ids #{}
-                                        :cells {}
-                                        :cell-nullifiers {}
-                                        :rev-by-origin {}
-                                        :cell-shadow nil
-                                        :blocks {}
-                                        :notarized-blocks #{}
-                                        :finalized-blocks #{}
-                                        :executed-finalized-blocks #{}
-                                        :block-vote-proofs {}
-                                        :future-votes {}
-                                        :latest-checkpoint nil
-                                        :validator-set-history {})
+                                        :burn-floor (long (or (:min-signaling-burn theta) 100)))
                                  (assoc-in [:durable :bridge/htlc] (bridge-htlc/init-htlc-ledger)))
+                       (some? (:fee-scale-bps theta)) (assoc :fee-scale-bps (long (:fee-scale-bps theta)))
                        norm-ngc (assoc :network-genesis-cid norm-ngc))]
         {:ok? true
          :network-generation to-gen
@@ -2030,25 +2033,27 @@
   ([state]
    (reserve-genesis-v2-cell-state state nil))
   ([state {:keys [network-genesis-cid]}]
-   (let [norm-ngc (when (and (string? network-genesis-cid) (not (str/blank? network-genesis-cid)))
-                    (str/lower-case (str/trim network-genesis-cid)))]
-     (-> state
-         (assoc-in [:config :snapshot-schema-version] 2)
-         (assoc-in [:config :min-snapshot-schema-version] 2)
-         (assoc-in [:config :legacy-ledgers-frozen?] true)
-         (assoc-in [:config :cell-shadow-mode] :genesis-reserved)
-         (cond-> norm-ngc
-           (-> (assoc :network-genesis-cid norm-ngc)
-               (assoc-in [:config :network-genesis-cid] norm-ngc)))
-         (assoc :cells {}
-                :cell-nullifiers {}
-                :rev-by-origin {})
-         (update :escrows #(or % {}))
-         (update :bounty-escrows #(or % {}))
-         (update :vaults #(or % {}))
-         (update :vault-spend-dacs #(or % {}))
-         (update :rollup-ledger #(or % {:escrows {} :channels {}}))
-         (update :settled-escrow-ids #(set (or % #{})))
+   (let [raw-ngc (normalize-hex network-genesis-cid)
+         norm-ngc (when (valid-cid-64? raw-ngc) raw-ngc)
+         cfg-patch (cond-> {:snapshot-schema-version 2
+                            :min-snapshot-schema-version 2
+                            :legacy-ledgers-frozen? true
+                            :cell-shadow-mode :genesis-reserved}
+                     norm-ngc (assoc :network-genesis-cid norm-ngc))
+         st1 (cond-> (-> state
+                         (update :config merge cfg-patch)
+                         (assoc :cells {}
+                                :cell-nullifiers {}
+                                :rev-by-origin {}))
+               norm-ngc (assoc :network-genesis-cid norm-ngc))]
+     (-> (reduce-kv (fn [s k d]
+                      (if (= :settled-escrow-ids k)
+                        (assoc s k (set (or (get s k) d)))
+                        (if (some? (get s k)) s (assoc s k d))))
+                    st1
+                    (select-keys gen1-reset-defaults
+                                 [:escrows :bounty-escrows :vaults :vault-spend-dacs
+                                  :rollup-ledger :settled-escrow-ids]))
          (update-in [:durable :bridge/htlc] #(or % (bridge-htlc/init-htlc-ledger)))))))
 
 (defn validate-envelope-network-generation
