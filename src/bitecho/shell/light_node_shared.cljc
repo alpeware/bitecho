@@ -2577,20 +2577,24 @@
                                :expected-pubkey pubkey
                                :expected-nonce nonce
                                :trusted-validators trusted
+                               :min-network-generation (:network-generation cur-st)
                                :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
             q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
         (if-not (:ok? q-res)
           {:ok? false :error (:error q-res)}
-          (let [verified-ep (long (or (get-in q-res [:snapshot :finalized-epoch]) snap-ep 0))
+          (let [snap (:snapshot q-res)
+                verified-ep (long (or (:finalized-epoch snap) snap-ep 0))
                 local-ep (long (or (get-in cur-st [:account :finalized-epoch]) (:finalized-epoch cur-st) 0))
                 unchanged (long (or (get-in cur-st [:runtime-ctx :relay-chain-state-unchanged-ticks]) 0))
                 fresh (if (:enforce-freshness? opts)
                         (rpc/evaluate-relay-chain-state-freshness
                          {:snap-finalized-epoch verified-ep
                           :local-finalized-epoch local-ep
+                          :snap-network-generation (:network-generation snap)
+                          :local-network-generation (:network-generation cur-st)
                           :consecutive-unchanged unchanged
                           :max-unchanged-ticks (:max-relay-unchanged-ticks opts)})
-                        {:fresh? true :next-unchanged 0 :diagnose nil})]
+                        {:fresh? true :next-unchanged 0})]
             (if-not (:fresh? fresh)
               {:ok? false
                :stale-quorum? true
@@ -2599,7 +2603,7 @@
               (do
                 (swap! state-atom
                        (fn [st]
-                         (-> (hub-sync/apply-verified-chain-state-snapshot st (:snapshot q-res))
+                         (-> (hub-sync/apply-verified-chain-state-snapshot st snap)
                              (assoc-in [:runtime-ctx :relay-chain-state-unchanged-ticks] (:next-unchanged fresh)))))
                 {:ok? true :state @state-atom :quorum-result q-res}))))))))
 

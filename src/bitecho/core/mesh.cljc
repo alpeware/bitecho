@@ -2036,6 +2036,8 @@
                      (:privkey-bytes validator-identity)
                      (when-let [pk-hex (:privkey-hex validator-identity)]
                        (basalt/hex->bytes pk-hex)))
+        net-gen (long (or (:network-generation st) 1))
+        net-gcid (or (:network-genesis-cid st) (get-in st [:config :network-genesis-cid]))
         base-snap (cond-> {:bitecho/type :chain-state-snapshot
                            :type :chain-state-snapshot
                            :validator-pubkey val-pub
@@ -2049,6 +2051,10 @@
                            :nonce (or nonce "")}
                     (seq matching-vdacs)
                     (assoc :vault-spend-dacs matching-vdacs)
+                    (> net-gen 1)
+                    (assoc :network-generation net-gen)
+                    (and (> net-gen 1) (string? net-gcid) (re-matches #"[0-9a-fA-F]{64}" (str/trim net-gcid)))
+                    (assoc :network-genesis-cid (str/lower-case (str/trim net-gcid)))
                     (seq (:validator-set-history st))
                     (assoc :validator-set-history (:validator-set-history st))
                     (map? (:validator-set-mirror st))

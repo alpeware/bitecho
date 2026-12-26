@@ -687,3 +687,48 @@
             :kem-keys (or (:kem-keys opts) (:kem-keys identity-pub-map))}
         st' (if (nil? (:kem-keys st)) (dissoc st :kem-keys) st)]
     (assoc st' :read-index (read-index/hydrate-read-index st'))))
+
+(def stale-chain-cache-dissoc-keys
+  "Chain/consensus cache keys cleared when `:network-genesis-cid` changes (Option B reset)."
+  hub-common/stale-chain-cache-dissoc-keys)
+
+(defn reconcile-network-genesis-cid
+  "Pure Sans-IO Option B genesis-CID cache reconciler (Rules 2 & 5).
+   - Nil/invalid `new-genesis-cid` or non-map `state`: strict no-op (safe on live devnet).
+   - `nil` stored `:network-genesis-cid`: records `new-genesis-cid` with zero cache wipe.
+   - Identical stored & observed CID: idempotent no-op.
+   - Distinct 64-hex stored vs observed CID: clears ONLY chain/consensus cache fields &
+     future-issued gen-1 vouchers (`issued-epoch > 15`) via `hub-common/clear-stale-chain-cache-fields`,
+     strictly preserves identity, keystores, ML-DSA-65/KEM keys, petnames, E2EE keyboxes,
+     subscriptions, sessions, inbox/outbox, pins, pointers, and Mode-B floors, increments
+     `[:diagnostics :genesis-cid-cache-cleared]`, and emits a counted Rule 5 `:diagnose`."
+  [state new-genesis-cid]
+  (let [new-cid (executor/normalize-cid64 new-genesis-cid)
+        stored-cid (when (map? state) (executor/normalize-cid64 (:network-genesis-cid state)))
+        noop {:state state :cleared? false :recorded? false :effects [] :stdout-events []}]
+    (cond
+      (or (not (map? state)) (nil? new-cid) (= stored-cid new-cid))
+      noop
+
+      (nil? stored-cid)
+      (assoc noop :state (assoc state :network-genesis-cid new-cid) :recorded? true)
+
+      :else
+      (let [prev-fin (long (max (or (:finalized-epoch state) 0)
+                                (or (get-in state [:account :finalized-epoch]) 0)
+                                (or (:epoch state) 0)))
+            st' (-> (hub-common/clear-stale-chain-cache-fields state 0)
+                    (assoc :network-genesis-cid new-cid
+                           :prev-network-genesis-cid stored-cid)
+                    (update-in [:diagnostics :genesis-cid-cache-cleared] (fnil inc 0)))
+            diag {:type :diagnose :effect :diagnose :reason :genesis-cid-cache-cleared
+                  :prev-genesis-cid stored-cid :new-genesis-cid new-cid
+                  :prev-finalized-epoch prev-fin}]
+        {:state st' :cleared? true :recorded? false
+         :prev-genesis-cid stored-cid :new-genesis-cid new-cid
+         :prev-finalized-epoch prev-fin
+         :effects [diag]
+         :stdout-events [{"event" "genesis-cid-cache-cleared"
+                          "prev_genesis_cid" stored-cid
+                          "new_genesis_cid" new-cid
+                          "prev_finalized_epoch" prev-fin}]}))))

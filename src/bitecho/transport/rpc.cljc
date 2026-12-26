@@ -791,12 +791,35 @@
      `:reason :relay-chain-state-stale-quorum`, `:detail :epoch-pinned`.
    - `snap-finalized-epoch > local-finalized-epoch` (or `local == 0`): `:fresh? true` and
      resets `:next-unchanged` to `0`."
-  [{:keys [snap-finalized-epoch local-finalized-epoch consecutive-unchanged max-unchanged-ticks]}]
+  [{:keys [snap-finalized-epoch local-finalized-epoch
+           snap-network-generation local-network-generation
+           consecutive-unchanged max-unchanged-ticks]}]
   (let [snap-ep (max 0 (long (or snap-finalized-epoch 0)))
         local-ep (max 0 (long (or local-finalized-epoch 0)))
+        snap-gen (long (or snap-network-generation 1))
+        local-gen (long (or local-network-generation 1))
         prev-unchanged (max 0 (long (or consecutive-unchanged 0)))
         cap (max 1 (long (or max-unchanged-ticks default-max-relay-unchanged-ticks)))]
     (cond
+      (< snap-gen local-gen)
+      {:fresh? false
+       :reason :relay-chain-state-stale-quorum
+       :detail :network-generation-regression
+       :next-unchanged prev-unchanged
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :relay-chain-state-stale-quorum
+                  :detail :network-generation-regression
+                  :snap-network-generation snap-gen
+                  :local-network-generation local-gen
+                  :snap-finalized-epoch snap-ep
+                  :local-finalized-epoch local-ep}}
+
+      (> snap-gen local-gen)
+      {:fresh? true
+       :next-unchanged 0
+       :diagnose nil}
+
       (and (pos? local-ep) (< snap-ep local-ep))
       {:fresh? false
        :reason :relay-chain-state-stale-quorum

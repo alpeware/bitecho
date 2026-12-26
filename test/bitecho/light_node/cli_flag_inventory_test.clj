@@ -658,14 +658,17 @@
           (is (true? (:auto-update-force-http? p-force)))
           (is (not (:auto-update-force-http? p-default)))))
 
-      (testing "BIP-024 --cold-root-recovery-cid flag inventory & parsing"
+      (testing "BIP-024 --cold-root-recovery-cid & Option B --network-genesis-cid flag inventory & parsing"
         (let [flags (set cli/known-command-flags)
               cid (apply str (repeat 64 "c"))
-              p-rec (shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid])
+              p-rec (shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid "--network-genesis-cid" cid])
               p-default (shell/parse-light-node-args ["serve"])]
           (is (contains? flags "--cold-root-recovery-cid"))
+          (is (contains? flags "--network-genesis-cid"))
           (is (= cid (:cold-root-recovery-cid p-rec)))
-          (is (not (contains? p-default :cold-root-recovery-cid)))))
+          (is (= cid (:network-genesis-cid p-rec)))
+          (is (not (contains? p-default :cold-root-recovery-cid)))
+          (is (not (contains? p-default :network-genesis-cid)))))
 
       (testing "BIP-025 cache, events-log rotation, and latency warning threshold flags"
         (let [flags (set cli/known-command-flags)

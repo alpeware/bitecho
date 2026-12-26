@@ -378,8 +378,10 @@
                          :sess-kennwort :kennwort-pubkey]
           independent-allowed-schema
           #{"pubkey" "pubkeys" "public-key" "public-keys" "public" "public-hex"
-            ;; BIP-024 non-liveness persistence keys (Blocker 2)
+            ;; BIP-024 non-liveness persistence keys (Blocker 2) + Option B genesis cache-clear keys
             "entity-descriptors" "vaults" "validator-set-history" "network-genesis-cid"
+            "prev-network-genesis-cid" "genesis-cid-cache-cleared"
+            "network-generation" "network-generation-cache-cleared"
             "advisory-twin-pubkeys" "directory-cache-v2" "vault-seq" "committee"
             "purpose-cid" "consent-round-cid" "custody-bucket" "owner-multisig"
             "storage-accounting" "retention-policy" "entity-kind" "visibility"

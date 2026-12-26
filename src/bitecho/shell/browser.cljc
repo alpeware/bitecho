@@ -1425,8 +1425,10 @@
     "ice-creds"
     "a" "b" "c" "x" "y" "z" "k" "v" "foo" "bar" "baz" "qux"
     "ok" "ok?" "safe" "safe-field" "safe-val" "safe-value" "safe-data" "safe-map"
-    ;; BIP-024 non-liveness persistence keys (Blocker 2)
+    ;; BIP-024 non-liveness persistence keys (Blocker 2) + Option B genesis cache-clear keys
     "entity-descriptors" "vaults" "validator-set-history" "network-genesis-cid"
+    "prev-network-genesis-cid" "genesis-cid-cache-cleared"
+    "network-generation" "network-generation-cache-cleared"
     "advisory-twin-pubkeys" "directory-cache-v2" "vault-seq" "committee"
     "purpose-cid" "consent-round-cid" "custody-bucket" "owner-multisig"
     "storage-accounting" "retention-policy" "entity-kind" "visibility"
@@ -3136,33 +3138,41 @@
 
 (defn normalize-restored-light-state
   "Pure restore normalizer for browser IndexedDB state (Rule 2).
+   0. Reconciles `:network-genesis-cid` via `hub-pers/reconcile-network-genesis-cid` BEFORE
+      computing `best-ep` so Option B genesis resets clear stale epoch/snapshot cache cleanly
+      while preserving identity, petnames, E2EE keyboxes, sessions, and subscriptions.
    1. Advances `:epoch` to `max(:epoch, account.finalized-epoch, max(chain-state-snapshots finalized-epoch))`
       so restored browser nodes never stamp outbound offers with stale epochs.
    2. Preserves persisted `:subscribed-subnets` and merges `default-subnets` so restored nodes
       never drop circle broadcasts as `subnet-mismatch-dropped`."
-  [light-st default-subnets]
-  (let [st (or light-st {})
-        curr-ep (long (or (:epoch st) 0))
-        acc-ep (long (or (get-in st [:account :finalized-epoch])
-                         (get-in st [:account :finalized_epoch])
-                         0))
-        snap-eps (keep (fn [[_ s]]
-                         (when (map? s)
-                           (or (:finalized-epoch s)
-                               (:finalized_epoch s)
-                               (get s "finalized-epoch")
-                               (get s "finalized_epoch"))))
-                       (or (:chain-state-snapshots st) {}))
-        max-snap-ep (reduce max 0 (map long snap-eps))
-        best-ep (max curr-ep acc-ep max-snap-ep)
-        existing-subs (into #{}
-                            (keep (fn [x]
-                                    (when (and (some? x) (not (str/blank? (str x))))
-                                      (str/trim (str x)))))
-                            (or (:subscribed-subnets st) (:subnets st) []))
-        merged-subs (into existing-subs (map str (or default-subnets #{})))]
-    (cond-> (assoc st :subscribed-subnets merged-subs)
-      (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true))))
+  ([light-st default-subnets]
+   (normalize-restored-light-state light-st default-subnets nil))
+  ([light-st default-subnets observed-genesis-cid]
+   (let [raw-st (or light-st {})
+         st (:state (hub-pers/reconcile-network-genesis-cid
+                     raw-st
+                     (or observed-genesis-cid (get-in raw-st [:bootstrap :network-genesis-cid]))))
+         curr-ep (long (or (:epoch st) 0))
+         acc-ep (long (or (get-in st [:account :finalized-epoch])
+                          (get-in st [:account :finalized_epoch])
+                          0))
+         snap-eps (keep (fn [[_ s]]
+                          (when (map? s)
+                            (or (:finalized-epoch s)
+                                (:finalized_epoch s)
+                                (get s "finalized-epoch")
+                                (get s "finalized_epoch"))))
+                        (or (:chain-state-snapshots st) {}))
+         max-snap-ep (reduce max 0 (map long snap-eps))
+         best-ep (max curr-ep acc-ep max-snap-ep)
+         existing-subs (into #{}
+                             (keep (fn [x]
+                                     (when (and (some? x) (not (str/blank? (str x))))
+                                       (str/trim (str x)))))
+                             (or (:subscribed-subnets st) (:subnets st) []))
+         merged-subs (into existing-subs (map str (or default-subnets #{})))]
+     (cond-> (assoc st :subscribed-subnets merged-subs)
+       (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true)))))
 
 (def default-browser-relay-urls
   "Default devnet HTTP relay pool used when a browser light-node has no explicit `:relay-url`

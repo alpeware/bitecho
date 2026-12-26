@@ -439,3 +439,43 @@
                       :subnet-id (str (or subnet-id "global"))
                       :message (assoc sieve-msg :message-id message-id)}]
      (wrap-agent-event agent-event pub-hex sender-priv-bytes))))
+
+(def stale-chain-cache-dissoc-keys
+  "Chain/consensus cache keys cleared on Option B genesis CID or network-generation reset."
+  [:validator-set-mirror :chain-state-qc :last-verified-chain-state-qc
+   :latest-checkpoint :auto-sync-stall-tracker :pending-transfer-seq
+   :pending-transfer-epoch :latest-finalized-block-hash :state-root
+   :checkpoints :snapshots :headers :block-headers :sync-cursor
+   :verified-snapshots :chain-state])
+
+(defn evict-future-vouchers
+  "Pure helper (Option B OB-2 / L1): drops cached `:spend-dacs` / `:faucet-spend-dacs`
+   entries whose `:issued-epoch` (numeric or numeric string) exceeds `max-epoch`."
+  [m max-epoch]
+  (when (map? m)
+    (let [cap (long max-epoch)]
+      (into {}
+            (remove (fn [[_ v]]
+                      (let [d (or (:spend-dac v) v)
+                            ie (when (map? d)
+                                 (or (:issued-epoch d) (get d "issued_epoch") (get d "issued-epoch")))
+                            ep (parse-long-safe ie nil)]
+                        (and ep (> ep cap)))))
+            m))))
+
+(defn clear-stale-chain-cache-fields
+  "Pure shared helper (Option B M2): clears all stale chain/consensus cache fields and
+   evicts cached `:spend-dacs`/`:faucet-spend-dacs` with `:issued-epoch > (+ fin-epoch 15)`.
+   Strictly preserves identity, keystores, ML-DSA-65/KEM keys, petnames, E2EE keyboxes,
+   subscriptions, sessions, inbox/outbox, pins, pointers, env2-state, and Mode-B floors."
+  [state fin-epoch]
+  (let [ep (long (or fin-epoch 0))
+        voucher-cap (+ ep 15)]
+    (-> (apply dissoc state stale-chain-cache-dissoc-keys)
+        (assoc :epoch ep :finalized-epoch ep :epoch-initialized? false
+               :account nil :escrows {} :chain-state-snapshots {}
+               :validator-set-history {} :transfer-seq 0 :last-transfer-hash nil)
+        (cond-> (map? (:spend-dacs state))
+          (update :spend-dacs evict-future-vouchers voucher-cap)
+          (map? (:faucet-spend-dacs state))
+          (update :faucet-spend-dacs evict-future-vouchers voucher-cap)))))

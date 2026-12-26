@@ -23,6 +23,10 @@
 ;; 1. Startup State Hydration & Security-Flags Echo (`run-serve!` + `run-one-shot!`)
 ;; =============================================================================
 
+(def reconcile-network-genesis-cid
+  "Pure Sans-IO Option B genesis-CID cache reconciler (delegates to `hub-pers/reconcile-network-genesis-cid`)."
+  hub-pers/reconcile-network-genesis-cid)
+
 (defn hydrate-startup-state
   "Pure startup state hydration shared by `run-serve!` and `run-one-shot!` across
    JVM and Node.js shells.
@@ -67,14 +71,7 @@
                                 (:principal-id identity) (assoc :principal-id (:principal-id identity))
                                 (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))
                                 (:kem-keys identity) (assoc :kem-keys (:kem-keys identity))
-                                (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                                (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                                (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
-                                (:principal-id opts) (assoc :principal-id (:principal-id opts))
-                                (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
                                 (:kem-keys opts) (assoc :kem-keys (:kem-keys opts))
-                                (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                                (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts)))
                                 true (assoc :crypto-suites (if (seq (:crypto-suites opts))
                                                              (vec (:crypto-suites opts))
                                                              sealed/default-crypto-suites))))
@@ -86,14 +83,7 @@
                                (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
-                               (:principal-id opts) (assoc :principal-id (:principal-id opts))
-                               (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
-                               (:kem-keys opts) (assoc :kem-keys (:kem-keys opts))
-                               (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                               (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts)))
-                               (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                               (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                               (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap))))))
+                               (:kem-keys opts) (assoc :kem-keys (:kem-keys opts)))))
              initial-state-raw (cond-> (assoc base-state :max-epoch-skew (long (or (:max-epoch-skew opts) (:max-epoch-skew base-state) 15)))
                                  (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                  (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
@@ -113,7 +103,10 @@
              dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                           (:trusted-dac-anchors-spec opts)
                                                           (:trusted-dac-anchors bootstrap))
-             st (:state dac-rec)
+             gen-rec (reconcile-network-genesis-cid (:state dac-rec)
+                                                    (or (:network-genesis-cid opts)
+                                                        (:network-genesis-cid bootstrap)))
+             st (:state gen-rec)
              sec-echo (flags/security-flags->wire
                        (flags/build-security-flags-echo
                         {:subnet-id (:subnet-id st)
@@ -137,15 +130,19 @@
                          :envelope-v2-pin-enforce? (if (contains? st :envelope-v2-pin-enforce?)
                                                      (boolean (:envelope-v2-pin-enforce? st))
                                                      true)}))
-             stdout-evs (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
-                                     (:stdout-events reconciled-res)))
-                              (:stdout-events dac-rec))]
+             stdout-evs (into (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
+                                           (:stdout-events reconciled-res)))
+                                    (:stdout-events dac-rec))
+                              (:stdout-events gen-rec))]
          {:ok? true
           :state st
           :stdout-events stdout-evs
+          :effects (:effects gen-rec)
           :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
           :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res))
-                                    (seq (:effects dac-rec))))})))))
+                                    (seq (:effects dac-rec))
+                                    (:cleared? gen-rec)
+                                    (:recorded? gen-rec)))})))))
 
 ;; =============================================================================
 ;; 2. Relay URL & Command Execution Classification (`handle-serve-line!` + `run-one-shot!`)

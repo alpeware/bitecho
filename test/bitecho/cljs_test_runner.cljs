@@ -174,6 +174,7 @@
             [bitecho.murmur.core-test]
             [bitecho.node-mesh-open-peers-test]
             [bitecho.node18-webcrypto-and-daemon-execargv-test]
+            [bitecho.option-b-light-genesis-cache-clear-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.rendezvous.core-test]
             [bitecho.shell.browser-test]
@@ -499,6 +500,7 @@
                'bitecho.gate-c1b-htlc-cell-shadow-mirror-test
                'bitecho.gate-c1b-live-and-lgb1-test
                'bitecho.gate-e-pre-deletion-hardening-test
+               'bitecho.option-b-light-genesis-cache-clear-test
                'bitecho.phase2-schema-v2-digest-and-fee-controller-test
                'bitecho.fast-test-plan-test)))
 

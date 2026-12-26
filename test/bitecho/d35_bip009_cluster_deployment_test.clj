@@ -493,18 +493,18 @@
                             :transfer-seq 9
                             :last-transfer-hash "tx-old-9"))
           snaps (mapv (fn [kp]
-                        (-> (hub-sync/sign-chain-state-snapshot
-                             {:validator-pubkey (kp->pk-hex kp)
-                              :pubkey alice-pk
-                              :finalized-epoch 2
-                              :balance 123456
-                              :spendable 123456
-                              :seq 0
-                              :deps []
-                              :escrows []
-                              :nonce "gen2-sync"}
-                             (kp->sk kp))
-                            (assoc :network-generation 2)))
+                        (hub-sync/sign-chain-state-snapshot
+                         {:validator-pubkey (kp->pk-hex kp)
+                          :pubkey alice-pk
+                          :finalized-epoch 2
+                          :network-generation 2
+                          :balance 123456
+                          :spendable 123456
+                          :seq 0
+                          :deps []
+                          :escrows []
+                          :nonce "gen2-sync"}
+                         (kp->sk kp)))
                       val-kps)
           ln-synced (reduce (fn [acc s]
                               (let [r (hub-wire/handle-wire-chain-state-snapshot (:state acc) s)]

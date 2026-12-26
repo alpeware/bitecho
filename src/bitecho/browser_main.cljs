@@ -450,6 +450,8 @@
       (if (and (string? saved-pub) (not (str/blank? saved-pub)))
         (let [saved-addr (bech32m/pubkey->bech32m saved-pub "ech")
               pub-bytes (basalt/hex->bytes saved-pub)
+              obs-gen-cid (or (get-in @node-atom [:light-state :bootstrap :network-genesis-cid])
+                              (:network-genesis-cid default-bootstrap-descriptor))
               clean-loaded (-> loaded
                                (dissoc :conn :mesh-conns :keypair :x25519 :active-channels)
                                (update :sessions browser/prune-ghost-sessions)
@@ -462,8 +464,11 @@
                                (update :light-state
                                        browser/normalize-restored-light-state
                                        #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
-                                         "devnet.bitecho.org"}))]
-          (let [reconciled? (volatile! false)]
+                                         "devnet.bitecho.org"}
+                                       obs-gen-cid))]
+          (let [reconciled? (volatile! (boolean (and obs-gen-cid
+                                                     (not= (get-in loaded [:light-state :network-genesis-cid])
+                                                           (get-in clean-loaded [:light-state :network-genesis-cid])))))]
             (swap! node-atom
                    (fn [curr]
                      (let [curr-kp (:keypair curr)
@@ -4383,6 +4388,7 @@
                         verify-opts {:expected-pubkey pk
                                      :expected-nonce nonce
                                      :trusted-validators trusted
+                                     :min-network-generation (:network-generation light-st)
                                      :min-finalized-epoch (long (or (:min-finalized-epoch opts-map) 0))}
                         q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
                     (if (:ok? q-res)

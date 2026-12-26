@@ -146,6 +146,10 @@
          relay-url (or (when-let [ru (:relay-url data)] (normalize-relay-base-url ru))
                        (when (and default-bitecho-relay? (= dom "bitecho.org"))
                          "https://ns1.bitecho.org"))
+         gen-cid (when-let [g (:network-genesis-cid data)]
+                   (when (string? g)
+                     (let [s (str/lower-case (str/trim g))]
+                       (when (re-matches #"[0-9a-f]{64}" s) s))))
          nodes-map (or (:nodes data) {})
          _ (when (empty? nodes-map)
              (throw (ex-info "Bootstrap descriptor contains no validator nodes"
@@ -175,7 +179,8 @@
        (seq relay-url) (assoc :relay-url relay-url)
        (contains? data :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? data)))
        (some? (:burn-floor data)) (assoc :burn-floor (long (:burn-floor data)))
-       (some? (:min-signaling-burn data)) (assoc :min-signaling-burn (long (:min-signaling-burn data)))))))
+       (some? (:min-signaling-burn data)) (assoc :min-signaling-burn (long (:min-signaling-burn data)))
+       gen-cid (assoc :network-genesis-cid gen-cid)))))
 
 (defn parse-single-node-txt-block
   "Extracts a validator `[node-id normalized-map]` pair from a `Node: <id>` text block."
@@ -251,6 +256,7 @@
          econ-raw (find-header #"(?i)^Economy Enabled:\s*([^\s]+)")
          burn-floor-raw (find-header #"(?i)^Burn Floor:\s*([0-9]+)")
          min-burn-raw (find-header #"(?i)^Min Signaling Burn:\s*([0-9]+)")
+         gen-cid (some-> (find-header #"(?i)^Network Genesis CID:\s*([0-9a-fA-F]{64})") str/lower-case)
          relay-match (or (find-header #"(?i)^Relay URL:\s*([^\s]+)")
                          (find-header #"(?i)^relay[=:]\s*([^\s]+)"))
          relay-url (or (when relay-match (normalize-relay-base-url relay-match))
@@ -306,7 +312,8 @@
        (seq relay-url) (assoc :relay-url relay-url)
        (some? econ-enabled) (assoc :economy-enabled? econ-enabled)
        burn-floor (assoc :burn-floor burn-floor)
-       min-burn (assoc :min-signaling-burn min-burn)))))
+       min-burn (assoc :min-signaling-burn min-burn)
+       gen-cid (assoc :network-genesis-cid gen-cid)))))
 
 ;; =============================================================================
 ;; Authority-Signed Bootstrap Descriptor Verification (BIP-059-S5 §5.7 Acyclic Edge)

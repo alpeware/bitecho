@@ -253,7 +253,7 @@
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
    "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
-   "--cold-root-recovery-cid" "--lkg-recovery"
+   "--cold-root-recovery-cid" "--network-genesis-cid" "--lkg-recovery"
    "--tree-cid" "--out-dir" "--max-checkout-bytes"
    "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid"
    "--head-cid" "--reader-pubkey" "--max-snapshots"

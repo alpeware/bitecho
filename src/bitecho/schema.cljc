@@ -596,7 +596,7 @@
     "--trusted-directory-pubkeys" "--pin-version" "--auto-update-pointer"
     "--auto-update-interval-ms" "--deploy-crl-url" "--revoked-deploy-authorities"
     "--min-config-seq-floor" "--deploy-channel" "--deploy-grace-until-epoch"
-    "--max-config-seq-floor-jump" "--cold-root-recovery-cid"
+    "--max-config-seq-floor-jump" "--cold-root-recovery-cid" "--network-genesis-cid"
     "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
     "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
