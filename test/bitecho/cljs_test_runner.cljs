@@ -176,6 +176,7 @@
             [bitecho.node18-webcrypto-and-daemon-execargv-test]
             [bitecho.option-b-light-genesis-cache-clear-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
+            [bitecho.option-b-genesis-reset-test]
             [bitecho.rendezvous.core-test]
             [bitecho.shell.browser-test]
             [bitecho.state-machine-portability-test]
@@ -502,6 +503,7 @@
                'bitecho.gate-e-pre-deletion-hardening-test
                'bitecho.option-b-light-genesis-cache-clear-test
                'bitecho.phase2-schema-v2-digest-and-fee-controller-test
+               'bitecho.option-b-genesis-reset-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

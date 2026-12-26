@@ -13,6 +13,7 @@
    - `P-DEPLOY-9`: Monte Carlo Tokenomics v2.1 `theta*` & Balance-Preserving Genesis Reset (`execute-balance-preserving-genesis-reset`)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -45,6 +46,10 @@
   [s]
   (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
+
+(defn- valid-cid-64?
+  [s]
+  (boolean (and (string? s) (re-matches #"[0-9a-f]{64}" s))))
 
 (defn sha256-hex
   "Computes lowercase 64-char SHA-256 hex digest over bytes, UTF-8 string, or canonical Fressian EDN."
@@ -1779,15 +1784,18 @@
 
 (defn canonical-genesis-reset-payload
   "Canonical signing payload for a 2f+1 quorum-authorized balance-preserving genesis reset pointer."
-  [{:keys [network seq from-generation to-generation preserved-accounts-cid policy-theta ratified-bip-cid]}]
-  ["bitecho-genesis-reset-v1"
-   (str (or network "devnet"))
-   (long (or seq 1))
-   (long (or from-generation 1))
-   (long (or to-generation 2))
-   (or (normalize-hex preserved-accounts-cid) "")
-   (into (sorted-map) (or policy-theta ratified-theta-star))
-   (or (normalize-hex ratified-bip-cid) "")])
+  [{:keys [network seq from-generation to-generation preserved-accounts-cid
+           policy-theta ratified-bip-cid network-genesis-cid]}]
+  (cond-> ["bitecho-genesis-reset-v1"
+           (str (or network "devnet"))
+           (long (or seq 1))
+           (long (or from-generation 1))
+           (long (or to-generation 2))
+           (or (normalize-hex preserved-accounts-cid) "")
+           (into (sorted-map) (or policy-theta ratified-theta-star))
+           (or (normalize-hex ratified-bip-cid) "")]
+    (some? network-genesis-cid)
+    (conj (or (normalize-hex network-genesis-cid) ""))))
 
 (defn build-signed-genesis-reset-pointer
   "Signs a genesis reset pointer across a quorum of `{:pubkey :privkey}` signers."
@@ -1803,36 +1811,118 @@
            :policy-theta (or (:policy-theta reset-spec) ratified-theta-star)
            :signatures sigs)))
 
+(defn sign-genesis-reset-pointer-w4-ms
+  "Pure helper (`OB-4`): signs a genesis reset pointer with a `W4_MS` (`0x04` `:multisig-mldsa65`)
+   `:principal-proof` under `:context :pointer`.
+   `multisig-descriptor` is a canonical `0x04` descriptor `{:version 1 :threshold k :members [...]}`.
+   `member-signers` is a sequence of `{:signer-pk <bytes> :signer-sk <bytes>}` (or `{:pk <bytes> :sk <bytes>}`)."
+  ([multisig-descriptor member-signers reset-spec]
+   (sign-genesis-reset-pointer-w4-ms multisig-descriptor member-signers reset-spec
+                                     (pqc/default-mldsa65-provider)))
+  ([multisig-descriptor member-signers reset-spec dsa-provider]
+   (let [ms-res (principal/derive-principal-id :multisig-mldsa65 multisig-descriptor)]
+     (if-not (:ok? ms-res)
+       ms-res
+       (let [ms-pid (:principal-id ms-res)
+             spec (assoc reset-spec
+                         :author-pubkey ms-pid
+                         :policy-theta (or (:policy-theta reset-spec) ratified-theta-star))
+             payload-bytes (crypto/canonical-signing-bytes (canonical-genesis-reset-payload spec))
+             member-results (mapv (fn [m]
+                                    (principal/sign-principal-proof
+                                     {:signer-alg :mldsa65
+                                      :signer-pk (or (:signer-pk m) (:pk m))
+                                      :signer-sk (or (:signer-sk m) (:sk m))
+                                      :context :pointer}
+                                     payload-bytes
+                                     dsa-provider))
+                                  member-signers)
+             first-err (first (remove :ok? member-results))]
+         (if first-err
+           first-err
+           {:ok? true
+            :pointer (assoc spec
+                            :principal-proof
+                            {:principal-id ms-pid
+                             :signer-alg :multisig-mldsa65
+                             :multisig-descriptor multisig-descriptor
+                             :member-proofs (mapv :proof member-results)
+                             :context :pointer})}))))))
+
+(def ^:private genesis-reset-auth-error->cause
+  {:revoked-deploy-authority :revoked-deploy-authority
+   :unauthorized-config-authority :unauthorized-reset-authority
+   :no-trusted-deploy-authorities :no-trusted-deploy-authorities
+   :insufficient-deploy-quorum :insufficient-reset-quorum
+   :invalid-config-pointer-signature :invalid-reset-principal-proof
+   :malformed-config-pointer :malformed-reset-pointer
+   :nested-multisig-not-allowed :nested-multisig-not-allowed})
+
 (defn execute-balance-preserving-genesis-reset
-  "Pure function (`P-DEPLOY-9`):
-   1. Verifies 2f+1 quorum signatures on `reset-pointer`.
-   2. Verifies `(:preserved-accounts-cid reset-pointer)` matches the SHA-256 CID of `preserved-accounts-blob`.
+  "Pure function (`P-DEPLOY-9`, `OB-4`, `OB-5`):
+   1. Verifies `W4_MS` (`0x04` `:multisig-mldsa65`) `:principal-proof` / `:principal-proofs`
+      quorum (with strict CRL and non-fallback fail-closed semantics) OR legacy 2f+1 Ed25519
+      `:signatures` (only when `:principal-proof`/`:principal-proofs` are absent and v0 is allowed).
+   2. Verifies `(:preserved-accounts-cid reset-pointer)` matches the SHA-256 CID of
+      `preserved-accounts-blob`, `:to-generation > cur-gen`, and optional `:network-genesis-cid`
+      is a valid 64-hex digest.
    3. Resets `:epoch` to `0`, increments `:network-generation` (`from -> to`), applies `:policy-theta`
-      (`ratified-theta-star`), and restores exact account balances (`:seq 0 :deps []`)."
+      (`ratified-theta-star`), restores exact account balances (`:seq 0 :deps []`), cleanly zeroes
+      all Gen-1 locked ledgers (`:escrows`, `:bounty-escrows`, `:vaults`, `:vault-spend-dacs`,
+      `:chartered-vaults`, `:rollup-ledger`, `:settled-escrow-ids`, `:cells`, `:cell-nullifiers`,
+      `:rev-by-origin`, `[:durable :bridge/htlc]`), resets `:cell-shadow` and BFT consensus caches,
+      and stamps `:network-genesis-cid` on both top-level and `[:config :network-genesis-cid]` when
+      provided while preserving storage, pointers, audit-log, authorities, and validators."
   [state reset-pointer preserved-accounts-blob]
-  (let [trusted (set (map normalize-hex (or (:trusted-deploy-authorities state)
-                                            (:validators state)
-                                            (get-in state [:config :validators])
-                                            [])))
-        n (max 1 (count trusted))
-        quorum (max 1 (math-ceil (/ (* 2.0 (double n)) 3.0)))
+  (let [trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
+                                             (get-in state [:config :trusted-deploy-authorities])
+                                             (:validators state)
+                                             (get-in state [:config :validators])
+                                             [])))
+        revoked (effective-revoked-authorities state)
         payload (canonical-genesis-reset-payload reset-pointer)
-        valid-signers
-        (reduce-kv
-         (fn [acc pk sig]
-           (let [norm-pk (normalize-hex pk)]
-             (if (and (or (empty? trusted) (contains? trusted norm-pk))
-                      (try
-                        (crypto/verify-canonical
-                         (basalt/hex->bytes norm-pk)
-                         payload
-                         (basalt/hex->bytes sig))
-                        (catch #?(:clj Exception :cljs :default) _ false)))
-               (conj acc norm-pk)
-               acc)))
-         #{}
-         (or (:signatures reset-pointer) {}))
-        quorum-ok? (>= (count valid-signers) quorum)
+        has-pqc-proof? (or (some? (:principal-proof reset-pointer))
+                           (some? (:principal-proofs reset-pointer)))
+        allow-v0? (deploy-allow-v0? state)
+        auth-res
+        (if has-pqc-proof?
+          (let [author (normalize-hex (:author-pubkey reset-pointer))
+                req-thresh (max 2 (required-deploy-threshold (assoc state :deploy-channel :active)))
+                payload-bytes (crypto/canonical-signing-bytes payload)
+                r (verify-deploy-proof-or-sig
+                   trusted revoked author payload payload-bytes
+                   {:principal-proof (:principal-proof reset-pointer)
+                    :principal-proofs (:principal-proofs reset-pointer)}
+                   {:allow-v0? false
+                    :required-thresh req-thresh})]
+            (if (:ok? r)
+              {:ok? true :signer (or author (first (sort (:signers r))))}
+              {:ok? false :cause (get genesis-reset-auth-error->cause (:error r) :insufficient-reset-quorum)}))
+          (if-not allow-v0?
+            {:ok? false :cause :pqc-reset-proof-required}
+            (let [n (max 1 (count trusted))
+                  quorum (max 1 (math-ceil (/ (* 2.0 (double n)) 3.0)))
+                  valid-signers
+                  (reduce-kv
+                   (fn [acc pk sig]
+                     (let [norm-pk (normalize-hex pk)]
+                       (if (and (some? norm-pk)
+                                (not (contains? revoked norm-pk))
+                                (or (empty? trusted) (contains? trusted norm-pk))
+                                (try
+                                  (crypto/verify-canonical
+                                   (basalt/hex->bytes norm-pk)
+                                   payload
+                                   (basalt/hex->bytes sig))
+                                  (catch #?(:clj Exception :cljs :default) _ false)))
+                         (conj acc norm-pk)
+                         acc)))
+                   #{}
+                   (or (:signatures reset-pointer) {}))]
+              (if (>= (count valid-signers) quorum)
+                {:ok? true :signer (first (sort valid-signers))}
+                {:ok? false :cause :insufficient-reset-quorum}))))
+        quorum-ok? (true? (:ok? auth-res))
         blob-bytes (:bytes preserved-accounts-blob)
         actual-cid (cond
                      (bytes? blob-bytes) (sha256-hex blob-bytes)
@@ -1842,12 +1932,16 @@
         cid-ok? (and (some? expected-cid) (= expected-cid actual-cid))
         cur-gen (long (or (:network-generation state) 1))
         to-gen (long (or (:to-generation reset-pointer) (inc cur-gen)))
-        gen-ok? (> to-gen cur-gen)]
-    (if-not (and quorum-ok? cid-ok? gen-ok?)
+        gen-ok? (> to-gen cur-gen)
+        raw-ngc (:network-genesis-cid reset-pointer)
+        norm-ngc (normalize-hex raw-ngc)
+        ngc-ok? (or (nil? raw-ngc) (valid-cid-64? norm-ngc))]
+    (if-not (and quorum-ok? cid-ok? gen-ok? ngc-ok?)
       (let [cause (cond
-                    (not quorum-ok?) :insufficient-reset-quorum
+                    (not quorum-ok?) (:cause auth-res)
                     (not cid-ok?) :preserved-accounts-cid-mismatch
-                    :else :invalid-network-generation)
+                    (not gen-ok?) :invalid-network-generation
+                    :else :invalid-network-genesis-cid)
             diag {:effect :diagnose
                   :type :diagnose
                   :reason :genesis-reset-rejected
@@ -1871,10 +1965,11 @@
                                             :deps []})]))
                                   accounts-map)
             theta (or (:policy-theta reset-pointer) ratified-theta-star)
-            new-cfg (merge (:config state)
-                           theta
-                           {:policy-theta theta
-                            :burn-floor (long (or (:min-signaling-burn theta) 100))})
+            new-cfg (cond-> (merge (:config state)
+                                   theta
+                                   {:policy-theta theta
+                                    :burn-floor (long (or (:min-signaling-burn theta) 100))})
+                      norm-ngc (assoc :network-genesis-cid norm-ngc))
             cfg-hash (sha256-hex {:network (:network reset-pointer "devnet")
                                   :generation to-gen
                                   :policy-theta theta})
@@ -1882,24 +1977,46 @@
                        state
                        {:epoch 0
                         :event-type :genesis-reset-executed
-                        :payload {:from-generation cur-gen
-                                  :to-generation to-gen
-                                  :preserved-accounts-cid expected-cid
-                                  :account-count (count restored-ledger)
-                                  :policy-theta theta
-                                  :active-config-hash cfg-hash}
-                        :signer (first (sort valid-signers))})
-            st-reset (-> (:state audit-res)
-                         (assoc :epoch 0
-                                :last-executed-finalized-epoch 0
-                                :network-generation to-gen
-                                :ledger restored-ledger
-                                :config new-cfg
-                                :active-config-hash cfg-hash
-                                :burn-floor (long (or (:min-signaling-burn theta) 100))
-                                :pending-receipts []
-                                :mempool []
-                                :head-hash "genesis"))]
+                        :payload (cond-> {:from-generation cur-gen
+                                          :to-generation to-gen
+                                          :preserved-accounts-cid expected-cid
+                                          :account-count (count restored-ledger)
+                                          :policy-theta theta
+                                          :active-config-hash cfg-hash}
+                                   norm-ngc (assoc :network-genesis-cid norm-ngc))
+                        :signer (:signer auth-res)})
+            st-reset (cond-> (-> (:state audit-res)
+                                 (assoc :epoch 0
+                                        :last-executed-finalized-epoch 0
+                                        :network-generation to-gen
+                                        :ledger restored-ledger
+                                        :config new-cfg
+                                        :active-config-hash cfg-hash
+                                        :burn-floor (long (or (:min-signaling-burn theta) 100))
+                                        :pending-receipts []
+                                        :mempool []
+                                        :head-hash "genesis"
+                                        :escrows {}
+                                        :bounty-escrows {}
+                                        :vaults {}
+                                        :vault-spend-dacs {}
+                                        :chartered-vaults #{}
+                                        :rollup-ledger {:escrows {} :channels {}}
+                                        :settled-escrow-ids #{}
+                                        :cells {}
+                                        :cell-nullifiers {}
+                                        :rev-by-origin {}
+                                        :cell-shadow nil
+                                        :blocks {}
+                                        :notarized-blocks #{}
+                                        :finalized-blocks #{}
+                                        :executed-finalized-blocks #{}
+                                        :block-vote-proofs {}
+                                        :future-votes {}
+                                        :latest-checkpoint nil
+                                        :validator-set-history {})
+                                 (assoc-in [:durable :bridge/htlc] (bridge-htlc/init-htlc-ledger)))
+                       norm-ngc (assoc :network-genesis-cid norm-ngc))]
         {:ok? true
          :network-generation to-gen
          :active-config-hash cfg-hash
@@ -1913,22 +2030,26 @@
   ([state]
    (reserve-genesis-v2-cell-state state nil))
   ([state {:keys [network-genesis-cid]}]
-   (-> state
-       (assoc-in [:config :snapshot-schema-version] 2)
-       (assoc-in [:config :min-snapshot-schema-version] 2)
-       (assoc-in [:config :legacy-ledgers-frozen?] true)
-       (assoc-in [:config :cell-shadow-mode] :genesis-reserved)
-       (cond-> (and (string? network-genesis-cid) (not (str/blank? network-genesis-cid)))
-         (assoc-in [:config :network-genesis-cid] (str/lower-case (str/trim network-genesis-cid))))
-       (assoc :cells {}
-              :cell-nullifiers {}
-              :rev-by-origin {})
-       (update :escrows #(or % {}))
-       (update :bounty-escrows #(or % {}))
-       (update :vaults #(or % {}))
-       (update :vault-spend-dacs #(or % {}))
-       (update :rollup-ledger #(or % {:escrows {} :channels {}}))
-       (update :settled-escrow-ids #(set (or % #{}))))))
+   (let [norm-ngc (when (and (string? network-genesis-cid) (not (str/blank? network-genesis-cid)))
+                    (str/lower-case (str/trim network-genesis-cid)))]
+     (-> state
+         (assoc-in [:config :snapshot-schema-version] 2)
+         (assoc-in [:config :min-snapshot-schema-version] 2)
+         (assoc-in [:config :legacy-ledgers-frozen?] true)
+         (assoc-in [:config :cell-shadow-mode] :genesis-reserved)
+         (cond-> norm-ngc
+           (-> (assoc :network-genesis-cid norm-ngc)
+               (assoc-in [:config :network-genesis-cid] norm-ngc)))
+         (assoc :cells {}
+                :cell-nullifiers {}
+                :rev-by-origin {})
+         (update :escrows #(or % {}))
+         (update :bounty-escrows #(or % {}))
+         (update :vaults #(or % {}))
+         (update :vault-spend-dacs #(or % {}))
+         (update :rollup-ledger #(or % {:escrows {} :channels {}}))
+         (update :settled-escrow-ids #(set (or % #{})))
+         (update-in [:durable :bridge/htlc] #(or % (bridge-htlc/init-htlc-ledger)))))))
 
 (defn validate-envelope-network-generation
   "Rejects any stale pre-reset envelope carrying an explicit `:network-generation` strictly older
@@ -2105,10 +2226,6 @@
    Returns -1, 0, or 1."
   [v1 v2]
   (compare (parse-semver-tuple v1) (parse-semver-tuple v2)))
-
-(defn- valid-cid-64?
-  [s]
-  (boolean (and (string? s) (re-matches #"[0-9a-f]{64}" s))))
 
 (def ^:private role-target-cid-keys
   {:light-node :light-node-cid :full-node :full-node-cid
