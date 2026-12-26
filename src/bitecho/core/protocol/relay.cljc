@@ -99,6 +99,7 @@
     :register-home-set
     :query-chain-state :rpc-req :rpc-res
     :lock-intent :release-intent :refund-intent :settle-intent
+    :htlc-lock :htlc-claim :htlc-refund
     :bounty-create :bounty-settle
     :vault-create :vault-spend :vault-spend-dac-issue :vault-spend-dac-spend :vault-spend-dac-revoke
     :reconfigure-membership :anchor-to-parent :anchor-subnet

@@ -203,6 +203,10 @@
   "BIP-054 async peer-RPC response polling (`rpc-responses`) & BIP-056 (`plugin`) verb desugaring table."
   (expand-desugar-table {"rpc-responses" "get" "plugin" "ctl"}))
 
+(def htlc-verb-desugar-table
+  "L-C1B-2 consensus HTLC (`htlc-lock`, `htlc-claim`, `htlc-refund`) verb desugaring table."
+  (expand-desugar-table {"htlc-lock" "lock" "htlc-claim" "spend" "htlc-refund" "spend"}))
+
 (def ^:private domain-subverb-desugar-table
   "Merged lookup map of all non-legacy domain/Stage-C/runner verb desugaring entries."
   (merge runner-alias-desugar-table
@@ -214,7 +218,8 @@
          statusz-verb-desugar-table
          telemetry-archive-verb-desugar-table
          vcs-verb-desugar-table
-         peer-rpc-verb-desugar-table))
+         peer-rpc-verb-desugar-table
+         htlc-verb-desugar-table))
 
 (def ^:private all-desugar-tables
   "Complete merged lookup table across legacy and domain/runner verb desugaring maps."
@@ -273,6 +278,7 @@
    "--claimant" "--claimant-pubkey" "--required-keys" "--min-traces" "--generalized"
    "--deliverable" "--deliverable-file" "--traces" "--traces-file" "--predicate-source"
    "--scope" "--cross-subnet" "--caller-subnet"
+   "--htlc-id" "--hashlock" "--timelock-epoch" "--preimage" "--preimage-hex" "--asset-id" "--pair-role"
    "--keep-alive-eof" "--foreground" "--no-stdio"])
 
 (def ctl-allowed-flags-set
@@ -967,7 +973,26 @@
             {:key "head_cid"      :flags ["--head-cid"] :type :string}
             {:key "reader_pubkey" :flags ["--reader-pubkey"] :type :string}
             {:key "max_snapshots" :flags ["--max-snapshots"] :type :long}
-            {:key "key_epoch"     :flags ["--key-epoch"] :type :long}]}})
+            {:key "key_epoch"     :flags ["--key-epoch"] :type :long}]}
+   "htlc-lock"
+   {:cmd "htlc-lock"
+    :canonical "lock"
+    :flags [{:key "htlc_id"        :flags ["--htlc-id"] :type :string}
+            {:key "receiver"       :flags ["--receiver" "--recipient" "--to"] :type :string}
+            {:key "amount"         :flags ["--amount"] :type :long}
+            {:key "hashlock"       :flags ["--hashlock"] :type :string}
+            {:key "timelock_epoch" :flags ["--timelock-epoch" "--timeout-epoch" "--expires-epoch"] :type :long}
+            {:key "asset_id"       :flags ["--asset-id"] :type :string}
+            {:key "pair_role"      :flags ["--pair-role"] :type :string}]}
+   "htlc-claim"
+   {:cmd "htlc-claim"
+    :canonical "spend"
+    :flags [{:key "htlc_id"  :flags ["--htlc-id"] :type :string}
+            {:key "preimage" :flags ["--preimage" "--preimage-hex"] :type :string}]}
+   "htlc-refund"
+   {:cmd "htlc-refund"
+    :canonical "spend"
+    :flags [{:key "htlc_id" :flags ["--htlc-id"] :type :string}]}})
 
 (defn- build-cmd-map-inner
   "Internal pure helper constructing a JSON command map from verb and arg tokens.
@@ -1916,6 +1941,24 @@
     "key_flags" ["--state-dir" "--relay-url" "--relay-only" "--timeout-ms"]
     "canonical_verb" "get"
     "example" "bitecho-light-node ctl --state-dir /tmp/ln statusz --relay-url https://ns1.bitecho.org/relay/v1"}
+   "htlc-lock"
+   {"summary" "Lock ECH funds into an epoch-timelocked consensus HTLC mirrored by Cell-Shadow."
+    "usage" "bitecho-light-node ctl --state-dir <dir> htlc-lock --htlc-id <id> --receiver <pk> --amount <ech> --hashlock <hex64> --timelock-epoch <ep>"
+    "key_flags" ["--state-dir" "--htlc-id" "--receiver" "--amount" "--hashlock" "--timelock-epoch" "--asset-id" "--pair-role"]
+    "canonical_verb" "lock"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln htlc-lock --htlc-id h1 --receiver echp1... --amount 200 --hashlock <sha256-hex> --timelock-epoch 50"}
+   "htlc-claim"
+   {"summary" "Claim a locked consensus HTLC before timelock expiry by revealing its 32-byte hex preimage."
+    "usage" "bitecho-light-node ctl --state-dir <dir> htlc-claim --htlc-id <id> --preimage <hex64>"
+    "key_flags" ["--state-dir" "--htlc-id" "--preimage" "--preimage-hex"]
+    "canonical_verb" "spend"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln htlc-claim --htlc-id h1 --preimage <32-byte-hex>"}
+   "htlc-refund"
+   {"summary" "Permissionlessly refund an expired consensus HTLC at/after its timelock epoch back to sender."
+    "usage" "bitecho-light-node ctl --state-dir <dir> htlc-refund --htlc-id <id>"
+    "key_flags" ["--state-dir" "--htlc-id"]
+    "canonical_verb" "spend"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln htlc-refund --htlc-id h1"}
    "storage-put"
    {"summary" "Encrypt and publish personal E2EE storage blobs (application/x-bitecho-e2ee-fressian) under :self-path-owner."
     "usage" "bitecho-light-node ctl --state-dir <dir> storage-put --subnet-id <s> [--slot <name>] (--text <str> | --file <f>)"

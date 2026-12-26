@@ -1651,7 +1651,8 @@
   #{"account" "sync-account" "sync" "transfer" "lock-intent" "release-intent" "refund-intent"
     "settle-intent" "signaling-burn" "bounty-create" "bounty-settle"
     "spend-dac-spend" "spend-dac-issue" "spend-dac-revoke"
-    "vault-create" "vault-fund" "vault-status"})
+    "vault-create" "vault-fund" "vault-status"
+    "htlc-lock" "htlc-claim" "htlc-refund"})
 
 (def ^:private mcp-readthrough-verbs
   #{"verify-subnet-anchor" "capability-resolve" "capability-list"

@@ -191,6 +191,7 @@
             [bitecho.fressian-test]
             [bitecho.gate-b1b2-legacy-shims-deletion-test]
             [bitecho.gate-c1b-htlc-cell-shadow-mirror-test]
+            [bitecho.gate-c1b-live-and-lgb1-test]
             [bitecho.gate-e-pre-deletion-hardening-test]
             [bitecho.governance.core-test]
             [bitecho.homoiconic-compression-ratchet-test]

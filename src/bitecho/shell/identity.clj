@@ -6,6 +6,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -407,14 +408,21 @@
         :diagnostics (into (vec diagnostics) (:diagnostics plan))}
 
        (= :ephemeral-memory (:mode plan))
-       (let [seed (crypto/random-bytes 32)
-             provider (kp/make-memory-key-provider seed :ephemeral-memory)
-             kp-map (crypto/pure-ed25519-keypair seed)
-             cert-data (dtls/generate-cert)
-             fp (normalize-fingerprint (:fingerprint cert-data))]
-         (build-jvm-kp-identity-result
-          node-id provider :ephemeral-memory kp-map fp (generate-random-ice-creds node-id fp)
-          cert-data diagnostics nil nil {:ephemeral-keystore? true}))
+       (let [eph-pqc (id-shared/generate-ephemeral-pqc-and-kem)]
+         (if-not (:ok? eph-pqc)
+           {:ok? false
+            :error (:error eph-pqc)
+            :diagnostics (into (vec diagnostics) (:diagnostics eph-pqc))}
+           (let [seed (crypto/random-bytes 32)
+                 provider (kp/make-memory-key-provider seed :ephemeral-memory)
+                 kp-map (crypto/pure-ed25519-keypair seed)
+                 cert-data (dtls/generate-cert)
+                 fp (normalize-fingerprint (:fingerprint cert-data))]
+             (build-jvm-kp-identity-result
+              node-id provider :ephemeral-memory kp-map fp (generate-random-ice-creds node-id fp)
+              cert-data diagnostics (:pqc-live eph-pqc) (:kem-live eph-pqc)
+              {:ephemeral-keystore? true
+               :mldsa65-keypair (:mldsa65-keypair eph-pqc)}))))
 
        ;; Case 1: Encrypted keystore exists -> MUST unlock (fail-closed)
        (= :unlock-encrypted (:mode plan))
@@ -517,24 +525,9 @@
        ;; Case 3: Fresh state-dir + passphrase supplied -> create encrypted keystore.enc.edn
        :else
        (let [_ (.mkdirs identity-dir)
-             fresh-pqc (kp/generate-fresh-mldsa65-metadata)
-             fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
-         (cond
-           (not (:ok? fresh-pqc))
-           {:ok? false
-            :error (or (:error fresh-pqc) :mldsa65-keygen-failed)
-            :diagnostics (conj (vec diagnostics)
-                               (or (:diagnose fresh-pqc)
-                                   {:effect :diagnose :reason :mldsa65-keygen-failed}))}
-
-           (not (:ok? fresh-kem))
-           {:ok? false
-            :error (or (:error fresh-kem) :kem-keygen-failed)
-            :diagnostics (conj (vec diagnostics)
-                               (or (:diagnose fresh-kem)
-                                   {:effect :diagnose :reason :kem-keygen-failed}))}
-
-           :else
+             fresh (id-shared/generate-ephemeral-pqc-and-kem)]
+         (if-not (:ok? fresh)
+           {:ok? false :error (:error fresh) :diagnostics (into (vec diagnostics) (:diagnostics fresh))}
            (let [seed (crypto/random-bytes 32)
                  provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
                  kp-map (crypto/pure-ed25519-keypair seed)
@@ -545,25 +538,17 @@
                                 :key-pem (encode-private-key-pem (:key cert-data))
                                 :fingerprint fp
                                 :ice-creds ice-creds}
-                               (:metadata-patch fresh-pqc)
-                               (:metadata-patch fresh-kem))
+                               (:metadata-patch fresh))
                  sealed-ks (kp/seal-keystore-edn {:pubkey (kp/public-key provider)
                                                   :seed-bytes seed
                                                   :passphrase passphrase
                                                   :iterations kdf-iters
                                                   :created-ms (System/currentTimeMillis)
                                                   :metadata meta-m})
-                 _ (write-atomic-0600-edn! identity-dir enc-file sealed-ks)
-                 pqc-live {:principal-id (:principal-id fresh-pqc)
-                           :sig-alg (:sig-alg fresh-pqc)
-                           :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                           :mldsa65-privkey-bytes (:private-key fresh-pqc)}
-                 kem-live (when (:ok? fresh-kem)
-                            {:kem-keys (:kem-keys fresh-kem)
-                             :kem-member-keys (:member-keys fresh-kem)})]
+                 _ (write-atomic-0600-edn! identity-dir enc-file sealed-ks)]
              (build-jvm-kp-identity-result
               node-id provider :encrypted-keystore-0600 kp-map fp ice-creds cert-data
-              diagnostics pqc-live kem-live nil))))))))
+              diagnostics (:pqc-live fresh) (:kem-live fresh) nil))))))))
 
 (defn- fsync-dir-best-effort!
   [^File dir]

@@ -575,7 +575,9 @@
         :escrow (:escrows st)
         :bounty-escrow (:bounty-escrows st)
         :vault (:vaults st)
-        :htlc (some #(get-in st %) [[:htlcs] [:htlc-ledger :htlcs] [:bridge/htlc :htlcs] [:durable :bridge/htlc :htlcs]])
+        :htlc (let [cands (keep #(let [m (get-in st %)] (when (map? m) m))
+                                [[:htlcs] [:htlc-ledger :htlcs] [:bridge/htlc :htlcs] [:durable :bridge/htlc :htlcs]])]
+                (or (some #(when (seq %) %) cands) (first cands)))
         :voucher-channel (get-in st [:rollup-ledger :escrows])
         nil)
       {}))

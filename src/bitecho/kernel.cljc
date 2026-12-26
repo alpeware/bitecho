@@ -628,6 +628,9 @@
    "submit-vouchers"       [:economy :hub.economy/exec-submit-vouchers]
    "vault-status"          [:economy :hub.economy/exec-vault-status]
    "vault-create"          [:economy :hub.economy/exec-vault-create]
+   "htlc-lock"             [:economy :hub.economy/exec-htlc-lock]
+   "htlc-claim"            [:economy :hub.economy/exec-htlc-claim]
+   "htlc-refund"           [:economy :hub.economy/exec-htlc-refund]
    "spend-dac-issue"       [:economy :hub.economy/exec-spend-dac-issue]
    "spend-dac-list"        [:economy :hub.economy/exec-spend-dac-list]
    "spend-dac-spend"       [:economy :hub.economy/exec-spend-dac-spend]
@@ -751,6 +754,9 @@
         :hub.economy/exec-submit-vouchers (hub-econ/exec-submit-vouchers light-st cmd-with-ts privkey-bytes)
         :hub.economy/exec-vault-status (hub-econ/exec-vault-status light-st cmd-with-ts)
         :hub.economy/exec-vault-create (hub-econ/exec-vault-create light-st cmd-with-ts privkey-bytes)
+        :hub.economy/exec-htlc-lock (hub-econ/exec-htlc-lock light-st cmd-with-ts privkey-bytes opts)
+        :hub.economy/exec-htlc-claim (hub-econ/exec-htlc-claim light-st cmd-with-ts privkey-bytes opts)
+        :hub.economy/exec-htlc-refund (hub-econ/exec-htlc-refund light-st cmd-with-ts privkey-bytes opts)
         :hub.economy/exec-spend-dac-issue (hub-econ/exec-spend-dac-issue light-st cmd-with-ts privkey-bytes)
         :hub.economy/exec-spend-dac-list (hub-econ/exec-spend-dac-list light-st cmd-with-ts)
         :hub.economy/exec-spend-dac-spend (hub-econ/exec-spend-dac-spend light-st cmd-with-ts privkey-bytes opts)

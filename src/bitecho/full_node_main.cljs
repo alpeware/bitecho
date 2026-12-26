@@ -1075,15 +1075,23 @@
                              {:error (:error plan) :detail (:detail plan) :hint (:hint plan)})))
 
            (= :ephemeral-memory (:mode plan))
-           (let [kp-map (crypto/generate-keypair)
-                 pk-hex (str/lower-case (kp->pk-hex kp-map))
-                 sk-hex (str/lower-case (basalt/bytes->hex (kp->sk kp-map)))
-                 seed (kp/extract-ed25519-seed (kp->sk kp-map))]
-             {:pk-hex pk-hex
-              :sk-hex sk-hex
-              :key-provider (kp/make-memory-key-provider seed :ephemeral-memory)
-              :tier :ephemeral-memory
-              :write-plaintext? false})
+           (let [eph-pqc (id-shared/generate-ephemeral-pqc-and-kem)]
+             (when-not (:ok? eph-pqc)
+               (doseq [d (:diagnostics eph-pqc)] (emit-diag! d))
+               (throw (ex-info (str "Ephemeral PQC/KEM keygen failed: " (name (or (:error eph-pqc) :mldsa65-keygen-failed)))
+                               {:error (or (:error eph-pqc) :mldsa65-keygen-failed)
+                                :diagnostics (:diagnostics eph-pqc)})))
+             (let [kp-map (crypto/generate-keypair)
+                   pk-hex (str/lower-case (kp->pk-hex kp-map))
+                   sk-hex (str/lower-case (basalt/bytes->hex (kp->sk kp-map)))
+                   seed (kp/extract-ed25519-seed (kp->sk kp-map))]
+               (merge {:pk-hex pk-hex
+                       :sk-hex sk-hex
+                       :key-provider (kp/make-memory-key-provider seed :ephemeral-memory)
+                       :tier :ephemeral-memory
+                       :mldsa65-keypair (:mldsa65-keypair eph-pqc)}
+                      (:pqc-live eph-pqc)
+                      (:kem-live eph-pqc))))
 
            (= :unlock-encrypted (:mode plan))
            (let [ks-map (read-ed-map enc-file)
@@ -1103,8 +1111,7 @@
               :metadata (:metadata res)
               :mldsa65-keypair (:mldsa65-keypair res)
               :principal-id (:principal-id res)
-              :sig-alg (:sig-alg res)
-              :write-plaintext? false})
+              :sig-alg (:sig-alg res)})
 
            (= :migrate-legacy-to-encrypted (:mode plan))
            (let [pk-hex (str/lower-case (str/trim (:pubkey-hex combined)))
@@ -1122,24 +1129,17 @@
              {:pk-hex pk-hex
               :sk-hex sk-hex
               :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-              :tier :encrypted-keystore-0600
-              :write-plaintext? false})
+              :tier :encrypted-keystore-0600})
 
            :else
            (let [kp-map (crypto/generate-keypair)
                  pk-hex (str/lower-case (kp->pk-hex kp-map))
                  sk-hex (str/lower-case (basalt/bytes->hex (kp->sk kp-map)))
-                 seed (kp/extract-ed25519-seed (kp->sk kp-map))
-                 sealed-ks (kp/seal-keystore-edn {:pubkey pk-hex
-                                                  :seed-bytes seed
-                                                  :passphrase passphrase
-                                                  :created-ms (.now js/Date)})
-                 _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)]
+                 seed (kp/extract-ed25519-seed (kp->sk kp-map))]
              {:pk-hex pk-hex
               :sk-hex sk-hex
               :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-              :tier :encrypted-keystore-0600
-              :write-plaintext? false}))
+              :tier :encrypted-keystore-0600}))
          pk-hex (:pk-hex ed-res)
          sk-hex (:sk-hex ed-res)
          pk-bytes (basalt/hex->bytes pk-hex)
@@ -1152,16 +1152,8 @@
          cert-pem (if has-dtls? (:cert-pem eff-combined) (:cert-pem gen-cert))
          key-pem (if has-dtls? (:key-pem eff-combined) (:key-pem gen-cert))
          fp (core-mesh/normalize-fingerprint (if has-dtls? (:fingerprint eff-combined) (:fingerprint gen-cert)))
-         persisted-ice (or (:ice-creds eff-combined)
-                           (when (and (:ice-ufrag eff-combined) (:ice-pwd eff-combined))
-                             {:ufrag (:ice-ufrag eff-combined) :pwd (:ice-pwd eff-combined)}))
-         ice-creds (if (and (map? persisted-ice)
-                            (string? (:ufrag persisted-ice))
-                            (string? (:pwd persisted-ice))
-                            (not (str/blank? (:ufrag persisted-ice)))
-                            (not (str/blank? (:pwd persisted-ice))))
-                     persisted-ice
-                     (generate-random-ice-creds))
+         ice-creds (or (id-shared/resolve-persisted-ice-creds eff-combined)
+                       (generate-random-ice-creds))
          _ (when (and (= :encrypted-keystore-0600 (:tier ed-res))
                       (not has-enc?)
                       (not (str/blank? (str passphrase))))
@@ -1174,48 +1166,27 @@
                                                                :key-pem key-pem
                                                                :fingerprint fp
                                                                :ice-creds ice-creds}})]
-               (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)))
-         needs-write? (and (:write-plaintext? ed-res)
-                           (or (not (and (map? id-map)
-                                         (:pubkey-hex id-map)
-                                         (:privkey-hex id-map)
-                                         (:cert-pem id-map)
-                                         (:key-pem id-map)
-                                         (:fingerprint id-map)
-                                         (:ice-creds id-map)))
-                               (not= ice-creds (:ice-creds id-map))))]
-     (when needs-write?
-       (try
-         (node-shell/atomic-write-file! id-file
-                                        (pr-str {:pubkey-hex pk-hex
-                                                 :privkey-hex sk-hex
-                                                 :cert-pem cert-pem
-                                                 :key-pem key-pem
-                                                 :fingerprint fp
-                                                 :ice-creds ice-creds})
-                                        0600)
-         (catch :default e
-           (when shell-atom
-             (apply-shell-event! shell-atom {:type :diagnose :reason :identity-write-failed :detail (.-message e)})))))
-     {:node-id node-id
-      :key-provider (:key-provider ed-res)
-      :keystore-security-tier (:tier ed-res)
-      :raw-pubkey-hex (kp/public-key (:key-provider ed-res))
-      :pubkey-hex pk-hex
-      :privkey-hex sk-hex
-      :pubkey-bytes pk-bytes
-      :privkey-bytes sk-bytes
-      :keypair {:public pk-bytes :private sk-bytes}
-      :mldsa65-keypair (:mldsa65-keypair ed-res)
-      :principal-id (:principal-id ed-res)
-      :sig-alg (or (:sig-alg ed-res) "ed25519")
-      :cert-pem cert-pem
-      :key-pem key-pem
-      :fingerprint fp
-      :ice-creds ice-creds
-      :cert-data {:cert cert-pem
-                  :key key-pem
-                  :fingerprint fp}})))
+               (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)))]
+     (merge {:node-id node-id
+             :key-provider (:key-provider ed-res)
+             :keystore-security-tier (:tier ed-res)
+             :raw-pubkey-hex (kp/public-key (:key-provider ed-res))
+             :pubkey-hex pk-hex
+             :privkey-hex sk-hex
+             :pubkey-bytes pk-bytes
+             :privkey-bytes sk-bytes
+             :keypair {:public pk-bytes :private sk-bytes}
+             :mldsa65-keypair (:mldsa65-keypair ed-res)
+             :principal-id (:principal-id ed-res)
+             :sig-alg (or (:sig-alg ed-res) "ed25519")
+             :cert-pem cert-pem
+             :key-pem key-pem
+             :fingerprint fp
+             :ice-creds ice-creds
+             :cert-data {:cert cert-pem
+                         :key key-pem
+                         :fingerprint fp}}
+            (select-keys ed-res [:mldsa65-pk-hex :mldsa65-privkey-bytes :kem-keys :kem-member-keys])))))
 
 ;; =============================================================================
 ;; 5. Unified Subnet Runtime Helpers

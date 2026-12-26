@@ -740,6 +740,7 @@
     "broadcast" "rendezvous-offer" "rendezvous-accept" "send" "close"
     "rpc" "repl" "rpc-respond"
     "transfer" "settle-intent" "lock-intent" "release-intent" "refund-intent"
+    "htlc-lock" "htlc-claim" "htlc-refund"
     "query-chain-state" "submit-vouchers" "dac-attach" "dac-revoke"
     "vault-create" "spend-dac-issue" "spend-dac-spend" "spend-dac-revoke"
     "directory-register" "anchor-subnet" "epoch-tick"

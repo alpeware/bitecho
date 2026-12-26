@@ -461,6 +461,9 @@
     :lock-intent
     :release-intent
     :refund-intent
+    :htlc-lock
+    :htlc-claim
+    :htlc-refund
     :reconfigure-membership
     :vault-create
     :vault-spend

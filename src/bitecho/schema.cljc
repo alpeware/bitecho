@@ -590,6 +590,7 @@
     "--price" "--price-max" "--price-echo" "--price-ech" "--settlement-mode" "--recipient-principal" "--service" "--threshold" "--op" "--nonce" "--hex"
     "--allowed-ops" "--scopes" "--stewards" "--members" "--bundle"
     "--escrow-id" "--bounty-id" "--proposal-id" "--vote" "--target" "--home-node"
+    "--htlc-id" "--hashlock" "--timelock-epoch" "--preimage" "--preimage-hex" "--asset-id" "--pair-role"
     "--allowlist" "--deliverable-hash" "--format"
     "--stun-servers" "--trusted-dac-anchors" "--trusted-deploy-authorities"
     "--trusted-directory-pubkeys" "--pin-version" "--auto-update-pointer"

@@ -497,7 +497,10 @@
     :vault-spend-dac-spend
     :vault-spend-dac-revoke
     :bounty-create
-    :bounty-settle})
+    :bounty-settle
+    :htlc-lock
+    :htlc-claim
+    :htlc-refund})
 
 (defn canonicalize-for-signing
   "Recursively converts a data structure into a content-deterministic
@@ -706,8 +709,9 @@
           (let [unsigned-ev (reduce-kv assoc (sorted-map)
                                        (fressian/strip-untrusted-crypto-tags
                                         (dissoc event :sender :sender-pubkey-bytes :rng
-                                                :signature :principal-proof "principal_proof"
-                                                :protocol-version :dac)))
+                                                :signature "signature" :principal-proof "principal_proof"
+                                                :protocol-version :dac
+                                                :envelope-version "envelope-version" "envelope_version")))
                 ev-bytes (fressian/encode-canonical unsigned-ev)
                 dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
             (true? (:ok? (principal/verify-principal-proof
@@ -996,6 +1000,20 @@
                                           :maintainer-pubkey m-pub
                                           :sender-pubkey-bytes agent-pub-bytes
                                           :rng (make-event-rng)))))
+
+                           (:htlc-lock :htlc-claim :htlc-refund)
+                           (let [hid (:htlc-id base-event)
+                                 actor (case ev-type :htlc-lock (:payer base-event) :htlc-claim (:caller base-event) nil)
+                                 v1? (and (string? actor) (str/starts-with? (str/lower-case actor) "echp1"))
+                                 auth? (or (= :htlc-refund ev-type)
+                                           (if v1?
+                                             (verify-v1-event-principal-proof? base-event actor opts)
+                                             (or (nil? actor) (= actor agent-pub-hex))))
+                                 eff-actor (if v1? actor agent-pub-hex)]
+                             (when (and auth? (string? hid) (not (str/blank? hid)))
+                               (cond-> (assoc base-event :sender agent-pub-hex :sender-pubkey-bytes agent-pub-bytes :rng (make-event-rng))
+                                 (= :htlc-lock ev-type) (assoc :payer eff-actor)
+                                 (= :htlc-claim ev-type) (assoc :caller eff-actor))))
 
                            :query-chain-state
                            (let [q-pk (or (:pubkey base-event) agent-pub-hex)
@@ -2510,7 +2528,10 @@
     :vault-spend-dac-spend
     :vault-spend-dac-revoke
     :bounty-create
-    :bounty-settle})
+    :bounty-settle
+    :htlc-lock
+    :htlc-claim
+    :htlc-refund})
 
 (defn valid-network-event?
   "Validates if an incoming event map from the external network is in the whitelist."

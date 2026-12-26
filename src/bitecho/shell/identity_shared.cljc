@@ -77,6 +77,30 @@
                     (seq arch-kboxes)
                     (assoc :archival-keyboxes arch-kboxes)))))))))))
 
+(defn generate-ephemeral-pqc-and-kem
+  "Pure Sans-IO helper (`L-GB-1`) generating fresh in-memory ML-DSA-65 + hybrid KEM keys
+   on `:ephemeral-memory` or fresh encrypted keystore birth (zero disk writes). Fails closed on error."
+  ([] (generate-ephemeral-pqc-and-kem {}))
+  ([opts]
+   (let [p (kp/generate-fresh-mldsa65-metadata (select-keys opts [:mldsa65-seed-bytes]))
+         k (when (:ok? p)
+             (kp/generate-fresh-kem-keys-metadata (select-keys opts [:x25519-seed-bytes :mlkem768-seed-bytes :kem-seq])))
+         fail (fn [r d]
+                {:ok? false :error (or (:error r) d)
+                 :diagnostics [(or (:diagnose r) {:effect :diagnose :reason d})]})]
+     (cond
+       (not (:ok? p)) (fail p :mldsa65-keygen-failed)
+       (not (:ok? k)) (fail k :kem-keygen-failed)
+       :else
+       {:ok? true
+        :metadata-patch (merge (:metadata-patch p) (:metadata-patch k))
+        :pqc-live {:principal-id (:principal-id p) :sig-alg (:sig-alg p)
+                   :mldsa65-pk-hex (:pk-hex p) :mldsa65-privkey-bytes (:private-key p)}
+        :mldsa65-keypair {:public-key (:public-key p) :private-key (:private-key p)
+                          :pk-hex (:pk-hex p) :principal-id (:principal-id p)
+                          :kdesc {:alg :mldsa65 :pk-bytes (:public-key p)}}
+        :kem-live {:kem-keys (:kem-keys k) :kem-member-keys (:member-keys k)}}))))
+
 (defn valid-ice-creds?
   "True iff `ice` is a map with non-blank `:ufrag` and `:pwd` strings."
   [ice]

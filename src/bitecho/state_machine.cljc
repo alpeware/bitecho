@@ -4,6 +4,7 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bridge.htlc :as htlc]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.contagion.core :as contagion]
@@ -54,7 +55,7 @@
                        :cljs (js/Uint8Array. (clj->js x)))
     :else empty-bytes))
 
-(declare apply-payload-to-ledger execute-finalized-blocks derive-authoritative-roles)
+(declare apply-payload-to-ledger execute-finalized-blocks derive-authoritative-roles htlc-apply-tx)
 
 (def max-receipt-age-epochs
   "Maximum epoch age for executable/gossiped receipts before rejection as stale (F-D29-10, A-CARB-D29-1)."
@@ -76,7 +77,9 @@
   "Returns the canonical Fressian bytes of a receipt for signing/verification
    with :signature / \"signature\" omitted."
   [receipt]
-  (fressian/encode-canonical (dissoc receipt :signature "signature" :principal-proof "principal_proof")))
+  (fressian/encode-canonical (dissoc receipt :sender :sender-pubkey-bytes :rng :protocol-version :dac
+                                     :signature "signature" :principal-proof "principal_proof"
+                                     :envelope-version "envelope-version" "envelope_version")))
 
 (defn verify-receipt-sig?
   "Verifies that :signature on receipt is a valid Ed25519 signature over
@@ -105,7 +108,8 @@
    (reduce-kv assoc (sorted-map)
               (fressian/strip-untrusted-crypto-tags
                (dissoc receipt :sender :sender-pubkey-bytes :rng :signature "signature"
-                       :principal-proof "principal_proof" :protocol-version :dac)))))
+                       :principal-proof "principal_proof" :protocol-version :dac
+                       :envelope-version "envelope-version" "envelope_version")))))
 
 (defn- receipt-sig-valid-or-exempt?
   "Returns true if the receipt signature (or ML-DSA-65 `:principal-proof`) is valid for
@@ -553,7 +557,8 @@
                                  acc))
                              0 pending)
         lock-debit (reduce (fn [acc r]
-                             (if (and (= (:type r) :lock-intent) (= (resolve-ledger-id state (:payer r)) pk))
+                             (if (and (contains? #{:lock-intent :htlc-lock} (:type r))
+                                      (= (resolve-ledger-id state (or (:payer r) (:sender r))) pk))
                                (+ acc (long (or (:amount r) 0)) (long (or (:burn-amount r) 0)))
                                acc))
                            0 pending)
@@ -1483,11 +1488,14 @@
        :vault-spend-dac-revoke (if v2-prio? 2 9)
        :settle-intent 3
        :lock-intent 4
+       :htlc-lock 4
        :bounty-create 4
        :release-intent 5
+       :htlc-claim 5
        :bounty-settle 5
        :vault-spend-dac-spend (if v2-prio? 5 9)
        :refund-intent 6
+       :htlc-refund 6
        :voucher 7
        :transcript 8
        9))))
@@ -3088,6 +3096,10 @@
                                            :else
                                            (update s :failed-receipts-count (fnil inc 0))))
 
+                                       (:htlc-lock :htlc-claim :htlc-refund)
+                                       (let [res (htlc-apply-tx s r closing-ep)]
+                                         (if (:ok? res) (:state res) (update s :failed-receipts-count (fnil inc 0))))
+
                                        :vault-create
                                        (let [signed-ep (long (or (:created-epoch r) closing-ep))
                                              skew-ok? (<= (abs (- closing-ep signed-ep)) 5)]
@@ -4065,12 +4077,7 @@
                                           (= payer-hex sender-hex)
                                           (= payer-hex (resolve-ledger-id state sender-hex)))]
                   (if (and sender-matches? (map? pproof))
-                    (let [unsigned-ev (reduce-kv assoc (sorted-map)
-                                                 (fressian/strip-untrusted-crypto-tags
-                                                  (dissoc event :sender :sender-pubkey-bytes :rng
-                                                          :signature :principal-proof "principal_proof"
-                                                          :protocol-version :dac)))
-                          ev-bytes (fressian/encode-canonical unsigned-ev)
+                    (let [ev-bytes (pqc-receipt-signing-bytes event)
                           dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
                           ver (principal/verify-principal-proof payer-hex ev-bytes pproof dsa-prov
                                                                 {:context :tx :allow-v0? false})]
@@ -4881,6 +4888,18 @@
                            (= m-id escrow-m-id)))
                   (map? claim)
                   (receipt-sig-valid-or-exempt? state receipt m-id)))
+
+           (:htlc-lock :htlc-claim :htlc-refund)
+           (let [t (:type receipt)
+                 actor (case t :htlc-lock (or (:payer receipt) (:sender receipt))
+                             :htlc-claim (or (:caller receipt) (:sender receipt)) nil)]
+             (boolean
+              (and (or (= :htlc-refund t)
+                       (and (string? actor) (receipt-sig-valid-or-exempt? state receipt actor)))
+                   (or (not= :htlc-lock t) (not= :ECHO (or (:asset-id receipt) :ECHO))
+                       (>= (spendable-balance state (resolve-ledger-id state actor))
+                           (long (or (:amount receipt) 0))))
+                   (:ok? (htlc-apply-tx state receipt cur-ep)))))
 
            :vault-create
            (boolean (:ok? (vault/create-vault (with-state-network-uri state) receipt)))
@@ -5988,6 +6007,81 @@
     {:state st'
      :commands (mapv #(assoc % :type :diagnose) fx)}))
 
+(defn- htlc-hex [x] (when x (if (string? x) x (basalt/bytes->hex x))))
+
+(defn- htlc-claim-state
+  [state hid cur-ep]
+  (if (contains? (get-in state [:durable :bridge/htlc :htlcs]) hid)
+    state
+    (if-let [pl (some #(when (and (= :htlc-lock (:type %)) (= hid (:htlc-id %))) %) (:pending-receipts state))]
+      (or (:state (htlc/apply-consensus-htlc-lock
+                   state (assoc pl
+                                :sender (resolve-ledger-id state (or (:payer pl) (:sender pl)))
+                                :receiver (resolve-ledger-id state (:receiver pl))
+                                :current-epoch cur-ep)))
+          state)
+      state)))
+
+(defn- htlc-apply-tx
+  [state r cur-ep]
+  (case (:type r)
+    :htlc-lock (htlc/apply-consensus-htlc-lock
+                state (assoc r
+                             :sender (resolve-ledger-id state (or (:payer r) (:sender r)))
+                             :receiver (resolve-ledger-id state (:receiver r))
+                             :current-epoch cur-ep))
+    :htlc-claim (htlc/apply-consensus-htlc-claim
+                 (htlc-claim-state state (:htlc-id r) cur-ep)
+                 (assoc r :caller (resolve-ledger-id state (or (:caller r) (:sender r))) :current-epoch cur-ep))
+    :htlc-refund (htlc/apply-consensus-htlc-refund state (assoc r :current-epoch cur-ep))))
+
+(defn- htlc-actor-authorized?
+  [state event actor-id sender-hex]
+  (let [rot-reg (:rotation-registry state)]
+    (cond
+      (and rot-reg (string? actor-id) (not (:ok? (principal/check-dual-identity-write rot-reg actor-id)))) false
+      (and (string? actor-id) (string/starts-with? (string/lower-case actor-id) "echp1"))
+      (payer-write-authorized? state event actor-id sender-hex)
+      :else (or (nil? sender-hex) (= actor-id sender-hex) (verify-receipt-sig? event actor-id)))))
+
+(defn- handle-htlc-event
+  "L-C1B-2: Thin pure consensus admission & execution reducer for `:htlc-lock`, `:htlc-claim`, `:htlc-refund`."
+  [state event]
+  (let [ev-type (:type event)
+        cur-ep (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
+                       (:epoch state) (or (:epoch event) (:epoch state) 0)))
+        sender-hex (htlc-hex (:sender event))
+        actor-hex (case ev-type
+                    :htlc-lock (htlc-hex (or (:payer event) (:sender event)))
+                    :htlc-claim (htlc-hex (or (:caller event) (:sender event)))
+                    nil)
+        rcpt (cond-> (select-keys event [:type :receipt-id :htlc-id :payer :receiver :asset-id :amount
+                                         :hashlock :timelock-epoch :pair-role :caller :preimage :epoch
+                                         :signature :principal-proof])
+               (= :htlc-lock ev-type) (assoc :payer actor-hex)
+               (= :htlc-claim ev-type) (assoc :caller actor-hex))
+        reject #(do {:state state
+                     :commands [{:type :diagnose :effect :diagnose :reason :htlc-tx-rejected :verb ev-type :error %}]})]
+    (cond
+      (and (not= :htlc-refund ev-type) (not (htlc-actor-authorized? state event actor-hex sender-hex)))
+      (reject :htlc-unauthorized)
+
+      (and (= :htlc-lock ev-type) (consensus-mode? state) (= :ECHO (or (:asset-id rcpt) :ECHO))
+           (< (spendable-balance state (resolve-ledger-id state actor-hex)) (long (or (:amount rcpt) 0))))
+      (reject :htlc-insufficient-balance)
+
+      :else
+      (let [res (htlc-apply-tx state rcpt cur-ep)]
+        (if-not (:ok? res)
+          (reject (:error res))
+          (if (consensus-mode? state)
+            (let [rid (or (:receipt-id rcpt) (str (name ev-type) ":" (:htlc-id rcpt)))
+                  staged (stage-receipt state (assoc rcpt :receipt-id rid :type ev-type))]
+              (if (:ok? staged)
+                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                (reject :htlc-stage-failed)))
+            {:state (:state res) :commands []}))))))
+
 (defn- attach-cell-shadow-mirror
   "Wave 50: Mirrors legacy locked-value transitions into ephemeral `:cell-shadow` when
    `:shadow-read-only` is active. Zero-overhead no-op when disabled; never mutates consensus fields."
@@ -6084,6 +6178,7 @@
          :lock-intent (handle-lock-intent state event)
          :release-intent (handle-release-intent state event)
          :refund-intent (handle-refund-intent state event)
+         (:htlc-lock :htlc-claim :htlc-refund) (handle-htlc-event state event)
          :bounty-create
          (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
                       (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-rcpt-" (:bounty-id event))))
