@@ -333,6 +333,29 @@
       (catch #?(:clj Exception :cljs :default) _
         {:ok? false :error :invalid-passphrase-or-corrupt}))))
 
+(defn derive-cold-boot-mldsa65-signer
+  "Pure helper deriving a deterministic ephemeral ML-DSA-65 transport signer for unrotated
+   cold-boot unlocked identities (no rotated `echp1` `:principal-id`), matching browser
+   `hydrate-browser-live-mldsa65!`. Returns `nil` when locked or rotated without ML-DSA-65 SK."
+  [ident pqc-opts]
+  (let [exp-pid (or (:principal-id pqc-opts) (:principal-id ident))
+        rotated? (and (string? exp-pid) (not (str/blank? exp-pid))
+                      (str/starts-with? (str/lower-case (str/trim exp-pid)) "echp1"))
+        prov (:key-provider ident)
+        raw-sk (or (:privkey-bytes ident) (get-in ident [:keypair :private-key]) (get-in ident [:keypair :private]))]
+    (when (and (not rotated?) (not (:disable-derived-mldsa65? ident)) (or prov raw-sk))
+      (when-let [seed (or (when prov
+                            (try (derive-domain-key prov "bitecho-bip047-mldsa65-seed-v2")
+                                 (catch #?(:clj Throwable :cljs :default) _ nil)))
+                          (when (fressian/bytes? raw-sk)
+                            (crypto/sha256 (fressian/concat-bytes (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2:") raw-sk))))]
+        (let [dkp (try (pqc/mldsa65-keygen-deterministic seed) (catch #?(:clj Throwable :cljs :default) _ nil))]
+          (when (:ok? dkp)
+            {:signer-alg :mldsa65
+             :signer-pk (:public-key dkp)
+             :signer-sk (:private-key dkp)
+             :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))))
+
 (defn open-keystore-mldsa65
   "Purely reconstructs and verifies an independent ML-DSA-65 keypair stored in
    `(:metadata opened-ks)` (`:mldsa65-seed-hex`, `:principal-id`, `:sig-alg`).

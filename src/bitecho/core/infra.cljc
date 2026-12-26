@@ -230,26 +230,19 @@
   [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids hosted-subnets publish-policy]}]
   (let [sid (or subnet-id "bitecho.org/infra")
         hosted (into #{(str sid)} (map str (or hosted-subnets default-hosted-subnets)))
-        anchors (set (map #(str/lower-case (str/trim (str %))) trust-anchors))
-        cold-pk (when (non-blank-str? cold-pubkey)
-                  (str/lower-case (str/trim cold-pubkey)))
-        dom-pk (when (non-blank-str? domain-pubkey)
-                 (str/lower-case (str/trim domain-pubkey)))
-        k-cold (str/lower-case (str/trim k-cold-root-pubkey))
-        k-nexus (str/lower-case (str/trim k-nexus-builder-pubkey))
-        k-axiom (str/lower-case (str/trim k-axiom-steward-pubkey))
-        k-lumen (str/lower-case (str/trim k-lumen-researcher-pubkey))
-        k-vector (str/lower-case (str/trim k-vector-agent-pubkey))
-        k-prism (str/lower-case (str/trim k-prism-agent-pubkey))
+        norm-k #(str/lower-case (str/trim (str %)))
+        anchors (into #{} (map norm-k) trust-anchors)
+        cold-pk (when (non-blank-str? cold-pubkey) (norm-k cold-pubkey))
+        dom-pk (when (non-blank-str? domain-pubkey) (norm-k domain-pubkey))
+        [k-cold k-nexus k-axiom k-lumen k-vector k-prism]
+        (mapv norm-k [k-cold-root-pubkey k-nexus-builder-pubkey k-axiom-steward-pubkey
+                      k-lumen-researcher-pubkey k-vector-agent-pubkey k-prism-agent-pubkey])
         cold-set (cond-> #{k-cold} cold-pk (conj cold-pk))
         dist-signers (into cold-set [k-nexus])
         releases-signers (into anchors dist-signers)
         pkg-signers (into dist-signers [k-axiom])
         doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector k-prism]))
-        telemetry-signers (into doc-blog-signers
-                                [(str/lower-case (str/trim k-node1-validator-pubkey))
-                                 (str/lower-case (str/trim k-node2-validator-pubkey))
-                                 (str/lower-case (str/trim k-node3-validator-pubkey))])
+        telemetry-signers (into doc-blog-signers (map norm-k [k-node1-validator-pubkey k-node2-validator-pubkey k-node3-validator-pubkey]))
         thresh (long (or threshold (max 1 (min 2 (count anchors)))))
         gov (cond-> {:governance/type (if cold-pk :cold-key-or-quorum :quorum)
                      :threshold thresh
@@ -261,67 +254,38 @@
                       :gate/governance gov}
                (non-blank-str? acme-thumbprint)
                (assoc :gate/acme-thumbprint (str/trim acme-thumbprint)))
-        dns-record-principal (if dom-pk
-                               {:type :pubkey :pubkey dom-pk}
-                               {:type :allowlist :signers anchors})
-        dns-ns-rules [{:pattern "dns/NS/devnet"
-                       :principal {:type :quorum :signers anchors :threshold thresh}}
-                      {:pattern "dns/NS/inc.ingress"
-                       :principal {:type :quorum :signers-path "circles/inc/signers" :threshold thresh}}
-                      {:pattern "dns/NS/*"
-                       :principal {:type :quorum :signers #{} :threshold 2}}
-                      {:pattern "dns/A/*" :principal dns-record-principal}
-                      {:pattern "dns/AAAA/*" :principal dns-record-principal}
-                      {:pattern "dns/TXT/*" :principal dns-record-principal}
-                      {:pattern "dns/CNAME/*" :principal dns-record-principal}
-                      {:pattern "dns/MX/*" :principal dns-record-principal}]
+        dns-record-principal (if dom-pk {:type :pubkey :pubkey dom-pk} {:type :allowlist :signers anchors})
+        pat-rules (fn [princ pats] (mapv (fn [p] {:pattern p :principal princ}) pats))
+        allow-rules (fn [signers pats] (pat-rules {:type :allowlist :signers signers} pats))
+        dns-ns-rules (into [{:pattern "dns/NS/devnet" :principal {:type :quorum :signers anchors :threshold thresh}}
+                            {:pattern "dns/NS/inc.ingress" :principal {:type :quorum :signers-path "circles/inc/signers" :threshold thresh}}
+                            {:pattern "dns/NS/*" :principal {:type :quorum :signers #{} :threshold 2}}]
+                           (pat-rules dns-record-principal ["dns/A/*" "dns/AAAA/*" "dns/TXT/*" "dns/CNAME/*" "dns/MX/*"]))
+        path-acl (vec (concat (pat-rules {:type :governance} ["subnet/policy" "params/*" "circles/*"])
+                              (allow-rules dist-signers ["dist/*"])
+                              (allow-rules releases-signers ["releases/*"])
+                              (allow-rules pkg-signers ["pkg/*"])
+                              (allow-rules doc-blog-signers ["patches/*" "docs/*" "plans/*"])
+                              [{:pattern "keys/*"           :principal {:type :allowlist :signers doc-blog-signers}}]
+                              (allow-rules doc-blog-signers
+                                           ["policy/*" "reviews/*"
+                                            "web/SKILL.md" "web/ONBOARDING.md" "web/index.md" "web/llms.txt" "llms.txt"
+                                            "web/references/*" "web/agents/*" "web/blog/*" "blog/*" "web/bip/*" "bip/*"
+                                            "config/*" "sla/*" "incidents/*" "deploy/*" "research/*"])
+                              (allow-rules telemetry-signers ["telemetry/*"])
+                              (allow-rules releases-signers ["web/app/*"])
+                              (allow-rules anchors ["web/*" "bootstrap"])
+                              [{:pattern "dir/*" :principal {:type :allowlist :signers anchors :threshold 1}}]
+                              (pat-rules {:type :leader} ["acme/challenge/*" "tls/*"])
+                              (allow-rules anchors ["bounty/*" "head/*" "mail/*"])
+                              (pat-rules {:type :self-path-owner} ["storage/<pubkey>/*" "capability/<pubkey>/*" "subnet/*/capability/<pubkey>/*"])
+                              [{:pattern "anchor/*" :principal {:type :anchor-authority-or-dac :signers (into (set anchors) dist-signers)}}]
+                              dns-ns-rules))
         base (cond-> {:subnet/id sid
                       :subnet/parent-id "global"
                       :subnet/hosted-subnets hosted
                       :subnet/gate gate
-                      :subnet/path-acl (into [{:pattern "subnet/policy"    :principal {:type :governance}}
-                                              {:pattern "params/*"         :principal {:type :governance}}
-                                              {:pattern "circles/*"        :principal {:type :governance}}
-                                              {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
-                                              {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
-                                              {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
-                                              {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "keys/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/index.md"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "llms.txt"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/references/*" :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/agents/*"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/blog/*"       :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "blog/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "web/bip/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "bip/*"            :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "config/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "sla/*"            :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "incidents/*"      :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "deploy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "research/*"       :principal {:type :allowlist :signers doc-blog-signers}}
-                                              {:pattern "telemetry/*"      :principal {:type :allowlist :signers telemetry-signers}}
-                                              {:pattern "web/app/*"        :principal {:type :allowlist :signers releases-signers}}
-                                              {:pattern "web/*"            :principal {:type :allowlist :signers anchors}}
-                                              {:pattern "bootstrap"        :principal {:type :allowlist :signers anchors}}
-                                              {:pattern "dir/*"            :principal {:type :allowlist :signers anchors :threshold 1}}
-                                              {:pattern "acme/challenge/*" :principal {:type :leader}}
-                                              {:pattern "tls/*"            :principal {:type :leader}}
-                                              {:pattern "bounty/*"         :principal {:type :allowlist :signers anchors}}
-                                              {:pattern "head/*"           :principal {:type :allowlist :signers anchors}}
-                                              {:pattern "mail/*"           :principal {:type :allowlist :signers anchors}}
-                                              {:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}
-                                              {:pattern "capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                              {:pattern "subnet/*/capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                              {:pattern "anchor/*" :principal {:type :anchor-authority-or-dac :signers (into (set anchors) dist-signers)}}]
-                                             dns-ns-rules)
+                      :subnet/path-acl path-acl
                       :subnet/economy {:economy/mode :none
                                        :economy/burn-floor 0
                                        :economy/settlement-take-bps 0}
@@ -947,109 +911,63 @@
 ;; 5. Artifact Pointer & Blob Normalization
 ;; =============================================================================
 
+(defn- mget
+  [m & ks]
+  (some #(get m %) ks))
+
 (defn normalize-artifact-proof
   "Normalizes an artifact pointer proof map (EDN or JSON keys)."
   [proof]
-  (if (map? proof)
-    (let [raw-type (or (:proof/type proof) (get proof "proof/type") (:type proof) (get proof "type") :self)
-          ptype (if (keyword? raw-type)
-                  raw-type
-                  (keyword (str/replace (str/trim (str raw-type)) #"^:+" "")))]
+  (if-not (map? proof)
+    {:proof/type :self}
+    (let [raw-type (or (mget proof :proof/type "proof/type" :type "type") :self)
+          ptype (if (keyword? raw-type) raw-type (keyword (str/replace (str/trim (str raw-type)) #"^:+" "")))
+          sigs (mget proof :signatures "signatures")
+          agent-pk (mget proof :agent-pubkey "agent_pubkey" "agent-pubkey")
+          pop-sig (mget proof :pop-sig "pop_sig" "pop-sig")
+          c-sub (mget proof :child-subnet "child-subnet" "child_subnet" :proof/child-subnet "proof/child-subnet")
+          m-root (mget proof :merkle-root "merkle-root" "merkle_root" :proof/merkle-root "proof/merkle-root")
+          c-ep (mget proof :child-epoch "child-epoch" "child_epoch" :proof/child-epoch "proof/child-epoch")
+          has-prev? (some #(contains? proof %) [:prev-anchor-cid "prev-anchor-cid" "prev_anchor_cid" :proof/prev-anchor-cid "proof/prev-anchor-cid"])
+          dac (mget proof :dac "dac")]
       (cond-> {:proof/type ptype}
-        (or (:signatures proof) (get proof "signatures"))
-        (assoc :signatures (into {}
-                                 (map (fn [[k v]]
-                                        [(str/lower-case (str/trim (if (keyword? k) (name k) (str k))))
-                                         (str/lower-case (str/trim (str v)))]))
-                                 (or (:signatures proof) (get proof "signatures"))))
-        (or (:agent-pubkey proof) (get proof "agent_pubkey") (get proof "agent-pubkey"))
-        (assoc :agent-pubkey (str/lower-case (str/trim (str (or (:agent-pubkey proof) (get proof "agent_pubkey") (get proof "agent-pubkey"))))))
-        (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))
-        (assoc :pop-sig (str/lower-case (str/trim (str (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))))))
-        (or (:child-subnet proof) (get proof "child-subnet") (get proof "child_subnet") (:proof/child-subnet proof) (get proof "proof/child-subnet"))
-        (assoc :child-subnet (str (or (:child-subnet proof) (get proof "child-subnet") (get proof "child_subnet") (:proof/child-subnet proof) (get proof "proof/child-subnet"))))
-        (or (:merkle-root proof) (get proof "merkle-root") (get proof "merkle_root") (:proof/merkle-root proof) (get proof "proof/merkle-root"))
-        (assoc :merkle-root (str (or (:merkle-root proof) (get proof "merkle-root") (get proof "merkle_root") (:proof/merkle-root proof) (get proof "proof/merkle-root"))))
-        (or (some? (:child-epoch proof)) (contains? proof "child-epoch") (contains? proof "child_epoch") (some? (:proof/child-epoch proof)) (contains? proof "proof/child-epoch"))
-        (assoc :child-epoch (parse-long-safe (or (:child-epoch proof) (get proof "child-epoch") (get proof "child_epoch") (:proof/child-epoch proof) (get proof "proof/child-epoch")) 0))
-        (or (contains? proof :prev-anchor-cid) (contains? proof "prev-anchor-cid") (contains? proof "prev_anchor_cid") (contains? proof :proof/prev-anchor-cid) (contains? proof "proof/prev-anchor-cid"))
-        (assoc :prev-anchor-cid (or (:prev-anchor-cid proof) (get proof "prev-anchor-cid") (get proof "prev_anchor_cid") (:proof/prev-anchor-cid proof) (get proof "proof/prev-anchor-cid")))
-        (or (:dac proof) (get proof "dac"))
-        (assoc :dac (or (:dac proof) (get proof "dac")))))
-    {:proof/type :self}))
+        sigs (assoc :signatures (into {} (map (fn [[k v]] [(str/lower-case (str/trim (if (keyword? k) (name k) (str k)))) (str/lower-case (str/trim (str v)))])) sigs))
+        agent-pk (assoc :agent-pubkey (str/lower-case (str/trim (str agent-pk))))
+        pop-sig (assoc :pop-sig (str/lower-case (str/trim (str pop-sig))))
+        c-sub (assoc :child-subnet (str c-sub))
+        m-root (assoc :merkle-root (str m-root))
+        (or (some? c-ep) (some #(contains? proof %) ["child-epoch" "child_epoch" "proof/child-epoch"]))
+        (assoc :child-epoch (parse-long-safe c-ep 0))
+        has-prev? (assoc :prev-anchor-cid (mget proof :prev-anchor-cid "prev-anchor-cid" "prev_anchor_cid" :proof/prev-anchor-cid "proof/prev-anchor-cid"))
+        dac (assoc :dac dac)))))
 
 (defn normalize-artifact-pointer
   "Normalizes an EDN or JSON artifact pointer map into canonical `:pointer/*` keys."
   [raw-p]
-  (let [p (if (and (map? raw-p) (or (map? (:pointer raw-p)) (map? (get raw-p "pointer"))))
-            (or (:pointer raw-p) (get raw-p "pointer"))
-            raw-p)]
+  (let [p (or (when (map? raw-p) (let [inner (mget raw-p :pointer "pointer")] (when (map? inner) inner))) raw-p)]
     (when (map? p)
-      (let [auth (or (:pointer/authority p) (get p "pointer/authority") (:authority p) (get p "authority")
-                     (:pointer/authority-pubkey p) (get p "authority_pubkey"))
-            sub (or (:pointer/subnet p) (get p "pointer/subnet") (:subnet p) (get p "subnet")
-                    (:subnet-id p) (get p "subnet_id") "bitecho.org/infra")
-            path (or (:pointer/path p) (get p "pointer/path") (:path p) (get p "path"))
-            seq-raw (or (:pointer/seq p) (get p "pointer/seq") (:seq p) (get p "seq") 1)
-            seq-num (parse-long-safe seq-raw 1)
-            has-term? (or (contains? p :pointer/leader-term)
-                          (contains? p "pointer/leader-term")
-                          (contains? p :leader-term)
-                          (contains? p "leader_term")
-                          (contains? p "leader-term"))
-            term-raw (or (:pointer/leader-term p) (get p "pointer/leader-term")
-                         (:leader-term p) (get p "leader_term") (get p "leader-term"))
-            has-exp? (or (contains? p :pointer/expires)
-                         (contains? p "pointer/expires")
-                         (contains? p :expires)
-                         (contains? p "expires"))
-            exp-raw (or (:pointer/expires p) (get p "pointer/expires") (:expires p) (get p "expires"))
-            has-ts? (or (contains? p :pointer/timestamp)
-                        (contains? p "pointer/timestamp")
-                        (contains? p :timestamp)
-                        (contains? p "timestamp"))
-            ts-raw (or (:pointer/timestamp p) (get p "pointer/timestamp") (:timestamp p) (get p "timestamp"))
-            raw-target (if (or (contains? p :pointer/target) (contains? p "pointer/target")
-                               (contains? p :target) (contains? p "target")
-                               (contains? p :cid) (contains? p "cid"))
-                         (or (:pointer/target p) (get p "pointer/target")
-                             (:target p) (get p "target")
-                             (:cid p) (get p "cid"))
-                         nil)
-            target (norm-lower-str raw-target)
-            sig (or (:pointer/sig p) (get p "pointer/sig") (:sig p) (get p "sig")
-                    (:pointer/signature p) (get p "signature"))
-            proof (normalize-artifact-proof
-                   (or (:pointer/proof p) (get p "pointer/proof") (:proof p) (get p "proof")))
-            mode-raw (or (:pointer/mode p) (get p "pointer/mode") (:mode p) (get p "mode"))
-            mode (when (some? mode-raw)
-                   (let [m (keyword (str/lower-case (str/trim (if (keyword? mode-raw)
-                                                                (name mode-raw)
-                                                                (str mode-raw)))))]
-                     m))
-            prev-cid (norm-lower-str (or (:pointer/prev-cid p) (get p "pointer/prev-cid")
-                                         (:prev-cid p) (get p "prev-cid")))
-            anchor-cid (norm-lower-str (or (:pointer/anchor-cid p) (get p "pointer/anchor-cid")
-                                           (:anchor-cid p) (get p "anchor-cid")))
-            depth-raw (or (:pointer/chain-depth p) (get p "pointer/chain-depth")
-                          (:chain-depth p) (get p "chain-depth"))
-            has-depth? (or (contains? p :pointer/chain-depth)
-                           (contains? p "pointer/chain-depth")
-                           (contains? p :chain-depth)
-                           (contains? p "chain-depth"))
-            sig-alg-raw (or (:pointer/sig-alg p) (get p "pointer/sig-alg")
-                            (:sig-alg p) (get p "sig_alg") (get p "sig-alg"))
+      (let [auth (mget p :pointer/authority "pointer/authority" :authority "authority" :pointer/authority-pubkey "authority_pubkey")
+            sub (or (mget p :pointer/subnet "pointer/subnet" :subnet "subnet" :subnet-id "subnet_id") "bitecho.org/infra")
+            path (mget p :pointer/path "pointer/path" :path "path")
+            seq-num (parse-long-safe (or (mget p :pointer/seq "pointer/seq" :seq "seq") 1) 1)
+            term-raw (mget p :pointer/leader-term "pointer/leader-term" :leader-term "leader_term" "leader-term")
+            exp-raw (mget p :pointer/expires "pointer/expires" :expires "expires")
+            ts-raw (mget p :pointer/timestamp "pointer/timestamp" :timestamp "timestamp")
+            target (norm-lower-str (mget p :pointer/target "pointer/target" :target "target" :cid "cid"))
+            sig (mget p :pointer/sig "pointer/sig" :sig "sig" :pointer/signature "signature")
+            proof (normalize-artifact-proof (mget p :pointer/proof "pointer/proof" :proof "proof"))
+            mode-raw (mget p :pointer/mode "pointer/mode" :mode "mode")
+            mode (when (some? mode-raw) (keyword (str/lower-case (str/trim (if (keyword? mode-raw) (name mode-raw) (str mode-raw))))))
+            prev-cid (norm-lower-str (mget p :pointer/prev-cid "pointer/prev-cid" :prev-cid "prev-cid"))
+            anchor-cid (norm-lower-str (mget p :pointer/anchor-cid "pointer/anchor-cid" :anchor-cid "anchor-cid"))
+            depth-raw (mget p :pointer/chain-depth "pointer/chain-depth" :chain-depth "chain-depth")
+            sig-alg-raw (mget p :pointer/sig-alg "pointer/sig-alg" :sig-alg "sig_alg" "sig-alg")
             sig-alg (when (some? sig-alg-raw)
-                      (let [s (str/lower-case (str/trim (if (keyword? sig-alg-raw)
-                                                          (name sig-alg-raw)
-                                                          (str/replace (str sig-alg-raw) #"^:+" ""))))]
+                      (let [s (str/lower-case (str/trim (if (keyword? sig-alg-raw) (name sig-alg-raw) (str/replace (str sig-alg-raw) #"^:+" ""))))]
                         (when-not (str/blank? s) (keyword s))))
-            dsa-pk (norm-lower-str (or (:pointer/mldsa65-pk p) (get p "pointer/mldsa65-pk")
-                                       (:mldsa65-pk p) (get p "mldsa65_pk") (get p "mldsa65-pk")))
-            dsa-sig (norm-lower-str (or (:pointer/mldsa65-sig p) (get p "pointer/mldsa65-sig")
-                                        (:mldsa65-sig p) (get p "mldsa65_sig") (get p "mldsa65-sig")))
-            dsa-pk-sig (norm-lower-str (or (:pointer/mldsa65-pk-sig p) (get p "pointer/mldsa65-pk-sig")
-                                           (:mldsa65-pk-sig p) (get p "mldsa65_pk_sig") (get p "mldsa65-pk-sig")))]
+            dsa-pk (norm-lower-str (mget p :pointer/mldsa65-pk "pointer/mldsa65-pk" :mldsa65-pk "mldsa65_pk" "mldsa65-pk"))
+            dsa-sig (norm-lower-str (mget p :pointer/mldsa65-sig "pointer/mldsa65-sig" :mldsa65-sig "mldsa65_sig" "mldsa65-sig"))
+            dsa-pk-sig (norm-lower-str (mget p :pointer/mldsa65-pk-sig "pointer/mldsa65-pk-sig" :mldsa65-pk-sig "mldsa65_pk_sig" "mldsa65-pk-sig"))]
         (cond-> {:pointer/authority (when auth (str/lower-case (str/trim (str auth))))
                  :pointer/subnet (str sub)
                  :pointer/path (when path (str/replace (str/trim (str path)) #"^/+" ""))
@@ -1057,28 +975,17 @@
                  :pointer/target target
                  :pointer/proof proof
                  :pointer/sig (when sig (str/lower-case (str/trim (str sig))))}
-          (and has-term? (some? term-raw))
-          (assoc :pointer/leader-term (long (parse-long-safe term-raw 1)))
-          (and has-exp? (some? exp-raw))
-          (assoc :pointer/expires (long (parse-long-safe exp-raw 0)))
-          (and has-ts? (some? ts-raw))
-          (assoc :pointer/timestamp (long (parse-long-safe ts-raw 0)))
-          (some? mode)
-          (assoc :pointer/mode mode)
-          (some? prev-cid)
-          (assoc :pointer/prev-cid prev-cid)
-          (some? anchor-cid)
-          (assoc :pointer/anchor-cid anchor-cid)
-          (and has-depth? (some? depth-raw))
-          (assoc :pointer/chain-depth (long (parse-long-safe depth-raw 0)))
-          (some? sig-alg)
-          (assoc :pointer/sig-alg sig-alg)
-          (some? dsa-pk)
-          (assoc :pointer/mldsa65-pk dsa-pk)
-          (some? dsa-sig)
-          (assoc :pointer/mldsa65-sig dsa-sig)
-          (some? dsa-pk-sig)
-          (assoc :pointer/mldsa65-pk-sig dsa-pk-sig))))))
+          (some? term-raw) (assoc :pointer/leader-term (long (parse-long-safe term-raw 1)))
+          (some? exp-raw) (assoc :pointer/expires (long (parse-long-safe exp-raw 0)))
+          (some? ts-raw) (assoc :pointer/timestamp (long (parse-long-safe ts-raw 0)))
+          (some? mode) (assoc :pointer/mode mode)
+          (some? prev-cid) (assoc :pointer/prev-cid prev-cid)
+          (some? anchor-cid) (assoc :pointer/anchor-cid anchor-cid)
+          (some? depth-raw) (assoc :pointer/chain-depth (long (parse-long-safe depth-raw 0)))
+          (some? sig-alg) (assoc :pointer/sig-alg sig-alg)
+          (some? dsa-pk) (assoc :pointer/mldsa65-pk dsa-pk)
+          (some? dsa-sig) (assoc :pointer/mldsa65-sig dsa-sig)
+          (some? dsa-pk-sig) (assoc :pointer/mldsa65-pk-sig dsa-pk-sig))))))
 
 (defn pointer-requires-target-blob-hydration?
   "MATRIX-V3-15: Pure predicate returning true when `POST /artifact/v1/pointer` or
@@ -2935,11 +2842,14 @@
 
 (defn self-storage-path-owner?
   "Pure predicate returning true iff `artifact-path` is a traversal-free `storage/<owner-pk>/...`
-   path whose `<owner-pk>` matches `reader-pubkey` under canonical key or `rotation-registry`
-   `principal/principal-equal?` comparison (supporting raw64, SPKI88, and rotated `echp1...`)."
+   path whose `<owner-pk>` matches `reader-pubkey` under canonical key, `rotation-registry`
+   `principal/principal-equal?`, OR (when optional `pointer` is supplied) a verified Bug B4
+   inline ML-DSA-65 key-binding on `pointer` for an unrotated Ed25519 authority."
   ([artifact-path reader-pubkey]
-   (self-storage-path-owner? artifact-path reader-pubkey nil))
+   (self-storage-path-owner? artifact-path reader-pubkey nil nil))
   ([artifact-path reader-pubkey rot-reg]
+   (self-storage-path-owner? artifact-path reader-pubkey rot-reg nil))
+  ([artifact-path reader-pubkey rot-reg pointer]
    (boolean
     (when (non-blank-str? reader-pubkey)
       (when-let [clean (sanitize-web-subpath artifact-path)]
@@ -2951,7 +2861,11 @@
                 reader-raw (relay/canonical-raw32-pubkey-hex reader-pubkey)]
             (or (and (some? owner-raw) (some? reader-raw) (= owner-raw reader-raw))
                 (and (not (str/blank? owner-seg))
-                     (principal/principal-equal? owner-seg reader-pubkey rot-reg))))))))))
+                     (principal/principal-equal? owner-seg reader-pubkey rot-reg))
+                (and (map? pointer)
+                     (not (str/blank? owner-seg))
+                     (principal/principal-equal? owner-seg (:pointer/authority pointer) rot-reg)
+                     (data/pointer-inline-mldsa65-binding-valid? pointer reader-pubkey rot-reg))))))))))
 
 (defn evaluate-artifact-read-acl
   "Pure Sans-IO BIP A Wave 2 (U5) read-ACL evaluator for `/artifact/v1/{list,pointer,blob}`.
@@ -2966,7 +2880,7 @@
    - When `:enforce-read-acl?` is explicitly `false`, logs shadow `:diagnose` and admits (for Wave 2a
      compat/rollback only; defaults to `true` fail-closed)."
   [{:keys [subnet-id artifact-path cid subnet-policies reader-pubkey read-auth-ok? read-auth-error
-           public-blob-cids dac current-epoch revoked-dac-ids enforce-read-acl? rotation-registry]}]
+           public-blob-cids dac current-epoch revoked-dac-ids enforce-read-acl? rotation-registry pointer]}]
   (let [norm-cid (normalize-cid cid)
         pub-cids (when (seq public-blob-cids)
                    (into #{} (keep normalize-cid) public-blob-cids))
@@ -2988,7 +2902,7 @@
         (if (:admitted? pub-probe)
           {:admitted? true :policy (:policy pub-probe)}
           (let [self-owner? (and (true? read-auth-ok?)
-                                 (self-storage-path-owner? artifact-path reader-pubkey rotation-registry))
+                                 (self-storage-path-owner? artifact-path reader-pubkey rotation-registry pointer))
                 adm (when (and (not self-owner?) (true? read-auth-ok?))
                       (relay/check-subnet-read-admission relay-st subnet-id reader-pubkey dac current-epoch))]
             (cond
@@ -3081,12 +2995,12 @@
       :else
       (let [self-owner-ptr? (boolean
                              (and (true? read-auth-ok?)
-                                  (some (fn [{:keys [subnet path]}]
+                                  (some (fn [{:keys [subnet path pointer]}]
                                           (let [s (when (non-blank-str? subnet)
                                                     (str/lower-case (str/trim subnet)))]
                                             (and s
                                                  (contains? candidate-subnets s)
-                                                 (self-storage-path-owner? path reader-pubkey rotation-registry))))
+                                                 (self-storage-path-owner? path reader-pubkey rotation-registry pointer))))
                                         ptrs)))
             admitted-sub (when (and (not self-owner-ptr?) (true? read-auth-ok?))
                            (some (fn [sub]

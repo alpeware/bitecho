@@ -1,11 +1,20 @@
 (ns bitecho.storage-pr4-client-voucher-test
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.data :as core-data]
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
+            [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.java.shell :as sh])
             [clojure.string :as str]
@@ -822,3 +831,400 @@
                   "})().catch((e) => { console.error(e); process.exit(1); });")
              res (sh/sh "node" "-e" js-script)]
          (is (= 0 (:exit res)) (str "tracker.js 403 UX check failed: " (:err res) " " (:out res)))))))
+
+;; =============================================================================
+;; Bug B4: Unrotated Ed25519 Pointer Inline ML-DSA-65 Key-Binding under G-A `:v 2`
+;; =============================================================================
+
+(defn- make-b4-unrotated-identity
+  [seed-str]
+  (let [kp-map (crypto/generate-keypair seed-str)
+        pub-spki (str/lower-case (basalt/bytes->hex (:public kp-map)))
+        pub-raw64 (kp/normalize-pubkey-hex pub-spki)
+        priv (:private kp-map)
+        signer (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-spki :privkey-bytes priv})
+        dsa-pk-hex (str/lower-case (basalt/bytes->hex (:signer-pk signer)))
+        pk-sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign priv (pqc/mldsa65-pk-binding-bytes pub-raw64 dsa-pk-hex))))]
+    {:pubkey-spki pub-spki
+     :pubkey-raw64 pub-raw64
+     :privkey-bytes priv
+     :mldsa65-signer signer
+     :principal-id (:principal-id signer)
+     :dsa-pk-hex dsa-pk-hex
+     :mldsa65-pk-sig pk-sig-hex}))
+
+(defn- flip-hex-char
+  [hex-str idx]
+  (let [c (nth hex-str idx)
+        repl (if (= c \a) \b \a)]
+    (str (subs hex-str 0 idx) repl (subs hex-str (inc idx)))))
+
+(defspec ^{:doc "Bug B4: Generative property proving inline ML-DSA-65 pointer key-binding accepts valid unrotated Ed25519 authorities under `:v 2` and fails closed on Alice forging Bob, retired pre-rotation keys in `rotation-registry`, tampered signatures, replayed `dsa-pk`, and multisig pointers."}
+  prop-b4-pointer-inline-mldsa65-binding-fail-closed-invariants 20
+  (let [bob (make-b4-unrotated-identity "b4-gen-bob")
+        alice (make-b4-unrotated-identity "b4-gen-alice")
+        other-dsa (make-b4-unrotated-identity "b4-gen-other")]
+    (prop/for-all [auth-fmt (gen/elements [:raw64 :spki88 :spki88-upper])
+                   rot-key-fmt (gen/elements [:raw64 :spki88 :derived-ed-echp1])
+                   seq-num (gen/choose 1 500)
+                   tamper-idx (gen/choose 0 127)
+                   ms-proof-type (gen/elements [:quorum :directory-entity])]
+                  (let [auth-str (case auth-fmt
+                                   :raw64 (:pubkey-raw64 bob)
+                                   :spki88 (:pubkey-spki bob)
+                                   :spki88-upper (str/upper-case (:pubkey-spki bob)))
+                        path (str "storage/" (:pubkey-raw64 bob) "/state-backup-v1")
+                        target-cid (core-data/compute-cid (fressian/utf8->bytes (str "b4-payload-" seq-num)))
+                        base-ptr (core-data/sign-pointer
+                                  (:privkey-bytes bob)
+                                  {:pointer/authority auth-str
+                                   :pointer/subnet "bitecho.org/infra"
+                                   :pointer/path path
+                                   :pointer/seq seq-num
+                                   :pointer/target target-cid
+                                   :pointer/proof {:proof/type :self}})
+                        bound-ptr (rpc/maybe-attach-pointer-mldsa65-binding
+                                   base-ptr
+                                   {:pubkey-hex (:pubkey-spki bob)
+                                    :privkey-bytes (:privkey-bytes bob)
+                                    :mldsa65-signer (:mldsa65-signer bob)})
+                        ;; 1. Positive: valid unrotated inline binding passes verifier + pointer-sender-authorized? + verify-artifact-pointer
+                        ver-ptr (core-data/verify-pointer
+                                 bound-ptr
+                                 {:subnet "bitecho.org/infra"
+                                  :path-acl [{:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}]})
+                        ok-binding? (core-data/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id bob) nil)
+                        ok-auth? (rpc/pointer-sender-authorized? bound-ptr (:principal-id bob) {})
+                        ;; 2. Adversarial negative 1: Alice forges Bob (Alice signs binding over Bob's authority)
+                        alice-forge-sig (str/lower-case
+                                         (basalt/bytes->hex
+                                          (crypto/sign (:privkey-bytes alice)
+                                                       (pqc/mldsa65-pk-binding-bytes (:pubkey-raw64 bob) (:dsa-pk-hex alice)))))
+                        alice-forged-ptr (assoc base-ptr
+                                                :pointer/mldsa65-pk (:dsa-pk-hex alice)
+                                                :pointer/mldsa65-pk-sig alice-forge-sig)
+                        ;; 3. Adversarial negative 2: Retired rotated authority in rotation-registry (:prev->new)
+                        bob-ed-pid (:principal-id (principal/derive-principal-id :ed25519 (:pubkey-spki bob)))
+                        rot-prev-key (case rot-key-fmt
+                                       :raw64 (:pubkey-raw64 bob)
+                                       :spki88 (:pubkey-spki bob)
+                                       :derived-ed-echp1 bob-ed-pid)
+                        retired-rot-reg {:prev->new {rot-prev-key {:v1-id (:principal-id other-dsa) :epoch 10}}
+                                         :new->prev {(:principal-id other-dsa) {:prev-id rot-prev-key :epoch 10}}}
+                        ;; 4. Adversarial negative 3: Tampered binding sig, mismatched dsa-pk->sender (replay), multisig pointer
+                        tampered-ptr (assoc bound-ptr :pointer/mldsa65-pk-sig (flip-hex-char (:pointer/mldsa65-pk-sig bound-ptr) tamper-idx))
+                        ms-ptr (assoc bound-ptr :pointer/proof {:proof/type ms-proof-type})]
+                    (and (true? ok-binding?)
+                         (true? ok-auth?)
+                         (true? (:ok? ver-ptr))
+                         (= (:dsa-pk-hex bob) (get-in ver-ptr [:pointer :pointer/mldsa65-pk]))
+                         (= (:mldsa65-pk-sig bob) (get-in ver-ptr [:pointer :pointer/mldsa65-pk-sig]))
+                         ;; Negative 1: Alice forging Bob rejected fail-closed
+                         (false? (core-data/pointer-inline-mldsa65-binding-valid? alice-forged-ptr (:principal-id alice) nil))
+                         (false? (rpc/pointer-sender-authorized? alice-forged-ptr (:principal-id alice) {}))
+                         ;; Negative 2: Retired pre-rotation key trying to bind new echp1 rejected fail-closed
+                         (false? (core-data/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id bob) retired-rot-reg))
+                         (false? (rpc/pointer-sender-authorized? bound-ptr (:principal-id bob) {:rotation-registry retired-rot-reg}))
+                         ;; Negative 3a: Tampered binding sig rejected fail-closed
+                         (false? (core-data/pointer-inline-mldsa65-binding-valid? tampered-ptr (:principal-id bob) nil))
+                         (false? (rpc/pointer-sender-authorized? tampered-ptr (:principal-id bob) {}))
+                         ;; Negative 3b: Bob's valid binding replayed by Alice's echp1 sender (mismatched dsa-pk -> sender)
+                         (false? (core-data/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id alice) nil))
+                         (false? (rpc/pointer-sender-authorized? bound-ptr (:principal-id alice) {}))
+                         ;; Negative 3c: Multisig pointer never bypasses quorum ACL via inline binding
+                         (false? (core-data/pointer-inline-mldsa65-binding-valid? ms-ptr (:principal-id bob) nil))
+                         (false? (rpc/pointer-sender-authorized? ms-ptr (:principal-id bob) {})))))))
+
+(deftest b4-end-to-end-server-ctx-infra-backup-put-and-restore-unrotated-v2-test
+  (testing "End-to-end Bug B4: unrotated Ed25519 (302a30...) identity with derived echp1... :v 2 sender succeeds on server_ctx :blob-put-chunk + :pointer-put -> bitecho.org/infra (:allowlist + storage/<pubkey>/state-backup-v1) -> backupRestore (:pointer-get + :blob-get-chunk), and rejects all adversarial cases fail-closed"
+    (let [anchor (make-b4-unrotated-identity "b4-e2e-anchor")
+          user (make-b4-unrotated-identity "b4-e2e-unrotated-user")
+          alice (make-b4-unrotated-identity "b4-e2e-alice")
+          circle-member (make-b4-unrotated-identity "b4-e2e-circle-member")
+          policy (core-infra/default-infra-policy
+                  {:subnet-id "bitecho.org/infra"
+                   :trust-anchors #{(:pubkey-spki anchor) (:pubkey-spki circle-member)}
+                   :threshold 1})
+          init-res (core-subnet/init-subnet-instance policy {:node-id (:pubkey-spki anchor)
+                                                             :all-nodes #{(:pubkey-spki anchor)}})
+          _ (is (true? (:ok? init-res)) (pr-str init-res))
+          subnet-atom (atom (:instance init-res))
+          meter-atom (atom (rpc/init-storage-metering-state))
+          voucher-atom (atom (rpc/init-voucher-ledger-state))
+          rot-reg-atom (atom {:prev->new {} :new->prev {}})
+          cur-epoch 366000
+          ;; Self-signed Spend-DAC bound to user's derived echp1... (Bug B1) + allowlisted anchor
+          user-dac (spend-dac/issue-spend-dac
+                    (:pubkey-spki user)
+                    (:privkey-bytes user)
+                    {:dac-id "vdac-b4-user-1"
+                     :holder (:principal-id user)
+                     :cap 10000
+                     :spent 0
+                     :issued-epoch 1
+                     :expiry-epoch (+ cur-epoch 500)
+                     :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
+          circle-dac (spend-dac/issue-spend-dac
+                      (:pubkey-spki circle-member)
+                      (:privkey-bytes circle-member)
+                      {:dac-id "vdac-b4-circle-1"
+                       :holder (:principal-id circle-member)
+                       :cap 10000
+                       :spent 0
+                       :issued-epoch 1
+                       :expiry-epoch (+ cur-epoch 500)
+                       :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
+          alice-dac (spend-dac/issue-spend-dac
+                     (:pubkey-spki alice)
+                     (:privkey-bytes alice)
+                     {:dac-id "vdac-b4-alice-1"
+                      :holder (:principal-id alice)
+                      :cap 10000
+                      :spent 0
+                      :issued-epoch 1
+                      :expiry-epoch (+ cur-epoch 500)
+                      :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
+          build-ctx (fn []
+                      (rpc-server-ctx/build-server-rpc-ctx
+                       {:runtime-name "b4-e2e-test"
+                        :config {:paid-reads-enabled? true
+                                 :storage-metering-mode :enforce
+                                 :write-ech-per-kib 1
+                                 :read-ech-per-kib 1
+                                 :pointer-write-ech 1
+                                 :pointer-read-ech 0
+                                 :trusted-dac-anchors #{(:pubkey-spki anchor)
+                                                        (:pubkey-spki user)
+                                                        (:pubkey-spki circle-member)
+                                                        (:pubkey-spki alice)}
+                                 :envelope-v2-read? true}
+                        :subnet-read-fn #(deref subnet-atom)
+                        :rotation-registry-fn #(deref rot-reg-atom)
+                        :current-epoch-fn (constantly cur-epoch)
+                        :now-ms-fn (constantly 1798312500000)
+                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+                        :meter-read-fn #(deref meter-atom)
+                        :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
+                        :voucher-read-fn #(deref voucher-atom)
+                        :pointer-get-fn server-shared/rpc-pointer-get
+                        :resolve-cid-blob-fn (fn [cid]
+                                               (if-let [entry (get-in @subnet-atom [:data :blobs :entries cid])]
+                                                 {:ok? true :blob entry :bytes (:bytes entry) :media-type (:media-type entry)}
+                                                 {:ok? false :error :not-found}))
+                        :submit-event-fn (fn [ev]
+                                           (let [ev' (if (= :publish-blob (:type ev))
+                                                       (let [b (:blob ev)]
+                                                         (assoc ev
+                                                                :type :put-blob
+                                                                :blob (core-data/make-blob (:blob/bytes b)
+                                                                                           (or (:blob/media-type b) "application/octet-stream"))))
+                                                       ev)
+                                                 res (core-subnet/reduce-subnet @subnet-atom ev')]
+                                             (when (:applied? res)
+                                               (reset! subnet-atom (:state res)))
+                                             (assoc res :ok? (boolean (:applied? res)))))}))
+          mock-http-sender! (fn [_url wire-bytes _rpc-req on-done]
+                              (let [disp (rpc/try-dispatch-relay-rpc-envelope wire-bytes (build-ctx) {:envelope-v2-read? true})]
+                                (if (= 200 (:status disp))
+                                  (on-done {:ok? true :status 200 :rpc-res (:rpc-res disp)})
+                                  (on-done {:ok? false
+                                            :status (:status disp)
+                                            :rpc-res (:rpc-res disp)
+                                            :rpc-error (get-in disp [:rpc-res :error])
+                                            :error (or (get-in disp [:rpc-res :error]) :rpc-failed)}))))
+          backup-bytes (fressian/utf8->bytes "encrypted-backup-payload-v1-unrotated-browser")
+          backup-blob (core-data/make-blob backup-bytes "application/x-bitecho-e2ee-fressian")
+          backup-path (str "storage/" (:pubkey-raw64 user) "/state-backup-v1")
+          backup-ptr (core-data/sign-pointer
+                      (:privkey-bytes user)
+                      {:pointer/authority (:pubkey-spki user)
+                       :pointer/subnet "bitecho.org/infra"
+                       :pointer/path backup-path
+                       :pointer/seq 1
+                       :pointer/target (:blob/cid backup-blob)
+                       :pointer/proof {:proof/type :self}})
+          user-state (atom {:epoch cur-epoch :spend-dacs {"vdac-b4-user-1" user-dac}})
+          user-opts {:pubkey-hex (:pubkey-spki user)
+                     :privkey-bytes (:privkey-bytes user)
+                     :relay-url "https://ns1.bitecho.org"
+                     :relay-only? true
+                     :wire-available? false
+                     :current-epoch cur-epoch}
+          put-res (atom nil)]
+      ;; 1. Unrotated backupPut (:blob-put-chunk + :pointer-put) succeeds end-to-end under :v 2!
+      (ln-shared/storage-rpc-put-artifact!
+       user-state
+       {:blob backup-blob :pointer backup-ptr :subnet "bitecho.org/infra"}
+       user-opts
+       {:send-http-rpc! mock-http-sender!}
+       #(reset! put-res %))
+      (is (true? (:ok? @put-res)) (str "Unrotated backupPut must succeed, got: " (pr-str @put-res)))
+      (let [stored-ptr (get-in @subnet-atom [:data :pointers ["bitecho.org/infra" backup-path]])]
+        (is (map? stored-ptr) "Pointer must be persisted in bitecho.org/infra subnet state")
+        (is (= (:blob/cid backup-blob) (:pointer/target stored-ptr)))
+        (is (= (:dsa-pk-hex user) (:pointer/mldsa65-pk stored-ptr)))
+        (is (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig stored-ptr)))
+        ;; self-storage-path-owner? admits unrotated echp1... reader with stored pointer, rejects Alice
+        (is (true? (core-infra/self-storage-path-owner? backup-path (:principal-id user) nil stored-ptr)))
+        (is (false? (core-infra/self-storage-path-owner? backup-path (:principal-id alice) nil stored-ptr))))
+
+      ;; 2. backupRestore (:pointer-get + :blob-get-chunk) with unrotated :v 2 echp1... sender succeeds!
+      (let [pg-res (atom nil)
+            bg-res (atom nil)]
+        (ln-shared/storage-rpc-pointer-get!
+         user-state
+         {:subnet "bitecho.org/infra" :path backup-path}
+         user-opts
+         {:send-http-rpc! mock-http-sender!}
+         #(reset! pg-res %))
+        (is (true? (:ok? @pg-res)) (pr-str @pg-res))
+        (is (= (:blob/cid backup-blob) (get-in @pg-res [:data :pointer :pointer/target])))
+        (ln-shared/storage-rpc-get-blob!
+         user-state
+         {:cid (:blob/cid backup-blob) :subnet "bitecho.org/infra"}
+         user-opts
+         {:send-http-rpc! mock-http-sender!}
+         #(reset! bg-res %))
+        (is (true? (:ok? @bg-res)) (pr-str @bg-res))
+        (is (= (vec backup-bytes) (vec (:bytes @bg-res)))))
+
+      ;; 3. Unrotated allowlisted Circle/anchor member publishing docs/* via :v 2 :pointer-put also succeeds!
+      (let [doc-blob (core-data/make-blob (fressian/utf8->bytes "# B4 doc") "text/markdown")
+            _ (swap! subnet-atom
+                     (fn [st]
+                       (:state (core-subnet/reduce-subnet st {:type :put-blob
+                                                              :sender (:pubkey-spki circle-member)
+                                                              :blob doc-blob
+                                                              :now-ms 1798312500000}))))
+            doc-ptr (core-data/sign-pointer
+                     (:privkey-bytes circle-member)
+                     {:pointer/authority (:pubkey-spki circle-member)
+                      :pointer/subnet "bitecho.org/infra"
+                      :pointer/path "docs/b4-test.md"
+                      :pointer/seq 1
+                      :pointer/target (:blob/cid doc-blob)
+                      :pointer/proof {:proof/type :self}})
+            circle-state (atom {:epoch cur-epoch :spend-dacs {"vdac-b4-circle-1" circle-dac}})
+            circle-res (atom nil)]
+        (ln-shared/storage-rpc-pointer-put!
+         circle-state
+         {:pointer doc-ptr :subnet "bitecho.org/infra" :path "docs/b4-test.md"}
+         {:pubkey-hex (:pubkey-spki circle-member)
+          :privkey-bytes (:privkey-bytes circle-member)
+          :relay-url "https://ns1.bitecho.org"
+          :relay-only? true
+          :wire-available? false
+          :current-epoch cur-epoch}
+         {:send-http-rpc! mock-http-sender!}
+         #(reset! circle-res %))
+        (is (true? (:ok? @circle-res)) (pr-str @circle-res)))
+
+      ;; 4. Adversarial negative through server_ctx: Alice forging Bob's pointer -> 403 :unauthorized-pointer-sender
+      (let [alice-state (atom {:epoch cur-epoch :spend-dacs {"vdac-b4-alice-1" alice-dac}})
+            alice-forge-sig (str/lower-case
+                             (basalt/bytes->hex
+                              (crypto/sign (:privkey-bytes alice)
+                                           (pqc/mldsa65-pk-binding-bytes (:pubkey-raw64 user) (:dsa-pk-hex alice)))))
+            forged-ptr (assoc backup-ptr
+                              :pointer/seq 2
+                              :pointer/mldsa65-pk (:dsa-pk-hex alice)
+                              :pointer/mldsa65-pk-sig alice-forge-sig)
+            forge-res (atom nil)]
+        (ln-shared/storage-rpc-pointer-put!
+         alice-state
+         {:pointer forged-ptr :subnet "bitecho.org/infra" :path backup-path}
+         {:pubkey-hex (:pubkey-spki alice)
+          :privkey-bytes (:privkey-bytes alice)
+          :relay-url "https://ns1.bitecho.org"
+          :relay-only? true
+          :wire-available? false
+          :current-epoch cur-epoch}
+         {:send-http-rpc! mock-http-sender!}
+         #(reset! forge-res %))
+        (is (false? (:ok? @forge-res)) (pr-str @forge-res))
+        (is (= :unauthorized-pointer-sender (or (:rpc-error @forge-res) (:error @forge-res))))
+        ;; Direct core-subnet/reduce-subnet also fails closed for Alice's echp1 sender!
+        (let [sub-res (core-subnet/reduce-subnet
+                       @subnet-atom
+                       {:type :publish-pointer :pointer forged-ptr :sender (:principal-id alice) :now-ms 1798312500001})]
+          (is (false? (:applied? sub-res)))
+          (is (= :unauthorized-pointer-authority (:error sub-res)))))
+
+      ;; 5. Adversarial negative through server_ctx: Tampered :pointer/mldsa65-pk-sig -> :unauthorized-pointer-sender
+      (let [tampered-ptr (assoc backup-ptr
+                                :pointer/seq 2
+                                :pointer/mldsa65-pk (:dsa-pk-hex user)
+                                :pointer/mldsa65-pk-sig (flip-hex-char (:mldsa65-pk-sig user) 7))
+            tamp-res (atom nil)]
+        (ln-shared/storage-rpc-pointer-put!
+         user-state
+         {:pointer tampered-ptr :subnet "bitecho.org/infra" :path backup-path}
+         user-opts
+         {:send-http-rpc! mock-http-sender!}
+         #(reset! tamp-res %))
+        (is (false? (:ok? @tamp-res)))
+        (is (= :unauthorized-pointer-sender (or (:rpc-error @tamp-res) (:error @tamp-res)))))
+
+      ;; 6. Adversarial negative through server_ctx: Retired pre-rotation key in rotation-registry -> :unauthorized-pointer-sender
+      (let [rotated-new (make-b4-unrotated-identity "b4-e2e-rotated-target")
+            _ (reset! rot-reg-atom {:prev->new {(:pubkey-spki user) {:v1-id (:principal-id rotated-new) :epoch 365999}}
+                                    :new->prev {(:principal-id rotated-new) {:prev-id (:pubkey-spki user) :epoch 365999}}})
+            ptr-seq2 (core-data/sign-pointer
+                      (:privkey-bytes user)
+                      {:pointer/authority (:pubkey-spki user)
+                       :pointer/subnet "bitecho.org/infra"
+                       :pointer/path backup-path
+                       :pointer/seq 2
+                       :pointer/target (:blob/cid backup-blob)
+                       :pointer/proof {:proof/type :self}})
+            ret-res (atom nil)]
+        (ln-shared/storage-rpc-pointer-put!
+         user-state
+         {:pointer ptr-seq2 :subnet "bitecho.org/infra" :path backup-path}
+         user-opts
+         {:send-http-rpc! mock-http-sender!}
+         #(reset! ret-res %))
+        (is (false? (:ok? @ret-res)) (pr-str @ret-res))
+        (is (= :unauthorized-pointer-sender (or (:rpc-error @ret-res) (:error @ret-res))))))))
+
+(deftest b4-browser-storage-rpc-opts-cached-mldsa65-pk-sig-and-wiring-test
+  (testing "Browser build-browser-mldsa65-signer / build-browser-storage-rpc-opts caches & threads :mldsa65-pk-sig so non-extractable WebCrypto (:privkey-bytes nil) backupPut & putArtifact attach inline pointer binding synchronously with ZERO extra async hops"
+    (let [user (make-b4-unrotated-identity "b4-browser-webcrypto-user")
+          browser-node {:light-state {:pubkey (:pubkey-spki user)
+                                      :epoch 366000}
+                        :live-mldsa65 {:mldsa65-pk-hex (:dsa-pk-hex user)
+                                       :mldsa65-privkey-bytes (:signer-sk (:mldsa65-signer user))
+                                       :mldsa65-pk-sig (:mldsa65-pk-sig user)}}
+          signer (browser/build-browser-mldsa65-signer browser-node)
+          env2-opts (browser/build-browser-env2-opts browser-node nil)
+          rpc-opts (browser/build-browser-storage-rpc-opts
+                    browser-node
+                    {:pubkey-hex (:pubkey-spki user)
+                     :privkey-bytes nil
+                     :relay-url "https://ns1.bitecho.org"
+                     :relay-only? true
+                     :wire-available? false})
+          ptr (core-data/sign-pointer
+               (:privkey-bytes user)
+               {:pointer/authority (:pubkey-spki user)
+                :pointer/subnet "bitecho.org/infra"
+                :pointer/path (str "storage/" (:pubkey-raw64 user) "/state-backup-v1")
+                :pointer/seq 1
+                :pointer/target (core-data/compute-cid (fressian/utf8->bytes "browser-backup-b4"))
+                :pointer/proof {:proof/type :self}})
+          attached (rpc/maybe-attach-pointer-mldsa65-binding ptr rpc-opts)]
+      (is (= (:mldsa65-pk-sig user) (:mldsa65-pk-sig signer)))
+      (is (= (:mldsa65-pk-sig user) (get-in env2-opts [:mldsa65-signer :mldsa65-pk-sig])))
+      (is (= (:mldsa65-pk-sig user) (get-in rpc-opts [:mldsa65-signer :mldsa65-pk-sig])))
+      (is (= (:dsa-pk-hex user) (:pointer/mldsa65-pk attached)))
+      (is (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig attached)))
+      (is (true? (rpc/pointer-sender-authorized? attached (:principal-id user) {})))))
+  #?(:clj
+     (testing "browser.cljc + browser_main.cljs hydrate-browser-live-mldsa65! & run-browser-backup-storage-rpc! compute & cache :mldsa65-pk-sig via pqc/mldsa65-pk-binding-bytes"
+       (let [bm-src (slurp "src/bitecho/browser_main.cljs")
+             br-src (slurp "src/bitecho/shell/browser.cljc")]
+         (is (str/includes? br-src "mldsa65-pk-binding-bytes"))
+         (is (str/includes? br-src ":mldsa65-pk-sig"))
+         (is (str/includes? bm-src "browser/browser-live-mldsa65-binding-request"))
+         (is (str/includes? bm-src "browser/attach-browser-live-mldsa65-pk-sig"))
+         (is (str/includes? bm-src "ensure-browser-mldsa65-pk-sig!"))))))

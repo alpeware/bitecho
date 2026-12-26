@@ -413,7 +413,9 @@
                 ptr-auth (normalize-pubkey-hex (:pointer/authority ptr))
                 norm-sender (normalize-pubkey-hex sender)]
             (if (and owner ptr-auth (principal-match? ptr-auth owner rot-reg)
-                     (or (nil? norm-sender) (principal-match? norm-sender owner rot-reg)))
+                     (or (nil? norm-sender)
+                         (principal-match? norm-sender owner rot-reg)
+                         (data/pointer-inline-mldsa65-binding-valid? ptr sender rot-reg)))
               {:admitted? true :member ptr-auth :admission-via :self-path-owner}
               {:admitted? false :error :unauthorized-pointer-authority}))))
 
@@ -531,9 +533,14 @@
         gov (:gate/governance gate)
         cold-pk (normalize-hex (:cold-pubkey gov))
         rot-reg (or (:rotation-registry state) (:rotation-registry event))
-        sender (normalize-hex (or (:sender event)
-                                  (get-in event [:pointer :pointer/authority])
-                                  (:from event)))]
+        raw-sender (normalize-hex (or (:sender event)
+                                      (get-in event [:pointer :pointer/authority])
+                                      (:from event)))
+        sender (if (and (= :publish-pointer (:type event))
+                        raw-sender
+                        (data/pointer-inline-mldsa65-binding-valid? (:pointer event) raw-sender rot-reg))
+                 (normalize-hex (get-in event [:pointer :pointer/authority]))
+                 raw-sender)]
     (cond
       ;; Internal lifecycle events bypass gate admission
       (contains? #{:anchor-subnet :epoch-tick} (:type event))

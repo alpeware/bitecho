@@ -5862,51 +5862,61 @@
                                           "error" (when-not ok?
                                                     (or (get resp "error") "mesh-submit-failed"))}))))))))))
 
+(defn- ensure-browser-mldsa65-pk-sig!
+  "Bug B4: Signs & caches `:mldsa65-pk-sig` on `[:live-mldsa65]` (sync or async WebCrypto)."
+  [na]
+  (let [node (deref-safe na)
+        provider (when node (active-browser-key-provider node))
+        req (when provider (browser/browser-live-mldsa65-binding-request node (try (kp/public-key provider) (catch :default _ nil))))]
+    (if-not req
+      (js/Promise.resolve nil)
+      (let [{:keys [dsa-pk-hex binding-bytes]} req
+            commit! #(when % (swap! na browser/attach-browser-live-mldsa65-pk-sig dsa-pk-hex %))
+            s (try (kp/sign provider binding-bytes) (catch :default _ nil))]
+        (if (and (fressian/bytes? s) (= 64 (fressian/count-bytes s)))
+          (js/Promise.resolve (commit! s))
+          (try (-> (js/Promise.resolve (kp/sign-async provider binding-bytes)) (.then commit!) (.catch (constantly nil)))
+               (catch :default _ (js/Promise.resolve nil))))))))
+
 (defn hydrate-browser-live-mldsa65!
   "Returns unlocked in-memory `:live-mldsa65` signing credentials for `na`, lazily deriving
    a deterministic ML-DSA-65 keypair from `(kp/derive-domain-key provider \"bitecho-bip047-mldsa65-seed-v2\")`
    when absent so Browser outbound `:p2p-encrypted-broadcast` messages sign with Hybrid
    Ed25519+ML-DSA-65. Validates both cached and derived `:live-mldsa65` keys against rotated
    on-chain `[:light-state :principal-id]`, failing closed (`nil` + counted `:diagnose`) on
-   divergence instead of silently swapping a mismatched key. Never persists `:live-mldsa65`
+   divergence instead of silently swapping a mismatched key. Also caches `:mldsa65-pk-sig`
+   (Bug B4 inline Ed25519->ML-DSA-65 key-binding) in memory. Never persists `:live-mldsa65`
    to IndexedDB/localStorage."
   [na]
   (when (deref-safe na)
     (let [node @na
-          emit-diag! (fn [chk]
-                       (when-let [d (:diagnose chk)]
-                         (try
-                           (emit-browser-event! na (assoc d
-                                                          :type "diagnose"
-                                                          :timestamp-ms (.now js/Date)))
-                           (catch :default _ nil))))
           guard-and-commit!
           (fn [candidate fallback-to-existing?]
-            (let [win-outcome (volatile! nil)]
+            (let [win (volatile! nil)]
               (swap! na (fn [curr]
-                          (let [target (if fallback-to-existing?
-                                         (or (:live-mldsa65 curr) candidate)
-                                         candidate)
-                                chk (browser/guard-browser-live-mldsa65-node curr target)]
-                            (vreset! win-outcome chk)
+                          (let [chk (browser/guard-browser-live-mldsa65-node
+                                     curr (if fallback-to-existing? (or (:live-mldsa65 curr) candidate) candidate))]
+                            (vreset! win chk)
                             (:node chk))))
-              (let [chk @win-outcome]
-                (when-not (:ok? chk)
-                  (emit-diag! chk))
-                (:live chk))))]
-      (if-let [existing (:live-mldsa65 node)]
-        (guard-and-commit! existing true)
-        (when-let [provider (active-browser-key-provider node)]
-          (let [candidate
-                (try
-                  (when-let [dsa-seed (kp/derive-domain-key provider "bitecho-bip047-mldsa65-seed-v2")]
-                    (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
-                      (when (:ok? dsa-kp)
-                        {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
-                         :mldsa65-privkey-bytes (:private-key dsa-kp)})))
-                  (catch :default _ nil))]
-            (when candidate
-              (guard-and-commit! candidate false))))))))
+              (let [chk @win]
+                (when-let [d (and (not (:ok? chk)) (:diagnose chk))]
+                  (try (emit-browser-event! na (assoc d :type "diagnose" :timestamp-ms (.now js/Date))) (catch :default _ nil)))
+                (:live chk))))
+          live (if-let [existing (:live-mldsa65 node)]
+                 (guard-and-commit! existing true)
+                 (when-let [provider (active-browser-key-provider node)]
+                   (when-let [candidate
+                              (try
+                                (when-let [dsa-seed (kp/derive-domain-key provider "bitecho-bip047-mldsa65-seed-v2")]
+                                  (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
+                                    (when (:ok? dsa-kp)
+                                      {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+                                       :mldsa65-privkey-bytes (:private-key dsa-kp)})))
+                                (catch :default _ nil))]
+                     (guard-and-commit! candidate false))))]
+      (when live
+        (ensure-browser-mldsa65-pk-sig! na)
+        (:live-mldsa65 @na)))))
 
 (defn send-broadcast-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe subnet broadcast sender accepting either
@@ -7459,34 +7469,37 @@
                  wire-sender! (assoc :send-wire-rpc! wire-sender!)
                  (and (nil? sk) provider) (assoc :sign-bytes-async! (make-browser-async-signer! provider)))]
     (hydrate-browser-live-mldsa65! na)
-    (-> (ensure-browser-storage-voucher-snapshot-async! na provider op pk sk explicit-v explicit-did)
+    (-> (js/Promise.all
+         #js [(ensure-browser-storage-voucher-snapshot-async! na provider op pk sk explicit-v explicit-did)
+              (ensure-browser-mldsa65-pk-sig! na)])
         (.then
-         (fn [{:keys [state-snap eff-ep]}]
-           (js/Promise.
-            (fn [resolve reject]
-              (let [rpc-ctx (browser/build-browser-storage-rpc-opts
-                             (when (deref-safe na) @na)
-                             {:pubkey-hex pk
-                              :privkey-bytes sk
-                              :relay-url relay-base
-                              :relay-only? (boolean (or (:relay-only? opts) (:relayOnly opts)))
-                              :wire-available? (boolean wire-sender!)
-                              :current-epoch eff-ep
-                              :state-snapshot (or state-snap
-                                                  (select-keys st (into [:epoch :spend-dacs :faucet-spend-dacs]
-                                                                        ln-shared/env2-snapshot-keys)))})]
-                (rpc-fn!
-                 {:voucher explicit-v :spend-dac-id explicit-did}
-                 rpc-ctx
-                 rpc-io
-                 (fn [rpc-res]
-                   (if-some [ok-val (on-ok rpc-res)]
-                     (resolve ok-val)
-                     (if (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-                       (resolve (on-payment-err rpc-res))
-                       (-> (on-fallback (name (or (:error rpc-res) :storage-rpc-transport-error)))
-                           (.then resolve)
-                           (.catch reject))))))))))))))
+         (fn [pair]
+           (let [{:keys [state-snap eff-ep]} (aget pair 0)]
+             (js/Promise.
+              (fn [resolve reject]
+                (let [rpc-ctx (browser/build-browser-storage-rpc-opts
+                               (when (deref-safe na) @na)
+                               {:pubkey-hex pk
+                                :privkey-bytes sk
+                                :relay-url relay-base
+                                :relay-only? (boolean (or (:relay-only? opts) (:relayOnly opts)))
+                                :wire-available? (boolean wire-sender!)
+                                :current-epoch eff-ep
+                                :state-snapshot (or state-snap
+                                                    (select-keys st (into [:epoch :spend-dacs :faucet-spend-dacs]
+                                                                          ln-shared/env2-snapshot-keys)))})]
+                  (rpc-fn!
+                   {:voucher explicit-v :spend-dac-id explicit-did}
+                   rpc-ctx
+                   rpc-io
+                   (fn [rpc-res]
+                     (if-some [ok-val (on-ok rpc-res)]
+                       (resolve ok-val)
+                       (if (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                         (resolve (on-payment-err rpc-res))
+                         (-> (on-fallback (name (or (:error rpc-res) :storage-rpc-transport-error)))
+                             (.then resolve)
+                             (.catch reject)))))))))))))))
 
 (defn- browser-backup-put-v1
   [& [opts-js]]

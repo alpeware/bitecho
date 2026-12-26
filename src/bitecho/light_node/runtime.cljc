@@ -8,13 +8,9 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
-            [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
@@ -847,28 +843,11 @@
    :rpc_duplicate_register (long (get-in rt [:diagnostics :rpc-duplicate-register] 0))
    :unexpected_runtime_phase (long (get-in rt [:diagnostics :unexpected-runtime-phase] 0))})
 
-(defn derive-cold-boot-mldsa65-signer
+(def derive-cold-boot-mldsa65-signer
   "Pure helper deriving a deterministic ephemeral ML-DSA-65 transport signer for unrotated
    cold-boot unlocked identities (no rotated `echp1` `:principal-id`), matching browser
    `hydrate-browser-live-mldsa65!`. Returns `nil` when locked or rotated without ML-DSA-65 SK."
-  [ident pqc-opts]
-  (let [exp-pid (or (:principal-id pqc-opts) (:principal-id ident))
-        rotated? (and (string? exp-pid) (not (str/blank? exp-pid))
-                      (str/starts-with? (str/lower-case (str/trim exp-pid)) "echp1"))
-        prov (:key-provider ident)
-        raw-sk (or (:privkey-bytes ident) (get-in ident [:keypair :private-key]) (get-in ident [:keypair :private]))]
-    (when (and (not rotated?) (not (:disable-derived-mldsa65? ident)) (or prov raw-sk))
-      (when-let [seed (or (when prov
-                            (try (kp/derive-domain-key prov "bitecho-bip047-mldsa65-seed-v2")
-                                 (catch #?(:clj Throwable :cljs :default) _ nil)))
-                          (when (fressian/bytes? raw-sk)
-                            (crypto/sha256 (fressian/concat-bytes (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2:") raw-sk))))]
-        (let [dkp (try (pqc/mldsa65-keygen-deterministic seed) (catch #?(:clj Throwable :cljs :default) _ nil))]
-          (when (:ok? dkp)
-            {:signer-alg :mldsa65
-             :signer-pk (:public-key dkp)
-             :signer-sk (:private-key dkp)
-             :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))))
+  kp/derive-cold-boot-mldsa65-signer)
 
 (defn upgrade-outbound-agent-envelope-v2
   "Gate G-A (Wave 49b): Upgrades an internal agent envelope `{:agent-pubkey ... :event ...}`

@@ -3018,7 +3018,8 @@
                 :else
                 (if (contains? m :envelope-v2-emit?)
                   (boolean (:envelope-v2-emit? m))
-                  true))]
+                  true))
+        eff-signer (or (:mldsa65-signer m) (:signer m) (identity->mldsa65-signer m))]
     (cond-> {:envelope-v2-emit? emit?}
       (map? (:env2-state m)) (assoc :env2-state (:env2-state m))
       (some? (:peer-id m)) (assoc :peer-id (:peer-id m))
@@ -3027,8 +3028,7 @@
       (some? (:subnet-min-version m)) (assoc :subnet-min-version (:subnet-min-version m))
       (some? (:alias-registry m)) (assoc :alias-registry (:alias-registry m))
       (or (:net-uri m) (:network-uri m)) (assoc :net-uri (or (:net-uri m) (:network-uri m)))
-      (or (:mldsa65-signer m) (:signer m) (identity->mldsa65-signer m))
-      (assoc :mldsa65-signer (or (:mldsa65-signer m) (:signer m) (identity->mldsa65-signer m)))
+      eff-signer (assoc :mldsa65-signer eff-signer)
       (some? (:to m)) (assoc :to (:to m))
       (some? (:epoch m)) (assoc :epoch (:epoch m))
       (true? (:allow-v0? m)) (assoc :allow-v0? true))))
@@ -3261,7 +3261,7 @@
   [state-atom {:keys [pointer subnet path] :as params} opts io on-done]
   (dispatch-storage-rpc!
    state-atom :pointer-put "ptr-put" params
-   (cond-> {:pointer pointer}
+   (cond-> {:pointer (rpc/maybe-attach-pointer-mldsa65-binding pointer opts)}
      subnet (assoc :subnet-id subnet)
      path (assoc :path path))
    opts io on-done))

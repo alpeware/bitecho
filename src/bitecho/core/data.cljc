@@ -1546,12 +1546,12 @@
                                                  pk-sig-hex (:pointer/mldsa65-pk-sig pointer)
                                                  bind-ok? (and (string? dsa-pk-hex)
                                                                (string? pk-sig-hex)
+                                                               (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
                                                                (= 128 (count pk-sig-hex))
                                                                (boolean (crypto/verify auth
                                                                                        (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)
                                                                                        pk-sig-hex)))
-                                                 dsa-pk-b (when (and bind-ok?
-                                                                     (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex)))
+                                                 dsa-pk-b (when bind-ok?
                                                             (try (fressian/hex->bytes dsa-pk-hex)
                                                                  (catch #?(:clj Throwable :cljs :default) _ nil)))
                                                  dsa-sig-b (when (and bind-ok?
@@ -1572,14 +1572,56 @@
                                (let [proof-res (verify-pointer-proof canon acl-res ctx)]
                                  (if-not (:ok? proof-res)
                                    proof-res
-                                   {:ok? true
-                                    :principal-type (:principal-type acl-res)
-                                    :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
-                                               (= :hybrid-ed25519-mldsa65 sig-alg)
-                                               (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
-                                                      :pointer/mldsa65-sig (normalize-hex (:pointer/mldsa65-sig pointer))
-                                                      :pointer/mldsa65-pk (normalize-hex (:pointer/mldsa65-pk pointer))
-                                                      :pointer/mldsa65-pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer))))}))))))))))))))))))
+                                   (let [ipk (when (not= :hybrid-ed25519-mldsa65 sig-alg) (normalize-hex (:pointer/mldsa65-pk pointer)))
+                                         isig (when ipk (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
+                                         ibind? (and ipk isig (= (* 2 pqc/mldsa65-pk-bytes) (count ipk)) (= 128 (count isig))
+                                                     (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 ipk) isig)))]
+                                     {:ok? true
+                                      :principal-type (:principal-type acl-res)
+                                      :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
+                                                 (= :hybrid-ed25519-mldsa65 sig-alg)
+                                                 (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
+                                                        :pointer/mldsa65-sig (normalize-hex (:pointer/mldsa65-sig pointer))
+                                                        :pointer/mldsa65-pk (normalize-hex (:pointer/mldsa65-pk pointer))
+                                                        :pointer/mldsa65-pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
+                                                 ibind? (assoc :pointer/mldsa65-pk ipk :pointer/mldsa65-pk-sig isig))})))))))))))))))))))
+
+(defn- verify-pointer-mldsa65-pk-binding
+  [auth norm-auth64 dsa-pk-hex pk-sig-hex]
+  (and norm-auth64 (string? dsa-pk-hex) (string? pk-sig-hex)
+       (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
+       (= 128 (count pk-sig-hex))
+       (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex))))
+
+(defn pointer-inline-mldsa65-binding-valid?
+  "Bug B4: Fail-closed verifier proving an unrotated single-authority Ed25519 pointer's inline
+   `:pointer/mldsa65-pk` + `:pointer/mldsa65-pk-sig` binds `:pointer/authority` to `verified-sender`."
+  ([pointer verified-sender]
+   (pointer-inline-mldsa65-binding-valid? pointer verified-sender nil))
+  ([pointer verified-sender rot-reg]
+   (boolean
+    (when (and (map? pointer) (string? verified-sender) (not (str/blank? verified-sender)))
+      (let [auth (normalize-hex (:pointer/authority pointer))
+            ptype (get-in pointer [:pointer/proof :proof/type])
+            norm64 (when (and auth (not (str/starts-with? auth "echp1")))
+                     (principal/canonical-raw32-hex auth))
+            p2n (:prev->new rot-reg)
+            rotated? (and (map? p2n) (seq p2n)
+                          (or (not (:ok? (principal/check-dual-identity-write rot-reg auth)))
+                              (contains? p2n auth) (contains? p2n norm64)
+                              (some #(let [k (normalize-hex (key %))]
+                                       (or (= k auth) (= k norm64) (= (kp/normalize-pubkey-hex k) norm64)))
+                                    p2n)))
+            dsa-pk (normalize-hex (:pointer/mldsa65-pk pointer))
+            pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer))]
+        (when (and norm64 (not rotated?)
+                   (not (contains? #{:quorum :directory-entity} ptype))
+                   (not (map? (:pointer/principal-proof pointer)))
+                   (verify-pointer-mldsa65-pk-binding (or (kp/pubkey-hex->spki-hex norm64) auth) norm64 dsa-pk pk-sig))
+          (try
+            (let [d (principal/derive-principal-id :mldsa65 (fressian/hex->bytes dsa-pk))]
+              (and (:ok? d) (principal/principal-equal? verified-sender (:principal-id d) rot-reg)))
+            (catch #?(:clj Throwable :cljs :default) _ false))))))))
 
 (defn sign-pointer-hybrid
   "BIP-047 Phase 2B: Signs a Pointer with BOTH Ed25519 (`:pointer/sig`, N+1 compatible with v1

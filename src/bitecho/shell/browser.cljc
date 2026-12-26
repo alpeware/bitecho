@@ -4200,6 +4200,27 @@
                                          "enforcing"
                                          "disabled")))))
 
+(defn browser-live-mldsa65-binding-request
+  "Bug B4: Pure helper returning `{:dsa-pk-hex ... :binding-bytes ...}` when `node` has
+   `:live-mldsa65` without cached `:mldsa65-pk-sig` and an Ed25519 pubkey."
+  [node ed-pk]
+  (let [live (when (map? node) (:live-mldsa65 node))
+        dsa-pk (:mldsa65-pk-hex live)
+        n64 (kp/normalize-pubkey-hex (or ed-pk (get-in node [:light-state :pubkey])
+                                         (when-let [pk (get-in node [:keypair :public-key])] (basalt/bytes->hex pk))))]
+    (when (and (map? live) (not (non-blank-str? (:mldsa65-pk-sig live)))
+               (non-blank-str? dsa-pk) n64 (= 64 (count n64)))
+      {:dsa-pk-hex dsa-pk :binding-bytes (pqc/mldsa65-pk-binding-bytes n64 dsa-pk)})))
+
+(defn attach-browser-live-mldsa65-pk-sig
+  "Bug B4: Pure updater caching `:mldsa65-pk-sig` on `[:live-mldsa65 :mldsa65-pk-sig]` iff
+   `:mldsa65-pk-hex` still matches `dsa-pk-hex`."
+  [node dsa-pk-hex sig-bytes]
+  (if (and (map? node) (= dsa-pk-hex (get-in node [:live-mldsa65 :mldsa65-pk-hex]))
+           (fressian/bytes? sig-bytes) (= 64 (fressian/count-bytes sig-bytes)))
+    (assoc-in node [:live-mldsa65 :mldsa65-pk-sig] (str/lower-case (basalt/bytes->hex sig-bytes)))
+    node))
+
 (defn build-browser-mldsa65-signer
   "Returns canonical unlocked ML-DSA-65 signer map (aligned with Vector seq 1786):
    `{:signer-alg :mldsa65 :signer-pk <bytes> :signer-sk <bytes> :principal-id <str>}`
@@ -4220,10 +4241,12 @@
           sk-bytes (or (:mldsa65-privkey-bytes live)
                        (:private-key live))]
       (when (and (:ok? chk) pk-bytes sk-bytes)
-        {:signer-alg :mldsa65
-         :signer-pk pk-bytes
-         :signer-sk sk-bytes
-         :principal-id (or (:principal-id chk) (:principal-id live) exp-pid)}))))
+        (cond-> {:signer-alg :mldsa65
+                 :signer-pk pk-bytes
+                 :signer-sk sk-bytes
+                 :principal-id (or (:principal-id chk) (:principal-id live) exp-pid)}
+          (non-blank-str? (:mldsa65-pk-sig live))
+          (assoc :mldsa65-pk-sig (str/lower-case (str/trim (:mldsa65-pk-sig live)))))))))
 
 (defn build-browser-env2-opts
   "Builds canonical Envelope v2 wrap opts for browser outbound paths.
@@ -4837,9 +4860,15 @@
                       (map? existing-snap) existing-snap
                       (seq env2-snap) env2-snap
                       :else nil)
-        eff-signer (or (:mldsa65-signer base)
-                       (:signer base)
-                       (:mldsa65-signer env2-opts))]
+        eff-signer0 (or (:mldsa65-signer base)
+                        (:signer base)
+                        (:mldsa65-signer env2-opts))
+        eff-pk-sig (or (:mldsa65-pk-sig base)
+                       (when (map? eff-signer0) (:mldsa65-pk-sig eff-signer0))
+                       (when (map? node) (get-in node [:live-mldsa65 :mldsa65-pk-sig])))
+        eff-signer (if (and (map? eff-signer0) (non-blank-str? eff-pk-sig))
+                     (assoc eff-signer0 :mldsa65-pk-sig (str/lower-case (str/trim eff-pk-sig)))
+                     eff-signer0)]
     (cond-> (merge {:envelope-v2-read? (if (contains? policy :envelope-v2-read?)
                                          (boolean (:envelope-v2-read? policy))
                                          true)

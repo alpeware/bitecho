@@ -14,6 +14,8 @@
             [bitecho.core.data :as core-data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -1549,11 +1551,43 @@
                 :balance bal
                 :dac-id dac-id}))))))))
 
+(defn maybe-attach-pointer-mldsa65-binding
+  "Bug B4: Attaches `:pointer/mldsa65-pk` + `:pointer/mldsa65-pk-sig` to an unrotated
+   single-authority Ed25519 `pointer` before `:pointer-put` when absent and authority matches `opts`."
+  [pointer opts]
+  (if-not (and (map? pointer) (map? opts) (nil? (:pointer/mldsa65-pk-sig pointer)))
+    pointer
+    (let [ptype (get-in pointer [:pointer/proof :proof/type])
+          auth (norm-identity-str (:pointer/authority pointer))
+          norm64 (when (and auth (not (str/starts-with? auth "echp1"))) (principal/canonical-raw32-hex auth))
+          opt64 (kp/normalize-pubkey-hex (or (:pubkey-hex opts) (:pubkey opts)
+                                             (when-let [p (:key-provider opts)] (try (kp/public-key p) (catch #?(:clj Throwable :cljs :default) _ nil)))))
+          signer (when (and norm64 (= norm64 opt64) (not (contains? #{:quorum :directory-entity} ptype)) (not (map? (:pointer/principal-proof pointer))))
+                   (or (:mldsa65-signer opts) (:signer opts) (kp/derive-cold-boot-mldsa65-signer opts opts)))
+          rpk (:signer-pk signer)
+          dsa-pk (cond (string? rpk) (norm-identity-str rpk) (fressian/bytes? rpk) (str/lower-case (basalt/bytes->hex rpk)))]
+      (if-not (and dsa-pk (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk)))
+        pointer
+        (let [csig (norm-identity-str (or (:mldsa65-pk-sig opts) (:mldsa65-pk-sig signer)))
+              sig-hex (or (when (and csig (= 128 (count csig))) csig)
+                          (try
+                            (let [msg (pqc/mldsa65-pk-binding-bytes norm64 dsa-pk)
+                                  priv (or (:privkey-bytes opts) (get-in opts [:keypair :private-key]) (get-in opts [:keypair :private]))
+                                  sb (cond priv (crypto/sign priv msg)
+                                           (:key-provider opts) (let [r (kp/sign (:key-provider opts) msg)] (when (fressian/bytes? r) r)))]
+                              (when (and (fressian/bytes? sb) (= 64 (fressian/count-bytes sb)))
+                                (str/lower-case (basalt/bytes->hex sb))))
+                            (catch #?(:clj Throwable :cljs :default) _ nil)))]
+          (if sig-hex (assoc pointer :pointer/mldsa65-pk dsa-pk :pointer/mldsa65-pk-sig sig-hex) pointer))))))
+
 (defn pointer-sender-authorized?
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Pure fail-closed check verifying that
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A) + Bug B4: Pure fail-closed check verifying that
    the cryptographically verified outer envelope `verified-sender` is authorized to
    submit `pointer` via `:pointer-put`:
-   - Single-authority pointers: `verified-sender` matches normalized `:pointer/authority`.
+   - Single-authority pointers: `verified-sender` matches normalized `:pointer/authority`
+     OR (for unrotated Ed25519 authorities not in `rotation-registry` `:prev->new`) carries
+     a cryptographically valid inline ML-DSA-65 key-binding (`:pointer/mldsa65-pk` +
+     `:pointer/mldsa65-pk-sig`) binding `:pointer/authority` to `verified-sender`.
    - Multisig/quorum pointers (`:proof/type` in `#{:quorum :directory-entity}` or
      `:pointer/principal-proof`): `verified-sender` matches `:pointer/authority` OR is
      a member of ACL-supplied `:quorum-signers` (never trusts unverified proof-claimed signers)."
@@ -1572,6 +1606,9 @@
       (and (map? pointer)
            sender
            (or (and authority (principal/principal-equal? sender authority rotation-registry))
+               (and (not multisig?)
+                    authority
+                    (core-data/pointer-inline-mldsa65-binding-valid? pointer sender rotation-registry))
                (and multisig?
                     (seq acl-set)
                     (boolean (some #(principal/principal-equal? sender % rotation-registry) acl-set)))))))))
