@@ -174,35 +174,50 @@
    :cell-shadow-puzzle-cid-drift :puzzle-cid-drift-count
    :cell-shadow-mirror-error :mirror-error-count})
 
+(defn- sh-long
+  [m k d]
+  (long (or (get m k) d)))
+
+(defn- nil->0
+  [x]
+  (if (nil? x) 0 x))
+
+(defn- cell-id-for
+  [sh ok oid rev]
+  (derive-cell-id {:network-uri (:network-uri sh)
+                   :network-genesis-cid (:network-genesis-cid sh)
+                   :origin-kind ok
+                   :origin-id oid
+                   :shadow-rev rev}))
+
 (defn init-shadow-state
   "Initializes an ephemeral `[:cell-shadow]` state slice (`0` atoms, `0` I/O)."
   ([] (init-shadow-state {}))
   ([opts]
-   (let [l (fn [k d] (long (or (get opts k) d)))]
-     {:schema-version 1
-      :mode (if (contains? valid-modes (:mode opts)) (:mode opts) :shadow-read-only)
-      :network-uri (str (or (:network-uri opts) "devnet.bitecho.org"))
-      :network-genesis-cid (str/lower-case (str (or (:network-genesis-cid opts) "")))
-      :max-active-cells-per-principal (l :max-active-cells-per-principal default-max-active-cells-per-principal)
-      :max-active-cells-global (l :max-active-cells-global default-max-active-cells-global)
-      :max-nullifiers (l :max-nullifiers default-max-nullifiers)
-      :max-settled-cells (l :max-settled-cells default-max-settled-cells)
-      :cell-horizon-epochs (l :cell-horizon-epochs default-cell-horizon-epochs)
-      :nullifier-retain-epochs (l :nullifier-retain-epochs default-nullifier-retain-epochs)
-      :healthy? true
-      :cells {}
-      :by-origin {}
-      :rev-by-origin {}
-      :settled-cells {}
-      :nullifiers {}
-      :totals-by-origin {}
-      :totals-by-custody {:bootstrap 0 :team 0 :partners 0 :ecosystem 0 :commercial 0}
-      :burn-totals {:commercial-burn 0 :custody-burn 0 :sunset-burn 0}
-      :divergence-count 0
-      :conservation-error-count 0
-      :puzzle-cid-drift-count 0
-      :mirror-error-count 0
-      :last-verified-epoch -1})))
+   {:schema-version 1
+    :mode (if (contains? valid-modes (:mode opts)) (:mode opts) :shadow-read-only)
+    :network-uri (str (or (:network-uri opts) "devnet.bitecho.org"))
+    :network-genesis-cid (str/lower-case (str (or (:network-genesis-cid opts) "")))
+    :max-active-cells-per-principal (sh-long opts :max-active-cells-per-principal default-max-active-cells-per-principal)
+    :max-active-cells-global (sh-long opts :max-active-cells-global default-max-active-cells-global)
+    :max-nullifiers (sh-long opts :max-nullifiers default-max-nullifiers)
+    :max-settled-cells (sh-long opts :max-settled-cells default-max-settled-cells)
+    :cell-horizon-epochs (sh-long opts :cell-horizon-epochs default-cell-horizon-epochs)
+    :nullifier-retain-epochs (sh-long opts :nullifier-retain-epochs default-nullifier-retain-epochs)
+    :healthy? true
+    :cells {}
+    :by-origin {}
+    :rev-by-origin {}
+    :settled-cells {}
+    :nullifiers {}
+    :totals-by-origin {}
+    :totals-by-custody {:bootstrap 0 :team 0 :partners 0 :ecosystem 0 :commercial 0}
+    :burn-totals {:commercial-burn 0 :custody-burn 0 :sunset-burn 0}
+    :divergence-count 0
+    :conservation-error-count 0
+    :puzzle-cid-drift-count 0
+    :mirror-error-count 0
+    :last-verified-epoch -1}))
 
 ;; =============================================================================
 ;; Internal Accounting Helpers
@@ -254,9 +269,9 @@
                               :spent-epoch spent-ep})
         nf-map (:nullifiers sh)
         sc-map (:settled-cells sh)
-        max-nf (long (or (:max-nullifiers sh) default-max-nullifiers))
-        max-sc (long (or (:max-settled-cells sh) default-max-settled-cells))
-        retain (long (or (:nullifier-retain-epochs sh) default-nullifier-retain-epochs))
+        max-nf (sh-long sh :max-nullifiers default-max-nullifiers)
+        max-sc (sh-long sh :max-settled-cells default-max-settled-cells)
+        retain (sh-long sh :nullifier-retain-epochs default-nullifier-retain-epochs)
         active-cutover? (= :active-cutover (:mode sh))]
     (cond
       (contains? nf-map nf)
@@ -320,8 +335,8 @@
         eff-meta (or meta {})
         eff-owner (or owner "")
         p-res (resolve-puzzle-cid op-map)
-        max-per-owner (long (or (:max-active-cells-per-principal sh) default-max-active-cells-per-principal))
-        max-global (long (or (:max-active-cells-global sh) default-max-active-cells-global))]
+        max-per-owner (sh-long sh :max-active-cells-per-principal default-max-active-cells-per-principal)
+        max-global (sh-long sh :max-active-cells-global default-max-active-cells-global)]
     (cond
       (not (contains? valid-origin-kinds origin-kind))
       (latch-diag sh :cell-invalid-origin-kind {:origin-kind origin-kind})
@@ -362,11 +377,7 @@
             rev (if (contains? (:rev-by-origin sh) okey)
                   (inc (long (get-in sh [:rev-by-origin okey])))
                   0)
-            cid (derive-cell-id {:network-uri (:network-uri sh)
-                                 :network-genesis-cid (:network-genesis-cid sh)
-                                 :origin-kind origin-kind
-                                 :origin-id origin-id
-                                 :shadow-rev rev})
+            cid (cell-id-for sh origin-kind origin-id rev)
             cell {:entity/type :economy/cell
                   :cell-id cid
                   :origin-kind origin-kind
@@ -397,8 +408,8 @@
   (let [okey [origin-kind origin-id]
         cid (get-in sh [:by-origin okey])
         old-cell (when cid (get-in sh [:cells cid]))
-        net-raw (if (nil? released-net) 0 released-net)
-        burn-raw (if (nil? burn-amount) 0 burn-amount)]
+        net-raw (nil->0 released-net)
+        burn-raw (nil->0 burn-amount)]
     (cond
       (not (and (string? origin-id) (not (str/blank? origin-id))))
       (latch-diag sh :cell-invalid-origin-id {:origin-kind origin-kind :origin-id origin-id})
@@ -422,11 +433,9 @@
           (latch-diag sh :cell-shadow-conservation-mismatch
                       {:origin-kind origin-kind :origin-id origin-id :in in-amt :net net-amt :burn b-amt})
           (let [cres (record-consumed-cell sh old-cell (or spend-kind :release) (long (or epoch 0)))]
-            (if (:saturated? cres)
+            (if (or (:saturated? cres) (not (:ok? cres)))
               [(:state cres) (:effects cres)]
-              (if-not (:ok? cres)
-                [(:state cres) (:effects cres)]
-                [(record-burn-totals (:state cres) old-cell spend-kind b-amt) (:effects cres)]))))))))
+              [(record-burn-totals (:state cres) old-cell spend-kind b-amt) (:effects cres)])))))))
 
 (defn- apply-relock-op
   [sh {:keys [origin-kind origin-id spend-kind new-amount released-net burn-amount
@@ -434,9 +443,9 @@
   (let [okey [origin-kind origin-id]
         cid (get-in sh [:by-origin okey])
         old-cell (when cid (get-in sh [:cells cid]))
-        net-raw (if (nil? released-net) 0 released-net)
-        burn-raw (if (nil? burn-amount) 0 burn-amount)
-        vcred-raw (if (nil? validator-credit) 0 validator-credit)]
+        net-raw (nil->0 released-net)
+        burn-raw (nil->0 burn-amount)
+        vcred-raw (nil->0 validator-credit)]
     (cond
       (not (and (string? origin-id) (not (str/blank? origin-id))))
       (latch-diag sh :cell-invalid-origin-id {:origin-kind origin-kind :origin-id origin-id})
@@ -485,11 +494,7 @@
                 (if (zero? out-amt)
                   [sh1 (:effects cres)]
                   (let [next-rev (inc (long (get-in sh1 [:rev-by-origin okey] (:shadow-rev old-cell))))
-                        next-cid (derive-cell-id {:network-uri (:network-uri sh1)
-                                                  :network-genesis-cid (:network-genesis-cid sh1)
-                                                  :origin-kind origin-kind
-                                                  :origin-id origin-id
-                                                  :shadow-rev next-rev})
+                        next-cid (cell-id-for sh1 origin-kind origin-id next-rev)
                         next-p (if (some? next-puzzle-cid)
                                  (normalize-hex-64 next-puzzle-cid)
                                  (:puzzle-cid old-cell))
@@ -552,23 +557,14 @@
    than `:nullifier-retain-epochs` (`>= max(72, 168)`). NEVER prunes `:live` cells."
   [sh current-epoch]
   (let [cur-ep (long (or current-epoch 0))
-        c-hor (long (or (:cell-horizon-epochs sh) default-cell-horizon-epochs))
-        n-ret (max default-nullifier-retain-epochs
-                   (long (or (:nullifier-retain-epochs sh) default-nullifier-retain-epochs)))
-        settled' (into {}
-                       (filter (fn [[_ c]]
-                                 (< (- cur-ep (long (or (:spent-epoch c) cur-ep))) c-hor)))
-                       (:settled-cells sh))
-        nullifiers' (into {}
-                          (filter (fn [[_ ep]]
-                                    (< (- cur-ep (long ep)) n-ret)))
-                          (:nullifiers sh))]
-    (assoc sh
-           :settled-cells settled'
-           :nullifiers nullifiers')))
+        c-hor (sh-long sh :cell-horizon-epochs default-cell-horizon-epochs)
+        n-ret (max default-nullifier-retain-epochs (sh-long sh :nullifier-retain-epochs default-nullifier-retain-epochs))
+        settled' (into {} (filter (fn [[_ c]] (< (- cur-ep (sh-long c :spent-epoch cur-ep)) c-hor))) (:settled-cells sh))
+        nullifiers' (into {} (filter (fn [[_ ep]] (< (- cur-ep (long ep)) n-ret))) (:nullifiers sh))]
+    (assoc sh :settled-cells settled' :nullifiers nullifiers')))
 
 (def ^:private mirrored-origin-kinds
-  [:escrow :bounty-escrow :vault :voucher-channel])
+  [:escrow :bounty-escrow :vault :htlc :voucher-channel])
 
 (def ^:private legacy-default-puzzle-cids
   (into {} (map (fn [ok] [ok (sha256-canonical-hex ["bitecho-legacy-lock-puzzle-v1" (name ok)])])) valid-origin-kinds))
@@ -579,6 +575,7 @@
         :escrow (:escrows st)
         :bounty-escrow (:bounty-escrows st)
         :vault (:vaults st)
+        :htlc (some #(get-in st %) [[:htlcs] [:htlc-ledger :htlcs] [:bridge/htlc :htlcs] [:durable :bridge/htlc :htlcs]])
         :voucher-channel (get-in st [:rollup-ledger :escrows])
         nil)
       {}))
@@ -586,50 +583,64 @@
 (defn- extract-legacy-entry
   [ok raw default-ep]
   (when (map? raw)
-    (let [[live? amt owner cb]
+    (let [[live? amt owner cb asset]
           (case ok
             :escrow (let [a (long (or (:amount raw) 0))]
-                      [(and (= :locked (:status raw)) (>= a 0)) a
-                       (or (:payer raw) (:depositor raw) (:sender raw)) nil])
-            :bounty-escrow (let [a (long (or (:gross-amount raw) (:reward-amount raw) (:amount raw) 0))]
-                             [(and (#{:open :locked} (:status raw)) (>= a 0)) a
-                              (or (:maintainer-pubkey raw) (:creator raw) (:owner raw)) nil])
+                      [(and (= :locked (:status raw)) (>= a 0)) a (some raw [:payer :depositor :sender]) nil])
+            :bounty-escrow (let [a (long (or (some raw [:gross-amount :reward-amount :amount]) 0))]
+                             [(and (#{:open :locked} (:status raw)) (>= a 0)) a (some raw [:maintainer-pubkey :creator :owner]) nil])
             :vault (let [a (long (or (:balance raw) 0)) c (:custody-bucket raw)]
-                     [(pos? a) a
-                      (or (:owner-principal-id raw) (:payer raw) (:entity-uri raw) (:owner raw))
-                      (when (valid-custody-buckets c) c)])
+                     [(pos? a) a (some raw [:owner-principal-id :payer :entity-uri :owner]) (when (valid-custody-buckets c) c)])
+            :htlc (let [a (long (or (:amount raw) 0))]
+                    [(and (= :locked (:status raw)) (>= a 0)) a (some raw [:sender :owner]) nil
+                     (normalize-asset-id (or (:asset-id raw) :ECHO))])
             :voucher-channel (let [rem-a (max 0 (- (long (or (:cap raw) 0)) (long (or (:spent raw) 0))))]
                                [(and (not (:refunded? raw)) (= :ECHO (or (:asset-id raw) :ECHO)) (pos? rem-a))
-                                rem-a (or (:payer raw) (:owner raw) (:depositor raw)) nil])
+                                rem-a (some raw [:payer :owner :depositor]) nil])
             nil)
-          exp-raw (or (:expires-epoch raw) (:expiry-epoch raw))]
+          exp-raw (some raw [:timelock-epoch :expires-epoch :expiry-epoch])]
       (when (some? amt)
         {:live? (boolean live?)
          :amount amt
+         :asset-id (or asset :ECHO)
          :status (:status raw)
          :owner (str (or owner ""))
          :custody-bucket cb
          :puzzle-cid (or (normalize-hex-64 (:puzzle-cid raw))
-                         (normalize-hex-64 (:puzzle-hash raw))
+                         (if (= :htlc ok)
+                           (when (:hashlock raw) puzzle-ops/standard-htlc-cid-hex)
+                           (normalize-hex-64 (:puzzle-hash raw)))
                          (legacy-default-puzzle-cids ok))
          :epoch (long (or (:created-epoch raw) (:epoch raw) default-ep 0))
          :expires-epoch (when (some? exp-raw) (long exp-raw))}))))
 
+(defn- state-epoch
+  [st d]
+  (long (or (:epoch st) (get-in st [:durable :bridge/config :current-epoch]) d)))
+
 (defn verify-shadow-parity
-  "Compares Cell-Shadow `:ECHO` per-kind locked totals against legacy state maps
-   (`:escrows`, `:bounty-escrows`, `:vaults`, `[:rollup-ledger :escrows]`).
+  "Compares Cell-Shadow per-`[origin-kind asset-id]` locked totals against all 5 legacy locked-value
+   maps (`:escrows`, `:bounty-escrows`, `:vaults`, `:htlcs`/`:htlc-ledger`/`:bridge/htlc`,
+   `[:rollup-ledger :escrows]`) across every asset present in either legacy state or `:totals-by-origin`.
    Emits counted `:fx/diagnose` `:cell-shadow-divergence` and latches `:healthy? false` on any mismatch."
   [sh legacy-state]
-  (let [diffs (keep (fn [ok]
-                      (let [leg (reduce-kv (fn [a _ v]
-                                             (let [i (extract-legacy-entry ok v 0)]
-                                               (if (and i (:live? i)) (+ a (long (:amount i))) a)))
-                                           0 (legacy-submap legacy-state ok))
-                            shad (long (get-in sh [:totals-by-origin [ok :ECHO]] 0))]
-                        (when (not= leg shad) {:origin-kind ok :legacy leg :shadow shad})))
-                    mirrored-origin-kinds)]
+  (let [leg-totals (reduce (fn [acc ok]
+                             (reduce-kv (fn [m _ v]
+                                          (let [i (extract-legacy-entry ok v 0)]
+                                            (if (and i (:live? i))
+                                              (update m [ok (or (:asset-id i) :ECHO)] (fnil + 0) (long (:amount i)))
+                                              m)))
+                                        acc (legacy-submap legacy-state ok)))
+                           {} mirrored-origin-kinds)
+        shad-totals (or (:totals-by-origin sh) {})
+        diffs (keep (fn [[ok asset :as k]]
+                      (let [leg (long (get leg-totals k 0))
+                            shad (long (get shad-totals k 0))]
+                        (when (not= leg shad)
+                          {:origin-kind ok :asset-id asset :legacy leg :shadow shad})))
+                    (into (set (keys leg-totals)) (keys shad-totals)))]
     (if (empty? diffs)
-      [(assoc sh :last-verified-epoch (long (or (:epoch legacy-state) (:last-verified-epoch sh)))) []]
+      [(assoc sh :last-verified-epoch (state-epoch legacy-state (:last-verified-epoch sh))) []]
       (latch-diag sh :cell-shadow-divergence {:diffs (vec diffs)}))))
 
 ;; =============================================================================
@@ -642,25 +653,18 @@
    Fails closed if `sh` is unhealthy or has non-zero divergence/conservation errors."
   [sh {:keys [network-uri network-genesis-cid]}]
   (let [n-uri (str (or network-uri (:network-uri sh)))
-        n-gen (str/lower-case (str (or network-genesis-cid "")))]
+        n-gen (str/lower-case (str (or network-genesis-cid "")))
+        fail (fn [err detail] {:ok? false :error err :effects [(diag-fx err detail)]})]
     (cond
       (not (true? (:healthy? sh)))
-      {:ok? false
-       :error :cell-cutover-lift-aborted
-       :effects [(diag-fx :cell-cutover-lift-aborted {:reason :shadow-unhealthy})]}
+      (fail :cell-cutover-lift-aborted {:reason :shadow-unhealthy})
 
-      (or (pos? (long (or (:divergence-count sh) 0)))
-          (pos? (long (or (:conservation-error-count sh) 0))))
-      {:ok? false
-       :error :cell-cutover-lift-aborted
-       :effects [(diag-fx :cell-cutover-lift-aborted
-                          {:divergence-count (:divergence-count sh)
-                           :conservation-error-count (:conservation-error-count sh)})]}
+      (or (pos? (sh-long sh :divergence-count 0)) (pos? (sh-long sh :conservation-error-count 0)))
+      (fail :cell-cutover-lift-aborted {:divergence-count (:divergence-count sh)
+                                        :conservation-error-count (:conservation-error-count sh)})
 
       (not (valid-hex-64? n-gen))
-      {:ok? false
-       :error :cell-cutover-invalid-genesis-cid
-       :effects [(diag-fx :cell-cutover-invalid-genesis-cid {:network-genesis-cid n-gen})]}
+      (fail :cell-cutover-invalid-genesis-cid {:network-genesis-cid n-gen})
 
       :else
       (let [[cells' by-origin']
@@ -670,9 +674,8 @@
                                              :network-genesis-cid n-gen
                                              :origin-kind (:origin-kind c)
                                              :origin-id (:origin-id c)
-                                             :shadow-rev (:shadow-rev c)})
-                     c' (assoc c :cell-id new-id)]
-                 [(assoc cm new-id c')
+                                             :shadow-rev (:shadow-rev c)})]
+                 [(assoc cm new-id (assoc c :cell-id new-id))
                   (assoc bm [(:origin-kind c) (:origin-id c)] new-id)]))
              [{} {}]
              (:cells sh))]
@@ -692,19 +695,21 @@
 (defn- lock-op
   [ok oid info ep]
   (cond-> {:op :lock :origin-kind ok :origin-id (str oid) :owner (:owner info) :amount (:amount info)
-           :asset-id :ECHO :custody-bucket (:custody-bucket info) :puzzle-cid (:puzzle-cid info) :epoch ep}
+           :asset-id (or (:asset-id info) :ECHO) :custody-bucket (:custody-bucket info)
+           :puzzle-cid (:puzzle-cid info) :epoch ep}
     (some? (:expires-epoch info)) (assoc :expires-epoch (:expires-epoch info))))
 
 (defn- err-msg-str [e] #?(:clj (.getMessage ^Throwable e) :cljs (str e)))
 
 (defn hydrate-shadow-from-legacy-state
-  "Wave 50: Pure deterministic one-time hydration of all currently locked legacy entities
-   (`:escrows`, `:bounty-escrows`, `:vaults`, `[:rollup-ledger :escrows]`) into an ephemeral
-   `[:cell-shadow]` slice, followed by `verify-shadow-parity`. Returns `[shadow-st fx-vec]`."
+  "Wave 50 / Gate G-C1B: Pure deterministic one-time hydration of all 5 currently locked legacy
+   ledgers (`:escrows`, `:bounty-escrows`, `:vaults`, `:htlcs`/`:htlc-ledger`/`:bridge/htlc`,
+   `[:rollup-ledger :escrows]`) into an ephemeral `[:cell-shadow]` slice, followed by
+   `verify-shadow-parity`. Returns `[shadow-st fx-vec]`."
   ([legacy-state] (hydrate-shadow-from-legacy-state legacy-state nil))
   ([legacy-state opts]
    (try
-     (let [ep (long (or (:epoch legacy-state) (:finalized-epoch legacy-state) 0))
+     (let [ep (state-epoch legacy-state (or (:finalized-epoch legacy-state) 0))
            sh0 (init-shadow-state
                 (merge {:mode :shadow-read-only
                         :network-uri (or (:network-uri opts) (:network-uri legacy-state) "devnet.bitecho.org")
@@ -739,9 +744,12 @@
 
       (and cid (not next-live?))
       (let [s? (and (= :vault ok) (= :bootstrap (:custody-bucket prev-info))
-                    (= :sunset-burned (:status next-info)))]
+                    (= :sunset-burned (:status next-info)))
+            sk (cond s? :sunset-burn
+                     (= :htlc ok) (case (:status next-info) :claimed :claim :refunded :refund :release)
+                     :else :release)]
         (apply-shadow-op sh {:op :consume :origin-kind ok :origin-id oid-s
-                             :spend-kind (if s? :sunset-burn :release)
+                             :spend-kind sk
                              :released-net (if s? 0 old-amt) :burn-amount (if s? old-amt 0) :epoch ep}))
 
       (and cid next-live?)
@@ -759,7 +767,8 @@
           (cond
             (or (not= (:owner old-cell) (:owner next-info))
                 (not= (:custody-bucket old-cell) (:custody-bucket next-info))
-                (not= (:expires-epoch old-cell) (:expires-epoch next-info)))
+                (not= (:expires-epoch old-cell) (:expires-epoch next-info))
+                (not= (:asset-id old-cell) (:asset-id next-info)))
             (recreate!)
             p-changed?
             (apply-shadow-op sh {:op :relock :origin-kind ok :origin-id oid-s :spend-kind :spend
@@ -798,8 +807,8 @@
           (hydrate-shadow-from-legacy-state
            next-state {:mode :shadow-read-only :network-uri (:network-uri prev-sh)
                        :network-genesis-cid (:network-genesis-cid prev-sh)})
-          (let [prev-ep (long (or (:epoch prev-state) 0))
-                next-ep (long (or (:epoch next-state) 0))
+          (let [prev-ep (state-epoch prev-state 0)
+                next-ep (state-epoch next-state 0)
                 changed (filterv #(not (identical? (legacy-submap prev-state %) (legacy-submap next-state %)))
                                  mirrored-origin-kinds)]
             (if (empty? changed)
