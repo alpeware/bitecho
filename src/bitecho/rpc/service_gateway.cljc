@@ -20,6 +20,7 @@
    [bitecho.core.storage :as core-storage]
    [bitecho.crypto :as crypto]
    [bitecho.crypto.principal :as principal]
+   [bitecho.economy.cell-shadow :as cell-shadow]
    [bitecho.fressian :as fressian]
    [bitecho.physics.receipt :as receipt]
    [bitecho.rpc.registry :as registry]
@@ -1165,8 +1166,6 @@
          sender-norm (canonical-principal-key sender)
          faucet-map (:faucet-spend-dacs core-st)
          spend-map (:spend-dacs core-st)
-         escrow-map (or (:escrow-channels core-st)
-                        (get-in core-st [:rollup-ledger :escrows]))
          faucet-entry (cond
                         (and ch-id (map? faucet-map)) (get faucet-map ch-id)
                         (and ch-id (sequential? faucet-map)) (some #(when (= (:dac-id %) ch-id) %) faucet-map)
@@ -1175,7 +1174,7 @@
                        (and ch-id (map? spend-map)) (get spend-map ch-id)
                        (and ch-id (sequential? spend-map)) (some #(when (= (:dac-id %) ch-id) %) spend-map)
                        :else nil)
-         escrow-entry (when (and ch-id (map? escrow-map)) (get escrow-map ch-id))
+         escrow-entry (cell-shadow/resolve-voucher-channel core-st ch-id)
          dac-entry (or spend-entry faucet-entry)
          revoked-set (set (or (:revoked-dacs core-st) #{}))
          dac-revoked? (or (true? (:revoked? dac-entry))

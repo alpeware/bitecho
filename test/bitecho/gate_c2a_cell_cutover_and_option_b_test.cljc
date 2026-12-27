@@ -26,6 +26,7 @@
       and bit-identical `state-digest` determinism across independent runs."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as bridge-htlc]
+            [bitecho.circles.vault :as vault]
             [bitecho.config.flags :as flags]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
@@ -36,6 +37,8 @@
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.index.datalog :as datalog]
+            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
@@ -241,8 +244,10 @@
      :rollup-ledger {:escrows {"vc-dev-1" {:cap 4000
                                            :spent 500
                                            :payer alice
-                                           :provider bob
+                                           :operator bob
                                            :subnet-id net-uri
+                                           :genesis-cid fx-gen1-cid
+                                           :settlement-grace-epochs 2
                                            :asset-id :ECHO
                                            :refunded? false
                                            :created-epoch (- ep 3)
@@ -672,7 +677,7 @@
         (is (true? (:chartered? c-ch)))
         (is (= (:pubkey bob) (get-in c-htlc [:meta :receiver])))
         (is (= (det-cid64 "devnet-htlc-hl1") (get-in c-htlc [:meta :hashlock])))
-        (is (= (:pubkey bob) (get-in c-vc [:meta :provider])))
+        (is (= (:pubkey bob) (get-in c-vc [:meta :operator])))
         (is (= net-uri (get-in c-vc [:meta :subnet-id])))
         ;; GC2A-2: Epoch & expiry rebasing on both cells and legacy entries!
         (is (= 0 (:epoch c-esc)))
@@ -1088,3 +1093,389 @@
          (is (str/includes? optb-sh "GEN2_ARCHIVE_DIR=\"\"")
              "Rollback must emit empty archived_gen2_dir when cur_gen2 is empty (G-D3 L-note)")
          (is (str/includes? spec-src "GATE-C2A"))))))
+
+;; =============================================================================
+;; 7. Gate G-C2b-1: Self-Contained Cells + Cell-Authoritative Projections (TDD)
+;; =============================================================================
+
+(defn- sign-ed-tuple
+  [ed tuple]
+  (basalt/bytes->hex (crypto/sign (:privkey ed) (fressian/encode-canonical tuple))))
+
+(defspec ^{:doc "Gate G-C2b-1: Round-trip projection parity between :cells and legacy maps across all 5 origins (including non-ECHO voucher-channel, :operator, explicit vs default escrow :puzzle-hash, vault :vault-seq/:payer/:owner-multisig, bounty-escrow bps, and htlc :pair-role)."}
+  prop-gate-c2b1-round-trip-projection-parity-all-5-origins 30
+  (prop/for-all [esc-amt (gen/choose 100 50000)
+                 esc-take (gen/elements [50 100 250])
+                 has-explicit-puzzle? gen/boolean
+                 bnt-gross (gen/choose 1000 100000)
+                 bnt-take (gen/elements [50 100])
+                 bnt-builder (gen/elements [8000 8450 8500])
+                 vlt-bal (gen/choose 1000 200000)
+                 vlt-seq (gen/choose 1 25)
+                 vlt-bucket (gen/elements [:ecosystem :partners :team :bootstrap])
+                 vlt-chartered? gen/boolean
+                 htlc-amt (gen/choose 50 10000)
+                 htlc-role (gen/elements [:initiator :responder])
+                 vc-cap (gen/choose 1000 50000)
+                 vc-spent-frac (gen/choose 0 90)
+                 vc-grace (gen/choose 2 10)
+                 non-echo-vc? gen/boolean]
+                (let [alice (det-cid64 "c2b1-alice")
+                      bob (det-cid64 "c2b1-bob")
+                      carol (det-cid64 "c2b1-carol")
+                      asset-cid (det-cid64 "c2b1-usdc")
+                      vc-asset (if non-echo-vc? [asset-cid :USDC] :ECHO)
+                      vc-spent (quot (* vc-cap vc-spent-frac) 100)
+                      explicit-p (det-cid64 "c2b1-esc-puzzle")
+                      target-bip (det-cid64 "c2b1-target-bip")
+                      hl (det-cid64 "c2b1-htlc-hl")
+                      oms {:threshold 2 :pubkeys [alice bob carol]}
+                      esc-entry (cond-> {:escrow-id "esc-p1"
+                                         :payer alice
+                                         :receiver bob
+                                         :amount esc-amt
+                                         :deliverable-hash fx-deliverable-1
+                                         :bounty-id "bnt-p1"
+                                         :take-bps esc-take
+                                         :created-epoch 10
+                                         :expires-epoch 90
+                                         :status :locked}
+                                  has-explicit-puzzle? (assoc :puzzle-hash explicit-p))
+                      bnt-proto (quot (* bnt-gross bnt-take) 10000)
+                      bnt-bnet (quot (* bnt-gross bnt-builder) 10000)
+                      bnt-anet (- bnt-gross (+ bnt-proto bnt-bnet))
+                      bnt-entry {:bounty-id "bnt-p1"
+                                 :maintainer-pubkey alice
+                                 :subnet-id "subnet.alpha"
+                                 :target-bip-cid target-bip
+                                 :gross-amount bnt-gross
+                                 :take-bps bnt-take
+                                 :builder-bps bnt-builder
+                                 :protocol-take bnt-proto
+                                 :builder-net bnt-bnet
+                                 :auditor-net bnt-anet
+                                 :created-epoch 12
+                                 :status :locked}
+                      vlt-entry (cond-> {:vault-id "vlt-p1"
+                                         :balance vlt-bal
+                                         :vault-seq vlt-seq
+                                         :owner-principal-id alice
+                                         :payer carol
+                                         :owner-multisig oms
+                                         :entity-uri "circle://alpha"
+                                         :threshold 2
+                                         :custody-bucket vlt-bucket
+                                         :puzzle-hash fx-puzzle-1
+                                         :created-epoch 5
+                                         :expires-epoch 500
+                                         :status :active}
+                                  vlt-chartered? (assoc :chartered? true))
+                      htlc0 (bridge-htlc/init-htlc-ledger {[alice :ECHO] htlc-amt})
+                      htlc1 (:ledger (bridge-htlc/lock-htlc htlc0 {:htlc-id "htlc-p1"
+                                                                   :sender alice
+                                                                   :receiver bob
+                                                                   :asset-id :ECHO
+                                                                   :amount htlc-amt
+                                                                   :hashlock hl
+                                                                   :timelock-epoch 120
+                                                                   :pair-role htlc-role
+                                                                   :current-epoch 10}))
+                      vc-entry {:dac-id "vc-p1"
+                                :payer alice
+                                :operator bob
+                                :subnet-id "subnet.alpha"
+                                :genesis-cid fx-gen2-cid
+                                :asset-id vc-asset
+                                :cap vc-cap
+                                :spent vc-spent
+                                :expiry-epoch 200
+                                :settlement-grace-epochs vc-grace
+                                :refunded? false}
+                      st (make-active-cutover-state
+                          {alice (account/map->AccountState {:balance 100000 :seq 1 :deps []})}
+                          {:epoch 15
+                           :escrows {"esc-p1" esc-entry}
+                           :bounty-escrows {"bnt-p1" bnt-entry}
+                           :vaults {"vlt-p1" vlt-entry}
+                           :rollup-ledger {:escrows {"vc-p1" vc-entry} :channels {}}
+                           :durable {:bridge/htlc htlc1}})
+                      c-esc (cell/cell-by-origin st :escrow "esc-p1")
+                      c-bnt (cell/cell-by-origin st :bounty-escrow "bnt-p1")
+                      c-vlt (cell/cell-by-origin st :vault "vlt-p1")
+                      c-htlc (cell/cell-by-origin st :htlc "htlc-p1")
+                      c-vc (cell/cell-by-origin st :voucher-channel "vc-p1")
+                      p-esc (cell/project-escrow-from-cell c-esc)
+                      p-bnt (cell/project-bounty-escrow-from-cell c-bnt)
+                      p-vlt (cell/project-vault-from-cell c-vlt)
+                      p-htlc (cell/project-htlc-from-cell c-htlc)
+                      p-vc (cell/project-voucher-channel-from-cell c-vc)]
+                  (and (true? (get-in st [:cell-shadow :healthy?]))
+                       (every? #(<= (count (:meta %)) cell/default-max-meta-keys) [c-esc c-bnt c-vlt c-htlc c-vc])
+                       (every? #(nil? (:owner-multisig %)) [c-esc c-bnt c-htlc c-vc])
+                       (true? (cell/valid-owner-multisig? (:owner-multisig c-vlt)))
+                       (= #{"esc-p1"} (cell/live-origin-ids st :escrow))
+                       (= #{"bnt-p1"} (cell/live-origin-ids st :bounty-escrow))
+                       (= #{"vlt-p1"} (cell/live-origin-ids st :vault))
+                       (= #{"htlc-p1"} (cell/live-origin-ids st :htlc))
+                       (= #{"vc-p1"} (cell/live-origin-ids st :voucher-channel))
+                       ;; Escrow parity (including explicit vs default :puzzle-hash)
+                       (= p-esc (get (cell/project-escrows-from-cells st) "esc-p1"))
+                       (= (:payer esc-entry) (:payer p-esc))
+                       (= (:receiver esc-entry) (:receiver p-esc))
+                       (= (:amount esc-entry) (:amount p-esc))
+                       (= (:bounty-id esc-entry) (:bounty-id p-esc))
+                       (= (:take-bps esc-entry) (:take-bps p-esc))
+                       (= (when has-explicit-puzzle? explicit-p) (:puzzle-hash p-esc))
+                       ;; Bounty-escrow parity (derived protocol-take / builder-net / auditor-net)
+                       (= (:maintainer-pubkey bnt-entry) (:maintainer-pubkey p-bnt))
+                       (= (:subnet-id bnt-entry) (:subnet-id p-bnt))
+                       (= (:target-bip-cid bnt-entry) (:target-bip-cid p-bnt))
+                       (= (:take-bps bnt-entry) (:take-bps p-bnt))
+                       (= (:builder-bps bnt-entry) (:builder-bps p-bnt))
+                       (= (:protocol-take bnt-entry) (:protocol-take p-bnt))
+                       (= (:builder-net bnt-entry) (:builder-net p-bnt))
+                       (= (:auditor-net bnt-entry) (:auditor-net p-bnt))
+                       ;; Vault parity (:vault-seq -> :seq, :payer distinct from :owner-principal-id, :owner-multisig)
+                       (= vlt-seq (:seq c-vlt) (:vault-seq p-vlt))
+                       (= carol (get-in c-vlt [:meta :payer]) (:payer p-vlt))
+                       (= alice (:owner-principal-id p-vlt))
+                       (= oms (:owner-multisig p-vlt))
+                       (= vlt-bucket (:custody-bucket p-vlt))
+                       (= vlt-chartered? (boolean (:chartered? p-vlt)))
+                       ;; HTLC parity (:pair-role)
+                       (= htlc-role (:pair-role p-htlc))
+                       (= hl (:hashlock p-htlc))
+                       (= bob (:receiver p-htlc))
+                       ;; Voucher-channel parity (:operator, non-ECHO asset, cap/spent, grace, genesis-cid)
+                       (= bob (:operator p-vc))
+                       (= vc-asset (:asset-id p-vc))
+                       (= vc-cap (:cap p-vc))
+                       (= vc-spent (:spent p-vc))
+                       (= vc-grace (:settlement-grace-epochs p-vc))
+                       (= fx-gen2-cid (:genesis-cid p-vc))
+                       (false? (:refunded? p-vc))))))
+
+(deftest gate-c2b1-valid-owner-multisig-bounds-test
+  (testing "valid-owner-multisig? enforces bounded threshold (1..16) and pubkeys (vector of 1..16 strings <= 128 chars)"
+    (let [pk1 (det-cid64 "oms-1")
+          pk2 (det-cid64 "oms-2")]
+      (is (true? (cell/valid-owner-multisig? {:threshold 1 :pubkeys [pk1]})))
+      (is (true? (cell/valid-owner-multisig? {:threshold 2 :pubkeys [pk1 pk2]})))
+      (is (false? (cell/valid-owner-multisig? nil)))
+      (is (false? (cell/valid-owner-multisig? {:threshold 0 :pubkeys [pk1]})))
+      (is (false? (cell/valid-owner-multisig? {:threshold 17 :pubkeys (vec (repeat 17 pk1))})))
+      (is (false? (cell/valid-owner-multisig? {:threshold 2 :pubkeys [pk1]})))
+      (is (false? (cell/valid-owner-multisig? {:threshold 1 :pubkeys (list pk1)})))
+      (is (false? (cell/valid-owner-multisig? {:threshold 1 :pubkeys [(apply str (repeat 129 "a"))]}))))))
+
+(deftest gate-c2b1-vault-owner-multisig-survives-root-rotation-test
+  (testing "Root-funded :vault Cell preserves :owner-multisig and authorizes issue/revoke-vault-spend-dac even after :root-owner-multisig rotates and :vaults is stripped"
+    (let [r1a (make-ed "rot-r1a")
+          r1b (make-ed "rot-r1b")
+          r2a (make-ed "rot-r2a")
+          r2b (make-ed "rot-r2b")
+          holder (make-ed "rot-holder")
+          root-ms-1 {:threshold 2 :pubkeys [(:pubkey r1a) (:pubkey r1b)]}
+          root-ms-2 {:threshold 2 :pubkeys [(:pubkey r2a) (:pubkey r2b)]}
+          base-st (make-active-cutover-state
+                   {}
+                   {:epoch 20
+                    :root-unallocated 500000
+                    :root-owner-multisig root-ms-1})
+          create-tuple (vault/vault-create-signing-tuple
+                        {:network-uri net-uri
+                         :network-genesis-cid fx-gen2-cid
+                         :vault-id "vlt-rot-1"
+                         :entity-uri "circle://treasury"
+                         :custody-bucket :ecosystem
+                         :puzzle-hash fx-puzzle-1
+                         :payer nil
+                         :balance 100000
+                         :created-epoch 20})
+          c-res (vault/create-vault
+                 base-st
+                 {:vault-id "vlt-rot-1"
+                  :entity-uri "circle://treasury"
+                  :custody-bucket :ecosystem
+                  :puzzle-hash fx-puzzle-1
+                  :balance 100000
+                  :created-epoch 20
+                  :funding-source :root-unallocated
+                  :root-signatures {(:pubkey r1a) (sign-ed-tuple r1a create-tuple)
+                                    (:pubkey r1b) (sign-ed-tuple r1b create-tuple)}})
+          _ (is (true? (:ok? c-res)))
+          [sh1 fx1] (cell/mirror-state-transition base-st (:state c-res))
+          _ (is (empty? fx1))
+          _ (is (true? (:healthy? sh1)))
+          ;; Rotate :root-owner-multisig -> root-ms-2 AND strip legacy :vaults!
+          st-rotated (-> (:state c-res)
+                         (assoc :cells (:cells sh1)
+                                :cell-nullifiers (:nullifiers sh1)
+                                :rev-by-origin (:rev-by-origin sh1)
+                                :cell-shadow sh1
+                                :root-owner-multisig root-ms-2
+                                :vaults {}))
+          issue-tuple (vault/dac-issue-signing-tuple
+                       {:network-uri net-uri
+                        :network-genesis-cid fx-gen2-cid
+                        :dac-id "dac-rot-1"
+                        :vault-id "vlt-rot-1"
+                        :holder-pubkey (:pubkey holder)
+                        :max-per-epoch-bps 500
+                        :issued-epoch 20
+                        :expires-epoch 200})
+          ;; New rotated root-ms-2 MUST NOT authorize the old vault!
+          bad-issue (vault/issue-vault-spend-dac
+                     st-rotated
+                     {:dac-id "dac-rot-1"
+                      :vault-id "vlt-rot-1"
+                      :holder-pubkey (:pubkey holder)
+                      :max-per-epoch-bps 500
+                      :issued-epoch 20
+                      :expires-epoch 200
+                      :owner-signatures {(:pubkey r2a) (sign-ed-tuple r2a issue-tuple)
+                                         (:pubkey r2b) (sign-ed-tuple r2b issue-tuple)}})
+          ;; Original vault :owner-multisig (root-ms-1) MUST succeed from Cell projection!
+          ok-issue (vault/issue-vault-spend-dac
+                    st-rotated
+                    {:dac-id "dac-rot-1"
+                     :vault-id "vlt-rot-1"
+                     :holder-pubkey (:pubkey holder)
+                     :max-per-epoch-bps 500
+                     :issued-epoch 20
+                     :expires-epoch 200
+                     :owner-signatures {(:pubkey r1a) (sign-ed-tuple r1a issue-tuple)
+                                        (:pubkey r1b) (sign-ed-tuple r1b issue-tuple)}})
+          revoke-tuple (vault/dac-revoke-signing-tuple
+                        {:network-uri net-uri
+                         :network-genesis-cid fx-gen2-cid
+                         :dac-id "dac-rot-1"
+                         :vault-id "vlt-rot-1"})
+          bad-revoke (vault/revoke-vault-spend-dac
+                      (:state ok-issue)
+                      {:dac-id "dac-rot-1"
+                       :owner-signatures {(:pubkey r2a) (sign-ed-tuple r2a revoke-tuple)
+                                          (:pubkey r2b) (sign-ed-tuple r2b revoke-tuple)}})
+          ok-revoke (vault/revoke-vault-spend-dac
+                     (:state ok-issue)
+                     {:dac-id "dac-rot-1"
+                      :owner-signatures {(:pubkey r1a) (sign-ed-tuple r1a revoke-tuple)
+                                         (:pubkey r1b) (sign-ed-tuple r1b revoke-tuple)}})]
+      (is (false? (:ok? bad-issue)))
+      (is (= :unauthorized-dac-issue (:error bad-issue)))
+      (is (true? (:ok? ok-issue)))
+      (is (false? (:ok? bad-revoke)))
+      (is (= :unauthorized-dac-revoke (:error bad-revoke)))
+      (is (true? (:ok? ok-revoke)))
+      (is (true? (get-in (:state ok-revoke) [:vault-spend-dacs "dac-rot-1" :revoked?]))))))
+
+(deftest gate-c2b1-cell-authoritative-read-surfaces-when-legacy-stripped-test
+  (testing "build-validator-chain-state-snapshot, Datalog :escrowed?, and resolve-local-channel-meta return identical results from :cells in :active-cutover even when all 5 legacy maps are stripped, and fall back to legacy maps in :shadow-read-only"
+    (let [val-ed (make-ed "rd-val")
+          alice (make-ed "rd-alice")
+          bob (make-ed "rd-bob")
+          carol (make-ed "rd-carol")
+          ident {:node-id :ns1 :pubkey-hex (:pubkey val-ed) :keypair (:kp val-ed)}
+          st-full (make-active-cutover-state
+                   {(:pubkey alice) (account/map->AccountState {:balance 50000 :seq 3 :deps []})
+                    (:pubkey bob) (account/map->AccountState {:balance 10000 :seq 1 :deps []})}
+                   {:epoch 30
+                    :last-executed-finalized-epoch 30
+                    :node-pubkey (:pubkey val-ed)
+                    :node-private-key (:privkey val-ed)
+                    :keypair (:kp val-ed)
+                    :escrows {"esc-rd-1" {:escrow-id "esc-rd-1"
+                                          :payer (:pubkey alice)
+                                          :receiver (:pubkey bob)
+                                          :amount 2500
+                                          :deliverable-hash fx-deliverable-1
+                                          :created-epoch 25
+                                          :expires-epoch 80
+                                          :status :locked}}
+                    :bounty-escrows {"bnt-rd-1" {:bounty-id "bnt-rd-1"
+                                                 :maintainer-pubkey (:pubkey alice)
+                                                 :subnet-id "global"
+                                                 :gross-amount 4000
+                                                 :take-bps 50
+                                                 :builder-bps 8450
+                                                 :protocol-take 20
+                                                 :builder-net 3380
+                                                 :auditor-net 600
+                                                 :created-epoch 26
+                                                 :status :locked}}
+                    :governance {:bounties {"bnt-rd-1" {:title "Cell bounty" :status :open :creator (:pubkey alice)}
+                                            "bnt-unfunded" {:title "No escrow" :status :open :creator (:pubkey alice)}}}
+                    :vaults {"vlt-rd-1" {:vault-id "vlt-rd-1"
+                                         :balance 60000
+                                         :vault-seq 2
+                                         :owner-principal-id (:pubkey carol)
+                                         :payer (:pubkey alice)
+                                         :puzzle-hash fx-puzzle-1
+                                         :created-epoch 20
+                                         :status :active}}
+                    :vault-spend-dacs {"dac-rd-1" {:dac-id "dac-rd-1"
+                                                   :vault-id "vlt-rd-1"
+                                                   :holder-pubkey (:pubkey bob)
+                                                   :max-per-epoch-bps 500
+                                                   :issued-epoch 20
+                                                   :expires-epoch 200
+                                                   :revoked? false}}
+                    :rollup-ledger {:escrows {"vc-rd-1" {:dac-id "vc-rd-1"
+                                                         :payer (:pubkey alice)
+                                                         :operator (:pubkey bob)
+                                                         :subnet-id net-uri
+                                                         :genesis-cid fx-gen2-cid
+                                                         :asset-id :ECHO
+                                                         :cap 5000
+                                                         :spent 1200
+                                                         :expiry-epoch 150
+                                                         :settlement-grace-epochs 3
+                                                         :refunded? false}}
+                                    :channels {}}})
+          ;; Strip ALL legacy locked-value maps while keeping :cells intact!
+          st-stripped (assoc st-full
+                             :escrows {}
+                             :bounty-escrows {}
+                             :vaults {}
+                             :rollup-ledger {:escrows {} :channels {}})
+          ;; Fallback state in :shadow-read-only with :cells cleared
+          st-shadow (assoc st-full
+                           :cell-shadow-mode :shadow-read-only
+                           :config (assoc (:config st-full) :cell-shadow-mode :shadow-read-only)
+                           :cell-shadow (assoc (:cell-shadow st-full) :mode :shadow-read-only)
+                           :cells {})
+          ;; 1. build-validator-chain-state-snapshot (escrows + vault-spend-dacs via vault [:meta :payer])
+          snap-full (core-mesh/build-validator-chain-state-snapshot st-full ident (:pubkey alice) "n1")
+          snap-stripped (core-mesh/build-validator-chain-state-snapshot st-stripped ident (:pubkey alice) "n1")
+          snap-shadow (core-mesh/build-validator-chain-state-snapshot st-shadow ident (:pubkey alice) "n1")
+          ;; 2. Datalog :escrowed? check
+          ri-full (datalog/ensure-read-index st-full)
+          ri-stripped (datalog/ensure-read-index st-stripped)
+          ri-shadow (datalog/ensure-read-index st-shadow)
+          b-full (set (map :bounty/id (datalog/query-bounties ri-full {:escrowed? true})))
+          b-stripped (set (map :bounty/id (datalog/query-bounties ri-stripped {:escrowed? true})))
+          b-shadow (set (map :bounty/id (datalog/query-bounties ri-shadow {:escrowed? true})))
+          ;; 3. Rollup channel meta resolution
+          ch-full (service-gw/resolve-local-channel-meta st-full "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})
+          ch-stripped (service-gw/resolve-local-channel-meta st-stripped "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})
+          ch-shadow (service-gw/resolve-local-channel-meta st-shadow "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})]
+      ;; Chain state snapshot parity
+      (is (= 1 (count (:escrows snap-stripped))))
+      (is (= "esc-rd-1" (:escrow-id (first (:escrows snap-stripped)))))
+      (is (= (:escrows snap-full) (:escrows snap-stripped)))
+      (is (= 1 (count (:vault-spend-dacs snap-stripped))))
+      (is (= "dac-rd-1" (:dac-id (first (:vault-spend-dacs snap-stripped)))))
+      (is (= (:vault-spend-dacs snap-full) (:vault-spend-dacs snap-stripped)))
+      (is (= 1 (count (:escrows snap-shadow))))
+      (is (= 1 (count (:vault-spend-dacs snap-shadow))))
+      ;; Datalog parity
+      (is (= #{"bnt-rd-1"} b-full))
+      (is (= #{"bnt-rd-1"} b-stripped))
+      (is (= #{"bnt-rd-1"} b-shadow))
+      ;; Rollup channel meta parity (cap 5000 - spent 1200 = 3800)
+      (is (= 3800 (:channel-cap ch-stripped)))
+      (is (= 5000 (:channel-raw-cap ch-stripped)))
+      (is (= 1200 (:channel-spent ch-stripped)))
+      (is (= 150 (:channel-expiry-epoch ch-stripped)))
+      (is (= ch-full ch-stripped))
+      (is (= ch-full ch-shadow)))))

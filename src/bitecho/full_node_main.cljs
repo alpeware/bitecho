@@ -38,6 +38,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
@@ -4705,7 +4706,10 @@
 
                                   include-escrows?
                                   {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
-                                   :escrows (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:escrows st)))
+                                   :escrows (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)])
+                                                                    (if (cell-shadow/active-cutover? st)
+                                                                      (cell-shadow/project-escrows-from-cells st)
+                                                                      (:escrows st))))
                                    :failed-receipts-count (long0 (:failed-receipts-count st))
                                    :pending-receipts-count (long (count (or (:pending-receipts st) [])))
                                    :epoch (long0 (:epoch st))

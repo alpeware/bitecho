@@ -11,6 +11,7 @@
    - Monotonic invalidation parity: every overwrite, tombstone, revocation, or subnet
      update retracts prior entity datoms before asserting the new state."
   (:require [bitecho.core.storage :as storage]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [clojure.set :as set]
             [clojure.string :as str]
             [datalog.btree :as btree]
@@ -20,102 +21,33 @@
 (def read-index-schema
   "Normalized scalar schema for BIP-034 PR 1 derived read indexes.
    Nested `:capability/metadata` is intentionally excluded from AVET."
-  {:pointer/key {:db/cardinality :db.cardinality/one}
-   :pointer/subnet {:db/cardinality :db.cardinality/one}
-   :pointer/path {:db/cardinality :db.cardinality/one}
-   :pointer/kind {:db/cardinality :db.cardinality/one}
-   :pointer/authority {:db/cardinality :db.cardinality/one}
-   :pointer/target-cid {:db/cardinality :db.cardinality/one}
-   :pointer/seq {:db/cardinality :db.cardinality/one}
-   :pointer/tombstoned? {:db/cardinality :db.cardinality/one}
-   :pointer/mode {:db/cardinality :db.cardinality/one}
-   :pointer/anchor-cid {:db/cardinality :db.cardinality/one}
-   :pointer/chain-depth {:db/cardinality :db.cardinality/one}
-   :capability/key {:db/cardinality :db.cardinality/one}
-   :capability/id {:db/cardinality :db.cardinality/one}
-   :capability/type {:db/cardinality :db.cardinality/one}
-   :capability/provider {:db/cardinality :db.cardinality/one}
-   :capability/subnet {:db/cardinality :db.cardinality/one}
-   :capability/path {:db/cardinality :db.cardinality/one}
-   :capability/price-echo {:db/cardinality :db.cardinality/one}
-   :capability/burn-floor {:db/cardinality :db.cardinality/one}
-   :capability/seq {:db/cardinality :db.cardinality/one}
-   :capability/target-cid {:db/cardinality :db.cardinality/one}
-   :capability/blob-cid {:db/cardinality :db.cardinality/one}
-   :capability/verified? {:db/cardinality :db.cardinality/one}
-   :subnet/id {:db/cardinality :db.cardinality/one}
-   ;; BIP-034 PR 2: Petnames & Rolodex Bidirectional AVET Read Index
-   :contact/petname {:db/cardinality :db.cardinality/one}
-   :contact/pubkey {:db/cardinality :db.cardinality/one}
-   :contact/advisory-twin? {:db/cardinality :db.cardinality/one}
-   :contact/allowed-action {:db/cardinality :db.cardinality/many}
-   :contact/tombstoned? {:db/cardinality :db.cardinality/one}
-   :contact/notes {:db/cardinality :db.cardinality/one}
-   :rolodex-subnet/id {:db/cardinality :db.cardinality/one}
-   :rolodex-session/id {:db/cardinality :db.cardinality/one}
-   ;; BIP-034 PR 3: Bounties, Governance (BIPs), Directory Cache, and Metadata-Only Sessions
-   :bounty/key {:db/cardinality :db.cardinality/one}
-   :bounty/id {:db/cardinality :db.cardinality/one}
-   :bounty/subnet {:db/cardinality :db.cardinality/one}
-   :bounty/status {:db/cardinality :db.cardinality/one}
-   :bounty/amount {:db/cardinality :db.cardinality/one}
-   :bounty/creator {:db/cardinality :db.cardinality/one}
-   :bounty/escrowed? {:db/cardinality :db.cardinality/one}
-   :bip/key {:db/cardinality :db.cardinality/one}
-   :bip/id {:db/cardinality :db.cardinality/one}
-   :bip/subnet {:db/cardinality :db.cardinality/one}
-   :bip/status {:db/cardinality :db.cardinality/one}
-   :bip/author {:db/cardinality :db.cardinality/one}
-   :bip/title {:db/cardinality :db.cardinality/one}
-   :dir/uri {:db/cardinality :db.cardinality/one}
-   :dir/domain {:db/cardinality :db.cardinality/one}
-   :dir/nickname {:db/cardinality :db.cardinality/one}
-   :dir/pubkey {:db/cardinality :db.cardinality/one}
-   :dir/issued-epoch {:db/cardinality :db.cardinality/one}
-   :dir/expires-epoch {:db/cardinality :db.cardinality/one}
-   :session/id {:db/cardinality :db.cardinality/one}
-   :session/peer {:db/cardinality :db.cardinality/one}
-   :session/state {:db/cardinality :db.cardinality/one}
-   :session/subnet {:db/cardinality :db.cardinality/one}
-   ;; HIVE-BIP-004: Cross-Subnet Capability Projection & Demand Query
-   :cap/key {:db/cardinality :db.cardinality/one}
-   :cap/subnet-id {:db/cardinality :db.cardinality/one}
-   :cap/kind {:db/cardinality :db.cardinality/one}
-   :cap/scope {:db/cardinality :db.cardinality/one}
-   :cap/price-ech {:db/cardinality :db.cardinality/one}
-   :cap/revoked? {:db/cardinality :db.cardinality/one}
-   :cap/expires-epoch {:db/cardinality :db.cardinality/one}
-   :cap/expires-at-ms {:db/cardinality :db.cardinality/one}
-   :agent/pubkey {:db/cardinality :db.cardinality/one}
-   :agent/id {:db/cardinality :db.cardinality/one}
-   ;; Wave 11C (BIP-050-DATALOG-TELEMETRY-HYDRATION): Derived Telemetry & SLA Index
-   :telemetry/key {:db/cardinality :db.cardinality/one}
-   :telemetry/node-id {:db/cardinality :db.cardinality/one}
-   :telemetry/subnet {:db/cardinality :db.cardinality/one}
-   :telemetry/kind {:db/cardinality :db.cardinality/one}
-   :telemetry/snapshot-cid {:db/cardinality :db.cardinality/one}
-   :telemetry/epoch {:db/cardinality :db.cardinality/one}
-   :telemetry/finalized-epoch {:db/cardinality :db.cardinality/one}
-   :telemetry/head-epoch {:db/cardinality :db.cardinality/one}
-   :telemetry/day-utc {:db/cardinality :db.cardinality/one}
-   :telemetry/window {:db/cardinality :db.cardinality/one}
-   :telemetry/cause {:db/cardinality :db.cardinality/one}
-   :telemetry/started-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/ended-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/duration-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/first-sample-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/last-sample-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/observed-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/stall-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/deploy-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/crash-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/stall-count {:db/cardinality :db.cardinality/one}
-   :telemetry/max-stall-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/uptime-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/lag-p99-ms {:db/cardinality :db.cardinality/one}
-   :telemetry/rss-bytes {:db/cardinality :db.cardinality/one}
-   :telemetry/version {:db/cardinality :db.cardinality/one}
-   :telemetry/bundle-sha256 {:db/cardinality :db.cardinality/one}})
+  (assoc (into {} (map (fn [k] [k {:db/cardinality :db.cardinality/one}]))
+               [:pointer/key :pointer/subnet :pointer/path :pointer/kind :pointer/authority
+                :pointer/target-cid :pointer/seq :pointer/tombstoned? :pointer/mode
+                :pointer/anchor-cid :pointer/chain-depth
+                :capability/key :capability/id :capability/type :capability/provider
+                :capability/subnet :capability/path :capability/price-echo :capability/burn-floor
+                :capability/seq :capability/target-cid :capability/blob-cid :capability/verified?
+                :subnet/id
+                :contact/petname :contact/pubkey :contact/advisory-twin? :contact/tombstoned?
+                :contact/notes :rolodex-subnet/id :rolodex-session/id
+                :bounty/key :bounty/id :bounty/subnet :bounty/status :bounty/amount
+                :bounty/creator :bounty/escrowed?
+                :bip/key :bip/id :bip/subnet :bip/status :bip/author :bip/title
+                :dir/uri :dir/domain :dir/nickname :dir/pubkey :dir/issued-epoch :dir/expires-epoch
+                :session/id :session/peer :session/state :session/subnet
+                :cap/key :cap/subnet-id :cap/kind :cap/scope :cap/price-ech :cap/revoked?
+                :cap/expires-epoch :cap/expires-at-ms :agent/pubkey :agent/id
+                :telemetry/key :telemetry/node-id :telemetry/subnet :telemetry/kind
+                :telemetry/snapshot-cid :telemetry/epoch :telemetry/finalized-epoch
+                :telemetry/head-epoch :telemetry/day-utc :telemetry/window :telemetry/cause
+                :telemetry/started-ms :telemetry/ended-ms :telemetry/duration-ms
+                :telemetry/first-sample-ms :telemetry/last-sample-ms :telemetry/observed-ms
+                :telemetry/stall-ms :telemetry/deploy-ms :telemetry/crash-ms
+                :telemetry/stall-count :telemetry/max-stall-ms :telemetry/uptime-ms
+                :telemetry/lag-p99-ms :telemetry/rss-bytes :telemetry/version
+                :telemetry/bundle-sha256])
+         :contact/allowed-action {:db/cardinality :db.cardinality/many}))
 
 (defn- norm-str
   [x]
@@ -196,23 +128,15 @@
     (when (seq datoms)
       (reduce (fn [m [_ a v _]] (assoc m a v)) {} datoms))))
 
+(def ^:private source-ref-keys
+  [:pointers :artifact-pointers :artifact-tombstones :storage-pointers
+   :capabilities :capability-blobs :blobs :subscribed-subnets
+   :petnames :petname-meta :directory-cache :governance :bounty-escrows :cells :sessions])
+
 (defn- state-source-refs
   "Captures persistent map identities of canonical state collections for O(1) freshness checks."
   [state]
-  {:pointers (:pointers state)
-   :artifact-pointers (:artifact-pointers state)
-   :artifact-tombstones (:artifact-tombstones state)
-   :storage-pointers (:storage-pointers state)
-   :capabilities (:capabilities state)
-   :capability-blobs (:capability-blobs state)
-   :blobs (:blobs state)
-   :subscribed-subnets (:subscribed-subnets state)
-   :petnames (:petnames state)
-   :petname-meta (:petname-meta state)
-   :directory-cache (:directory-cache state)
-   :governance (:governance state)
-   :bounty-escrows (:bounty-escrows state)
-   :sessions (:sessions state)})
+  (into {} (map (fn [k] [k (get state k)])) source-ref-keys))
 
 (defn source-refs-fresh?
   "Returns true iff `ri`'s recorded `:source-refs` match all canonical persistent map
@@ -220,20 +144,7 @@
   [ri state]
   (boolean
    (when-let [refs (when (map? ri) (:source-refs ri))]
-     (and (identical? (:pointers refs) (:pointers state))
-          (identical? (:artifact-pointers refs) (:artifact-pointers state))
-          (identical? (:artifact-tombstones refs) (:artifact-tombstones state))
-          (identical? (:storage-pointers refs) (:storage-pointers state))
-          (identical? (:capabilities refs) (:capabilities state))
-          (identical? (:capability-blobs refs) (:capability-blobs state))
-          (identical? (:blobs refs) (:blobs state))
-          (identical? (:subscribed-subnets refs) (:subscribed-subnets state))
-          (identical? (:petnames refs) (:petnames state))
-          (identical? (:petname-meta refs) (:petname-meta state))
-          (identical? (:directory-cache refs) (:directory-cache state))
-          (identical? (:governance refs) (:governance state))
-          (identical? (:bounty-escrows refs) (:bounty-escrows state))
-          (identical? (:sessions refs) (:sessions state))))))
+     (every? #(identical? (get refs %) (get state %)) source-ref-keys))))
 
 (defn- pointer-tombstone?
   "Canonical Bitecho tombstone predicate: matches explicit `:pointer/tombstone? true`
@@ -605,44 +516,27 @@
                       ri6
                       (or (:petnames state) {}))
           ;; 8. Directory Cache (BIP-034 PR 3)
-          ri8 (reduce (fn [ri [uri entry]]
-                        (if (and (some? uri) (map? entry))
-                          (upsert-directory-entry ri uri entry)
-                          ri))
-                      ri7
-                      (or (:directory-cache state) {}))
+          reduce-m (fn [ri m f] (reduce (fn [r [k e]] (if (and (some? k) (map? e)) (f r k e) r)) ri (or m {})))
+          split-k (fn [k e fk] (if (and (vector? k) (= 2 (count k))) k [(or (:subnet e) (:subnet-id e) (get e fk) "global") k]))
+          ri8 (reduce-m ri7 (:directory-cache state) upsert-directory-entry)
           ;; 9. Governance Bounties (BIP-034 PR 3, supports both [subnet id] and bare id keys)
-          escrows (or (:bounty-escrows state) {})
-          ri9 (reduce (fn [ri [k entry]]
-                        (if (map? entry)
-                          (let [[sub bid] (if (and (vector? k) (= 2 (count k)))
-                                            k
-                                            [(or (:subnet entry) (:subnet-id entry) (:bounty/subnet entry) "global") k])
+          cutover? (cell-shadow/active-cutover? state)
+          bounty-ids (if cutover? (cell-shadow/live-origin-ids state :bounty-escrow) (or (:bounty-escrows state) {}))
+          ri9 (reduce-m ri8 (get-in state [:governance :bounties])
+                        (fn [ri k entry]
+                          (let [[sub bid] (split-k k entry :bounty/subnet)
                                 esc? (if (contains? entry :escrowed?)
                                        (boolean (:escrowed? entry))
-                                       (boolean (or (contains? escrows [sub bid])
-                                                    (contains? escrows bid))))]
-                            (upsert-bounty ri sub bid (assoc entry :escrowed? esc?)))
-                          ri))
-                      ri8
-                      (or (get-in state [:governance :bounties]) {}))
+                                       (boolean (or (contains? bounty-ids (if cutover? (str [sub bid]) [sub bid]))
+                                                    (contains? bounty-ids (if cutover? (str bid) bid)))))]
+                            (upsert-bounty ri sub bid (assoc entry :escrowed? esc?)))))
           ;; 10. Governance BIPs (BIP-034 PR 3, supports both [subnet id] and bare id keys)
-          ri10 (reduce (fn [ri [k entry]]
-                         (if (map? entry)
-                           (let [[sub bid] (if (and (vector? k) (= 2 (count k)))
-                                             k
-                                             [(or (:subnet entry) (:subnet-id entry) (:bip/subnet entry) "global") k])]
-                             (upsert-bip ri sub bid entry))
-                           ri))
-                       ri9
-                       (or (get-in state [:governance :bips]) {}))
+          ri10 (reduce-m ri9 (get-in state [:governance :bips])
+                         (fn [ri k entry]
+                           (let [[sub bid] (split-k k entry :bip/subnet)]
+                             (upsert-bip ri sub bid entry))))
           ;; 11. Metadata-Only Sessions (BIP-034 PR 3, hard secrets boundary)
-          ri11 (reduce (fn [ri [sid entry]]
-                         (if (and (some? sid) (map? entry))
-                           (upsert-session-meta ri sid entry)
-                           ri))
-                       ri10
-                       (or (:sessions state) {}))]
+          ri11 (reduce-m ri10 (:sessions state) upsert-session-meta)]
       (with-source-refs ri11 state))))
 
 (declare hydrate-telemetry-digests)
@@ -683,6 +577,25 @@
 ;; Indexed Read Queries
 ;; ---------------------------------------------------------------------------
 
+(defn- upsert-entity
+  [ri eid attrs]
+  (let [[ri1 tx] (next-tx (or ri (init-read-index)))]
+    (assoc ri1 :db (:db (idx/transact-map (retract-entity (:db ri1) eid) eid attrs tx)))))
+
+(defn- query-eids
+  [db avet-pairs fallback-attr]
+  (if-let [[attr v] (some (fn [[a v]] (when (some? v) [a v])) avet-pairs)]
+    (map #(nth % 2) (idx/avet-lookup db attr v))
+    (map #(nth % 1)
+         (btree/range-slice (:aevt db)
+                            [fallback-attr nil nil nil]
+                            [fallback-attr cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                            idx/compare-aevt))))
+
+(defn- assoc-non-blank
+  [m k v]
+  (if (and (some? v) (not (str/blank? v))) (assoc m k v) m))
+
 (defn query-pointers
   "Queries derived pointer records via AVET/AEVT indexes.
    Options:
@@ -698,22 +611,9 @@
         auth-filter (when (some? authority) (norm-lower authority))
         clean-prefix (when (and (some? prefix) (not (str/blank? (str prefix))))
                        (str/replace (str/trim (str prefix)) #"^/+" ""))
-        eids (cond
-               (some? kind)
-               (map #(nth % 2) (idx/avet-lookup db :pointer/kind (norm-kind kind)))
-
-               (some? sub-filter)
-               (map #(nth % 2) (idx/avet-lookup db :pointer/subnet sub-filter))
-
-               (some? auth-filter)
-               (map #(nth % 2) (idx/avet-lookup db :pointer/authority auth-filter))
-
-               :else
-               (map #(nth % 1)
-                    (btree/range-slice (:aevt db)
-                                       [:pointer/key nil nil nil]
-                                       [:pointer/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                       idx/compare-aevt)))]
+        eids (query-eids db [[:pointer/kind (when (some? kind) (norm-kind kind))]
+                             [:pointer/subnet sub-filter]
+                             [:pointer/authority auth-filter]] :pointer/key)]
     (->> eids
          (keep #(entity->map db %))
          (filter (fn [row]
@@ -743,22 +643,9 @@
         sub-filter (when (some? subnet) (norm-str subnet))
         type-filter (when (some? capability-type) (norm-cap-type capability-type))
         prov-filter (when (some? provider) (norm-lower provider))
-        eids (cond
-               (some? type-filter)
-               (map #(nth % 2) (idx/avet-lookup db :capability/type type-filter))
-
-               (some? prov-filter)
-               (map #(nth % 2) (idx/avet-lookup db :capability/provider prov-filter))
-
-               (some? sub-filter)
-               (map #(nth % 2) (idx/avet-lookup db :capability/subnet sub-filter))
-
-               :else
-               (map #(nth % 1)
-                    (btree/range-slice (:aevt db)
-                                       [:capability/key nil nil nil]
-                                       [:capability/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                       idx/compare-aevt)))]
+        eids (query-eids db [[:capability/type type-filter]
+                             [:capability/provider prov-filter]
+                             [:capability/subnet sub-filter]] :capability/key)]
     (->> eids
          (keep (fn [eid]
                  (when-let [row (entity->map db eid)]
@@ -1000,37 +887,21 @@
    and asserts normalized scalar bounty projection attributes including `:bounty/scope` (`:subnet-only`
    default vs `:global`), optional `:bounty/capability-type`, and optional `:bounty/capability-seq`."
   [ri subnet bounty-id entry]
-  (let [ri0 (or ri (init-read-index))
-        sub-s (or (norm-str subnet) "global")
+  (let [sub-s (or (norm-str subnet) "global")
         bid-s (or (norm-str bounty-id) "")
         e (or entry {})
-        status (let [s (or (:status e) (:bounty/status e) :open)]
-                 (if (keyword? s) s (keyword (str s))))
-        amt (long (or (:amount e) (:gross-amount e) (:bounty/amount e) 0))
-        creator (norm-lower (or (:creator e) (:requester e) (:bounty/creator e)))
-        esc? (boolean (or (:escrowed? e) (:bounty/escrowed? e)))
-        raw-scope (or (:scope e) (:bounty/scope e))
-        b-scope (or (normalize-bounty-scope raw-scope) :subnet-only)
+        s (or (:status e) (:bounty/status e) :open)
+        status (if (keyword? s) s (keyword (str s)))
         cap-type (normalize-bounty-cap-type (or (:capability-type e) (:bounty/capability-type e)))
         cap-seq (or (:capability-seq e) (:bounty/capability-seq e) (get-in e [:capability-pointer :pointer/seq]))
-        eid (bounty-eid sub-s bid-s)
-        [ri1 tx] (next-tx ri0)
-        db1 (retract-entity (:db ri1) eid)
-        attrs (cond-> {:bounty/key [sub-s bid-s]
-                       :bounty/id bid-s
-                       :bounty/subnet sub-s
-                       :bounty/status status
-                       :bounty/amount amt
-                       :bounty/escrowed? esc?
-                       :bounty/scope b-scope}
-                (and (some? creator) (not (str/blank? creator)))
-                (assoc :bounty/creator creator)
-                (some? cap-type)
-                (assoc :bounty/capability-type cap-type)
-                (integer? cap-seq)
-                (assoc :bounty/capability-seq (long cap-seq)))
-        db2 (:db (idx/transact-map db1 eid attrs tx))]
-    (assoc ri1 :db db2)))
+        attrs (cond-> (-> {:bounty/key [sub-s bid-s] :bounty/id bid-s :bounty/subnet sub-s
+                           :bounty/status status :bounty/amount (long (or (:amount e) (:gross-amount e) (:bounty/amount e) 0))
+                           :bounty/escrowed? (boolean (or (:escrowed? e) (:bounty/escrowed? e)))
+                           :bounty/scope (or (normalize-bounty-scope (or (:scope e) (:bounty/scope e))) :subnet-only)}
+                          (assoc-non-blank :bounty/creator (norm-lower (or (:creator e) (:requester e) (:bounty/creator e)))))
+                (some? cap-type) (assoc :bounty/capability-type cap-type)
+                (integer? cap-seq) (assoc :bounty/capability-seq (long cap-seq)))]
+    (upsert-entity ri (bounty-eid sub-s bid-s) attrs)))
 
 (defn- upsert-bounty-from-capability
   "Projects a verified `:governance/bounty` capability descriptor into `:bounty/*` datoms
@@ -1095,22 +966,7 @@
         enforce-privacy? (or (true? cross-subnet?) (some? caller-sub) (some? sub-set))]
     (if invalid-scope?
       []
-      (let [eids (cond
-                   (some? st-f)
-                   (map #(nth % 2) (idx/avet-lookup db :bounty/status st-f))
-
-                   (some? sub-f)
-                   (map #(nth % 2) (idx/avet-lookup db :bounty/subnet sub-f))
-
-                   (some? cr-f)
-                   (map #(nth % 2) (idx/avet-lookup db :bounty/creator cr-f))
-
-                   :else
-                   (map #(nth % 1)
-                        (btree/range-slice (:aevt db)
-                                           [:bounty/key nil nil nil]
-                                           [:bounty/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                           idx/compare-aevt)))]
+      (let [eids (query-eids db [[:bounty/status st-f] [:bounty/subnet sub-f] [:bounty/creator cr-f]] :bounty/key)]
         (->> eids
              distinct
              (keep (fn [eid]
@@ -1132,27 +988,15 @@
   "BIP-034 PR 3: Atomically retracts prior datoms for `[subnet bip-id]` and asserts
    normalized scalar governance BIP attributes."
   [ri subnet bip-id entry]
-  (let [ri0 (or ri (init-read-index))
-        sub-s (or (norm-str subnet) "global")
+  (let [sub-s (or (norm-str subnet) "global")
         bid-s (or (norm-str bip-id) "")
         e (or entry {})
-        status (let [s (or (:status e) (:bip/status e) :draft)]
-                 (if (keyword? s) s (keyword (str s))))
-        author (norm-lower (or (:author e) (:bip/author e)))
-        title (norm-str (or (:title e) (:bip/title e)))
-        eid (bip-eid sub-s bid-s)
-        [ri1 tx] (next-tx ri0)
-        db1 (retract-entity (:db ri1) eid)
-        attrs (cond-> {:bip/key [sub-s bid-s]
-                       :bip/id bid-s
-                       :bip/subnet sub-s
-                       :bip/status status}
-                (and (some? author) (not (str/blank? author)))
-                (assoc :bip/author author)
-                (and (some? title) (not (str/blank? title)))
-                (assoc :bip/title title))
-        db2 (:db (idx/transact-map db1 eid attrs tx))]
-    (assoc ri1 :db db2)))
+        s (or (:status e) (:bip/status e) :draft)
+        status (if (keyword? s) s (keyword (str s)))
+        attrs (-> {:bip/key [sub-s bid-s] :bip/id bid-s :bip/subnet sub-s :bip/status status}
+                  (assoc-non-blank :bip/author (norm-lower (or (:author e) (:bip/author e))))
+                  (assoc-non-blank :bip/title (norm-str (or (:title e) (:bip/title e)))))]
+    (upsert-entity ri (bip-eid sub-s bid-s) attrs)))
 
 (defn query-bips
   "Indexed governance BIP query supporting optional `:subnet`, `:status`, `:author`."
@@ -1161,24 +1005,8 @@
         sub-f (when (some? subnet) (norm-str subnet))
         st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
         au-f (when (some? author) (norm-lower author))
-        eids (cond
-               (some? st-f)
-               (map #(nth % 2) (idx/avet-lookup db :bip/status st-f))
-
-               (some? au-f)
-               (map #(nth % 2) (idx/avet-lookup db :bip/author au-f))
-
-               (some? sub-f)
-               (map #(nth % 2) (idx/avet-lookup db :bip/subnet sub-f))
-
-               :else
-               (map #(nth % 1)
-                    (btree/range-slice (:aevt db)
-                                       [:bip/key nil nil nil]
-                                       [:bip/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                       idx/compare-aevt)))]
-    (->> eids
-         distinct
+        eids (query-eids db [[:bip/status st-f] [:bip/author au-f] [:bip/subnet sub-f]] :bip/key)]
+    (->> eids distinct
          (keep (fn [eid]
                  (when-let [row (entity->map db eid)]
                    (when (and (or (nil? sub-f) (= (:bip/subnet row) sub-f))
@@ -1197,27 +1025,15 @@
     (if (or (nil? u) (str/blank? u))
       ri0
       (let [e (or entry {})
-            domain (norm-lower (or (:domain e) (:dir/domain e)))
-            nick (norm-lower (or (:nickname e) (:dir/nickname e)))
-            pub (norm-lower (or (:pubkey e) (:dir/pubkey e)))
             issued (or (:issued-epoch e) (:dir/issued-epoch e))
             expires (or (:expires-epoch e) (:dir/expires-epoch e))
-            eid (dir-eid u)
-            [ri1 tx] (next-tx ri0)
-            db1 (retract-entity (:db ri1) eid)
-            attrs (cond-> {:dir/uri u}
-                    (and (some? domain) (not (str/blank? domain)))
-                    (assoc :dir/domain domain)
-                    (and (some? nick) (not (str/blank? nick)))
-                    (assoc :dir/nickname nick)
-                    (and (some? pub) (not (str/blank? pub)))
-                    (assoc :dir/pubkey pub)
-                    (number? issued)
-                    (assoc :dir/issued-epoch (long issued))
-                    (number? expires)
-                    (assoc :dir/expires-epoch (long expires)))
-            db2 (:db (idx/transact-map db1 eid attrs tx))]
-        (assoc ri1 :db db2)))))
+            attrs (cond-> (-> {:dir/uri u}
+                              (assoc-non-blank :dir/domain (norm-lower (or (:domain e) (:dir/domain e))))
+                              (assoc-non-blank :dir/nickname (norm-lower (or (:nickname e) (:dir/nickname e))))
+                              (assoc-non-blank :dir/pubkey (norm-lower (or (:pubkey e) (:dir/pubkey e)))))
+                    (number? issued) (assoc :dir/issued-epoch (long issued))
+                    (number? expires) (assoc :dir/expires-epoch (long expires)))]
+        (upsert-entity ri0 (dir-eid u) attrs)))))
 
 (defn query-directory
   "Indexed directory cache query supporting `:domain`, `:prefix`, `:pubkey` (O(log N) AVET),
@@ -1227,26 +1043,9 @@
         dom-f (when (some? domain) (norm-lower domain))
         pub-f (when (some? pubkey) (norm-lower pubkey))
         nick-f (when (some? nickname) (norm-lower nickname))
-        pref-f (when (and (some? prefix) (not (str/blank? (str prefix))))
-                 (norm-lower prefix))
-        eids (cond
-               (some? pub-f)
-               (map #(nth % 2) (idx/avet-lookup db :dir/pubkey pub-f))
-
-               (some? nick-f)
-               (map #(nth % 2) (idx/avet-lookup db :dir/nickname nick-f))
-
-               (some? dom-f)
-               (map #(nth % 2) (idx/avet-lookup db :dir/domain dom-f))
-
-               :else
-               (map #(nth % 1)
-                    (btree/range-slice (:aevt db)
-                                       [:dir/uri nil nil nil]
-                                       [:dir/uri cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                       idx/compare-aevt)))]
-    (->> eids
-         distinct
+        pref-f (when (and (some? prefix) (not (str/blank? (str prefix)))) (norm-lower prefix))
+        eids (query-eids db [[:dir/pubkey pub-f] [:dir/nickname nick-f] [:dir/domain dom-f]] :dir/uri)]
+    (->> eids distinct
          (keep (fn [eid]
                  (when-let [row (entity->map db eid)]
                    (when (and (or (nil? dom-f) (= (:dir/domain row) dom-f))
@@ -1269,22 +1068,13 @@
     (if (or (nil? sid) (str/blank? sid))
       ri0
       (let [e (or entry {})
-            peer (norm-lower (or (:peer e) (:session/peer e)))
             st (when-let [raw-s (or (:state e) (:session/state e))]
                  (if (keyword? raw-s) raw-s (keyword (str raw-s))))
-            sub (norm-str (or (:subnet-id e) (:subnet e) (:session/subnet e)))
-            eid (session-eid sid)
-            [ri1 tx] (next-tx ri0)
-            db1 (retract-entity (:db ri1) eid)
-            attrs (cond-> {:session/id sid}
-                    (and (some? peer) (not (str/blank? peer)))
-                    (assoc :session/peer peer)
-                    (some? st)
-                    (assoc :session/state st)
-                    (and (some? sub) (not (str/blank? sub)))
-                    (assoc :session/subnet sub))
-            db2 (:db (idx/transact-map db1 eid attrs tx))]
-        (assoc ri1 :db db2)))))
+            attrs (cond-> (-> {:session/id sid}
+                              (assoc-non-blank :session/peer (norm-lower (or (:peer e) (:session/peer e))))
+                              (assoc-non-blank :session/subnet (norm-str (or (:subnet-id e) (:subnet e) (:session/subnet e)))))
+                    (some? st) (assoc :session/state st))]
+        (upsert-entity ri0 (session-eid sid) attrs)))))
 
 (defn query-sessions-meta
   "Indexed metadata-only session query supporting optional `:peer`, `:state`, `:subnet`."
@@ -1293,22 +1083,7 @@
         peer-f (when (some? peer) (norm-lower peer))
         st-f (when (some? state) (if (keyword? state) state (keyword (str state))))
         sub-f (when (some? subnet) (norm-str subnet))
-        eids (cond
-               (some? peer-f)
-               (map #(nth % 2) (idx/avet-lookup db :session/peer peer-f))
-
-               (some? st-f)
-               (map #(nth % 2) (idx/avet-lookup db :session/state st-f))
-
-               (some? sub-f)
-               (map #(nth % 2) (idx/avet-lookup db :session/subnet sub-f))
-
-               :else
-               (map #(nth % 1)
-                    (btree/range-slice (:aevt db)
-                                       [:session/id nil nil nil]
-                                       [:session/id cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                       idx/compare-aevt)))]
+        eids (query-eids db [[:session/peer peer-f] [:session/state st-f] [:session/subnet sub-f]] :session/id)]
     (->> eids
          distinct
          (keep (fn [eid]

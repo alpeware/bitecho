@@ -1956,28 +1956,20 @@
         seq-num (long (or (:seq acc) 0))
         deps (vec (or (:deps acc) []))
         fin-epoch (long (or (:last-executed-finalized-epoch st) 0))
+        cutover? (cell-shadow/active-cutover? st)
+        match? (fn [x] (or (= x pubkey) (= (sm/resolve-ledger-id st x) auth-pk)))
+        escrows-map (if cutover? (cell-shadow/project-escrows-from-cells st) (or (:escrows st) {}))
         matching-escrows (vec (sort-by :escrow-id
-                                       (filter (fn [esc]
-                                                 (let [ep (sm/resolve-ledger-id st (:payer esc))
-                                                       er (sm/resolve-ledger-id st (:receiver esc))]
-                                                   (or (= ep auth-pk)
-                                                       (= er auth-pk)
-                                                       (= (:payer esc) pubkey)
-                                                       (= (:receiver esc) pubkey))))
-                                               (vals (or (:escrows st) {})))))
-        vaults-map (or (:vaults st) {})
+                                       (filter #(or (match? (:payer %)) (match? (:receiver %)))
+                                               (vals escrows-map))))
+        vaults-map (when-not cutover? (or (:vaults st) {}))
         matching-vdacs (vec (sort-by :dac-id
                                      (filter (fn [dac]
-                                               (let [v (get vaults-map (:vault-id dac))
-                                                     holder (or (:holder-pubkey dac) (:holder dac))]
-                                                 (or (= holder pubkey)
-                                                     (= (sm/resolve-ledger-id st holder) auth-pk)
-                                                     (= (:authority dac) pubkey)
-                                                     (= (sm/resolve-ledger-id st (:authority dac)) auth-pk)
-                                                     (= (:issuer dac) pubkey)
-                                                     (= (sm/resolve-ledger-id st (:issuer dac)) auth-pk)
-                                                     (= (:payer v) pubkey)
-                                                     (= (sm/resolve-ledger-id st (:payer v)) auth-pk))))
+                                               (let [v-payer (if cutover?
+                                                               (get-in (cell-shadow/cell-by-origin st :vault (:vault-id dac)) [:meta :payer])
+                                                               (:payer (get vaults-map (:vault-id dac))))]
+                                                 (some match? [(or (:holder-pubkey dac) (:holder dac))
+                                                               (:authority dac) (:issuer dac) v-payer])))
                                              (vals (or (:vault-spend-dacs st) {})))))
         val-pub (or (:node-pubkey st)
                     (:pubkey-hex validator-identity)

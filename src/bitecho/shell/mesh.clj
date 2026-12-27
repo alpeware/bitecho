@@ -8,6 +8,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.shell.blob-fs :as blob-fs]
@@ -647,7 +648,10 @@
 
                                            include-escrows?
                                            {:accounts (into {} (map (fn [[k v]] [k (into {} v)]) (:ledger st)))
-                                            :escrows (into {} (map (fn [[k v]] [k (into {} v)]) (:escrows st)))
+                                            :escrows (into {} (map (fn [[k v]] [k (into {} v)])
+                                                                   (if (cell-shadow/active-cutover? st)
+                                                                     (cell-shadow/project-escrows-from-cells st)
+                                                                     (:escrows st))))
                                             :failed-receipts-count (long (or (:failed-receipts-count st) 0))
                                             :pending-receipts-count (long (count (or (:pending-receipts st) [])))
                                             :epoch (long (or (:epoch st) 0))

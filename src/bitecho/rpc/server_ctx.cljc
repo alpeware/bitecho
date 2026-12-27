@@ -15,6 +15,7 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.index.datalog :as read-index]
             [bitecho.rpc.service-gateway :as service-gw]
@@ -313,10 +314,9 @@
   (when (and (map? subnet-st) (string? dac-id))
     (let [s-map (or (:spend-dacs subnet-st) (get-in subnet-st [:data :spend-dacs]))
           f-map (or (:faucet-spend-dacs subnet-st) (get-in subnet-st [:data :faucet-spend-dacs]))
-          e-map (or (:escrow-channels subnet-st) (get-in subnet-st [:rollup-ledger :escrows]))
           entry (or (when (map? s-map) (get s-map dac-id))
                     (when (map? f-map) (get f-map dac-id))
-                    (when (map? e-map) (get e-map dac-id)))]
+                    (cell-shadow/resolve-voucher-channel subnet-st dac-id))]
       (long (or (:spent entry) 0)))))
 
 (defn- run-storage-write-with-enforce-reserve

@@ -10,6 +10,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.treasury :as treasury]
@@ -717,11 +718,19 @@
                      :state st'
                      :effects []}))))))))))
 
+(defn- resolve-vault-for-read
+  [state vault-id]
+  (if (cell-shadow/active-cutover? state)
+    (or (when-let [c (cell-shadow/cell-by-origin state :vault vault-id)]
+          (cell-shadow/project-vault-from-cell c))
+        (get-in state [:vaults vault-id]))
+    (get-in state [:vaults vault-id])))
+
 (defn issue-vault-spend-dac
   "Issues a dedicated `:vault-spend-dac` bounded by `:max-per-epoch-bps` (default 500 bps).
    Requires valid cryptographic authorization from the vault's owner/Root authority (BIP-026 B1)."
   [state {:keys [dac-id vault-id holder-pubkey max-per-epoch-bps issued-epoch expires-epoch] :as params}]
-  (let [v (get-in state [:vaults vault-id])
+  (let [v (resolve-vault-for-read state vault-id)
         bps (long (or max-per-epoch-bps default-max-dac-spend-per-epoch-bps))
         norm-holder (circle/normalize-spki-pubkey holder-pubkey)
         twin-set (or (:advisory-twin-pubkeys state) #{})
@@ -765,7 +774,7 @@
    (if (map? dac-id-or-params)
      (let [dac-id (:dac-id dac-id-or-params)
            dac (get-in state [:vault-spend-dacs dac-id])
-           v (when dac (get-in state [:vaults (:vault-id dac)]))]
+           v (when dac (resolve-vault-for-read state (:vault-id dac)))]
        (cond
          (nil? dac) (diag-fail state :vault-dac-not-found {:dac-id dac-id})
          (nil? v) (diag-fail state :vault-not-found {:vault-id (:vault-id dac)})
