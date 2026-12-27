@@ -84,6 +84,12 @@ fi
 if [[ "${BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false}" == "true" || "${BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false}" == "1" ]]; then
   VALIDATOR_FLAGS+=(--enable-vault-dac-issuance)
 fi
+if [[ "${BITECHO_ENABLE_PLUGIN_RPC:-false}" == "true" || "${BITECHO_ENABLE_PLUGIN_RPC:-false}" == "1" ]]; then
+  VALIDATOR_FLAGS+=(--enable-plugin-rpc)
+  if [[ "${BITECHO_PLUGIN_ALLOW_DESCRIBE:-false}" == "true" || "${BITECHO_PLUGIN_ALLOW_DESCRIBE:-false}" == "1" ]]; then
+    VALIDATOR_FLAGS+=(--plugin-allow-describe)
+  fi
+fi
 
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"

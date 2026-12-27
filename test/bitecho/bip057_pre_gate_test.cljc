@@ -522,3 +522,128 @@
       (is (map? (:provider-principal-proof rcpt)))
       (is (not (str/includes? wal-str "#object")) wal-str)
       (is (= wal-rec (edn/read-string {:readers {}} wal-str))))))
+
+(deftest gate-hh3b-vector-l1-l2-l3-and-optin-test
+  (testing "Gate HH-3b Vector L1: JSON string-keyed :grant-v1 (0x03 ML-DSA-65 & 0x04 multisig) round-trip + generative tamper"
+    (let [prov (pqc/default-mldsa65-provider)
+          gen-cid (apply str (repeat 64 "b"))
+          net-uri "devnet.bitecho.org"
+          mk-dsa (fn [tag]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}))
+          issuer-03 (mk-dsa "hh3b-issuer-03")
+          caller-03 (mk-dsa "hh3b-caller-03")
+          ms-kps (mapv #(pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "hh3b-ms-" %)))) [1 2 3])
+          ms-res (principal/build-mldsa65-multisig-descriptor 2 (mapv :public-key ms-kps))
+          ms-desc (:descriptor ms-res)
+          ms-pid (:principal-id ms-res)
+          g03 (:grant (grant/issue-peer-rpc-grant
+                       issuer-03
+                       {:grant/issuer (:principal-id issuer-03)
+                        :grant/subject (:principal-id caller-03)
+                        :grant/network-uri net-uri
+                        :grant/genesis-cid gen-cid
+                        :grant/subnet "bitecho.org/dev"
+                        :grant/ops #{:capability-invoke :plugin.echo-calc/eval}
+                        :grant/path-glob "plugin/echo-calc/*"
+                        :grant/budget {:kind :none}
+                        :grant/not-before 1
+                        :grant/expires 200}
+                       prov))
+          g04-base {:bitecho/type :grant-v1
+                    :grant/kind :peer-rpc
+                    :grant/issuer ms-pid
+                    :grant/subject (:principal-id caller-03)
+                    :grant/network-uri net-uri
+                    :grant/genesis-cid gen-cid
+                    :grant/subnet "bitecho.org/dev"
+                    :grant/ops #{:capability-invoke :plugin.echo-calc/eval}
+                    :grant/path-glob "plugin/echo-calc/*"
+                    :grant/budget {:kind :none}
+                    :grant/not-before 1
+                    :grant/expires 200
+                    :grant/depth 0}
+          g04-sb (:bytes (principal/signing-bytes "bitecho-grant-v1" net-uri (grant/canonical-grant-body g04-base)))
+          g04-proof (grant/normalize-proof-hex
+                     {:principal-id ms-pid
+                      :signer-alg :multisig-mldsa65
+                      :multisig-descriptor ms-desc
+                      :member-proofs (mapv (fn [kp]
+                                             (:proof (principal/sign-principal-proof
+                                                      {:signer-alg :mldsa65 :signer-pk (:public-key kp)
+                                                       :signer-sk (:private-key kp) :context :grant}
+                                                      g04-sb prov)))
+                                           (take 2 ms-kps))
+                      :context :grant})
+          g04 (assoc g04-base :grant/id (grant/grant-id g04-base) :grant/proof g04-proof)
+          kw->str (fn [k snake?]
+                    (let [s (if (namespace k) (str (namespace k) "/" (name k)) (name k))]
+                      (if snake? (str/replace s "-" "_") s)))
+          ->json-map (fn walk-j [x snake?]
+                       (cond
+                         (map? x) (into {} (map (fn [[k v]] [(kw->str k snake?) (walk-j v snake?)]) x))
+                         (set? x) (mapv #(walk-j % snake?) x)
+                         (vector? x) (mapv #(walk-j % snake?) x)
+                         (keyword? x) (kw->str x false)
+                         :else x))
+          base-opts {:sender (:principal-id caller-03)
+                     :trust-anchors #{(:principal-id issuer-03) ms-pid}
+                     :current-epoch 50
+                     :revoked-ids #{}
+                     :require-pqc-identity? true
+                     :network-uri net-uri
+                     :genesis-cid gen-cid
+                     :dsa-provider prov
+                     :return-result? true}]
+      ;; Both snake_case and kebab-case JSON string-keyed 0x03 & 0x04 grants verify cleanly
+      (doseq [snake? [false true]
+              g [g03 g04]]
+        (let [j-grant (->json-map g snake?)
+              res (plugin-rpc/verify-wire-dac-for-plugin-invoke j-grant base-opts)]
+          (is (true? (:ok? res)) (str "snake?=" snake? " res=" (pr-str res)))
+          (is (true? (get-in res [:dac :verified?])))
+          (is (= (:grant/id g) (get-in res [:dac :grant-id])))))
+      ;; Vector L2: revoked grant-id or revoked caller rejected fail-closed across verify, describe, admit
+      (let [r-rev-grant (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                         (->json-map g03 true)
+                         (assoc base-opts :revoked-ids #{(:grant/id g03)}))
+            r-rev-caller (plugin-rpc/authorize-plugin-caller
+                          {:allowed-peers #{(:principal-id caller-03)}}
+                          {:sender (:principal-id caller-03)
+                           :revoked-ids #{(:principal-id caller-03)}})]
+        (is (false? (:ok? r-rev-grant)))
+        (is (= :plugin-wire-grant-rejected (get-in r-rev-grant [:diagnose :reason])))
+        (is (false? (:ok? r-rev-caller)))
+        (is (= :plugin-caller-revoked (:error r-rev-caller))))
+      ;; Generative check: snake/kebab JSON round-trip preserves verification; tampering always fails closed
+      (let [prop-res (tc/quick-check
+                      15
+                      (prop/for-all [snake? gen/boolean
+                                     bad-exp (gen/choose 201 999)]
+                                    (let [j-ok (->json-map g03 snake?)
+                                          j-bad (assoc j-ok "grant/expires" bad-exp)
+                                          r-ok (plugin-rpc/verify-wire-dac-for-plugin-invoke j-ok base-opts)
+                                          r-bad (plugin-rpc/verify-wire-dac-for-plugin-invoke j-bad base-opts)]
+                                      (and (true? (:ok? r-ok))
+                                           (false? (:ok? r-bad))
+                                           (= :plugin-wire-grant-rejected (get-in r-bad [:diagnose :reason]))))))]
+        (is (:pass? prop-res) (pr-str prop-res)))))
+  #?(:clj
+     (testing "Gate HH-3b Vector L2/L3 node_main wiring + default-OFF ops opt-in scripts"
+       (let [node-src (slurp "src/bitecho/node_main.cljs")
+             infra-sh (slurp "scripts/run-infra-node.sh")
+             val-sh (slurp "scripts/run-validator-node.sh")]
+         ;; Vector L2: :revoked-ids derived from core-st and passed into describe, verify, admit
+         (is (str/includes? node-src ":revoked-principals core-st"))
+         (is (str/includes? node-src ":grant-revocations :revoked-ids"))
+         (is (str/includes? node-src ":revoked-ids revoked-ids"))
+         ;; Vector L3: :network-uri fallback chain ends with devnet.bitecho.org
+         (is (str/includes? node-src "(or (:network-uri core-st) (get-in core-st [:bootstrap :network-uri]) (:subnet-id core-st) \"devnet.bitecho.org\")"))
+         ;; Ops scripts: strictly default-OFF opt-in for Plugin RPC, Peer-devops admin strictly absent
+         (doseq [[label src] [["run-infra-node.sh" infra-sh] ["run-validator-node.sh" val-sh]]]
+           (is (str/includes? src "BITECHO_ENABLE_PLUGIN_RPC:-false") label)
+           (is (str/includes? src "BITECHO_PLUGIN_ALLOW_DESCRIBE:-false") label)
+           (is (str/includes? src "--enable-plugin-rpc") label)
+           (is (str/includes? src "--plugin-allow-describe") label)
+           (is (not (str/includes? src "--enable-peer-devops-admin")) label))))))

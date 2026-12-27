@@ -4737,6 +4737,9 @@
           now-ms (.now js/Date)
           core-st (:core @runtime-atom)
           member-subs (set (hub-ops/verified-member-subnets-for-peer core-st sender))
+          revoked-ids (into #{} (concat (:revoked-principals core-st)
+                                        (get-in core-st [:grant-revocations :revoked-ids])
+                                        (:revoked-ids core-st)))
           reply-for! (fn [target-sid target-req-id target-op-str ok? data err-kw rcpt]
                        (send-reply-fn!
                         (cond-> {"cmd" "rpc-respond" "session_id" target-sid "req_id" target-req-id
@@ -4756,7 +4759,7 @@
                   #(plugin-rpc/transition-plugin-registry
                     (or % (plugin-rpc/init-plugin-registry))
                     {:type :describe-plugins :sender sender :member-subnets member-subs
-                     :rotation-registry (:rotation-registry core-st) :now-ms now-ms}))
+                     :rotation-registry (:rotation-registry core-st) :revoked-ids revoked-ids :now-ms now-ms}))
               desc-fx (first-fx fx :send-plugin-describe)]
           (if desc-fx
             (reply-for! sid-wire req-id op-str true {:plugins (:plugins desc-fx)} nil nil)
@@ -4816,9 +4819,10 @@
                                         (or (get req-evt "dac") (:dac req-evt))
                                         {:sender sender :trust-anchors (or (:trusted-dac-anchors core-st) #{})
                                          :current-epoch cur-ep :revoked-dac-ids (or (:revoked-dacs core-st) #{})
+                                         :revoked-ids revoked-ids
                                          :rotation-registry (:rotation-registry core-st)
                                          :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
-                                         :network-uri (or (:network-uri core-st) "bitecho://devnet")
+                                         :network-uri (or (:network-uri core-st) (get-in core-st [:bootstrap :network-uri]) (:subnet-id core-st) "devnet.bitecho.org")
                                          :genesis-cid (:network-genesis-cid core-st)
                                          :op op-kw :return-result? true})
                                verified-dac (:dac dac-res)
@@ -4830,7 +4834,7 @@
                                          reg)
                                [reg' fx] (plugin-rpc/transition-plugin-registry
                                           reg-pre {:type :admit-invoke :sender sender :member-subnets member-subs
-                                                   :rotation-registry (:rotation-registry core-st)
+                                                   :rotation-registry (:rotation-registry core-st) :revoked-ids revoked-ids
                                                    :dac verified-dac :op op-kw :req-id req-id :skip-idempotency? paid-svc?
                                                    :payload raw-payload :now-ms now-ms})
                                queued-or-exec? (and (not (first-fx fx :diagnose)) (not (first-fx fx :return-cached-plugin-response)))]

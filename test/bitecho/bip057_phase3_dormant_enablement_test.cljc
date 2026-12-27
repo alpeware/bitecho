@@ -803,7 +803,8 @@
          (try
            (is (str/includes? script "BITECHO_ENABLE_DATALOG_GATEWAY"))
            (is (str/includes? script "--enable-datalog-service-gateway"))
-           (is (not (str/includes? script "--enable-plugin-rpc")))
+           (is (str/includes? script "BITECHO_ENABLE_PLUGIN_RPC:-false"))
+           (is (str/includes? script "BITECHO_PLUGIN_ALLOW_DESCRIBE:-false"))
            (is (not (str/includes? script "--enable-peer-devops-admin")))
            (is (str/includes? bip-doc "BITECHO_ENABLE_DATALOG_GATEWAY=true"))
            (is (str/includes? bip-doc ":principal-proof"))

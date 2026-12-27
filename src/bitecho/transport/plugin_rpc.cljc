@@ -1045,42 +1045,67 @@
     (cond-> (set op-scopes)
       path-scope (conj path-scope))))
 
+(def ^:private grant-kw-val-keys #{:bitecho/type :grant/kind :kind :signer-alg :context :sig-alg})
+
+(defn- ->kw
+  [x]
+  (if (string? x)
+    (some-> x str/trim (str/replace #"^:" "") not-empty keyword)
+    x))
+
+(defn- normalize-wire-grant-v1
+  [x]
+  (cond
+    (map? x)
+    (reduce-kv
+     (fn [acc k v]
+       (let [k' (if (string? k) (->kw (str/replace k "_" "-")) k)]
+         (assoc acc k' (cond
+                         (= :grant/ops k') (if (coll? v) (into #{} (map ->kw) v) v)
+                         (grant-kw-val-keys k') (->kw v)
+                         :else (normalize-wire-grant-v1 v)))))
+     {} x)
+    (sequential? x) (mapv normalize-wire-grant-v1 x)
+    :else x))
+
 (defn- verify-wire-grant-v1
-  [sanitized pk opts]
-  (if-not (= :peer-rpc (:grant/kind sanitized))
-    [:err :grant-kind-not-peer-rpc]
-    (let [{:keys [trust-anchors current-epoch revoked-dac-ids revoked-ids rotation-registry
-                  require-pqc-identity? network-uri genesis-cid dsa-provider parent-chain subnet op path]} opts
-          pol (cond-> {:trust-anchors (or trust-anchors #{})
-                       :revoked-ids (into (set (or revoked-ids #{})) (or revoked-dac-ids #{}))
-                       :rotation-registry rotation-registry
-                       :require-pqc-identity? (boolean require-pqc-identity?)
-                       :current-epoch (long (or current-epoch 0))}
-                network-uri (assoc :network-uri network-uri)
-                genesis-cid (assoc :genesis-cid genesis-cid)
-                dsa-provider (assoc :dsa-provider dsa-provider))
-          sig-res (grant/verify-grant-signature sanitized pol)
-          gs (:grant/subnet sanitized)
-          pglob (:grant/path-glob sanitized)
-          req-path (or path (when (string? pglob)
-                              (str (str/replace pglob #"/\*\*?$" "")
-                                   (when (re-find #"/\*\*?$" pglob) "/invoke"))))
-          auth-res (when (:ok? sig-res)
-                     (grant/authorized?
-                      {:grant sanitized :parent-chain parent-chain :policy pol
-                       :request (cond-> {:subnet (or subnet (if (string? gs) gs (first gs)))
-                                         :op (if (and op (contains? (set (:grant/ops sanitized)) op)) op :capability-invoke)
-                                         :actor pk}
-                                  req-path (assoc :path req-path))}))]
-      (if (and (:ok? sig-res) (:ok? auth-res))
-        [:ok {:verified? true :subject pk :ops #{:capability-invoke}
-              :plugin-scopes (extract-grant-plugin-scopes sanitized) :grant-id (:grant/id sanitized)}]
-        [:err (or (:error sig-res) (:error auth-res) :grant-rejected)]))))
+  [raw pk opts]
+  (let [sanitized (normalize-wire-grant-v1 raw)]
+    (if-not (= :peer-rpc (:grant/kind sanitized))
+      [:err :grant-kind-not-peer-rpc]
+      (let [{:keys [trust-anchors current-epoch revoked-dac-ids revoked-ids rotation-registry
+                    require-pqc-identity? network-uri genesis-cid dsa-provider parent-chain subnet op path]} opts
+            pol (cond-> {:trust-anchors (or trust-anchors #{})
+                         :revoked-ids (into (set (or revoked-ids #{})) (or revoked-dac-ids #{}))
+                         :rotation-registry rotation-registry
+                         :require-pqc-identity? (boolean require-pqc-identity?)
+                         :current-epoch (long (or current-epoch 0))}
+                  network-uri (assoc :network-uri network-uri)
+                  genesis-cid (assoc :genesis-cid genesis-cid)
+                  dsa-provider (assoc :dsa-provider dsa-provider))
+            sig-res (grant/verify-grant-signature sanitized pol)
+            gs (:grant/subnet sanitized)
+            pglob (:grant/path-glob sanitized)
+            req-path (or path (when (string? pglob)
+                                (str (str/replace pglob #"/\*\*?$" "")
+                                     (when (re-find #"/\*\*?$" pglob) "/invoke"))))
+            auth-res (when (:ok? sig-res)
+                       (grant/authorized?
+                        {:grant sanitized :parent-chain parent-chain :policy pol
+                         :request (cond-> {:subnet (or subnet (if (string? gs) gs (first gs)))
+                                           :op (if (and op (contains? (set (:grant/ops sanitized)) op)) op :capability-invoke)
+                                           :actor pk}
+                                    req-path (assoc :path req-path))}))]
+        (if (and (:ok? sig-res) (:ok? auth-res))
+          [:ok {:verified? true :subject pk :ops #{:capability-invoke}
+                :plugin-scopes (extract-grant-plugin-scopes sanitized) :grant-id (:grant/id sanitized)}]
+          [:err (or (:error sig-res) (:error auth-res) :grant-rejected)])))))
 
 (defn verify-wire-dac-for-plugin-invoke
-  "BIP-057 Pre-Gate (`Lumen H2`) + Gate HH-3a: Cryptographically verifies an untrusted wire `:dac`
+  "BIP-057 Pre-Gate (`Lumen H2`) + Gate HH-3a/HH-3b: Cryptographically verifies an untrusted wire `:dac`
    (legacy DAC via `data/verify-dac` OR first-class PQC `:grant-v1` `:peer-rpc` via
     `grant/verify-grant-signature` + `grant/authorized?`) before `:admit-invoke`.
+   - Normalizes JSON string-keyed `:grant-v1` maps on ingress (`Vector L1`).
    - Strips `:verified?` / `:subject` / `:plugin-scopes` on ingress (never trusts wire assertions).
    - Emits structured Rule 5 `:diagnose` (`:plugin-wire-dac-rejected` / `:plugin-wire-grant-rejected`)
      via `:on-diagnose` callback and/or `:return-result? true`."
@@ -1097,7 +1122,7 @@
       (not (and (map? raw-dac) pk)) (emit-fail :plugin-wire-dac-rejected {:detail :malformed-wire-dac})
       :else
       (let [san (dissoc raw-dac :verified? "verified?" :subject "subject" :plugin-scopes "plugin-scopes")]
-        (if (or (= :grant-v1 (:bitecho/type san)) (= "grant-v1" (get san "bitecho/type")))
+        (if (= :grant-v1 (->kw (or (:bitecho/type san) (get san "bitecho/type"))))
           (let [[tag v] (verify-wire-grant-v1 san pk opts)]
             (if (= :ok tag) (emit-ok v) (emit-fail :plugin-wire-grant-rejected {:detail v})))
           (if (true? require-pqc-identity?)
@@ -1122,31 +1147,25 @@
   "Removes `[sender op req-id]` entries from `reply-routes` for any cancelled invocations
    emitted by `cancel-pending-for-service` (`Axiom L1` / `Lumen L1`)."
   [reply-routes effects]
-  (let [drop-keys (into []
-                        (keep (fn [fx]
-                                (when (and (= :send-peer-rpc-res (:effect fx))
-                                           (= :plugin-cancelled-by-lifecycle (get-in fx [:response :error])))
-                                  [(norm-pk (:sender fx)) (:op fx) (:req-id fx)])))
-                        effects)]
-    (if (seq drop-keys)
-      (apply dissoc (or reply-routes {}) drop-keys)
-      (or reply-routes {}))))
+  (apply dissoc (or reply-routes {})
+         (keep #(when (and (= :send-peer-rpc-res (:effect %))
+                           (= :plugin-cancelled-by-lifecycle (get-in % [:response :error])))
+                  [(norm-pk (:sender %)) (:op %) (:req-id %)])
+               effects)))
 
 (defn- parse-service-from-op
   [op]
   (when (keyword? op)
     (let [ns-str (namespace op)]
       (when (and ns-str (str/starts-with? ns-str "plugin."))
-        (subs ns-str (count "plugin."))))))
+        (subs ns-str 7)))))
 
 (defn- evict-applied-ring
   [applied order]
-  (if (<= (count order) max-applied-req-ids)
-    [applied order]
-    (let [drop-n (- (count order) max-applied-req-ids)
-          evict-ks (subvec order 0 drop-n)
-          keep-order (subvec order drop-n)]
-      [(apply dissoc applied evict-ks) keep-order])))
+  (let [drop-n (- (count order) max-applied-req-ids)]
+    (if (pos? drop-n)
+      [(apply dissoc applied (subvec order 0 drop-n)) (subvec order drop-n)]
+      [applied order])))
 
 (defn canonical-plugin-payload-sha256
   "BIP-059 S0/S4a-2: Computes canonical Fressian SHA-256 hex digest of a plugin RPC payload map,
@@ -1163,19 +1182,10 @@
 
 (defn- make-exec-invoke-fx
   [svc rec cur-gen svc-gen nsq kv-state active]
-  {:effect :execute-plugin-invoke
-   :service-id svc
-   :op (:op rec)
-   :sender (:sender rec)
-   :req-id (:req-id rec)
-   :generation cur-gen
-   :service-generation svc-gen
-   :service-seq nsq
-   :payload (:payload rec)
-   :payload-sha256 (:payload-sha256 rec)
-   :state kv-state
-   :bounds (:effective-bounds active)
-   :capabilities (:effective-capabilities active)})
+  (assoc (select-keys rec [:op :sender :req-id :payload :payload-sha256])
+         :effect :execute-plugin-invoke :service-id svc :generation cur-gen
+         :service-generation svc-gen :service-seq nsq :state kv-state
+         :bounds (:effective-bounds active) :capabilities (:effective-capabilities active)))
 
 (defn- cancel-pending-for-service
   "Drains `:in-flight` and `:queue` on generation-bumping lifecycle transitions (`Lumen M3`)
