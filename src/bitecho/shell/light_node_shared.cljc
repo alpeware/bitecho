@@ -33,7 +33,6 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
@@ -41,6 +40,7 @@
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.shell :as shell]
             [bitecho.shell.runtime-adapter :as rt-adapter]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -1865,10 +1865,7 @@
             :registry/destroy! (fn [x]
                                  (when peer-ice-pwds-atom
                                    (when-let [u (if (map? x) (:ufrag x) x)]
-                                     (swap! peer-ice-pwds-atom
-                                            (fn [m]
-                                              (let [m' (dissoc (or m {}) u [:owner u])]
-                                                (assoc m' :order (vec (remove #{u} (or (:order m') []))))))))))}]))
+                                     (swap! peer-ice-pwds-atom server-shared/dissoc-peer-ice-pwd u))))}]))
 
 (defn run-serve-reconnect!
   "Shared cross-platform CPS-capable validator reconnect step for `run-serve!`.
@@ -5219,6 +5216,30 @@
         (try-nil #(save-state-async! state-file @state-atom))))
     @res-cell))
 
+(defn run-p2p-ring-tick!
+  "Shared P2P ring maintenance tick for Node.js `node_main.cljs` and JVM `shell/light_node.clj`."
+  [state-atom ring-peers opts bootstrap plan-fn on-reoffer!]
+  (try
+    (let [st @state-atom
+          t (now-ms)
+          plan (plan-fn st (get-in st [:runtime-ctx :p2p-ring-state] {})
+                        {:ring-peers ring-peers :now-ms t
+                         :min-burn-floor (hub-common/effective-signaling-burn-floor st)
+                         :jitter-seed (mod t 1000003)})]
+      (swap! state-atom
+             (fn [s]
+               (reduce (fn [acc d] (core-infra/bump-diagnostic-counter acc (:reason d)))
+                       (assoc-in s [:runtime-ctx :p2p-ring-state] (:ring-runtime plan))
+                       (:diagnostics plan))))
+      (doseq [act (:actions plan)
+              :when (and (= :p2p-reoffer (:action act)) (some? (:session-id act)))]
+        (let [eff-rurl (light-rt/resolve-effective-relay-url opts bootstrap nil)
+              cands (or (seq (:default-p2p-candidates @state-atom)) (when eff-rurl [eff-rurl]))]
+          (when (seq cands)
+            (on-reoffer! {"cmd" "p2p-offer" "session_id" (:session-id act) "candidates" (vec cands)})))))
+    (catch #?(:clj Exception :cljs :default) _
+      (swap! state-atom core-infra/bump-diagnostic-counter :p2p-ring-tick-error))))
+
 (defn submit-relay-envelopes-sequential!
   "CPS-capable sequential relay envelope submitter short-circuiting on first failure."
   [relay-url envs submit-one! on-done]
@@ -5315,131 +5336,14 @@
   "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner
    driven by `bitecho.lifecycle.lock-core/transition-lock` (Rules 4 & 5)."
   [state-dir opts io]
-  (let [dir (or state-dir ".")
-        _ ((:ensure-dir! io) dir)
-        lock-path ((:lock-path io) dir)
-        ctrl-path ((:ctrl-path io) dir)
-        my-pid (long (:current-pid opts))
-        my-tok (:token opts)
-        alive-fn (:pid-alive-fn opts)
-        now-ms (long (or (:timestamp-ms opts) (now-ms)))
-        dup-err (or (:duplicate-error opts) "duplicate-instance")
-        ctrl-holder (when (and (not ((:exists? io) lock-path))
-                               ((:exists? io) ctrl-path))
-                      ((:read-lock-holder io) lock-path ctrl-path))
-        init-st (lock-core/init-lock-state {:mode :pid-file
-                                            :lock-id lock-path
-                                            :self-id my-pid
-                                            :token my-tok
-                                            :runtime (or (:runtime opts) "light-node")
-                                            :generation 1})
-        [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
-    (loop [cur-st st0
-           effs effs0
-           all-diags []]
-      (let [diag-effs (filterv #(= :diagnose (:effect %)) effs)
-            next-diags (into all-diags diag-effs)
-            action-eff (first (remove #(= :diagnose (:effect %)) effs))]
-        (case (:effect action-eff)
-          :fs-create-exclusive
-          (let [live-ctrl? (boolean (and ctrl-holder
-                                         (some? (:pid ctrl-holder))
-                                         (not= (:pid ctrl-holder) my-pid)
-                                         (alive-fn (:pid ctrl-holder))))
-                create-res (if live-ctrl?
-                             :exists
-                             ((:write-exclusive! io) lock-path (:payload action-eff)))]
-            (if (= :created create-res)
-              (let [[st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-ok
-                                                                   :generation (:generation action-eff)
-                                                                   :now-ms now-ms})]
-                (recur st' effs' next-diags))
-              (let [holder (or ((:read-lock-holder io) lock-path ctrl-path) ctrl-holder)
-                    h-pid (:pid holder)
-                    alive? (boolean (and h-pid (not= h-pid my-pid) (alive-fn h-pid)))
-                    [st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-exists
-                                                                   :generation (:generation action-eff)
-                                                                   :existing-holder holder
-                                                                   :holder-alive? alive?
-                                                                   :now-ms now-ms})]
-                (recur st' effs' next-diags))))
+  (server-shared/acquire-serve-lock!
+   state-dir
+   (if (:timestamp-ms opts) opts (assoc opts :timestamp-ms (now-ms)))
+   io))
 
-          :fs-reclaim-stale
-          (do
-            (when ((:exists? io) lock-path)
-              (try ((:delete-file! io) lock-path) (catch #?(:clj Exception :cljs :default) _ nil)))
-            (let [recreate-res ((:write-exclusive! io) lock-path (:payload action-eff))]
-              (if (= :created recreate-res)
-                (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-ok
-                                                                     :generation (:generation action-eff)
-                                                                     :stale-pid (:expected-stale-pid action-eff)
-                                                                     :now-ms now-ms})]
-                  (recur st' effs' next-diags))
-                (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-race
-                                                                     :generation (:generation action-eff)
-                                                                     :now-ms now-ms})]
-                  (recur st' effs' next-diags)))))
-
-          :activate-leader
-          (let [reclaimed? (boolean (:reclaimed-stale-lock? cur-st))
-                stale-pid (:stale-pid cur-st)]
-            (cond-> {:ok? true
-                     :locked-pid my-pid
-                     :token my-tok
-                     :lock-file lock-path
-                     :reclaimed-stale-lock? reclaimed?
-                     :lock-state cur-st
-                     :effects next-diags}
-              reclaimed? (assoc :stale-pid stale-pid)))
-
-          :reject-duplicate
-          (let [canon-err (:error action-eff)
-                locked-pid (:holder-pid cur-st)
-                diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
-                         (when (:include-fallback-diag? opts)
-                           {:effect :diagnose
-                            :type :diagnose
-                            :reason :duplicate-serve-instance-rejected
-                            :locked-pid locked-pid
-                            :attempted-pid my-pid
-                            :state-dir (or (:state-dir-abs opts) dir)}))
-                st' (when (:track-state-diags? opts)
-                      (update-in (or (:state opts) {:diagnostics {}})
-                                 [:diagnostics :duplicate-serve-instance-rejected]
-                                 inc0))]
-            (cond-> {:ok? false
-                     :error dup-err
-                     :canonical-error canon-err
-                     :locked-pid locked-pid
-                     :attempted-pid my-pid
-                     :lock-state cur-st
-                     :diagnose diag
-                     :effects next-diags}
-              st' (assoc :diagnostics (:diagnostics st') :state st')))
-
-          {:ok? false
-           :error "lock-acquisition-failed"
-           :lock-state cur-st
-           :effects next-diags})))))
-
-(defn release-serve-lock!
+(def release-serve-lock!
   "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
-  [state-dir expected-pid expected-token io]
-  (when state-dir
-    (let [lock-path ((:lock-path io) state-dir)]
-      (when ((:exists? io) lock-path)
-        (let [info ((:read-edn io) lock-path)
-              owner-pid (when (map? info) (:pid info))
-              owner-tok (when (map? info) (:token info))
-              pid-ok? (or (nil? expected-pid)
-                          (nil? owner-pid)
-                          (= (long expected-pid) (long owner-pid)))
-              tok-ok? (or (nil? expected-token)
-                          (nil? owner-tok)
-                          (= (str expected-token) (str owner-tok)))]
-          (when (and pid-ok? tok-ok?)
-            (try ((:delete-file! io) lock-path)
-                 (catch #?(:clj Exception :cljs :default) _ false))))))))
+  server-shared/release-serve-lock!)
 
 (defn probe-stun-srflx!
   "CPS-capable cross-platform STUN retry loop. Probes each server in `stun-servers` via

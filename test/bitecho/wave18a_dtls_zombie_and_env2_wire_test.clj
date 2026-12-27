@@ -261,10 +261,15 @@
 
   (testing "17C L1 source audit: shell/http.clj, shell/light_node.clj, and full_node_main.cljs route outbound agent envelopes through encode-agent-envelope-wire"
     (let [http-src (slurp "src/bitecho/shell/http.clj")
+          shared-src (slurp "src/bitecho/shell/server_shared.cljc")
           ln-src (slurp "src/bitecho/shell/light_node.clj")
           fn-src (slurp "src/bitecho/full_node_main.cljs")]
-      (is (str/includes? http-src "core-mesh/encode-agent-envelope-wire reg-env"))
-      (is (str/includes? http-src "core-mesh/encode-agent-envelope-wire rewrapped"))
+      (is (or (str/includes? http-src "core-mesh/encode-agent-envelope-wire reg-env")
+              (and (str/includes? http-src "core-mesh/encode-agent-envelope-wire")
+                   (str/includes? shared-src "core-mesh/encode-agent-envelope-wire"))))
+      (is (or (str/includes? http-src "core-mesh/encode-agent-envelope-wire rewrapped")
+              (and (str/includes? http-src "server-shared/forward-colocated-validator-envelope!")
+                   (str/includes? shared-src "core-mesh/encode-agent-envelope-wire"))))
       (is (not (str/includes? http-src "(fressian/encode-wire reg-env)")))
       (is (not (str/includes? http-src "(fressian/encode-wire rewrapped)")))
       (is (str/includes? ln-src "core-mesh/encode-agent-envelope-wire"))

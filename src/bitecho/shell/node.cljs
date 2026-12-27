@@ -10,8 +10,12 @@
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.runtime :as runtime]
             [bitecho.shell :as shell]
+            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.state.root :as state-root]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def ^:private max-shell-log-entries 256)
@@ -37,6 +41,10 @@
 (def ^:private ^js node-path
   (when (exists? js/require)
     (try (js/require "node:path") (catch :default _ nil))))
+
+(def ^:private ^js node-child-process
+  (when (exists? js/require)
+    (try (js/require "node:child_process") (catch :default _ nil))))
 
 (defn- fsync-parent-dir!
   "Fsyncs `parent-dir` after `renameSync`. Returns `{:ok? true}` or `{:ok? false :detail ...}` (`M1`)."
@@ -361,3 +369,144 @@
   "Returns the bounded vector of outbound `:fx/stream` effects emitted through `NodeShell`."
   [node-shell]
   (:sent-stream-frames @(:state-atom node-shell)))
+
+(defn read-edn-file
+  "Reads and parses an EDN map from `path` on Node.js, returning nil on missing/parse error."
+  [path]
+  (when (and ^js node-fs (string? path) (.existsSync ^js node-fs path))
+    (try
+      (let [m (edn/read-string (.readFileSync ^js node-fs path "utf8"))]
+        (when (map? m) m))
+      (catch :default _ nil))))
+
+(defn acquire-node-serve-lock!
+  "Shared Node.js `serve.lock` acquisition delegating to `server-shared/acquire-serve-lock!`.
+   Caller supplies `:timestamp-ms` (zero wall-clock calls in `NodeShell`)."
+  [state-dir opts]
+  (let [my-pid (long (or (:current-pid opts) (.-pid js/process)))
+        tok (or (:token opts)
+                (try (.toString (.randomBytes ^js node-crypto 8) "hex")
+                     (catch :default _ (str (:timestamp-ms opts) "-" my-pid))))]
+    (server-shared/acquire-serve-lock!
+     state-dir
+     (merge {:current-pid my-pid :token tok :pid-alive-fn pid-alive? :duplicate-error "duplicate-instance"} opts)
+     {:ensure-dir! (fn [d] (when-not (.existsSync ^js node-fs d)
+                             (.mkdirSync ^js node-fs d #js {:recursive true :mode 0700})))
+      :lock-path #(.join ^js node-path % "serve.lock")
+      :ctrl-path (when (:check-control-json? opts) #(.join ^js node-path % "control.json"))
+      :exists? #(.existsSync ^js node-fs %)
+      :read-lock-holder (fn [lp cp]
+                          (if-let [rf (:read-lock-holder opts)] (rf lp cp) (read-edn-file lp)))
+      :write-exclusive! write-lock-exclusive!
+      :delete-file! #(.unlinkSync ^js node-fs %)})))
+
+(defn release-node-serve-lock!
+  "Shared Node.js `serve.lock` release delegating to `server-shared/release-serve-lock!`."
+  [state-dir expected-pid expected-token]
+  (server-shared/release-serve-lock!
+   state-dir expected-pid expected-token
+   {:lock-path #(.join ^js node-path % "serve.lock")
+    :exists? #(.existsSync ^js node-fs %)
+    :read-edn read-edn-file
+    :delete-file! #(.unlinkSync ^js node-fs %)}))
+
+(defn verify-node-boot-trusted-root!
+  "Shared Node.js `:trusted-root-anchors` boot verifier (`W2.1`) for light & full nodes."
+  [opts lkg-filename]
+  (let [explicit-path (or (:trusted-root-manifest-path opts)
+                          (aget (.-env ^js js/process) "BITECHO_TRUSTED_ROOT_MANIFEST"))
+        bundle-cand (try (.-filename ^js js/module) (catch :default _ nil))
+        lkg-cand (or (:lkg-path opts)
+                     (when bundle-cand (str bundle-cand ".lkg"))
+                     (when-let [sd (:state-dir opts)] (.join ^js node-path sd lkg-filename)))
+        has-lkg? (boolean (and lkg-cand (.existsSync ^js node-fs lkg-cand)))
+        {:keys [source manifest]}
+        (cond
+          (contains? opts :trusted-root-manifest)
+          {:source :config :manifest (:trusted-root-manifest opts)}
+          (and (string? explicit-path) (not (str/blank? explicit-path)))
+          {:source :override :manifest (read-edn-file explicit-path)}
+          (.existsSync ^js node-fs "resources/trusted-root-anchors.edn")
+          {:source :disk :manifest (read-edn-file "resources/trusted-root-anchors.edn")}
+          :else
+          (let [ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+            {:source :bundled :manifest (when (:ok? ext) (:manifest ext))}))
+        exp-dig (or (:expected-trust-root-digest opts)
+                    (:expected-digest opts)
+                    (let [ev (aget (.-env ^js js/process) "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
+                      (when (and (string? ev) (not (str/blank? ev))) ev)))
+        allow-ovr? (boolean (or (:allow-unpinned-override? opts)
+                                (= "1" (aget (.-env ^js js/process) "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
+        res (state-root/verify-boot-trusted-root
+             manifest
+             (cond-> {:source source :has-lkg? has-lkg? :allow-unpinned-override? allow-ovr?}
+               exp-dig (assoc :expected-digest exp-dig)
+               (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts))))]
+    (when (:unpinned-override? res)
+      (.write ^js (.-stderr ^js js/process)
+              (str "{\"event\":\"boot-diagnose\",\"reason\":\"trusted-root-unpinned-override-active\",\"source\":\""
+                   (name source) "\",\"digest\":\"" (:digest res) "\"}\n")))
+    res))
+
+(defn read-service-gateway-wal-lines!
+  "Reads lines from `<state-dir>/rpc-receipts.wal.edn`, returning `[]` if absent."
+  [state-dir]
+  (if (and (string? state-dir) (not (str/blank? state-dir)))
+    (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")]
+      (if (.existsSync ^js node-fs wfile)
+        (vec (str/split-lines (.readFileSync ^js node-fs wfile "utf8")))
+        []))
+    []))
+
+(defn append-service-gateway-wal-str!
+  "Appends UTF-8 `payload-str` to `0600` `<state-dir>/rpc-receipts.wal.edn` with `fsyncSync`."
+  [state-dir payload-str]
+  (.mkdirSync ^js node-fs state-dir #js {:recursive true :mode 0700})
+  (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")
+        fd (.openSync ^js node-fs wfile "a" 0600)]
+    (try
+      (.writeSync ^js node-fs fd payload-str nil "utf8")
+      (.fsyncSync ^js node-fs fd)
+      (finally (.closeSync ^js node-fs fd)))
+    (try (.chmodSync ^js node-fs wfile 0600) (catch :default _ nil))))
+
+(defn stage-node-update-bundle!
+  "Writes staged update bundle `bs` to sibling `.cjs.tmp` with mode `0755`. Returns `[tmp-p promise]`."
+  [bundle-path prefix cid bs on-write-err!]
+  (let [dir (.dirname ^js node-path bundle-path)
+        cid8 (subs (str cid) 0 (min 8 (count (str cid))))
+        tmp-p (.join ^js node-path dir (str prefix cid8 ".cjs.tmp"))
+        buf (.from js/Buffer (.-buffer bs) (.-byteOffset bs) (.-byteLength bs))
+        wp (-> (.writeFile ^js node-fsp tmp-p buf #js {:mode 0755})
+               (.catch (fn [e] (when on-write-err! (on-write-err! e)) (throw e))))]
+    [tmp-p wp]))
+
+(defn execute-node-update-swap!
+  "Shared P-UPD-1 pre-swap trust-root check, `execFile` health check, `.lkg` backup,
+   atomic rename, and clean exit (`0`) for Node.js light & full nodes."
+  [{:keys [bundle-path tmp-p write-p gen cid active-tr check-args check-timeout-ms
+           check-ok-fn on-trust-fail! on-applied! on-swap-fail! dispatch!]}]
+  (when (and bundle-path tmp-p)
+    (-> (or write-p (js/Promise.resolve nil))
+        (.then
+         (fn [_]
+           (let [staged-str (try (.readFileSync ^js node-fs tmp-p "utf8") (catch :default _ nil))
+                 pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
+             (if-not (:ok? pupd-res)
+               (do (when on-trust-fail! (on-trust-fail! (or (:error pupd-res) :pupd1-trust-root-mismatch)))
+                   (dispatch! {:type :health-check-result :healthy? false :generation gen}))
+               (.execFile ^js node-child-process
+                          (.-execPath ^js js/process)
+                          (clj->js (light-rt/build-node-spawn-args (array-seq (.-execArgv ^js js/process)) tmp-p check-args))
+                          #js {:timeout check-timeout-ms}
+                          (fn [err stdout stderr]
+                            (if-not (check-ok-fn err stdout stderr)
+                              (dispatch! {:type :health-check-result :healthy? false :generation gen})
+                              (-> (.copyFile ^js node-fsp bundle-path (str bundle-path ".lkg"))
+                                  (.catch (fn [_] nil))
+                                  (.then (fn [_] (.rename ^js node-fsp tmp-p bundle-path)))
+                                  (.then (fn [_] (when on-applied! (on-applied! cid)) (.exit ^js js/process 0)))
+                                  (.catch (fn [e]
+                                            (when on-swap-fail! (on-swap-fail! e))
+                                            (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))))))
+        (.catch (fn [_] (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))

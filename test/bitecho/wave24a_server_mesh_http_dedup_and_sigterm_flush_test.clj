@@ -203,7 +203,10 @@
             (str "full_node_main.cljs must not redefine " nm))))
     (testing "23A L1 SIGTERM pending pointer-snapshot flush & /statusz diagnostic are wired in full_node_main.cljs"
       (is (str/includes? fn-src "server-shared/plan-pointer-snapshot-shutdown-flush"))
-      (is (str/includes? fn-src ":pointer_snapshot_shutdown_flushed")))
+      (is (or (str/includes? fn-src ":pointer_snapshot_shutdown_flushed")
+              (and (str/includes? fn-src "server-shared/build-full-node-statusz-payload")
+                   (or (str/includes? shared-src ":pointer_snapshot_shutdown_flushed")
+                       (str/includes? shared-src ":pointer-snapshot-shutdown-flushed"))))))
     (testing "shell/http.clj drops 6 verbatim core-infra duplicate defns"
       (doseq [nm ["compressible-content-type?"
                   "parse-byte-range"

@@ -301,4 +301,7 @@
          (is (str/includes? src "relay/extract-authenticated-relay-send-source")))
        (testing "full_node_main.cljs binds /config/v1/stage admission epoch & live env2 policy resolver"
          (is (str/includes? src "core-infra/resolve-full-node-stage-admission-epoch"))
-         (is (str/includes? src "core-infra/resolve-full-node-effective-env2-policy"))))))
+         (is (or (str/includes? src "core-infra/resolve-full-node-effective-env2-policy")
+                 (and (str/includes? src "server-shared/build-full-node-statusz-payload")
+                      (str/includes? (slurp "src/bitecho/shell/server_shared.cljc")
+                                     "core-infra/resolve-full-node-effective-env2-policy"))))))))

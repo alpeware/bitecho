@@ -236,11 +236,18 @@
                    "server-shared/parse-relay-ack-inputs"
                    "server-shared/parse-relay-chain-state-inputs"
                    "server-shared/parse-directory-route"
-                   "server-shared/build-directory-signed-blob-and-pointer"
-                   "server-shared/build-faucet-claim-req"
-                   "server-shared/build-faucet-spend-dac-req"]]
+                   "server-shared/build-directory-signed-blob-and-pointer"]]
         (is (str/includes? fnm-src sym) (str "full_node_main.cljs missing " sym))
-        (is (str/includes? http-src sym) (str "shell/http.clj missing " sym))))
+        (is (str/includes? http-src sym) (str "shell/http.clj missing " sym)))
+      (doseq [faucet-fn ["build-faucet-claim-req" "build-faucet-spend-dac-req"]]
+        (is (or (str/includes? fnm-src (str "server-shared/" faucet-fn))
+                (and (str/includes? fnm-src "server-shared/execute-faucet-endpoint!")
+                     (str/includes? shared-src faucet-fn)))
+            (str "full_node_main.cljs missing " faucet-fn))
+        (is (or (str/includes? http-src (str "server-shared/" faucet-fn))
+                (and (str/includes? http-src "server-shared/execute-faucet-endpoint!")
+                     (str/includes? shared-src faucet-fn)))
+            (str "shell/http.clj missing " faucet-fn))))
     (testing "shell/http.clj uses send-http-json! broadly (<= 5 raw json/write-str sites remaining)"
       (is (<= (count (re-seq #"json/write-str" http-src)) 5)))
     (testing "0/0/0 duplicate defns across all 3 server shell pairs held"

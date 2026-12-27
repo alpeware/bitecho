@@ -288,11 +288,14 @@
      (testing "Rule 6: --enable-datalog-service-gateway wired in main.clj, full_node_main.cljs, and BIP-057 doc (default-OFF)"
        (let [jvm-main (slurp "src/bitecho/main.clj")
              node-full (slurp "src/bitecho/full_node_main.cljs")
+             node-shell (slurp "src/bitecho/shell/node.cljs")
              bip-doc (slurp "docs/bips/BIP-057-unified-paid-rpc-services.md")]
          (is (str/includes? jvm-main "parse-service-gateway-cli-flags"))
          (is (str/includes? jvm-main "maybe-init-native-datalog-service-gateway!"))
          (is (str/includes? jvm-main "--enable-datalog-service-gateway"))
          (is (str/includes? node-full "parse-service-gateway-cli-flags"))
          (is (str/includes? node-full "maybe-init-native-datalog-service-gateway!"))
-         (is (str/includes? node-full "rpc-receipts.wal.edn"))
+         (is (or (str/includes? node-full "rpc-receipts.wal.edn")
+                 (and (str/includes? node-full "node-shell/read-service-gateway-wal-lines!")
+                      (str/includes? node-shell "rpc-receipts.wal.edn"))))
          (is (str/includes? bip-doc "--enable-datalog-service-gateway"))))))

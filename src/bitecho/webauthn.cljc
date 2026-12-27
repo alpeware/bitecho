@@ -83,17 +83,7 @@
       (to-byte-array bs))))
 
 (defn- bytes->hex-str [ba]
-  #?(:clj
-     (let [sb (StringBuilder.)]
-       (doseq [b ba]
-         (.append sb (String/format "%02x" (to-array [(bit-and (int b) 0xff)]))))
-       (.toString sb))
-     :cljs
-     (let [arr (if (instance? js/Uint8Array ba) ba (js/Uint8Array. (clj->js ba)))]
-       (apply str (map (fn [b]
-                         (let [s (.toString b 16)]
-                           (if (< (count s) 2) (str "0" s) s)))
-                       arr)))))
+  (fressian/bytes->hex (if (fressian/bytes? ba) ba (to-byte-array ba))))
 
 (defn- u16 [b1 b2]
   (bit-or (bit-shift-left (bit-and (int b1) 0xff) 8)
@@ -277,6 +267,39 @@
                                 "Object")])
     :else (str (type x))))
 
+(defn- extract-user-handle
+  [assertion-or-response _resp]
+  (or (when (map? assertion-or-response)
+        (or (some #(get assertion-or-response %) [:user-handle :userHandle "userHandle" "user_handle" :user-id "user_id"])
+            (some #(get-in assertion-or-response %)
+                  [[:response :user-handle] [:response :userHandle] [:response "userHandle"] [:response "user_handle"]
+                   ["response" "userHandle"] ["response" "user_handle"] ["response" :user-handle]])))
+      #?(:cljs (when (some? assertion-or-response)
+                 (or (js-prop assertion-or-response "userHandle")
+                     (js-prop assertion-or-response "user_handle")
+                     (when-let [r (or _resp (js-prop assertion-or-response "response"))]
+                       (or (js-prop r "userHandle") (js-prop r "user_handle"))))))))
+
+(defn- extract-prf-output
+  [assertion-or-response]
+  (or (when (map? assertion-or-response)
+        (or (some #(get assertion-or-response %) [:prf-output :prfOutput "prfOutput" "prf_output"])
+            (some #(get-in assertion-or-response %)
+                  [[:extensions :prf :results :first] [:client-extension-results :prf :results :first]
+                   [:clientExtensionResults :prf :results :first] ["clientExtensionResults" "prf" "results" "first"]
+                   ["extensions" "prf" "results" "first"]])))
+      #?(:cljs (when (some? assertion-or-response)
+                 (let [cer (or (js-call-0 assertion-or-response "getClientExtensionResults")
+                               (js-prop assertion-or-response "clientExtensionResults")
+                               (js-prop assertion-or-response "client_extension_results")
+                               (js-prop assertion-or-response "extensions"))
+                       prf (or (when cer (js-prop cer "prf")) (js-prop assertion-or-response "prf"))
+                       results (or (when prf (js-prop prf "results")) (js-prop assertion-or-response "results"))]
+                   (or (when results (js-prop results "first"))
+                       (when prf (js-prop prf "first"))
+                       (js-prop assertion-or-response "prfOutput")
+                       (js-prop assertion-or-response "prf_output")))))))
+
 (defn inspect-assertion-diagnostics
   "Pure privacy-safe diagnostic inspector for WebAuthn assertions (P-WEB-1, Rule 5).
    Emits only booleans, type labels, lengths, and formats — NEVER secret bytes or seeds."
@@ -299,50 +322,9 @@
                       (string? cred-id) (count cred-id)
                       (some? (to-byte-seq cred-id)) (count (to-byte-seq cred-id))
                       :else 0)
-        user-handle (or (when (map? assertion-or-response)
-                          (or (get assertion-or-response :user-handle)
-                              (get assertion-or-response :userHandle)
-                              (get assertion-or-response "userHandle")
-                              (get assertion-or-response "user_handle")
-                              (get-in assertion-or-response [:response :user-handle])
-                              (get-in assertion-or-response [:response :userHandle])
-                              (get-in assertion-or-response [:response "userHandle"])
-                              (get-in assertion-or-response [:response "user_handle"])
-                              (get-in assertion-or-response ["response" "userHandle"])
-                              (get-in assertion-or-response ["response" "user_handle"])
-                              (get-in assertion-or-response ["response" :user-handle])
-                              (:user-id assertion-or-response)
-                              (get assertion-or-response "user_id")))
-                        #?(:cljs (when (some? assertion-or-response)
-                                   (or (js-prop assertion-or-response "userHandle")
-                                       (js-prop assertion-or-response "user_handle")
-                                       (when resp
-                                         (or (js-prop resp "userHandle")
-                                             (js-prop resp "user_handle")))))))
+        user-handle (extract-user-handle assertion-or-response resp)
         uh-bytes (when (some? user-handle) (to-byte-seq user-handle))
-        prf-out (or (when (map? assertion-or-response)
-                      (or (:prf-output assertion-or-response)
-                          (:prfOutput assertion-or-response)
-                          (get assertion-or-response "prfOutput")
-                          (get assertion-or-response "prf_output")
-                          (get-in assertion-or-response [:extensions :prf :results :first])
-                          (get-in assertion-or-response [:client-extension-results :prf :results :first])
-                          (get-in assertion-or-response [:clientExtensionResults :prf :results :first])
-                          (get-in assertion-or-response ["clientExtensionResults" "prf" "results" "first"])
-                          (get-in assertion-or-response ["extensions" "prf" "results" "first"])))
-                    #?(:cljs (when (some? assertion-or-response)
-                               (let [cer (or (js-call-0 assertion-or-response "getClientExtensionResults")
-                                             (js-prop assertion-or-response "clientExtensionResults")
-                                             (js-prop assertion-or-response "client_extension_results")
-                                             (js-prop assertion-or-response "extensions"))
-                                     prf (or (when cer (js-prop cer "prf"))
-                                             (js-prop assertion-or-response "prf"))
-                                     results (or (when prf (js-prop prf "results"))
-                                                 (js-prop assertion-or-response "results"))]
-                                 (or (when results (js-prop results "first"))
-                                     (when prf (js-prop prf "first"))
-                                     (js-prop assertion-or-response "prfOutput")
-                                     (js-prop assertion-or-response "prf_output"))))))
+        prf-out (extract-prf-output assertion-or-response)
         prf-bytes (when (some? prf-out) (to-byte-seq prf-out))]
     {:assertion-received (some? assertion-or-response)
      :assertion-type (js-type-label assertion-or-response)
@@ -361,49 +343,8 @@
    and deterministically derives the Ed25519 identity keypair."
   [assertion-or-response]
   (try
-    (let [user-handle (or (when (map? assertion-or-response)
-                            (or (get assertion-or-response :user-handle)
-                                (get assertion-or-response :userHandle)
-                                (get assertion-or-response "userHandle")
-                                (get assertion-or-response "user_handle")
-                                (get-in assertion-or-response [:response :user-handle])
-                                (get-in assertion-or-response [:response :userHandle])
-                                (get-in assertion-or-response [:response "userHandle"])
-                                (get-in assertion-or-response [:response "user_handle"])
-                                (get-in assertion-or-response ["response" "userHandle"])
-                                (get-in assertion-or-response ["response" "user_handle"])
-                                (get-in assertion-or-response ["response" :user-handle])
-                                (:user-id assertion-or-response)
-                                (get assertion-or-response "user_id")))
-                          #?(:cljs (when (some? assertion-or-response)
-                                     (or (js-prop assertion-or-response "userHandle")
-                                         (js-prop assertion-or-response "user_handle")
-                                         (when-let [resp (js-prop assertion-or-response "response")]
-                                           (or (js-prop resp "userHandle")
-                                               (js-prop resp "user_handle")))))))
-          prf-out (or (when (map? assertion-or-response)
-                        (or (:prf-output assertion-or-response)
-                            (:prfOutput assertion-or-response)
-                            (get assertion-or-response "prfOutput")
-                            (get assertion-or-response "prf_output")
-                            (get-in assertion-or-response [:extensions :prf :results :first])
-                            (get-in assertion-or-response [:client-extension-results :prf :results :first])
-                            (get-in assertion-or-response [:clientExtensionResults :prf :results :first])
-                            (get-in assertion-or-response ["clientExtensionResults" "prf" "results" "first"])
-                            (get-in assertion-or-response ["extensions" "prf" "results" "first"])))
-                      #?(:cljs (when (some? assertion-or-response)
-                                 (let [cer (or (js-call-0 assertion-or-response "getClientExtensionResults")
-                                               (js-prop assertion-or-response "clientExtensionResults")
-                                               (js-prop assertion-or-response "client_extension_results")
-                                               (js-prop assertion-or-response "extensions"))
-                                       prf (or (when cer (js-prop cer "prf"))
-                                               (js-prop assertion-or-response "prf"))
-                                       results (or (when prf (js-prop prf "results"))
-                                                   (js-prop assertion-or-response "results"))]
-                                   (or (when results (js-prop results "first"))
-                                       (when prf (js-prop prf "first"))
-                                       (js-prop assertion-or-response "prfOutput")
-                                       (js-prop assertion-or-response "prf_output"))))))
+    (let [user-handle (extract-user-handle assertion-or-response nil)
+          prf-out (extract-prf-output assertion-or-response)
           raw-seed (or user-handle prf-out)
           recovery-source (if (some? user-handle) :user-handle :prf)]
       (when-let [bs (to-byte-seq raw-seed)]

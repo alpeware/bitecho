@@ -30,10 +30,16 @@
 (def ^:private inc0 (fnil inc 0))
 (defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 (defn- kget
-  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first truthy value across `ks`)."
+  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first present non-nil value across `ks`, preserving `false`)."
   [m & ks]
   (when (map? m)
-    (some #(try (get m %) (catch #?(:clj ClassCastException :cljs :default) _ nil)) ks)))
+    (reduce (fn [_ k]
+              (let [v (try (when (contains? m k) (get m k))
+                           (catch #?(:clj ClassCastException :cljs :default) _ nil))]
+                (when (some? v)
+                  (reduced v))))
+            nil
+            ks)))
 
 ;; =============================================================================
 ;; 1. Startup State Hydration & Security-Flags Echo (`run-serve!` + `run-one-shot!`)
@@ -1389,3 +1395,182 @@
                                       :total-bytes (reduce + 0 (map fressian/count-bytes (vals (:blobs applied))))})))))))))))))))
 
           (finish-fail! :vcs-unknown-subcommand {:op op}))))))
+
+;; =============================================================================
+;; 9. Gate G-D3: Stage-C Backup & Startup Diagnostics Pure Helpers
+;; =============================================================================
+
+(defn extract-stage-c-backup-opts
+  "Extracts normalized Stage-C backup/restore options from `cmd-map` and `opts`."
+  [cmd-map opts default-relay default-slot]
+  {:relay-url (or (kget cmd-map "relay_url" "relay-url" :relay-url)
+                  default-relay
+                  (:relay-url opts))
+   :subnet-id (str (or (kget cmd-map "subnet_id" "subnet-id" :subnet-id)
+                       (:subnet-id opts)
+                       "bitecho.org/infra"))
+   :slot (or (kget cmd-map "slot" :slot) (:slot opts) default-slot)
+   :voucher (kget cmd-map "voucher" :voucher)
+   :spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)
+   :min-expected-seq (kget cmd-map "min_expected_seq" :min-expected-seq)
+   :observed-hwm (kget cmd-map "observed_hwm" :observed-hwm)})
+
+(defn format-backup-put-response
+  "Formats `backup-put` wire response across JVM and Node.js light-node shells."
+  [res {:keys [cmd-key? relay-url subnet-id canonical-error->wire-fn]}]
+  (if (:ok? res)
+    (cond-> {"ok" true
+             "seq" (:seq res)
+             "cid" (:cid res)
+             "path" (:path res)}
+      cmd-key? (assoc "cmd" "backup-put")
+      relay-url (assoc "relay_url" relay-url)
+      subnet-id (assoc "subnet_id" subnet-id)
+      (:transport res) (assoc "transport" (name (:transport res))))
+    (if canonical-error->wire-fn
+      (cond-> (canonical-error->wire-fn (:canonical-error res))
+        (:rpc-error res) (assoc "rpc_error" (name (:rpc-error res))))
+      (cond-> {"ok" false
+               "error" (name (or (:error res) :storage-publish-failed))
+               "stage" (when (:stage res) (name (:stage res)))
+               "status" (or (:status res) 0)}
+        cmd-key? (assoc "cmd" "backup-put")
+        (:rpc-error res) (assoc "rpc_error" (name (:rpc-error res)))))))
+
+(defn format-backup-restore-fetch-error
+  "Formats `backup-restore` fetch failure wire response across JVM and Node.js shells."
+  [fetched backup-path {:keys [cmd-key?]}]
+  (if cmd-key?
+    {"ok" false
+     "cmd" "backup-restore"
+     "error" (name (or (:error fetched) :backup-fetch-failed))
+     "path" backup-path}
+    (case (:error fetched)
+      :backup-not-found {"ok" false "error" "backup-not-found" "path" backup-path}
+      (if (= :blob (:stage fetched))
+        {"ok" false "error" "backup-blob-fetch-failed" "status" (:status fetched)}
+        {"ok" false "error" "backup-pointer-fetch-failed" "status" (:status fetched)}))))
+
+(defn format-backup-restore-response
+  "Formats `backup-restore` wire response across JVM and Node.js shells."
+  [res {:keys [cmd-key? restored-flag?]}]
+  (if (:ok? res)
+    (cond-> {"ok" true
+             "seq" (:seq res)
+             "cid" (:cid res)
+             "path" (:path res)
+             "summary" (:summary res)}
+      cmd-key? (assoc "cmd" "backup-restore")
+      restored-flag? (assoc "restored" true))
+    (cond-> {"ok" false
+             "error" (name (or (:error res) :backup-restore-failed))}
+      cmd-key? (assoc "cmd" "backup-restore"))))
+
+(defn apply-startup-diagnostics-to-state
+  "Pure reducer folding identity and state-load diagnostics into `initial-state`,
+   stamping `:keystore-security-tier` and `:pending-corrupt-auto-restore?`."
+  [initial-state identity load-diags]
+  (let [id-diags (vec (or (:diagnostics identity) []))
+        all-diags (into id-diags (or load-diags []))
+        corrupt-fallback? (boolean (some #(= :local-state-corrupt-fallback (:reason %)) load-diags))
+        st-with-diags (reduce (fn [acc d]
+                                (if-let [r (:reason d)]
+                                  (update-in acc [:diagnostics r] (fnil inc 0))
+                                  acc))
+                              initial-state
+                              all-diags)]
+    {:all-diags all-diags
+     :state (cond-> (assoc st-with-diags
+                           :keystore-security-tier
+                           (or (:keystore-security-tier identity)
+                               (:keystore-security-tier st-with-diags)
+                               :ephemeral-memory))
+              corrupt-fallback? (assoc :pending-corrupt-auto-restore? true))}))
+
+(defn walk-vcs-import-dir!
+  "Cross-platform symlink-hardened VCS source directory walker shared by JVM `shell/light_node.clj`
+   and Node.js `node_main.cljs`. Uses `fs-io` hooks (`:init-root`, `:real-path`, `:within-root?`,
+   `:list-children`, `:rel-path`, `:stat-child`, `:read-regular`)."
+  [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]} fs-io]
+  (let [{:keys [init-root real-path within-root? list-children rel-path stat-child read-regular]} fs-io]
+    (try
+      (let [root-info (init-root (str in-dir))]
+        (if-not (:ok? root-info)
+          (or (:error-map root-info) {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir (str in-dir)}})
+          (let [{:keys [abs-root real-root]} root-info]
+            (loop [stack [abs-root] entries [] total-bytes 0]
+              (if (empty? stack)
+                {:ok? true :entries entries}
+                (let [cur (peek stack)
+                      rem-stack (pop stack)
+                      cur-real (real-path cur)]
+                  (if-not (and cur-real (within-root? cur-real real-root))
+                    {:ok? false :error :vcs-symlink-not-supported :detail {:path (str cur)}}
+                    (let [children (vec (sort-by :name (or (list-children cur) [])))
+                          step-res
+                          (loop [cs children sub-dirs [] acc-entries entries acc-bytes total-bytes]
+                            (if (empty? cs)
+                              {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
+                              (let [{:keys [name path]} (first cs)]
+                                (if (= ".git" name)
+                                  (recur (rest cs) sub-dirs acc-entries acc-bytes)
+                                  (let [rel (rel-path abs-root path)
+                                        {:keys [symlink? dir? file? abs-dir]} (stat-child path)]
+                                    (cond
+                                      symlink?
+                                      {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
+
+                                      dir?
+                                      (let [sub-real (real-path path)]
+                                        (if-not (and sub-real (within-root? sub-real real-root))
+                                          {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
+                                          (recur (rest cs) (conj sub-dirs (or abs-dir path)) acc-entries acc-bytes)))
+
+                                      (not file?)
+                                      {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
+
+                                      (not (vcs-patch/valid-vcs-path? rel))
+                                      {:ok? false :error :vcs-invalid-path :detail {:path rel}}
+
+                                      (>= (count acc-entries) (long max-tree-entries))
+                                      {:ok? false :error :vcs-tree-too-large :detail {:max-tree-entries max-tree-entries}}
+
+                                      :else
+                                      (let [rd (read-regular path rel max-file-bytes)]
+                                        (if-not (:ok? rd)
+                                          rd
+                                          (let [next-tot (+ acc-bytes (long (:size rd)))]
+                                            (if (> next-tot (long max-checkout-bytes))
+                                              {:ok? false :error :vcs-checkout-too-large
+                                               :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+                                              (recur (rest cs)
+                                                     sub-dirs
+                                                     (conj acc-entries {:path rel :bytes (:bytes rd) :mode (:mode rd)})
+                                                     next-tot)))))))))))]
+                      (if-not (:ok? step-res)
+                        step-res
+                        (recur (into rem-stack (rseq (:dirs step-res)))
+                               (:entries step-res)
+                               (:total-bytes step-res)))))))))))
+      (catch #?(:clj Exception :cljs :default) e
+        {:ok? false :error :vcs-invalid-source-dir
+         :detail {:message #?(:clj (.getMessage e) :cljs (or (.-message e) (str e)))}}))))
+
+(defn make-serve-rpc-reply-fn
+  "Shared `serve` peer-RPC command reply dispatcher for JVM `shell/light_node.clj` and Node.js `node_main.cljs`."
+  [{:keys [state-atom conn-atom identity state-file opts handle-cmd-fn build-cmd-opts-fn
+           send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
+  (fn [cmd-map]
+    (let [skey (or (:privkey-bytes identity) (:key-provider identity))
+          res-box (volatile! nil)]
+      (swap! state-atom
+             (fn [st]
+               (let [r (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]
+                 (vreset! res-box r)
+                 (:state r))))
+      (when-let [r @res-box]
+        (when-let [envs (seq (:net-envelopes r))]
+          (send-routed! envs (:send-fn @conn-atom) p2p-peers-atom ingress-peers-atom state-atom skey))
+        (when state-file
+          (try (save-state-async! state-file @state-atom)
+               (catch #?(:clj Exception :cljs :default) _ nil)))))))

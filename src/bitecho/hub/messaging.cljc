@@ -2629,29 +2629,6 @@
 ;; BIP-059-S6-2: Canonical Hub Step Reducer & `fx/mount`
 ;; =============================================================================
 
-(defn- diag-delta-effects
-  "Emits canonical `:fx/diagnose` effects for diagnostic counters incremented between
-   `prev-state` and `next-state`, subtracting already-lifted `:fx/diagnose` frequencies
-   (`S6-1 r2 M1`) so failure paths never double-count."
-  [prev-state next-state lifted-fx op]
-  (let [d0 (or (:diagnostics prev-state) {})
-        d1 (or (:diagnostics next-state) {})
-        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) lifted-fx))]
-    (reduce-kv
-     (fn [acc k v1]
-       (if (integer? v1)
-         (let [v0 (long (or (get d0 k) 0))
-               delta (- (long v1) v0)
-               extra (- delta (long (get lifted-counts k 0)))]
-           (if (pos? extra)
-             (into acc (repeat extra {:fx/type :fx/diagnose
-                                      :code k
-                                      :op op}))
-             acc))
-         acc))
-     []
-     d1)))
-
 (defn step-messaging-hub
   "Pure canonical hub step reducer `(step-messaging-hub slice event) -> [slice' canonical-fx]`.
    Routes `:hub.msg/*` ops (or `:action` keywords via `:hub.msg/exec`) onto the extracted
@@ -2714,7 +2691,7 @@
                       :code :unknown-messaging-hub-op
                       :op op}]})
         [st1 lifted-fx] (fx/lift-result st0 raw-res)
-        diag-fx (diag-delta-effects st0 st1 lifted-fx op)]
+        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
     [st1 (into lifted-fx diag-fx)]))
 
 (def mount-messaging-hub

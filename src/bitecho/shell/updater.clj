@@ -254,12 +254,10 @@
    via `deploy/reduce-light-update-tick` (`:artifact-role :jvm-jar`).
    Persists applied CRL/floor policy atomically to `<state-dir>/updater-policy.edn` across restarts.
    Returns a zero-arg stop function, or nil when `pointer-url` is blank."
-  [{:keys [node-id pointer-url crl-url state-dir poll-interval-ms current-version pinned-version
-           trusted-deploy-authorities last-applied-seq force-http? prefer-manifest-first? relay-origins
-           require-pqc-identity? enforce-deploy-quorum? deploy-channel
-           deploy-grace-until-epoch max-config-seq-floor-jump
-           revoked-deploy-authorities min-config-seq-floor current-epoch-fn
-           on-event on-verified-pointer stop-node-fn! mesh-connected-fn mesh-chunk-fetch-fn]}]
+  [{:keys [node-id pointer-url state-dir poll-interval-ms current-version
+           trusted-deploy-authorities prefer-manifest-first?
+           current-epoch-fn on-event on-verified-pointer stop-node-fn!
+           mesh-connected-fn mesh-chunk-fetch-fn] :as opts}]
   (when (and (string? pointer-url) (not (str/blank? pointer-url)))
     (let [jar-path (current-jar-path)
           cur-cid (file-sha256-hex jar-path)
@@ -276,27 +274,15 @@
                                 (let [ep (current-epoch-fn)]
                                   (when (and (integer? ep) (pos? ep)) ep))
                                 (catch Exception _ nil))))
-          init-cfg (deploy/build-updater-init-config
+          init-cfg (deploy/build-updater-init-config-from-opts
+                    opts
                     {:node-id (or node-id "jvm-node")
                      :artifact-role :jvm-jar
                      :current-version (or current-version config/version)
                      :current-cid cur-cid
-                     :pointer-url pointer-url
-                     :force-http? force-http?
                      :prefer-manifest-first? (boolean prefer-manifest-first?)
                      :trusted-deploy-authorities eff-trusted
-                     :pinned-version pinned-version
                      :poll-interval-ms poll-ms
-                     :crl-url crl-url
-                     :relay-origins relay-origins
-                     :last-applied-seq last-applied-seq
-                     :require-pqc-identity? require-pqc-identity?
-                     :enforce-deploy-quorum? enforce-deploy-quorum?
-                     :deploy-channel deploy-channel
-                     :deploy-grace-until-epoch deploy-grace-until-epoch
-                     :max-config-seq-floor-jump max-config-seq-floor-jump
-                     :revoked-deploy-authorities revoked-deploy-authorities
-                     :min-config-seq-floor min-config-seq-floor
                      :persisted-policy persisted-pol})
           updater-root-atom (atom {:updater (deploy/init-light-updater-state init-cfg)
                                    :staged-bytes nil

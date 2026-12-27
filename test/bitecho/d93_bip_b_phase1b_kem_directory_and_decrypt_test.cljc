@@ -1634,7 +1634,9 @@
          (is (str/includes? http-clj "merge-with merge (:subnet-policies config)"))
          (is (str/includes? fnm ":cleartext-rejected-on-encrypted-subnet"))
          (is (str/includes? shared-cljc ":cleartext-rejected-on-encrypted-subnet"))
-         (is (str/includes? http-clj "server-shared/classify-relay-send-error-status")))))
+         (is (or (str/includes? http-clj "server-shared/classify-relay-send-error-status")
+                 (and (str/includes? http-clj "server-shared/execute-relay-send-body!")
+                      (str/includes? shared-cljc "classify-relay-send-error-status")))))))
 
   (testing "Lumen H2a/H2b regression: :bitecho/type :broadcast and inner :subnet-id \"*\" cannot bypass Flip #3 confidentiality or speak-policy"
     (let [member-kp (crypto/generate-keypair)
@@ -1756,7 +1758,10 @@
              ok-env (hub-common/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
          (is (some? set-pols!))
          (is (str/includes? fnm "(merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))"))
-         (is (str/includes? mesh-clj "relay/check-gossip-wire-confidentiality"))
+         (is (or (str/includes? mesh-clj "relay/check-gossip-wire-confidentiality")
+                 (and (str/includes? mesh-clj "mesh-shared/make-shared-agent-connection-handler")
+                      (str/includes? (slurp "src/bitecho/shell/mesh_shared.cljc")
+                                     "relay/check-gossip-wire-confidentiality"))))
          (when set-pols!
            (try
              (set-pols! pols)

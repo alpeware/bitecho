@@ -496,36 +496,7 @@
 
 (def initial-delivery-telemetry
   "Initial pure Sans-IO Pillar 1-3 delivery telemetry structure."
-  {:ring-buffer []
-   :sent 0
-   :acked 0
-   :evicted-by-reason {:retries-exhausted 0
-                       :epoch-skew 0
-                       :session-not-open 0
-                       :mesh-disconnected 0
-                       :capacity-overflow 0
-                       :expired 0
-                       :rollback-collision 0}
-   :received-but-not-emitted {:cursor-skip 0
-                              :subnet-mismatch 0
-                              :session-mismatch 0
-                              :event-type-mismatch 0
-                              :min-seq-filter 0
-                              :min-broadcast-seq-filter 0
-                              :after-ts-filter 0
-                              :duplicate-replay 0
-                              :queue-overflow 0
-                              :foreign-unicast 0
-                              :watcher-closed 0
-                              :admission-drop 0
-                              :broadcast-malformed 0
-                              :broadcast-sig-invalid 0
-                              :dac-required-missing 0
-                              :broadcast-dac-invalid 0}
-   :fanout {:mesh-submitted 0
-            :p2p-direct 0
-            :peers-targeted 0
-            :mesh-submit-failed 0}})
+  hub-common/initial-delivery-telemetry)
 
 (def default-subscribed-subnets
   "Default set of subscribed subnets for light node instances (F-D25-8, F-D29-21)."

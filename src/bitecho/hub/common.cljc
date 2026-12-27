@@ -479,3 +479,55 @@
           (update :spend-dacs evict-future-vouchers voucher-cap)
           (map? (:faucet-spend-dacs state))
           (update :faucet-spend-dacs evict-future-vouchers voucher-cap)))))
+
+(def initial-delivery-telemetry
+  "Initial pure Sans-IO Pillar 1-3 delivery telemetry structure."
+  {:ring-buffer []
+   :sent 0
+   :acked 0
+   :evicted-by-reason {:retries-exhausted 0 :epoch-skew 0 :session-not-open 0
+                       :mesh-disconnected 0 :capacity-overflow 0 :expired 0 :rollback-collision 0}
+   :received-but-not-emitted {:cursor-skip 0 :subnet-mismatch 0 :session-mismatch 0
+                              :event-type-mismatch 0 :min-seq-filter 0 :min-broadcast-seq-filter 0
+                              :after-ts-filter 0 :duplicate-replay 0 :queue-overflow 0
+                              :foreign-unicast 0 :watcher-closed 0 :admission-drop 0
+                              :broadcast-malformed 0 :broadcast-sig-invalid 0
+                              :dac-required-missing 0 :broadcast-dac-invalid 0}
+   :fanout {:mesh-submitted 0 :p2p-direct 0 :peers-targeted 0 :mesh-submit-failed 0}})
+
+(def ^:private hub-result-secret-keys
+  [:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
+   :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
+   :private-key :private_key "private-key" "private_key"
+   :privkey "privkey" :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"])
+
+(defn sanitize-hub-result
+  "Dissocs secret key fields and recursively scrubs `:response`/`:effects`/`:net-envelopes`/`:stdout-events`."
+  [raw-res priv]
+  (if (map? raw-res)
+    (reduce (fn [m k] (if (contains? m k) (update m k #(strip-secret-keys % priv)) m))
+            (apply dissoc raw-res hub-result-secret-keys)
+            [:response :effects :net-envelopes :stdout-events])
+    raw-res))
+
+(defn diag-delta-effects
+  "Emits canonical `:fx/diagnose` effects for diagnostic counters incremented between
+   `prev-state` and `next-state`, subtracting already-lifted `:fx/diagnose` frequencies
+   (`S6-1 r2 M1`) so failure paths never double-count."
+  [prev-state next-state lifted-fx op-or-opts]
+  (let [m-opts (if (map? op-or-opts) op-or-opts {:op op-or-opts})
+        d0 (or (:diagnostics prev-state) {})
+        d1 (or (:diagnostics next-state) {})
+        excl (:exclude-keys m-opts)
+        extra-kv (select-keys m-opts [:op :source])
+        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) lifted-fx))]
+    (reduce-kv
+     (fn [acc k v1]
+       (if (and (number? v1) (not (and excl (contains? excl k))))
+         (let [extra (- (- (long v1) (long (or (get d0 k) 0))) (long (get lifted-counts k 0)))]
+           (if (pos? extra)
+             (into acc (repeat extra (assoc extra-kv :fx/type :fx/diagnose :code k)))
+             acc))
+         acc))
+     []
+     d1)))

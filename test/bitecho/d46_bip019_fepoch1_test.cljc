@@ -416,7 +416,8 @@
        (let [node-src (str (slurp (io/file "src/bitecho/node_main.cljs")) "\n"
                            (slurp (io/file "src/bitecho/shell/light_node_shared.cljc")) "\n"
                            (slurp (io/file "src/bitecho/hub/sync.cljc")))
-             full-src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
+             full-src (str (slurp (io/file "src/bitecho/full_node_main.cljs")) "\n"
+                           (slurp (io/file "src/bitecho/shell/server_shared.cljc")))]
          (is (str/includes? node-src "evaluate-auto-sync-stall")
              "node_main.cljs must evaluate auto-sync finalized-epoch stalls")
          (is (str/includes? node-src ":finalized-epoch-stalled")

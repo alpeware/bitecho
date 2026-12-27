@@ -12,7 +12,6 @@
      `206 Partial Content`, gzip compression, and zero-heap `FileChannel` streaming via `bitecho.shell.blob-fs` (Gap G6).
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cap.datalog :as cap-dl]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -22,7 +21,6 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
-            [bitecho.defense.core :as defense]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.hub.identity :as hub-identity]
@@ -34,7 +32,6 @@
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
@@ -1131,19 +1128,11 @@
         gw-atom (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
         def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
         dl-atom (or (:datalog-conn-atom config) relay-atom)
-        eff-config (cond-> (or config {})
-                     (and (nil? (:datalog-ech-cost-opts config)) (:datalog-ech-cost-opts subnet-runtime))
-                     (assoc :datalog-ech-cost-opts (:datalog-ech-cost-opts subnet-runtime))
-                     (and (nil? (:datalog-require-paid? config)) (:datalog-require-paid? subnet-runtime))
-                     (assoc :datalog-require-paid? (:datalog-require-paid? subnet-runtime)))]
+        eff-config (server-shared/build-effective-rpc-config config subnet-runtime nil false)]
     (rpc-server-ctx/build-server-rpc-ctx
      {:runtime-name "jvm"
       :config eff-config
-      :node-role (if (or (:validator-node subnet-runtime)
-                         (= :validator (:role subnet-runtime))
-                         (= :validator (:role config)))
-                   :validator
-                   :relay)
+      :node-role (server-shared/resolve-server-node-role subnet-runtime config)
       :trusted-socket-addr-default (:trusted-socket-addr config)
       :subnet-read-fn subnet-st-fn
       :rotation-registry-fn #(resolve-http-rot-reg subnet-runtime relay-atom nil config)
@@ -1239,12 +1228,8 @@
       :hmac-salt-fn #(server-shared/resolve-or-init-hmac-salt! config relay-atom)
       :dl-run-fn (fn [dl-req _cfg]
                    (locking dl-atom
-                     (let [cur-conn (or (:datalog-conn @dl-atom) (cap-dl/init-datalog-conn))
-                           cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
-                           res (cap-dl/run-mode-b-server-query cur-conn cur-def dl-req)]
-                       (swap! dl-atom assoc :datalog-conn (:conn-state res))
-                       (swap! def-atom assoc :defense-state (:defense-state res))
-                       res)))
+                     (server-shared/run-mode-b-datalog-step!
+                      dl-atom def-atom dl-req {:dl-key :datalog-conn})))
       :extra-ctx {:voucher-ledger-atom voucher-atom}})))
 
 (defonce ^:private upstream-validator-http-client
@@ -1374,79 +1359,58 @@
          exchange req relay-atom config "/relay/v1/send" body-bytes
          (fn [rep-auth]
            (let [replicated? (:replicated? rep-auth)
-                 ct (first (get (:request/headers req) :header/content-type ""))
-                 parsed-json (when (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
-                                       (and body-bytes (pos? (alength ^bytes body-bytes)) (= 0x7B (aget ^bytes body-bytes 0))))
-                               (parse-http-json-bytes body-bytes))
-                 env (if (map? parsed-json)
-                       (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
-                       body-bytes)
+                 remote-ip (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")
+                 {:keys [envelope async-rpc?]}
+                 (server-shared/extract-relay-send-envelope
+                  {:content-type (first (get (:request/headers req) :header/content-type ""))
+                   :body-bytes body-bytes
+                   :first-byte (when (and body-bytes (pos? (alength ^bytes body-bytes))) (aget ^bytes body-bytes 0))
+                   :parse-json-fn parse-http-json-bytes})
                  v1-res
                  (when-not replicated?
                    (let [rec! #(record-http-env2-metric! relay-atom % nil)
                          auth-src (relay/extract-authenticated-relay-send-source
-                                   env (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")
+                                   envelope remote-ip
                                    {:verify-v2-fn (server-shared/make-relay-send-v2-verifier config rec! nil)})]
                      (when (and (map? auth-src) (= 1 (:wire-version auth-src)))
                        (rec! {:type :rx-v1
                               :peer-id (:source-pubkey auth-src)
                               :authenticated? (true? (:authenticated? auth-src))
                               :event-type (:event-type auth-src)}))))]
-             (if (:downgrade-rejected? v1-res)
-               (send-http-err! exchange 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-v1-wire-retired)))
-               (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                     rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
-                                 (assoc :trusted-socket-addr (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")))
-                     rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
-                              env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts config async-rpc?))]
-                 (if (:handled? rpc-out)
-                   (if (:enqueue-poll? rpc-out)
-                     (let [rpc-res (:rpc-res rpc-out)
-                           now-ms (System/currentTimeMillis)
-                           norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
-                       (swap! relay-atom
-                              (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                       (when-let [waiters (get @relay-waiters-atom norm-sender)] (doseq [p waiters] (deliver p true)))
-                       (send-http-json! exchange 200 {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)}))
-                     (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
-                       (send-http-json! exchange status body)))
-                   (let [now-ms (System/currentTimeMillis)
-                         rot-reg (resolve-http-rot-reg subnet-runtime relay-atom nil config)
-                         r (swap-state-result! relay-atom
-                                               #(relay/reduce-relay
-                                                 % (cond-> {:type :relay-submit :envelope env :now-ms now-ms}
-                                                     (map? rot-reg) (assoc :rotation-registry rot-reg))))]
-                     (if (:ok? r)
-                       (do
-                         (when subnet-runtime
-                           (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) env now-ms))
-                         (when-not replicated?
-                     ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
-                     ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
-                     ;; reduce-relay envelope-id deduplication already prevents loops.
-                           (let [forwarder (:on-relay-forward config)]
-                             (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
-                               (if forwarder
-                                 (try-nil #(forwarder eff))
-                                 (let [plan (relay/plan-upstream-validator-forwards config eff {:local-validator? false :upstream-forwarded? false})]
-                                   (case (:mode plan)
-                                     :upstream-http (when-let [^bytes wb (:wire-bytes plan)]
-                                                      (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
-                                     (when-let [diag (:diagnose plan)]
-                                       (inc-relay-diag! relay-atom (:reason diag)))))))))
-                         (when-let [agent-forwarder (:on-agent-forward config)]
-                           (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
-                             (try-nil #(agent-forwarder eff))))
-                         (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
-                           (replicate-relay-request! config "/relay/v1/send" body-bytes))
-                         (let [recip (or (get-in r [:response "recipient"])
-                                         (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
-                               broadcast? (boolean (get-in r [:response "broadcast"]))]
-                           (when (or recip broadcast?)
-                             (doseq [p (concat (when recip (get @relay-waiters-atom recip #{})) (get @relay-waiters-atom :broadcast #{}))]
-                               (deliver p :notified))))
-                         (send-http-json! exchange 200 (:response r)))
-                       (send-http-json! exchange (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))))
+             (server-shared/execute-relay-send-body!
+              {:env envelope
+               :async-rpc? async-rpc?
+               :replicated? replicated?
+               :v1-res v1-res
+               :config config
+               :rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
+                            (assoc :trusted-socket-addr remote-ip))
+               :relay-atom relay-atom
+               :now-ms (System/currentTimeMillis)
+               :rot-reg (resolve-http-rot-reg subnet-runtime relay-atom nil config)
+               :reduce-relay! #(swap-state-result! relay-atom (fn [st] (relay/reduce-relay st %)))
+               :on-ingest-artifact! (when subnet-runtime
+                                      #(server-shared/ingest-artifact-envelope!
+                                        (fn [ev] (infra/submit-event! subnet-runtime ev))
+                                        (:default-sender subnet-runtime) %1 %2))
+               :on-forward-validator! (fn [eff]
+                                        (if-let [forwarder (:on-relay-forward config)]
+                                          (try-nil #(forwarder eff))
+                                          (let [plan (relay/plan-upstream-validator-forwards config eff {:local-validator? false :upstream-forwarded? false})]
+                                            (case (:mode plan)
+                                              :upstream-http (when-let [^bytes wb (:wire-bytes plan)]
+                                                               (future (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
+                                              (when-let [diag (:diagnose plan)]
+                                                (inc-relay-diag! relay-atom (:reason diag)))))))
+               :on-forward-agent! (when-let [af (:on-agent-forward config)] #(try-nil (fn [] (af %))))
+               :on-replicate! #(replicate-relay-request! config "/relay/v1/send" body-bytes)
+               :on-wake-waiters! (fn [recip broadcast?]
+                                   (when (or recip broadcast?)
+                                     (doseq [p (concat (when recip (get @relay-waiters-atom recip #{}))
+                                                       (when broadcast? (get @relay-waiters-atom :broadcast #{})))]
+                                       (deliver p :notified))))
+               :send-json! #(send-http-json! exchange %1 %2)
+               :send-err! #(send-http-err! exchange %1 %2)}))))))))
 
 (defn- handle-relay-poll
   [^HttpExchange exchange req relay-atom relay-waiters-atom config]
@@ -1456,12 +1420,11 @@
       (with-relay-rep-auth!
         exchange req relay-atom config "/relay/v1/poll" body-bytes
         (fn [_]
-          (let [{:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature
-                        subnets sub-filter-set parsed-wait invalid-wait? missing-query-pop?]}
-                (server-shared/parse-relay-poll-inputs
-                 {:body-json (parse-http-json-bytes body-bytes)
-                  :query-params (parse-query-params (get-in req [:request/uri :query]))
-                  :header-fn (make-http-header-lookup req)})]
+          (let [parsed (server-shared/parse-relay-poll-inputs
+                        {:body-json (parse-http-json-bytes body-bytes)
+                         :query-params (parse-query-params (get-in req [:request/uri :query]))
+                         :header-fn (make-http-header-lookup req)})
+                {:keys [pubkey since-seq since-broadcast-seq sub-filter-set parsed-wait invalid-wait? missing-query-pop?]} parsed]
             (cond
               missing-query-pop? (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
               invalid-wait? (send-http-err! exchange 400 "invalid-wait-ms")
@@ -1469,15 +1432,10 @@
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
                     server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
-                    poll-event (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
-                                        :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
-                                        :nonce nonce :signature signature :now-ms now-ms}
-                                 (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                                 (integer? server-ep) (assoc :current-epoch server-ep)
-                                 subnets (assoc :subnets subnets))
+                    poll-event (server-shared/build-relay-poll-event parsed server-ep now-ms)
                     r (swap-state-result! relay-atom #(relay/reduce-relay % poll-event))]
                 (if-not (:ok? r)
-                  (send-http-json! exchange (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
+                  (send-http-json! exchange (server-shared/relay-auth-error-status (:error r)) (:response r))
                   (let [msgs (get-in r [:response "messages"] [])
                         bcasts (get-in r [:response "broadcasts"] [])
                         norm-pk (get-in r [:response "pubkey"] pubkey)]
@@ -1516,22 +1474,17 @@
       (with-relay-rep-auth!
         exchange req relay-atom config "/relay/v1/ack" body-bytes
         (fn [rep-auth]
-          (let [{:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature missing-query-pop?]}
-                (server-shared/parse-relay-ack-inputs
-                 {:body-json (parse-http-json-bytes body-bytes)
-                  :query-params (parse-query-params (get-in req [:request/uri :query]))
-                  :header-fn (make-http-header-lookup req)})]
-            (if missing-query-pop?
+          (let [parsed (server-shared/parse-relay-ack-inputs
+                        {:body-json (parse-http-json-bytes body-bytes)
+                         :query-params (parse-query-params (get-in req [:request/uri :query]))
+                         :header-fn (make-http-header-lookup req)})]
+            (if (:missing-query-pop? parsed)
               (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
-              (let [server-ep (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil))) (:current-epoch config))
-                    ack-event (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
-                                       :timestamp-ms timestamp-ms :nonce nonce :signature signature :now-ms (System/currentTimeMillis)}
-                                (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                                (integer? server-ep) (assoc :current-epoch server-ep)
-                                (pos? ack-broadcast-seq) (assoc :ack-broadcast-seq ack-broadcast-seq))
+              (let [server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
+                    ack-event (server-shared/build-relay-ack-event parsed server-ep (System/currentTimeMillis))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % ack-event))]
                 (if-not (:ok? r)
-                  (send-http-json! exchange (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
+                  (send-http-json! exchange (server-shared/relay-auth-error-status (:error r)) (:response r))
                   (do
                     (when-not (:replicated? rep-auth) (replicate-relay-request! config "/relay/v1/ack" body-bytes))
                     (send-http-json! exchange 200 (:response r))))))))))))
@@ -1600,13 +1553,7 @@
                                                    effective-pk
                                                    (or nonce (str (System/currentTimeMillis))))
                                                   (catch Exception _ []))
-                                        merged-snaps (if (and (< (count v-snaps) 4)
-                                                              cached
-                                                              (< (- now-ms (long (or (:cached-at-ms cached) 0))) 60000))
-                                                       (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
-                                                             cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
-                                                         (vec (vals (merge cached-by-val fresh-by-val))))
-                                                       v-snaps)]
+                                        merged-snaps (server-shared/merge-cached-chain-state-snapshots v-snaps cached now-ms)]
                                     (when (and chain-cache (seq v-snaps))
                                       (swap! chain-cache (fn [c]
                                                            (let [trimmed (if (>= (count c) 1024) (into {} (take-last 512 c)) c)]
@@ -1620,14 +1567,16 @@
                               :else [])
                   burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
                   st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
-                  resp (cond-> {"ok" true
-                                "pubkey" (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
-                                "snapshots" snapshots
-                                "min_signaling_burn" burn-fl
-                                "bootstrap" (or (:bootstrap config) (:domain config) "bitecho.org")}
-                         subnet-runtime (assoc "epoch" (or (infra/current-runtime-epoch subnet-runtime) 1)
-                                               "tip_seq" (or (:last-applied-seq st) 0)
-                                               "root" (or (:state-root st) "")))]
+                  resp (server-shared/build-relay-chain-state-response
+                        {:pubkey (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
+                         :snapshots snapshots
+                         :min-signaling-burn burn-fl
+                         :bootstrap (or (:bootstrap config) (:domain config) "bitecho.org")
+                         :include-runtime-tip? (boolean subnet-runtime)
+                         :epoch (when subnet-runtime (infra/current-runtime-epoch subnet-runtime))
+                         :tip-seq (:last-applied-seq st)
+                         :root (:state-root st)
+                         :string-keys? true})]
               (send-http-json! exchange 200 resp))))))))
 
 (defn handle-relay-endpoint
@@ -1685,52 +1634,31 @@
              (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                (and rl-res (not (:allowed? rl-res)))))
       (send-http-err! exchange 429 "rate-limited")
-      (cond
-        (= clean-path "/faucet/v1/challenge")
-        (let [query-params (parse-query-params (get-in req [:request/uri :query]))
-              body-json (when (= method :POST)
-                          (with-open [is (.getRequestBody exchange)]
-                            (parse-http-json-bytes (first (read-body-bounded is 16384)))))
-              net-uri (or (get body-json "network_uri") (get query-params "network_uri")
-                          (:network-uri config) "devnet.bitecho.org")
-              ch (:challenge (swap-state-result! faucet-atom #(faucet/issue-faucet-challenge % {:network-uri net-uri} now-ms)))]
-          (send-http-json! exchange 200 {"ok" true "challenge" ch}))
-
-        (= clean-path "/faucet/v1/claim")
-        (if-not (= method :POST)
-          (send-http-405! exchange "POST")
-          (with-jvm-bounded-body!
-            exchange 65536 true
-            (fn [body-bytes]
-              (let [cur-epoch (when (and target-rt (:subnet-atom target-rt))
-                                (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
-                    claim-req (server-shared/build-faucet-claim-req
-                               (parse-http-json-bytes body-bytes)
-                               {:default-net-uri (:network-uri config) :epoch cur-epoch})
-                    claim-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-claim % claim-req now-ms))
-                    {:keys [status body]} (server-shared/build-faucet-claim-response claim-res)]
-                (when (:ok? claim-res) (persist-jvm-faucet-nullifier! target-rt claim-res now-ms))
-                (send-http-json! exchange status body)))))
-
-        (= clean-path "/faucet/v1/spend-dac")
-        (if-not (= method :POST)
-          (send-http-405! exchange "POST")
-          (with-jvm-bounded-body!
-            exchange 65536 true
-            (fn [body-bytes]
-              (let [body-json (parse-http-json-bytes body-bytes)
-                    cur-epoch (long (or (when (and target-rt (:subnet-atom target-rt))
-                                          (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
-                                        (get body-json "epoch") 0))
-                    sd-req (server-shared/build-faucet-spend-dac-req
-                            body-json {:default-net-uri (:network-uri config) :epoch cur-epoch})
-                    sd-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-spend-dac-issue % sd-req now-ms))
-                    {:keys [status body]} (server-shared/build-faucet-spend-dac-response sd-res)]
-                (when (:ok? sd-res) (persist-jvm-faucet-nullifier! target-rt sd-res now-ms))
-                (send-http-json! exchange status body)))))
-
-        :else
-        (send-http-err! exchange 404 "not-found" "path" path)))))
+      (server-shared/execute-faucet-endpoint!
+       {:clean-path clean-path
+        :method method
+        :config config
+        :faucet-atom faucet-atom
+        :query-params (parse-query-params (get-in req [:request/uri :query]))
+        :now-ms now-ms
+        :read-body! (fn [max-b fail-413? cb]
+                      (if fail-413?
+                        (with-jvm-bounded-body! exchange max-b true cb)
+                        (with-open [is (.getRequestBody exchange)]
+                          (cb (first (read-body-bounded is max-b))))))
+        :parse-json-fn parse-http-json-bytes
+        :resolve-claim-epoch-fn #(when (and target-rt (:subnet-atom target-rt))
+                                   (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
+        :resolve-spend-dac-epoch-fn (fn [body-json]
+                                      (long (or (when (and target-rt (:subnet-atom target-rt))
+                                                  (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
+                                                (get body-json "epoch") 0)))
+        :step-faucet! (fn [fa f] (swap-state-result! fa f))
+        :on-claim-ok! #(persist-jvm-faucet-nullifier! target-rt % now-ms)
+        :on-spend-dac-ok! #(do (persist-jvm-faucet-nullifier! target-rt % now-ms) nil)
+        :send-json! #(send-http-json! exchange %1 %2)
+        :send-405! #(send-http-405! exchange "POST")
+        :send-404! #(send-http-err! exchange 404 "not-found" "path" path)}))))
 
 (defn handle-directory-endpoint
   "Dispatches HTTP /directory/v1/* endpoints:
@@ -1771,22 +1699,19 @@
                   (send-http-json! exchange (:status res) (:body res))))))))
 
       (or (= method :GET) (= method :HEAD))
-      (let [resolved (when (and target-rt dir-path)
-                       (let [r1 (infra/resolve-path-blob! target-rt (str "dir/" net-uri "/" dir-path) now-ms)]
-                         (if (:ok? r1) r1 (infra/resolve-path-blob! target-rt (str "dir/" dir-path) now-ms))))]
-        (if (and resolved (:ok? resolved))
-          (let [blob (:blob resolved)
-                bs (or (:blob/bytes blob)
-                       (when-let [^File f (:file resolved)]
-                         (when (.exists f) (Files/readAllBytes (.toPath f))))
-                       (byte-array 0))
-                ct (if (= "application/fressian" (:blob/media-type blob))
-                     "application/fressian"
-                     "application/json; charset=utf-8")]
-            (send-response exchange {:response/status 200
-                                     :response/headers {"Content-Type" ct "Cache-Control" "public, max-age=60"}
-                                     :response/body (if (= method :HEAD) nil bs)}))
-          (send-http-err! exchange 404 "nickname-not-found" "nickname" dir-path "path" dir-path "network_uri" net-uri)))
+      (server-shared/execute-directory-get!
+       {:net-uri net-uri :dir-path dir-path
+        :resolve-path! #(when target-rt (infra/resolve-path-blob! target-rt % now-ms))
+        :extract-bytes-fn (fn [resolved]
+                            (or (get-in resolved [:blob :blob/bytes])
+                                (when-let [^File f (:file resolved)]
+                                  (when (.exists f) (Files/readAllBytes (.toPath f))))
+                                (byte-array 0)))
+        :send-ok! (fn [ct bs]
+                    (send-response exchange {:response/status 200
+                                             :response/headers {"Content-Type" ct "Cache-Control" "public, max-age=60"}
+                                             :response/body (when-not (= method :HEAD) bs)}))
+        :send-not-found! #(send-http-err! exchange 404 "nickname-not-found" "nickname" dir-path "path" dir-path "network_uri" net-uri)})
 
       :else
       (send-http-405! exchange "GET, HEAD, POST"))))
@@ -1818,84 +1743,50 @@
           (if-not (= method :POST)
             (send-http-405! exchange "POST")
             (let [peer-auth-hdr (first (get (:request/headers req) :header/x-bitecho-artifact-auth))
-                  {:keys [gate defer-peer-pressure?]}
-                  (server-shared/evaluate-artifact-blob-pre-enforcement
-                   {:method :POST :path clean-path :metering-mode (:metering-mode meter-policy)
-                    :replicated? replicated? :peer-auth-hdr peer-auth-hdr})]
-              (if-not (:admitted? gate)
-                (send-http-artifact-gate-rejected! exchange target-rt :enforcement gate)
-                (let [p-gate (if defer-peer-pressure?
-                               {:admitted? true}
-                               (core-infra/evaluate-artifact-http-pressure
-                                {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
-                                 :method :POST :replicated? replicated? :peer-auth-verified? false}))]
-                  (if-not (:admitted? p-gate)
-                    (send-http-artifact-gate-rejected! exchange target-rt :pressure p-gate)
-                    (let [req-max (long (or (get-in config [:http :max-artifact-blob-bytes])
-                                            chunk-const/max-chunk-bytes))
-                          max-blob (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))
-                          [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                                        (read-body-bounded is max-blob))]
-                      (if body-exceeded?
-                        (send-http-err! exchange 413 "payload-too-large" "max_chunk_bytes" max-blob)
-                        (let [hdr (make-http-header-lookup req)
-                              blob-res (server-shared/parse-artifact-blob-payload
-                                        {:body-bytes body-bytes
-                                         :content-type (hdr "content-type")
-                                         :header-cid (hdr "x-bitecho-blob-cid")
-                                         :parse-json-fn #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))
-                                         :empty-bytes (byte-array 0)})]
-                          (if-not (:ok? blob-res)
-                            (send-http-json! exchange 400 {"ok" false "error" (name (or (:error blob-res) :invalid-blob))})
-                            (let [blob (:blob blob-res)
-                                  blob-len (alength ^bytes (:blob/bytes blob))
-                                  quota-res (infra/check-chunk-store-quota! target-rt config blob-len)
-                                  secret-bytes (when replicated? (resolve-relay-shared-secret config))
-                                  auth-res (server-shared/evaluate-artifact-blob-post-auth
-                                            {:replicated? replicated?
-                                             :expected-hmac (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
-                                                              (compute-relay-auth-hmac secret-bytes "/artifact/v1/blob" (or body-bytes (byte-array 0))))
-                                             :got-hmac peer-auth-hdr
-                                             :pubkey (hdr "x-bitecho-pubkey")
-                                             :default-sender (:default-sender target-rt)
-                                             :sig-hex (hdr "x-bitecho-blob-sig")
-                                             :ts-str (hdr "x-bitecho-blob-ts")
-                                             :epoch-str (hdr "x-bitecho-blob-epoch")
-                                             :cid (:blob/cid blob)
-                                             :now-ms now-ms
-                                             :server-epoch (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
-                                                                       (:last-executed-finalized-epoch @sa))
-                                                                     (when-let [sa (:subnet-atom target-rt)] (:epoch @sa))
-                                                                     0))})
-                                  gate-res (server-shared/plan-artifact-blob-post-gates
-                                            {:method :POST :path clean-path :metering-mode (:metering-mode meter-policy)
-                                             :replicated? replicated? :defer-peer-pressure? defer-peer-pressure?
-                                             :pressure-fn (fn [peer-ok?]
-                                                            (core-infra/evaluate-artifact-http-pressure
-                                                             {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
-                                                              :method :POST :replicated? replicated? :peer-auth-verified? peer-ok?}))
-                                             :quota-res quota-res :auth-res auth-res})]
-                              (when-let [pd (:admitted-pressure-diag gate-res)]
-                                (when-let [da (:diagnostics-atom target-rt)]
-                                  (swap! da update (:reason pd) inc0)))
-                              (if-not (:ok? gate-res)
-                                (case (:kind gate-res)
-                                  (:enforcement :pressure) (send-http-artifact-gate-rejected! exchange target-rt (:kind gate-res) (:gate gate-res))
-                                  (do
-                                    (when (and (= :auth (:kind gate-res)) (:diagnostics-atom target-rt))
-                                      (swap! (:diagnostics-atom target-rt) update :http-blob-auth-failed inc0))
-                                    (send-http-json! exchange (:status gate-res) (:headers gate-res) (:body gate-res))))
-                                (let [_ (when (and (:legacy-wallclock? gate-res) (:diagnostics-atom target-rt))
-                                          (swap! (:diagnostics-atom target-rt) update :legacy-wallclock-blob-auth inc0))
-                                      sub-res (infra/submit-event! target-rt
-                                                                   {:type :put-blob :blob blob :sender (:sender gate-res) :now-ms now-ms})]
-                                  (if-not (:applied? sub-res)
-                                    (let [err-kw (or (:error sub-res) :put-blob-rejected)]
-                                      (when-let [da (:diagnostics-atom target-rt)]
-                                        (swap! da update :http-blob-rejected inc0))
-                                      (send-http-json! exchange (server-shared/classify-blob-put-error-status err-kw)
-                                                       {"ok" false "error" (name err-kw)}))
-                                    (send-http-json! exchange 200 {"ok" true "cid" (:blob/cid blob) "size_bytes" blob-len}))))))))))))))
+                  hdr (make-http-header-lookup req)]
+              (server-shared/execute-artifact-blob-post!
+               {:method :POST :clean-path clean-path :metering-mode (:metering-mode meter-policy)
+                :replicated? replicated? :peer-auth-hdr peer-auth-hdr :config config :now-ms now-ms
+                :check-pressure! (fn [peer-ok?]
+                                   (core-infra/evaluate-artifact-http-pressure
+                                    {:pressure-state (:pressure-state def-st) :backoff-ms (:backoff-ms def-st)
+                                     :method :POST :replicated? replicated? :peer-auth-verified? peer-ok?}))
+                :send-gate-rejected! #(send-http-artifact-gate-rejected! exchange target-rt %1 %2)
+                :read-body! (fn [max-b cb]
+                              (let [[bs exc?] (with-open [is (.getRequestBody exchange)] (read-body-bounded is max-b))]
+                                (cb bs exc?)))
+                :send-413! #(send-http-err! exchange 413 "payload-too-large" "max_chunk_bytes" %)
+                :header-fn hdr
+                :parse-json-fn #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))
+                :empty-bytes (byte-array 0)
+                :read-quota-res! #(infra/check-chunk-store-quota! target-rt config %)
+                :expected-hmac-fn (fn [body-bytes]
+                                    (let [secret-bytes (resolve-relay-shared-secret config)]
+                                      (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
+                                        (compute-relay-auth-hmac secret-bytes "/artifact/v1/blob" (or body-bytes (byte-array 0))))))
+                :default-sender (:default-sender target-rt)
+                :server-epoch (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
+                                          (:last-executed-finalized-epoch @sa))
+                                        (when-let [sa (:subnet-atom target-rt)] (:epoch @sa))
+                                        0))
+                :on-admitted-pressure-diag! #(when-let [da (:diagnostics-atom target-rt)] (swap! da update (:reason %) inc0))
+                :on-gate-fail-extra! (fn [gate-res]
+                                       (when (and (= :auth (:kind gate-res)) (:diagnostics-atom target-rt))
+                                         (swap! (:diagnostics-atom target-rt) update :http-blob-auth-failed inc0)))
+                :on-legacy-wallclock! (fn [_]
+                                        (when-let [da (:diagnostics-atom target-rt)]
+                                          (swap! da update :legacy-wallclock-blob-auth inc0)))
+                :send-json! #(send-http-json! exchange %1 %2 %3)
+                :send-err! #(send-http-json! exchange %1 {"ok" false "error" %2})
+                :persist-and-submit!
+                (fn [blob blob-len sender]
+                  (let [sub-res (infra/submit-event! target-rt {:type :put-blob :blob blob :sender sender :now-ms now-ms})]
+                    (if-not (:applied? sub-res)
+                      (let [err-kw (or (:error sub-res) :put-blob-rejected)]
+                        (when-let [da (:diagnostics-atom target-rt)] (swap! da update :http-blob-rejected inc0))
+                        (send-http-json! exchange (server-shared/classify-blob-put-error-status err-kw)
+                                         {"ok" false "error" (name err-kw)}))
+                      (send-http-json! exchange 200 {"ok" true "cid" (:blob/cid blob) "size_bytes" blob-len}))))})))
 
           (str/starts-with? clean-path "/artifact/v1/blob/")
           (if-not (or (= method :GET) (= method :HEAD))
@@ -1983,15 +1874,13 @@
             (let [qparams (parse-query-params (get-in req [:request/uri :query]))
                   req-path (or (get qparams "path") "")
                   req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
-                  inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                  ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)
-                  pr (server-shared/build-pointer-get-response
-                      {:ptr ptr :subnet (or req-subnet (:subnet-id inst)) :path req-path})]
-              (if (:body-json pr)
-                (send-http-json! exchange (:status pr) (:body-json pr))
-                (send-response exchange {:response/status (:status pr)
-                                         :response/headers (:headers pr)
-                                         :response/body (when-not (= method :HEAD) (:body-edn pr))})))
+                  inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))]
+              (server-shared/execute-artifact-pointer-get!
+               {:inst inst :req-subnet req-subnet :req-path req-path
+                :send-json! #(send-http-json! exchange %1 %2)
+                :send-edn! (fn [st hdrs body]
+                             (send-response exchange {:response/status st :response/headers hdrs
+                                                      :response/body (when-not (= method :HEAD) body)}))}))
 
             (not= method :POST)
             (send-http-405! exchange "GET, HEAD, POST")
@@ -2000,25 +1889,24 @@
             (with-jvm-bounded-body!
               exchange 65536 true
               (fn [body-bytes]
-                (let [ptr (server-shared/parse-artifact-pointer-payload
-                           {:body-bytes body-bytes
-                            :body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                        (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                            :parse-json-fn #(json/read-str %)})]
-                  (if-not ptr
-                    (send-http-err! exchange 400 "invalid-pointer")
-                    (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
-                              (hydrate-jvm-pointer-target! target-rt ptr now-ms false))
-                          sub-res (infra/submit-event! target-rt
+                (server-shared/execute-artifact-pointer-post!
+                 {:body-bytes body-bytes
+                  :body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
+                              (String. ^bytes body-bytes StandardCharsets/UTF_8))
+                  :parse-json-fn #(json/read-str %)
+                  :send-err! #(send-http-err! exchange %1 %2)
+                  :send-json! #(send-http-json! exchange %1 %2)
+                  :hydrate-and-submit!
+                  (fn [ptr finish!]
+                    (when (core-infra/pointer-requires-target-blob-hydration? ptr)
+                      (hydrate-jvm-pointer-target! target-rt ptr now-ms false))
+                    (let [sub-res (infra/submit-event! target-rt
                                                        {:type :publish-pointer :pointer ptr
                                                         :sender (or (:pointer/authority ptr) (:default-sender target-rt))
-                                                        :now-ms now-ms})
-                          after-diag (:diagnostics @(:shell-atom target-rt))
-                          resp (server-shared/build-pointer-publish-response
-                                {:ptr ptr :sub-res sub-res
-                                 :inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                                 :fallback-error (:last-error after-diag)})]
-                      (send-http-json! exchange (:status resp) (:body resp))))))))
+                                                        :now-ms now-ms})]
+                      (finish! sub-res
+                               (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                               (get-in @(:shell-atom target-rt) [:diagnostics :last-error]))))}))))
 
           (= clean-path "/artifact/v1/list")
           (if-not (or (= method :GET) (= method :HEAD))
@@ -2400,92 +2288,68 @@
         val-bootstrap (infra/resolve-validator-bootstrap (or (:validator-bootstrap config) (when subnet-runtime (:validator-bootstrap subnet-runtime))))
         bridge-conn-atom (server-shared/make-atom-cursor server-root-atom [:bridge-conn])
         on-bridge-msg (fn [payload]
-                        (try
-                          (when subnet-runtime
-                            (server-shared/ingest-artifact-envelope! #(infra/submit-event! subnet-runtime %) (:default-sender subnet-runtime) payload (System/currentTimeMillis)))
-                          (swap! relay-atom
-                                 (fn [st]
-                                   (let [res (relay/reduce-relay st {:type :relay-submit
-                                                                     :envelope payload
-                                                                     :from-validator? true
-                                                                     :now-ms (System/currentTimeMillis)})]
-                                     (when (:ok? res)
-                                       (let [recip (or (get-in res [:response "recipient"])
-                                                       (get-in res [:response "pubkey"]))
-                                             broadcast? (boolean (get-in res [:response "broadcast"]))]
-                                         (when (relay/should-replicate-to-peers? res {:replicated? false :from-validator? true})
-                                           (try
-                                             (let [payload-bytes (if (bytes? payload) payload (core-mesh/encode-agent-envelope-wire payload))
-                                                   wire-hex (basalt/bytes->hex payload-bytes)
-                                                   body-bytes (.getBytes (json/write-str {"envelope_hex" wire-hex}) "UTF-8")]
-                                               (replicate-relay-request! config "/relay/v1/send" body-bytes))
-                                             (catch Exception _ nil)))
-                                         (when (or recip broadcast?)
-                                           (let [to-wake (concat
-                                                          (when recip (get @relay-waiters-atom recip #{}))
-                                                          (get @relay-waiters-atom :broadcast #{}))]
-                                             (doseq [p to-wake]
-                                               (deliver p :notified))))))
-                                     (:state res))))
-                          (catch Exception _ nil)))
+                        (server-shared/handle-colocated-bridge-msg!
+                         {:payload payload
+                          :now-ms (System/currentTimeMillis)
+                          :on-ingest! (when subnet-runtime
+                                        #(server-shared/ingest-artifact-envelope!
+                                          (fn [ev] (infra/submit-event! subnet-runtime ev))
+                                          (:default-sender subnet-runtime) %1 %2))
+                          :reduce-relay! (fn [ev]
+                                           (let [r-box (volatile! nil)]
+                                             (swap! relay-atom #(let [r (relay/reduce-relay % ev)] (vreset! r-box r) (:state r)))
+                                             @r-box))
+                          :on-replicate-hex! #(replicate-relay-request!
+                                               config "/relay/v1/send"
+                                               (.getBytes (str "{\"envelope_hex\":\"" % "\"}") StandardCharsets/UTF_8))
+                          :on-wake-waiters! (fn [recip _]
+                                              (doseq [p (concat (when recip (get @relay-waiters-atom recip #{}))
+                                                                (get @relay-waiters-atom :broadcast #{}))]
+                                                (deliver p :notified)))}))
+        wrap-edge-wire! (fn [edge-id edge-pk edge-priv ev cur-ep]
+                          (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
+                                env2-opts (server-shared/build-server-env2-wrap-opts
+                                           {:rt config :live-state live-st :cfg config :identity edge-id
+                                            :peer-id (str (or val-bootstrap "node1")) :env2-metrics (:env2-metrics @relay-atom)
+                                            :epoch cur-ep :skip-wire-bytes? true})
+                                w-res (server-shared/wrap-server-agent-event-and-track ev edge-pk edge-priv nil env2-opts)]
+                            (when-let [me (:metric-event w-res)]
+                              (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
+                            (when-let [d (:diagnose w-res)]
+                              (infra/apply-shell-event! shell-atom d))
+                            (core-mesh/encode-agent-envelope-wire (:envelope w-res))))
         connect-bridge! (fn []
                           (when-let [colocated-val (:validator-node subnet-runtime)]
                             (when-let [acs (:agent-conns colocated-val)]
                               (let [bridge-key (keyword (str "colocated-bridge-" (or (:node-id subnet-runtime) "infra")))]
                                 (swap! acs assoc bridge-key
                                        (assoc (core-mesh/init-mesh-conn-state {:generation 1 :channel-id 0})
-                                              :phase :open
-                                              :ok? true
-                                              :on-message on-bridge-msg
-                                              :node nil)))))
+                                              :phase :open :ok? true :on-message on-bridge-msg :node nil)))))
                           (when (and (:peer-identity subnet-runtime) val-bootstrap)
                             (try
                               (when-let [old-c @bridge-conn-atom]
-                                (when-let [n (:node old-c)]
-                                  (try (api/close! n) (catch Exception _ nil))))
+                                (when-let [n (:node old-c)] (try (api/close! n) (catch Exception _ nil))))
                               (let [c (light-node/connect-validators!
-                                       (:peer-identity subnet-runtime)
-                                       val-bootstrap
-                                       {:timeout-ms 5000
-                                        :on-message on-bridge-msg})]
+                                       (:peer-identity subnet-runtime) val-bootstrap
+                                       {:timeout-ms 5000 :on-message on-bridge-msg})]
                                 (when (:ok? c)
                                   (reset! bridge-conn-atom c)
                                   (try
                                     (let [edge-id (:peer-identity subnet-runtime)
                                           edge-pk (or (:pubkey-hex edge-id) (:pubkey edge-id))
-                                          edge-priv (:privkey-bytes edge-id)
                                           cur-ep (long (or (infra/current-runtime-epoch subnet-runtime) 1))
-                                          live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
-                                          env2-opts (server-shared/build-server-env2-wrap-opts
-                                                     {:rt config
-                                                      :live-state live-st
-                                                      :cfg config
-                                                      :identity edge-id
-                                                      :peer-id (str (or val-bootstrap "node1"))
-                                                      :env2-metrics (:env2-metrics @relay-atom)
-                                                      :epoch cur-ep
-                                                      :skip-wire-bytes? true})
-                                          reg-res (server-shared/wrap-server-agent-event-and-track
-                                                   {:type :register-home-set
-                                                    :callee edge-pk
-                                                    :candidates [{:node-id "node1" :price 100}]
-                                                    :price 100
-                                                    :price-max 100
-                                                    :epoch cur-ep}
-                                                   edge-pk edge-priv nil env2-opts)]
-                                      (when-let [me (:metric-event reg-res)]
-                                        (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
-                                      (when-let [d (:diagnose reg-res)]
-                                        (infra/apply-shell-event! shell-atom d))
-                                      (let [reg-env (:envelope reg-res)]
-                                        (light-node/send-all-envelopes! (:send-fn c) [(core-mesh/encode-agent-envelope-wire reg-env)])))
+                                          wire (wrap-edge-wire! edge-id edge-pk (:privkey-bytes edge-id)
+                                                                {:type :register-home-set :callee edge-pk
+                                                                 :candidates [{:node-id "node1" :price 100}]
+                                                                 :price 100 :price-max 100 :epoch cur-ep}
+                                                                cur-ep)]
+                                      (light-node/send-all-envelopes! (:send-fn c) [wire]))
                                     (catch Exception _ nil))
                                   c))
                               (catch Exception _ nil))))
         default-forwarder (when (and (nil? (:on-relay-forward config))
                                      (or (:validator-node subnet-runtime)
-                                         (and (:peer-identity subnet-runtime)
-                                              val-bootstrap)))
+                                         (and (:peer-identity subnet-runtime) val-bootstrap)))
                             (fn [eff]
                               (.submit vthread-executor
                                        ^Runnable
@@ -2500,72 +2364,21 @@
                                                  edge-priv (:privkey-bytes edge-id)
                                                  {:keys [gossip-msg sub-id]} (server-shared/project-relay-forward-envelope env)
                                                  _ (when-let [colocated-val (:validator-node subnet-runtime)]
-                                                     (cond
-                                                       gossip-msg
-                                                       (let [sender-pk (or edge-pk
-                                                                           (when (map? env) (or (:from env) (:agent-pubkey env)))
-                                                                           (get-in colocated-val [:identity :pubkey-hex]))
-                                                             gossip-ev {:type :receive-gossip
-                                                                        :subnet-id sub-id
-                                                                        :message gossip-msg
-                                                                        :sender sender-pk
-                                                                        :rng (java.util.Random.)}]
-                                                         (when-let [net-in (get-in colocated-val [:shell-node :network-in])]
-                                                           (async/put! net-in gossip-ev))
-                                                         (when-let [acs (:agent-conns colocated-val)]
-                                                           (mesh/forward-gossip-to-agents!
-                                                            acs
-                                                            (if (and (map? env) (= 2 (:v env)))
-                                                              (core-mesh/encode-agent-envelope-wire env)
-                                                              (fressian/encode-wire {:type :receive-gossip
-                                                                                     :subnet-id sub-id
-                                                                                     :message gossip-msg}))
-                                                            nil)))
-
-                                                       ;; BIP-026 S1.1 (B8) + Wave 30A: Forward valid v1/v2 wrap-agent-event receipts into consensus!
-                                                       (server-shared/agent-envelope-candidate? env)
-                                                       (let [env2-opts (server-shared/build-agent-unwrap-opts config)
-                                                             u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
-                                                             m-res (when-let [me (:metric-event u-res)]
-                                                                     (record-http-env2-metric! relay-atom me nil))
-                                                             _ (doseq [d (keep identity [(:downgrade-diag m-res) (:diagnose u-res)])]
-                                                                 (infra/apply-shell-event! shell-atom d))
-                                                             unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))
-                                                             inner-ev (when-not (:downgrade-rejected? m-res)
-                                                                        (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env)))
-                                                             sender-pk (when (map? inner-ev)
-                                                                         (or (:sender inner-ev)
-                                                                             (:agent-pubkey env)
-                                                                             edge-pk
-                                                                             (get-in colocated-val [:identity :pubkey-hex])))]
-                                                         (when (map? inner-ev)
-                                                           (when-let [net-in (get-in colocated-val [:shell-node :network-in])]
-                                                             (async/put! net-in (assoc inner-ev :sender sender-pk)))))
-
-                                                       :else
-                                                       (inc-relay-diag! relay-atom :relay-forward-unrecognized-envelope)))
+                                                     (server-shared/forward-colocated-validator-envelope!
+                                                      {:env env :config config :default-sender edge-pk
+                                                       :fallback-pk (get-in colocated-val [:identity :pubkey-hex])
+                                                       :rng-fn #(java.util.Random.)
+                                                       :dispatch-ev! #(when-let [net-in (get-in colocated-val [:shell-node :network-in])]
+                                                                        (async/put! net-in %))
+                                                       :forward-gossip! (when-let [acs (:agent-conns colocated-val)]
+                                                                          #(mesh/forward-gossip-to-agents! acs % nil))
+                                                       :record-env2-metric! #(record-http-env2-metric! relay-atom % nil)
+                                                       :on-diag! #(infra/apply-shell-event! shell-atom %)
+                                                       :on-unrecognized! #(inc-relay-diag! relay-atom :relay-forward-unrecognized-envelope)}))
                                                  payload-to-send (if (and edge-pk edge-priv gossip-msg)
-                                                                   (let [live-st (when-let [sa (get-in subnet-runtime [:validator-node :state-atom])] @sa)
-                                                                         env2-opts (server-shared/build-server-env2-wrap-opts
-                                                                                    {:rt config
-                                                                                     :live-state live-st
-                                                                                     :cfg config
-                                                                                     :identity edge-id
-                                                                                     :peer-id (str (or val-bootstrap "node1"))
-                                                                                     :env2-metrics (:env2-metrics @relay-atom)
-                                                                                     :epoch (long (or (infra/current-runtime-epoch subnet-runtime) 1))
-                                                                                     :skip-wire-bytes? true})
-                                                                         rewrap-res (server-shared/wrap-server-agent-event-and-track
-                                                                                     {:type :receive-gossip
-                                                                                      :subnet-id sub-id
-                                                                                      :message gossip-msg}
-                                                                                     edge-pk edge-priv nil env2-opts)]
-                                                                     (when-let [me (:metric-event rewrap-res)]
-                                                                       (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
-                                                                     (when-let [d (:diagnose rewrap-res)]
-                                                                       (infra/apply-shell-event! shell-atom d))
-                                                                     (let [rewrapped (:envelope rewrap-res)]
-                                                                       (core-mesh/encode-agent-envelope-wire rewrapped)))
+                                                                   (wrap-edge-wire! edge-id edge-pk edge-priv
+                                                                                    {:type :receive-gossip :subnet-id sub-id :message gossip-msg}
+                                                                                    (long (or (infra/current-runtime-epoch subnet-runtime) 1)))
                                                                    (:wire-bytes eff))
                                                  active-conn (when (and (:peer-identity subnet-runtime) val-bootstrap)
                                                                (or (when-let [c @bridge-conn-atom]

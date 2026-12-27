@@ -6,9 +6,12 @@
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.state.root :as state-root]
             [datachannel.api :as api]))
 
 (defn apply-mesh-conn-event!
@@ -413,3 +416,176 @@
       (when on-init-error!
         (on-init-error! :peer-init-failed pid e))
       nil)))
+
+(defn make-shared-agent-connection-handler
+  "Cross-platform incoming agent DataChannel connection handler unifying JVM `shell/mesh.clj`
+   and Node.js `full_node_main.cljs` with single-authority lifecycle transitions and zero extra atoms."
+  [{:keys [agent-conns peer-ice-pwds max-agent-conns max-pwds
+           prepare-agent-node! admit-connect! on-cap-exceeded! safe-close-dc!
+           alloc-anon-key! on-anon-source-hash! apply-event! rebind-sender!
+           replay-gossip! admit-frame! unwrap-event! on-invalid-frame!
+           on-ice-evict-diag! support-rpc-req? on-ephemeral-anon! on-auth-rebound!
+           on-ignored-stale-rpc! handle-rpc-req! handle-chunk-req! handle-query-chain-state!
+           subnet-policies-fn on-gossip-rejected! on-gossip-admitted! on-other-event!
+           channel-id-fn on-close-extra! now-ms-fn]}]
+  (let [cap (long (or max-agent-conns state-root/default-max-agent-conns))
+        now! (or now-ms-fn (fn [] #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))]
+    (fn [agent-node]
+      (when prepare-agent-node! (prepare-agent-node! agent-node))
+      (let [remote-ip (defense/extract-transport-ip
+                       (or (when-let [ra (:remote-addr agent-node)]
+                             (if (derefable-ref? ra) @ra ra))
+                           (:routing-key agent-node)))
+            active-cnt (if agent-conns (core-mesh/live-agent-conns-count @agent-conns) 0)
+            adm (if admit-connect!
+                  (admit-connect! agent-node remote-ip active-cnt (now!))
+                  {:admitted? true})]
+        (cond
+          (not (:admitted? adm))
+          (safe-close-dc! agent-node)
+
+          (>= active-cnt cap)
+          (do
+            (when on-cap-exceeded! (on-cap-exceeded! active-cnt cap))
+            (safe-close-dc! agent-node))
+
+          :else
+          (let [init-key (alloc-anon-key! agent-node)
+                init-gen (server-shared/next-agent-conn-generation (when agent-conns @agent-conns))
+                find-entry (fn []
+                             (when agent-conns
+                               (some (fn [[k v]]
+                                       (when (and (map? v) (= (:node v) agent-node))
+                                         [k v]))
+                                     @agent-conns)))
+                fallback-cell (when-not agent-conns
+                                (server-shared/make-io-cell
+                                 {:conn-key init-key :node-gen init-gen :first-frame-seen? false}))
+                read-key (fn []
+                           (if agent-conns
+                             (or (first (find-entry)) init-key)
+                             (:conn-key @fallback-cell)))
+                read-gen (fn []
+                           (if agent-conns
+                             (long (or (:generation (second (find-entry))) init-gen))
+                             (:node-gen @fallback-cell)))
+                conn-key #?(:clj (reify clojure.lang.IDeref (deref [_] (read-key)))
+                            :cljs (reify IDeref (-deref [_] (read-key))))
+                node-gen #?(:clj (reify clojure.lang.IDeref (deref [_] (read-gen)))
+                            :cljs (reify IDeref (-deref [_] (read-gen))))]
+            (when (and on-anon-source-hash! (:source-hash adm))
+              (on-anon-source-hash! init-key (:source-hash adm)))
+            (try (api/set-max-message-size! agent-node) (catch #?(:clj Exception :cljs :default) _ nil))
+            (when agent-conns
+              (apply-event! agent-conns init-key
+                            {:type :accept-started :generation init-gen :node agent-node :channel-id 0}))
+            (api/set-callbacks!
+             agent-node
+             (assoc (server-shared/make-agent-open-callbacks
+                     {:agent-conns agent-conns
+                      :conn-key-fn read-key
+                      :node-gen-fn read-gen
+                      :agent-node agent-node
+                      :apply-event! apply-event!
+                      :replay-gossip! replay-gossip!})
+                    :on-message
+                    (fn [evt]
+                      (let [cid (server-shared/extract-dc-channel-id evt)
+                            entry (find-entry)
+                            cur-key (if agent-conns (or (first entry) init-key) (:conn-key @fallback-cell))
+                            active? (or (nil? agent-conns) (some? entry))]
+                        (if-not active?
+                          (when (and agent-conns (contains? @agent-conns cur-key))
+                            (apply-event! agent-conns cur-key
+                                          {:type :on-message :generation (read-gen) :node agent-node :channel-id cid}))
+                          (let [payload (:payload evt)
+                                auth? (not (core-mesh/anon-conn-key? cur-key))
+                                seen? (if agent-conns
+                                        (boolean (:first-frame-seen? (second entry)))
+                                        (boolean (:first-frame-seen? @fallback-cell)))
+                                first-unauth? (and (not auth?) (not seen?))
+                                _ (when-not seen?
+                                    (if agent-conns
+                                      (swap! agent-conns update cur-key
+                                             #(if (and (map? %) (= (:node %) agent-node))
+                                                (assoc % :first-frame-seen? true)
+                                                %))
+                                      (swap! fallback-cell assoc :first-frame-seen? true)))
+                                frame-ok? (if admit-frame!
+                                            (admit-frame! agent-node remote-ip payload auth? first-unauth?)
+                                            true)]
+                            (when frame-ok?
+                              (let [unwrapped (unwrap-event! payload)]
+                                (if-not unwrapped
+                                  (do
+                                    (when on-invalid-frame! (on-invalid-frame! agent-node remote-ip auth?))
+                                    (when agent-conns
+                                      (apply-event! agent-conns @conn-key
+                                                    {:type :invalid-frame :generation @node-gen :node agent-node :error "invalid-agent-envelope"})))
+                                  (do
+                                    (server-shared/apply-register-home-set-ice!
+                                     agent-node unwrapped peer-ice-pwds
+                                     {:max-pwds (or max-pwds 512)
+                                      :set-remote-ice! api/set-remote-ice-credentials!
+                                      :on-evict-diag! on-ice-evict-diag!})
+                                    (let [sender (:sender unwrapped)
+                                          evt-type (:type unwrapped)
+                                          query-only? (= evt-type :query-chain-state)
+                                          chunk-req? (= evt-type :artifact-blob-chunk-req)
+                                          rpc-req? (and support-rpc-req? (= evt-type :rpc-req))
+                                          ephemeral-rpc? (or query-only? chunk-req? rpc-req?)]
+                                      (when (and on-ephemeral-anon! ephemeral-rpc? (or sender query-only?) (core-mesh/anon-conn-key? @conn-key))
+                                        (on-ephemeral-anon! @conn-key))
+                                      (when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))
+                                        (let [old-key @conn-key]
+                                          (if agent-conns
+                                            (let [rebound (rebind-sender! agent-conns old-key sender cid (now!))]
+                                              (when (= agent-node (:node rebound))
+                                                (when on-auth-rebound! (on-auth-rebound! old-key))
+                                                (when replay-gossip! (replay-gossip! sender))))
+                                            (do
+                                              (when on-auth-rebound! (on-auth-rebound! old-key))
+                                              (swap! fallback-cell assoc :conn-key sender)))))
+                                      (let [updated (when (and agent-conns
+                                                               (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
+                                                      (apply-event! agent-conns @conn-key
+                                                                    {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
+                                            live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))]
+                                        (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
+                                          (when on-ignored-stale-rpc! (on-ignored-stale-rpc! @conn-key evt-type @node-gen))
+                                          (cond
+                                            rpc-req?
+                                            (handle-rpc-req! agent-node unwrapped sender cid conn-key node-gen)
+
+                                            chunk-req?
+                                            (handle-chunk-req! agent-node unwrapped cid conn-key node-gen)
+
+                                            query-only?
+                                            (handle-query-chain-state! agent-node unwrapped cid conn-key node-gen)
+
+                                            :else
+                                            (let [conf-ok? (if (= evt-type :receive-gossip)
+                                                             (let [cr (relay/check-gossip-wire-confidentiality
+                                                                       (when subnet-policies-fn (subnet-policies-fn))
+                                                                       payload)]
+                                                               (when (and (not (:ok? cr)) on-gossip-rejected!)
+                                                                 (on-gossip-rejected! cr))
+                                                               (boolean (:ok? cr)))
+                                                             true)]
+                                              (when conf-ok?
+                                                (on-gossip-admitted! unwrapped payload))
+                                              (when (not= evt-type :receive-gossip)
+                                                (if on-other-event!
+                                                  (on-other-event! unwrapped payload)
+                                                  (server-shared/forward-agent-dm-and-bridges!
+                                                   agent-conns (:recipient unwrapped) payload
+                                                   {:send-node! api/send!
+                                                    :apply-event! apply-event!
+                                                    :channel-id-fn channel-id-fn}))))))))))))))))
+                    :on-close (fn [_]
+                                (let [ck @conn-key
+                                      ng @node-gen]
+                                  (when on-close-extra! (on-close-extra! ck))
+                                  (when (and agent-conns (contains? @agent-conns ck))
+                                    (apply-event! agent-conns ck
+                                                  {:type :on-close :generation ng :node agent-node}))))))))))))

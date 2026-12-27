@@ -19,7 +19,7 @@
        (let [src (slurp "src/bitecho/node_main.cljs")]
          (is (re-find #"\(start-light-node-auto-updater!\s+\(assoc\s+opts\s+:state-atom\s+state-atom\)" src)
              "start-light-node-auto-updater! caller must pass (assoc opts :state-atom state-atom) so canary.edn :domains :envelope-v2 reaches state-atom")
-         (is (re-find #"\(ln-shared/apply-config-pointer-env2-override!\s+\(:state-atom\s+opts\)\s+ptr\)" src)
+         (is (re-find #"\(ln-shared/apply-config-pointer-env2-override!\s+\(:state-atom\s+opts\)\s+(?:ptr|pointer)\)" src)
              "start-light-node-auto-updater! must invoke ln-shared/apply-config-pointer-env2-override! with (:state-atom opts)")))))
 
 (deftest wave33-p2-idempotent-same-seq-vs-equivocation-and-regression-test
@@ -67,30 +67,30 @@
           res (tc/quick-check
                80
                (prop/for-all [ptrs (gen/vector gen-ptr 1 35)]
-                 (let [model (reduce
-                              (fn [{:keys [max-seq ov stale]} ptr]
-                                (let [s (:seq ptr)
-                                      raw-ov (get-in ptr [:domains :envelope-v2])
-                                      norm-ov (when (and (map? raw-ov) (seq raw-ov)) raw-ov)
-                                      idem? (and (number? max-seq)
-                                                 (number? s)
-                                                 (= (long s) (long max-seq))
-                                                 (= norm-ov ov))
-                                      stale? (and (number? max-seq)
-                                                  (not idem?)
-                                                  (or (not (number? s))
-                                                      (<= (long s) (long max-seq))))]
-                                  (cond
-                                    idem? {:max-seq max-seq :ov ov :stale stale}
-                                    stale? {:max-seq max-seq :ov ov :stale (inc stale)}
-                                    :else {:max-seq (if (number? s) (long s) max-seq)
-                                           :ov norm-ov
-                                           :stale stale})))
-                              {:max-seq nil :ov nil :stale 0}
-                              ptrs)
-                       final-st (reduce ln-shared/apply-config-pointer-env2-override {} ptrs)]
-                   (and (= (:max-seq model) (:config-pointer-env2-seq final-st))
-                        (= (:ov model) (:config-pointer-env2-override final-st))
-                        (= (:stale model)
-                           (long (or (get-in final-st [:diagnostics :config-pointer-env2-stale-seq]) 0)))))))]
+                             (let [model (reduce
+                                          (fn [{:keys [max-seq ov stale]} ptr]
+                                            (let [s (:seq ptr)
+                                                  raw-ov (get-in ptr [:domains :envelope-v2])
+                                                  norm-ov (when (and (map? raw-ov) (seq raw-ov)) raw-ov)
+                                                  idem? (and (number? max-seq)
+                                                             (number? s)
+                                                             (= (long s) (long max-seq))
+                                                             (= norm-ov ov))
+                                                  stale? (and (number? max-seq)
+                                                              (not idem?)
+                                                              (or (not (number? s))
+                                                                  (<= (long s) (long max-seq))))]
+                                              (cond
+                                                idem? {:max-seq max-seq :ov ov :stale stale}
+                                                stale? {:max-seq max-seq :ov ov :stale (inc stale)}
+                                                :else {:max-seq (if (number? s) (long s) max-seq)
+                                                       :ov norm-ov
+                                                       :stale stale})))
+                                          {:max-seq nil :ov nil :stale 0}
+                                          ptrs)
+                                   final-st (reduce ln-shared/apply-config-pointer-env2-override {} ptrs)]
+                               (and (= (:max-seq model) (:config-pointer-env2-seq final-st))
+                                    (= (:ov model) (:config-pointer-env2-override final-st))
+                                    (= (:stale model)
+                                       (long (or (get-in final-st [:diagnostics :config-pointer-env2-stale-seq]) 0)))))))]
       (is (:pass? res) (pr-str res)))))

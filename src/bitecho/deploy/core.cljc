@@ -4088,6 +4088,25 @@
     (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
     (some? persisted-policy) (assoc :persisted-policy persisted-policy)))
 
+(defn build-updater-init-config-from-opts
+  "Extracts updater config keys directly from a node config/CLI `opts` map merged with `overrides`."
+  [opts overrides]
+  (build-updater-init-config
+   (merge
+    {:pointer-url (:auto-update-pointer opts)
+     :force-http? (:auto-update-force-http? opts)
+     :pinned-version (:pin-version opts)
+     :poll-interval-ms (:auto-update-interval-ms opts)
+     :crl-url (:deploy-crl-url opts)}
+    (into {}
+          (remove (comp nil? val))
+          (select-keys opts [:last-applied-seq :require-pqc-identity? :enforce-deploy-quorum?
+                             :deploy-channel :deploy-grace-until-epoch :max-config-seq-floor-jump
+                             :revoked-deploy-authorities :min-config-seq-floor :relay-origins
+                             :force-http? :pinned-version :poll-interval-ms :crl-url :pointer-url
+                             :prefer-manifest-first? :proxy-url]))
+    overrides)))
+
 (defn classify-updater-pointer-response
   "Pure classifier for `:fetch-pointer` HTTP responses shared across Node light/full and JVM shells."
   [{:keys [res pointer-url trusted-deploy-authorities mesh-connected? epoch generation]}]

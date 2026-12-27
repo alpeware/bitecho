@@ -1563,51 +1563,13 @@
 ;; Mounted Kernel Adapter (`[:durable :hub/economy]`)
 ;; =============================================================================
 
-(defn- diag-delta-effects
-  "Diffs numeric `:diagnostics` counters between `prev-slice` and `next-slice` into
-   canonical `:fx/diagnose` effects, subtracting frequencies already emitted in `lifted-fx`
-   so failures never double-count (`BIP-059-S6-1 r2` M1 template)."
-  [prev-slice next-slice lifted-fx]
-  (let [prev-d (or (:diagnostics prev-slice) {})
-        next-d (or (:diagnostics next-slice) {})
-        lifted-counts (frequencies (keep (fn [e] (when (= :fx/diagnose (:fx/type e)) (:code e))) lifted-fx))]
-    (reduce-kv
-     (fn [acc k v]
-       (if (number? v)
-         (let [delta (- (long v) (long (or (get prev-d k) 0)))
-               already (long (get lifted-counts k 0))
-               extra (- delta already)]
-           (if (pos? extra)
-             (into acc (repeat extra {:fx/type :fx/diagnose :code k :source :hub/economy}))
-             acc))
-         acc))
-     []
-     next-d)))
-
 (defn- lift-hub-result
   ([prev-slice res]
    (lift-hub-result prev-slice res nil))
   ([prev-slice res privkey-bytes]
    (let [next-slice (or (:state res) prev-slice)
-         safe-res (if (map? res)
-                    (-> res
-                        (dissoc :privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-                                :mldsa65-privkey-bytes :mldsa65_privkey_bytes
-                                "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-                                :private-key :private_key "private-key" "private_key"
-                                :privkey "privkey" :ephemeral-priv :ephemeral_priv
-                                "ephemeral-priv" "ephemeral_priv")
-                        (cond-> (contains? res :response)
-                          (update :response #(common/strip-secret-keys % privkey-bytes)))
-                        (cond-> (contains? res :effects)
-                          (update :effects #(common/strip-secret-keys % privkey-bytes)))
-                        (cond-> (contains? res :net-envelopes)
-                          (update :net-envelopes #(common/strip-secret-keys % privkey-bytes)))
-                        (cond-> (contains? res :stdout-events)
-                          (update :stdout-events #(common/strip-secret-keys % privkey-bytes))))
-                    res)
-         [_ lifted-fx] (fx/lift-light-result safe-res)
-         extra-diag (diag-delta-effects prev-slice next-slice lifted-fx)]
+         [_ lifted-fx] (fx/lift-light-result (common/sanitize-hub-result res privkey-bytes))
+         extra-diag (common/diag-delta-effects prev-slice next-slice lifted-fx {:source :hub/economy})]
      [next-slice (mapv #(common/strip-secret-keys % privkey-bytes) (into (vec lifted-fx) extra-diag))])))
 
 (defn- dispatch-economy-hub

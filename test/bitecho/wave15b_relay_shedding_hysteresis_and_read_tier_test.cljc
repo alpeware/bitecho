@@ -238,9 +238,12 @@
              "GET /artifact/v1/blob/* must pass :public-read-tier? only after read-acl + enf-gate")))
 
      (testing "shell/http.clj enforces JVM parity for fail-closed :peer-auth-verified? and :public-read-tier? under :shedding"
-       (let [http-src (slurp "src/bitecho/shell/http.clj")]
-         (is (str/includes? http-src "defer-peer-pressure?")
-             "http.clj must defer peer pressure check until HMAC is verified")
+       (let [http-src (slurp "src/bitecho/shell/http.clj")
+             shared-src (slurp "src/bitecho/shell/server_shared.cljc")]
+         (is (or (str/includes? http-src "defer-peer-pressure?")
+                 (and (str/includes? http-src "server-shared/execute-artifact-blob-post!")
+                      (str/includes? shared-src "defer-peer-pressure?")))
+             "http.clj (or shared execute-artifact-blob-post!) must defer peer pressure check until HMAC is verified")
          (is (re-find #":peer-auth-verified\?\s+peer-(?:auth-)?ok\?" http-src)
              "http.clj must pass verified :peer-auth-verified? to evaluate-artifact-http-pressure")
          (is (str/includes? http-src ":public-read-tier? public-read-tier?")

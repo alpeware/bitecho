@@ -3,6 +3,7 @@
    Maintains deterministic ICE credentials, DTLS certificates for WebRTC DataChannel,
    and Ed25519 node signing keypairs."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.observability.telemetry-archive :as tarchive]
@@ -29,9 +30,6 @@
 (def ^:private mime-encoder
   (Base64/getMimeEncoder 64 (.getBytes "\n" StandardCharsets/US_ASCII)))
 
-(def ^:private fingerprint-pattern
-  #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")
-
 (defn- sha256-hex
   "Returns the lowercase hex-encoded SHA-256 digest of input byte array."
   [^bytes bs]
@@ -39,33 +37,13 @@
         digest (.digest md bs)]
     (apply str (map #(format "%02x" (bit-and % 0xFF)) digest))))
 
-(defn normalize-fingerprint
-  "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs.
-   Strips optional case-insensitive 'SHA-256:' prefix and surrounding whitespace.
-   Throws ex-info if input is nil, blank, or does not match the 32-byte hex pattern."
-  [fp]
-  (when (or (nil? fp) (str/blank? (str fp)))
-    (throw (ex-info "Invalid fingerprint: cannot be nil or blank" {:fingerprint fp})))
-  (let [trimmed (str/trim (str fp))
-        stripped (if (str/starts-with? (str/lower-case trimmed) "sha-256:")
-                   (str/trim (subs trimmed 8))
-                   trimmed)
-        upper (str/upper-case stripped)]
-    (if (re-matches fingerprint-pattern upper)
-      upper
-      (throw (ex-info "Invalid fingerprint format" {:fingerprint fp :normalized upper})))))
+(def normalize-fingerprint
+  "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
+  core-mesh/normalize-fingerprint)
 
-(defn verify-peer-fingerprint?
-  "Verifies actual DTLS peer fingerprint against expected fingerprint.
-   Strictly fail-closed: returns false if either is nil, blank, or invalid."
-  [expected actual]
-  (if (or (nil? expected) (nil? actual)
-          (str/blank? (str expected)) (str/blank? (str actual)))
-    false
-    (try
-      (= (normalize-fingerprint expected) (normalize-fingerprint actual))
-      (catch Exception _
-        false))))
+(def verify-peer-fingerprint?
+  "Verifies actual DTLS peer fingerprint against expected fingerprint."
+  core-mesh/verify-peer-fingerprint?)
 
 (defn generate-random-ice-creds
   "Generates cryptographically random ICE credentials via SecureRandom.

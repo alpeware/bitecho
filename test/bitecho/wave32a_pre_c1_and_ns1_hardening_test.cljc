@@ -39,10 +39,16 @@
 #?(:clj
    (deftest wave32a-full-node-ephemeral-query-clears-anon-hash-without-sender
      (testing "full_node_main.cljs clears :anon-source-hashes for unsigned :query-chain-state without granting DTLS auth credit"
-       (let [txt (slurp (io/file "src/bitecho/full_node_main.cljs"))]
-         (is (re-find #"\(when\s+\(and\s+ephemeral-rpc\?\s+\(or\s+sender\s+query-only\?\)\s+\(core-mesh/anon-conn-key\?\s+@conn-key\)\)" txt)
-             "full_node_main.cljs must clear :anon-source-hashes for ephemeral-rpc? when (or sender query-only?) so pre-unlock browser :query-chain-state never triggers false dtls-unauth-idle-reap-strike bans")
-         (is (re-find #"\(when\s+\(and\s+sender\s+\(not\s+ephemeral-rpc\?\)\s+\(core-mesh/anon-conn-key\?\s+@conn-key\)" txt)
+       (let [txt (slurp (io/file "src/bitecho/full_node_main.cljs"))
+             mesh-sh (slurp (io/file "src/bitecho/shell/mesh_shared.cljc"))]
+         (is (or (re-find #"\(when\s+\(and\s+ephemeral-rpc\?\s+\(or\s+sender\s+query-only\?\)\s+\(core-mesh/anon-conn-key\?\s+@conn-key\)\)" txt)
+                 (and (str/includes? txt "mesh-shared/make-shared-agent-connection-handler")
+                      (str/includes? txt ":on-ephemeral-anon!")
+                      (re-find #"\(when\s+\(and\s+on-ephemeral-anon!\s+ephemeral-rpc\?\s+\(or\s+sender\s+query-only\?\)\s+\(core-mesh/anon-conn-key\?\s+@conn-key\)\)" mesh-sh)))
+             "full_node_main.cljs (via mesh_shared/make-shared-agent-connection-handler) must clear :anon-source-hashes for ephemeral-rpc? when (or sender query-only?) so pre-unlock browser :query-chain-state never triggers false dtls-unauth-idle-reap-strike bans")
+         (is (or (re-find #"\(when\s+\(and\s+sender\s+\(not\s+ephemeral-rpc\?\)\s+\(core-mesh/anon-conn-key\?\s+@conn-key\)" txt)
+                 (and (str/includes? txt "mesh-shared/make-shared-agent-connection-handler")
+                      (re-find #"\(when\s+\(and\s+sender\s+\(not\s+ephemeral-rpc\?\)\s+\(core-mesh/anon-conn-key\?\s+@conn-key\)" mesh-sh)))
              "Ephemeral queries must still never earn shared-NAT DTLS auth credit or promote :anon conn-key")))))
 
 ;; =============================================================================

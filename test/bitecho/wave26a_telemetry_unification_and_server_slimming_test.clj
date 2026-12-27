@@ -276,7 +276,9 @@
       (is (str/includes? fnm-src "server-shared/build-node-telemetry-runtime-summary"))
       (is (str/includes? fnm-src "server-shared/build-artifact-list-payload"))
       (is (str/includes? http-src "server-shared/build-artifact-list-payload"))
-      (is (str/includes? http-src "server-shared/build-pointer-publish-response")))
+      (is (or (str/includes? http-src "server-shared/build-pointer-publish-response")
+              (and (str/includes? http-src "server-shared/execute-artifact-pointer-post!")
+                   (str/includes? shared-src "build-pointer-publish-response")))))
     (testing "0/0/0 duplicate defns across all 3 server shell pairs held"
       (is (empty? (set/intersection fnm-defns (extract-defn-names http-src))))
       (is (empty? (set/intersection fnm-defns (extract-defn-names infra-src))))

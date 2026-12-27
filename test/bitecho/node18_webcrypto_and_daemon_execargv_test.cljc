@@ -74,13 +74,16 @@
              "crypto.cljc must fall back to Node node:crypto.webcrypto.subtle")))
      (testing "node_main.cljs and full_node_main.cljs forward process.execArgv and ensure globalThis.crypto polyfill"
        (let [nm-src (slurp "src/bitecho/node_main.cljs")
-             fnm-src (slurp "src/bitecho/full_node_main.cljs")]
+             fnm-src (slurp "src/bitecho/full_node_main.cljs")
+             node-shell-src (slurp "src/bitecho/shell/node.cljs")]
          (is (str/includes? nm-src "light-rt/build-node-spawn-args")
              "node_main.cljs must build daemon/health-check spawn args via light-rt/build-node-spawn-args")
          (is (str/includes? nm-src "(.-execArgv js/process)")
              "node_main.cljs must forward process.execArgv in --daemon and auto-update spawns")
-         (is (str/includes? fnm-src "(.-execArgv js/process)")
-             "full_node_main.cljs must forward process.execArgv in auto-update health-check spawn")
+         (is (or (str/includes? fnm-src "(.-execArgv js/process)")
+                 (and (str/includes? fnm-src "node-shell/execute-node-update-swap!")
+                      (str/includes? node-shell-src "(.-execArgv js/process)")))
+             "full_node_main.cljs (via node-shell/execute-node-update-swap!) must forward process.execArgv in auto-update health-check spawn")
          (is (str/includes? nm-src "ensure-node-webcrypto-global!")
              "node_main.cljs must ensure Node 18 globalThis.crypto polyfill at startup")
          (is (str/includes? fnm-src "ensure-node-webcrypto-global!")

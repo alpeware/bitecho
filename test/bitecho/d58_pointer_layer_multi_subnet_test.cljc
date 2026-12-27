@@ -137,11 +137,16 @@
      (testing "All mechanism drivers and call sites are wired in full_node_main.cljs, shell/http.clj, node_main.cljs, and shell/light_node.clj"
        (let [fn-src (slurp (io/file "src/bitecho/full_node_main.cljs"))
              http-src (slurp (io/file "src/bitecho/shell/http.clj"))
+             shared-src (slurp (io/file "src/bitecho/shell/server_shared.cljc"))
              nm-src (slurp (io/file "src/bitecho/node_main.cljs"))
              ln-src (slurp (io/file "src/bitecho/shell/light_node.clj"))]
-         (is (str/includes? fn-src "core-infra/lookup-hosted-pointer")
+         (is (or (str/includes? fn-src "core-infra/lookup-hosted-pointer")
+                 (and (str/includes? fn-src "server-shared/execute-artifact-pointer-get!")
+                      (str/includes? shared-src "core-infra/lookup-hosted-pointer")))
              "full_node_main.cljs must serve GET /artifact/v1/pointer via lookup-hosted-pointer")
-         (is (str/includes? http-src "core-infra/lookup-hosted-pointer")
+         (is (or (str/includes? http-src "core-infra/lookup-hosted-pointer")
+                 (and (str/includes? http-src "server-shared/execute-artifact-pointer-get!")
+                      (str/includes? shared-src "core-infra/lookup-hosted-pointer")))
              "shell/http.clj must serve GET /artifact/v1/pointer via lookup-hosted-pointer")
          (is (str/includes? nm-src "core-infra/verify-fetched-artifact-pointer")
              "node_main.cljs must verify fetched pointers fail-closed on artifact-get read-through")

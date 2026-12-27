@@ -304,7 +304,14 @@
       (is (<= (count (re-seq #"\(atom\s" infra-src)) 3)
           "shell/infra.clj atom count must stay <= 3"))
     (testing "full_node_main.cljs wires shedding snapshot backoff and exposes /statusz diagnostics"
-      (is (str/includes? fn-src "obs/decide-validator-snapshot-persistence"))
-      (is (str/includes? fn-src "obs/decide-pointer-snapshot-backoff"))
-      (is (str/includes? fn-src ":snapshot_encode_backoff_shedding"))
-      (is (str/includes? fn-src ":pointer_snapshot_backoff_shedding")))))
+      (let [shared-src (slurp "src/bitecho/shell/server_shared.cljc")]
+        (is (str/includes? fn-src "obs/decide-validator-snapshot-persistence"))
+        (is (str/includes? fn-src "obs/decide-pointer-snapshot-backoff"))
+        (is (or (str/includes? fn-src ":snapshot_encode_backoff_shedding")
+                (and (str/includes? fn-src "server-shared/build-full-node-statusz-payload")
+                     (or (str/includes? shared-src ":snapshot_encode_backoff_shedding")
+                         (str/includes? shared-src ":snapshot-encode-backoff-shedding")))))
+        (is (or (str/includes? fn-src ":pointer_snapshot_backoff_shedding")
+                (and (str/includes? fn-src "server-shared/build-full-node-statusz-payload")
+                     (or (str/includes? shared-src ":pointer_snapshot_backoff_shedding")
+                         (str/includes? shared-src ":pointer-snapshot-backoff-shedding")))))))))

@@ -453,10 +453,10 @@
           ;; Simulate daemon restart persistence roundtrip + stale P2P invalidation
           restarted (hub-pers/invalidate-stale-p2p-sessions (hub-pers/strip-sensitive-keys st0))
           res (hub-dispatch/handle-command restarted
-                                         {"cmd" "broadcast"
-                                          "subnet_id" "bitecho.org/dev"
-                                          "text" "post-restart mesh anchor"}
-                                         (:privkey-bytes id-a))
+                                           {"cmd" "broadcast"
+                                            "subnet_id" "bitecho.org/dev"
+                                            "text" "post-restart mesh anchor"}
+                                           (:privkey-bytes id-a))
           env (first (:net-envelopes res))
           resp (:response res)]
       (is (not (true? (get-in restarted [:sessions "sess-old" :p2p :connected?]))))
@@ -477,24 +477,24 @@
           st-pub (hub-pers/init-light-state id-pub {:subnet-id "bitecho.org/dev" :economy-enabled? false})
           ;; 1. Publish failing quorum (only 1 of 2 required confirmed) -> fail closed
           fail-pub (hub-dispatch/handle-command st-pub
+                                                {"cmd" "artifact-put"
+                                                 "subnet_id" "bitecho.org/dev"
+                                                 "path" "notes/round.edn"
+                                                 "text" "{:ok true}"
+                                                 "replicas" ["ns1" "ns2" "ns3"]
+                                                 "confirmed_replicas" ["ns1"]
+                                                 "replica_quorum" 2}
+                                                (:privkey-bytes id-pub))
+          ;; 2. Publish meeting quorum (2 of 3 confirmed) -> succeeds with replica set
+          ok-pub (hub-dispatch/handle-command st-pub
                                               {"cmd" "artifact-put"
                                                "subnet_id" "bitecho.org/dev"
                                                "path" "notes/round.edn"
                                                "text" "{:ok true}"
                                                "replicas" ["ns1" "ns2" "ns3"]
-                                               "confirmed_replicas" ["ns1"]
+                                               "confirmed_replicas" ["ns1" "ns2"]
                                                "replica_quorum" 2}
                                               (:privkey-bytes id-pub))
-          ;; 2. Publish meeting quorum (2 of 3 confirmed) -> succeeds with replica set
-          ok-pub (hub-dispatch/handle-command st-pub
-                                            {"cmd" "artifact-put"
-                                             "subnet_id" "bitecho.org/dev"
-                                             "path" "notes/round.edn"
-                                             "text" "{:ok true}"
-                                             "replicas" ["ns1" "ns2" "ns3"]
-                                             "confirmed_replicas" ["ns1" "ns2"]
-                                             "replica_quorum" 2}
-                                            (:privkey-bytes id-pub))
           blob (get-in ok-pub [:response "blob"])
           ptr (get-in ok-pub [:response "pointer"])
           cid (get-in ok-pub [:response "cid"])
@@ -503,20 +503,20 @@
                      (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr)
                      (assoc-in [:replica-blobs "ns2" cid] blob))
           ok-get (hub-dispatch/handle-command st-get
-                                            {"cmd" "artifact-get"
-                                             "subnet_id" "bitecho.org/dev"
-                                             "path" "notes/round.edn"
-                                             "replicas" ["ns1" "ns2" "ns3"]}
-                                            (:privkey-bytes id-get))
-          ;; 4. Missing on all replicas -> counted diagnose naming missing replicas
-          st-miss (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
-                      (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr))
-          miss-get (hub-dispatch/handle-command st-miss
                                               {"cmd" "artifact-get"
                                                "subnet_id" "bitecho.org/dev"
                                                "path" "notes/round.edn"
                                                "replicas" ["ns1" "ns2" "ns3"]}
-                                              (:privkey-bytes id-get))]
+                                              (:privkey-bytes id-get))
+          ;; 4. Missing on all replicas -> counted diagnose naming missing replicas
+          st-miss (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+                      (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr))
+          miss-get (hub-dispatch/handle-command st-miss
+                                                {"cmd" "artifact-get"
+                                                 "subnet_id" "bitecho.org/dev"
+                                                 "path" "notes/round.edn"
+                                                 "replicas" ["ns1" "ns2" "ns3"]}
+                                                (:privkey-bytes id-get))]
       (is (false? (get-in fail-pub [:response "ok"])))
       (is (= "artifact-replica-quorum-unmet" (get-in fail-pub [:response "error"])))
       (is (true? (get-in ok-pub [:response "ok"])))
@@ -813,11 +813,14 @@
           merged (core-infra/merge-upgraded-policy def-pol old-pol)
           tel-rule (first (filter #(= "telemetry/*" (:pattern %)) (:subnet/path-acl merged)))
           signers (get-in tel-rule [:principal :signers])
-          full-node-src (slurp "src/bitecho/full_node_main.cljs")]
+          full-node-src (slurp "src/bitecho/full_node_main.cljs")
+          shared-src (slurp "src/bitecho/shell/server_shared.cljc")]
       (is (some? tel-rule))
       (is (contains? signers anchor-pk))
       (is (contains? signers core-infra/k-node1-validator-pubkey))
       (is (contains? signers core-infra/k-node2-validator-pubkey))
       (is (contains? signers core-infra/k-node3-validator-pubkey))
       (is (str/includes? full-node-src "obs/should-persist-validator-snapshot?"))
-      (is (str/includes? full-node-src "obs/prepare-telemetry-publication")))))
+      (is (or (str/includes? full-node-src "obs/prepare-telemetry-publication")
+              (and (str/includes? full-node-src "server-shared/sign-telemetry-artifact-blob-and-pointer")
+                   (str/includes? shared-src "obs/prepare-telemetry-publication")))))))

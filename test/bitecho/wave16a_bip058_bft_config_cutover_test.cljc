@@ -358,8 +358,11 @@
              "POST /config/v1/stage must cap request body via read-req-body-bounded!")
          (is (str/includes? stage-slice "deploy/stage-config-pointer")
              "POST /config/v1/stage must validate 2-of-3 W4_MS + seq + future epoch BEFORE consensus dispatch")
-         (is (str/includes? fn-src "deploy/statusz-config-pointer-summary")
-             "full_node_main.cljs must expose summary-only config-pointer telemetry on /statusz")))
+         (is (or (str/includes? fn-src "deploy/statusz-config-pointer-summary")
+                 (and (str/includes? fn-src "server-shared/build-full-node-statusz-payload")
+                      (str/includes? (slurp "src/bitecho/shell/server_shared.cljc")
+                                     "deploy/statusz-config-pointer-summary")))
+             "full_node_main.cljs (via build-full-node-statusz-payload) must expose summary-only config-pointer telemetry on /statusz")))
 
      (testing "docs/SPEC.md documents Wave 16A in-band BFT :config-pointer-stage and BIP-058 zero-reset devnet cutover"
        (let [spec (slurp "docs/SPEC.md")]

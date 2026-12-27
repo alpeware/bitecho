@@ -18,9 +18,7 @@
    - MAY NOT: originate consensus/economic/ACL state transitions, duplicate protocol/URL/CLI parsing logic
      that belongs in shared `.cljc`, or silently swallow non-2xx / verification failures (Rule 5)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
@@ -40,7 +38,6 @@
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
-            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
@@ -50,7 +47,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
@@ -80,7 +76,6 @@
 (def ^:private node-path (js/require "node:path"))
 (def ^:private node-http (js/require "node:http"))
 (def ^:private node-https (js/require "node:https"))
-(def ^:private node-child-process (js/require "node:child_process"))
 (def ^:private node-tls (js/require "node:tls"))
 (def ^:private node-net (js/require "node:net"))
 (def ^:private node-dgram (js/require "node:dgram"))
@@ -142,9 +137,9 @@
 (defn- err-or [m d] (or (:error m) d))
 (defn- a-get [a & ks] (get-in @a ks))
 (defn- fail-cb! [cb err] (cb {:ok? false :error err}))
-(defn- try-nil [f] (try (f) (catch :default _ nil)))
+(def ^:private try-nil (fn [f] (try (f) (catch :default _ nil))))
 (defn- safe-close! [x] (try (.close x) (catch :default _ nil)))
-(defn- safe-close-dc! [x] (try (api/close! x) (catch :default _ nil)))
+(def ^:private safe-close-dc! (fn [x] (try (api/close! x) (catch :default _ nil))))
 (defn- safe-destroy! [x] (try (.destroy x) (catch :default _ nil)))
 (defn- gget [o k] (when o (gobj/get o k)))
 
@@ -326,18 +321,7 @@
   "BIP-028 Phase 3 (Layer 2 Telemetry): Returns Closure `:advanced`-safe V8 heap space
    statistics from `v8.getHeapSpaceStatistics()`."
   []
-  (try
-    (let [v8 (js/require "v8")
-          spaces (.getHeapSpaceStatistics v8)]
-      (when (and spaces (array? spaces))
-        (mapv (fn [^js sp]
-                {:space_name (str (or (gobj/get sp "space_name") ""))
-                 :space_size (long0 (gobj/get sp "space_size"))
-                 :space_used_size (long0 (gobj/get sp "space_used_size"))
-                 :space_available_size (long0 (gobj/get sp "space_available_size"))
-                 :physical_space_size (long0 (gobj/get sp "physical_space_size"))})
-              (array-seq spaces))))
-    (catch :default _ nil)))
+  (server-shared/sample-v8-heap-spaces (try-nil #(js/require "v8")) false))
 
 (defn- apply-server-hardening!
   "BIP-027 S3: Closure `:advanced`-safe shared server hardening helper applied to ALL 6
@@ -1640,15 +1624,16 @@
 (defn- build-statusz-payload
   [rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom]
   (let [sub (subnet-st rt)
-        le (:leader-election sub)
         fin-ep (current-finalized-epoch rt)
         egress (long (get-in @limiter-atom [:egress-by-month (current-month-key)] 0))
-        mem-raw (try-nil #(let [m (.memoryUsage js/process)]
-                            {:rss-bytes (.-rss m)
-                             :heap-used-bytes (.-heapUsed m)
-                             :heap-total-bytes (.-heapTotal m)
-                             :external-bytes (.-external m)
-                             :array-buffers-bytes (.-arrayBuffers m)}))
+        read-mem (fn []
+                   (try-nil #(let [m (.memoryUsage js/process)]
+                               {:rss-bytes (.-rss m)
+                                :heap-used-bytes (.-heapUsed m)
+                                :heap-total-bytes (.-heapTotal m)
+                                :external-bytes (.-external m)
+                                :array-buffers-bytes (.-arrayBuffers m)})))
+        mem-raw (read-mem)
         max-old-space-mb (sample-v8-max-old-space-mb)
         rt-metrics @runtime-metrics-atom
         pt-reg (:passthrough-registry rt-metrics)
@@ -1756,15 +1741,6 @@
             (let [gc-fn (aget js/globalThis "gc")]
               (when (fn? gc-fn)
                 (try (gc-fn) (catch :default _ nil)))))
-        read-mem (fn []
-                   (try
-                     (let [m (.memoryUsage js/process)]
-                       {:rss-bytes (.-rss m)
-                        :heap-used-bytes (.-heapUsed m)
-                        :heap-total-bytes (.-heapTotal m)
-                        :external-bytes (.-external m)
-                        :array-buffers-bytes (.-arrayBuffers m)})
-                     (catch :default _ nil)))
         ;; Sample process.memoryUsage AFTER measuring app buckets so attributed <= array_buffers_bytes (Axiom L3)
         mem-raw0 (or (read-mem) mem-raw)
         memory0 (core-infra/normalize-memory-telemetry mem-raw0)
@@ -1824,155 +1800,51 @@
         telem-missing-cnt (long (or (when-let [sra (:state-root-atom rt)]
                                       (a-get sra :shell/telemetry :diagnostics :telemetry-source-missing))
                                     (count all-missing)))
-        os-thresh-counts (get-in rt-metrics [:os-threshold-state :counts])
-        base {:ok true
-              :runtime "nodejs"
-              :version full-node-version
-              :node_id (name (or (:node-id rt) :ns3))
-              :role (name (or (:role le) :standalone))
-              :leader (str (or (:leader-id le) :none))
-              :term (long0 (:term le))
-              :epoch fin-ep
-              :finalized_epoch fin-ep
-              :healthy (count (or (:healthy-nodes le) #{}))
-              :egress_bytes egress
-              :pointer_count (count (get-in sub [:data :pointers]))
-              :memory (let [heap-spaces (sample-v8-heap-space-statistics)]
-                        (cond-> (assoc memory
-                                       :gc_pause_ms (long (:last-gc-pause-ms rt-metrics 0))
-                                       :array_buffers_bytes (:array-buffers-bytes memory)
-                                       :external_bytes (:external-bytes memory))
-                          (number? max-old-space-mb) (assoc :max_old_space_mb max-old-space-mb)
-                          (seq heap-spaces) (assoc :heap_spaces heap-spaces)))
-              :passthrough {:active_pairs (count (:active-pairs pt-reg))
-                            :draining_pairs (count (:draining-order pt-reg))
-                            :active_drain_timers (long (:active-timers pt-reg 0))
-                            :tcp_socket_wraps (count-tcp-socket-wraps)
-                            :open_fds (count-proc-self-fds)}
-              :security_flags (let [cfg (:config rt)
-                                    opt #(or (get cfg %) (get rt %))
-                                    sid (or (opt :subnet-id) (:subnet-id sub) "devnet.bitecho.org")
-                                    dac-anchors (opt :trusted-dac-anchors)
-                                    live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                              @sa)
-                                    env2-pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)]
-                                (flags/security-flags->wire
-                                 (flags/build-security-flags-echo
-                                  {:subnet-id sid
-                                   :subnet-id-overridden? (boolean (and (some? (:subnet-id cfg))
-                                                                        (not= (:subnet-id cfg) "devnet.bitecho.org")))
-                                   :trusted-dac-anchors dac-anchors
-                                   :trusted-dac-anchors-provenance (if (seq dac-anchors) :config :default)
-                                   :trusted-deploy-authorities (opt :trusted-deploy-authorities)
-                                   :pin-version (opt :pin-version)
-                                   :auto-update-pointer (opt :auto-update-pointer)
-                                   :keystore-security-tier (or (:keystore-security-tier rt) :ephemeral-memory)
-                                   :principal-id (opt :principal-id)
-                                   :sig-alg (opt :sig-alg)
-                                   :require-pqc-identity? (boolean (opt :require-pqc-identity?))
-                                   :require-pqc? (boolean (opt :require-pqc?))
-                                   :require-pqc-validator-qc? (boolean (or (:require-pqc-validator-qc? cfg)
-                                                                           (get-in cfg [:validator :require-pqc-validator-qc?])
-                                                                           (:require-pqc-validator-qc? rt)))
-                                   :validator-pqc-qc-ready? (boolean
-                                                             (and (:mldsa65-ready? rt)
-                                                                  (seq (or (:validator-keys cfg)
-                                                                           (get-in cfg [:validator :validator-keys])
-                                                                           (when-let [sa (get-in rt [:validator-node :state-atom])]
-                                                                             (:validator-keys @sa))))))
-                                   :envelope-v2-read? (boolean (:envelope-v2-read? env2-pol true))
-                                   :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol true))
-                                   :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol true))
-                                   :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
-                                   :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
-                                   :cell-shadow-mode (or (get-in live-st [:cell-shadow :mode])
-                                                         (:cell-shadow-mode live-st)
-                                                         (get-in live-st [:config :cell-shadow-mode])
-                                                         (:cell-shadow-mode cfg)
-                                                         :disabled)})))
-              :cell_shadow (let [live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                           @sa)
-                                 cs-mode (or (get-in live-st [:cell-shadow :mode])
-                                             (:cell-shadow-mode live-st)
-                                             (get-in live-st [:config :cell-shadow-mode])
-                                             (get-in rt [:config :cell-shadow-mode])
-                                             :disabled)]
-                             (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode))
-              :envelope_v2 (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
-              :config_pointer (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))]
-                                (deploy/statusz-config-pointer-summary @sa))
-              :diagnostics (let [dm (:diagnostics rt-metrics)
-                                 dg #(long (get dm % 0))
-                                 ab-dm (:diagnostics @runtime-metrics-atom)]
-                             (merge
-                              {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
-                               :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
-                               :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
-                               :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
-                               :event_loop_lag_high (dg :event-loop-lag-high)
-                               :snapshot_encode_slow (dg :snapshot-encode-slow)
-                               :snapshot_encode_backoff_shedding (dg :snapshot-encode-backoff-shedding)
-                               :pointer_snapshot_backoff_shedding (dg :pointer-snapshot-backoff-shedding)
-                               :pointer_snapshot_shutdown_flushed (dg :pointer-snapshot-shutdown-flushed)
-                               :snapshot_encode_cpu_ms (long0 (:snapshot-encode-cpu-ms rt-metrics))
-                               :snapshot_encode_wall_ms (long0 (:snapshot-encode-wall-ms rt-metrics))
-                               :snapshot_encode_cpu_wall_ratio (:snapshot-encode-cpu-wall-ratio rt-metrics)
-                               :cpu_throttle_suspected (boolean (:cpu-throttle-suspected? rt-metrics))
-                               :host_cpu_throttle_detected (dg :host-cpu-throttle-detected)
-                               :peer_heartbeat_probe_backed_off (dg :peer-heartbeat-probe-backed-off)
-                               :peer_artifact_replicate_perm_rejected (dg :peer-artifact-replicate-perm-rejected)
-                               :artifact_http_shed_peer_replication_paced (dg :artifact-http-shed-peer-replication-paced)
-                               :cold_blob_write_queue_full (dg :cold-blob-write-queue-full)
-                               :snapshot_shutdown_flush_skipped_fresh (dg :snapshot-shutdown-flush-skipped-fresh)
-                               :snapshot_orphan_tmp_cleaned (dg :snapshot-orphan-tmp-cleaned)
-                               :agent_conn_idle_reaped (dg :agent-conn-idle-reaped)
-                               :ab_dedup_cache_hits (long (get ab-dm :ab-dedup-cache-hits 0))
-                               :ab_dedup_cache_misses (long (get ab-dm :ab-dedup-cache-misses 0))
-                               :telemetry_source_missing telem-missing-cnt
-                               :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}
-                              (into {}
-                                    (map (fn [[k v]] [(keyword k) v]))
-                                    (server-shared/server-env2-metrics->statusz-map (:env2-metrics rt-metrics)))))}]
-    (status-core/merge-full-node-statusz-contract
-     base
-     {:runtime :full-node
-      :lock-state (:lock-state rt)
+        cfg (:config rt)
+        live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))] @sa)
+        val-keys (or (:validator-keys cfg)
+                     (get-in cfg [:validator :validator-keys])
+                     (when-let [sa (get-in rt [:validator-node :state-atom])] (:validator-keys @sa)))]
+    (server-shared/build-full-node-statusz-payload
+     {:runtime "nodejs"
+      :version full-node-version
+      :node-id (:node-id rt)
+      :sub sub
+      :fin-ep fin-ep
+      :egress egress
+      :memory memory
+      :has-mem-raw? (some? mem-raw)
       :max-old-space-mb max-old-space-mb
-      :os (:os-telemetry rt-metrics)
-      :os-threshold-counts os-thresh-counts
-      :off-heap-attribution {:agent-conns-count agent-conns-cnt
-                             :peer-ice-pwds-count ice-pwds-cnt
-                             :passthrough-active-pairs (count (:active-pairs pt-reg))
-                             :hot-blob-cache-bytes hot-blob-bytes
-                             :relay-queue-bytes relay-q-bytes
-                             :datachannel-queue-bytes dc-q-bytes
-                             :snapshot-scratch-ab-bytes scratch-ab-bytes
-                             :state-machine-ab-bytes st-ab-bytes
-                             :datachannel-session-ab-bytes dc-sess-ab-bytes
-                             :tls-http-static-ab-bytes tls-ab-bytes
-                             :node-runtime-baseline-ab-bytes (:node-runtime-baseline-ab-bytes mem-acct)
-                             :v8-pending-gc-ab-bytes (:v8-pending-gc-ab-bytes mem-acct)
-                             :attributed-array-buffers-bytes (:attributed-array-buffers-bytes mem-acct)
-                             :array-buffers-bytes (when mem-raw (:array-buffers-bytes memory))
-                             :external-bytes (when mem-raw (:external-bytes memory))
-                             :unattributed-array-buffers-bytes (:unattributed-array-buffers-bytes mem-acct)
-                             :unattributed-ab-pct (:unattributed-ab-pct mem-acct)
-                             :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)
-                             :missing-sources all-missing}
-      :storage {:state-bytes (long (:last-snapshot-bytes rt-metrics 0))
-                :cache-bytes (long0 hot-blob-bytes)
-                :cache-entries (count (or (:entries blob-store) {}))
-                :cache-budget-bytes (long0 (:max-hot-bytes blob-store))}
-      :defense (defense/defense-status-summary
-                 (:defense-state rt-metrics)
-                 {:relay-legs-active (long0 live-agent-conns-cnt)
-                  :now-ms (.now js/Date)})
-      :storage-rpc-metering (transport-rpc/storage-metering-status-summary
-                             (if-let [ma (:storage-metering-atom rt)] @ma (:default-storage-metering rt-metrics))
-                             (transport-rpc/resolve-storage-metering-policy (:config rt))
-                             (if-let [va (:voucher-ledger-atom rt)] @va (:default-voucher-ledger rt-metrics)))
-      :latency {:event-loop-lag-ms (:loop-lag-samples rt-metrics)
-                :snapshot-encode-ms (:snapshot-encode-samples rt-metrics)}})))
+      :heap-spaces (sample-v8-heap-space-statistics)
+      :rt-metrics rt-metrics
+      :ab-dm (:diagnostics @runtime-metrics-atom)
+      :pt-reg pt-reg
+      :tcp-socket-wraps (count-tcp-socket-wraps)
+      :open-fds (count-proc-self-fds)
+      :cfg cfg
+      :rt rt
+      :live-st live-st
+      :validator-keys val-keys
+      :shell-summaries {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
+                        :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
+                        :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
+                        :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))}
+      :telem-missing-cnt telem-missing-cnt
+      :all-missing all-missing
+      :agent-conns-cnt agent-conns-cnt
+      :live-agent-conns-cnt live-agent-conns-cnt
+      :ice-pwds-cnt ice-pwds-cnt
+      :hot-blob-bytes hot-blob-bytes
+      :relay-q-bytes relay-q-bytes
+      :dc-q-bytes dc-q-bytes
+      :scratch-ab-bytes scratch-ab-bytes
+      :st-ab-bytes st-ab-bytes
+      :dc-sess-ab-bytes dc-sess-ab-bytes
+      :tls-ab-bytes tls-ab-bytes
+      :mem-acct mem-acct
+      :storage-metering-state (if-let [ma (:storage-metering-atom rt)] @ma (:default-storage-metering rt-metrics))
+      :voucher-ledger-state (if-let [va (:voucher-ledger-atom rt)] @va (:default-voucher-ledger rt-metrics))
+      :now-ms (.now js/Date)})))
 
 (defn- resolve-safe-content-root-async!
   "Zero-Sync-IO async static content-root file resolver via `fs.promises`, invoking `(cb result-map)`."
@@ -2189,25 +2061,18 @@
   ([source-id route now-ms]
    (eval-http-defense! source-id route now-ms nil))
   ([source-id route now-ms opts]
-   (let [res-box (volatile! [nil []])
-         tclass (or (:traffic-class opts) :unauthenticated-ingress)
-         auth? (boolean (:authenticated? opts))
-         src-pk (:source-pubkey opts)]
-     (swap! runtime-metrics-atom update :defense-state
-            (fn [dst]
-              (let [[def-st def-dec def-effs] (defense/evaluate-request
-                                               dst (cond-> {:source-id source-id
-                                                            :traffic-class tclass
-                                                            :authenticated? auth?
-                                                            :route route
-                                                            :now-ms now-ms}
-                                                     src-pk (assoc :source-pubkey src-pk)))]
-                (vreset! res-box [def-dec (vec (or def-effs []))])
-                def-st)))
-     (let [[dec effs] @res-box]
-       (doseq [eff effs]
-         (log-diagnostic! eff))
-       dec))))
+   (let [[dec effs] (server-shared/step-atom-in!
+                     runtime-metrics-atom [:defense-state]
+                     (fn [dst]
+                       (let [[dst' d e] (defense/evaluate-request
+                                         dst (cond-> {:source-id source-id
+                                                      :traffic-class (or (:traffic-class opts) :unauthenticated-ingress)
+                                                      :authenticated? (boolean (:authenticated? opts))
+                                                      :route route :now-ms now-ms}
+                                               (:source-pubkey opts) (assoc :source-pubkey (:source-pubkey opts))))]
+                         [dst' [d (vec (or e []))]])))]
+     (doseq [eff effs] (log-diagnostic! eff))
+     dec)))
 
 (defn- check-artifact-http-pressure!
   ([rt method replicated? now-ms]
@@ -2344,120 +2209,82 @@
       (if (not= method "POST")
         (send-405! res)
         (let [peer-auth-hdr (get-header req "x-bitecho-artifact-auth")
-              {:keys [gate defer-peer-pressure?]}
-              (server-shared/evaluate-artifact-blob-pre-enforcement
-               {:method "POST" :path clean-path :metering-mode (:metering-mode meter-policy)
-                :replicated? replicated? :peer-auth-hdr peer-auth-hdr})]
-          (if-not (:admitted? gate)
-            (send-artifact-gate-rejected! rt res :enforcement gate)
-            (let [p-gate (if defer-peer-pressure?
-                           {:admitted? true}
-                           (check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? false}))]
-              (if-not (:admitted? p-gate)
-                (send-artifact-gate-rejected! rt res :pressure p-gate)
-                (let [req-max (long (or (get-in (:config rt) [:http :max-artifact-blob-bytes])
-                                        chunk-const/max-chunk-bytes))
-                      max-blob (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))]
-                  (read-req-body-bounded!
-                   req max-blob
-                   (fn [body-buf exceeded?]
-                     (if exceeded?
-                       (send-err! res 413 "payload-too-large" :max_chunk_bytes max-blob)
-                       (let [blob-res (server-shared/parse-artifact-blob-payload
-                                       {:body-bytes (when body-buf (buf->u8 body-buf))
-                                        :content-type (get-header req "content-type")
-                                        :header-cid (get-header req "x-bitecho-blob-cid")
-                                        :parse-json-fn #(js->clj (js/JSON.parse (.toString (u8->buf %) "utf8")))
-                                        :empty-bytes (js/Uint8Array. 0)})]
-                         (if-not (:ok? blob-res)
-                           (send-err! res 400 (name (err-or blob-res :invalid-blob)))
-                           (let [blob (:blob blob-res)
-                                 blob-len (fressian/count-bytes (:blob/bytes blob))
-                                 inst (subnet-st rt)
-                                 staged-atom (:staged-unhashed-bytes-atom rt)
-                                 quota-res (when staged-atom
-                                             (server-shared/evaluate-chunk-store-quota
-                                              {:committed-bytes (data/committed-blob-bytes (get-in inst [:data :blobs]))
-                                               :staged-unhashed-bytes @staged-atom
-                                               :incoming-bytes blob-len
-                                               :config (:config rt)}))
-                                 auth-res (server-shared/evaluate-artifact-blob-post-auth
-                                           {:replicated? replicated?
-                                            :expected-hmac (when replicated?
-                                                             (node-relay-auth-hmac (:tls-secret rt) "/artifact/v1/blob" (or body-buf (.alloc js/Buffer 0))))
-                                            :got-hmac peer-auth-hdr
-                                            :pubkey (get-header req "x-bitecho-pubkey")
-                                            :default-sender (:default-sender rt)
-                                            :sig-hex (get-header req "x-bitecho-blob-sig")
-                                            :ts-str (get-header req "x-bitecho-blob-ts")
-                                            :epoch-str (get-header req "x-bitecho-blob-epoch")
-                                            :cid (:blob/cid blob)
-                                            :now-ms now-ms
-                                            :server-epoch (current-finalized-epoch rt)})
-                                 slot-release-box (volatile! nil)
-                                 release-peer-slot! (fn []
-                                                      (when-let [rf @slot-release-box]
-                                                        (rf)))
-                                 gate-res (server-shared/plan-artifact-blob-post-gates
-                                           {:method "POST" :path clean-path :metering-mode (:metering-mode meter-policy)
-                                            :replicated? replicated? :defer-peer-pressure? defer-peer-pressure?
-                                            :pressure-fn (fn [verified?]
-                                                           (let [g (check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? verified?})]
-                                                             (when-let [rf (:release-slot-fn g)]
-                                                               (vreset! slot-release-box rf)
-                                                               (.once res "finish" rf)
-                                                               (.once res "close" rf)
-                                                               (.once req "error" rf))
-                                                             g))
-                                            :staged-missing? (nil? staged-atom)
-                                            :quota-res quota-res :auth-res auth-res})]
-                             (when (and (:shell-atom rt) (:admitted-pressure-diag gate-res))
-                               (apply-shell-event! (:shell-atom rt) (:admitted-pressure-diag gate-res)))
-                             (if-not (:ok? gate-res)
-                               (do
-                                 (release-peer-slot!)
-                                 (case (:kind gate-res)
-                                   (:enforcement :pressure) (send-artifact-gate-rejected! rt res (:kind gate-res) (:gate gate-res))
-                                   (do
-                                     (when (and (:shell-atom rt) (:diagnose gate-res))
-                                       (if (= :staged-missing (:kind gate-res))
-                                         (swap! (:shell-atom rt) core-infra/record-shell-diagnostic (:diagnose gate-res))
-                                         (apply-shell-event! (:shell-atom rt) (:diagnose gate-res))))
-                                     (doseq [[k v] (:headers gate-res)] (.setHeader res k v))
-                                     (send-json! res (:status gate-res) (:body gate-res)))))
-                               (let [_ (when (and (:shell-atom rt) (:legacy-wallclock? gate-res) (:auth-diagnose gate-res))
-                                         (apply-shell-event! (:shell-atom rt) (:auth-diagnose gate-res)))
-                                     sender (:sender gate-res)
-                                     adm (subnet/check-gate-admission
-                                          (:policy inst) inst
-                                          (cond-> {:type :put-blob :blob blob :sender sender}
-                                            (live-rotation-registry rt) (assoc :rotation-registry (live-rotation-registry rt))))]
-                                 (if-not (:admitted? adm)
-                                   (let [err-kw (err-or adm :not-in-allowlist)]
-                                     (release-peer-slot!)
-                                     (when (:shell-atom rt)
-                                       (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
-                                              {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
-                                     (send-json! res (server-shared/classify-blob-put-error-status err-kw {:default-status 403})
-                                                 {:ok false :error (name err-kw)}))
-                                   (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt) {:verified-cid? true})
-                                       (.then (fn [persist-res]
-                                                (release-peer-slot!)
-                                                (if-not (:ok? persist-res)
-                                                  (send-json! res 503 {:ok false :error "blob-persist-failed"
-                                                                       :detail (or (:detail persist-res) "disk-write-failed")})
-                                                  (let [sub-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender sender
-                                                                                          :now-ms now-ms :from-peer? replicated?
-                                                                                          :skip-disk-write? true})]
-                                                    (if-not (:applied? sub-res)
-                                                      (let [err-kw (err-or sub-res :put-blob-rejected)]
-                                                        (send-json! res (server-shared/classify-blob-put-error-status err-kw)
-                                                                    {:ok false :error (name err-kw)}))
-                                                      (send-json! res 200 {:ok true :cid (:blob/cid blob) :size_bytes blob-len}))))))
-                                       (.catch (fn [e]
-                                                 (release-peer-slot!)
-                                                 (send-json! res 503 {:ok false :error "blob-persist-failed"
-                                                                      :detail (err-msg e)})))))))))))))))))))
+              slot-release-box (volatile! nil)
+              release-peer-slot! #(when-let [rf @slot-release-box] (rf))
+              staged-atom (:staged-unhashed-bytes-atom rt)]
+          (server-shared/execute-artifact-blob-post!
+           {:method "POST" :clean-path clean-path :metering-mode (:metering-mode meter-policy)
+            :replicated? replicated? :peer-auth-hdr peer-auth-hdr :config (:config rt) :now-ms now-ms
+            :check-pressure! (fn [verified?]
+                               (let [g (check-artifact-http-pressure! rt "POST" replicated? now-ms {:peer-auth-verified? verified?})]
+                                 (when-let [rf (:release-slot-fn g)]
+                                   (vreset! slot-release-box rf)
+                                   (.once res "finish" rf)
+                                   (.once res "close" rf)
+                                   (.once req "error" rf))
+                                 g))
+            :send-gate-rejected! #(send-artifact-gate-rejected! rt res %1 %2)
+            :read-body! (fn [max-b cb]
+                          (read-req-body-bounded! req max-b (fn [b exc?] (cb (when b (buf->u8 b)) exc?))))
+            :send-413! #(send-err! res 413 "payload-too-large" :max_chunk_bytes %)
+            :header-fn #(get-header req %)
+            :parse-json-fn #(js->clj (js/JSON.parse (.toString (u8->buf %) "utf8")))
+            :empty-bytes (js/Uint8Array. 0)
+            :read-quota-res! (fn [blob-len]
+                               (when staged-atom
+                                 (server-shared/evaluate-chunk-store-quota
+                                  {:committed-bytes (data/committed-blob-bytes (get-in (subnet-st rt) [:data :blobs]))
+                                   :staged-unhashed-bytes @staged-atom
+                                   :incoming-bytes blob-len
+                                   :config (:config rt)})))
+            :expected-hmac-fn #(node-relay-auth-hmac (:tls-secret rt) "/artifact/v1/blob" (if % (u8->buf %) (.alloc js/Buffer 0)))
+            :default-sender (:default-sender rt)
+            :server-epoch (current-finalized-epoch rt)
+            :staged-missing? (nil? staged-atom)
+            :on-admitted-pressure-diag! #(when (:shell-atom rt) (apply-shell-event! (:shell-atom rt) %))
+            :on-gate-fail-extra! (fn [gate-res]
+                                   (release-peer-slot!)
+                                   (when (and (:shell-atom rt) (:diagnose gate-res)
+                                              (not (contains? #{:enforcement :pressure} (:kind gate-res))))
+                                     (if (= :staged-missing (:kind gate-res))
+                                       (swap! (:shell-atom rt) core-infra/record-shell-diagnostic (:diagnose gate-res))
+                                       (apply-shell-event! (:shell-atom rt) (:diagnose gate-res)))))
+            :on-legacy-wallclock! (fn [gate-res]
+                                    (when (and (:shell-atom rt) (:auth-diagnose gate-res))
+                                      (apply-shell-event! (:shell-atom rt) (:auth-diagnose gate-res))))
+            :send-json! (fn [st hdrs body]
+                          (doseq [[k v] hdrs] (.setHeader res k v))
+                          (send-json! res st body))
+            :send-err! #(send-err! res %1 %2)
+            :persist-and-submit!
+            (fn [blob blob-len sender]
+              (let [adm (server-shared/check-artifact-blob-gate-admission (subnet-st rt) blob sender (live-rotation-registry rt))]
+                (if-not (:admitted? adm)
+                  (let [err-kw (err-or adm :not-in-allowlist)]
+                    (release-peer-slot!)
+                    (when (:shell-atom rt)
+                      (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
+                             {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
+                    (send-json! res (server-shared/classify-blob-put-error-status err-kw {:default-status 403})
+                                {:ok false :error (name err-kw)}))
+                  (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt) {:verified-cid? true})
+                      (.then (fn [persist-res]
+                               (release-peer-slot!)
+                               (if-not (:ok? persist-res)
+                                 (send-json! res 503 {:ok false :error "blob-persist-failed"
+                                                      :detail (or (:detail persist-res) "disk-write-failed")})
+                                 (let [sub-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender sender
+                                                                         :now-ms now-ms :from-peer? replicated?
+                                                                         :skip-disk-write? true})]
+                                   (if-not (:applied? sub-res)
+                                     (let [err-kw (err-or sub-res :put-blob-rejected)]
+                                       (send-json! res (server-shared/classify-blob-put-error-status err-kw)
+                                                   {:ok false :error (name err-kw)}))
+                                     (send-json! res 200 {:ok true :cid (:blob/cid blob) :size_bytes blob-len}))))))
+                      (.catch (fn [e]
+                                (release-peer-slot!)
+                                (send-json! res 503 {:ok false :error "blob-persist-failed"
+                                                     :detail (err-msg e)})))))))})))
 
       (str/starts-with? clean-path "/artifact/v1/blob/")
       (if-not (read-method? method)
@@ -2578,14 +2405,12 @@
               read-acl (check-artifact-read-acl! rt req method clean-path req-subnet req-path nil nil now-ms)]
           (if-not (:admitted? read-acl)
             (send-read-acl-denied! res read-acl "subnet-read-denied")
-            (let [ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)
-                  pr (server-shared/build-pointer-get-response
-                      {:ptr ptr :subnet (or req-subnet (:subnet-id inst)) :path req-path})]
-              (if (:body-json pr)
-                (send-json! res (:status pr) (:body-json pr))
-                (do
-                  (.writeHead res (:status pr) (clj->js (:headers pr)))
-                  (end-res! res method (:body-edn pr)))))))
+            (server-shared/execute-artifact-pointer-get!
+             {:inst inst :req-subnet req-subnet :req-path req-path
+              :send-json! #(send-json! res %1 %2)
+              :send-edn! (fn [st hdrs body]
+                           (.writeHead res st (clj->js hdrs))
+                           (end-res! res method body))})))
 
         (not= method "POST")
         (send-405! res)
@@ -2596,32 +2421,25 @@
          (fn [body-buf exceeded?]
            (if exceeded?
              (send-err! res 413 "payload-too-large")
-             (let [ptr (server-shared/parse-artifact-pointer-payload
-                        {:body-bytes (when body-buf (buf->u8 body-buf))
-                         :body-str (when (and body-buf (pos? (.-length body-buf))) (.toString body-buf "utf8"))
-                         :parse-json-fn #(js->clj (js/JSON.parse %))})]
-               (if-not ptr
-                 (send-err! res 400 "invalid-pointer")
-                 (let [submit-and-respond!
-                       (fn []
-                         (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
-                                                                 :pointer ptr
-                                                                 :sender (or (:pointer/authority ptr) (:default-sender rt))
-                                                                 :epoch (current-finalized-epoch rt)
-                                                                 :now-ms now-ms
-                                                                 :from-peer? replicated?})
-                               resp (server-shared/build-pointer-publish-response
-                                     {:ptr ptr :sub-res sub-res :inst (subnet-st rt)})]
-                           (send-json! res (:status resp) (:body resp))))]
+             (server-shared/execute-artifact-pointer-post!
+              {:body-bytes (when body-buf (buf->u8 body-buf))
+               :body-str (when (and body-buf (pos? (.-length body-buf))) (.toString body-buf "utf8"))
+               :parse-json-fn #(js->clj (js/JSON.parse %))
+               :send-err! #(send-err! res %1 %2)
+               :send-json! #(send-json! res %1 %2)
+               :hydrate-and-submit!
+               (fn [ptr finish!]
+                 (let [submit! #(finish! (submit-subnet-event! rt {:type :publish-pointer :pointer ptr
+                                                                   :sender (or (:pointer/authority ptr) (:default-sender rt))
+                                                                   :epoch (current-finalized-epoch rt)
+                                                                   :now-ms now-ms :from-peer? replicated?})
+                                         (subnet-st rt) nil)]
                    (if (core-infra/pointer-requires-target-blob-hydration? ptr)
                      (let [prev-target (server-shared/resolve-anchor-prev-target (subnet-st rt) ptr false)]
                        (resolve-cid-blob-async!
                         rt (:pointer/target ptr) now-ms
-                        (fn [_]
-                          (if prev-target
-                            (resolve-cid-blob-async! rt prev-target now-ms (fn [_] (submit-and-respond!)))
-                            (submit-and-respond!)))))
-                     (submit-and-respond!)))))))))
+                        (fn [_] (if prev-target (resolve-cid-blob-async! rt prev-target now-ms (fn [_] (submit!))) (submit!)))))
+                     (submit!))))})))))
 
       (= clean-path "/artifact/v1/list")
       (if-not (read-method? method)
@@ -2687,50 +2505,18 @@
          (let [raw-env (or (:wire-bytes eff) (:envelope eff))
                env (if (fressian/bytes? raw-env)
                      (try (fressian/decode-wire raw-env) (catch :default _ (:envelope eff)))
-                     raw-env)
-               {:keys [gossip-msg sub-id]} (server-shared/project-relay-forward-envelope env)]
-           (cond
-             gossip-msg
-             (let [sender-pk (or (when (map? env) (or (:from env) (:agent-pubkey env)))
-                                 (:default-sender rt)
-                                 (get-in vnode [:identity :pubkey-hex]))
-                   gossip-ev {:type :receive-gossip
-                              :subnet-id sub-id
-                              :message gossip-msg
-                              :sender sender-pk
-                              :rng (crypto/make-random)}]
-               (step-validator-event! vnode gossip-ev false)
-               (when-let [acs (:agent-conns vnode)]
-                 (forward-gossip-to-agents!
-                  acs
-                  (if (and (map? env) (= 2 (:v env)))
-                    (core-mesh/encode-agent-envelope-wire env)
-                    (fressian/encode-wire {:type :receive-gossip
-                                           :subnet-id sub-id
-                                           :message gossip-msg}))
-                  nil)))
-
-             ;; BIP-026 S1.1 (B8) + Wave 30A: Forward all valid v1/v2 wrap-agent-event receipts into consensus!
-             (server-shared/agent-envelope-candidate? env)
-             (let [rt-cfg (:config rt)
-                   env2-opts (server-shared/build-agent-unwrap-opts rt-cfg)
-                   u-res (server-shared/unwrap-server-agent-event-and-track env env2-opts)
-                   m-res (record-node-env2-metric! (:metric-event u-res) rt)
-                   _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
-                   unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))
-                   inner-ev (when-not (:downgrade-rejected? m-res)
-                              (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env)))
-                   sender-pk (when (map? inner-ev)
-                               (or (:sender inner-ev)
-                                   (:agent-pubkey env)
-                                   (:default-sender rt)
-                                   (get-in vnode [:identity :pubkey-hex])))]
-               (when (map? inner-ev)
-                 (step-validator-event! vnode (assoc inner-ev :sender sender-pk) false)))
-
-             :else
-             (when-let [ra (:relay-atom rt)]
-               (inc-diag! ra :relay-forward-unrecognized-envelope))))
+                     raw-env)]
+           (server-shared/forward-colocated-validator-envelope!
+            {:env env :config (:config rt) :default-sender nil
+             :fallback-pk (or (:default-sender rt) (get-in vnode [:identity :pubkey-hex]))
+             :rng-fn crypto/make-random
+             :dispatch-ev! #(step-validator-event! vnode % false)
+             :forward-gossip! (when-let [acs (:agent-conns vnode)]
+                                #(forward-gossip-to-agents! acs % nil))
+             :record-env2-metric! #(record-node-env2-metric! % rt)
+             :on-diag! log-diagnostic!
+             :on-unrecognized! #(when-let [ra (:relay-atom rt)]
+                                  (inc-diag! ra :relay-forward-unrecognized-envelope))}))
          (catch :default _ nil))
 
        :upstream-http
@@ -2823,13 +2609,13 @@
       (fn [body-buf]
         (let [rep-auth (verify-node-relay-rep-auth req rt "/relay/v1/send" body-buf)
               remote-ip (resolve-http-remote-ip req)
-              ct (str (or (get-header req "content-type") ""))
-              parsed-json (when (or (str/includes? (str/lower-case ct) "application/json")
-                                    (and body-buf (pos? (.-length body-buf)) (= 0x7B (aget body-buf 0))))
-                            (parse-node-json-buf body-buf))
-              env (if (map? parsed-json)
-                    (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
-                    (buf->u8 body-buf))
+              {:keys [envelope async-rpc?]}
+              (server-shared/extract-relay-send-envelope
+               {:content-type (get-header req "content-type")
+                :body-bytes (buf->u8 body-buf)
+                :first-byte (when (and body-buf (pos? (.-length body-buf))) (aget body-buf 0))
+                :parse-json-fn #(parse-node-json-buf (u8->buf %))})
+              env envelope
               rt-cfg (:config rt)
               auth-src (when-not (:replicated? rep-auth)
                          (relay/extract-authenticated-relay-send-source
@@ -2855,49 +2641,25 @@
                                                       :authenticated? (true? (:authenticated? auth-src))
                                                       :event-type (:event-type auth-src)}
                                                      rt))]
-              (if (:downgrade-rejected? v1-res)
-                (send-err! res 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-v1-wire-retired)))
-                (let [async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                      rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
-                      rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
-                               env rpc-ctx (server-shared/build-relay-rpc-dispatch-opts rt-cfg async-rpc?))]
-                  (if (:handled? rpc-out)
-               ;; BIP-039 Wave E: strict inline XOR async /poll; NEVER replicate-relay-to-peers!
-                    (if (:enqueue-poll? rpc-out)
-                      (let [now-ms (.now js/Date)
-                            rpc-res (:rpc-res rpc-out)
-                            norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
-                        (swap! relay-atom
-                               (fn [st] (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
-                        (wake-relay-waiters! waiters-atom norm-sender false)
-                        (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
-                      (let [{:keys [status body]} (server-shared/build-relay-rpc-inline-response rpc-out)]
-                        (send-json! res status body)))
-                    (let [now-ms (.now js/Date)
-                          rot-reg (live-rotation-registry rt)
-                          r (reduce-relay-atom! relay-atom (cond-> {:type :relay-submit :envelope env
-                                                                    :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
-                                                             (map? rot-reg) (assoc :rotation-registry rot-reg)))]
-                      (if (:ok? r)
-                        (do
-                          (when rt
-                            (server-shared/ingest-artifact-envelope! #(submit-subnet-event! rt %) (:default-sender rt) env now-ms))
-                          (when-not (:replicated? rep-auth)
-                       ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
-                       ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
-                       ;; reduce-relay envelope-id deduplication already prevents loops.
-                            (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
-                              (forward-relay-to-validator-mesh! rt eff false)))
-                          (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
-                            (forward-relay-agent-effect! rt eff))
-                          (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
-                            (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
-                          (wake-relay-waiters! waiters-atom
-                                               (or (get-in r [:response "recipient"])
-                                                   (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
-                                               (boolean (get-in r [:response "broadcast"])))
-                          (send-json! res 200 (:response r)))
-                        (send-json! res (server-shared/classify-relay-send-error-status (:error r)) (:response r))))))))))))
+              (server-shared/execute-relay-send-body!
+               {:env env
+                :async-rpc? async-rpc?
+                :replicated? (:replicated? rep-auth)
+                :v1-res v1-res
+                :config rt-cfg
+                :rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt)) :trusted-socket-addr remote-ip)
+                :relay-atom relay-atom
+                :now-ms (.now js/Date)
+                :current-epoch (current-finalized-epoch rt)
+                :rot-reg (live-rotation-registry rt)
+                :reduce-relay! #(reduce-relay-atom! relay-atom %)
+                :on-ingest-artifact! (when rt #(server-shared/ingest-artifact-envelope! (fn [ev] (submit-subnet-event! rt ev)) (:default-sender rt) %1 %2))
+                :on-forward-validator! #(forward-relay-to-validator-mesh! rt % false)
+                :on-forward-agent! #(forward-relay-agent-effect! rt %)
+                :on-replicate! #(replicate-relay-to-peers! rt "/relay/v1/send" body-buf)
+                :on-wake-waiters! #(wake-relay-waiters! waiters-atom %1 %2)
+                :send-json! #(send-json! res %1 %2)
+                :send-err! #(send-err! res %1 %2)}))))))
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
     (do
@@ -2906,26 +2668,20 @@
       (let [remote-ip (resolve-http-remote-ip req)
             process-poll!
             (fn [body-buf]
-              (let [{:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature
-                            subnets sub-filter-set wait-ms-clamped]}
-                    (server-shared/parse-relay-poll-inputs
-                     {:body-json (parse-node-json-buf body-buf)
-                      :query-params (core-infra/parse-query-params query-str)
-                      :header-fn #(get-header req %)})
+              (let [parsed (server-shared/parse-relay-poll-inputs
+                            {:body-json (parse-node-json-buf body-buf)
+                             :query-params (core-infra/parse-query-params query-str)
+                             :header-fn #(get-header req %)})
+                    {:keys [since-seq since-broadcast-seq sub-filter-set wait-ms-clamped]} parsed
                     now-ms (.now js/Date)
-                    poll-ev (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
-                                     :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
-                                     :nonce nonce :signature signature
-                                     :current-epoch (current-finalized-epoch rt) :now-ms now-ms}
-                              (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                              (seq subnets) (assoc :subnets subnets))
+                    poll-ev (server-shared/build-relay-poll-event parsed (current-finalized-epoch rt) now-ms)
                     auth-src (relay/extract-authenticated-relay-poll-source @relay-atom poll-ev remote-ip)
                     def-dec (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
                 (if (defense-blocked? def-dec)
                   (send-429-action! res def-dec)
                   (let [r (reduce-relay-atom! relay-atom poll-ev)]
                     (if-not (:ok? r)
-                      (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
+                      (send-json! res (server-shared/relay-auth-error-status (:error r)) (:response r))
                       (let [msgs (get-in r [:response "messages"] [])
                             bcasts (get-in r [:response "broadcasts"] [])
                             norm-pk (get-in r [:response "pubkey"])]
@@ -2976,19 +2732,14 @@
           (if-not (:ok? rep-auth)
             (do (inc-diag! relay-atom :unauthorized-replication)
                 (send-err! res 403 "unauthorized-replication"))
-            (let [{:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature]}
-                  (server-shared/parse-relay-ack-inputs
-                   {:body-json (parse-node-json-buf body-buf)
-                    :query-params (core-infra/parse-query-params query-str)
-                    :header-fn #(get-header req %)})
-                  ack-ev (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
-                                  :timestamp-ms timestamp-ms :nonce nonce :signature signature
-                                  :current-epoch (current-finalized-epoch rt) :now-ms (.now js/Date)}
-                           (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-                           (pos? ack-broadcast-seq) (assoc :ack-broadcast-seq ack-broadcast-seq))
+            (let [parsed (server-shared/parse-relay-ack-inputs
+                          {:body-json (parse-node-json-buf body-buf)
+                           :query-params (core-infra/parse-query-params query-str)
+                           :header-fn #(get-header req %)})
+                  ack-ev (server-shared/build-relay-ack-event parsed (current-finalized-epoch rt) (.now js/Date))
                   r (reduce-relay-atom! relay-atom ack-ev)]
               (if-not (:ok? r)
-                (send-json! res (if (= :poll-epoch-unsynced (:error r)) 503 403) (:response r))
+                (send-json! res (server-shared/relay-auth-error-status (:error r)) (:response r))
                 (do (when-not (:replicated? rep-auth) (replicate-relay-to-peers! rt "/relay/v1/ack" body-buf))
                     (send-json! res 200 (:response r)))))))))
 
@@ -3016,18 +2767,20 @@
                         eff-nonce (or nonce (str (.now js/Date)))
                         burn-fl (long (or (get-in (:config rt) [:burn-floor]) (get-in (:config rt) [:min-signaling-burn]) 100))
                         bootstrap-dom (or (:bootstrap (:config rt)) (:domain (:config rt)) "bitecho.org")
-                        vnode (:validator-node rt)]
+                        vnode (:validator-node rt)
+                        reply! (fn [snaps ep]
+                                 (send-json! res 200
+                                             (server-shared/build-relay-chain-state-response
+                                              {:pubkey effective-pk :snapshots snaps :epoch ep
+                                               :min-signaling-burn burn-fl :bootstrap bootstrap-dom})))]
                     (if (and vnode effective-pk)
                       (fetch-node-validator-chain-state-snapshots!
                        rt effective-pk eff-nonce {:local-only? local-only?}
                        (fn [snapshots]
                          (let [fin-ep (long (or (:last-executed-finalized-epoch @(:state-atom vnode)) @(:epoch-atom rt) 1))]
                            (reset! (:epoch-atom rt) fin-ep)
-                           (send-json! res 200 {:ok true :pubkey effective-pk :snapshots (vec (or snapshots []))
-                                                :epoch fin-ep :min_signaling_burn burn-fl :bootstrap bootstrap-dom}))))
-                      (send-json! res 200 {:ok true :pubkey effective-pk :snapshots []
-                                           :epoch (long (or @(:epoch-atom rt) 1))
-                                           :min_signaling_burn burn-fl :bootstrap bootstrap-dom})))))))]
+                           (reply! snapshots fin-ep))))
+                      (reply! [] (long (or @(:epoch-atom rt) 1)))))))))]
       (if (= method "POST")
         (with-node-bounded-body! req res 65536 process-chain-state!)
         (process-chain-state! nil)))
@@ -3099,18 +2852,14 @@
                     (send-json! res (:status sub-res) (:body sub-res)))))))))
 
       (read-method? method)
-      (let [r (when dir-path
-                (let [r1 (resolve-path-blob! rt (str "dir/" net-uri "/" dir-path) now-ms)]
-                  (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" dir-path) now-ms))))]
-        (if (and r (:ok? r))
-          (let [blob (:blob r)
-                buf (u8->buf (:blob/bytes blob))
-                ct (if (= "application/fressian" (:blob/media-type blob))
-                     "application/fressian"
-                     "application/json; charset=utf-8")]
-            (.writeHead res 200 #js {"Content-Type" ct "Cache-Control" "public, max-age=60" "Content-Length" (.-length buf)})
-            (end-res! res method buf))
-          (send-err! res 404 "nickname-not-found" :nickname dir-path :path dir-path :network_uri net-uri)))
+      (server-shared/execute-directory-get!
+       {:net-uri net-uri :dir-path dir-path
+        :resolve-path! #(resolve-path-blob! rt % now-ms)
+        :send-ok! (fn [ct bs]
+                    (let [buf (u8->buf bs)]
+                      (.writeHead res 200 #js {"Content-Type" ct "Cache-Control" "public, max-age=60" "Content-Length" (.-length buf)})
+                      (end-res! res method buf)))
+        :send-not-found! #(send-err! res 404 "nickname-not-found" :nickname dir-path :path dir-path :network_uri net-uri)})
 
       :else
       (send-405! res))))
@@ -3141,27 +2890,11 @@
         def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
         dl-atom (or (:datalog-conn-atom rt) (root-key-cursor :datalog-conn))
         base-cfg (or (:config rt) {})
-        eff-config (cond-> base-cfg
-                     (empty? (:trusted-dac-anchors base-cfg))
-                     (assoc :trusted-dac-anchors
-                            (into (transport-rpc/resolve-trusted-dac-anchors base-cfg (subnet-st-fn))
-                                  [core-infra/k-node1-validator-pubkey
-                                   core-infra/k-node2-validator-pubkey
-                                   core-infra/k-node3-validator-pubkey]))
-                     (some? (:paid-reads-enabled? rt))
-                     (assoc :paid-reads-enabled? (boolean (:paid-reads-enabled? rt)))
-                     (and (nil? (:datalog-ech-cost-opts base-cfg)) (:datalog-ech-cost-opts rt))
-                     (assoc :datalog-ech-cost-opts (:datalog-ech-cost-opts rt))
-                     (and (nil? (:datalog-require-paid? base-cfg)) (:datalog-require-paid? rt))
-                     (assoc :datalog-require-paid? (:datalog-require-paid? rt)))]
+        eff-config (server-shared/build-effective-rpc-config base-cfg rt (subnet-st-fn) true)]
     (rpc-server-ctx/build-server-rpc-ctx
      {:runtime-name "nodejs"
       :config eff-config
-      :node-role (if (or (:validator-node rt)
-                         (= :validator (:role rt))
-                         (= :validator (:role base-cfg)))
-                   :validator
-                   :relay)
+      :node-role (server-shared/resolve-server-node-role rt base-cfg)
       :trusted-socket-addr-default (:trusted-socket-addr base-cfg)
       :subnet-read-fn subnet-st-fn
       :rotation-registry-fn #(live-rotation-registry rt)
@@ -3310,15 +3043,8 @@
                                  :relay-ack {:ok? (boolean (:ok? r true)) :data {:acked_seq (:ack-seq built)}}))))))
       :hmac-salt-fn #(server-shared/resolve-or-init-hmac-salt! base-cfg def-atom)
       :dl-run-fn (fn [dl-req _cfg]
-                   (let [cur-conn (let [v @dl-atom]
-                                    (if (and (map? v) (map? (:datalog v)) (map? (:limits v)))
-                                      v
-                                      (cap-dl/init-datalog-conn {:limits (:datalog-limits base-cfg)})))
-                         cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
-                         res (cap-dl/run-mode-b-server-query cur-conn cur-def dl-req)]
-                     (reset! dl-atom (:conn-state res))
-                     (swap! def-atom assoc :defense-state (:defense-state res))
-                     res))
+                   (server-shared/run-mode-b-datalog-step!
+                    dl-atom def-atom dl-req {:datalog-limits (:datalog-limits base-cfg)}))
       :dl-query-fn (fn [db q paid?]
                      (try
                        (dq/q db q {:allow-partial? true :allow-full-scan? paid?})
@@ -3467,60 +3193,35 @@
 (defn- handle-faucet-endpoint!
   [req res rt faucet-atom clean-path query-str method]
   (let [now-ms (.now js/Date)
-        config (:config rt)
         publish-nullifier! (fn [r]
                              (when (and (:nullifier-blob r) (:nullifier-pointer r))
                                (submit-subnet-event! rt {:type :put-blob :blob (:nullifier-blob r) :sender (:default-sender rt) :now-ms now-ms})
                                (submit-subnet-event! rt {:type :publish-pointer :pointer (:nullifier-pointer r) :sender (:default-sender rt) :now-ms now-ms})))]
-    (cond
-      (= clean-path "/faucet/v1/challenge")
-      (let [_ (poll-standalone-faucet-epoch! rt)
-            qparams (core-infra/parse-query-params query-str)
-            issue! (fn [body-buf _]
-                     (let [body-json (parse-node-json-buf body-buf)
-                           net-uri (or (get body-json "network_uri") (get qparams "network_uri")
-                                       (:network-uri config) "devnet.bitecho.org")
-                           ch (:challenge (state-root/swap-transition!
-                                           faucet-atom #(let [r (faucet/issue-faucet-challenge % {:network-uri net-uri} now-ms)]
-                                                          [(:state r) r])))]
-                       (send-json! res 200 {:ok true :challenge ch})))]
-        (if (= method "POST") (read-req-body-bounded! req 16384 issue!) (issue! nil false)))
-
-      (= clean-path "/faucet/v1/claim")
-      (if (not= method "POST")
-        (send-405! res)
-        (with-node-bounded-body!
-          req res 65536
-          (fn [body-buf]
-            (let [claim-req (server-shared/build-faucet-claim-req
-                             (parse-node-json-buf body-buf)
-                             {:default-net-uri (:network-uri config) :epoch (current-finalized-epoch rt)})
-                  claim-res (state-root/swap-transition!
-                             faucet-atom #(let [r (faucet/reduce-faucet-claim % claim-req now-ms)] [(:state r) r]))
-                  {:keys [status body]} (server-shared/build-faucet-claim-response claim-res)]
-              (when (:ok? claim-res) (publish-nullifier! claim-res))
-              (send-json! res status body)))))
-
-      (= clean-path "/faucet/v1/spend-dac")
-      (if (not= method "POST")
-        (send-405! res)
-        (do
-          (when (<= (current-finalized-epoch rt) 1) (poll-standalone-faucet-epoch! rt))
-          (with-node-bounded-body!
-            req res 65536
-            (fn [body-buf]
-              (let [sd-req (server-shared/build-faucet-spend-dac-req
-                            (parse-node-json-buf body-buf)
-                            {:default-net-uri (:network-uri config) :epoch (current-finalized-epoch rt)})
-                    sd-res (state-root/swap-transition!
-                            faucet-atom #(let [r (faucet/reduce-faucet-spend-dac-issue % sd-req now-ms)] [(:state r) r]))
-                    fwd-targets (when (:ok? sd-res)
-                                  (let [ft (forward-faucet-spend-dac-issue! rt sd-res)] (publish-nullifier! sd-res) ft))
-                    {:keys [status body]} (server-shared/build-faucet-spend-dac-response sd-res {:fwd-targets fwd-targets})]
-                (send-json! res status body))))))
-
-      :else
-      (send-err! res 404 "not-found" :path clean-path))))
+    (server-shared/execute-faucet-endpoint!
+     {:clean-path clean-path
+      :method (keyword method)
+      :config (:config rt)
+      :faucet-atom faucet-atom
+      :query-params (core-infra/parse-query-params query-str)
+      :now-ms now-ms
+      :on-before-challenge! #(poll-standalone-faucet-epoch! rt)
+      :on-before-spend-dac! #(when (<= (current-finalized-epoch rt) 1) (poll-standalone-faucet-epoch! rt))
+      :read-body! (fn [max-b fail-413? cb]
+                    (if fail-413?
+                      (with-node-bounded-body! req res max-b cb)
+                      (read-req-body-bounded! req max-b (fn [b _] (cb b)))))
+      :parse-json-fn parse-node-json-buf
+      :resolve-claim-epoch-fn #(current-finalized-epoch rt)
+      :resolve-spend-dac-epoch-fn (fn [_] (current-finalized-epoch rt))
+      :step-faucet! (fn [fa f] (state-root/swap-transition! fa #(let [r (f %)] [(:state r) r])))
+      :on-claim-ok! publish-nullifier!
+      :on-spend-dac-ok! (fn [sd-res]
+                          (let [ft (forward-faucet-spend-dac-issue! rt sd-res)]
+                            (publish-nullifier! sd-res)
+                            ft))
+      :send-json! #(send-json! res %1 %2)
+      :send-405! #(send-405! res)
+      :send-404! #(send-err! res 404 "not-found" :path clean-path)})))
 
 (defn- check-node-legacy-http-sunset!
   [res rt clean-path proceed!]
@@ -3615,14 +3316,8 @@
                  (let [raw-str (if (and body-buf (pos? (.-length body-buf)))
                                  (.toString body-buf "utf8")
                                  "")
-                       ptr-map (try
-                                 (let [trimmed (str/trim raw-str)]
-                                   (when-not (str/blank? trimmed)
-                                     (if (str/starts-with? trimmed "{:")
-                                       (edn/read-string {:readers {}} trimmed)
-                                       (let [parsed (js->clj (js/JSON.parse trimmed) :keywordize-keys true)]
-                                         (if (map? (:pointer parsed)) (:pointer parsed) parsed)))))
-                                 (catch :default _ nil))
+                       ptr-map (server-shared/parse-config-pointer-body
+                                raw-str #(js->clj (js/JSON.parse %) :keywordize-keys true))
                        vnode (:validator-node rt)
                        sa (or (when vnode (:state-atom vnode)) (:state-atom rt))
                        dispatch! (when vnode (:dispatch-event! vnode))]
@@ -3636,22 +3331,13 @@
                      :else
                      (let [chk (deploy/stage-config-pointer
                                 @sa ptr-map
-                                (core-infra/resolve-full-node-stage-admission-epoch @sa))]
+                                (core-infra/resolve-full-node-stage-admission-epoch @sa))
+                           {:keys [status body]} (server-shared/build-config-stage-response chk)]
                        (if-not (:ok? chk)
-                         (do
-                           (doseq [eff (:effects chk)]
-                             (log-diagnostic! eff))
-                           (send-json! res 403 {:ok false :error (name (err-or chk :config-pointer-rejected))}))
-                         (do
-                           (when-not (:idempotent? chk)
-                             (dispatch! {:type :stage-config-pointer :pointer ptr-map}))
-                           (let [p (:pointer chk)]
-                             (send-json! res 200 {:ok true
-                                                  :staged true
-                                                  :idempotent (boolean (:idempotent? chk))
-                                                  :config_hash (:config-hash p)
-                                                  :seq (:seq p)
-                                                  :activate_at_epoch (:activate-at-epoch p)})))))))))))))
+                         (doseq [eff (:effects chk)] (log-diagnostic! eff))
+                         (when-not (:idempotent? chk)
+                           (dispatch! {:type :stage-config-pointer :pointer ptr-map})))
+                       (send-json! res status body))))))))))
 
       (and (read-method? method) (= clean-path "/healthz"))
       (send-json! res 200 {:ok true
@@ -3678,22 +3364,8 @@
           (let [cached (:status-snapshot-cache @runtime-metrics-atom)
                 fresh-json (if (and (:json cached) (< (- now-ms (long (:updated-at-ms cached 0))) 5000))
                              (:json cached)
-                             (let [sub (subnet-st rt)
-                                   le (:leader-election sub)
-                                   peers (get-in (:config rt) [:cluster :nodes] {})
-                                   fin-ep (current-finalized-epoch rt)
-                                   relays (mapv (fn [[nid cfg]]
-                                                  {:url (or (:http-url cfg) (str "https://" (name nid) ".bitecho.org"))
-                                                   :status (if (contains? (or (:healthy-nodes le) #{}) nid) :healthy :degraded)
-                                                   :ewma-rtt-ms 0.0
-                                                   :finalized-epoch fin-ep})
-                                                peers)
-                                   rel-seq (long0 (get-in sub [:data :pointers ["bitecho.org/infra" "web/app/release"] :pointer/seq]))
-                                   snap (incident/build-status-snapshot
-                                         {:finalized-epoch fin-ep
-                                          :release-seq rel-seq
-                                          :relays relays
-                                          :updated-at-ms now-ms})
+                             (let [snap (server-shared/build-public-status-snapshot
+                                         (subnet-st rt) (:config rt) (current-finalized-epoch rt) now-ms)
                                    j (js/JSON.stringify (clj->js snap))]
                                (swap! runtime-metrics-atom
                                       status-core/transition-full-node-runtime-metrics
@@ -3748,10 +3420,8 @@
       ;; On plain HTTP (:80) when HTTPS is active, redirect remaining paths with 308
       (and (not https?) bound-https-port (pos? bound-https-port)
            (get-in config [:http :redirect-http-to-https?] true))
-      (let [host-hdr (or (get-header req "host") (:domain config) "localhost")
-            host (first (str/split host-hdr #":"))
-            port-suf (if (not= bound-https-port 443) (str ":" bound-https-port) "")
-            loc (str "https://" host port-suf raw-url)]
+      (let [loc (server-shared/build-https-redirect-location
+                 (get-header req "host") (:domain config) bound-https-port raw-url)]
         (.writeHead res 308 #js {"Location" loc "Connection" "close"})
         (.end res))
 
@@ -3834,22 +3504,13 @@
                            (js/clearTimeout t))))
         cleanup-pair! (fn []
                         (clear-timer!)
-                        (when client-sock
-                          (try (.unpipe client-sock backend-sock)
-                               (catch :default e (diag-cleanup-err! "unpipe-client" e)))
-                          (try (.removeAllListeners client-sock "drain")
-                               (catch :default e (diag-cleanup-err! "rm-drain-client" e)))
-                          (when (.-destroyed client-sock)
-                            (try (.removeAllListeners client-sock)
-                                 (catch :default e (diag-cleanup-err! "rm-all-client" e)))))
-                        (when backend-sock
-                          (try (.unpipe backend-sock client-sock)
-                               (catch :default e (diag-cleanup-err! "unpipe-backend" e)))
-                          (try (.removeAllListeners backend-sock "drain")
-                               (catch :default e (diag-cleanup-err! "rm-drain-backend" e)))
-                          (when (.-destroyed backend-sock)
-                            (try (.removeAllListeners backend-sock)
-                                 (catch :default e (diag-cleanup-err! "rm-all-backend" e)))))
+                        (doseq [[label ^js s ^js peer] [["client" client-sock backend-sock]
+                                                        ["backend" backend-sock client-sock]]
+                                :when s]
+                          (try (.unpipe s peer) (catch :default e (diag-cleanup-err! (str "unpipe-" label) e)))
+                          (try (.removeAllListeners s "drain") (catch :default e (diag-cleanup-err! (str "rm-drain-" label) e)))
+                          (when (.-destroyed s)
+                            (try (.removeAllListeners s) (catch :default e (diag-cleanup-err! (str "rm-all-" label) e)))))
                         (swap! runtime-metrics-atom update :passthrough-registry
                                (fn [reg]
                                  (-> reg
@@ -3857,63 +3518,40 @@
                                      (update :draining-order #(vec (remove (fn [id] (= id pair-id)) %)))))))
         sock-for (fn ^js [side] (if (= side :client) client-sock backend-sock))
         force-destroy-both! (fn []
-                              (when (and client-sock (not (.-destroyed client-sock)))
-                                (try (.destroy client-sock)
-                                     (catch :default e (diag-cleanup-err! "destroy-client" e))))
-                              (when (and backend-sock (not (.-destroyed backend-sock)))
-                                (try (.destroy backend-sock)
-                                     (catch :default e (diag-cleanup-err! "destroy-backend" e))))
+                              (doseq [[label ^js s] [["client" client-sock] ["backend" backend-sock]]
+                                      :when (and s (not (.-destroyed s)))]
+                                (try (.destroy s) (catch :default e (diag-cleanup-err! (str "destroy-" label) e))))
                               (cleanup-pair!))
         step! (fn step! [ev]
-                (let [effs-box (volatile! [])
-                      prev-phase (:phase @pair-atom)]
-                  (swap! pair-atom
-                         (fn [st]
-                           (let [[st' effs] (core-infra/transition-passthrough-pair st ev)]
-                             (vreset! effs-box effs)
-                             st')))
-                  (let [next-phase (:phase @pair-atom)]
-                    (when (and (not= prev-phase :draining) (= next-phase :draining))
-                      (swap! drain-atom assoc :started-at (.now js/Date))
-                      (let [cap-res-box (volatile! nil)]
-                        (swap! runtime-metrics-atom update :passthrough-registry
-                               (fn [reg]
-                                 (let [r (core-infra/enforce-draining-pair-cap
-                                          (:draining-order reg)
-                                          pair-id
-                                          core-infra/default-max-draining-pairs)]
-                                   (vreset! cap-res-box r)
-                                   (assoc reg :draining-order (:draining-order r)))))
-                        (when-let [cap-res @cap-res-box]
-                          (doseq [ce (:effects cap-res)]
-                            (case (:effect ce)
-                              :diagnose
-                              (apply-shell-event! shell-atom {:type :drop :reason (:reason ce) :detail (str (:evicted-pair-id ce))})
-                              :force-destroy-pair
-                              (when-let [f (get-in @runtime-metrics-atom [:passthrough-registry :active-pairs (:pair-id ce)])]
-                                (f))
-                              nil)))))
-                    (when (= next-phase :closed)
-                      (cleanup-pair!)))
-                  (doseq [eff @effs-box]
+                (let [prev-phase (:phase @pair-atom)
+                      effs (server-shared/step-atom-pair! pair-atom #(core-infra/transition-passthrough-pair % ev))
+                      next-phase (:phase @pair-atom)]
+                  (when (and (not= prev-phase :draining) (= next-phase :draining))
+                    (swap! drain-atom assoc :started-at (.now js/Date))
+                    (when-let [cap-res (server-shared/step-atom-in!
+                                        runtime-metrics-atom [:passthrough-registry]
+                                        (fn [reg]
+                                          (let [r (core-infra/enforce-draining-pair-cap
+                                                   (:draining-order reg) pair-id core-infra/default-max-draining-pairs)]
+                                            [(assoc reg :draining-order (:draining-order r)) r])))]
+                      (doseq [ce (:effects cap-res)]
+                        (case (:effect ce)
+                          :diagnose (apply-shell-event! shell-atom {:type :drop :reason (:reason ce) :detail (str (:evicted-pair-id ce))})
+                          :force-destroy-pair (when-let [f (get-in @runtime-metrics-atom [:passthrough-registry :active-pairs (:pair-id ce)])] (f))
+                          nil))))
+                  (when (= next-phase :closed) (cleanup-pair!))
+                  (doseq [eff effs]
                     (case (:effect eff)
-                      (:clear-drain-timeout :cancel-drain-timeout)
-                      (clear-timer!)
-
+                      (:clear-drain-timeout :cancel-drain-timeout) (clear-timer!)
                       :end-socket
                       (let [^js s (sock-for (:side eff))]
                         (when (and s (not (.-destroyed s)) (not (.-writableEnded s)))
-                          (try (.end s)
-                               (catch :default e (diag-cleanup-err! "end-socket" e)))))
-
+                          (try (.end s) (catch :default e (diag-cleanup-err! "end-socket" e)))))
                       :destroy-socket
                       (let [^js s (sock-for (:side eff))]
                         (when (and s (not (.-destroyed s)))
-                          (try (.removeAllListeners s "drain")
-                               (catch :default e (diag-cleanup-err! "rm-drain-destroy" e)))
-                          (try (.destroy s)
-                               (catch :default e (diag-cleanup-err! "destroy-socket" e)))))
-
+                          (try (.removeAllListeners s "drain") (catch :default e (diag-cleanup-err! "rm-drain-destroy" e)))
+                          (try (.destroy s) (catch :default e (diag-cleanup-err! "destroy-socket" e)))))
                       :schedule-drain-timeout
                       (do
                         (clear-timer!)
@@ -3921,63 +3559,36 @@
                               ms (long (or (:timeout-ms eff) core-infra/default-passthrough-drain-timeout-ms))
                               ^js t (js/setTimeout
                                      (fn []
-                                       (let [prev (swap-prev! drain-atom assoc :timer nil)]
-                                         (when (:timer prev)
-                                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long0 %))))))
+                                       (when (:timer (swap-prev! drain-atom assoc :timer nil))
+                                         (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long0 %)))))
                                        (step! {:type :drain-timeout :side side :generation 1}))
                                      ms)]
                           (when (.-unref t) (.unref t))
                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] inc0)
                           (swap! drain-atom assoc :timer t)))
-
                       :diagnose
                       (apply-shell-event! shell-atom
                                           (cond-> {:type :drop :reason (:reason eff)}
                                             (:detail eff) (assoc :detail (:detail eff))
                                             (:side eff) (assoc :side (:side eff))))
-
                       nil))))]
     ;; Register in body (NEVER via `_ (swap! ...)` in let bindings, which causes V8's shared
     ;; Context to retain the entire prior `@runtime-metrics-atom` snapshot transitively!)
     (swap! runtime-metrics-atom assoc-in [:passthrough-registry :active-pairs pair-id] force-destroy-both!)
-    (.on client-sock "drain"
-         (fn []
-           (when (= :draining (:phase @pair-atom))
-             (step! {:type :drain-progress
-                     :side :client
-                     :elapsed-ms (- (.now js/Date) (long (or (:started-at @drain-atom) (.now js/Date))))
-                     :generation 1}))))
-    (.on backend-sock "drain"
-         (fn []
-           (when (= :draining (:phase @pair-atom))
-             (step! {:type :drain-progress
-                     :side :backend
-                     :elapsed-ms (- (.now js/Date) (long (or (:started-at @drain-atom) (.now js/Date))))
-                     :generation 1}))))
-    (.on client-sock "error"
-         (fn [^js e] (step! {:type :socket-error :side :client :detail (.-message e) :generation 1})))
-    (.on backend-sock "error"
-         (fn [^js e] (step! {:type :socket-error :side :backend :detail (.-message e) :generation 1})))
-    (.once client-sock "finish"
-           (fn [] (step! {:type :socket-finish :side :client :generation 1})))
-    (.once backend-sock "finish"
-           (fn [] (step! {:type :socket-finish :side :backend :generation 1})))
-    (.once client-sock "close"
-           (fn [had-err?]
-             (step! {:type :socket-close
-                     :side :client
-                     :had-error? (boolean had-err?)
-                     :peer-writable-finished? (boolean (or (.-writableFinished backend-sock)
-                                                           (.-destroyed backend-sock)))
-                     :generation 1})))
-    (.once backend-sock "close"
-           (fn [had-err?]
-             (step! {:type :socket-close
-                     :side :backend
-                     :had-error? (boolean had-err?)
-                     :peer-writable-finished? (boolean (or (.-writableFinished client-sock)
-                                                           (.-destroyed client-sock)))
-                     :generation 1})))
+    (doseq [[side ^js s ^js peer] [[:client client-sock backend-sock] [:backend backend-sock client-sock]]]
+      (.on s "drain"
+           (fn []
+             (when (= :draining (:phase @pair-atom))
+               (step! {:type :drain-progress :side side
+                       :elapsed-ms (- (.now js/Date) (long (or (:started-at @drain-atom) (.now js/Date))))
+                       :generation 1}))))
+      (.on s "error" (fn [^js e] (step! {:type :socket-error :side side :detail (.-message e) :generation 1})))
+      (.once s "finish" (fn [] (step! {:type :socket-finish :side side :generation 1})))
+      (.once s "close"
+             (fn [had-err?]
+               (step! {:type :socket-close :side side :had-error? (boolean had-err?)
+                       :peer-writable-finished? (boolean (or (.-writableFinished peer) (.-destroyed peer)))
+                       :generation 1}))))
     (.pipe client-sock backend-sock)
     (.pipe backend-sock client-sock)))
 
@@ -4293,127 +3904,27 @@
   (fressian/make-reusable-writer 65536))
 
 (defn- maybe-refresh-post-gc-anchor!
-  "BIP-028 Phase 4 (Axiom L4): When `--expose-gc` is available and >= 30s has elapsed since
-   the last anchor (or on first boot), runs `global.gc()` twice (draining V8's async
-   ArrayBufferSweeper) and records the exact post-GC live `ArrayBuffer` mass + attributed
-   bytes. Between 30s ticks, if V8 sweeps further (`current-ab < last-post-gc-ab`), snaps the
-   floor down to the lower post-sweep mass. Never masks a live leak: any leak surviving GC
-   raises `last-post-gc-ab`, resetting `v8-pending-gc-ab-bytes` to 0."
-  ([attributed-bytes]
-   (maybe-refresh-post-gc-anchor! attributed-bytes nil))
+  ([attributed-bytes] (maybe-refresh-post-gc-anchor! attributed-bytes nil))
   ([attributed-bytes current-ab]
-   (let [gc-fn (aget js/globalThis "gc")
-         now-ms (.now js/Date)
-         cur (:post-gc-anchor @runtime-metrics-atom)
-         ran-gc? (and (fn? gc-fn)
-                      (or (nil? (:last-post-gc-ab cur))
-                          (>= (- now-ms (long0 (:last-gc-ms cur))) 30000)))]
-     (cond
-       ran-gc?
-       (try
-         (gc-fn)
-         (gc-fn)
-         (let [post-ab (long0 (.-arrayBuffers (.memoryUsage js/process)))]
-           (swap! runtime-metrics-atom
-                  status-core/transition-full-node-runtime-metrics
-                  {:type :post-gc-anchor-reset
-                   :ab post-ab
-                   :attr (long0 attributed-bytes)
-                   :now-ms now-ms}))
-         (catch :default _ nil))
-
-       (and (number? current-ab)
-            (number? (:last-post-gc-ab cur))
-            (< (long current-ab) (long (:last-post-gc-ab cur))))
-       (swap! runtime-metrics-atom
-              status-core/transition-full-node-runtime-metrics
-              {:type :post-gc-anchor-snap-down
-               :ab (long current-ab)
-               :attr (long0 attributed-bytes)})
-
-       :else nil)
-     (assoc (:post-gc-anchor @runtime-metrics-atom) :just-ran-gc? (boolean ran-gc?)))))
+   (server-shared/refresh-post-gc-anchor!
+    #(:post-gc-anchor @runtime-metrics-atom)
+    (fn [ab attr now-ms]
+      (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics
+             {:type :post-gc-anchor-reset :ab ab :attr attr :now-ms now-ms}))
+    (fn [ab attr]
+      (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics
+             {:type :post-gc-anchor-snap-down :ab ab :attr attr}))
+    attributed-bytes current-ab (.now js/Date))))
 
 (defn- sample-or-init-runtime-baseline-ab-bytes
-  "BIP-028 Phase 4: Measures Node.js/V8 runtime baseline ArrayBuffer bytes during the first
-   90s post-boot warmup (post-GC only, excluding already-attributed app buckets so it NEVER
-   double-counts), hard-capped at 512 KiB (empirically proven: Node Buffer allocPool slabs +
-   libuv UDP/TCP/HTTP recv slabs + V8/Node runtime tables), then frozen permanently."
-  ([current-ab app-buckets-bytes]
-   (sample-or-init-runtime-baseline-ab-bytes current-ab app-buckets-bytes false))
+  ([current-ab app-buckets-bytes] (sample-or-init-runtime-baseline-ab-bytes current-ab app-buckets-bytes false))
   ([current-ab app-buckets-bytes post-gc?]
-   (let [now-ms (.now js/Date)
-         updated (swap! runtime-metrics-atom
-                        status-core/transition-full-node-runtime-metrics
-                        {:type :sample-runtime-baseline-ab
-                         :current-ab current-ab
-                         :app-buckets-bytes app-buckets-bytes
-                         :now-ms now-ms
-                         :post-gc? (boolean post-gc?)})]
+   (let [updated (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics
+                        {:type :sample-runtime-baseline-ab :current-ab current-ab
+                         :app-buckets-bytes app-buckets-bytes :now-ms (.now js/Date) :post-gc? (boolean post-gc?)})]
      (long0 (get-in updated [:runtime-baseline-ab :bytes])))))
 
-(defn- measure-ab-bytes-dedup
-  "BIP-028 Phase 4: Bounded, ArrayBuffer-identity-deduplicated walker that sums live
-   `ArrayBuffer` / `Uint8Array` / `Buffer` bytes retained under `roots` (including `IDeref`
-   atoms and JS objects/deftypes) using shared `js/Set`s so views never double-count."
-  [seen-bufs roots]
-  (let [total (volatile! 0)
-        visited (volatile! 0)
-        visited-objs (js/Set.)
-        max-nodes 25000
-        add-ab! (fn [ab]
-                  (when (and ab (not (.has seen-bufs ab)))
-                    (.add seen-bufs ab)
-                    (vswap! total + (long0 (.-byteLength ab)))))]
-    (letfn [(walk! [x depth]
-              (when (and (some? x) (< depth 20) (< @visited max-nodes))
-                (vswap! visited inc)
-                (cond
-                  (instance? js/ArrayBuffer x)
-                  (add-ab! x)
-
-                  (js/ArrayBuffer.isView x)
-                  (add-ab! (.-buffer x))
-
-                  (satisfies? IDeref x)
-                  (when-not (.has visited-objs x)
-                    (.add visited-objs x)
-                    (walk! @x (inc depth)))
-
-                  (map? x)
-                  (when-not (.has visited-objs x)
-                    (.add visited-objs x)
-                    (doseq [[k v] x]
-                      (when (< @visited max-nodes)
-                        (walk! k (inc depth))
-                        (walk! v (inc depth)))))
-
-                  (coll? x)
-                  (when-not (.has visited-objs x)
-                    (.add visited-objs x)
-                    (doseq [item x]
-                      (when (< @visited max-nodes)
-                        (walk! item (inc depth)))))
-
-                  (js/Array.isArray x)
-                  (when-not (.has visited-objs x)
-                    (.add visited-objs x)
-                    (dotimes [i (min 256 (.-length x))]
-                      (when (< @visited max-nodes)
-                        (walk! (aget x i) (inc depth)))))
-
-                  (and (object? x) (not (string? x)) (not (keyword? x)) (not (symbol? x)))
-                  (when-not (.has visited-objs x)
-                    (.add visited-objs x)
-                    (let [ks (try (js/Object.keys x) (catch :default _ #js []))]
-                      (dotimes [i (min 64 (.-length ks))]
-                        (when (< @visited max-nodes)
-                          (walk! (gobj/get x (aget ks i)) (inc depth))))))
-
-                  :else nil)))]
-      (doseq [r roots]
-        (walk! r 0))
-      @total)))
+(def ^:private measure-ab-bytes-dedup server-shared/measure-ab-bytes-dedup)
 
 (defn- encode-snapshot-chunked-async!
   "BIP-027 S2 / BIP-028 Phase 4: Cooperatively encodes `safe-state` to standard Fressian bytes using
@@ -4940,343 +4451,190 @@
 
 (defn- make-node-agent-connection-handler
   [ctx peer-ice-pwds]
-  (let [{:keys [state-atom agent-conns identity]} ctx]
-    (fn [agent-node]
-      (let [remote-ip (defense/extract-transport-ip
-                       (or (when-let [ra (:remote-addr agent-node)]
-                             (if (satisfies? IDeref ra) @ra ra))
-                           (:routing-key agent-node)))
-            active-cnt (if agent-conns
-                         (core-mesh/live-agent-conns-count @agent-conns)
-                         0)
-            now-ms (.now js/Date)
-            bypass-ck? (server-shared/should-bypass-agent-pre-auth-cookie? agent-node)
-            conn-def-box (volatile! nil)
-            _ (swap! runtime-metrics-atom update :defense-state
-                     (fn [dst]
-                       (let [[dst0 _ p-effs] (defense/update-adaptive-pressure
-                                              dst {:relay-legs-active active-cnt
-                                                   :now-ms now-ms})
-                             [dst1 ck-dec ck-effs] (if bypass-ck?
-                                                     [dst0 {:action :allow :cookie-required? false} []]
-                                                     (defense/evaluate-dtls-pre-auth-cookie
-                                                      dst0 {:transport-ip remote-ip
-                                                            :cookie (:pre-auth-cookie agent-node)
-                                                            :now-ms now-ms}))]
-                         (if (not= :allow (:action ck-dec))
-                           (do
-                             (vreset! conn-def-box [ck-dec (into (vec p-effs) ck-effs)])
-                             dst1)
-                           (let [[dst2 dec effs] (defense/evaluate-dtls-ingress-connect
-                                                  dst1 {:transport-ip remote-ip
-                                                        :route "/dtls/agent-connect"
-                                                        :now-ms now-ms})]
-                             (vreset! conn-def-box [dec (into (into (vec p-effs) ck-effs) effs)])
-                             dst2)))))
-            [conn-dec conn-effs] @conn-def-box
-            _ (doseq [eff conn-effs]
-                (log-diagnostic! eff))]
-        (cond
-          (contains? #{:drop :ban :challenge} (:action conn-dec))
-          (safe-close-dc! agent-node)
-
-          (>= active-cnt state-root/default-max-agent-conns)
-          (do
-            (log-diag! :agent-conn-cap-exceeded :active active-cnt :cap state-root/default-max-agent-conns)
-            (safe-close-dc! agent-node))
-
-          :else
-          (let [conn-key (make-io-cell [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq inc0))])
-                init-gen (server-shared/next-agent-conn-generation (when agent-conns @agent-conns))
-                node-gen (make-io-cell init-gen)
-                first-frame-seen? (make-io-cell false)]
-            (when-let [sh (:source-hash conn-dec)]
-              (swap! runtime-metrics-atom assoc-in [:anon-source-hashes @conn-key] sh))
-            (try (api/set-max-message-size! agent-node) (catch :default _ nil))
-            (when agent-conns
-              (apply-mesh-conn-event! agent-conns @conn-key
-                                      {:type :accept-started :generation @node-gen :node agent-node :channel-id 0}))
-            (api/set-callbacks!
-             agent-node
-             (assoc (server-shared/make-agent-open-callbacks
-                     {:agent-conns agent-conns
-                      :conn-key-fn #(deref conn-key)
-                      :node-gen-fn #(deref node-gen)
-                      :agent-node agent-node
-                      :apply-event! apply-mesh-conn-event!
-                      :replay-gossip! #(replay-cached-gossip-to-agent! state-atom agent-conns %)})
-                    :on-message
-                    (fn [evt]
-                      (let [cid (server-shared/extract-dc-channel-id evt)
-                            active? (or (nil? agent-conns)
-                                        (= agent-node (:node (get @agent-conns @conn-key))))]
-                        (if-not active?
-                          (when agent-conns
-                            (apply-mesh-conn-event! agent-conns @conn-key
-                                                    {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
-                          (let [payload (:payload evt)
-                                raw-len (long (cond
-                                                (nil? payload) 0
-                                                (fressian/bytes? payload) (.-length payload)
-                                                (string? payload) (.-length payload)
-                                                :else 0))
-                                auth? (not (core-mesh/anon-conn-key? @conn-key))
-                                first-unauth-frame? (and (not auth?) (not @first-frame-seen?))
-                                _ (reset! first-frame-seen? true)
-                                frame-def-box (volatile! nil)
-                                _ (swap! runtime-metrics-atom update :defense-state
-                                         (fn [dst]
-                                           (let [[dst' dec effs] (defense/evaluate-dtls-ingress-frame
-                                                                  dst {:transport-ip remote-ip
-                                                                       :raw-bytes-len raw-len
-                                                                       :authenticated? auth?
-                                                                       :first-frame-auth-probe? first-unauth-frame?
-                                                                       :route "/dtls/agent-frame"
-                                                                       :now-ms (.now js/Date)})]
-                                             (vreset! frame-def-box [dec effs])
-                                             dst')))
-                                [frame-dec frame-effs] @frame-def-box
-                                _ (doseq [eff frame-effs]
-                                    (log-diagnostic! eff))]
-                            (if (contains? #{:drop :ban} (:action frame-dec))
-                              (let [{:keys [close? effects]} (defense/dtls-frame-decision->shell-action
-                                                              frame-dec {:authenticated? auth? :invalid-frame? false})]
-                                (doseq [eff effects]
-                                  (log-diagnostic! eff))
-                                (when close?
-                                  (safe-close-dc! agent-node)))
-                              (let [unwrap-opts (server-shared/build-agent-unwrap-opts (:config ctx))
-                                    u-res (server-shared/unwrap-server-agent-event-and-track payload unwrap-opts)
-                                    m-res (record-node-env2-metric! (:metric-event u-res) ctx)
-                                    _ (when-let [d (:diagnose u-res)] (log-diagnostic! d))
-                                    unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))]
-                                (if-not unwrapped
-                                  (do
-                                    (let [inv-box (volatile! nil)]
-                                      (swap! runtime-metrics-atom update :defense-state
-                                             (fn [dst]
-                                               (let [[dst' dec effs] (defense/record-dtls-invalid-frame
-                                                                      dst {:transport-ip remote-ip
-                                                                           :authenticated? auth?
-                                                                           :route "/dtls/agent-frame"
-                                                                           :now-ms (.now js/Date)})]
-                                                 (vreset! inv-box [dec effs])
-                                                 dst')))
-                                      (let [[inv-dec inv-effs] @inv-box
-                                            {:keys [close? effects]} (defense/dtls-frame-decision->shell-action
-                                                                      inv-dec {:authenticated? auth? :invalid-frame? true})]
-                                        (doseq [eff (concat inv-effs effects)]
-                                          (log-diagnostic! eff))
-                                        (when close?
-                                          (safe-close-dc! agent-node))))
-                                    (when agent-conns
-                                      (apply-mesh-conn-event! agent-conns @conn-key
-                                                              {:type :invalid-frame :generation @node-gen :node agent-node :error "invalid-agent-envelope"})))
-                                  (do
-                                    (server-shared/apply-register-home-set-ice!
-                                     agent-node unwrapped peer-ice-pwds
-                                     {:max-pwds core-infra/default-max-peer-ice-pwds
-                                      :set-remote-ice! api/set-remote-ice-credentials!
-                                      :on-evict-diag! log-diagnostic!})
-                                    (let [sender (:sender unwrapped)
-                                          query-only? (= (:type unwrapped) :query-chain-state)
-                                          chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
-                                          rpc-req? (= (:type unwrapped) :rpc-req)
-                                          ephemeral-rpc? (or query-only? chunk-req? rpc-req?)]
-                                      (when (and ephemeral-rpc? (or sender query-only?) (core-mesh/anon-conn-key? @conn-key))
-                                        ;; One-shot ephemeral queries (including pre-unlock browser :query-chain-state)
-                                        ;; never earn shared-NAT DTLS auth credit, and clearing the ephemeral anon hash
-                                        ;; prevents false idle-reap strikes before close.
-                                        (swap! runtime-metrics-atom update :anon-source-hashes dissoc @conn-key))
-                                      (when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))
-                                        (let [old-key @conn-key
-                                              credit-established-auth!
-                                              (fn [anon-k]
-                                                (let [auth-now-ms (.now js/Date)
-                                                      auth-effs-box (volatile! [])]
-                                                  (swap! runtime-metrics-atom
-                                                         (fn [m]
-                                                           (let [sh (get-in m [:anon-source-hashes anon-k])
-                                                                 m1 (update m :anon-source-hashes dissoc anon-k)]
-                                                             (if (string? sh)
-                                                               (let [[dst' _ effs] (defense/record-dtls-auth-verified-with-effects
-                                                                                    (:defense-state m1)
-                                                                                    {:source-hash sh :now-ms auth-now-ms})]
-                                                                 (vreset! auth-effs-box (vec (or effs [])))
-                                                                 (assoc m1 :defense-state dst'))
-                                                               m1))))
-                                                  (doseq [eff @auth-effs-box]
-                                                    (log-diagnostic! eff))))]
-                                          (if agent-conns
-                                            (let [rebound (mesh-shared/apply-agent-sender-rebind!
-                                                           agent-conns old-key sender cid (.now js/Date)
-                                                           execute-mesh-conn-effects!
-                                                           {:max-tombstones core-mesh/default-max-agent-conn-tombstones})]
-                                              (when (= agent-node (:node rebound))
-                                                (credit-established-auth! old-key)
-                                                (reset! conn-key sender)
-                                                (reset! node-gen (long (or (:generation rebound) @node-gen)))
-                                                (replay-cached-gossip-to-agent! state-atom agent-conns sender)))
-                                            (do
-                                              (credit-established-auth! old-key)
-                                              (reset! conn-key sender)))))
-                                      (let [evt-type (:type unwrapped)
-                                            updated (when (and agent-conns
-                                                               (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
-                                                      (apply-mesh-conn-event! agent-conns @conn-key
-                                                                              {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
-                                            live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))
-                                            schedule-ephemeral-anon-close!
-                                            (fn []
-                                              (when (core-mesh/anon-conn-key? @conn-key)
-                                                (let [expected-k @conn-key
-                                                      expected-gen @node-gen]
-                                                  (js/setTimeout
-                                                   (fn []
-                                                     (let [dec (core-mesh/evaluate-ephemeral-anon-close
-                                                                @conn-key expected-k @node-gen expected-gen)]
-                                                       (if (:close? dec)
-                                                         (do
-                                                           (when agent-conns
-                                                             (apply-mesh-conn-event!
-                                                              agent-conns expected-k
-                                                              {:type :reap :generation expected-gen :now-ms (.now js/Date)}
-                                                              {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
-                                                           (safe-close-dc! agent-node))
-                                                         (log-diag! :ignored-stale-ephemeral-close
-                                                                    :detail (:reason dec)
-                                                                    :conn-key expected-k
-                                                                    :generation expected-gen))))
-                                                   core-mesh/default-ephemeral-anon-close-delay-ms))))]
-                                        (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
-                                          (log-diag! :ignored-stale
-                                                     :conn-key @conn-key
-                                                     :event-type evt-type
-                                                     :generation @node-gen)
-                                          (cond
-                                            rpc-req?
-                                            (let [effective-rt (or (when-let [ra (:rt-atom ctx)] @ra) ctx)
-                                                  effective-relay (or (:relay-atom effective-rt) (:relay-atom ctx))
-                                                  send-rpc-res!
-                                                  (fn [rpc-res]
-                                                    (try
-                                                      (api/send! agent-node (fressian/encode-wire rpc-res) cid)
-                                                      (catch :default e
-                                                        (log-diag! :wire-rpc-send-failed
-                                                                   :req-id (:req-id unwrapped)
-                                                                   :op (:op unwrapped)
-                                                                   :detail (.-message e))))
-                                                    (schedule-ephemeral-anon-close!))]
-                                              (cond
-                                                (and (= (:op unwrapped) :chain-state)
-                                                     (or (get-in unwrapped [:payload :pubkey])
-                                                         (get-in unwrapped [:payload :nonce]))
-                                                     (:validator-node effective-rt))
-                                                (let [payload (or (:payload unwrapped) {})
-                                                      effective-pk (or (:pubkey payload) (:default-sender effective-rt))
-                                                      eff-nonce (or (:nonce payload) (str (.now js/Date)))
-                                                      local-only? (boolean (or (:local-only? payload) (:local_only payload)))]
-                                                  (fetch-node-validator-chain-state-snapshots!
-                                                   effective-rt effective-pk eff-nonce {:local-only? local-only?}
-                                                   (fn [snapshots]
-                                                     (let [fin-ep (long (or (:last-executed-finalized-epoch @state-atom)
-                                                                            (current-finalized-epoch effective-rt)
-                                                                            1))]
-                                                       (send-rpc-res!
-                                                        (transport-rpc/make-rpc-res
-                                                         (:req-id unwrapped)
-                                                         true
-                                                         {:ok true
-                                                          :pubkey effective-pk
-                                                          :snapshots (vec (or snapshots []))
-                                                          :epoch fin-ep
-                                                          :node_id (name (or (:node-id effective-rt) (:node-id ctx) :ns3))}))))))
-
-                                                :else
-                                                (try
-                                                  (let [rpc-ctx (-> (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
-                                                                    (assoc :verified-sender sender
-                                                                           :require-verified-sender? true))
-                                                        rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
-                                                    (send-rpc-res! rpc-res))
-                                                  (catch :default e
-                                                    (let [detail (or (when e (.-message e)) (str e))]
-                                                      (log-diag! :wire-rpc-dispatch-failed
-                                                                 :req-id (:req-id unwrapped)
-                                                                 :op (:op unwrapped)
-                                                                 :detail detail)
-                                                      (send-rpc-res!
-                                                       (transport-rpc/make-rpc-res
-                                                        (:req-id unwrapped)
-                                                        false
-                                                        {:error :wire-rpc-dispatch-failed
-                                                         :detail detail})))))))
-
-                                            chunk-req?
-                                            (let [req-cid (str (:cid unwrapped))
-                                                  req-id (:req-id unwrapped)
-                                                  st @state-atom
-                                                  hot-bytes (get-in st [:data :blob-store :entries req-cid :bytes])
-                                                  send-res-map!
-                                                  (fn [res-map]
-                                                    (try
-                                                      (api/send! agent-node (fressian/encode-wire res-map) cid)
-                                                      (catch :default e
-                                                        (log-diag! :mesh-chunk-send-failed :cid req-cid :detail (.-message e))))
-                                                    (schedule-ephemeral-anon-close!))]
-                                              (if (fressian/bytes? hot-bytes)
-                                                (send-res-map! (deploy/serve-mesh-blob-chunk hot-bytes unwrapped))
-                                                (let [sdirs (vec (remove nil?
-                                                                         [(:state-dir ctx)
-                                                                          (get-in ctx [:config :state-dir])
-                                                                          (get-in ctx [:config :infra-state-dir])]))]
-                                                  (if (seq sdirs)
-                                                    (read-disk-blob-slice-async!
-                                                     sdirs req-cid (:offset unwrapped) (:length unwrapped) (:shell-atom ctx)
-                                                     #(send-res-map! (server-shared/build-disk-blob-chunk-res req-cid req-id %)))
-                                                    (send-res-map! (deploy/serve-mesh-blob-chunk nil unwrapped))))))
-
-                                            query-only?
-                                            (let [st @state-atom
-                                                  snapshot (when (and (map? st) (seq st))
-                                                             (core-mesh/build-validator-chain-state-snapshot st identity (:pubkey unwrapped) (:nonce unwrapped)))]
-                                              (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
-                                                (try
-                                                  (api/send! agent-node (fressian/encode-wire snapshot) cid)
-                                                  (catch :default e
-                                                    (log-diag! :agent-snapshot-send-failed :detail (.-message e)))))
-                                              (schedule-ephemeral-anon-close!))
-
-                                            :else
-                                            (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
-                                                             (let [cr (relay/check-gossip-wire-confidentiality
-                                                                       (:active-subnet-policies @runtime-metrics-atom)
-                                                                       (:payload evt))]
-                                                               (when-not (:ok? cr)
-                                                                 (log-diagnostic!
-                                                                  (merge {:effect :diagnose
-                                                                          :reason (err-or cr :cleartext-rejected-on-encrypted-subnet)
-                                                                          :transport :datachannel}
-                                                                         (when (map? (:diagnose cr)) (:diagnose cr)))))
-                                                               (boolean (:ok? cr)))
-                                                             true)]
-                                              (when conf-ok?
-                                                (step-validator-event! ctx unwrapped true)
-                                                (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                                  (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))
-                                              (when (not= (:type unwrapped) :receive-gossip)
-                                                (server-shared/forward-agent-dm-and-bridges!
-                                                 agent-conns (:recipient unwrapped) (:payload evt)
-                                                 {:send-node! api/send!
-                                                  :apply-event! apply-mesh-conn-event!
-                                                  :channel-id-fn core-mesh/conn-channel-id})))))))))))))))
-                    :on-close (fn [_]
-                                (let [k @conn-key]
-                                  (when (core-mesh/anon-conn-key? k)
-                                    (swap! runtime-metrics-atom update :anon-source-hashes dissoc k))
-                                  (when agent-conns
-                                    (apply-mesh-conn-event! agent-conns k
-                                                            {:type :on-close :generation @node-gen :node agent-node}))))))))))))
+  (let [{:keys [state-atom agent-conns identity]} ctx
+        schedule-ephemeral-anon-close!
+        (fn [agent-node conn-key node-gen]
+          (when (core-mesh/anon-conn-key? @conn-key)
+            (let [expected-k @conn-key
+                  expected-gen @node-gen]
+              (js/setTimeout
+               (fn []
+                 (let [dec (core-mesh/evaluate-ephemeral-anon-close @conn-key expected-k @node-gen expected-gen)]
+                   (if (:close? dec)
+                     (do
+                       (when agent-conns
+                         (apply-mesh-conn-event!
+                          agent-conns expected-k
+                          {:type :reap :generation expected-gen :now-ms (.now js/Date)}
+                          {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
+                       (safe-close-dc! agent-node))
+                     (log-diag! :ignored-stale-ephemeral-close
+                                :detail (:reason dec) :conn-key expected-k :generation expected-gen))))
+               core-mesh/default-ephemeral-anon-close-delay-ms))))
+        step-def! (fn [f]
+                    (let [[dec effs] (server-shared/step-atom-in! runtime-metrics-atom [:defense-state] f)]
+                      (doseq [eff effs] (log-diagnostic! eff))
+                      dec))]
+    (mesh-shared/make-shared-agent-connection-handler
+     {:agent-conns agent-conns
+      :peer-ice-pwds peer-ice-pwds
+      :max-pwds core-infra/default-max-peer-ice-pwds
+      :safe-close-dc! safe-close-dc!
+      :admit-connect!
+      (fn [agent-node remote-ip active-cnt now-ms]
+        (let [bypass-ck? (server-shared/should-bypass-agent-pre-auth-cookie? agent-node)
+              conn-dec (step-def!
+                        (fn [dst]
+                          (let [[dst0 _ p-effs] (defense/update-adaptive-pressure dst {:relay-legs-active active-cnt :now-ms now-ms})
+                                [dst1 ck-dec ck-effs] (if bypass-ck?
+                                                        [dst0 {:action :allow :cookie-required? false} []]
+                                                        (defense/evaluate-dtls-pre-auth-cookie
+                                                         dst0 {:transport-ip remote-ip :cookie (:pre-auth-cookie agent-node) :now-ms now-ms}))
+                                base-effs (into (vec p-effs) ck-effs)]
+                            (if (not= :allow (:action ck-dec))
+                              [dst1 [ck-dec base-effs]]
+                              (let [[dst2 dec effs] (defense/evaluate-dtls-ingress-connect
+                                                     dst1 {:transport-ip remote-ip :route "/dtls/agent-connect" :now-ms now-ms})]
+                                [dst2 [dec (into base-effs effs)]])))))]
+          {:admitted? (not (contains? #{:drop :ban :challenge} (:action conn-dec)))
+           :source-hash (:source-hash conn-dec)}))
+      :on-cap-exceeded! #(log-diag! :agent-conn-cap-exceeded :active %1 :cap %2)
+      :alloc-anon-key! (fn [_] [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq inc0))])
+      :on-anon-source-hash! #(swap! runtime-metrics-atom assoc-in [:anon-source-hashes %1] %2)
+      :apply-event! apply-mesh-conn-event!
+      :rebind-sender! (fn [ac old-k sender cid now-ms]
+                        (mesh-shared/apply-agent-sender-rebind!
+                         ac old-k sender cid now-ms execute-mesh-conn-effects!
+                         {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
+      :replay-gossip! #(replay-cached-gossip-to-agent! state-atom agent-conns %)
+      :admit-frame!
+      (fn [agent-node remote-ip payload auth? first-unauth?]
+        (let [raw-len (long (if (or (fressian/bytes? payload) (string? payload)) (.-length payload) 0))
+              frame-dec (step-def!
+                         (fn [dst]
+                           (let [[dst' dec effs] (defense/evaluate-dtls-ingress-frame
+                                                  dst {:transport-ip remote-ip :raw-bytes-len raw-len
+                                                       :authenticated? auth? :first-frame-auth-probe? first-unauth?
+                                                       :route "/dtls/agent-frame" :now-ms (.now js/Date)})]
+                             [dst' [dec effs]])))]
+          (if (contains? #{:drop :ban} (:action frame-dec))
+            (let [{:keys [close? effects]} (defense/dtls-frame-decision->shell-action
+                                            frame-dec {:authenticated? auth? :invalid-frame? false})]
+              (doseq [eff effects] (log-diagnostic! eff))
+              (when close? (safe-close-dc! agent-node))
+              false)
+            true)))
+      :unwrap-event! (fn [payload]
+                       (let [u-res (server-shared/unwrap-server-agent-event-and-track
+                                    payload (server-shared/build-agent-unwrap-opts (:config ctx)))
+                             m-res (record-node-env2-metric! (:metric-event u-res) ctx)]
+                         (when-let [d (:diagnose u-res)] (log-diagnostic! d))
+                         (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))))
+      :on-invalid-frame!
+      (fn [agent-node remote-ip auth?]
+        (let [inv-dec (step-def!
+                       (fn [dst]
+                         (let [[dst' dec effs] (defense/record-dtls-invalid-frame
+                                                dst {:transport-ip remote-ip :authenticated? auth?
+                                                     :route "/dtls/agent-frame" :now-ms (.now js/Date)})]
+                           [dst' [dec effs]])))
+              {:keys [close? effects]} (defense/dtls-frame-decision->shell-action
+                                        inv-dec {:authenticated? auth? :invalid-frame? true})]
+          (doseq [eff effects] (log-diagnostic! eff))
+          (when close? (safe-close-dc! agent-node))))
+      :on-ice-evict-diag! log-diagnostic!
+      :support-rpc-req? true
+      :on-ephemeral-anon! #(swap! runtime-metrics-atom update :anon-source-hashes dissoc %)
+      :on-auth-rebound!
+      (fn [anon-k]
+        (let [auth-now-ms (.now js/Date)
+              auth-effs-box (volatile! [])]
+          (swap! runtime-metrics-atom
+                 (fn [m]
+                   (let [sh (get-in m [:anon-source-hashes anon-k])
+                         m1 (update m :anon-source-hashes dissoc anon-k)]
+                     (if (string? sh)
+                       (let [[dst' _ effs] (defense/record-dtls-auth-verified-with-effects
+                                            (:defense-state m1) {:source-hash sh :now-ms auth-now-ms})]
+                         (vreset! auth-effs-box (vec (or effs [])))
+                         (assoc m1 :defense-state dst'))
+                       m1))))
+          (doseq [eff @auth-effs-box] (log-diagnostic! eff))))
+      :on-ignored-stale-rpc! #(log-diag! :ignored-stale :conn-key %1 :event-type %2 :generation %3)
+      :handle-rpc-req!
+      (fn [agent-node unwrapped sender cid conn-key node-gen]
+        (let [effective-rt (or (when-let [ra (:rt-atom ctx)] @ra) ctx)
+              effective-relay (or (:relay-atom effective-rt) (:relay-atom ctx))
+              send-rpc-res! (fn [rpc-res]
+                              (try (api/send! agent-node (fressian/encode-wire rpc-res) cid)
+                                   (catch :default e
+                                     (log-diag! :wire-rpc-send-failed :req-id (:req-id unwrapped) :op (:op unwrapped) :detail (.-message e))))
+                              (schedule-ephemeral-anon-close! agent-node conn-key node-gen))]
+          (if (and (= (:op unwrapped) :chain-state)
+                   (or (get-in unwrapped [:payload :pubkey]) (get-in unwrapped [:payload :nonce]))
+                   (:validator-node effective-rt))
+            (let [payload (or (:payload unwrapped) {})
+                  effective-pk (or (:pubkey payload) (:default-sender effective-rt))
+                  eff-nonce (or (:nonce payload) (str (.now js/Date)))
+                  local-only? (boolean (or (:local-only? payload) (:local_only payload)))]
+              (fetch-node-validator-chain-state-snapshots!
+               effective-rt effective-pk eff-nonce {:local-only? local-only?}
+               (fn [snapshots]
+                 (let [fin-ep (long (or (:last-executed-finalized-epoch @state-atom) (current-finalized-epoch effective-rt) 1))]
+                   (send-rpc-res!
+                    (transport-rpc/make-rpc-res
+                     (:req-id unwrapped) true
+                     {:ok true :pubkey effective-pk :snapshots (vec (or snapshots []))
+                      :epoch fin-ep :node_id (name (or (:node-id effective-rt) (:node-id ctx) :ns3))}))))))
+            (try
+              (let [rpc-ctx (-> (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
+                                (assoc :verified-sender sender :require-verified-sender? true))]
+                (send-rpc-res! (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)))
+              (catch :default e
+                (let [detail (or (when e (.-message e)) (str e))]
+                  (log-diag! :wire-rpc-dispatch-failed :req-id (:req-id unwrapped) :op (:op unwrapped) :detail detail)
+                  (send-rpc-res! (transport-rpc/make-rpc-res (:req-id unwrapped) false {:error :wire-rpc-dispatch-failed :detail detail}))))))))
+      :handle-chunk-req!
+      (fn [agent-node unwrapped cid conn-key node-gen]
+        (let [req-cid (str (:cid unwrapped))
+              req-id (:req-id unwrapped)
+              hot-bytes (get-in @state-atom [:data :blob-store :entries req-cid :bytes])
+              send-res-map! (fn [res-map]
+                              (try (api/send! agent-node (fressian/encode-wire res-map) cid)
+                                   (catch :default e (log-diag! :mesh-chunk-send-failed :cid req-cid :detail (.-message e))))
+                              (schedule-ephemeral-anon-close! agent-node conn-key node-gen))]
+          (if (fressian/bytes? hot-bytes)
+            (send-res-map! (deploy/serve-mesh-blob-chunk hot-bytes unwrapped))
+            (let [sdirs (vec (remove nil? [(:state-dir ctx) (get-in ctx [:config :state-dir]) (get-in ctx [:config :infra-state-dir])]))]
+              (if (seq sdirs)
+                (read-disk-blob-slice-async!
+                 sdirs req-cid (:offset unwrapped) (:length unwrapped) (:shell-atom ctx)
+                 #(send-res-map! (server-shared/build-disk-blob-chunk-res req-cid req-id %)))
+                (send-res-map! (deploy/serve-mesh-blob-chunk nil unwrapped)))))))
+      :handle-query-chain-state!
+      (fn [agent-node unwrapped cid conn-key node-gen]
+        (let [st @state-atom
+              snapshot (when (and (map? st) (seq st))
+                         (core-mesh/build-validator-chain-state-snapshot st identity (:pubkey unwrapped) (:nonce unwrapped)))]
+          (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
+            (try (api/send! agent-node (fressian/encode-wire snapshot) cid)
+                 (catch :default e (log-diag! :agent-snapshot-send-failed :detail (.-message e)))))
+          (schedule-ephemeral-anon-close! agent-node conn-key node-gen)))
+      :subnet-policies-fn #(:active-subnet-policies @runtime-metrics-atom)
+      :on-gossip-rejected! (fn [cr]
+                             (log-diagnostic!
+                              (merge {:effect :diagnose
+                                      :reason (err-or cr :cleartext-rejected-on-encrypted-subnet)
+                                      :transport :datachannel}
+                                     (when (map? (:diagnose cr)) (:diagnose cr)))))
+      :on-gossip-admitted! (fn [unwrapped payload]
+                             (step-validator-event! ctx unwrapped true)
+                             (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
+                               (forward-gossip-to-agents! agent-conns payload (:sender unwrapped))))
+      :channel-id-fn core-mesh/conn-channel-id
+      :on-close-extra! (fn [k]
+                         (when (core-mesh/anon-conn-key? k)
+                           (swap! runtime-metrics-atom update :anon-source-hashes dissoc k)))})))
 
 (defn- enrich-conns-with-dtls
   "Enriches each connection map in `conns-map` with live negotiated `:dtls-version` and `:dtls-group`
@@ -5529,35 +4887,16 @@
       (fn [rtm]
         (let [st @state-atom
               peers-up (count (filter (fn [[_ v]] (= :open (:phase v))) @peer-conns))
-              conn-diag (core-mesh/mesh-conn-diagnostics-summary @peer-conns nil)
-              failed-now (long0 (:failed-receipts-count st))
-              verr-now (long0 (:validator-event-error-count rtm))]
-          {:head-epoch (long0 (:epoch st))
-           :finalized-epoch (long0 (:last-executed-finalized-epoch st))
-           :rate-counters {:failed failed-now :verr verr-now}
-           :service-counters-fn
-           (fn [d]
-             {:peers-connected peers-up
-              :pending-receipts (count (:pending-receipts st))
-              :failed-receipts failed-now
-              :failed-receipts-last-60s (:failed d)
-              :validator-event-errors verr-now
-              :validator-event-errors-last-60s (:verr d)
-              :notarized-count (+ (count (:notarized-blocks st)) (long0 (:pruned-notarized-count st)))
-              :finalized-count (+ (count (:finalized-blocks st)) (long0 (:pruned-finalized-count st)))})
-           :defense-counters
-           {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) 0))
-            :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) 0))
-            :corrupt-block-depth-repaired (long0 (get-in st [:diagnostics :corrupt-block-depth-repaired]))}}))
+              conn-diag (core-mesh/mesh-conn-diagnostics-summary @peer-conns nil)]
+          (server-shared/build-validator-telemetry-metrics st rtm peers-up conn-diag)))
       :publish-fn
       (fn [{:keys [nid now-ms auth-pub auth-priv pub-atom pub head-epoch finalized-epoch]}]
-        (let [blob (data/make-blob (:edn-bytes pub) "application/edn")
-              next-seq (:seq (swap! pub-atom update :seq #(server-shared/next-monotonic-telemetry-seq % now-ms)))
-              ptr-res (rc/sign-record-pointer
-                       auth-priv
-                       {:pointer/authority auth-pub :pointer/subnet "bitecho.org/infra"
-                        :pointer/path (:path pub) :pointer/seq next-seq
-                        :pointer/target (:blob/cid blob) :pointer/proof {:proof/type :self}})
+        (let [next-seq (:seq (swap! pub-atom update :seq #(server-shared/next-monotonic-telemetry-seq % now-ms)))
+              signed (server-shared/sign-telemetry-artifact-blob-and-pointer
+                      {:auth-pub auth-pub :auth-priv auth-priv
+                       :subnet-id "bitecho.org/infra" :path (:path pub)
+                       :edn-bytes (:edn-bytes pub) :seq next-seq})
+              blob (:blob signed)
               mint-rpc-voucher!
               (fn [op req-id]
                 (let [v-st (assoc (:voucher-state @pub-atom) :epoch head-epoch :finalized-epoch finalized-epoch)
@@ -5569,9 +4908,9 @@
                   (when (:ok? res)
                     (when (:provisioned? res) (swap! pub-atom assoc :voucher-state (:state res)))
                     (:voucher res))))]
-          (if-not (:ok? ptr-res)
-            (log-diag! :telemetry-digest-publish-failed :error (:error ptr-res) :node-id nid :path (:path pub))
-            (let [ptr (:pointer ptr-res)
+          (if-not (:ok? signed)
+            (log-diag! :telemetry-digest-publish-failed :error (:error signed) :node-id nid :path (:path pub))
+            (let [ptr (:pointer signed)
                   try-host!
                   (fn try-host! [idx]
                     (if (>= idx (count targets))
@@ -5656,78 +4995,10 @@
                            :headers hdrs
                            :timeout inactivity-ms}
                       (fn [^js res]
-                        (let [status-code (.-statusCode res)
-                              res-hdrs (.-headers res)
-                              cl-raw (gobj/get res-hdrs "content-length")
-                              expected-len (when (and cl-raw (not (str/blank? (str cl-raw))))
-                                             (let [n (js/parseInt (str cl-raw) 10)]
-                                               (when (and (not (js/isNaN n)) (>= n 0)) n)))
-                              etag (gobj/get res-hdrs "etag")
-                              content-range (gobj/get res-hdrs "content-range")
-                              chunks #js []
-                              partial-u8 (fn []
-                                           (when (pos? (:received-len @req-atom))
-                                             (crypto/compact-u8 (js/Buffer.concat chunks))))]
-                          (.on res "data" (fn [^js c]
-                                            (.push chunks c)
-                                            (swap! req-atom update :received-len + (.-length c))))
-                          (.on res "aborted"
-                               (fn []
-                                 (let [n (:received-len @req-atom)]
-                                   (done! {:ok? false
-                                           :status status-code
-                                           :aborted-mid-body? (pos? n)
-                                           :received-bytes n
-                                           :total-bytes expected-len
-                                           :partial-bytes (partial-u8)
-                                           :etag etag
-                                           :error "aborted"}))))
-                          (.on res "close"
-                               (fn []
-                                 (when (and (not (:settled? @req-atom))
-                                            (not (boolean (gobj/get res "complete"))))
-                                   (let [n (:received-len @req-atom)]
-                                     (done! {:ok? false
-                                             :status status-code
-                                             :aborted-mid-body? (pos? n)
-                                             :received-bytes n
-                                             :total-bytes expected-len
-                                             :partial-bytes (partial-u8)
-                                             :etag etag
-                                             :error "premature-close"})))))
-                          (.on res "end"
-                               (fn []
-                                 (let [n (:received-len @req-atom)]
-                                   (if (and (>= status-code 200) (< status-code 300)
-                                            (number? expected-len)
-                                            (< (long n) (long expected-len)))
-                                     (done! {:ok? false
-                                             :status status-code
-                                             :aborted-mid-body? true
-                                             :received-bytes n
-                                             :total-bytes expected-len
-                                             :partial-bytes (partial-u8)
-                                             :etag etag
-                                             :error "truncated-body"})
-                                     (let [buf (js/Buffer.concat chunks)
-                                           u8 (crypto/compact-u8 buf)]
-                                       (done! {:ok? (and (>= status-code 200) (< status-code 300))
-                                               :status status-code
-                                               :bytes u8
-                                               :content-range content-range
-                                               :etag etag
-                                               :total-bytes expected-len}))))))
-                          (.on res "error"
-                               (fn [err]
-                                 (let [n (:received-len @req-atom)]
-                                   (done! {:ok? false
-                                           :status status-code
-                                           :aborted-mid-body? (pos? n)
-                                           :received-bytes n
-                                           :total-bytes expected-len
-                                           :partial-bytes (partial-u8)
-                                           :etag etag
-                                           :error (str err)})))))))]
+                        (server-shared/attach-node-http-byte-response-handlers!
+                         res {:settled?-fn #(:settled? @req-atom)
+                              :done! done!
+                              :compact-chunks-fn #(crypto/compact-u8 (js/Buffer.concat %))})))]
          (swap! req-atom assoc
                 :active-req req
                 :total-timer
@@ -5862,24 +5133,15 @@
            read-cur-epoch (fn []
                             (let [ep (when state-atom (:epoch @state-atom))]
                               (when (and (integer? ep) (pos? ep)) ep)))
-           init-cfg (deploy/build-updater-init-config
+           init-cfg (deploy/build-updater-init-config-from-opts
+                     config
                      {:node-id nid
                       :artifact-role :full-node
                       :current-version full-node-version
                       :current-cid (running-bundle-sha256)
                       :pointer-url pointer-url
-                      :force-http? (:auto-update-force-http? config)
                       :trusted-deploy-authorities trusted-auths
-                      :pinned-version (:pin-version config)
                       :poll-interval-ms poll-ms
-                      :crl-url (:deploy-crl-url config)
-                      :require-pqc-identity? (:require-pqc-identity? config)
-                      :enforce-deploy-quorum? (:enforce-deploy-quorum? config)
-                      :deploy-channel (:deploy-channel config)
-                      :deploy-grace-until-epoch (:deploy-grace-until-epoch config)
-                      :max-config-seq-floor-jump (:max-config-seq-floor-jump config)
-                      :revoked-deploy-authorities (:revoked-deploy-authorities config)
-                      :min-config-seq-floor (:min-config-seq-floor config)
                       :persisted-policy persisted-pol})
            updater-atom (init-cursor! runtime-metrics-atom [:subsystems :auto-updater] (deploy/init-light-updater-state init-cfg))
            stage-atom (init-cursor! runtime-metrics-atom [:subsystems :auto-updater-stage] {:bytes nil :path nil :write-promise nil :retry-timer nil})
@@ -5947,53 +5209,30 @@
             :stage-bundle! (fn [eff]
                              (let [bs (or (:bytes eff) (:bytes @stage-atom))]
                                (when (and bundle-path bs)
-                                 (let [dir (.dirname node-path bundle-path)
-                                       cid8 (subs (str (:cid eff)) 0 (min 8 (count (str (:cid eff)))))
-                                       tmp-p (.join node-path dir (str ".bitecho-full-update-" cid8 ".cjs.tmp"))
-                                       wp (-> (.writeFile fsp tmp-p (u8->buf bs) #js {:mode 0755})
-                                              (.catch (fn [e]
-                                                        (log-diag! :full-update-stage-failed :node-id nid :detail (.-message e))
-                                                        (throw e))))]
+                                 (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
+                                                   bundle-path ".bitecho-full-update-" (:cid eff) bs
+                                                   #(log-diag! :full-update-stage-failed :node-id nid :detail (.-message %)))]
                                    (swap! stage-atom assoc :bytes bs :path tmp-p :write-promise wp)))))
             :atomic-swap! (fn [eff dispatch!]
-                            (let [gen (:generation eff)
-                                  cid (:cid eff)
-                                  {:keys [path write-promise]} @stage-atom
-                                  tmp-p path
-                                  write-p (or write-promise (js/Promise.resolve nil))]
-                              (when (and bundle-path tmp-p)
-                                (-> write-p
-                                    (.then (fn [_]
-                                             (let [active-tr (or (:manifest (verify-full-node-boot-trusted-root! config))
-                                                                 state-root/bundled-trusted-root-manifest)
-                                                   staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
-                                                   pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
-                                               (if-not (:ok? pupd-res)
-                                                 (let [err-k (err-or pupd-res :pupd1-trust-root-mismatch)]
-                                                   (inc-diag! err-k)
-                                                   (log-diag! err-k :node-id nid :preserve_active true :preserve_lkg true)
-                                                   (dispatch! {:type :health-check-result :healthy? false :generation gen}))
-                                                 (.execFile node-child-process
-                                                            (.-execPath js/process)
-                                                            (clj->js (light-rt/build-node-spawn-args (array-seq (.-execArgv js/process)) tmp-p ["--self-test"]))
-                                                            #js {:timeout 15000}
-                                                            (fn [err stdout _stderr]
-                                                              (let [ok? (and (nil? err)
-                                                                             (try (true? (aget (js/JSON.parse (str stdout)) "ok"))
-                                                                                  (catch :default _ false)))]
-                                                                (if-not ok?
-                                                                  (dispatch! {:type :health-check-result :healthy? false :generation gen})
-                                                                  (-> (.copyFile fsp bundle-path (str bundle-path ".lkg"))
-                                                                      (.catch (fn [_] nil))
-                                                                      (.then (fn [_] (.rename fsp tmp-p bundle-path)))
-                                                                      (.then (fn [_]
-                                                                               (log-diagnostic! {:effect :auto-update-applied :node-id nid :cid cid :restarting true})
-                                                                               (when stop-fn! (try (stop-fn!) (catch :default _ nil)))
-                                                                               (.exit js/process 0)))
-                                                                      (.catch (fn [e]
-                                                                                (log-diag! :full-update-swap-failed :node-id nid :detail (.-message e))
-                                                                                (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))))))))
-                                    (.catch (fn [_] (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))
+                            (let [{:keys [path write-promise]} @stage-atom]
+                              (node-shell/execute-node-update-swap!
+                               {:bundle-path bundle-path :tmp-p path :write-p write-promise
+                                :gen (:generation eff) :cid (:cid eff)
+                                :active-tr (or (:manifest (verify-full-node-boot-trusted-root! config))
+                                               state-root/bundled-trusted-root-manifest)
+                                :check-args ["--self-test"] :check-timeout-ms 15000
+                                :check-ok-fn (fn [err stdout _]
+                                               (and (nil? err)
+                                                    (try (true? (aget (js/JSON.parse (str stdout)) "ok"))
+                                                         (catch :default _ false))))
+                                :on-trust-fail! (fn [err-k]
+                                                  (inc-diag! err-k)
+                                                  (log-diag! err-k :node-id nid :preserve_active true :preserve_lkg true))
+                                :on-applied! (fn [cid]
+                                               (log-diagnostic! {:effect :auto-update-applied :node-id nid :cid cid :restarting true})
+                                               (when stop-fn! (try (stop-fn!) (catch :default _ nil))))
+                                :on-swap-fail! #(log-diag! :full-update-swap-failed :node-id nid :detail (.-message %))
+                                :dispatch! dispatch!})))
             :restore-lkg! (fn [eff]
                             (when-let [tmp-p (:path @stage-atom)]
                               (-> (.unlink fsp tmp-p) (.catch (fn [_] nil))))
@@ -6411,27 +5650,8 @@
               v-peer-conns (when-let [pc (:peer-conns vnode)] @pc)
               conn-diag (when v-peer-conns (core-mesh/mesh-conn-diagnostics-summary v-peer-conns nil))
               rt-shell (when-let [sa (:shell-atom rt)] @sa)
-              active-waiters (if waiters-atom (reduce-kv (fn [acc _ s] (+ acc (count s))) 0 @waiters-atom) 0)
-              failed-now (long0 (:failed-receipts-count vst))
-              verr-now (long0 (:validator-event-error-count rtm))
-              http-5xx-now (long0 (:http-5xx-count rtm))]
-          {:head-epoch (long (or (:epoch vst) (:epoch inst) 0))
-           :finalized-epoch (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
-           :rate-counters {:failed failed-now :verr verr-now :http-5xx http-5xx-now}
-           :service-counters-fn
-           (fn [d]
-             {:pointer-count (count (get-in inst [:data :pointers] {}))
-              :poll-count (long0 (get-in rtm [:poll-telemetry :poll-count]))
-              :active-waiters active-waiters
-              :http-5xx-last-60s (:http-5xx d)
-              :validator-event-errors verr-now
-              :validator-event-errors-last-60s (:verr d)
-              :failed-receipts failed-now
-              :failed-receipts-last-60s (:failed d)})
-           :defense-counters
-           {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) (:dropped rt-shell) 0))
-            :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) (:ignored-stale rt-shell) 0))}
-           :extra {:inst inst :sid (or (:subnet-id inst) "bitecho.org/infra")}}))
+              active-waiters (if waiters-atom (reduce-kv (fn [acc _ s] (+ acc (count s))) 0 @waiters-atom) 0)]
+          (server-shared/build-infra-telemetry-metrics inst vst rtm conn-diag rt-shell active-waiters)))
       :publish-fn
       (fn [{:keys [nid now-ms auth-pub auth-priv pub-atom pub extra]}]
         (let [{:keys [inst sid]} extra
@@ -6441,18 +5661,15 @@
                       next-s (get (swap! pub-atom update seq-key
                                          #(server-shared/next-monotonic-telemetry-seq % now-ms (:pointer/seq existing)))
                                   seq-key)
-                      art-blob (data/make-blob (:edn-bytes art-pub) "application/edn")
-                      art-ptr-res (rc/sign-record-pointer
-                                   auth-priv
-                                   {:pointer/authority auth-pub :pointer/subnet (str sid)
-                                    :pointer/path (:path art-pub) :pointer/seq next-s
-                                    :pointer/target (:blob/cid art-blob) :pointer/proof {:proof/type :self}})]
-                  (if-not (:ok? art-ptr-res)
+                      signed (server-shared/sign-telemetry-artifact-blob-and-pointer
+                              {:auth-pub auth-pub :auth-priv auth-priv :subnet-id sid
+                               :path (:path art-pub) :edn-bytes (:edn-bytes art-pub) :seq next-s})]
+                  (if-not (:ok? signed)
                     (apply-shell-event! (:shell-atom rt)
-                                        {:type :diagnose :reason diag-reason :error (:error art-ptr-res) :path (:path art-pub)})
+                                        {:type :diagnose :reason diag-reason :error (:error signed) :path (:path art-pub)})
                     (do
-                      (submit-subnet-event! rt {:type :put-blob :blob art-blob :sender auth-pub :now-ms now-ms})
-                      (let [res (submit-subnet-event! rt {:type :publish-pointer :pointer (:pointer art-ptr-res) :sender auth-pub :now-ms now-ms})]
+                      (submit-subnet-event! rt {:type :put-blob :blob (:blob signed) :sender auth-pub :now-ms now-ms})
+                      (let [res (submit-subnet-event! rt {:type :publish-pointer :pointer (:pointer signed) :sender auth-pub :now-ms now-ms})]
                         (when-not (:applied? res)
                           (apply-shell-event! (:shell-atom rt)
                                               {:type :diagnose :reason diag-reason :error (:error res) :path (:path art-pub)})))))))]
@@ -6558,103 +5775,12 @@
                                 core-infra/record-peer-heartbeat-outcome pid false (.now js/Date))))))))))
          hb-ms)))))
 
-(def ^:private full-node-pid-alive? node-shell/pid-alive?)
-(def ^:private full-node-write-lock-exclusive! node-shell/write-lock-exclusive!)
-
 (defn- acquire-full-node-lock!
   "OS-atomic `serve.lock` guard for Full Node startup (BIP-022 Stage B Row 10)."
   [state-dir]
-  (let [dir (or state-dir ".")
-        _ (when-not (.existsSync ^js node-fs dir)
-            (.mkdirSync ^js node-fs dir #js {:recursive true}))
-        lock-path (.join ^js node-path dir "serve.lock")
-        my-pid (long (.-pid js/process))
-        my-tok (try (.toString (.randomBytes ^js node-crypto 8) "hex")
-                    (catch :default _ (str (.now js/Date) "-" my-pid)))
-        now-ms (.now js/Date)
-        init-st (lock-core/init-lock-state {:mode :pid-file
-                                            :lock-id lock-path
-                                            :self-id my-pid
-                                            :token my-tok
-                                            :runtime "full-node"
-                                            :generation 1})
-        [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
-    (loop [cur-st st0
-           effs effs0
-           all-diags []]
-      (let [diag-effs (filterv #(= :diagnose (:effect %)) effs)
-            next-diags (into all-diags diag-effs)
-            action-eff (first (remove #(= :diagnose (:effect %)) effs))]
-        (case (:effect action-eff)
-          :fs-create-exclusive
-          (if (= :created (full-node-write-lock-exclusive! lock-path (:payload action-eff)))
-            (let [[st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-ok
-                                                                 :generation (:generation action-eff)
-                                                                 :now-ms now-ms})]
-              (recur st' effs' next-diags))
-            (let [holder (when (.existsSync ^js node-fs lock-path)
-                           (try (edn/read-string (.readFileSync ^js node-fs lock-path "utf8"))
-                                (catch :default _ nil)))
-                  h-pid (when (map? holder) (:pid holder))
-                  alive? (boolean (and h-pid (not= h-pid my-pid) (full-node-pid-alive? h-pid)))
-                  [st' effs'] (lock-core/transition-lock cur-st {:type :create-exclusive-exists
-                                                                 :generation (:generation action-eff)
-                                                                 :existing-holder (when (map? holder) holder)
-                                                                 :holder-alive? alive?
-                                                                 :now-ms now-ms})]
-              (recur st' effs' next-diags)))
+  (node-shell/acquire-node-serve-lock! state-dir {:runtime "full-node" :timestamp-ms (.now js/Date)}))
 
-          :fs-reclaim-stale
-          (do
-            (when (.existsSync ^js node-fs lock-path)
-              (try (.unlinkSync ^js node-fs lock-path) (catch :default _ nil)))
-            (if (= :created (full-node-write-lock-exclusive! lock-path (:payload action-eff)))
-              (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-ok
-                                                                   :generation (:generation action-eff)
-                                                                   :stale-pid (:expected-stale-pid action-eff)
-                                                                   :now-ms now-ms})]
-                (recur st' effs' next-diags))
-              (let [[st' effs'] (lock-core/transition-lock cur-st {:type :stale-reclaim-race
-                                                                   :generation (:generation action-eff)
-                                                                   :now-ms now-ms})]
-                (recur st' effs' next-diags))))
-
-          :activate-leader
-          {:ok? true
-           :locked-pid my-pid
-           :token my-tok
-           :lock-file lock-path
-           :reclaimed-stale-lock? (boolean (:reclaimed-stale-lock? cur-st))
-           :stale-pid (:stale-pid cur-st)
-           :lock-state cur-st
-           :effects next-diags}
-
-          :reject-duplicate
-          {:ok? false
-           :error "duplicate-instance"
-           :canonical-error (:error action-eff)
-           :locked-pid (:holder-pid cur-st)
-           :attempted-pid my-pid
-           :lock-state cur-st
-           :effects next-diags}
-
-          {:ok? false
-           :error "lock-acquisition-failed"
-           :lock-state cur-st
-           :effects next-diags})))))
-
-(defn- release-full-node-lock!
-  [state-dir expected-pid expected-token]
-  (when state-dir
-    (let [lock-path (.join ^js node-path state-dir "serve.lock")]
-      (when (.existsSync ^js node-fs lock-path)
-        (let [info (try (edn/read-string (.readFileSync ^js node-fs lock-path "utf8"))
-                        (catch :default _ nil))
-              owner-pid (when (map? info) (:pid info))
-              owner-tok (when (map? info) (:token info))]
-          (when (and (or (nil? expected-pid) (nil? owner-pid) (= (long expected-pid) (long owner-pid)))
-                     (or (nil? expected-token) (nil? owner-tok) (= (str expected-token) (str owner-tok))))
-            (try (.unlinkSync ^js node-fs lock-path) (catch :default _ false))))))))
+(def ^:private release-full-node-lock! node-shell/release-node-serve-lock!)
 
 (defn apply-startup-cold-root-recovery!
   "BIP-024 §2.5 (F4): Loads a Cold-Root Emergency Recovery bundle by `--cold-root-recovery-cid`
@@ -6683,82 +5809,18 @@
               (update-in st [:diagnostics (err-or r :cold-root-recovery-rejected)] inc0))
             r]))))))
 
-(defn- resolve-full-node-boot-trusted-root
-  [cfg]
-  (let [explicit-path (or (:trusted-root-manifest-path cfg)
-                          (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_MANIFEST"))
-        bundle-cand (try (.-filename js/module) (catch :default _ nil))
-        lkg-cand (or (:lkg-path cfg)
-                     (when bundle-cand (str bundle-cand ".lkg"))
-                     (when-let [sd (:state-dir cfg)] (.join ^js node-path sd "bitecho-full-node.cjs.lkg")))
-        has-lkg? (boolean (and lkg-cand (.existsSync node-fs lkg-cand)))
-        parse-edn-file (fn [p]
-                         (try
-                           (let [m (edn/read-string (.readFileSync node-fs p "utf8"))]
-                             (when (map? m) m))
-                           (catch :default _ nil)))]
-    (cond
-      (contains? cfg :trusted-root-manifest)
-      {:source :config :manifest (:trusted-root-manifest cfg) :has-lkg? has-lkg?}
-
-      (non-blank-str? explicit-path)
-      {:source :override
-       :manifest (when (.existsSync node-fs explicit-path) (parse-edn-file explicit-path))
-       :has-lkg? has-lkg?}
-
-      (.existsSync node-fs "resources/trusted-root-anchors.edn")
-      {:source :disk :manifest (parse-edn-file "resources/trusted-root-anchors.edn") :has-lkg? has-lkg?}
-
-      :else
-      (let [ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
-        {:source :bundled :manifest (when (:ok? ext) (:manifest ext)) :has-lkg? has-lkg?}))))
-
 (defn verify-full-node-boot-trusted-root!
   "Verifies `:trusted-root-anchors` at Node.js full/infra-node boot (`W2.1`), failing closed with
    counted `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and `.lkg` retention."
   ([] (verify-full-node-boot-trusted-root! {}))
-  ([cfg]
-   (let [{:keys [source manifest has-lkg?]} (resolve-full-node-boot-trusted-root cfg)
-         exp-dig (or (:expected-trust-root-digest cfg)
-                     (:expected-digest cfg)
-                     (let [ev (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
-                       (when (non-blank-str? ev) ev)))
-         allow-ovr? (boolean (or (:allow-unpinned-override? cfg)
-                                 (= "1" (aget (.-env js/process) "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
-         res (state-root/verify-boot-trusted-root
-              manifest
-              (cond-> {:source source
-                       :has-lkg? has-lkg?
-                       :allow-unpinned-override? allow-ovr?}
-                exp-dig (assoc :expected-digest exp-dig)
-                (:commercial-operators cfg) (assoc :commercial-operators (:commercial-operators cfg))))]
-     (when (:unpinned-override? res)
-       (.write (.-stderr js/process)
-               (str "{\"event\":\"boot-diagnose\",\"reason\":\"trusted-root-unpinned-override-active\",\"source\":\""
-                    (name source) "\",\"digest\":\"" (:digest res) "\"}\n")))
-     res)))
+  ([cfg] (node-shell/verify-node-boot-trusted-root! cfg "bitecho-full-node.cjs.lkg")))
 
-(defn- node-read-service-gateway-wal-lines!
-  [state-dir]
-  (if (non-blank-str? state-dir)
-    (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")]
-      (if (.existsSync ^js node-fs wfile)
-        (vec (str/split-lines (.readFileSync ^js node-fs wfile "utf8")))
-        []))
-    []))
+(def ^:private node-read-service-gateway-wal-lines! node-shell/read-service-gateway-wal-lines!)
 
 (defn- node-append-service-gateway-wal!
   [state-dir effects]
   (when-let [payload (server-shared/format-service-gateway-wal-payload state-dir effects)]
-    (when-not (.existsSync ^js node-fs state-dir)
-      (.mkdirSync ^js node-fs state-dir #js {:recursive true}))
-    (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")
-          fd (.openSync ^js node-fs wfile "a" 0600)]
-      (try
-        (.writeSync ^js node-fs fd payload nil "utf8")
-        (.fsyncSync ^js node-fs fd)
-        (finally (.closeSync ^js node-fs fd)))
-      (try (.chmodSync ^js node-fs wfile 0600) (catch :default _ nil)))))
+    (node-shell/append-service-gateway-wal-str! state-dir payload)))
 
 (defn- install-graceful-shutdown!
   "BIP-025 §4.4 5s hard-exit watchdog + SIGTERM/SIGINT graceful shutdown installer."
@@ -6915,10 +5977,7 @@
                        :mesh-peer-ice-pwds (fn [x]
                                              (when-let [pwds-atom (a-get rt-atom :validator-node :peer-ice-pwds)]
                                                (when-let [u (if (map? x) (:ufrag x) x)]
-                                                 (swap! pwds-atom
-                                                        (fn [m]
-                                                          (let [m' (dissoc (or m {}) u [:owner u])]
-                                                            (assoc m' :order (vec (remove #{u} (or (:order m') []))))))))))
+                                                 (swap! pwds-atom server-shared/dissoc-peer-ice-pwd u))))
                        :mesh-chunk-handlers (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))
                        :smtp-line-buffer (fn [^js s] (when s (safe-destroy! s)))
                        :persistence-writers (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))})))
@@ -7062,30 +6121,14 @@
                                       (swap! ready-atom assoc-in [:ports :diag-port] (or http-port 0))
                                       (maybe-emit-ready!)))})
                 on-bridge-msg (fn [payload]
-                                (try
-                                  (let [now-ms (.now js/Date)
-                                        cur-rt @rt-atom]
-                                    (when cur-rt
-                                      (server-shared/ingest-artifact-envelope! #(submit-subnet-event! cur-rt %) (:default-sender cur-rt) payload now-ms))
-                                    (let [res (reduce-relay-atom! relay-atom
-                                                                  {:type :relay-submit
-                                                                   :envelope payload
-                                                                   :from-validator? true
-                                                                   :now-ms now-ms})]
-                                      (when (:ok? res)
-                                        (let [recip (or (get-in res [:response "recipient"])
-                                                        (get-in res [:response "pubkey"]))
-                                              broadcast? (boolean (get-in res [:response "broadcast"]))]
-                                          (when (relay/should-replicate-to-peers? res {:replicated? false :from-validator? true})
-                                            (try
-                                              (let [payload-bytes (if (fressian/bytes? payload) payload (core-mesh/encode-agent-envelope-wire payload))
-                                                    wire-hex (basalt/bytes->hex payload-bytes)
-                                                    body-buf (.from js/Buffer (js/JSON.stringify #js {:envelope_hex wire-hex}) "utf8")]
-                                                (replicate-relay-to-peers! cur-rt "/relay/v1/send" body-buf))
-                                              (catch :default _ nil)))
-                                          (when (or recip broadcast?)
-                                            (wake-relay-waiters! waiters-atom recip broadcast?))))))
-                                  (catch :default _ nil)))
+                                (let [cur-rt @rt-atom]
+                                  (server-shared/handle-colocated-bridge-msg!
+                                   {:payload payload
+                                    :now-ms (.now js/Date)
+                                    :on-ingest! (when cur-rt #(server-shared/ingest-artifact-envelope! (fn [ev] (submit-subnet-event! cur-rt ev)) (:default-sender cur-rt) %1 %2))
+                                    :reduce-relay! #(reduce-relay-atom! relay-atom %)
+                                    :on-replicate-hex! #(replicate-relay-to-peers! cur-rt "/relay/v1/send" (.from js/Buffer (js/JSON.stringify #js {:envelope_hex %}) "utf8"))
+                                    :on-wake-waiters! #(wake-relay-waiters! waiters-atom %1 %2)})))
                 bridge-key (keyword (str "colocated-bridge-" (name node-id)))]
             (when-let [acs (:agent-conns vnode)]
               (swap! acs assoc bridge-key {:channel-id 0
@@ -7122,139 +6165,110 @@
                                  {:rt rt})]
               (swap! stop-fns conj stop-upd)))
 
-      ;; 1. DNS (:53)
-          (when dns-enabled?
-            (start-dns-server! config rt
-                               (fn [h]
-                                 (swap! handles-atom assoc :dns h)
-                                 (swap! ready-atom assoc-in [:ports :dns-udp-port] (:udp-port h))
-                                 (swap! stop-fns conj (:stop-fn h))
-                                 (maybe-emit-ready!))))
-
-      ;; 2. SMTP (:25)
-          (when smtp-enabled?
-            (start-smtp-server! config rt
+          (let [register-svc! (fn [svc-k port-k h-port-k]
                                 (fn [h]
-                                  (swap! handles-atom assoc :smtp h)
-                                  (swap! ready-atom assoc-in [:ports :smtp-port] (:port h))
+                                  (swap! handles-atom assoc svc-k h)
+                                  (swap! ready-atom assoc-in [:ports port-k] (get h h-port-k))
                                   (swap! stop-fns conj (:stop-fn h))
-                                  (maybe-emit-ready!))))
+                                  (maybe-emit-ready!)))
+                make-web-handler (fn [https?]
+                                   (fn [req res]
+                                     (handle-web-or-api-request!
+                                      req res
+                                      {:config config :rt rt :relay-atom relay-atom :waiters-atom waiters-atom
+                                       :faucet-atom faucet-atom :limiter-atom limiter-atom :http-shell-atom http-shell-atom
+                                       :dns-shell-atom (a-get handles-atom :dns :shell-atom)
+                                       :smtp-shell-atom (a-get handles-atom :smtp :shell-atom)
+                                       :https? https? :bound-https-port (a-get ready-atom :ports :https-port)})))]
+            ;; 1. DNS (:53), 2. SMTP (:25), 2b. STUN (:3478)
+            (when dns-enabled? (start-dns-server! config rt (register-svc! :dns :dns-udp-port :udp-port)))
+            (when smtp-enabled? (start-smtp-server! config rt (register-svc! :smtp :smtp-port :port)))
+            (when stun-enabled? (start-node-stun-server! config rt (register-svc! :stun :stun-udp-port :udp-port)))
 
-      ;; 2b. STUN (:3478 UDP RFC 5389 Binding Responder — P2P scope #3)
-          (when stun-enabled?
-            (start-node-stun-server! config rt
-                                     (fn [h]
-                                       (swap! handles-atom assoc :stun h)
-                                       (swap! ready-atom assoc-in [:ports :stun-udp-port] (:udp-port h))
-                                       (swap! stop-fns conj (:stop-fn h))
-                                       (maybe-emit-ready!))))
-
-      ;; 3. HTTPS (:443) internal TLS server + Port 443 Passthrough Multiplexer
-          (when https-enabled?
-            (let [^js https-srv (.createServer
-                                 node-https
-                                 #js {:SNICallback (fn [_servername cb] (cb nil @tls-ctx-atom))
-                                      :cert (:cert-pem @tls-pem-atom)
-                                      :key (:key-pem @tls-pem-atom)
-                                      :requestCert true
-                                      :rejectUnauthorized false}
-                                 (fn [req res]
-                                   (handle-web-or-api-request!
-                                    req res
-                                    {:config config :rt rt :relay-atom relay-atom :waiters-atom waiters-atom
-                                     :faucet-atom faucet-atom
-                                     :limiter-atom limiter-atom :http-shell-atom http-shell-atom
-                                     :dns-shell-atom (a-get handles-atom :dns :shell-atom)
-                                     :smtp-shell-atom (a-get handles-atom :smtp :shell-atom)
-                                     :https? true :bound-https-port (a-get ready-atom :ports :https-port)})))]
-              (apply-server-hardening! https-srv :https (get config :http))
-              (.listen https-srv 0 "127.0.0.1"
-                       (fn []
-                         (let [internal-port (.-port (.address https-srv))
-                               front-srv (.createServer
-                                          node-net
-                                          #js {:allowHalfOpen true}
-                                          (fn [^js sock]
-                                            (let [zs (bip041/normalize-zone-sni-config config)]
-                                              (handle-passthrough-socket!
-                                               sock
-                                               {:domain (:zone zs)
-                                                :sni-domain (:sni-domain zs)
-                                                :sni-routes (:sni-routes zs)
-                                                :internal-https-port internal-port
-                                                :ingress-target (get-in config [:http :ingress-target])
-                                                :connect-targets (get-in config [:http :connect-targets])
-                                                :connect-routes (get-in config [:http :connect-routes])
-                                                :peek-timeout-ms (get-in config [:http :peek-timeout-ms] 2000)
-                                                :shell-atom http-shell-atom}))))]
-                           (apply-server-hardening! front-srv :tcp-passthrough (get config :http))
-                           (.listen front-srv https-port bind-ip
-                                    (fn []
-                                      (let [bp (.-port (.address front-srv))]
-                                        (swap! ready-atom assoc-in [:ports :https-port] bp)
+            ;; 3. HTTPS (:443) internal TLS server + Port 443 Passthrough Multiplexer
+            (when https-enabled?
+              (let [^js https-srv (.createServer
+                                   node-https
+                                   #js {:SNICallback (fn [_servername cb] (cb nil @tls-ctx-atom))
+                                        :cert (:cert-pem @tls-pem-atom)
+                                        :key (:key-pem @tls-pem-atom)
+                                        :requestCert true
+                                        :rejectUnauthorized false}
+                                   (make-web-handler true))]
+                (apply-server-hardening! https-srv :https (get config :http))
+                (.listen https-srv 0 "127.0.0.1"
+                         (fn []
+                           (let [internal-port (.-port (.address https-srv))
+                                 front-srv (.createServer
+                                            node-net
+                                            #js {:allowHalfOpen true}
+                                            (fn [^js sock]
+                                              (let [zs (bip041/normalize-zone-sni-config config)]
+                                                (handle-passthrough-socket!
+                                                 sock
+                                                 {:domain (:zone zs) :sni-domain (:sni-domain zs) :sni-routes (:sni-routes zs)
+                                                  :internal-https-port internal-port
+                                                  :ingress-target (get-in config [:http :ingress-target])
+                                                  :connect-targets (get-in config [:http :connect-targets])
+                                                  :connect-routes (get-in config [:http :connect-routes])
+                                                  :peek-timeout-ms (get-in config [:http :peek-timeout-ms] 2000)
+                                                  :shell-atom http-shell-atom}))))]
+                             (apply-server-hardening! front-srv :tcp-passthrough (get config :http))
+                             (.listen front-srv https-port bind-ip
+                                      (fn []
+                                        (swap! ready-atom assoc-in [:ports :https-port] (.-port (.address front-srv)))
                                         (swap! stop-fns conj #(do (.close front-srv) (.close https-srv)))
-                                        (maybe-emit-ready!)))))))))
+                                        (maybe-emit-ready!))))))))
 
-      ;; 4. HTTP (:80)
-          (when http-enabled?
-            (let [http-srv (.createServer
-                            node-http
-                            (fn [req res]
-                              (handle-web-or-api-request!
-                               req res
-                               {:config config :rt rt :relay-atom relay-atom :waiters-atom waiters-atom
-                                :faucet-atom faucet-atom
-                                :limiter-atom limiter-atom :http-shell-atom http-shell-atom
-                                :dns-shell-atom (a-get handles-atom :dns :shell-atom)
-                                :smtp-shell-atom (a-get handles-atom :smtp :shell-atom)
-                                :https? false :bound-https-port (a-get ready-atom :ports :https-port)})))]
-              (apply-server-hardening! http-srv :http (get config :http))
-              (.listen http-srv http-port bind-ip
-                       (fn []
-                         (let [bp (.-port (.address http-srv))]
-                           (swap! ready-atom assoc-in [:ports :http-port] bp)
+            ;; 4. HTTP (:80)
+            (when http-enabled?
+              (let [http-srv (.createServer node-http (make-web-handler false))]
+                (apply-server-hardening! http-srv :http (get config :http))
+                (.listen http-srv http-port bind-ip
+                         (fn []
+                           (swap! ready-atom assoc-in [:ports :http-port] (.-port (.address http-srv)))
                            (apply-shell-event! http-shell-atom {:type :started :generation http-gen :resources {:http http-srv}})
                            (swap! stop-fns conj #(.close http-srv))
-                           (maybe-emit-ready!))))))
+                           (maybe-emit-ready!)))))))
 
       ;; 5. Localhost Diagnostics HTTP (`127.0.0.1:8080`) when no embedded validator is present
-          (when (and diag-enabled? (not has-embedded-val?))
-            (let [d-host (get-in config [:validator :http :host] "127.0.0.1")
-                  d-port (long (get-in config [:validator :http :port] 8080))
-                  d-srv (.createServer
-                         node-http
-                         (fn [req res]
-                           (let [u (or (.-url req) "/")]
-                             (cond
-                               (str/starts-with? u "/healthz")
-                               (send-json! res 200 {:ok true :runtime "nodejs" :version full-node-version :node_id (name node-id)})
+        (when (and diag-enabled? (not has-embedded-val?))
+          (let [d-host (get-in config [:validator :http :host] "127.0.0.1")
+                d-port (long (get-in config [:validator :http :port] 8080))
+                d-srv (.createServer
+                       node-http
+                       (fn [req res]
+                         (let [u (or (.-url req) "/")]
+                           (cond
+                             (str/starts-with? u "/healthz")
+                             (send-json! res 200 {:ok true :runtime "nodejs" :version full-node-version :node_id (name node-id)})
 
-                               (str/starts-with? u "/statusz")
-                               (send-json! res 200 (build-statusz-payload rt limiter-atom http-shell-atom
-                                                                          (a-get handles-atom :dns :shell-atom)
-                                                                          (a-get handles-atom :smtp :shell-atom)))
+                             (str/starts-with? u "/statusz")
+                             (send-json! res 200 (build-statusz-payload rt limiter-atom http-shell-atom
+                                                                        (a-get handles-atom :dns :shell-atom)
+                                                                        (a-get handles-atom :smtp :shell-atom)))
 
-                               :else
-                               (send-err! res 404 "not-found" :path u)))))]
-              (apply-server-hardening! d-srv :diag-http (get-in config [:validator :http]))
-              (.listen d-srv d-port d-host
-                       (fn []
-                         (swap! ready-atom assoc-in [:ports :diag-port] (.-port (.address d-srv)))
-                         (swap! stop-fns conj #(.close d-srv))
-                         (maybe-emit-ready!)))))
+                             :else
+                             (send-err! res 404 "not-found" :path u)))))]
+            (apply-server-hardening! d-srv :diag-http (get-in config [:validator :http]))
+            (.listen d-srv d-port d-host
+                     (fn []
+                       (swap! ready-atom assoc-in [:ports :diag-port] (.-port (.address d-srv)))
+                       (swap! stop-fns conj #(.close d-srv))
+                       (maybe-emit-ready!)))))
 
-          (when (zero? total-listeners)
-            (maybe-emit-ready!))
+        (when (zero? total-listeners)
+          (maybe-emit-ready!))
 
       ;; Graceful shutdown on SIGTERM / SIGINT / exit with BIP-025 §4.4 5s hard exit watchdog (V4)
-          (install-graceful-shutdown!
-           {:mark-shutting-down? true
-            :on-pre-stop! (fn []
-                            (-> (flush-pending-pointer-snapshot!) (.catch (fn [_] nil))))
-            :on-stop! (fn []
-                        (doseq [f @stop-fns] (try-nil f))
-                        (release-full-node-lock! state-dir my-lock-pid my-lock-token))
-            :on-exit! #(release-full-node-lock! state-dir my-lock-pid my-lock-token)}))))))
+        (install-graceful-shutdown!
+         {:mark-shutting-down? true
+          :on-pre-stop! (fn []
+                          (-> (flush-pending-pointer-snapshot!) (.catch (fn [_] nil))))
+          :on-stop! (fn []
+                      (doseq [f @stop-fns] (try-nil f))
+                      (release-full-node-lock! state-dir my-lock-pid my-lock-token))
+          :on-exit! #(release-full-node-lock! state-dir my-lock-pid my-lock-token)})))))
 
 ;; =============================================================================
 ;; 10. Deterministic `--self-test` & CLI Entry Point

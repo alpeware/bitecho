@@ -180,6 +180,7 @@
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.rendezvous.core-test]
             [bitecho.shell.browser-test]
+            [bitecho.shell.server-shared-test]
             [bitecho.state-machine-portability-test]
             [bitecho.statusz-dashboard-test]
             [bitecho.storage-pr4-client-voucher-test]
@@ -316,6 +317,7 @@
                'bitecho.economy.account-test
                'bitecho.economy.treasury-test
                'bitecho.shell.browser-test
+               'bitecho.shell.server-shared-test
                'bitecho.state-machine-portability-test
                'bitecho.storage.app-release-test
                'bitecho.storage.chunk-fetch-test

@@ -303,19 +303,31 @@
              (is (not (re-find pat nm)) (str sym " must not be a defn in node_main.cljs"))
              (is (not (re-find pat ln)) (str sym " must not be a defn in shell/light_node.clj")))))
 
-       (testing "both shells wire ln-shared lock/stun/cli/oneshot-dc/quorum helpers"
-         (doseq [call ["ln-shared/acquire-serve-lock!"
-                       "ln-shared/release-serve-lock!"
-                       "ln-shared/probe-stun-srflx!"
-                       "ln-shared/run-light-node-cli!"
-                       "ln-shared/dial-validator-oneshot-dc!"
-                       "ln-shared/read-verified-disk-cache-blob"
-                       "ln-shared/build-base-storage-telemetry"
-                       "ln-shared/fetch-inband-chain-state-quorum!"]]
-           (is (str/includes? nm call) (str "Missing in node_main.cljs: " call))
-           (is (str/includes? ln call) (str "Missing in shell/light_node.clj: " call))))
+       (testing "both shells wire ln-shared/server-shared lock/stun/cli/oneshot-dc/quorum helpers"
+         (let [node-sh (slurp "src/bitecho/shell/node.cljs")
+               srv-sh (slurp "src/bitecho/shell/server_shared.cljc")]
+           (is (or (str/includes? nm "ln-shared/acquire-serve-lock!")
+                   (and (str/includes? nm "node-shell/acquire-node-serve-lock!")
+                        (str/includes? node-sh "server-shared/acquire-serve-lock!")
+                        (str/includes? srv-sh "defn acquire-serve-lock!")))
+               "Missing acquire-serve-lock! wiring in node_main.cljs")
+           (is (or (str/includes? nm "ln-shared/release-serve-lock!")
+                   (and (str/includes? nm "node-shell/release-node-serve-lock!")
+                        (str/includes? node-sh "server-shared/release-serve-lock!")
+                        (str/includes? srv-sh "defn release-serve-lock!")))
+               "Missing release-serve-lock! wiring in node_main.cljs")
+           (is (str/includes? ln "ln-shared/acquire-serve-lock!") "Missing in shell/light_node.clj: ln-shared/acquire-serve-lock!")
+           (is (str/includes? ln "ln-shared/release-serve-lock!") "Missing in shell/light_node.clj: ln-shared/release-serve-lock!")
+           (doseq [call ["ln-shared/probe-stun-srflx!"
+                         "ln-shared/run-light-node-cli!"
+                         "ln-shared/dial-validator-oneshot-dc!"
+                         "ln-shared/read-verified-disk-cache-blob"
+                         "ln-shared/build-base-storage-telemetry"
+                         "ln-shared/fetch-inband-chain-state-quorum!"]]
+             (is (str/includes? nm call) (str "Missing in node_main.cljs: " call))
+             (is (str/includes? ln call) (str "Missing in shell/light_node.clj: " call)))))
 
        (testing "zero new atoms across light-node shells and shared helper"
-         (is (<= (count (re-seq #"\(atom\b" nm)) 2))
-         (is (<= (count (re-seq #"\(atom\b" ln)) 8))
-         (is (<= (count (re-seq #"\(atom\b" sh)) 18))))))
+         (is (<= (count (re-seq #"\(atom(?![-a-zA-Z0-9_*+!?])" nm)) 2))
+         (is (<= (count (re-seq #"\(atom(?![-a-zA-Z0-9_*+!?])" ln)) 8))
+         (is (<= (count (re-seq #"\(atom(?![-a-zA-Z0-9_*+!?])" sh)) 18))))))

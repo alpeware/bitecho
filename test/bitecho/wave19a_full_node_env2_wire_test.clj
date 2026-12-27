@@ -87,12 +87,20 @@
 (deftest wave19a-full-node-zero-raw-outbound-envelope-encode-wire-ratchet-test
   (testing "Wave 19A ratchet: full_node_main.cljs has 0 raw outbound envelope fressian/encode-wire calls, routes relay replication through core-mesh/encode-agent-envelope-wire, and preserves <= 5 atom ceiling"
     (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))
+          shared-src (slurp (io/file "src/bitecho/shell/server_shared.cljc"))
           bad-hits (re-seq #"\(fressian/encode-wire\s+(?:env|bind-env|signed-env|envelope|payload|wrapped|msg)\b" src)
           canon-hits (re-seq #"core-mesh/encode-agent-envelope-wire" src)
+          shared-canon-hits (re-seq #"core-mesh/encode-agent-envelope-wire" shared-src)
           atom-count (count (re-seq #"\(atom\b" src))]
       (is (empty? bad-hits) (str "Found raw outbound envelope fressian/encode-wire in full_node_main.cljs: " (vec bad-hits)))
-      (is (str/includes? src "(core-mesh/encode-agent-envelope-wire payload)")
+      (is (or (str/includes? src "(core-mesh/encode-agent-envelope-wire payload)")
+              (and (str/includes? src "server-shared/handle-colocated-bridge-msg!")
+                   (str/includes? shared-src "(core-mesh/encode-agent-envelope-wire payload)")))
           "Expected on-bridge-msg relay replication to use core-mesh/encode-agent-envelope-wire")
-      (is (>= (count canon-hits) 3)
-          (str "Expected >= 3 core-mesh/encode-agent-envelope-wire sites in full_node_main.cljs, got " (count canon-hits)))
+      (is (>= (+ (count canon-hits)
+                 (if (str/includes? src "server-shared/handle-colocated-bridge-msg!")
+                   (count shared-canon-hits)
+                   0))
+              3)
+          (str "Expected >= 3 core-mesh/encode-agent-envelope-wire sites across full_node_main.cljs + server_shared.cljc, got " (count canon-hits)))
       (is (<= atom-count 5) (str "S6-final atom ceiling breached: " atom-count)))))

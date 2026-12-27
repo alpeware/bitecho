@@ -1643,3 +1643,44 @@
         [st' reg-fx] (transition-gateway state {:type :register-service :service spec})
         reg-diags (filterv #(= :diagnose (:effect %)) reg-fx)]
     (assoc st' :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))))
+
+(defn format-service-wire
+  "Formats a service descriptor map into canonical JSON/wire string-keyed map."
+  ([s] (format-service-wire s nil))
+  ([s {:keys [advertise-override]}]
+   (cond-> {"service_id" (:service-id s)
+            "version" (:version s)
+            "manifest_cid" (:manifest-cid s)
+            "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
+            "pricing_model" (name (or (:pricing-model s) :flat))
+            "price_ech" (:price-ech s)
+            "settlement_mode" (name (or (:settlement-mode s) :burn))
+            "recipient_principal" (:recipient-principal s)
+            "descriptor_hash" (:descriptor-hash s)
+            "advertise" (if (some? advertise-override) advertise-override (boolean (:advertise? s)))}
+     (:provider s) (assoc "provider" (:provider s))
+     (:subnet-id s) (assoc "subnet_id" (:subnet-id s)))))
+
+(defn format-quote-response-wire
+  "Formats a `dry-run-quote-*` result into canonical JSON/wire response map."
+  [q-res sid]
+  (if (:ok? q-res)
+    (let [q (:quote q-res)]
+      (cond-> {"ok" true
+               "quote_hash" (:quote-hash q-res)
+               "quote" {"schema" (subs (str (:schema q)) 1)
+                        "service_id" (:service-id q)
+                        "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
+                        "manifest_cid" (:manifest-cid q)
+                        "descriptor_hash" (:descriptor-hash q)
+                        "pricing_model" (name (:pricing-model q))
+                        "max_price_ech" (:max-price-ech q)
+                        "settlement_mode" (name (:settlement-mode q))
+                        "recipient_principal" (:recipient-principal q)
+                        "quoted_epoch" (:quoted-epoch q)
+                        "quote_expires_epoch" (:quote-expires-epoch q)}}
+        (:peer q-res) (assoc "peer" (:peer q-res))
+        (:subnet-id q-res) (assoc "subnet_id" (:subnet-id q-res))))
+    {"ok" false
+     "error" (name (or (:error q-res) :rpc-quote-failed))
+     "service_id" sid}))

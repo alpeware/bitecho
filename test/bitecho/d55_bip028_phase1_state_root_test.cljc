@@ -140,15 +140,20 @@
    (deftest test-bip028-phase1-full-node-wiring-static-audit
      (testing "full_node_main.cljs wires Unified State Root, Fail-Visible Telemetry, unattributed_array_buffers_bytes, unattributed_rss_bytes_heuristic, bounded waiters, bounded SMTP buffer, and bounded https.Agent"
        (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))
+             shared-src (slurp (io/file "src/bitecho/shell/server_shared.cljc"))
              status-src (slurp (io/file "src/bitecho/status/core.cljc"))]
          (is (str/includes? src "state-root/init-state-root")
              "full_node_main.cljs must initialize per-node Unified State Root")
          (is (str/includes? src "state-root/register-resource-registry")
              "full_node_main.cljs must register {:bound :reaper :destroy!} resource registries")
-         (is (and (str/includes? src ":unattributed-array-buffers-bytes")
+         (is (and (or (str/includes? src ":unattributed-array-buffers-bytes")
+                      (and (str/includes? src "server-shared/build-full-node-statusz-payload")
+                           (str/includes? shared-src ":unattributed-array-buffers-bytes")))
                   (str/includes? status-src "\"unattributed_array_buffers_bytes\""))
              "/statusz off_heap_attribution must surface unattributed_array_buffers_bytes")
-         (is (and (str/includes? src ":unattributed-rss-bytes-heuristic")
+         (is (and (or (str/includes? src ":unattributed-rss-bytes-heuristic")
+                      (and (str/includes? src "server-shared/build-full-node-statusz-payload")
+                           (str/includes? shared-src ":unattributed-rss-bytes-heuristic")))
                   (str/includes? status-src "\"unattributed_rss_bytes_heuristic\""))
              "/statusz off_heap_attribution must surface unattributed_rss_bytes_heuristic")
          (is (str/includes? src ":telemetry-source-missing")
@@ -173,9 +178,13 @@
              "handle-passthrough-socket! must not allocate inline client-sock .setTimeout closures inside dispatch!")
          (is (not (str/includes? src "[_ admitted? w-effs]\n                                (state-root/admit-bounded-waiter"))
              "/relay/v1/poll must use top-level check-bounded-waiter-admission instead of binding the waiter map to `_` in the waiter closure let scope")
-         (is (str/includes? src "(.removeAllListeners client-sock)")
+         (is (or (str/includes? src "(.removeAllListeners client-sock)")
+                 (and (str/includes? src "[\"client\" client-sock backend-sock]")
+                      (str/includes? src "(.removeAllListeners s)")))
              "cleanup-pair! must remove all listeners from destroyed passthrough client sockets")
-         (is (str/includes? src "(.removeAllListeners backend-sock)")
+         (is (or (str/includes? src "(.removeAllListeners backend-sock)")
+                 (and (str/includes? src "[\"backend\" backend-sock client-sock]")
+                      (str/includes? src "(.removeAllListeners s)")))
              "cleanup-pair! must remove all listeners from destroyed passthrough backend sockets")))))
 
 #?(:cljs

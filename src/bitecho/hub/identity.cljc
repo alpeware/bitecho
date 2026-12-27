@@ -1372,29 +1372,6 @@
 ;; BIP-059-S6-5c: Canonical Hub Step Reducer & `fx/mount`
 ;; =============================================================================
 
-(defn- diag-delta-effects
-  "Emits canonical `:fx/diagnose` effects for diagnostic counters incremented between
-   `prev-state` and `next-state`, subtracting already-lifted `:fx/diagnose` frequencies
-   (`S6-1 r2 M1`) so failure paths never double-count."
-  [prev-state next-state lifted-fx op]
-  (let [d0 (or (:diagnostics prev-state) {})
-        d1 (or (:diagnostics next-state) {})
-        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) lifted-fx))]
-    (reduce-kv
-     (fn [acc k v1]
-       (if (integer? v1)
-         (let [v0 (long (or (get d0 k) 0))
-               delta (- (long v1) v0)
-               extra (- delta (long (get lifted-counts k 0)))]
-           (if (pos? extra)
-             (into acc (repeat extra {:fx/type :fx/diagnose
-                                      :code k
-                                      :op op}))
-             acc))
-         acc))
-     []
-     d1)))
-
 (defn exec-identity
   "Pure identity query returning local pubkey, fingerprint, ICE credentials, and optional DAC summary."
   [state]
@@ -1479,25 +1456,9 @@
            :effects [{:fx/type :fx/diagnose
                       :code :unknown-identity-hub-op
                       :op op}]})
-        safe-res (if (map? raw-res)
-                   (-> raw-res
-                       (dissoc :privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-                               :mldsa65-privkey-bytes :mldsa65_privkey_bytes
-                               "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-                               :private-key :private_key "private-key" "private_key"
-                               :privkey "privkey" :ephemeral-priv :ephemeral_priv
-                               "ephemeral-priv" "ephemeral_priv")
-                       (cond-> (contains? raw-res :response)
-                         (update :response #(common/strip-secret-keys % priv)))
-                       (cond-> (contains? raw-res :effects)
-                         (update :effects #(common/strip-secret-keys % priv)))
-                       (cond-> (contains? raw-res :net-envelopes)
-                         (update :net-envelopes #(common/strip-secret-keys % priv)))
-                       (cond-> (contains? raw-res :stdout-events)
-                         (update :stdout-events #(common/strip-secret-keys % priv))))
-                   raw-res)
+        safe-res (common/sanitize-hub-result raw-res priv)
         [st1 lifted-fx] (fx/lift-result st0 safe-res)
-        diag-fx (diag-delta-effects st0 st1 lifted-fx op)]
+        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
     [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
 
 (def mount-identity-hub

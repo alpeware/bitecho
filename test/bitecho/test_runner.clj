@@ -240,6 +240,7 @@
             [bitecho.shell.mesh-test]
             [bitecho.shell.persistence-test]
             [bitecho.shell.repo-fetch-test]
+            [bitecho.shell.server-shared-test]
             [bitecho.sieve.core-test]
             [bitecho.sim.vopr-test]
             [bitecho.smtp-starttls-test]

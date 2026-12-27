@@ -853,54 +853,17 @@
                          (let [svcs (service-gw/resolve-remote-rpc-services
                                      state {:peer peer :subnet-id sub-filter})]
                            {:state state
-                            :response {"ok" true
-                                       "count" (count svcs)
-                                       "services" (mapv (fn [s]
-                                                          {"service_id" (:service-id s)
-                                                           "provider" (:provider s)
-                                                           "subnet_id" (:subnet-id s)
-                                                           "version" (:version s)
-                                                           "manifest_cid" (:manifest-cid s)
-                                                           "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
-                                                           "pricing_model" (name (or (:pricing-model s) :flat))
-                                                           "price_ech" (:price-ech s)
-                                                           "settlement_mode" (name (or (:settlement-mode s) :burn))
-                                                           "recipient_principal" (:recipient-principal s)
-                                                           "descriptor_hash" (:descriptor-hash s)
-                                                           "advertise" true})
-                                                        svcs)}
+                            :response {"ok" true "count" (count svcs)
+                                       "services" (mapv #(service-gw/format-service-wire % {:advertise-override true}) svcs)}
                             :net-envelopes []
                             :stdout-events []})
 
                          "quote"
                          (let [q-res (service-gw/dry-run-quote-remote-service
-                                      state {:peer peer
-                                             :service-id sid
-                                             :op op
-                                             :subnet-id sub-filter
-                                             :current-epoch cur-ep
-                                             :ttl-epochs service-gw/max-quote-ttl-epochs})]
+                                      state {:peer peer :service-id sid :op op :subnet-id sub-filter
+                                             :current-epoch cur-ep :ttl-epochs service-gw/max-quote-ttl-epochs})]
                            {:state state
-                            :response (if (:ok? q-res)
-                                        (let [q (:quote q-res)]
-                                          {"ok" true
-                                           "peer" (:peer q-res)
-                                           "subnet_id" (:subnet-id q-res)
-                                           "quote_hash" (:quote-hash q-res)
-                                           "quote" {"schema" (subs (str (:schema q)) 1)
-                                                    "service_id" (:service-id q)
-                                                    "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
-                                                    "manifest_cid" (:manifest-cid q)
-                                                    "descriptor_hash" (:descriptor-hash q)
-                                                    "pricing_model" (name (:pricing-model q))
-                                                    "max_price_ech" (:max-price-ech q)
-                                                    "settlement_mode" (name (:settlement-mode q))
-                                                    "recipient_principal" (:recipient-principal q)
-                                                    "quoted_epoch" (:quoted-epoch q)
-                                                    "quote_expires_epoch" (:quote-expires-epoch q)}})
-                                        {"ok" false
-                                         "error" (name (or (:error q-res) :rpc-quote-failed))
-                                         "service_id" sid})
+                            :response (service-gw/format-quote-response-wire q-res sid)
                             :net-envelopes []
                             :stdout-events []})
 

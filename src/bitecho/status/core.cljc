@@ -1692,3 +1692,21 @@
        (mapv #(sanitize-log-payload % opts) v)
 
        :else v))))
+
+(defn sample-runtime-baseline-ab
+  "Pure BIP-028 Phase 4 runtime baseline ArrayBuffer tracker (`cap-bytes` = 393216 light / 524288 full).
+   Returns `[next-state bytes]`."
+  [cur current-ab app-buckets-bytes cap-bytes now-ms post-gc?]
+  (let [net-base (max 0 (- (long (or current-ab 0)) (long (or app-buckets-bytes 0))))
+        measured (min (long cap-bytes) net-base)]
+    (cond
+      (nil? cur)
+      [{:bytes measured :first-ms now-ms} measured]
+
+      (and post-gc?
+           (<= (- (long now-ms) (long (or (:first-ms cur) 0))) 90000)
+           (> measured (long (or (:bytes cur) 0))))
+      [(assoc cur :bytes measured) measured]
+
+      :else
+      [cur (long (or (:bytes cur) 0))])))

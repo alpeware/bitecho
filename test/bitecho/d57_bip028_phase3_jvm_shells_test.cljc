@@ -155,10 +155,13 @@
 #?(:clj
    (deftest test-phase3-jvm-shells-and-l6-wiring
      (testing "full_node_main.cljs closes Axiom L6 (:shell/mesh-peer-ice-pwds real eviction) and adds V8 getHeapSpaceStatistics"
-       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
+       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))
+             srv-shared (slurp (io/file "src/bitecho/shell/server_shared.cljc"))]
          (is (str/includes? src "getHeapSpaceStatistics")
              "full_node_main.cljs must sample V8 getHeapSpaceStatistics for Layer 2 telemetry")
-         (is (str/includes? src ":heap_spaces")
+         (is (or (str/includes? src ":heap_spaces")
+                 (and (str/includes? src "server-shared/build-full-node-statusz-payload")
+                      (str/includes? srv-shared ":heap_spaces")))
              "full_node_main.cljs must surface :heap_spaces in /statusz memory")
          (is (not (str/includes? src "(when (fn? (:evict! entry))"))
              "Axiom L6: :shell/mesh-peer-ice-pwds :registry/destroy! must not look for nonexistent :evict! key on plain entries")))
@@ -221,6 +224,9 @@
                       "NodeExterns.renameSync" "NodeExterns.unlinkSync" "NodeExterns.fsyncSync"
                       "NodeExterns.openSync" "NodeExterns.writeSync" "NodeExterns.closeSync"
                       "NodeExterns.dirname" "NodeExterns.join" "nodeCrypto.randomBytes"
+                      "NodeExterns.getHeapSpaceStatistics" "NodeExterns.memoryUsage"
+                      "NodeExterns.execFile" "NodeExterns.copyFile"
+                      "NodeExterns.execArgv" "NodeExterns.filename"
                       "force: true"]]
            (is (str/includes? ext sym) (str "Missing Closure extern: " sym)))
          (is (str/includes? nsrc "^js node-fsp"))

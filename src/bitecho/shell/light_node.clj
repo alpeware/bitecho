@@ -17,7 +17,6 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
-            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
@@ -41,7 +40,6 @@
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
-            [bitecho.vcs.patch :as vcs-patch]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -1226,18 +1224,10 @@
                  (kp/make-memory-key-provider
                   (:privkey-bytes identity)
                   (or (:keystore-security-tier identity) :ephemeral-memory))))
-        art-relay (or (get cmd-map "relay_url")
-                      (get cmd-map "relay-url")
-                      (:relay-url cmd-map)
-                      (:relay-url opts)
-                      relay-url
-                      "https://ns1.bitecho.org")
-        sub-id (or (get cmd-map "subnet_id")
-                   (get cmd-map "subnet-id")
-                   (:subnet-id cmd-map)
-                   (:subnet-id opts)
-                   "bitecho.org/infra")
-        slot (or (get cmd-map "slot") (:slot cmd-map) (:slot opts) "state-backup-v1")]
+        {:keys [subnet-id slot voucher spend-dac-id] parsed-relay :relay-url}
+        (light-rt/extract-stage-c-backup-opts cmd-map opts (or (:relay-url opts) relay-url "https://ns1.bitecho.org") "state-backup-v1")
+        art-relay (or parsed-relay "https://ns1.bitecho.org")
+        sub-id subnet-id]
     (case verb
       "backup-put"
       (let [res (publish-encrypted-backup! {:key-provider kp
@@ -1247,27 +1237,12 @@
                                             :slot slot
                                             :node-role :jvm
                                             :relay-url art-relay
-                                            :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                                            :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
+                                            :voucher voucher
+                                            :spend-dac-id spend-dac-id
                                             :storage-rpc-state-snapshot (select-keys state ln-shared/env2-snapshot-keys)})]
-        (if (:ok? res)
-          {:state (:state res)
-           :response (cond-> {"ok" true
-                              "cmd" "backup-put"
-                              "seq" (:seq res)
-                              "cid" (:cid res)
-                              "path" (:path res)
-                              "relay_url" art-relay}
-                       (:transport res) (assoc "transport" (name (:transport res))))
-           :effects (:effects res)}
-          {:state (:state res)
-           :response (cond-> {"ok" false
-                              "cmd" "backup-put"
-                              "error" (name (or (:error res) :storage-publish-failed))
-                              "stage" (when (:stage res) (name (:stage res)))
-                              "status" (or (:status res) 0)}
-                       (:rpc-error res) (assoc "rpc_error" (name (:rpc-error res))))
-           :effects (:effects res)}))
+        {:state (:state res)
+         :response (light-rt/format-backup-put-response res {:cmd-key? true :relay-url art-relay})
+         :effects (:effects res)})
 
       "backup-restore"
       (let [own-pk (kp/public-key kp)
@@ -1275,29 +1250,15 @@
             fetched (default-http-fetch-backup-pointer-and-blob! art-relay backup-path)]
         (if-not (:ok? fetched)
           {:state state
-           :response {"ok" false
-                      "cmd" "backup-restore"
-                      "error" (name (or (:error fetched) :backup-fetch-failed))
-                      "path" backup-path}}
+           :response (light-rt/format-backup-restore-fetch-error fetched backup-path {:cmd-key? true})}
           (let [res (restore-encrypted-backup! {:key-provider kp
                                                 :local-state state
                                                 :blob (:blob fetched)
                                                 :pointer (:pointer fetched)
                                                 :slot slot})]
-            (if (:ok? res)
-              {:state (:state res)
-               :response {"ok" true
-                          "cmd" "backup-restore"
-                          "seq" (:seq res)
-                          "cid" (:cid res)
-                          "path" (:path res)
-                          "summary" (:summary res)}
-               :effects (:effects res)}
-              {:state (:state res)
-               :response {"ok" false
-                          "cmd" "backup-restore"
-                          "error" (name (or (:error res) :backup-restore-failed))}
-               :effects (:effects res)}))))
+            {:state (:state res)
+             :response (light-rt/format-backup-restore-response res {:cmd-key? true})
+             :effects (:effects res)})))
 
       "identity-migrate"
       (let [state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))
@@ -1365,26 +1326,13 @@
 
 (defn- apply-jvm-startup-diagnostics!
   [initial-state identity load-diags]
-  (let [id-diags (vec (or (:diagnostics identity) []))
-        all-diags (into id-diags (or load-diags []))
-        corrupt-fallback? (boolean (some #(= :local-state-corrupt-fallback (:reason %)) load-diags))
-        st-with-diags (reduce (fn [acc d]
-                                (if-let [r (:reason d)]
-                                  (update-in acc [:diagnostics r] inc0)
-                                  acc))
-                              initial-state
-                              all-diags)]
+  (let [{:keys [all-diags state]} (light-rt/apply-startup-diagnostics-to-state initial-state identity load-diags)]
     (doseq [d all-diags]
       (binding [*out* *err*]
         (println (json/write-str {"event" "diagnostic"
                                   "reason" (name (or (:reason d) :unknown))
                                   "detail" (or (:detail d) (:path d) "")}))))
-    (cond-> (assoc st-with-diags
-                   :keystore-security-tier
-                   (or (:keystore-security-tier identity)
-                       (:keystore-security-tier st-with-diags)
-                       :ephemeral-memory))
-      corrupt-fallback? (assoc :pending-corrupt-auto-restore? true))))
+    state))
 
 (defn maybe-auto-restore-corrupt-state!
   "BIP-022 Stage C §3.2.2 (F3b): Delegates to `ln-shared/maybe-auto-restore-corrupt-state!`."
@@ -1900,7 +1848,7 @@
   "Dials a single validator node via WebRTC DataChannel (UDP, TCP, or HTTP CONNECT proxy)."
   (fn [identity node opts]
     (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts nil))
-          dial-root (atom {:channel-id nil :send-fn nil})
+          dial-root (server-shared/make-io-cell {:channel-id nil :send-fn nil})
           channel-id (server-shared/make-atom-cursor dial-root [:channel-id])
           connected? (promise)
           send-fn-atom (server-shared/make-atom-cursor dial-root [:send-fn])
@@ -2076,7 +2024,7 @@
 
 (defn- init-p2p-dial-cells!
   []
-  (let [r (atom {:assigned-gen nil :on-close-fired? false})]
+  (let [r (server-shared/make-io-cell {:assigned-gen nil :on-close-fired? false})]
     [(server-shared/make-atom-cursor r [:assigned-gen])
      (server-shared/make-atom-cursor r [:on-close-fired?])]))
 
@@ -2273,10 +2221,10 @@
         (when (and state-atom (:reason d))
           (record-conn-diagnostic! state-atom (:reason d) (sanitize-p2p-diagnostic-info (dissoc d :effect :reason)))))
       (when (or (pos? tcp-port) (pos? udp-port))
-        (let [fallback-root (when-not (and (:ingress-peers-atom opts) (:peer-ice-pwds opts))
-                              (atom {:ingress-peers {} :peer-ice-pwds {:order []}}))
-              ingress-peers-atom (or (:ingress-peers-atom opts) (server-shared/make-atom-cursor fallback-root [:ingress-peers]))
-              peer-ice-pwds (or (:peer-ice-pwds opts) (server-shared/make-atom-cursor fallback-root [:peer-ice-pwds]))
+        (let [ingress-peers-atom (or (:ingress-peers-atom opts)
+                                     (server-shared/init-atom-cursor! jvm-light-runtime-atom [:ingress-fallback :peers] {}))
+              peer-ice-pwds (or (:peer-ice-pwds opts)
+                                (server-shared/init-atom-cursor! jvm-light-runtime-atom [:ingress-fallback :ice-pwds] {:order []}))
               on-conn-fn
               (ln-shared/make-ingress-on-connection-fn
                identity opts ingress-peers-atom
@@ -2700,167 +2648,80 @@
   [state-file state-atom identity]
   (let [state-dir (when (and state-file (not (str/blank? (str state-file))))
                     (or (.getParent (io/file (str state-file))) "."))
-        rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
-        rpc-sk (:privkey-bytes identity)
-        rpc-opts {:identity identity :pubkey-hex rpc-pk :privkey-bytes rpc-sk}]
+        rpc-opts {:identity identity
+                  :pubkey-hex (or (:pubkey-hex identity) (:pubkey identity))
+                  :privkey-bytes (:privkey-bytes identity)}
+        fetch-remote!
+        (fn [urls cid sub-id max-bytes cb]
+          (let [norm-cid (str/lower-case (str/trim (str cid)))
+                clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
+                eff-opts (cond-> (assoc rpc-opts :subnet sub-id)
+                           (some? max-bytes) (assoc :max-bytes (long max-bytes)))]
+            (loop [rem clean-urls]
+              (if (empty? rem)
+                (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
+                (let [res (fetch-and-hydrate-artifact-blob! state-dir state-atom (first rem) norm-cid eff-opts)]
+                  (cond
+                    (:ok? res) (cb {:ok? true :bytes (:bytes res)})
+                    (and (some? max-bytes) (= "vcs-checkout-too-large" (:error res)))
+                    (cb {:ok? false :error-kw :vcs-checkout-too-large :detail {:cid norm-cid :bytes (:bytes res) :max-bytes max-bytes}})
+                    (= "blob-cid-mismatch" (:error res))
+                    (cb {:ok? false :error-kw :vcs-blob-hash-mismatch :detail {:cid norm-cid :actual (:actual-cid res)}})
+                    :else (recur (rest rem))))))))]
     {:read-cache-blob!
      (fn [cid]
-       (if state-dir
-         (let [r (hydrate-cache-blob! state-dir cid state-atom)]
-           (if (:ok? r)
-             {:ok? true :bytes (get-in r [:blob :blob/bytes])}
-             {:ok? false}))
+       (if-let [r (when state-dir (hydrate-cache-blob! state-dir cid state-atom))]
+         (if (:ok? r) {:ok? true :bytes (get-in r [:blob :blob/bytes])} {:ok? false})
          {:ok? false}))
-     :write-cache-blob!
-     (fn [cid bs]
-       (when state-dir
-         (write-cache-blob! state-dir cid bs)))
-     :fetch-remote-blob!
-     (fn [urls cid sub-id cb]
-       (let [norm-cid (str/lower-case (str/trim (str cid)))
-             clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
-             eff-opts (assoc rpc-opts :subnet sub-id)]
-         (loop [rem clean-urls]
-           (if (empty? rem)
-             (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
-             (let [res (fetch-and-hydrate-artifact-blob! state-dir state-atom (first rem) norm-cid eff-opts)]
-               (cond
-                 (:ok? res)
-                 (cb {:ok? true :bytes (:bytes res)})
-
-                 (= "blob-cid-mismatch" (:error res))
-                 (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
-                      :detail {:cid norm-cid :actual (:actual-cid res)}})
-
-                 :else
-                 (recur (rest rem))))))))
-     :fetch-remote-blob-bounded!
-     (fn [urls cid sub-id max-bytes cb]
-       (let [norm-cid (str/lower-case (str/trim (str cid)))
-             clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
-             eff-opts (cond-> (assoc rpc-opts :subnet sub-id)
-                        (some? max-bytes) (assoc :max-bytes (long max-bytes)))]
-         (loop [rem clean-urls]
-           (if (empty? rem)
-             (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
-             (let [res (fetch-and-hydrate-artifact-blob! state-dir state-atom (first rem) norm-cid eff-opts)]
-               (cond
-                 (:ok? res)
-                 (cb {:ok? true :bytes (:bytes res)})
-
-                 (= "vcs-checkout-too-large" (:error res))
-                 (cb {:ok? false :error-kw :vcs-checkout-too-large
-                      :detail {:cid norm-cid :bytes (:bytes res) :max-bytes max-bytes}})
-
-                 (= "blob-cid-mismatch" (:error res))
-                 (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
-                      :detail {:cid norm-cid :actual (:actual-cid res)}})
-
-                 :else
-                 (recur (rest rem))))))))
+     :write-cache-blob! (fn [cid bs] (when state-dir (write-cache-blob! state-dir cid bs)))
+     :fetch-remote-blob! (fn [urls cid sub-id cb] (fetch-remote! urls cid sub-id nil cb))
+     :fetch-remote-blob-bounded! fetch-remote!
      :put-remote-artifact!
      (fn [rurl blob ptr sub-id id-map st-snap cb]
        (cb (post-artifact-to-relay!
             rurl "artifact-put"
-            {"ok" true
-             "blob" blob
-             "pointer" ptr
-             "subnet_id" sub-id
+            {"ok" true "blob" blob "pointer" ptr "subnet_id" sub-id
              :blob-auth-identity id-map
              :storage-rpc-state-snapshot (select-keys st-snap ln-shared/env2-snapshot-keys)})))
      :fetch-remote-pointer-seq!
      (fn [rurl sub-id ptr-path cb]
        (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom state-atom :identity identity})))
      :walk-import-dir!
-     (fn [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]}]
-       (try
-         (let [root-f (io/file (str in-dir))
-               root-p (.toPath root-f)
-               nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
-               empty-link-opts (into-array LinkOption [])]
-           (if (or (not (Files/exists root-p nofollow))
-                   (Files/isSymbolicLink root-p)
-                   (not (Files/isDirectory root-p nofollow)))
-             {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir (str in-dir)}}
-             (let [abs-root (.toAbsolutePath (.normalize root-p))
-                   real-root (.toRealPath root-p empty-link-opts)]
-               (loop [stack [abs-root]
-                      entries []
-                      total-bytes 0]
-                 (if (empty? stack)
-                   {:ok? true :entries entries}
-                   (let [^java.nio.file.Path cur (peek stack)
-                         rem-stack (pop stack)
-                         cur-real (try (.toRealPath cur empty-link-opts) (catch Exception _ nil))]
-                     (if-not (and cur-real (.startsWith cur-real real-root))
-                       {:ok? false :error :vcs-symlink-not-supported :detail {:path (str cur)}}
-                       (let [^java.io.File cur-f (.toFile cur)
-                             children (vec (sort-by #(.getName ^java.io.File %) (or (.listFiles cur-f) [])))
-                             step-res
-                             (loop [cs children
-                                    sub-dirs []
-                                    acc-entries entries
-                                    acc-bytes total-bytes]
-                               (if (empty? cs)
-                                 {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
-                                 (let [^java.io.File cf (first cs)
-                                       nm (.getName cf)]
-                                   (if (= ".git" nm)
-                                     (recur (rest cs) sub-dirs acc-entries acc-bytes)
-                                     (let [cp (.normalize (.toPath cf))
-                                           rel (str/replace (str (.relativize abs-root (.toAbsolutePath cp))) "\\" "/")]
-                                       (cond
-                                         (Files/isSymbolicLink cp)
-                                         {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
-
-                                         (Files/isDirectory cp nofollow)
-                                         (let [sub-real (try (.toRealPath cp empty-link-opts) (catch Exception _ nil))]
-                                           (if-not (and sub-real (.startsWith sub-real real-root))
-                                             {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
-                                             (recur (rest cs) (conj sub-dirs (.toAbsolutePath cp)) acc-entries acc-bytes)))
-
-                                         (not (Files/isRegularFile cp nofollow))
-                                         {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
-
-                                         (not (vcs-patch/valid-vcs-path? rel))
-                                         {:ok? false :error :vcs-invalid-path :detail {:path rel}}
-
-                                         (>= (count acc-entries) (long max-tree-entries))
-                                         {:ok? false :error :vcs-tree-too-large
-                                          :detail {:max-tree-entries max-tree-entries}}
-
-                                         :else
-                                         (let [rd (read-jvm-regular-path-nofollow-bounded
-                                                   cp rel max-file-bytes :vcs-file-too-large :vcs-invalid-source-dir)]
-                                           (if-not (:ok? rd)
-                                             rd
-                                             (let [bs (:bytes rd)
-                                                   sz (long (:size rd))
-                                                   next-tot (+ acc-bytes sz)]
-                                               (if (> next-tot (long max-checkout-bytes))
-                                                 {:ok? false :error :vcs-checkout-too-large
-                                                  :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
-                                                 (recur (rest cs)
-                                                        sub-dirs
-                                                        (conj acc-entries {:path rel :bytes bs :mode (:mode rd)})
-                                                        next-tot)))))))))))]
-                         (if-not (:ok? step-res)
-                           step-res
-                           (recur (into rem-stack (rseq (:dirs step-res)))
-                                  (:entries step-res)
-                                  (:total-bytes step-res)))))))))))
-         (catch Exception e
-           {:ok? false :error :vcs-invalid-source-dir :detail {:message (.getMessage e)}})))
+     (fn [in-dir limits]
+       (let [nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
+             empty-link-opts (into-array LinkOption [])]
+         (light-rt/walk-vcs-import-dir!
+          in-dir limits
+          {:init-root (fn [dir-str]
+                        (let [root-p (.toPath (io/file dir-str))]
+                          (if (or (not (Files/exists root-p nofollow))
+                                  (Files/isSymbolicLink root-p)
+                                  (not (Files/isDirectory root-p nofollow)))
+                            {:ok? false}
+                            {:ok? true
+                             :abs-root (.toAbsolutePath (.normalize root-p))
+                             :real-root (.toRealPath root-p empty-link-opts)})))
+           :real-path (fn [^java.nio.file.Path p] (try (.toRealPath p empty-link-opts) (catch Exception _ nil)))
+           :within-root? (fn [^java.nio.file.Path rp ^java.nio.file.Path rr] (.startsWith rp rr))
+           :list-children (fn [^java.nio.file.Path cur]
+                            (mapv (fn [^java.io.File cf] {:name (.getName cf) :path (.normalize (.toPath cf))})
+                                  (or (.listFiles (.toFile cur)) [])))
+           :rel-path (fn [^java.nio.file.Path abs-root ^java.nio.file.Path cp]
+                       (str/replace (str (.relativize abs-root (.toAbsolutePath cp))) "\\" "/"))
+           :stat-child (fn [^java.nio.file.Path cp]
+                         {:symlink? (Files/isSymbolicLink cp)
+                          :dir? (Files/isDirectory cp nofollow)
+                          :file? (Files/isRegularFile cp nofollow)
+                          :abs-dir (.toAbsolutePath cp)})
+           :read-regular (fn [cp rel max-file]
+                           (read-jvm-regular-path-nofollow-bounded
+                            cp rel max-file :vcs-file-too-large :vcs-invalid-source-dir))})))
      :read-patch-file!
      (fn [patch-file max-bytes]
        (try
-         (let [f (io/file (str patch-file))
-               p (.toPath f)
-               rd (read-jvm-regular-path-nofollow-bounded
-                   p (str patch-file) max-bytes :vcs-patch-too-large :vcs-patch-read-failed)]
-           (if-not (:ok? rd)
-             rd
-             {:ok? true :diff (String. ^bytes (:bytes rd) StandardCharsets/UTF_8)}))
+         (let [rd (read-jvm-regular-path-nofollow-bounded
+                   (.toPath (io/file (str patch-file))) (str patch-file) max-bytes :vcs-patch-too-large :vcs-patch-read-failed)]
+           (if-not (:ok? rd) rd {:ok? true :diff (String. ^bytes (:bytes rd) StandardCharsets/UTF_8)}))
          (catch Exception e
            {:ok? false :error :vcs-patch-read-failed :detail {:message (.getMessage e)}})))}))
 
@@ -3207,9 +3068,11 @@
    `bitecho.shell.light-node-shared/run-auto-sync-tick!`."
   (fn [state-atom bootstrap identity state-file conn-opts]
     (let [sync-atom (or (:sync-atom conn-opts)
-                        (atom (sync-core/init-sync-state
-                               {:interval-ms (or (:sync-interval-ms conn-opts) sync-core/default-sync-interval-ms)
-                                :stall-threshold-ms (or (:stall-threshold-ms conn-opts) sync-core/default-stall-threshold-ms)})))]
+                        (server-shared/init-atom-cursor!
+                         jvm-light-runtime-atom [:auto-sync-fallback]
+                         (sync-core/init-sync-state
+                          {:interval-ms (or (:sync-interval-ms conn-opts) sync-core/default-sync-interval-ms)
+                           :stall-threshold-ms (or (:stall-threshold-ms conn-opts) sync-core/default-stall-threshold-ms)})))]
       (ln-shared/run-auto-sync-tick!
        state-atom bootstrap identity state-file conn-opts sync-atom
        {:check-fd-pressure! check-jvm-fd-pressure!
@@ -3522,24 +3385,13 @@
                     :floor-file-path #(.getPath (io/file % "transport-floor.edn"))
                     :file-exists? #(.exists (io/file %))
                     :read-utf8! slurp})
-                devops-reply-fn! (fn [cmd-map]
-                                   (let [skey (or (:privkey-bytes identity) (:key-provider identity))
-                                         res-ref (volatile! nil)]
-                                     (swap! state-atom
-                                            (fn [st]
-                                              (let [r (hub-dispatch/handle-command
-                                                       st cmd-map skey
-                                                       (ln-shared/build-cmd-opts st identity opts))]
-                                                (vreset! res-ref r)
-                                                (:state r))))
-                                     (when-let [r @res-ref]
-                                       (let [envs (:net-envelopes r)
-                                             conn @conn-atom]
-                                         (when (seq envs)
-                                           (send-routed-envelopes! envs (:send-fn conn) nil nil state-atom skey))
-                                         (when state-file
-                                           (try (save-light-state-async! state-file @state-atom)
-                                                (catch Exception _ nil)))))))
+                devops-reply-fn! (light-rt/make-serve-rpc-reply-fn
+                                  {:state-atom state-atom :conn-atom conn-atom :identity identity
+                                   :state-file state-file :opts opts
+                                   :handle-cmd-fn hub-dispatch/handle-command
+                                   :build-cmd-opts-fn ln-shared/build-cmd-opts
+                                   :send-routed! send-routed-envelopes!
+                                   :save-state-async! save-light-state-async!})
                 event-out (fn [ev]
                             (emit-json-line! out-writer ev events-out)
                             (when (and (true? (:enable-peer-devops-admin? opts))
@@ -3611,41 +3463,22 @@
                      state-atom opts rurl (System/currentTimeMillis) probe-relay-cap-async!))
                 stop-updater! (when (:auto-update-pointer opts)
                                 (updater/start-jvm-auto-updater!
-                                 (cond-> {:node-id (or (:peer-id identity) "jvm-light-node")
-                                          :pointer-url (:auto-update-pointer opts)
-                                          :poll-interval-ms (:auto-update-interval-ms opts)
-                                          :pinned-version (:pin-version opts)
-                                          :force-http? (boolean (:auto-update-force-http? opts))
-                                          :prefer-manifest-first? true
-                                          :mesh-connected-fn (fn [] (fn? (:send-fn @conn-atom)))
-                                          :mesh-chunk-fetch-fn (fn [cid eff] (fetch-mesh-chunks-jvm! conn-atom identity cid (merge opts eff {:state-atom state-atom :identity identity})))
-                                          :state-dir state-dir
-                                          :current-epoch-fn (fn [] (:finalized-epoch @state-atom))
-                                          :on-event event-out
-                                          :on-verified-pointer (fn [ptr]
-                                                                 (ln-shared/apply-config-pointer-env2-override! state-atom ptr)
-                                                                 (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
-                                                                   (ln-shared/maybe-probe-relay-env2-cap!
-                                                                    state-atom opts rurl (System/currentTimeMillis) probe-relay-cap-async!)))
-                                          :stop-node-fn! (fn [] (try (save-light-state! state-file @state-atom) (catch Exception _ nil)))}
-                                   (contains? opts :trusted-deploy-authorities)
-                                   (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
-                                   (some? (:deploy-crl-url opts))
-                                   (assoc :crl-url (:deploy-crl-url opts))
-                                   (some? (:require-pqc-identity? opts))
-                                   (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                                   (some? (:enforce-deploy-quorum? opts))
-                                   (assoc :enforce-deploy-quorum? (boolean (:enforce-deploy-quorum? opts)))
-                                   (some? (:deploy-channel opts))
-                                   (assoc :deploy-channel (:deploy-channel opts))
-                                   (some? (:deploy-grace-until-epoch opts))
-                                   (assoc :deploy-grace-until-epoch (:deploy-grace-until-epoch opts))
-                                   (some? (:max-config-seq-floor-jump opts))
-                                   (assoc :max-config-seq-floor-jump (:max-config-seq-floor-jump opts))
-                                   (seq (:revoked-deploy-authorities opts))
-                                   (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities opts)))
-                                   (some? (:min-config-seq-floor opts))
-                                   (assoc :min-config-seq-floor (:min-config-seq-floor opts)))))
+                                 (merge opts
+                                        {:node-id (or (:peer-id identity) "jvm-light-node")
+                                         :pointer-url (:auto-update-pointer opts)
+                                         :poll-interval-ms (:auto-update-interval-ms opts)
+                                         :prefer-manifest-first? true
+                                         :mesh-connected-fn #(fn? (:send-fn @conn-atom))
+                                         :mesh-chunk-fetch-fn #(fetch-mesh-chunks-jvm! conn-atom identity %1 (merge opts %2 {:state-atom state-atom :identity identity}))
+                                         :state-dir state-dir
+                                         :current-epoch-fn #(:finalized-epoch @state-atom)
+                                         :on-event event-out
+                                         :on-verified-pointer (fn [ptr]
+                                                                (ln-shared/apply-config-pointer-env2-override! state-atom ptr)
+                                                                (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
+                                                                  (ln-shared/maybe-probe-relay-env2-cap!
+                                                                   state-atom opts rurl (System/currentTimeMillis) probe-relay-cap-async!)))
+                                         :stop-node-fn! #(try (save-light-state! state-file @state-atom) (catch Exception _ nil))})))
                 _ (when stop-updater!
                     (vswap! started-res assoc :stop-updater! stop-updater!)
                     (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-updater!)))
@@ -3707,38 +3540,12 @@
                          (try (Thread/sleep p2p-ring/default-ring-backoff-base-ms)
                               (catch InterruptedException _ (reset! daemon-running? false)))
                          (when @daemon-running?
-                           (try
-                             (let [st @state-atom
-                                   now-ms (System/currentTimeMillis)
-                                   prev-rt (get-in st [:runtime-ctx :p2p-ring-state] {})
-                                   plan (p2p-ring/plan-p2p-ring-maintenance
-                                         st prev-rt
-                                         {:ring-peers ring-peers
-                                          :now-ms now-ms
-                                          :min-burn-floor (hub-common/effective-signaling-burn-floor st)
-                                          :jitter-seed (mod now-ms 1000003)})]
-                               (swap! state-atom
-                                      (fn [s]
-                                        (reduce (fn [acc d]
-                                                  (core-infra/bump-diagnostic-counter acc (:reason d)))
-                                                (assoc-in s [:runtime-ctx :p2p-ring-state] (:ring-runtime plan))
-                                                (:diagnostics plan))))
-                               (doseq [act (:actions plan)]
-                                 (when (and (= :p2p-reoffer (:action act))
-                                            (some? (:session-id act)))
-                                   (let [eff-rurl (light-rt/resolve-effective-relay-url opts bootstrap nil)
-                                         cands (or (seq (:default-p2p-candidates @state-atom))
-                                                   (when eff-rurl [eff-rurl]))]
-                                     (when (seq cands)
-                                       (locking serve-cmd-lock
-                                         (binding [*out* *err*]
-                                           (handle-serve-line!
-                                            (json/write-str {"cmd" "p2p-offer"
-                                                             "session_id" (:session-id act)
-                                                             "candidates" (vec cands)})
-                                            ctx))))))))
-                             (catch Exception _
-                               (swap! state-atom core-infra/bump-diagnostic-counter :p2p-ring-tick-error))))))))
+                           (ln-shared/run-p2p-ring-tick!
+                            state-atom ring-peers opts bootstrap p2p-ring/plan-p2p-ring-maintenance
+                            (fn [cmd]
+                              (locking serve-cmd-lock
+                                (binding [*out* *err*]
+                                  (handle-serve-line! (json/write-str cmd) ctx))))))))))
                 _ (when (and cmd-file (not (str/blank? (str cmd-file))))
                     (let [cf (io/file cmd-file)
                           _ (when-let [p (.getParentFile cf)] (.mkdirs p))
@@ -3901,9 +3708,10 @@
                          :post-ctl-http! jvm-post-ctl-http!
                          :parse-json (fn [s] (try (json/read-str s) (catch Exception _ nil)))}
                         cb))
-        io-root-atom (atom {:active-ctx {:id nil :state-atom nil}
-                            :load-diags []
-                            :state nil})
+        io-root-atom (server-shared/make-io-cell
+                      {:active-ctx {:id nil :state-atom nil}
+                       :load-diags []
+                       :state nil})
         active-ctx-atom (server-shared/make-atom-cursor io-root-atom [:active-ctx])
         eff-load-diags-atom (or load-diags-atom (server-shared/make-atom-cursor io-root-atom [:load-diags]))]
     (merge

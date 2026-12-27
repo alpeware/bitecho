@@ -349,122 +349,67 @@
           :net-envelopes []
           :stdout-events []})))))
 
+(defn- attach-env-hex
+  [res pick-fn include-all?]
+  (if-not (get-in res [:response "ok"])
+    res
+    (let [envs (:net-envelopes res)
+          env (pick-fn envs)
+          env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))
+          hexes (when include-all? (mapv #(basalt/bytes->hex (fressian/encode-canonical %)) envs))]
+      (assoc res :response (cond-> (:response res)
+                             env-hex (assoc "envelope_hex" env-hex)
+                             (seq hexes) (assoc "envelopes_hex" hexes))))))
+
+(defn- delegate-export
+  [state cmd-map privkey-bytes opts fn-key missing-err pick-fn include-all?]
+  (let [f (get opts fn-key)
+        res (if (fn? f)
+              (f state cmd-map privkey-bytes)
+              {:state state :response {"ok" false "error" missing-err} :net-envelopes [] :stdout-events []})]
+    (attach-env-hex res pick-fn include-all?)))
+
 (defn exec-export-ack
   "Pure helper for export-ack. If session target is provided, emits a session-ack envelope and returns envelope_hex.
    Otherwise emits a signed Proof-of-Possession ack request map."
-  ([state cmd-map privkey-bytes]
-   (exec-export-ack state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes] (exec-export-ack state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [target (or (get cmd-map "session_id") (get cmd-map "session-id") (get cmd-map "session")
-                    (:session_id cmd-map) (:session-id cmd-map) (:session cmd-map)
-                    (get cmd-map "to") (:to cmd-map)
-                    (get cmd-map "peer") (:peer cmd-map)
-                    (get cmd-map "callee") (:callee cmd-map))]
-     (if target
-       (let [res (exec-ack state cmd-map privkey-bytes opts)]
-         (if-not (get-in res [:response "ok"])
-           res
-           (let [env (first (:net-envelopes res))
-                 env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))]
-             {:state (:state res)
-              :response (cond-> (:response res)
-                          env-hex (assoc "envelope_hex" env-hex))
-              :net-envelopes (:net-envelopes res)
-              :stdout-events (:stdout-events res)})))
-       (exec-ack state cmd-map privkey-bytes opts)))))
+   (let [target (some #(get cmd-map %) ["session_id" "session-id" "session" :session_id :session-id :session
+                                        "to" :to "peer" :peer "callee" :callee])
+         res (exec-ack state cmd-map privkey-bytes opts)]
+     (if target (attach-env-hex res first false) res))))
 
 (defn exec-export-offer
   "Pure helper for export-offer. Emits a channel offer and returns its envelope hex."
-  ([state cmd-map privkey-bytes]
-   (exec-export-offer state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes] (exec-export-offer state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [offer-fn (:exec-offer opts)
-         callee (or (get cmd-map "to") (get cmd-map "callee") (get cmd-map "peer")
-                    (get cmd-map "session_id") (get cmd-map "session-id")
-                    (:to cmd-map) (:callee cmd-map) (:peer cmd-map)
-                    (:session_id cmd-map) (:session-id cmd-map))
-         off-map (assoc cmd-map "callee" callee)
-         res (if (fn? offer-fn) (offer-fn state off-map privkey-bytes) {:state state :response {"ok" false "error" "missing-offer-fn"} :net-envelopes [] :stdout-events []})]
-     (if-not (get-in res [:response "ok"])
-       res
-       (let [env (last (:net-envelopes res))
-             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))]
-         {:state (:state res)
-          :response (cond-> (:response res)
-                      env-hex (assoc "envelope_hex" env-hex))
-          :net-envelopes (:net-envelopes res)
-          :stdout-events (:stdout-events res)})))))
+   (let [callee (some #(get cmd-map %) ["to" "callee" "peer" "session_id" "session-id"
+                                        :to :callee :peer :session_id :session-id])]
+     (delegate-export state (assoc cmd-map "callee" callee) privkey-bytes opts :exec-offer "missing-offer-fn" last false))))
 
 (defn exec-export-send
   "Pure helper for export-send. Emits a sealed message and returns its envelope hex."
-  ([state cmd-map privkey-bytes]
-   (exec-export-send state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes] (exec-export-send state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [send-fn (:exec-send opts)
-         res (if (fn? send-fn) (send-fn state cmd-map privkey-bytes) {:state state :response {"ok" false "error" "missing-send-fn"} :net-envelopes [] :stdout-events []})]
-     (if-not (get-in res [:response "ok"])
-       res
-       (let [env (first (:net-envelopes res))
-             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))]
-         {:state (:state res)
-          :response (cond-> (:response res)
-                      env-hex (assoc "envelope_hex" env-hex))
-          :net-envelopes (:net-envelopes res)
-          :stdout-events (:stdout-events res)})))))
+   (delegate-export state cmd-map privkey-bytes opts :exec-send "missing-send-fn" first false)))
 
 (defn exec-export-reveal
   "Pure helper for export-reveal. Emits rendezvous reveal / ack vouchers and returns envelope_hex."
-  ([state cmd-map privkey-bytes]
-   (exec-export-reveal state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes] (exec-export-reveal state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [rv-fn (:exec-rendezvous-accept opts)
-         res (if (fn? rv-fn) (rv-fn state cmd-map privkey-bytes) {:state state :response {"ok" false "error" "missing-rendezvous-accept-fn"} :net-envelopes [] :stdout-events []})]
-     (if-not (get-in res [:response "ok"])
-       res
-       (let [envs (:net-envelopes res)
-             env (first envs)
-             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))
-             hexes (mapv #(basalt/bytes->hex (fressian/encode-canonical %)) envs)]
-         {:state (:state res)
-          :response (cond-> (:response res)
-                      env-hex (assoc "envelope_hex" env-hex)
-                      (seq hexes) (assoc "envelopes_hex" hexes))
-          :net-envelopes envs
-          :stdout-events (:stdout-events res)})))))
+   (delegate-export state cmd-map privkey-bytes opts :exec-rendezvous-accept "missing-rendezvous-accept-fn" first true)))
 
 (defn exec-export-p2p-offer
   "Pure helper for export-p2p-offer. Emits a p2p-offer envelope and returns envelope_hex."
-  ([state cmd-map privkey-bytes]
-   (exec-export-p2p-offer state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes] (exec-export-p2p-offer state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [p2p-fn (:exec-p2p-offer opts)
-         res (if (fn? p2p-fn) (p2p-fn state cmd-map privkey-bytes) {:state state :response {"ok" false "error" "missing-p2p-offer-fn"} :net-envelopes [] :stdout-events []})]
-     (if-not (get-in res [:response "ok"])
-       res
-       (let [env (last (:net-envelopes res))
-             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))]
-         {:state (:state res)
-          :response (cond-> (:response res)
-                      env-hex (assoc "envelope_hex" env-hex))
-          :net-envelopes (:net-envelopes res)
-          :stdout-events (:stdout-events res)})))))
+   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-offer "missing-p2p-offer-fn" last false)))
 
 (defn exec-export-p2p-answer
   "Pure helper for export-p2p-answer. Emits a p2p-answer envelope and returns envelope_hex."
-  ([state cmd-map privkey-bytes]
-   (exec-export-p2p-answer state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes] (exec-export-p2p-answer state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [p2p-fn (:exec-p2p-answer opts)
-         res (if (fn? p2p-fn) (p2p-fn state cmd-map privkey-bytes) {:state state :response {"ok" false "error" "missing-p2p-answer-fn"} :net-envelopes [] :stdout-events []})]
-     (if-not (get-in res [:response "ok"])
-       res
-       (let [env (last (:net-envelopes res))
-             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))]
-         {:state (:state res)
-          :response (cond-> (:response res)
-                      env-hex (assoc "envelope_hex" env-hex))
-          :net-envelopes (:net-envelopes res)
-          :stdout-events (:stdout-events res)})))))
+   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-answer "missing-p2p-answer-fn" last false)))
 
 (defn derive-parent-subnet-id
   "BIP-026 S4.1: Derives parent subnet ID from:
@@ -712,29 +657,6 @@
 ;; BIP-059-S6-5f: Canonical Hub Step Reducer & `fx/mount`
 ;; =============================================================================
 
-(defn- diag-delta-effects
-  "Emits canonical `:fx/diagnose` effects for diagnostic counters incremented between
-   `prev-state` and `next-state`, subtracting already-lifted `:fx/diagnose` frequencies
-   (`S6-1 r2 M1`) so failure paths never double-count."
-  [prev-state next-state lifted-fx op]
-  (let [d0 (or (:diagnostics prev-state) {})
-        d1 (or (:diagnostics next-state) {})
-        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) lifted-fx))]
-    (reduce-kv
-     (fn [acc k v1]
-       (if (integer? v1)
-         (let [v0 (long (or (get d0 k) 0))
-               delta (- (long v1) v0)
-               extra (- delta (long (get lifted-counts k 0)))]
-           (if (pos? extra)
-             (into acc (repeat extra {:fx/type :fx/diagnose
-                                      :code k
-                                      :op op}))
-             acc))
-         acc))
-     []
-     d1)))
-
 (defn step-airgap-hub
   "Pure canonical hub step reducer `(step-airgap-hub slice event) -> [slice' canonical-fx]`.
    Routes `:hub.airgap/*` ops (or `:action` keywords via `:hub.airgap/exec`) onto the
@@ -795,25 +717,9 @@
            :effects [{:fx/type :fx/diagnose
                       :code :unknown-airgap-hub-op
                       :op op}]})
-        safe-res (if (map? raw-res)
-                   (-> raw-res
-                       (dissoc :privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-                               :mldsa65-privkey-bytes :mldsa65_privkey_bytes
-                               "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-                               :private-key :private_key "private-key" "private_key"
-                               :privkey "privkey" :ephemeral-priv :ephemeral_priv
-                               "ephemeral-priv" "ephemeral_priv")
-                       (cond-> (contains? raw-res :response)
-                         (update :response #(common/strip-secret-keys % priv)))
-                       (cond-> (contains? raw-res :effects)
-                         (update :effects #(common/strip-secret-keys % priv)))
-                       (cond-> (contains? raw-res :net-envelopes)
-                         (update :net-envelopes #(common/strip-secret-keys % priv)))
-                       (cond-> (contains? raw-res :stdout-events)
-                         (update :stdout-events #(common/strip-secret-keys % priv))))
-                   raw-res)
+        safe-res (common/sanitize-hub-result raw-res priv)
         [st1 lifted-fx] (fx/lift-result st0 safe-res)
-        diag-fx (diag-delta-effects st0 st1 lifted-fx op)]
+        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
     [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
 
 (def mount-airgap-hub

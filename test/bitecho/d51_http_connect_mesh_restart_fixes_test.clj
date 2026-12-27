@@ -108,11 +108,14 @@
 
 (deftest auto-update-applied-releases-lock-before-emit-test
   (let [node-src (slurp "src/bitecho/node_main.cljs")
-        swap-block (extract-fn-body node-src "(.then (fn [_] (.rename node-fsp tmp-p bundle-path)))" ":restore-lkg-light-bundle")
+        node-shell-src (slurp "src/bitecho/shell/node.cljs")
+        swap-block (or (extract-fn-body node-src "(.then (fn [_] (.rename node-fsp tmp-p bundle-path)))" ":restore-lkg-light-bundle")
+                       (extract-fn-body node-src ":on-applied!" ":on-swap-fail!"))
         idx-save (when swap-block (.indexOf ^String swap-block "save-state-fn!"))
         idx-stop (when swap-block (.indexOf ^String swap-block "stop-all!"))
         idx-emit (when swap-block (.indexOf ^String swap-block "\"auto-update-applied\""))]
     (is (some? swap-block))
+    (is (str/includes? node-shell-src "(.rename ^js node-fsp tmp-p bundle-path)"))
     (is (and (>= (or idx-save -1) 0)
              (>= (or idx-stop -1) 0)
              (>= (or idx-emit -1) 0)

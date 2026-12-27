@@ -32,14 +32,15 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Gate G-D2 monotonic structural compression ratchets (browser_main.cljs &
-   shell/light_node_shared.cljc collapse below 15,000 s-exprs each; pure domain
-   clusters consolidated into existing .cljc namespaces; zero new namespaces or src/ atoms).
+  "Gate G-D3 monotonic structural compression ratchets (full_node_main.cljs collapsed
+   to <= 14,500 s-exprs, all monoliths < 14,900 s-exprs, total-sexprs <= 336,000,
+   cljc-share >= 0.7850, zero new namespaces, src/ atoms <= 112).
    Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-sexprs-per-cap 9645.0
-   :min-cljc-share 0.7750
-   :max-ns-sexprs 15700
+   :max-total-sexprs 336000
+   :max-sexprs-per-cap 9600.0
+   :min-cljc-share 0.7850
+   :max-ns-sexprs 14900
    :min-live-capabilities 35})
 
 (def ^:private parse-opts
@@ -367,6 +368,8 @@
                (pr-str (:under-referenced-capabilities m))))
       (is (<= (:ns-count m) (:max-namespaces ratchets))
           (str "Production namespace ceiling exceeded: " (pr-str (select-keys m [:ns-count :file-count]))))
+      (is (<= (:total-sexprs m) (:max-total-sexprs ratchets))
+          (str "Total production s-expr ceiling exceeded: " (pr-str (select-keys m [:total-sexprs :file-count]))))
       (is (<= (:sexprs-per-cap m) (:max-sexprs-per-cap ratchets))
           (str "AST cost per capability (rho_cap) regressed: "
                (pr-str (select-keys m [:total-sexprs :capability-count :sexprs-per-cap]))))

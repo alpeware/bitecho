@@ -1085,4 +1085,6 @@
          (is (str/includes? optb-sh "--rollback"))
          (is (not (str/includes? optb-sh "while IFS= read -r f; do sha256sum")))
          (is (str/includes? fnm-src ":validator-snapshot-corrupt-halt"))
+         (is (str/includes? optb-sh "GEN2_ARCHIVE_DIR=\"\"")
+             "Rollback must emit empty archived_gen2_dir when cur_gen2 is empty (G-D3 L-note)")
          (is (str/includes? spec-src "GATE-C2A"))))))

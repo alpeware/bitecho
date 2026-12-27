@@ -7,6 +7,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.faucet :as faucet]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -180,39 +181,13 @@
   ([m k s2] (or (get m k) (get m (name k)) (get m s2)))
   ([m k k2 s2] (or (get m k) (get m (name k)) (get m k2) (get m s2))))
 
-(defn canonical-escrow-entry-str
-  "Formats a single escrow map into canonical colon-separated representation:
-   <escrow-id>:<payer>:<receiver>:<amount>:<deliverable-hash>:<created-epoch>:<expires-epoch>:<status-name>:<settled-epoch-or-empty>:<net-amount-or-empty>:<refund-reason-or-empty>"
-  [esc]
-  (let [eid (or (snap-get esc :escrow-id :escrow_id "escrow_id") "")
-        payer (or (snap-get esc :payer) "")
-        receiver (or (snap-get esc :receiver) (snap-get esc :recipient) "")
-        amt (long (or (snap-get esc :amount) 0))
-        dh (or (snap-get esc :deliverable-hash :deliverable_hash "deliverable_hash") "")
-        cr-ep (long (or (snap-get esc :created-epoch :created_epoch "created_epoch") 0))
-        exp-ep (long (or (snap-get esc :expires-epoch :expires_epoch "expires_epoch") 0))
-        st-name (name (or (snap-get esc :status) :locked))
-        settled-ep (str (or (snap-get esc :settled-epoch :settled_epoch "settled_epoch") ""))
-        net-amt (str (or (snap-get esc :net-amount :net_amount "net_amount") ""))
-        raw-ref (snap-get esc :refund-reason :refund_reason "refund_reason")
-        refund-re (cond
-                    (nil? raw-ref) ""
-                    (keyword? raw-ref) (name raw-ref)
-                    :else (str raw-ref))]
-    (str eid ":" payer ":" receiver ":" amt ":" dh ":" cr-ep ":" exp-ep ":" st-name ":" settled-ep ":" net-amt ":" refund-re)))
+(def canonical-escrow-entry-str
+  "Formats a single escrow map into canonical colon-separated representation."
+  relay/canonical-escrow-entry-str)
 
-(defn canonical-vault-spend-dac-entry-str
+(def canonical-vault-spend-dac-entry-str
   "Canonical deterministic string representation of a single `:vault-spend-dac` entry for snapshot signing."
-  [d]
-  (let [dac-id (str (or (snap-get d :dac-id :dac_id "dac_id") ""))
-        vault-id (str (or (snap-get d :vault-id :vault_id "vault_id") ""))
-        holder (str (or (snap-get d :holder-pubkey :holder_pubkey "holder_pubkey") (snap-get d :holder) ""))
-        bps (long (or (snap-get d :max-per-epoch-bps :max_per_epoch_bps "max_per_epoch_bps") 0))
-        issued-ep (long (or (snap-get d :issued-epoch :issued_epoch "issued_epoch") 0))
-        exp-ep (long (or (snap-get d :expires-epoch :expires_epoch "expires_epoch") 0))
-        revoked? (boolean (or (snap-get d :revoked?) (snap-get d :revoked)
-                              (= :revoked (:status d)) (= "revoked" (get d "status"))))]
-    (str dac-id "," vault-id "," holder "," bps "," issued-ep "," exp-ep "," (if revoked? "revoked" "active"))))
+  relay/canonical-vault-spend-dac-entry-str)
 
 (defn canonical-chain-state-snapshot-str
   "Computes deterministic canonical representation of a chain state snapshot:
@@ -2083,29 +2058,6 @@
 ;; BIP-059-S6-3: Canonical Hub Step Reducer & `fx/mount`
 ;; =============================================================================
 
-(defn- diag-delta-effects
-  "Emits canonical `:fx/diagnose` effects for every diagnostic counter incremented between
-   `prev-state` and `next-state`, subtracting counts already emitted in `lifted-fx` so no
-   failure is double-counted (`Vector 1535 M1`) while preserving `kernel/fold-diagnostics` conservation."
-  [prev-state next-state lifted-fx op]
-  (let [d0 (or (:diagnostics prev-state) {})
-        d1 (or (:diagnostics next-state) {})
-        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) lifted-fx))]
-    (reduce-kv
-     (fn [acc k v1]
-       (if (integer? v1)
-         (let [v0 (long (or (get d0 k) 0))
-               delta (- (long v1) v0)
-               extra (- delta (long (get lifted-counts k 0)))]
-           (if (pos? extra)
-             (into acc (repeat extra {:fx/type :fx/diagnose
-                                      :code k
-                                      :op op}))
-             acc))
-         acc))
-     []
-     d1)))
-
 (defn step-sync-hub
   "Pure canonical hub step reducer `(step-sync-hub slice event) -> [slice' canonical-fx]`.
    Routes `:hub.sync/*` ops (or `:action` keywords via `:hub.sync/exec`) onto the extracted
@@ -2184,7 +2136,7 @@
                       :code :unknown-sync-hub-op
                       :op op}]})
         [st1 lifted-fx] (fx/lift-result st0 raw-res)
-        diag-fx (diag-delta-effects st0 st1 lifted-fx op)]
+        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
     [st1 (into lifted-fx diag-fx)]))
 
 (def mount-sync-hub

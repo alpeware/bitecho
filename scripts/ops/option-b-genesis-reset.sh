@@ -161,8 +161,9 @@ if [[ -n "${ROLLBACK_DIR}" ]]; then
 
   compute_storage_manifest "${STATE_DIR}" "${TMP_PRE}"
 
-  GEN2_ARCHIVE_DIR="${STATE_DIR}/state-gen2-rolled-back-${TS}"
+  GEN2_ARCHIVE_DIR=""
   if [[ ${#cur_gen2[@]} -gt 0 ]]; then
+    GEN2_ARCHIVE_DIR="${STATE_DIR}/state-gen2-rolled-back-${TS}"
     mkdir -p "${GEN2_ARCHIVE_DIR}"
     chmod 0700 "${GEN2_ARCHIVE_DIR}"
     for f in "${cur_gen2[@]}"; do
