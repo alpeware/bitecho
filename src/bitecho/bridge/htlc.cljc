@@ -11,6 +11,7 @@
      registration, and authorized `:bump-generation`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
@@ -400,49 +401,79 @@
     :else nil))
 
 (defn- run-consensus-htlc
-  [state acct-id asset-id op-fn params post-ledger-fn]
-  (let [dur (or (get-in state [:durable :bridge/htlc]) {})
+  [state acct-id asset-id op-fn params post-ledger-fn cell-mut-fn]
+  (let [cutover? (cell-shadow/active-cutover? state)
+        dur (or (get-in state [:durable :bridge/htlc]) {})
         asset (normalize-asset-id (or asset-id :ECHO))
         nid (normalize-hex acct-id)
         echo? (= :ECHO asset)
         bals (if (and echo? nid)
                {[nid :ECHO] (long (or (get-in state [:ledger nid :balance]) 0))}
                (or (:balances dur) {}))
-        res (op-fn {:balances bals :htlcs (or (:htlcs dur) {})
+        htlcs-view (if cutover? (cell-shadow/project-htlcs-from-cells state) (or (:htlcs dur) {}))
+        res (op-fn {:balances bals :htlcs htlcs-view
                     :used-hashlocks (or (:used-hashlocks dur) #{})
                     :used-hashlock-expiries (or (:used-hashlock-expiries dur) {})}
                    params)]
     (if-not (:ok? res)
       res
       (let [l' (if post-ledger-fn (post-ledger-fn (:ledger res)) (:ledger res))
-            dur' (cond-> (merge dur (select-keys l' [:htlcs :used-hashlocks :used-hashlock-expiries]))
+            dur' (cond-> (if cutover?
+                           (-> (dissoc dur :htlcs)
+                               (merge (select-keys l' [:used-hashlocks :used-hashlock-expiries])))
+                           (merge dur (select-keys l' [:htlcs :used-hashlocks :used-hashlock-expiries])))
                    (not echo?) (assoc :balances (:balances l')))
-            st' (if echo?
+            st0 (if echo?
                   (let [acct (or (get-in state [:ledger nid])
                                  (account/map->AccountState {:balance 0 :seq 0 :deps []}))]
                     (-> state
                         (assoc-in [:ledger nid] (assoc acct :balance (long (get-in l' [:balances [nid :ECHO]] 0))))
                         (assoc-in [:durable :bridge/htlc] dur')))
-                  (assoc-in state [:durable :bridge/htlc] dur'))]
+                  (assoc-in state [:durable :bridge/htlc] dur'))
+            st' (if (and cutover? cell-mut-fn) (cell-mut-fn st0 res) st0)]
         (assoc res :state st')))))
 
 (defn apply-consensus-htlc-lock
-  "Pure consensus adapter delegating `:htlc-lock` to `lock-htlc` into `[:durable :bridge/htlc]` + `:ledger`."
+  "Pure consensus adapter delegating `:htlc-lock` to `lock-htlc` into `:cells` (in `:active-cutover`)
+   or `[:durable :bridge/htlc]` + `:ledger`."
   [state {:keys [htlc-id sender asset-id current-epoch] :as params}]
   (let [eff-asset (or asset-id :ECHO)]
-    (run-consensus-htlc state sender eff-asset lock-htlc
-                        (assoc params :asset-id eff-asset)
-                        #(assoc-in % [:htlcs htlc-id :created-epoch] (long current-epoch)))))
+    (run-consensus-htlc
+     state sender eff-asset lock-htlc
+     (assoc params :asset-id eff-asset)
+     #(assoc-in % [:htlcs htlc-id :created-epoch] (long current-epoch))
+     (fn [st res]
+       (let [h (:htlc res)
+             lr (cell-shadow/direct-lock-cell
+                 st {:origin-kind :htlc :origin-id (:htlc-id h) :owner (:sender h)
+                     :amount (long (:amount h)) :asset-id (:asset-id h)
+                     :epoch (long (or current-epoch 0)) :expires-epoch (:timelock-epoch h)
+                     :meta {:receiver (:receiver h) :hashlock (:hashlock h) :pair-role (:pair-role h)}})]
+         (if (:ok? lr) (:state lr) st))))))
 
 (defn apply-consensus-htlc-claim
   "Pure consensus adapter delegating `:htlc-claim` to `claim-htlc` (32-byte or 64-hex preimage)."
-  [state {:keys [htlc-id preimage] :as params}]
-  (let [e (get-in state [:durable :bridge/htlc :htlcs htlc-id])]
-    (run-consensus-htlc state (:receiver e) (:asset-id e) claim-htlc
-                        (assoc params :preimage (coerce-preimage-bytes preimage)) nil)))
+  [state {:keys [htlc-id preimage current-epoch] :as params}]
+  (let [e (if (cell-shadow/active-cutover? state)
+            (some-> (cell-shadow/cell-by-origin state :htlc htlc-id) cell-shadow/project-htlc-from-cell)
+            (get-in state [:durable :bridge/htlc :htlcs htlc-id]))]
+    (run-consensus-htlc
+     state (:receiver e) (:asset-id e) claim-htlc
+     (assoc params :preimage (coerce-preimage-bytes preimage)) nil
+     (fn [st _]
+       (let [cr (cell-shadow/direct-consume-cell
+                 st {:origin-kind :htlc :origin-id htlc-id :spend-kind :claim :epoch (long (or current-epoch (:epoch st) 0))})]
+         (if (:ok? cr) (:state cr) st))))))
 
 (defn apply-consensus-htlc-refund
   "Pure consensus adapter delegating `:htlc-refund` to `refund-htlc`."
-  [state {:keys [htlc-id] :as params}]
-  (let [e (get-in state [:durable :bridge/htlc :htlcs htlc-id])]
-    (run-consensus-htlc state (:sender e) (:asset-id e) refund-htlc params nil)))
+  [state {:keys [htlc-id current-epoch] :as params}]
+  (let [e (if (cell-shadow/active-cutover? state)
+            (some-> (cell-shadow/cell-by-origin state :htlc htlc-id) cell-shadow/project-htlc-from-cell)
+            (get-in state [:durable :bridge/htlc :htlcs htlc-id]))]
+    (run-consensus-htlc
+     state (:sender e) (:asset-id e) refund-htlc params nil
+     (fn [st _]
+       (let [cr (cell-shadow/direct-consume-cell
+                 st {:origin-kind :htlc :origin-id htlc-id :spend-kind :refund :epoch (long (or current-epoch (:epoch st) 0))})]
+         (if (:ok? cr) (:state cr) st))))))

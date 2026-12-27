@@ -404,9 +404,9 @@
           [s2b _] (cell/apply-shadow-op s2a {:op :consume :origin-kind :escrow :origin-id "e2" :spend-kind :release :released-net 9 :burn-amount 1 :epoch 2})
           [s2c _] (cell/apply-shadow-op s2b {:op :lock :origin-kind :escrow :origin-id "e4" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 3})
           [s2d fx-null-sat] (cell/apply-shadow-op s2c {:op :consume :origin-kind :escrow :origin-id "e4" :spend-kind :release :released-net 9 :burn-amount 1 :epoch 3})
-          ;; Parity check detects out-of-band legacy tampering loudly
-          [s-tamper fx-tamper] (cell/verify-shadow-parity s2 {:escrows {"e1" {:status :locked :amount 999}
-                                                                        "e2" {:status :locked :amount 10}}})]
+          ;; Consensus rehydration detects corrupt cell tampering loudly
+          [s-tamper fx-tamper] (cell/rehydrate-shadow-from-consensus-cells
+                                {:cells {"bad-id" {:cell-id "mismatch" :status :live :origin-kind :escrow :origin-id "e1" :amount 10}}})]
       (is (false? (:healthy? sh-bad-id)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :cell-invalid-origin-id (:code %))) fx-bad-id))
       (is (every? fx/valid-effect? fx-bad-id))
@@ -416,8 +416,7 @@
       (is (false? (:healthy? s2d)))
       (is (some #(= :cell-nullifier-window-saturated (:code %)) fx-null-sat))
       (is (false? (:healthy? s-tamper)))
-      (is (pos? (:divergence-count s-tamper)))
-      (is (some #(= :cell-shadow-divergence (:code %)) fx-tamper)))))
+      (is (seq fx-tamper)))))
 
 ;; =============================================================================
 ;; 6. Cross-Ledger ID Collision Isolation & Bounded Pruning

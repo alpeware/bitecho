@@ -577,14 +577,16 @@
                   (assoc :epoch ep
                          :consensus-mode? false
                          :network-uri "devnet.bitecho.org"
+                         :cell-shadow-mode :active-cutover
                          :require-pqc-identity? true
                          :ledger {p-pid (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
-                         :vaults {}
-                         :cell-shadow (cell-shadow/init-shadow-state {:mode :shadow-read-only
+                         :cells {}
+                         :cell-nullifiers {}
+                         :rev-by-origin {}
+                         :cell-shadow (cell-shadow/init-shadow-state {:mode :active-cutover
                                                                       :network-uri "devnet.bitecho.org"})))
           sm1 (:state (sm/handle-event sm0 unwrapped))
-          shadow-cid (get-in sm1 [:cell-shadow :by-origin [:vault vid]])
-          shadow-cell (when shadow-cid (get-in sm1 [:cell-shadow :cells shadow-cid]))]
+          shadow-cell (cell-shadow/cell-by-origin sm1 :vault vid)]
       (is (true? (get-in hres [:response "ok"])) (pr-str (:response hres)))
       (is (= p-pid (get-in hres [:response "payer"])))
       (is (= 2 (:v v2-env)) "vault-create outbound envelope MUST be Envelope v2")
@@ -592,11 +594,10 @@
       (is (= :vault-create (:type unwrapped)))
       (is (= 2 (:envelope-version unwrapped)))
       (is (map? (:principal-proof unwrapped)) "rotated echp1 vault-create MUST carry ML-DSA-65 :principal-proof")
-      (is (= 10000 (get-in sm1 [:vaults vid :balance])) (pr-str (:diagnostics sm1)))
-      (is (= p-pid (get-in sm1 [:vaults vid :payer])))
       (is (= 90000 (get-in sm1 [:ledger p-pid :balance])))
-      (is (some? shadow-cell) "Committed :vault-create MUST mirror into :cell-shadow")
-      (is (= 10000 (:amount shadow-cell))))))
+      (is (some? shadow-cell) "Committed :vault-create MUST write directly into :cells")
+      (is (= 10000 (:amount shadow-cell)))
+      (is (= p-pid (:owner shadow-cell))))))
 
 ;; =============================================================================
 ;; Browser /app/ seq 135 (Axiom 3262):

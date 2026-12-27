@@ -1120,7 +1120,7 @@
                 opts {:mode mode :network-uri net-uri :network-genesis-cid norm-cid}
                 [sh fx] (if has-cons?
                           (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
-                          (cell-shadow/hydrate-shadow-from-legacy-state st0 opts))]
+                          [(cell-shadow/init-shadow-state opts) []])]
             (when (and (= :active-cutover mode)
                        (or (not (true? (:healthy? sh)))
                            (pos? (long (or (:divergence-count sh) 0)))

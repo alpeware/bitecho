@@ -9,6 +9,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.memento.constants :as mem-const]
             [clojure.string :as str]))
@@ -572,10 +573,16 @@
    equality (`(= (:custody-bucket p-vault) (:custody-bucket c-vault))`) and 0 take."
   [state {:keys [circle-path parent-vault-id consent-round]} ctx]
   (let [c-res (verify-consent-round consent-round ctx)
+        cutover? (cell-shadow/active-cutover? state)
+        read-v (fn [vid]
+                 (when vid
+                   (if cutover?
+                     (some-> (cell-shadow/cell-by-origin state :vault vid) cell-shadow/project-vault-from-cell)
+                     (get-in state [:vaults vid]))))
         circle-desc (get-in state [:entity-descriptors circle-path])
         c-vault-id (:vault-id circle-desc)
-        c-vault (when c-vault-id (get-in state [:vaults c-vault-id]))
-        p-vault (when parent-vault-id (get-in state [:vaults parent-vault-id]))
+        c-vault (read-v c-vault-id)
+        p-vault (read-v parent-vault-id)
         has-principal? (and c-vault (pos? (long (or (:balance c-vault) 0))))]
     (cond
       (nil? circle-desc) (diag-fail :circle-not-found {:path circle-path})
@@ -599,11 +606,19 @@
                         state
                         revoked-leases)
             st2 (assoc-in st1 [:entity-descriptors circle-path :status] :dissolved)
+            ep (long (or (:epoch state) 0))
             st3 (if has-principal?
-                  (-> st2
-                      (assoc-in [:vaults c-vault-id :balance] 0)
-                      (assoc-in [:vaults c-vault-id :status] :dissolved)
-                      (update-in [:vaults parent-vault-id :balance] (fnil + 0) principal))
+                  (if cutover?
+                    (let [r1 (cell-shadow/direct-consume-cell st2 {:origin-kind :vault :origin-id c-vault-id
+                                                                   :spend-kind :release :epoch ep})
+                          r2 (when (:ok? r1)
+                               (cell-shadow/direct-credit-cell (:state r1) {:origin-kind :vault :origin-id parent-vault-id
+                                                                            :delta principal :epoch ep}))]
+                      (if (:ok? r2) (:state r2) st2))
+                    (-> st2
+                        (assoc-in [:vaults c-vault-id :balance] 0)
+                        (assoc-in [:vaults c-vault-id :status] :dissolved)
+                        (update-in [:vaults parent-vault-id :balance] (fnil + 0) principal)))
                   st2)]
         {:ok? true
          :state st3

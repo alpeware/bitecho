@@ -32,14 +32,14 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Gate G-D3 monotonic structural compression ratchets (full_node_main.cljs collapsed
-   to <= 14,500 s-exprs, all monoliths < 14,900 s-exprs, total-sexprs <= 336,000,
-   cljc-share >= 0.7850, zero new namespaces, src/ atoms <= 112).
+  "Gate G-C2b-2 monotonic structural compression ratchets (5-ledger dual-write & shadow-mirror
+   deleted, total-sexprs <= 335,980, sexprs-per-cap <= 9599.5, cljc-share >= 0.7870,
+   all monoliths < 14,900 s-exprs, zero new namespaces, src/ atoms <= 112).
    Tighten monotonically at the exit of every wave."
   {:max-namespaces 171
-   :max-total-sexprs 336000
-   :max-sexprs-per-cap 9600.0
-   :min-cljc-share 0.7850
+   :max-total-sexprs 335980
+   :max-sexprs-per-cap 9599.5
+   :min-cljc-share 0.7870
    :max-ns-sexprs 14900
    :min-live-capabilities 35})
 
@@ -144,7 +144,15 @@
     "effective-pin-persist?"
     "pin-entry-stale?"
     "parse-strict-nat-int-token"
-    "resolve-shadow-pin-policy"})
+    "resolve-shadow-pin-policy"
+    ;; Gate G-C2b-2 deletions: legacy shadow-mirror & dual-write commit scaffolding
+    "mirror-state-transition"
+    "mirror-entity-delta"
+    "extract-legacy-entry"
+    "legacy-submap"
+    "verify-shadow-parity"
+    "hydrate-shadow-from-legacy-state"
+    "commit-active-cell-delta"})
 
 (defn count-compound
   "Counts compound AST forms deterministically across Clojure/CLJC/CLJS forms.

@@ -105,31 +105,24 @@
 
 (defn- total-locked-htlc-echo
   [st]
-  (reduce-kv (fn [acc _ entry]
-               (if (and (= :locked (:status entry))
-                        (= :ECHO (or (:asset-id entry) :ECHO)))
-                 (+ acc (long (or (:amount entry) 0)))
-                 acc))
-             0
-             (or (get-in st [:durable :bridge/htlc :htlcs]) {})))
+  (cell/sum-live-echo-cells st :htlc))
 
 (defn- make-shadow-sm-state
   [ledger-map epoch reg]
-  (let [base (cond-> {:epoch epoch
-                      :network-uri net-uri
-                      :network-genesis-cid gen-cid
-                      :dsa-provider dsa-prov
-                      :ledger ledger-map
-                      :escrows {}
-                      :htlcs {}
-                      :diagnostics {}}
-               reg (assoc :rotation-registry reg))
-        [sh0 _] (cell/hydrate-shadow-from-legacy-state
-                 base
-                 {:mode :shadow-read-only
-                  :network-uri net-uri
-                  :network-genesis-cid gen-cid})]
-    (assoc base :cell-shadow sh0)))
+  (let [sh0 (cell/init-shadow-state {:mode :active-cutover :network-uri net-uri :network-genesis-cid gen-cid})]
+    (cond-> {:epoch epoch
+             :network-uri net-uri
+             :network-genesis-cid gen-cid
+             :cell-shadow-mode :active-cutover
+             :config {:cell-shadow-mode :active-cutover :network-uri net-uri :network-genesis-cid gen-cid}
+             :dsa-provider dsa-prov
+             :ledger ledger-map
+             :cells {}
+             :cell-nullifiers {}
+             :rev-by-origin {}
+             :cell-shadow sh0
+             :diagnostics {}}
+      reg (assoc :rotation-registry reg))))
 
 #?(:clj
    (defn- delete-tree!
@@ -245,7 +238,7 @@
 ;; 2. L-C1B-1: Non-Empty Map Preference in cell_shadow/legacy-submap for :htlc
 ;; =============================================================================
 
-(defspec ^{:doc "L-C1B-1 Prop: Empty `{}` at `(:htlcs st)` (or intermediate mounts) NEVER shadows populated `[:durable :bridge/htlc :htlcs]` across hydrate, mirror, and parity checks."}
+(defspec ^{:doc "G-C2b-2 Prop: Direct consensus HTLC lock & claim update :cells directly with zero [:durable :bridge/htlc :htlcs]."}
   prop-lc1b1-empty-htlcs-never-shadows-durable 30
   (prop/for-all [amt (gen/choose 1 50000)
                  tl-delta (gen/choose 2 100)
@@ -255,45 +248,27 @@
                       preimage (make-bytes-n (str "c1b1-pre-" tag) 32)
                       hl (sha256-lower preimage)
                       hid (str "htlc-shadow-" tag)
-                      l0 (htlc/init-htlc-ledger {[(:pubkey-hex a) :ECHO] (+ amt 1000)})
-                      lk (htlc/lock-htlc l0 {:htlc-id hid
-                                             :sender (:pubkey-hex a)
-                                             :receiver (:pubkey-hex b)
-                                             :asset-id :ECHO
-                                             :amount amt
-                                             :hashlock hl
-                                             :timelock-epoch (+ 10 tl-delta)
-                                             :current-epoch 10})
-                      st0 {:epoch 10
-                           :network-uri net-uri
-                           :network-genesis-cid gen-cid
-                           :htlcs {}
-                           :htlc-ledger {:htlcs {}}
-                           :bridge/htlc {:htlcs {}}
-                           :durable {:bridge/htlc {:htlcs {}}}}
-                      [sh0 fx0] (cell/hydrate-shadow-from-legacy-state st0 {:mode :shadow-read-only})
-                      st1 (-> st0
-                              (assoc :cell-shadow sh0)
-                              (assoc-in [:durable :bridge/htlc] (:ledger lk)))
-                      [sh1 fx1] (cell/mirror-state-transition (assoc st0 :cell-shadow sh0) st1)
-                      cl (htlc/claim-htlc (:ledger lk) {:htlc-id hid
-                                                        :caller (:pubkey-hex b)
-                                                        :preimage preimage
-                                                        :current-epoch 11})
-                      st2 (-> st1
-                              (assoc :epoch 11 :cell-shadow sh1)
-                              (assoc-in [:durable :bridge/htlc] (:ledger cl)))
-                      [sh2 fx2] (cell/mirror-state-transition (assoc st1 :cell-shadow sh1) st2)
-                      [sh-hyd fx-hyd] (cell/hydrate-shadow-from-legacy-state st1 {:mode :shadow-read-only})]
+                      st0 (make-shadow-sm-state {(:pubkey-hex a) {:balance (+ amt 1000) :seq 0 :deps []}
+                                                 (:pubkey-hex b) {:balance 0 :seq 0 :deps []}} 10 nil)
+                      lk (htlc/apply-consensus-htlc-lock
+                          st0 {:htlc-id hid :sender (:pubkey-hex a) :receiver (:pubkey-hex b)
+                               :asset-id :ECHO :amount amt :hashlock hl
+                               :timelock-epoch (+ 10 tl-delta) :current-epoch 10})
+                      st1 (:state lk)
+                      cl (htlc/apply-consensus-htlc-claim
+                          st1 {:htlc-id hid :caller (:pubkey-hex b) :preimage preimage :current-epoch 11})
+                      st2 (:state cl)
+                      [sh1 fx1] (cell/rehydrate-shadow-from-consensus-cells st1 {:mode :active-cutover})
+                      [sh2 fx2] (cell/rehydrate-shadow-from-consensus-cells st2 {:mode :active-cutover})]
                   (and (true? (:ok? lk))
                        (true? (:ok? cl))
-                       (empty? fx0) (empty? fx1) (empty? fx2) (empty? fx-hyd)
+                       (empty? fx1) (empty? fx2)
+                       (nil? (get-in st1 [:durable :bridge/htlc :htlcs]))
+                       (nil? (get-in st2 [:durable :bridge/htlc :htlcs]))
                        (= amt (get-in sh1 [:totals-by-origin [:htlc :ECHO]]))
-                       (= amt (get-in sh-hyd [:totals-by-origin [:htlc :ECHO]]))
                        (= 1 (count (:cells sh1)))
                        (= 0 (long (or (get-in sh2 [:totals-by-origin [:htlc :ECHO]]) 0)))
                        (= 0 (count (:cells sh2)))
-                       (= 1 (count (:settled-cells sh2)))
                        (= 1 (count (:nullifiers sh2)))
                        (true? (:healthy? sh1))
                        (true? (:healthy? sh2))
@@ -343,7 +318,7 @@
                       st1 (:state r-lock)
                       sz1 (cell/shadow-status-summary (:cell-shadow st1) :shadow-read-only)
                       lock-ok? (and (= (- init-a amt) (get-in st1 [:ledger (:pubkey-hex alice) :balance]))
-                                    (= :locked (get-in st1 [:durable :bridge/htlc :htlcs hid :status]))
+                                    (some? (cell/cell-by-origin st1 :htlc hid))
                                     (= init-total (+ (total-ledger-supply st1) (total-locked-htlc-echo st1)))
                                     (= amt (get-in sz1 ["totals_by_origin" "htlc"]))
                                     (= 1 (get sz1 "active_cells"))
@@ -369,9 +344,9 @@
                                                                  :htlc-id hid
                                                                  :sender (:pubkey-hex alice)
                                                                  :epoch (dec tl)}))
-                      guards-ok? (and (= :locked (get-in st-bad-pre [:durable :bridge/htlc :htlcs hid :status]))
-                                      (= :locked (get-in st-bad-caller [:durable :bridge/htlc :htlcs hid :status]))
-                                      (= :locked (get-in st-early-ref [:durable :bridge/htlc :htlcs hid :status]))
+                      guards-ok? (and (some? (cell/cell-by-origin st-bad-pre :htlc hid))
+                                      (some? (cell/cell-by-origin st-bad-caller :htlc hid))
+                                      (some? (cell/cell-by-origin st-early-ref :htlc hid))
                                       (= recv-init (get-in st-bad-pre [:ledger (:pubkey-hex bob) :balance])))]
                   (if do-claim?
                     (let [r-claim (sm/handle-event (assoc st1 :epoch (inc ep0))
@@ -392,7 +367,7 @@
                                                             :epoch (inc ep0)}))]
                       (and lock-ok?
                            guards-ok?
-                           (= :claimed (get-in st2 [:durable :bridge/htlc :htlcs hid :status]))
+                           (nil? (cell/cell-by-origin st2 :htlc hid))
                            (= (+ recv-init amt) (get-in st2 [:ledger (:pubkey-hex bob) :balance]))
                            (= init-total (total-ledger-supply st2))
                            (= 0 (total-locked-htlc-echo st2))
@@ -418,7 +393,7 @@
                                                             :epoch (inc tl)}))]
                       (and lock-ok?
                            guards-ok?
-                           (= :refunded (get-in st2 [:durable :bridge/htlc :htlcs hid :status]))
+                           (nil? (cell/cell-by-origin st2 :htlc hid))
                            (= init-a (get-in st2 [:ledger (:pubkey-hex alice) :balance]))
                            (= init-total (total-ledger-supply st2))
                            (= 0 (total-locked-htlc-echo st2))

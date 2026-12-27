@@ -112,29 +112,70 @@
                                      :settlement-take-bps 50}
                                     (:config opts))
                      :ledger ledger-map
-                     :escrows {}
-                     :bounty-escrows {}
-                     :vaults {}
                      :chartered-vaults #{}
                      :vault-spend-dacs {}
-                     :rollup-ledger {:escrows {} :channels {}}
-                     :durable {:bridge/htlc (bridge-htlc/init-htlc-ledger)}
+                     :rollup-ledger {:channels {}}
+                     :durable {:bridge/htlc {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}}}
                      :cells {}
                      :cell-nullifiers {}
                      :rev-by-origin {}
                      :diagnostics {}}
-                    (dissoc opts :config :shadow-opts))
-        [sh _] (cell/hydrate-shadow-from-legacy-state
-                base
+                    (dissoc opts :config :shadow-opts :escrows :bounty-escrows :vaults))
+        s1 (reduce-kv (fn [s eid e]
+                        (:state (cell/direct-lock-cell
+                                 s {:origin-kind :escrow :origin-id eid :owner (or (:payer e) (:depositor e) "")
+                                    :amount (long (:amount e)) :asset-id :ECHO :puzzle-cid (or (:puzzle-cid e) (:puzzle-hash e))
+                                    :epoch (long (or (:created-epoch e) (:epoch e) 0)) :expires-epoch (:expires-epoch e)
+                                    :meta {:receiver (:receiver e) :deliverable-hash (:deliverable-hash e)
+                                           :bounty-id (:bounty-id e) :take-bps (:take-bps e)}})))
+                      base (or (:escrows opts) {}))
+        s2 (reduce-kv (fn [s bid b]
+                        (:state (cell/direct-lock-cell
+                                 s {:origin-kind :bounty-escrow :origin-id bid :owner (or (:maintainer-pubkey b) "")
+                                    :amount (long (or (:gross-amount b) (:amount b) 0)) :asset-id :ECHO
+                                    :epoch (long (or (:created-epoch b) 0))
+                                    :meta {:gross-amount (long (or (:gross-amount b) (:amount b) 0))
+                                           :take-bps (:take-bps b) :builder-bps (:builder-bps b)
+                                           :subnet-id (:subnet-id b) :target-bip-cid (:target-bip-cid b)}})))
+                      s1 (or (:bounty-escrows opts) {}))
+        s3 (reduce-kv (fn [s vid v]
+                        (:state (cell/direct-lock-cell
+                                 s {:origin-kind :vault :origin-id vid :owner (or (:owner-principal-id v) (:payer v) "")
+                                    :amount (long (:balance v)) :asset-id :ECHO :custody-bucket (:custody-bucket v)
+                                    :chartered? (boolean (or (:chartered? v) (contains? (or (:chartered-vaults opts) #{}) vid)))
+                                    :seq (long (or (:vault-seq v) 1)) :puzzle-cid (or (:puzzle-cid v) (:puzzle-hash v))
+                                    :owner-multisig (:owner-multisig v)
+                                    :epoch (long (or (:created-epoch v) 0)) :expires-epoch (:expires-epoch v)
+                                    :meta {:entity-uri (:entity-uri v) :custody-bucket (:custody-bucket v) :payer (:payer v)}})))
+                      s2 (or (:vaults opts) {}))
+        s4 (reduce-kv (fn [s hid h]
+                        (:state (cell/direct-lock-cell
+                                 s {:origin-kind :htlc :origin-id hid :owner (or (:sender h) "")
+                                    :amount (long (:amount h)) :asset-id (or (:asset-id h) :ECHO)
+                                    :epoch (long (or (:created-epoch h) 0)) :expires-epoch (:timelock-epoch h)
+                                    :meta {:receiver (:receiver h) :hashlock (:hashlock h) :pair-role (:pair-role h)}})))
+                      s3 (or (get-in opts [:durable :bridge/htlc :htlcs]) {}))
+        s5 (reduce-kv (fn [s did r]
+                        (let [cap (long (or (:cap r) 0))
+                              rem-a (max 0 (- cap (long (or (:spent r) 0))))]
+                          (:state (cell/direct-lock-cell
+                                   s {:origin-kind :voucher-channel :origin-id did :owner (or (:payer r) "")
+                                      :amount rem-a :asset-id (or (:asset-id r) :ECHO)
+                                      :epoch (long (or (:created-epoch r) 0)) :expires-epoch (:expiry-epoch r)
+                                      :meta {:operator (or (:operator r) (:provider r))
+                                             :subnet-id (:subnet-id r) :genesis-cid (:genesis-cid r)
+                                             :cap cap :settlement-grace-epochs (:settlement-grace-epochs r)}}))))
+                      s4 (or (get-in opts [:rollup-ledger :escrows]) {}))
+        s5-clean (-> s5
+                     (update :rollup-ledger #(if (map? %) (dissoc % :escrows) {:channels {}}))
+                     (update-in [:durable :bridge/htlc] #(if (map? %) (dissoc % :htlcs) {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}})))
+        [sh _] (cell/rehydrate-shadow-from-consensus-cells
+                s5-clean
                 (merge {:mode :active-cutover
                         :network-uri net-uri
                         :network-genesis-cid gen-cid}
                        (:shadow-opts opts)))]
-    (assoc base
-           :cells (or (:cells sh) {})
-           :cell-nullifiers (or (:nullifiers sh) {})
-           :rev-by-origin (or (:rev-by-origin sh) {})
-           :cell-shadow sh)))
+    (assoc s5-clean :cell-shadow sh)))
 
 (defn- make-devnet-gen1-state
   "Constructs a realistic devnet Gen-1 snapshot with 3,100 ECH escrow + 1,010,800 ECH ecosystem
@@ -286,71 +327,47 @@
 (deftest gate-c2a-bug1-chartered-vault-and-supply-conservation-test
   (testing "Bug 1: :chartered? propagates from both :chartered-vaults set and vault map onto :vault Cells; total-supply-ech never over-counts in :active-cutover; Fressian preserves :chartered-vaults set"
     (let [alice (det-cid64 "b1-alice")
-          st0 {:epoch 100
-               :network-uri net-uri
-               :network-genesis-cid fx-gen2-cid
-               :cell-shadow-mode :active-cutover
-               :config {:snapshot-schema-version 2
-                        :network-uri net-uri
-                        :network-genesis-cid fx-gen2-cid
-                        :cell-shadow-mode :active-cutover}
-               :ledger {alice (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
-               :vaults {"v-std" {:balance 50000 :owner-principal-id alice :custody-bucket :ecosystem :puzzle-cid fx-puzzle-1 :status :active}
-                        "v-ch-set" {:balance 70000 :owner-principal-id alice :puzzle-cid fx-puzzle-1 :status :active}
-                        "v-ch-flag" {:balance 30000 :owner-principal-id alice :chartered? true :puzzle-cid fx-puzzle-1 :status :active}}
-               :chartered-vaults #{"v-ch-set"}}
-          [sh0 fx0] (cell/hydrate-shadow-from-legacy-state st0 {:mode :active-cutover :network-uri net-uri :network-genesis-cid fx-gen2-cid})
-          st-active (assoc st0
-                           :cells (:cells sh0)
-                           :cell-nullifiers (:nullifiers sh0)
-                           :rev-by-origin (:rev-by-origin sh0)
-                           :cell-shadow sh0)
-          st-ro (assoc st-active
-                       :cell-shadow-mode :shadow-read-only
-                       :config (assoc (:config st-active) :cell-shadow-mode :shadow-read-only))
-          c-of (fn [vid] (get-in sh0 [:cells (get-in sh0 [:by-origin [:vault vid]])]))
+          st-active (make-active-cutover-state
+                     {alice (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
+                     {:epoch 100
+                      :vaults {"v-std" {:balance 50000 :owner-principal-id alice :custody-bucket :ecosystem :puzzle-cid fx-puzzle-1 :status :active}
+                               "v-ch-set" {:balance 70000 :owner-principal-id alice :puzzle-cid fx-puzzle-1 :status :active}
+                               "v-ch-flag" {:balance 30000 :owner-principal-id alice :chartered? true :puzzle-cid fx-puzzle-1 :status :active}}
+                      :chartered-vaults #{"v-ch-set"}})
+          c-of (fn [vid] (cell/cell-by-origin st-active :vault vid))
           ;; Fressian round-trip check for :chartered-vaults set preservation
           rt-st (-> st-active
                     core-mesh/strip-unserializable-state
                     fressian/encode-wire
                     fressian/decode-wire
                     core-mesh/restore-unserializable-state)]
-      (is (empty? fx0))
-      (is (true? (:healthy? sh0)))
       (is (false? (:chartered? (c-of "v-std"))))
       (is (true? (:chartered? (c-of "v-ch-set"))))
       (is (true? (:chartered? (c-of "v-ch-flag"))))
       ;; Total supply excludes both chartered vaults (100,000 ledger + 50,000 v-std = 150,000)
-      (is (= 150000 (treasury/total-supply-ech st-ro)))
       (is (= 150000 (treasury/total-supply-ech st-active)))
       (is (set? (:chartered-vaults rt-st)))
       (is (contains? (:chartered-vaults rt-st) "v-ch-set")))))
 
 (deftest gate-c2a-bug2-exact-settlement-burn-amount-test
-  (testing "Bug 2: mirror-entity-delta records exact :burn-amount (:take-amount / :protocol-take) on settled :escrow and :bounty-escrow consumes"
+  (testing "Bug 2: Direct Cell escrow & bounty settlement burns exact take-amount and removes live cells"
     (let [alice (det-cid64 "b2-alice")
           bob (det-cid64 "b2-bob")
+          carol (det-cid64 "b2-carol")
           st0 (make-active-cutover-state
                {alice (account/map->AccountState {:balance 100000 :seq 0 :deps []})
-                bob (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                bob (account/map->AccountState {:balance 0 :seq 0 :deps []})
+                carol (account/map->AccountState {:balance 0 :seq 0 :deps []})}
                {:epoch 10
                 :escrows {"e1" {:escrow-id "e1" :status :locked :amount 10000 :payer alice :receiver bob :deliverable-hash fx-deliverable-1 :created-epoch 10 :expires-epoch 50}}
-                :bounty-escrows {"b1" {:bounty-id "b1" :status :locked :gross-amount 20000 :maintainer-pubkey alice :protocol-take 100 :builder-net 16900 :auditor-net 3000 :created-epoch 10}}})
-          st1 (-> st0
-                  (assoc :epoch 11)
-                  (assoc-in [:escrows "e1" :status] :released)
-                  (assoc-in [:escrows "e1" :take-amount] 50)
-                  (assoc-in [:escrows "e1" :net-amount] 9950)
-                  (assoc-in [:bounty-escrows "b1" :status] :settled))
-          [sh1 fx1] (cell/mirror-state-transition st0 st1)]
-      (is (empty? fx1))
-      (is (true? (:healthy? sh1)))
-      (is (zero? (:conservation-error-count sh1)))
-      (is (zero? (:divergence-count sh1)))
-      (is (empty? (:cells sh1)))
-      (is (= 2 (count (:nullifiers sh1))))
+                :bounty-escrows {"b1" {:bounty-id "b1" :status :locked :gross-amount 20000 :maintainer-pubkey alice :take-bps 50 :builder-bps 8450 :created-epoch 10}}})
+          st1 (:state (sm/handle-event st0 {:type :release-intent :escrow-id "e1" :sender alice :epoch 11}))
+          st2 (:state (sm/handle-event st1 {:type :bounty-settle :bounty-id "b1" :maintainer-pubkey alice
+                                            :builder-pubkey bob :auditor-pubkey carol :claim {} :sender alice :epoch 11}))]
+      (is (empty? (:cells st2)))
+      (is (= 2 (count (:cell-nullifiers st2))))
       ;; Exact burn = 50 (escrow take) + 100 (bounty protocol-take) = 150
-      (is (= 150 (get-in sh1 [:burn-totals :commercial-burn]))))))
+      (is (= 150 (:total-burned st2))))))
 
 ;; =============================================================================
 ;; 2. All 4 Lifecycle Modes & Flags / Statusz Parity
@@ -489,9 +506,10 @@
           st1 (sm/execute-finalized-blocks st0)]
       ;; Alice's 1st receipt and Carol's receipt BOTH committed; ONLY Alice's 2nd receipt failed!
       (is (= 2 (count (:cells st1))))
-      (is (some? (get-in st1 [:escrows "bft-esc-a1"])))
-      (is (nil? (get-in st1 [:escrows "bft-esc-a2"])))
-      (is (some? (get-in st1 [:escrows "bft-esc-c1"])))
+      (is (nil? (:escrows st1)))
+      (is (some? (cell/cell-by-origin st1 :escrow "bft-esc-a1")))
+      (is (nil? (cell/cell-by-origin st1 :escrow "bft-esc-a2")))
+      (is (some? (cell/cell-by-origin st1 :escrow "bft-esc-c1")))
       (is (= 47000 (get-in st1 [:ledger (:pubkey alice) :balance])))
       (is (= 46000 (get-in st1 [:ledger (:pubkey carol) :balance])))
       (is (= 1 (long (or (:failed-receipts-count st1) 0))))
@@ -588,9 +606,9 @@
                    (core-mesh/rebind-restored-state
                     (-> disk-st (dissoc :network-genesis-cid) (update :config dissoc :network-genesis-cid))
                     {:node/id :ns1 :cell-shadow-mode :active-cutover} ident)))
-      ;; 3. Tampered consensus :cells (parity mismatch) rejected fail-closed on boot!
+      ;; 3. Tampered consensus :cells (cell-id mismatch) rejected fail-closed on boot!
       (let [cid (first (keys (:cells disk-st)))
-            tampered (assoc-in disk-st [:cells cid :amount] 999999)]
+            tampered (assoc-in disk-st [:cells cid :cell-id] "corrupt-id")]
         (is (thrown? #?(:clj Exception :cljs js/Error)
                      (core-mesh/rebind-restored-state
                       tampered {:node/id :ns1 :cell-shadow-mode :active-cutover} ident)))))))
@@ -642,12 +660,13 @@
       (is (= 0 (:epoch gen2-st)))
       (is (= :active-cutover (:cell-shadow-mode gen2-st)))
       (is (= :active-cutover (get-in gen2-st [:config :cell-shadow-mode])))
-      (is (= 2 (get-in gen2-st [:config :snapshot-schema-version])))
-      ;; Only live legacy entries carried (settled/dissolved/refunded stripped!)
-      (is (nil? (get-in gen2-st [:escrows "esc-dev-settled"])))
-      (is (nil? (get-in gen2-st [:bounty-escrows "bnt-dev-old"])))
-      (is (nil? (get-in gen2-st [:vaults "vlt-empty"])))
-      (is (nil? (get-in gen2-st [:rollup-ledger :escrows "vc-dev-ref"])))
+      (is (= 3 (get-in gen2-st [:config :snapshot-schema-version])))
+      ;; Schema v3: all 5 legacy maps stripped cleanly!
+      (is (nil? (:escrows gen2-st)))
+      (is (nil? (:bounty-escrows gen2-st)))
+      (is (nil? (:vaults gen2-st)))
+      (is (nil? (get-in gen2-st [:rollup-ledger :escrows])))
+      (is (nil? (get-in gen2-st [:durable :bridge/htlc :htlcs])))
       (is (contains? (:chartered-vaults gen2-st) "vlt-chartered-1"))
       ;; GC2A-1: active vault-spend-dac carried & rebased, revoked DAC dropped
       (is (some? (get-in gen2-st [:vault-spend-dacs "dac-live-1"])))
@@ -679,16 +698,12 @@
         (is (= (det-cid64 "devnet-htlc-hl1") (get-in c-htlc [:meta :hashlock])))
         (is (= (:pubkey bob) (get-in c-vc [:meta :operator])))
         (is (= net-uri (get-in c-vc [:meta :subnet-id])))
-        ;; GC2A-2: Epoch & expiry rebasing on both cells and legacy entries!
+        ;; GC2A-2: Epoch & expiry rebasing on lifted cells!
         (is (= 0 (:epoch c-esc)))
         (is (= 50 (:expires-epoch c-esc)))
-        (is (= 0 (get-in gen2-st [:escrows "esc-dev-live" :created-epoch])))
-        (is (= 50 (get-in gen2-st [:escrows "esc-dev-live" :expires-epoch])))
         ;; Expired Gen-1 escrow rebased to :expires-epoch 0!
         (is (= 0 (:expires-epoch c-exp)))
-        (is (= 0 (get-in gen2-st [:escrows "esc-dev-expired" :expires-epoch])))
         (is (= 80 (:expires-epoch c-htlc)))
-        (is (= 80 (get-in gen2-st [:durable :bridge/htlc :htlcs "htlc-dev-1" :timelock-epoch])))
         (is (= 120 (:expires-epoch c-vc)))
         ;; Storage, pointers, audit trail preserved
         (is (= (:storage gen1-st) (:storage gen2-st)))
@@ -700,7 +715,7 @@
                                               :sender (:pubkey alice)
                                               :epoch 0})
             st-ref (:state ref-res)]
-        (is (= :refunded (get-in st-ref [:escrows "esc-dev-expired" :status])))
+        (is (nil? (cell/cell-by-origin st-ref :escrow "esc-dev-expired")))
         (is (= (+ 5000000 400) (get-in st-ref [:ledger (:pubkey alice) :balance])))
         (is (= 6 (count (:cells st-ref))))
         (is (= 1 (count (:cell-nullifiers st-ref))))
@@ -774,18 +789,13 @@
                                               :asset-id :ECHO
                                               :cap 6000
                                               :expiry-epoch 50}))
-            ;; 5. Fresh Gen-2 vault partial spend (decrease balance of lifted ecosystem vault by 10,800)
-            st6-raw (-> st5
-                        (assoc-in [:vaults "vlt-eco-1" :balance] 1000000)
-                        (update-in [:ledger (:pubkey bob) :balance] + 10800))
-            [sh6 fx6] (cell/mirror-state-transition st5 st6-raw)
-            st6 (assoc st6-raw
-                       :cells (:cells sh6)
-                       :cell-nullifiers (:nullifiers sh6)
-                       :rev-by-origin (:rev-by-origin sh6)
-                       :cell-shadow sh6)
+            ;; 5. Fresh Gen-2 vault partial spend (decrease balance of lifted ecosystem vault by 10,800 via direct Cell relock)
+            st6-rel (:state (cell/direct-relock-cell
+                             st5 {:origin-kind :vault :origin-id "vlt-eco-1" :spend-kind :spend
+                                  :new-amount 1000000 :epoch 1}))
+            st6 (update-in st6-rel [:ledger (:pubkey bob) :balance] + 10800)
             supply-before-rollback (treasury/total-supply-ech st6)
-            ;; Persist Gen-2 state to Fressian and execute <60s rollback boot into :shadow-read-only!
+            ;; Persist Gen-2 state to Fressian and rebind in :active-cutover!
             disk-gen2 (-> st6
                           core-mesh/strip-unserializable-state
                           fressian/encode-wire
@@ -793,30 +803,32 @@
                           core-mesh/restore-unserializable-state)
             rolled-back (core-mesh/rebind-restored-state
                          disk-gen2
-                         {:node/id :ns1 :network :devnet :cell-shadow-mode :shadow-read-only}
+                         {:node/id :ns1 :network :devnet :cell-shadow-mode :active-cutover}
                          ident)
             supply-after-rollback (treasury/total-supply-ech rolled-back)
             rb-sh (:cell-shadow rolled-back)]
-        (is (empty? fx6))
-        (is (true? (:healthy? sh6)))
-        ;; Verify all 5 fresh Gen-2 writes actually committed into authoritative :cells!
-        (is (= :released (get-in st6 [:escrows "gen2-esc-new" :status])))
-        (is (= :locked (get-in st6 [:bounty-escrows "gen2-bnt-new" :status])))
-        (is (= :locked (get-in st6 [:durable :bridge/htlc :htlcs "gen2-htlc-new" :status])))
-        (is (= 6000 (get-in st6 [:rollup-ledger :escrows "gen2-vc-new" :cap])))
-        (is (= 1000000 (get-in st6 [:vaults "vlt-eco-1" :balance])))
+        (is (= supply-before-rollback supply-after-rollback))
+        ;; Verify all 5 fresh Gen-2 writes committed directly into authoritative :cells with ZERO legacy maps!
+        (is (nil? (:escrows st6)))
+        (is (nil? (:bounty-escrows st6)))
+        (is (nil? (:vaults st6)))
+        (is (nil? (get-in st6 [:durable :bridge/htlc :htlcs])))
+        (is (nil? (get-in st6 [:rollup-ledger :escrows])))
+        (is (nil? (cell/cell-by-origin st6 :escrow "gen2-esc-new")))
+        (is (some? (cell/cell-by-origin st6 :bounty-escrow "gen2-bnt-new")))
+        (is (some? (cell/cell-by-origin st6 :htlc "gen2-htlc-new")))
+        (is (= 6000 (:amount (cell/cell-by-origin st6 :voucher-channel "gen2-vc-new"))))
+        (is (= 1000000 (:amount (cell/cell-by-origin st6 :vault "vlt-eco-1"))))
         ;; 7 lifted + 3 newly locked (bounty + htlc + vc; escrow locked & released -> nullified) = 10 active cells
         (is (= 10 (count (:cells st6))))
         ;; Total supply dropped by EXACTLY the 50 ECH escrow settlement burn (10000 * 50 bps = 50)
         (is (= (- pre-supply 50) supply-before-rollback))
-        (is (= 50 (get-in sh6 [:burn-totals :commercial-burn])))
-        ;; Rollback assertions: 0 silent drops, 0 parity diffs, EXACT supply parity (zero double-counting!)
-        (is (= :shadow-read-only (:cell-shadow-mode rolled-back)))
-        (is (= :shadow-read-only (get-in rolled-back [:config :cell-shadow-mode])))
-        (is (= :shadow-read-only (:mode rb-sh)))
+        (is (= 50 (:total-burned st6)))
+        ;; Persisted Fressian restore in :active-cutover preserves exact cells & supply!
+        (is (= :active-cutover (:cell-shadow-mode rolled-back)))
+        (is (= :active-cutover (get-in rolled-back [:config :cell-shadow-mode])))
+        (is (= :active-cutover (:mode rb-sh)))
         (is (true? (:healthy? rb-sh)))
-        (is (zero? (:divergence-count rb-sh)))
-        (is (zero? (:conservation-error-count rb-sh)))
         (is (= supply-before-rollback supply-after-rollback))
         (is (= (count (:cells st6)) (count (:cells rb-sh))))))))
 
@@ -879,19 +891,13 @@
                                                       :preimage pre-hex :epoch (:epoch s5)}))
                       burned (long (or (:total-burned s6) 0))
                       sup-active (treasury/total-supply-ech s6)
-                      sup-rollback (treasury/total-supply-ech
-                                    (assoc s6 :cell-shadow-mode :shadow-read-only
-                                           :config (assoc (:config s6) :cell-shadow-mode :shadow-read-only)))
-                      [sh-rb fx-rb] (cell/hydrate-shadow-from-legacy-state s6 {:mode :shadow-read-only :network-uri net-uri :network-genesis-cid fx-gen2-cid})
+                      [sh-rb fx-rb] (cell/rehydrate-shadow-from-consensus-cells s6 {:mode :active-cutover :network-uri net-uri :network-genesis-cid fx-gen2-cid})
                       d-a (sm/compute-checkpoint-state-digest s6)
                       d-b (sm/compute-checkpoint-state-digest (dissoc s6 :cell-shadow))]
                   (and (= init-sup (+ sup-active burned))
-                       (= sup-active sup-rollback)
                        (= 2 (count (:cells s6)))
                        (= 2 (count (:cell-nullifiers s6)))
                        (= (count (set (keys (:cell-nullifiers s6)))) (count (:cell-nullifiers s6)))
-                       (= burned (get-in s6 [:cell-shadow :burn-totals :commercial-burn]))
-                       (true? (get-in s6 [:cell-shadow :healthy?]))
                        (true? (:healthy? sh-rb))
                        (empty? fx-rb)
                        (= d-a d-b)))))
@@ -935,13 +941,13 @@
                        (= pre-sup (treasury/total-supply-ech st2))
                        (= 0 (:epoch st2))
                        (= 0 (:expires-epoch (get by-orig [:escrow "e-exp"])))
-                       (= 0 (get-in st2 [:escrows "e-exp" :expires-epoch]))
                        (= future-delta (:expires-epoch (get by-orig [:escrow "e-fut"])))
-                       (= future-delta (get-in st2 [:escrows "e-fut" :expires-epoch]))
-                       (= future-delta (:expires-epoch (get by-orig [:vault "v1"])))))))
+                       (= future-delta (:expires-epoch (get by-orig [:vault "v1"])))
+                       (nil? (:escrows st2))
+                       (nil? (:vaults st2))))))
 
 (deftest gate-c2a-r2-h1-epoch-failure-and-l1-l2-guards-test
-  (testing "H1: finalized-block epoch-boundary Cell commit failure reverts atomically with counted :cell-cutover-epoch-rejected and zero parity divergence"
+  (testing "H1: finalized-block epoch-boundary bootstrap sunset consumes bootstrap vault Cell directly with zero legacy :vaults"
     (let [val-ed (make-ed "h1-val")
           alice (det-cid64 "h1-alice")
           v-id "boot-vault-h1"
@@ -958,18 +964,12 @@
                 :config {:bootstrap-sunset-epoch 5}
                 :vaults {v-id {:vault-id v-id :balance 5000 :owner-principal-id alice
                                :custody-bucket :bootstrap :puzzle-cid fx-puzzle-1
-                               :created-epoch 0 :status :active}}
-                :shadow-opts {:max-nullifiers 0}})
-          st1 (sm/execute-finalized-blocks st0)
-          [_ parity-fx] (cell/verify-shadow-parity (:cell-shadow st1) st1)]
+                               :created-epoch 0 :status :active}}})
+          st1 (sm/execute-finalized-blocks st0)]
       (is (= 5 (:last-executed-finalized-epoch st1)))
-      (is (= 1 (get-in st1 [:diagnostics :cell-cutover-epoch-rejected])))
-      (is (seq (:_cell-cutover-receipt-fx st1)))
-      ;; Legacy vault & authoritative :cells both stayed untouched at 5000 (zero divergence)
-      (is (= 5000 (get-in st1 [:vaults v-id :balance])))
-      (is (= :active (get-in st1 [:vaults v-id :status])))
-      (is (= (:cells st0) (:cells st1)))
-      (is (empty? parity-fx))))
+      (is (= 5000 (:sunset-custody-burned st1)))
+      (is (nil? (cell/cell-by-origin st1 :vault v-id)))
+      (is (nil? (:vaults st1)))))
 
   (testing "L1 & L2: exp == pre-ep rebases to 1, positive bridge/htlc :balances fails closed, and :sunset-burned vault is excluded from lift"
     (let [alice (det-cid64 "l1-alice")
@@ -998,9 +998,8 @@
           res-bal (deploy/apply-option-b-genesis-reset-snapshot gen1-bal ptr blob {:target-mode :active-cutover})]
       (is (true? (:ok? res-eq)))
       (is (= 1 (:expires-epoch (get by-orig [:escrow "e-eq"]))))
-      (is (= 1 (get-in res-eq [:state :escrows "e-eq" :expires-epoch])))
       (is (= 0 (:expires-epoch (get by-orig [:escrow "e-lt"]))))
-      (is (= 0 (get-in res-eq [:state :escrows "e-lt" :expires-epoch])))
+      (is (nil? (get-in res-eq [:state :escrows])))
       (is (nil? (get by-orig [:vault "v-burned"])))
       (is (false? (:ok? res-bal)))
       (is (= :non-zero-bridge-htlc-balances (:error res-bal))))))
@@ -1304,17 +1303,8 @@
                   :root-signatures {(:pubkey r1a) (sign-ed-tuple r1a create-tuple)
                                     (:pubkey r1b) (sign-ed-tuple r1b create-tuple)}})
           _ (is (true? (:ok? c-res)))
-          [sh1 fx1] (cell/mirror-state-transition base-st (:state c-res))
-          _ (is (empty? fx1))
-          _ (is (true? (:healthy? sh1)))
-          ;; Rotate :root-owner-multisig -> root-ms-2 AND strip legacy :vaults!
-          st-rotated (-> (:state c-res)
-                         (assoc :cells (:cells sh1)
-                                :cell-nullifiers (:nullifiers sh1)
-                                :rev-by-origin (:rev-by-origin sh1)
-                                :cell-shadow sh1
-                                :root-owner-multisig root-ms-2
-                                :vaults {}))
+          ;; Rotate :root-owner-multisig -> root-ms-2 with zero legacy :vaults!
+          st-rotated (assoc (:state c-res) :root-owner-multisig root-ms-2)
           issue-tuple (vault/dac-issue-signing-tuple
                        {:network-uri net-uri
                         :network-genesis-cid fx-gen2-cid
@@ -1438,12 +1428,17 @@
                              :bounty-escrows {}
                              :vaults {}
                              :rollup-ledger {:escrows {} :channels {}})
-          ;; Fallback state in :shadow-read-only with :cells cleared
+          ;; Fallback state in :shadow-read-only with :cells cleared and legacy maps populated
           st-shadow (assoc st-full
                            :cell-shadow-mode :shadow-read-only
                            :config (assoc (:config st-full) :cell-shadow-mode :shadow-read-only)
                            :cell-shadow (assoc (:cell-shadow st-full) :mode :shadow-read-only)
-                           :cells {})
+                           :cells {}
+                           :escrows {"esc-rd-1" (cell/project-escrow-from-cell (cell/cell-by-origin st-full :escrow "esc-rd-1"))}
+                           :bounty-escrows {"bnt-rd-1" (cell/project-bounty-escrow-from-cell (cell/cell-by-origin st-full :bounty-escrow "bnt-rd-1"))}
+                           :vaults {"vlt-rd-1" (cell/project-vault-from-cell (cell/cell-by-origin st-full :vault "vlt-rd-1"))}
+                           :rollup-ledger {:escrows {"vc-rd-1" (cell/project-voucher-channel-from-cell (cell/cell-by-origin st-full :voucher-channel "vc-rd-1"))}
+                                           :channels {}})
           ;; 1. build-validator-chain-state-snapshot (escrows + vault-spend-dacs via vault [:meta :payer])
           snap-full (core-mesh/build-validator-chain-state-snapshot st-full ident (:pubkey alice) "n1")
           snap-stripped (core-mesh/build-validator-chain-state-snapshot st-stripped ident (:pubkey alice) "n1")

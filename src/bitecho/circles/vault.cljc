@@ -328,17 +328,50 @@
     (and raw-pk (contains? ledger raw-pk)) raw-pk
     :else nil))
 
+(defn- resolve-vault-for-read
+  [state vault-id]
+  (if (cell-shadow/active-cutover? state)
+    (when-let [c (cell-shadow/cell-by-origin state :vault vault-id)]
+      (cell-shadow/project-vault-from-cell c))
+    (get-in state [:vaults vault-id])))
+
+(defn- store-new-vault
+  [state vault-id entry]
+  (if (cell-shadow/active-cutover? state)
+    (let [chartered? (contains? (or (:chartered-vaults state) #{}) vault-id)
+          owner (or (:owner-principal-id entry) (:payer entry) (:entity-uri entry) "")
+          lres (cell-shadow/direct-lock-cell
+                state {:origin-kind :vault
+                       :origin-id vault-id
+                       :owner owner
+                       :amount (long (:balance entry))
+                       :asset-id :ECHO
+                       :custody-bucket (:custody-bucket entry)
+                       :seq (long (or (:vault-seq entry) 1))
+                       :epoch (long (or (:created-epoch entry) 0))
+                       :chartered? chartered?
+                       :puzzle-cid (:puzzle-hash entry)
+                       :owner-multisig (:owner-multisig entry)
+                       :meta {:entity-uri (:entity-uri entry)
+                              :custody-bucket (:custody-bucket entry)
+                              :payer (:payer entry)}})]
+      (if (:ok? lres) (:state lres) state))
+    (assoc-in state [:vaults vault-id] entry)))
+
 (defn create-vault
-  "Creates a new persistent vault in dedicated `[:vaults vault-id]` state map.
+  "Creates a new persistent vault (`:cells` in `:active-cutover`, else `[:vaults vault-id]`).
    Enforces `:max-vaults` cap, `:min-vault-balance-ech` dust floor, cryptographic Ed25519 / Root
    multisig authorization, and atomic funding debit from `[:ledger payer]` or `:root-unallocated`
    (BIP-026 §1.1 P1.4, B1)."
   [state {:keys [vault-id entity-uri custody-bucket puzzle-hash balance created-epoch
                  payer signature principal-proof funding-source root-signatures signatures owner-signatures]}]
-  (let [bal (long (or balance 0))
+  (let [cutover? (cell-shadow/active-cutover? state)
+        bal (long (or balance 0))
         max-v (long (or (:max-vaults state) default-max-vaults))
         min-bal (long (or (:min-vault-balance-ech state) default-min-vault-balance-ech))
-        active-count (count (filter #(= :active (:status (val %))) (:vaults state)))
+        active-count (if cutover?
+                       (cell-shadow/live-origin-count state :vault)
+                       (count (filter #(= :active (:status (val %))) (:vaults state))))
         twin-set (or (:advisory-twin-pubkeys state) #{})
         norm-payer (circle/normalize-spki-pubkey payer)
         root-funding? (or (= :root-unallocated funding-source)
@@ -357,7 +390,7 @@
       (or (not (string? vault-id)) (str/blank? vault-id))
       (diag-fail state :invalid-vault-id)
 
-      (contains? (:vaults state) vault-id)
+      (if cutover? (some? (cell-shadow/cell-by-origin state :vault vault-id)) (contains? (:vaults state) vault-id))
       (diag-fail state :vault-already-exists {:vault-id vault-id})
 
       (>= active-count max-v)
@@ -413,7 +446,7 @@
              :vault entry
              :state (-> state
                         (update :root-unallocated (fnil - 0) bal)
-                        (assoc-in [:vaults vault-id] entry))
+                        (store-new-vault vault-id entry))
              :effects []})))
 
       :else
@@ -447,7 +480,7 @@
              :vault entry
              :state (-> state
                         (update-in [:ledger ledger-k :balance] - bal)
-                        (assoc-in [:vaults vault-id] entry))
+                        (store-new-vault vault-id entry))
              :effects []}))))))
 
 (defn reject-vault-refund
@@ -582,7 +615,8 @@
    - Enforces advisory-twin isolation, canonical SLA oracle attestation verification, and relock
      puzzle-hash binding (BIP-026 §1.4 P4.1, B6)."
   [state {:keys [vault-id vault-seq puzzle-source solution epoch oracle-attestations]}]
-  (let [v (get-in state [:vaults vault-id])
+  (let [cutover? (cell-shadow/active-cutover? state)
+        v (resolve-vault-for-read state vault-id)
         take-bps (long (or (:settlement-take-bps state) default-settlement-take-bps))
         min-bal (long (or (:min-vault-balance-ech state) default-min-vault-balance-ech))
         chartered (or (:chartered-vaults state) #{})
@@ -650,14 +684,14 @@
                     next-puzzle-hash relock-ph
                     alloc-custody-mismatch? (some (fn [a]
                                                     (let [tid (:target-vault-id a)
-                                                          tv (get-in state [:vaults tid])]
+                                                          tv (resolve-vault-for-read state tid)]
                                                       (and (some? tv)
                                                            (some? (:custody-bucket v))
                                                            (not= (:custody-bucket v) (:custody-bucket tv)))))
                                                   allocs)
                     alloc-valid? (every? (fn [a]
                                            (let [tid (:target-vault-id a)
-                                                 tv (get-in state [:vaults tid])]
+                                                 tv (resolve-vault-for-read state tid)]
                                              (and (contains? chartered vault-id)
                                                   (some? (:custody-bucket v))
                                                   (contains? chartered tid)
@@ -700,7 +734,10 @@
                         alloc-applied (reduce (fn [acc a]
                                                 (let [tid (:target-vault-id a)
                                                       amt (long (:amount a))]
-                                                  (update-in acc [:vaults tid :balance] (fnil + 0) amt)))
+                                                  (if cutover?
+                                                    (let [cr (cell-shadow/direct-credit-cell acc {:origin-kind :vault :origin-id tid :delta amt :epoch ep})]
+                                                      (if (:ok? cr) (:state cr) acc))
+                                                    (update-in acc [:vaults tid :balance] (fnil + 0) amt))))
                                               rel-applied
                                               allocs)
                         rotated? (not= next-puzzle-hash (:puzzle-hash v))
@@ -709,22 +746,21 @@
                                          :vault-seq (inc (long (:vault-seq v)))
                                          :puzzle-hash next-puzzle-hash
                                          :status (if (zero? relock-amt) :closed :active))
-                        st' (-> alloc-applied
-                                (assoc-in [:vaults vault-id] updated-v)
-                                (cond-> rotated?
-                                  (update :vault-spend-dacs revoke-dacs-for-vault vault-id)))]
+                        st-v (if cutover?
+                               (let [rr (cell-shadow/direct-relock-cell
+                                         alloc-applied
+                                         {:origin-kind :vault :origin-id vault-id :spend-kind :spend
+                                          :new-amount relock-amt :seq (:vault-seq updated-v)
+                                          :next-puzzle-cid next-puzzle-hash :epoch ep})]
+                                 (if (:ok? rr) (:state rr) alloc-applied))
+                               (assoc-in alloc-applied [:vaults vault-id] updated-v))
+                        st' (cond-> st-v
+                              rotated?
+                              (update :vault-spend-dacs revoke-dacs-for-vault vault-id))]
                     {:ok? true
                      :vault updated-v
                      :state st'
                      :effects []}))))))))))
-
-(defn- resolve-vault-for-read
-  [state vault-id]
-  (if (cell-shadow/active-cutover? state)
-    (or (when-let [c (cell-shadow/cell-by-origin state :vault vault-id)]
-          (cell-shadow/project-vault-from-cell c))
-        (get-in state [:vaults vault-id]))
-    (get-in state [:vaults vault-id])))
 
 (defn issue-vault-spend-dac
   "Issues a dedicated `:vault-spend-dac` bounded by `:max-per-epoch-bps` (default 500 bps).
@@ -798,8 +834,9 @@
    Requires valid Ed25519 signature from the delegated `:holder-pubkey` (BIP-026 B1) and
    isolates custody vault burns from `:epoch-settlement-takes` (BIP-026 B2)."
   [state {:keys [dac-id receiver amount epoch signature principal-proof]}]
-  (let [dac (get-in state [:vault-spend-dacs dac-id])
-        v (when dac (get-in state [:vaults (:vault-id dac)]))
+  (let [cutover? (cell-shadow/active-cutover? state)
+        dac (get-in state [:vault-spend-dacs dac-id])
+        v (when dac (resolve-vault-for-read state (:vault-id dac)))
         ep (long (or epoch 0))
         amt (long (or amount 0))
         take-bps (long (or (:settlement-take-bps state) default-settlement-take-bps))
@@ -842,8 +879,13 @@
                 net-amt (- amt take-amt)
                 rec (or (circle/normalize-spki-pubkey receiver) receiver)
                 custody-vault? (some? (:custody-bucket v))
-                st' (-> state
-                        (update-in [:vaults (:vault-id dac) :balance] - amt)
+                st-deb (if cutover?
+                         (let [rr (cell-shadow/direct-relock-cell
+                                   state {:origin-kind :vault :origin-id (:vault-id dac) :spend-kind :spend
+                                          :new-amount (- (long (:balance v)) amt) :epoch ep})]
+                           (if (:ok? rr) (:state rr) state))
+                         (update-in state [:vaults (:vault-id dac) :balance] - amt))
+                st' (-> st-deb
                         (update-in [:vault-spend-dacs dac-id :epoch-spent ep] (fnil + 0) amt)
                         (update-in [:ledger rec :balance] (fnil + 0) net-amt)
                         (update :total-burned (fnil + 0) take-amt)
@@ -859,111 +901,81 @@
   (let [sunset-ep (treasury/effective-bootstrap-sunset-epoch state)]
     (if (< (long current-epoch) sunset-ep)
       {:ok? true :burned 0 :state state :effects []}
-      (let [[vaults' burned]
-            (reduce (fn [[vm acc-burned] [vid v]]
-                      (if (and (= :bootstrap (:custody-bucket v))
-                               (pos? (long (or (:balance v) 0))))
-                        (let [b (long (:balance v))]
-                          [(assoc vm vid (assoc v :balance 0 :status :sunset-burned))
-                           (+ acc-burned b)])
-                        [(assoc vm vid v) acc-burned]))
-                    [{} 0]
-                    (:vaults state))]
-        {:ok? true
-         :burned burned
-         :state (-> state
-                    (assoc :vaults vaults')
-                    (update :sunset-custody-burned (fnil + 0) burned))
-         :effects []}))))
+      (if (cell-shadow/active-cutover? state)
+        (let [[st' burned] (cell-shadow/direct-sunset-bootstrap-cells state current-epoch)]
+          {:ok? true
+           :burned burned
+           :state (update st' :sunset-custody-burned (fnil + 0) burned)
+           :effects []})
+        (let [[vaults' burned]
+              (reduce (fn [[vm acc-burned] [vid v]]
+                        (if (and (= :bootstrap (:custody-bucket v))
+                                 (pos? (long (or (:balance v) 0))))
+                          (let [b (long (:balance v))]
+                            [(assoc vm vid (assoc v :balance 0 :status :sunset-burned))
+                             (+ acc-burned b)])
+                          [(assoc vm vid v) acc-burned]))
+                      [{} 0]
+                      (:vaults state))]
+          {:ok? true
+           :burned burned
+           :state (-> state
+                      (assoc :vaults vaults')
+                      (update :sunset-custody-burned (fnil + 0) burned))
+           :effects []})))))
+
+(defn- sum-vault-buckets
+  [state]
+  (let [cutover? (cell-shadow/active-cutover? state)
+        sum-bal #(reduce + 0 (map (fn [[_ v]] (long (or (:balance v) (:amount v) 0))) (or % {})))]
+    {:liquid (sum-bal (:ledger state))
+     :escrows (if cutover?
+                (cell-shadow/sum-live-echo-cells state :escrow)
+                (reduce + 0 (keep (fn [[_ e]] (when (= :locked (:status e)) (long (or (:amount e) 0)))) (:escrows state))))
+     :bounties (if cutover?
+                 (cell-shadow/sum-live-echo-cells state :bounty-escrow)
+                 (reduce + 0 (keep (fn [[_ b]] (when (#{:open :locked} (:status b))
+                                                 (long (or (:gross-amount b) (:reward-amount b) (:amount b) 0))))
+                                   (:bounty-escrows state))))
+     :vaults (if cutover? (cell-shadow/sum-live-echo-cells state :vault) (sum-bal (:vaults state)))
+     :rollup-escrows (if cutover?
+                       (cell-shadow/sum-live-echo-cells state :voucher-channel)
+                       (reduce + 0 (keep (fn [[_ r]]
+                                           (when (and (map? r) (not (:refunded? r)) (= :ECHO (or (:asset-id r) :ECHO)))
+                                             (max 0 (- (long (or (:cap r) 0)) (long (or (:spent r) 0))))))
+                                         (get-in state [:rollup-ledger :escrows]))))
+     :root-unallocated (long (or (:root-unallocated state) 0))
+     :total-burned (long (or (:total-burned state) 0))
+     :sunset-custody-burned (long (or (:sunset-custody-burned state) 0))}))
 
 (defn verify-8-bucket-conservation
   "BIP-059-CELL-SHADOW D5: Enforces the unified 8-bucket conservation law adding
-   `[:rollup-ledger :escrows]` (unspent non-refunded `:ECHO` rollup escrows) alongside
-   the 7 legacy buckets, and supporting `:emission-mode :burn-and-recycle` (`live_supply <= cap`)
-   vs `:legacy-cap` (`genesis + total_minted <= cap`, default for backward compatibility)."
-  ([state]
-   (verify-8-bucket-conservation state nil))
+   `:voucher-channel` / `[:rollup-ledger :escrows]` alongside the 7 buckets."
+  ([state] (verify-8-bucket-conservation state nil))
   ([state opts]
-   (let [sum-bal (fn [m] (reduce + 0 (map (fn [[_ v]] (long (or (:balance v) (:amount v) 0))) (or m {}))))
-         liquid (sum-bal (:ledger state))
-         escrows (reduce + 0 (keep (fn [[_ e]] (when (= :locked (:status e)) (long (or (:amount e) 0)))) (or (:escrows state) {})))
-         bounties (reduce + 0 (keep (fn [[_ b]]
-                                      (when (#{:open :locked} (:status b))
-                                        (long (or (:gross-amount b) (:reward-amount b) (:amount b) 0))))
-                                    (or (:bounty-escrows state) {})))
-         vaults (sum-bal (:vaults state))
-         rollup-escrows (reduce + 0
-                                (keep (fn [[_ r]]
-                                        (when (and (map? r)
-                                                   (not (:refunded? r))
-                                                   (= :ECHO (or (:asset-id r) :ECHO)))
-                                          (max 0 (- (long (or (:cap r) 0))
-                                                    (long (or (:spent r) 0))))))
-                                      (or (get-in state [:rollup-ledger :escrows]) {})))
-         unalloc (long (or (:root-unallocated state) 0))
-         burned (long (or (:total-burned state) 0))
-         sunset (long (or (:sunset-custody-burned state) 0))
-         live-supply (+ liquid escrows bounties vaults rollup-escrows unalloc)
-         lhs (+ live-supply burned sunset)
-         rhs (+ (long (or (:genesis-custody-supply state) 0))
-                (long (or (:total-minted state) 0)))
-         emission-mode (or (:emission-mode opts)
-                           (get-in state [:config :emission-mode])
-                           :legacy-cap)
-         hard-cap (long (or (:hard-cap opts)
-                            (get-in state [:config :hard-cap])
-                            max-supply-cap-ech))
-         buckets {:liquid liquid
-                  :escrows escrows
-                  :bounties bounties
-                  :vaults vaults
-                  :rollup-escrows rollup-escrows
-                  :root-unallocated unalloc
-                  :total-burned burned
-                  :sunset-custody-burned sunset}
-         cap-exceeded? (if (= :burn-and-recycle emission-mode)
-                         (> live-supply hard-cap)
-                         (> rhs hard-cap))]
+   (let [{:keys [liquid escrows bounties vaults rollup-escrows root-unallocated total-burned sunset-custody-burned] :as buckets}
+         (sum-vault-buckets state)
+         live-supply (+ liquid escrows bounties vaults rollup-escrows root-unallocated)
+         lhs (+ live-supply total-burned sunset-custody-burned)
+         rhs (+ (long (or (:genesis-custody-supply state) 0)) (long (or (:total-minted state) 0)))
+         emission-mode (or (:emission-mode opts) (get-in state [:config :emission-mode]) :legacy-cap)
+         hard-cap (long (or (:hard-cap opts) (get-in state [:config :hard-cap]) max-supply-cap-ech))
+         cap-exceeded? (if (= :burn-and-recycle emission-mode) (> live-supply hard-cap) (> rhs hard-cap))]
      (cond
-       cap-exceeded?
-       {:ok? false :error :supply-cap-exceeded :lhs lhs :rhs rhs
-        :live-supply live-supply :hard-cap hard-cap :emission-mode emission-mode :buckets buckets}
-
-       (not= lhs rhs)
-       {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs
-        :live-supply live-supply :buckets buckets}
-
-       :else
-       {:ok? true :total-supply rhs :live-supply live-supply :buckets buckets}))))
+       cap-exceeded? {:ok? false :error :supply-cap-exceeded :lhs lhs :rhs rhs
+                      :live-supply live-supply :hard-cap hard-cap :emission-mode emission-mode :buckets buckets}
+       (not= lhs rhs) {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs
+                       :live-supply live-supply :buckets buckets}
+       :else {:ok? true :total-supply rhs :live-supply live-supply :buckets buckets}))))
 
 (defn verify-7-bucket-conservation
-  "Enforces the full 7-bucket 42B `INV-C1` conservation law:
-   sum(liquid_ledger) + sum(escrows) + sum(bounty_escrows) + sum(vaults)
-   + root_unallocated + total_burned + sunset_custody_burned
-   == genesis_custody_supply + total_minted <= 42B."
+  "Enforces the full 7-bucket 42B `INV-C1` conservation law."
   [state]
-  (let [sum-bal (fn [m] (reduce + 0 (map (fn [[_ v]] (long (or (:balance v) (:amount v) 0))) (or m {}))))
-        liquid (sum-bal (:ledger state))
-        escrows (reduce + 0 (keep (fn [[_ e]] (when (= :locked (:status e)) (long (or (:amount e) 0)))) (or (:escrows state) {})))
-        bounties (reduce + 0 (keep (fn [[_ b]]
-                                     (when (#{:open :locked} (:status b))
-                                       (long (or (:gross-amount b) (:reward-amount b) (:amount b) 0))))
-                                   (or (:bounty-escrows state) {})))
-        vaults (sum-bal (:vaults state))
-        unalloc (long (or (:root-unallocated state) 0))
-        burned (long (or (:total-burned state) 0))
-        sunset (long (or (:sunset-custody-burned state) 0))
-        lhs (+ liquid escrows bounties vaults unalloc burned sunset)
-        rhs (+ (long (or (:genesis-custody-supply state) 0))
-               (long (or (:total-minted state) 0)))]
+  (let [{:keys [liquid escrows bounties vaults root-unallocated total-burned sunset-custody-burned] :as b}
+        (dissoc (sum-vault-buckets state) :rollup-escrows)
+        lhs (+ liquid escrows bounties vaults root-unallocated total-burned sunset-custody-burned)
+        rhs (+ (long (or (:genesis-custody-supply state) 0)) (long (or (:total-minted state) 0)))]
     (cond
-      (> rhs max-supply-cap-ech)
-      {:ok? false :error :supply-cap-exceeded :lhs lhs :rhs rhs}
-
-      (not= lhs rhs)
-      {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs
-       :buckets {:liquid liquid :escrows escrows :bounties bounties :vaults vaults
-                 :root-unallocated unalloc :total-burned burned :sunset-custody-burned sunset}}
-
-      :else
-      {:ok? true :total-supply rhs})))
+      (> rhs max-supply-cap-ech) {:ok? false :error :supply-cap-exceeded :lhs lhs :rhs rhs}
+      (not= lhs rhs) {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs :buckets b}
+      :else {:ok? true :total-supply rhs})))
