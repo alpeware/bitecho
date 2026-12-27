@@ -614,9 +614,29 @@
                                                         {:current-epoch ep
                                                          :trusted-dac-anchors #{(:principal-id stranger-pqc)}
                                                          :op :blob-get-chunk
-                                                         :rotation-registry rot-reg}))]
+                                                         :rotation-registry rot-reg}))
+                                   bal-ok (transport-rpc/verify-storage-rpc-voucher-balance
+                                           voucher
+                                           {:current-epoch ep
+                                            :trusted-dac-anchors #{(:principal-id pqc-id)}
+                                            :op :blob-get-chunk
+                                            :verified-sender (:pubkey-hex ed)
+                                            :require-verified-sender? true
+                                            :rotation-registry rot-reg})
+                                   bal-no-rot (transport-rpc/verify-storage-rpc-voucher-balance
+                                               voucher
+                                               {:current-epoch ep
+                                                :trusted-dac-anchors #{(:principal-id pqc-id)}
+                                                :op :blob-get-chunk
+                                                :verified-sender (:pubkey-hex ed)
+                                                :require-verified-sender? true})]
                                (and (some? voucher)
                                     (true? ok-with-rot?)
                                     (true? deny-no-rot?)
-                                    (true? deny-stranger?)))))]
+                                    (true? deny-stranger?)
+                                    (true? (:ok? bal-ok))
+                                    (= 100000 (:balance bal-ok))
+                                    (false? (:ok? bal-no-rot))
+                                    (= 0 (:balance bal-no-rot))
+                                    (= :invalid-voucher (:reason bal-no-rot))))))]
       (is (:pass? res) (pr-str res)))))

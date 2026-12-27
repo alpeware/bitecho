@@ -1515,7 +1515,8 @@
          (not (and dac (valid-rpc-voucher? voucher {:current-epoch current-epoch
                                                     :trusted-dac-anchors trusted-dac-anchors
                                                     :revoked-dacs revoked-dacs
-                                                    :op op})))
+                                                    :op op
+                                                    :rotation-registry rotation-registry})))
          {:ok? false
           :present? true
           :balance 0
