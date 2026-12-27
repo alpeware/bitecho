@@ -431,11 +431,9 @@
   (when (and (bytes? raw-bytes)
              (pos? (fressian/count-bytes raw-bytes))
              (not (fressian/nippy-payload? raw-bytes)))
-    (when-let [raw-state (or (try (fressian/decode raw-bytes)
-                                  (catch #?(:clj Exception :cljs :default) _ nil))
-                             (try (fressian/decode-wire raw-bytes)
-                                  (catch #?(:clj Exception :cljs :default) _ nil)))]
-      (restore-unserializable-state raw-state))))
+    (let [try-m (fn [f] (try (let [d (f raw-bytes)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
+      (when-let [raw-state (or (try-m fressian/decode) (try-m fressian/decode-wire))]
+        (restore-unserializable-state raw-state)))))
 
 ;; =============================================================================
 ;; 3. Pure Network Command Translation & Agent Ingress Authentication

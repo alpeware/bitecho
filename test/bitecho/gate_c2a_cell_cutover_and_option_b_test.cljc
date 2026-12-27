@@ -1000,21 +1000,89 @@
       (is (false? (:ok? res-bal)))
       (is (= :non-zero-bridge-htlc-balances (:error res-bal))))))
 
+(deftest gate-c2a-track6b-snapshot-decode-wire-and-cli-boot-roundtrip-test
+  (testing "Track 6b RCA: decode-snapshot-bytes never short-circuits on non-map -3500 from encode-wire, and run-genesis-reset-cli! writes standard Fressian that boots directly into :active-cutover with all lifted cells"
+    (let [val-ed (make-ed "t6b-val")
+          alice (make-ed "t6b-alice")
+          bob (make-ed "t6b-bob")
+          carol (make-ed "t6b-carol")
+          ident {:node-id :ns1 :pubkey-hex (:pubkey val-ed) :keypair (:kp val-ed)}
+          gen1-st (make-devnet-gen1-state {:pre-epoch 372462
+                                           :alice (:pubkey alice)
+                                           :bob (:pubkey bob)
+                                           :carol (:pubkey carol)
+                                           :extra-escrow-exp 372400
+                                           :future-escrow-exp 372500})
+          preserved (deploy/make-preserved-accounts-blob (:ledger gen1-st))
+          ptr (sign-option-b-pointer preserved {})
+          res (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr preserved {:target-mode :active-cutover})
+          _ (is (true? (:ok? res)))
+          gen2-st (:state res)
+          ;; 1. Wire-encoded snapshot must decode cleanly (never short-circuit on -3500 Long!)
+          wire-bytes (fressian/encode-wire (core-mesh/strip-unserializable-state gen2-st))
+          decoded-wire (core-mesh/decode-snapshot-bytes wire-bytes)
+          _ (is (map? decoded-wire))
+          _ (is (= (count (:cells gen2-st)) (count (:cells decoded-wire))))
+          _ (is (= 2 (:network-generation decoded-wire)))
+          ;; 2. Standard-encoded snapshot via run-genesis-reset-cli! must decode AND boot cleanly
+          ;;    into :active-cutover even when config.edn does NOT set :snapshot-schema-version or :network-genesis-cid!
+          mem-fs (atom {"/in.fressian" (core-mesh/encode-snapshot-bytes gen1-st)
+                        "/ptr.edn" (fressian/encode-wire ptr)
+                        "/acct.fressian" (:bytes preserved)})
+          emitted (atom [])
+          exited (atom nil)
+          _ (server-shared/run-genesis-reset-cli!
+             ["--in-snapshot" "/in.fressian"
+              "--reset-pointer" "/ptr.edn"
+              "--preserved-accounts" "/acct.fressian"
+              "--out-snapshot" "/out.fressian"
+              "--cell-shadow-mode" "active-cutover"]
+             {:read-file! (fn [p] [(get @mem-fs p) ""])
+              :write-file! (fn [p bs] (swap! mem-fs assoc p bs))
+              :emit! (fn [m] (swap! emitted conj m))
+              :exit! (fn [code] (reset! exited code))
+              :apply-fn deploy/apply-option-b-genesis-reset-snapshot})
+          _ (is (nil? @exited))
+          _ (is (true? (:ok (first @emitted))))
+          out-bytes (get @mem-fs "/out.fressian")
+          _ (is (pos? (fressian/count-bytes out-bytes)))
+          ;; Standard fressian/decode MUST yield a map directly (not -3500!)
+          std-decoded (fressian/decode out-bytes)
+          _ (is (map? std-decoded))
+          loaded (core-mesh/decode-snapshot-bytes out-bytes)
+          _ (is (map? loaded))
+          _ (is (= (count (:cells gen2-st)) (count (:cells loaded))))
+          rebound (core-mesh/rebind-restored-state
+                   loaded
+                   {:cell-shadow-mode :active-cutover :protocol {}}
+                   ident)]
+      (is (= :active-cutover (:cell-shadow-mode rebound)))
+      (is (= 2 (:network-generation rebound)))
+      (is (= fx-gen2-cid (:network-genesis-cid rebound)))
+      (is (= (count (:cells gen2-st)) (count (:cells rebound))))
+      (is (= (count (:cells gen2-st)) (count (get-in rebound [:cell-shadow :cells])))))))
+
 #?(:clj
    (deftest gate-c2a-static-hygiene-and-rule6-spec-ops-test
      (testing "Rule 2 & Rule 6: cell_shadow.cljc stays 0 atoms / 0 SCI / 0 pr-str, ops scripts exist & wire --cell-shadow-mode, and docs/SPEC.md documents GATE-C2A"
        (let [cs-src (slurp "src/bitecho/economy/cell_shadow.cljc")
              val-sh (slurp "scripts/run-validator-node.sh")
+             infra-sh (slurp "scripts/run-infra-node.sh")
              optb-sh (slurp "scripts/ops/option-b-genesis-reset.sh")
+             fnm-src (slurp "src/bitecho/full_node_main.cljs")
              spec-src (slurp "docs/SPEC.md")]
          (is (not (str/includes? cs-src "(atom ")))
          (is (nil? (re-find #"\(pr-str\b" cs-src)))
          (is (nil? (re-find #"\[sci\.core|\[edamame\.core|\[bitecho\.economy\.puzzle[\s\]]" cs-src)))
          (is (str/includes? val-sh "--cell-shadow-mode="))
+         (is (str/includes? val-sh "BITECHO_MAINTENANCE_HOLD"))
+         (is (str/includes? infra-sh "BITECHO_MAINTENANCE_HOLD"))
          (is (str/includes? optb-sh "umask 077"))
          (is (str/includes? optb-sh "epoch-000000000000.fressian"))
          (is (str/includes? optb-sh "state-gen2-rolled-back-"))
          (is (str/includes? optb-sh "genesis-reset"))
          (is (str/includes? optb-sh "chmod 0600"))
          (is (str/includes? optb-sh "--rollback"))
+         (is (not (str/includes? optb-sh "while IFS= read -r f; do sha256sum")))
+         (is (str/includes? fnm-src ":validator-snapshot-corrupt-halt"))
          (is (str/includes? spec-src "GATE-C2A"))))))

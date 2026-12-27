@@ -4724,12 +4724,11 @@
                                (when sel (.join node-path state-dir sel)))
                              (when (.existsSync node-fs filepath) filepath))]
          (when (and selected-path (.existsSync node-fs selected-path))
-           (let [buf (.readFileSync node-fs selected-path)
-                 u8 (buf->u8 buf)]
-             (core-mesh/decode-snapshot-bytes u8))))
+           (or (core-mesh/decode-snapshot-bytes (buf->u8 (.readFileSync node-fs selected-path)))
+               (throw (ex-info "Snapshot decode returned nil" {:error :validator-snapshot-corrupt-halt :file selected-path})))))
        (catch :default e
-         (log-diag! :validator-snapshot-load-failed :file filepath :detail (.-message e))
-         nil)))))
+         (log-diag! :validator-snapshot-corrupt-halt :file filepath :detail (.-message e))
+         (throw e))))))
 
 (def ^:private execute-mesh-conn-effects!
   (fn [effects]

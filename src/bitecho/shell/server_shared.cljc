@@ -2303,49 +2303,45 @@
 
 (defn run-genesis-reset-cli!
   "Shared GATE-C2A offline `genesis-reset` CLI runner."
-  [args {:keys [read-file! write-file! emit! exit! apply-fn sanitize-fn]}]
+  [args {:keys [read-file! write-file! emit! exit! apply-fn sanitize-fn] :or {sanitize-fn identity}}]
   (let [v (vec (or args []))
-        n (count v)
         arg (fn [f]
               (let [p (str f "=")]
                 (or (some #(when (and (string? %) (str/starts-with? % p)) (subs % (count p))) v)
-                    (loop [i 0]
-                      (when (< (inc i) n)
-                        (if (= f (nth v i)) (nth v (inc i)) (recur (inc i))))))))
+                    (some (fn [[a b]] (when (= f a) b)) (partition 2 1 v)))))
         fmt (fn [res]
               (if (:ok? res)
-                (let [s (:summary res)]
+                (let [{:keys [network-generation active-cells total-supply-pre total-supply-post
+                              preserved-accounts cell-shadow-mode]} (:summary res)]
                   {:ok true :state_digest (:state-digest res) :lifted_cells_cid (:lifted-cells-cid res)
-                   :network_generation (:network-generation s) :active_cells (:active-cells s)
-                   :total_supply_pre (:total-supply-pre s) :total_supply_post (:total-supply-post s)
-                   :preserved_accounts (:preserved-accounts s) :cell_shadow_mode (name (:cell-shadow-mode s))})
-                (let [err (or (:error res) :genesis-reset-failed)]
-                  (merge {:ok false :error (if (keyword? err) (name err) (str err))}
-                         (select-keys res [:cause :detail :message])))))
+                   :network_generation network-generation :active_cells active-cells
+                   :total_supply_pre total-supply-pre :total_supply_post total-supply-post
+                   :preserved_accounts preserved-accounts :cell_shadow_mode (name cell-shadow-mode)})
+                (merge {:ok false :error (name (or (:error res) :genesis-reset-failed))}
+                       (select-keys res [:cause :detail :message]))))
         fail! #(do (emit! (fmt %)) (exit! 1))
         dec-f (fn [p]
-                (let [[u8 s] (read-file! p)]
-                  [u8 s (try (fressian/decode-wire u8) (catch #?(:clj Exception :cljs :default) _ nil))]))]
+                (let [[u8 s] (read-file! p)
+                      tm (fn [f] (try (let [d (f u8)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                  [u8 (or (tm fressian/decode) (tm fressian/decode-wire) (edn/read-string s))]))]
     (try
       (let [[in-s ptr-p acct-p out-s] (mapv arg ["--in-snapshot" "--reset-pointer" "--preserved-accounts" "--out-snapshot"])]
         (if-not (and in-s ptr-p acct-p out-s)
           (fail! {:error :missing-required-flag})
-          (let [[_ in-str in-f] (dec-f in-s)
-                [_ ptr-str ptr-f] (dec-f ptr-p)
-                [a-u8 a-str a-f] (dec-f acct-p)
-                gen1-st (core-mesh/restore-unserializable-state (or in-f (edn/read-string in-str)))
-                ptr (or ptr-f (edn/read-string ptr-str))
-                blob (if (and (map? a-f) (:preserved-accounts a-f))
-                       {:bytes a-u8 :accounts (:preserved-accounts a-f)}
-                       (let [ed (edn/read-string a-str)]
-                         (cond (and (map? ed) (:accounts ed) (:cid ed)) ed
-                               (and (map? ed) (:preserved-accounts ed)) {:bytes a-u8 :accounts (:preserved-accounts ed)}
-                               :else {:bytes a-u8 :accounts ed})))
-                res (apply-fn gen1-st ptr blob {:target-mode (keyword (or (arg "--cell-shadow-mode") "active-cutover"))})]
+          (let [[_ in-m] (dec-f in-s)
+                [_ ptr] (dec-f ptr-p)
+                [a-u8 a-m] (dec-f acct-p)
+                blob (if (:cid a-m) a-m {:bytes a-u8 :accounts (or (:preserved-accounts a-m) a-m)})
+                res (apply-fn (core-mesh/restore-unserializable-state in-m) ptr blob
+                              {:target-mode (keyword (or (arg "--cell-shadow-mode") "active-cutover"))})]
             (if-not (:ok? res)
               (fail! res)
-              (do (write-file! out-s (fressian/encode-wire (sanitize-fn (core-mesh/strip-unserializable-state (:state res)))))
-                  (emit! (fmt res)))))))
+              (let [st (:state res)
+                    out-bytes (core-mesh/encode-snapshot-bytes (sanitize-fn st))
+                    rt (core-mesh/decode-snapshot-bytes out-bytes)]
+                (if (and (map? rt) (= (count (:cells st)) (count (:cells rt))))
+                  (do (write-file! out-s out-bytes) (emit! (fmt res)))
+                  (fail! {:error :genesis-reset-roundtrip-failed})))))))
       (catch #?(:clj Exception :cljs :default) e
         (fail! {:error :genesis-reset-exception
                 :message #?(:clj (.getMessage e) :cljs (or (.-message e) (str e)))})))))

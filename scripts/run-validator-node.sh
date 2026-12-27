@@ -8,6 +8,12 @@
 
 set -euo pipefail
 
+# Option B offline maintenance pause guard (allows race-free supervise-daemon pause)
+MAINT_HOLD="${BITECHO_MAINTENANCE_HOLD:-/var/lib/bitecho/.maintenance-hold}"
+while [[ -f "${MAINT_HOLD}" ]]; do
+  sleep 1
+done
+
 RUNTIME_ENV="${BITECHO_RUNTIME_ENV:-/opt/bitecho/active-runtime.env}"
 CONFIG_FILE="${1:-${BITECHO_CONFIG:-/etc/bitecho/config.edn}}"
 NODE_BUNDLE="${BITECHO_NODE_BUNDLE:-/opt/bitecho/bitecho-full-node.cjs}"

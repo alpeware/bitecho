@@ -83,7 +83,7 @@ compute_storage_manifest() {
     (cd "${dir}" && sha256sum "subnet-pointers.fressian") >> "${out_file}"
   fi
   if [[ -d "${dir}/blobs" ]]; then
-    (cd "${dir}" && find blobs -type f | LC_ALL=C sort | while IFS= read -r f; do sha256sum "${f}"; done) >> "${out_file}"
+    (cd "${dir}" && find blobs -type f -printf '%P %s %i\n' | LC_ALL=C sort | sha256sum | sed 's/  -$/  blobs-inventory/') >> "${out_file}"
   fi
 }
 
