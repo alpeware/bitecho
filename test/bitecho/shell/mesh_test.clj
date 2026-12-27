@@ -1885,6 +1885,78 @@
       (is (= 1 (count (:pending-receipts s2))))
       (is (= (str "transfer:" tx-hash) (:receipt-id (first (:pending-receipts s2))))))))
 
+(deftest test-gate-0b-r9-jvm-validator-persist-before-send-and-fail-closed
+  (testing "R9: events-in (:tick) persists state BEFORE dispatch-commands! sends outbound commands"
+    (let [events (atom [])
+          initial (sm/init-state [] "test-pubkey-r9-ev")
+          orig-dispatch @#'mesh/dispatch-commands!]
+      (with-redefs [sm/handle-event (fn [st _ev]
+                                      {:state (assoc st :r9-marker :ev-persisted)
+                                       :commands [{:type :send-gossip :targets ["p1"] :payload "hi"}]})
+                    persistence/save-state-to-disk (fn [_path st]
+                                                     (swap! events conj [:persist (:r9-marker st)])
+                                                     true)
+                    mesh/dispatch-commands! (fn [cmds app-out net-out events-in pk]
+                                              (swap! events conj [:dispatch (mapv :type cmds)])
+                                              (orig-dispatch cmds app-out net-out events-in pk))]
+        (let [node (mesh/start-node initial "/tmp/r9-ev-snap.bin" {:persist? true})]
+          (try
+            (async/>!! (:events-in node) {:type :tick})
+            (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
+              (is (= :send-gossip (:type cmd)))
+              (is (= [[:persist :ev-persisted] [:dispatch [:send-gossip]]]
+                     (take 2 @events))))
+            (finally
+              (mesh/stop-node node)))))))
+
+  (testing "R9: network-in (with :persist-every-event? true) persists state BEFORE dispatch-commands!"
+    (let [events (atom [])
+          initial (sm/init-state [] "test-pubkey-r9-net")
+          orig-dispatch @#'mesh/dispatch-commands!]
+      (with-redefs [sm/handle-event (fn [st _ev]
+                                      {:state (assoc st :r9-marker :net-persisted)
+                                       :commands [{:type :send-gossip :targets ["p1"] :payload "net"}]})
+                    persistence/save-state-to-disk (fn [_path st]
+                                                     (swap! events conj [:persist (:r9-marker st)])
+                                                     true)
+                    mesh/dispatch-commands! (fn [cmds app-out net-out events-in pk]
+                                              (swap! events conj [:dispatch (mapv :type cmds)])
+                                              (orig-dispatch cmds app-out net-out events-in pk))]
+        (let [node (mesh/start-node initial "/tmp/r9-net-snap.bin" {:persist? true :persist-every-event? true})]
+          (try
+            (async/>!! (:network-in node) {:type :receive-gossip :message {:payload "x"}})
+            (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
+              (is (= :send-gossip (:type cmd)))
+              (is (= [[:persist :net-persisted] [:dispatch [:send-gossip]]]
+                     (take 2 @events))))
+            (finally
+              (mesh/stop-node node)))))))
+
+  (testing "R9 + Rule 5: persistence failure blocks dispatch-commands! and records counted diagnostic"
+    (let [dispatched? (atom false)
+          initial (sm/init-state [] "test-pubkey-r9-fail")]
+      (with-redefs [sm/handle-event (fn [st _ev]
+                                      {:state (assoc st :r9-marker :should-not-commit)
+                                       :commands [{:type :send-gossip :targets ["p1"] :payload "blocked"}]})
+                    persistence/save-state-to-disk (fn [_path _st]
+                                                     (throw (ex-info "disk full" {:reason :enospc})))
+                    mesh/dispatch-commands! (fn [& _]
+                                              (reset! dispatched? true))]
+        (let [node (mesh/start-node initial "/tmp/r9-fail-snap.bin" {:persist? true :persist-every-event? true})]
+          (try
+            (async/>!! (:events-in node) {:type :tick})
+            (let [reply-ch (async/chan 1)
+                  _ (async/>!! (:events-in node) {:type :query-state :reply-chan reply-ch})
+                  [st _] (async/alts!! [reply-ch (async/timeout 2000)])
+                  [cmd _] (async/alts!! [(:net-out node) (async/timeout 100)])]
+              (is (false? @dispatched?))
+              (is (nil? cmd))
+              (is (= 1 (long (or (:persist-errors-count st) 0))))
+              (is (= 1 (long (or (get-in st [:diagnostics :persist-failed]) 0))))
+              (is (some? (:last-persist-error st))))
+            (finally
+              (mesh/stop-node node))))))))
+
 
 
 

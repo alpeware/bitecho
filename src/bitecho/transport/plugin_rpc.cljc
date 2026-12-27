@@ -18,7 +18,6 @@
    - Scoped idempotency ring buffer keyed by `[sender service-id op req-id]` with
      `:payload-sha256` verification (`:plugin-idempotency-payload-mismatch`)."
   (:require [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
@@ -1045,61 +1044,25 @@
     (cond-> (set op-scopes)
       path-scope (conj path-scope))))
 
-(def ^:private grant-kw-val-keys #{:bitecho/type :grant/kind :kind :signer-alg :context :sig-alg})
-
 (defn- ->kw
   [x]
   (if (string? x)
     (some-> x str/trim (str/replace #"^:" "") not-empty keyword)
     x))
 
-(defn- normalize-wire-grant-v1
-  [x]
-  (cond
-    (map? x)
-    (reduce-kv
-     (fn [acc k v]
-       (let [k' (if (string? k) (->kw (str/replace k "_" "-")) k)]
-         (assoc acc k' (cond
-                         (= :grant/ops k') (if (coll? v) (into #{} (map ->kw) v) v)
-                         (grant-kw-val-keys k') (->kw v)
-                         :else (normalize-wire-grant-v1 v)))))
-     {} x)
-    (sequential? x) (mapv normalize-wire-grant-v1 x)
-    :else x))
-
 (defn- verify-wire-grant-v1
   [raw pk opts]
-  (let [sanitized (normalize-wire-grant-v1 raw)]
+  (let [sanitized (peer-rpc/normalize-wire-grant-v1 raw)]
     (if-not (= :peer-rpc (:grant/kind sanitized))
       [:err :grant-kind-not-peer-rpc]
-      (let [{:keys [trust-anchors current-epoch revoked-dac-ids revoked-ids rotation-registry
-                    require-pqc-identity? network-uri genesis-cid dsa-provider parent-chain subnet op path]} opts
-            pol (cond-> {:trust-anchors (or trust-anchors #{})
-                         :revoked-ids (into (set (or revoked-ids #{})) (or revoked-dac-ids #{}))
-                         :rotation-registry rotation-registry
-                         :require-pqc-identity? (boolean require-pqc-identity?)
-                         :current-epoch (long (or current-epoch 0))}
-                  network-uri (assoc :network-uri network-uri)
-                  genesis-cid (assoc :genesis-cid genesis-cid)
-                  dsa-provider (assoc :dsa-provider dsa-provider))
-            sig-res (grant/verify-grant-signature sanitized pol)
-            gs (:grant/subnet sanitized)
-            pglob (:grant/path-glob sanitized)
-            req-path (or path (when (string? pglob)
-                                (str (str/replace pglob #"/\*\*?$" "")
-                                     (when (re-find #"/\*\*?$" pglob) "/invoke"))))
-            auth-res (when (:ok? sig-res)
-                       (grant/authorized?
-                        {:grant sanitized :parent-chain parent-chain :policy pol
-                         :request (cond-> {:subnet (or subnet (if (string? gs) gs (first gs)))
-                                           :op (if (and op (contains? (set (:grant/ops sanitized)) op)) op :capability-invoke)
-                                           :actor pk}
-                                    req-path (assoc :path req-path))}))]
-        (if (and (:ok? sig-res) (:ok? auth-res))
+      (let [res (peer-rpc/verify-peer-rpc-grant
+                 sanitized
+                 (assoc opts :sender pk
+                        :revoked-ids (into (set (or (:revoked-ids opts) #{})) (:revoked-dac-ids opts))))]
+        (if (:ok? res)
           [:ok {:verified? true :subject pk :ops #{:capability-invoke}
-                :plugin-scopes (extract-grant-plugin-scopes sanitized) :grant-id (:grant/id sanitized)}]
-          [:err (or (:error sig-res) (:error auth-res) :grant-rejected)])))))
+                :plugin-scopes (extract-grant-plugin-scopes sanitized) :grant-id (:grant-id res)}]
+          [:err (or (:error res) :grant-rejected)])))))
 
 (defn verify-wire-dac-for-plugin-invoke
   "BIP-057 Pre-Gate (`Lumen H2`) + Gate HH-3a/HH-3b: Cryptographically verifies an untrusted wire `:dac`

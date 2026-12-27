@@ -2019,6 +2019,8 @@
                       :expr (:expr frame)
                       :payload (:payload frame)
                       :grant (or (:grant frame) (:grant-v1 frame))
+                      :dac (:dac frame)
+                      :revoked-dac-ids (:revoked-dacs state)
                       :member-subnets verified-subnets
                       :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
                       :now-ms now-ms

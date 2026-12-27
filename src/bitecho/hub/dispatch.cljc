@@ -46,11 +46,11 @@
 
 (defn wrap-agent-event-with-opts
   "Threads Envelope v2 opts into `wrap-fn` (`core-mesh/wrap-agent-event` or `hub-common/wrap-agent-event`).
-   Gate G-A (Wave 49b): unconditionally defaults to `:envelope-v2-emit? true`."
+   Safety Gate 0B (N4): unconditionally enforces `:envelope-v2-emit? true`."
   ([wrap-fn event pubkey privkey]
    (wrap-agent-event-with-opts wrap-fn event pubkey privkey nil nil))
   ([wrap-fn event pubkey privkey dac opts]
-   (wrap-fn event pubkey privkey dac (merge {:envelope-v2-emit? true} (when (map? opts) opts)))))
+   (wrap-fn event pubkey privkey dac (assoc (when (map? opts) opts) :envelope-v2-emit? true))))
 
 (def ^:private routing-hint-keys
   [:p2p-direct? :p2p-peer :p2p-session-id :p2p-broadcast? :mesh-broadcast?])
@@ -85,12 +85,12 @@
           {:v2? false :valid-v2? false :error :env2-v1-wire-retired :event ev})))))
 
 (defn maybe-upgrade-command-envelopes
-  "Gate G-A (Wave 49b): Upgrades non-deferred outbound `:net-envelopes` via `:envelope-v2-encoder`
-   while preserving routing hints on Clojure metadata. Fails closed (drops envelope + bumps
-   `:env2-sign-failed` and error reason diagnostic) if PQC signing fails — NEVER emits `:v 1`."
+  "Safety Gate 0B (N4): Unconditionally upgrades non-deferred outbound `:net-envelopes` via
+   `:envelope-v2-encoder` while preserving routing hints on Clojure metadata. Fails closed
+   (drops envelope + bumps `:env2-sign-failed` and error reason diagnostic) if PQC signing
+   fails — NEVER emits `:v 1`."
   [state envs privkey-bytes opts]
   (if-not (and (map? opts)
-               (not (false? (:envelope-v2-emit? opts)))
                (fn? (:envelope-v2-encoder opts))
                (seq envs))
     {:state state :net-envelopes envs}

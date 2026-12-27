@@ -81,7 +81,6 @@ INFRA_FLAGS=(
   --keystore-passphrase-file /var/lib/clj-web/identity/keystore.pass
   --require-pqc
   --require-pqc-validator-qc
-  --envelope-v2-emit=true
   --envelope-v2-pin-enforce=true
   --pre-auth-cookie-enforce=true
 )

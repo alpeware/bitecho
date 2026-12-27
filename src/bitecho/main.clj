@@ -542,14 +542,12 @@
                  (let [merged (merge (edn/read-string (slurp f))
                                      (transport-rpc/parse-storage-rpc-cli-flags extra-args)
                                      (service-gw/parse-service-gateway-cli-flags extra-args)
-                                     (when (some #{"--enable-vault-dac-issuance"} extra-args)
-                                       {:enable-vault-dac-issuance? true})
-                                     (when (some #{"--enable-plugin-rpc"} extra-args)
-                                       {:enable-plugin-rpc? true})
-                                     (when (some #{"--plugin-allow-describe"} extra-args)
-                                       {:plugin-allow-describe? true})
-                                     (when (some #{"--enable-peer-devops-admin"} extra-args)
-                                       {:enable-peer-devops-admin? true}))]
+                                     (into {} (for [[fl k] [["--enable-vault-dac-issuance" :enable-vault-dac-issuance?]
+                                                            ["--enable-plugin-rpc" :enable-plugin-rpc?]
+                                                            ["--plugin-allow-describe" :plugin-allow-describe?]
+                                                            ["--enable-peer-devops-admin" :enable-peer-devops-admin?]]
+                                                    :when (some #{fl} extra-args)]
+                                                [k true])))]
                    (transport-rpc/resolve-storage-metering-policy merged)
                    (service-gw/resolve-native-datalog-gateway-policy merged)
                    merged)

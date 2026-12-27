@@ -2032,7 +2032,6 @@
         explicit-cli-keys (set (keep (fn [[flag k]]
                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v) k))
                                      [["--envelope-v2-read" :envelope-v2-read?]
-                                      ["--envelope-v2-emit" :envelope-v2-emit?]
                                       ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]
                                       ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?]
                                       ["--pre-auth-cookie-force" :pre-auth-cookie-force?]
@@ -2043,7 +2042,8 @@
       (when-not (:ok? res)
         (throw (ex-info (str "Invalid " label " CLI flag " (:flag res) ": " (pr-str (:value res))) res))))
     (reduce (fn [m [flag k]] (if (has-flag? flag) (assoc m k true) m))
-            (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
+            (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-pin-enforce?])
+                           {:envelope-v2-emit? true}
                            (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
                            (select-keys cs-flags [:cell-shadow-mode]))
               (seq explicit-cli-keys) (assoc :explicit-cli-keys explicit-cli-keys)

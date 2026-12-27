@@ -116,11 +116,8 @@
                                  (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
                                  (:principal-id opts) (assoc :principal-id (:principal-id opts))
                                  (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
-                                 (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                                 (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts)))
-                                 (contains? opts :envelope-v2-read?) (assoc :envelope-v2-read? (boolean (:envelope-v2-read? opts)))
-                                 (contains? opts :envelope-v2-emit?) (assoc :envelope-v2-emit? (boolean (:envelope-v2-emit? opts)))
-                                 (contains? opts :envelope-v2-pin-enforce?) (assoc :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? opts)))
+                                 true (into (keep #(when (contains? opts %) [% (boolean (get opts %))])
+                                                  [:require-pqc-identity? :require-pqc? :envelope-v2-read? :envelope-v2-pin-enforce?]))
                                  (contains? opts :envelope-v2-explicit-cli-keys) (assoc :envelope-v2-explicit-cli-keys (set (:envelope-v2-explicit-cli-keys opts))))
              dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                           (:trusted-dac-anchors-spec opts)

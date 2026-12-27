@@ -87,59 +87,41 @@
   (let [provided (safe-map-get runtime-ctx :security-flags)
         ptr-ov (safe-map-get state :config-pointer-env2-override)
         explicit-keys (set (or (safe-map-get state :envelope-v2-explicit-cli-keys) #{}))
-        cli-env2 (cond-> {}
-                   (some? (safe-map-get state :envelope-v2-read?))
-                   (assoc :envelope-v2-read? (boolean (safe-map-get state :envelope-v2-read?)))
-                   (some? (safe-map-get state :envelope-v2-emit?))
-                   (assoc :envelope-v2-emit? (boolean (safe-map-get state :envelope-v2-emit?)))
-                   (some? (safe-map-get state :envelope-v2-pin-enforce?))
-                   (assoc :envelope-v2-pin-enforce? (boolean (safe-map-get state :envelope-v2-pin-enforce?))))
+        cli-env2 (into {} (keep #(let [v (safe-map-get state %)] (when (some? v) [% (boolean v)])))
+                       [:envelope-v2-read? :envelope-v2-pin-enforce?])
         eff-env2 (flags/resolve-effective-envelope-v2-policy
                   cli-env2
                   (cond-> {:explicit-cli-keys explicit-keys}
                     (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))
-        eff-read? (if (some? (:envelope-v2-read? eff-env2))
-                    (boolean (:envelope-v2-read? eff-env2))
-                    true)
-        eff-emit? (if (some? (:envelope-v2-emit? eff-env2))
-                    (boolean (:envelope-v2-emit? eff-env2))
-                    true)
-        eff-pin-enf? (if (some? (:envelope-v2-pin-enforce? eff-env2))
-                       (boolean (:envelope-v2-pin-enforce? eff-env2))
-                       true)
+        eff-read? (boolean (if (some? (:envelope-v2-read? eff-env2)) (:envelope-v2-read? eff-env2) true))
+        eff-pin-enf? (boolean (if (some? (:envelope-v2-pin-enforce? eff-env2)) (:envelope-v2-pin-enforce? eff-env2) true))
         base-echo (if (map? provided)
                     (let [b (if (contains? provided :keystore-security-tier)
                               provided
                               (flags/build-security-flags-echo provided))]
                       (if (map? ptr-ov)
-                        (assoc b
-                               :envelope-v2-read? eff-read?
-                               :envelope-v2-emit? eff-emit?
-                               :envelope-v2-pin-enforce? eff-pin-enf?)
+                        (assoc b :envelope-v2-read? eff-read? :envelope-v2-emit? true :envelope-v2-pin-enforce? eff-pin-enf?)
                         b))
                     (flags/build-security-flags-echo
-                     {:subnet-id (or (safe-map-get state :subnet-id) "global")
-                      :subnet-id-overridden? (boolean (safe-map-get state :subnet-id-overridden? false))
-                      :trusted-dac-anchors (safe-map-get state :trusted-dac-anchors)
-                      :trusted-dac-anchors-provenance (safe-map-get state :trusted-dac-anchors-provenance)
-                      :trusted-deploy-authorities (safe-map-get state :trusted-deploy-authorities)
-                      :pin-version (safe-map-get state :pin-version)
-                      :auto-update-pointer (safe-map-get state :auto-update-pointer)
-                      :keystore-security-tier (or (safe-map-get state :keystore-security-tier) :ephemeral-memory)
-                      :principal-id (safe-map-get state :principal-id)
-                      :sig-alg (safe-map-get state :sig-alg)
-                      :require-pqc-identity? (boolean (safe-map-get state :require-pqc-identity? false))
-                      :require-pqc? (boolean (safe-map-get state :require-pqc? false))
-                      :require-pqc-validator-qc? (boolean (safe-map-get state :require-pqc-validator-qc? false))
-                      :validator-pqc-qc-ready? (boolean (safe-map-get state :validator-pqc-qc-ready? false))
-                      :envelope-v2-read? eff-read?
-                      :envelope-v2-emit? eff-emit?
-                      :envelope-v2-pin-enforce? eff-pin-enf?
-                      :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
-                                            (safe-map-get state :cell-shadow-mode)
-                                            (safe-map-get (safe-map-get state :config) :cell-shadow-mode)
-                                            (safe-map-get (safe-map-get state :cell-shadow) :mode)
-                                            :disabled)}))
+                     (into {:subnet-id (or (safe-map-get state :subnet-id) "global")
+                            :keystore-security-tier (or (safe-map-get state :keystore-security-tier) :ephemeral-memory)
+                            :envelope-v2-read? eff-read?
+                            :envelope-v2-emit? true
+                            :envelope-v2-pin-enforce? eff-pin-enf?
+                            :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
+                                                  (safe-map-get state :cell-shadow-mode)
+                                                  (safe-map-get (safe-map-get state :config) :cell-shadow-mode)
+                                                  (safe-map-get (safe-map-get state :cell-shadow) :mode)
+                                                  :disabled)}
+                           (concat
+                            (map (fn [k] [k (safe-map-get state k)])
+                                 [:trusted-dac-anchors :trusted-dac-anchors-provenance
+                                  :trusted-deploy-authorities :pin-version :auto-update-pointer
+                                  :principal-id :sig-alg])
+                            (map (fn [k] [k (boolean (safe-map-get state k false))])
+                                 [:subnet-id-overridden? :require-pqc-identity? :require-pqc?
+                                  :require-pqc-validator-qc? :validator-pqc-qc-ready?
+                                  :enable-peer-devops-admin?])))))
         wire (flags/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))

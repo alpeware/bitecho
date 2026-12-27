@@ -275,7 +275,6 @@
           parsed (args/parse-light-node-args
                   ["serve"
                    "--envelope-v2-read=false"
-                   "--envelope-v2-emit=true"
                    "--envelope-v2-pin-enforce=true"
                    "--envelope-v2-pin-persist=true"]
                   {:default-state-dir "/tmp/st"})
@@ -288,7 +287,6 @@
           sf-loaded (get-in hyd-loaded [:security-flags-event "security_flags"])]
       (doseq [st [st-fresh st-loaded]]
         (is (false? (:envelope-v2-read? st)))
-        (is (true? (:envelope-v2-emit? st)))
         (is (true? (:envelope-v2-pin-enforce? st))))
       (doseq [sf [sf-fresh sf-loaded
                   (get (status-core/render-status st-fresh {:runtime :nodejs}) "security_flags")
