@@ -3063,6 +3063,7 @@
                                              _ (swap! node-atom assoc :relay-fallback-healthy? true)]
                                          (step-browser-auto-sync! node-atom
                                                                   {:type :fetch-ok :generation gen :now-ms now-ms
+                                                                   :network-generation (long (or (:network-generation ls) 1))
                                                                    :finalized-epoch fin-ep :balance bal :spendable spend}
                                                                   true))))
                                    (when-not @timed-out?

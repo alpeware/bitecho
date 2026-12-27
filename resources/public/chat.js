@@ -52,6 +52,8 @@ function createRelayEntry(url) {
 
 const relayPoolState = {
   generation: 1,
+  networkGeneration: null,
+  networkGenesisCid: null,
   source: "browser-relay-pool",
   relays: DEFAULT_RELAY_URLS.map(createRelayEntry),
   activeTransfer: null,
@@ -173,7 +175,20 @@ function orderedRelayCandidates(extraMirrors) {
   return merged;
 }
 
+function recordObservedNetworkIdentity(obj) {
+  if (!obj || typeof obj !== "object") return;
+  const ng = obj.network_generation ?? obj.networkGeneration;
+  if (typeof ng === "number" && Number.isFinite(ng) && ng >= 1) {
+    relayPoolState.networkGeneration = Math.max(relayPoolState.networkGeneration || 0, Math.floor(ng));
+  }
+  const gcid = obj.network_genesis_cid ?? obj.networkGenesisCid;
+  if (typeof gcid === "string" && gcid.trim()) {
+    relayPoolState.networkGenesisCid = gcid.trim().toLowerCase();
+  }
+}
+
 function mergeExternalRelayPool(statusObj) {
+  recordObservedNetworkIdentity(statusObj);
   const rp = statusObj && (statusObj.relay_pool || statusObj.relayPool || statusObj["relay-pool"]);
   if (!rp) return false;
   const list = Array.isArray(rp.relays) ? rp.relays : (Array.isArray(rp) ? rp : null);
@@ -284,8 +299,11 @@ function updateRelayHealthPill(statusObj) {
   if (pill) {
     pill.textContent = summary.label;
     pill.className = summary.pillClass;
+    const netGenLabel = relayPoolState.networkGeneration !== null
+      ? ` · net-gen ${relayPoolState.networkGeneration}`
+      : "";
     const lines = [
-      `Relay Pool (${summary.blastRadius}) · failovers: ${relayPoolState.diagnostics["relay-failover"]} · stale: ${relayPoolState.diagnostics["relay-stale-epoch"]}`,
+      `Relay Pool (${summary.blastRadius}${netGenLabel}) · failovers: ${relayPoolState.diagnostics["relay-failover"]} · stale: ${relayPoolState.diagnostics["relay-stale-epoch"]}`,
       ...summary.relays.map((r) => {
         const st = r.effectiveHealthy ? "ok" : (r.stale ? "stale-epoch" : (r.inCooldown ? "cooldown" : "down"));
         const rtt = r.ewmaRttMs !== null ? `${r.ewmaRttMs}ms` : "--";
@@ -329,6 +347,12 @@ function updateRelayHealthPill(statusObj) {
     const errLine = relayPoolState.diagnostics.lastError
       ? `<div>Last error: <code>${relayPoolState.diagnostics.lastError}</code></div>`
       : "";
+    const netGenMeta = relayPoolState.networkGeneration !== null
+      ? `net-gen ${relayPoolState.networkGeneration}`
+      : `gen ${relayPoolState.generation}`;
+    const gcidMeta = relayPoolState.networkGenesisCid
+      ? ` · gcid <code>${escapeRelayAttr(relayPoolState.networkGenesisCid.slice(0, 8))}</code>`
+      : "";
     pop.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
         <strong>Relay Pool Health</strong>
@@ -336,7 +360,7 @@ function updateRelayHealthPill(statusObj) {
       </div>
       ${rowsHtml}
       <div class="relay-popover-meta">
-        <div>Source: ${relayPoolState.source} · gen ${relayPoolState.generation}</div>
+        <div>Source: ${relayPoolState.source} · ${netGenMeta}${gcidMeta}</div>
         <div>Failovers: <strong>${relayPoolState.diagnostics["relay-failover"]}</strong> · Stale: <strong>${relayPoolState.diagnostics["relay-stale-epoch"]}</strong> · Recovered: <strong>${relayPoolState.diagnostics["relay-recovered"]}</strong></div>
         ${transferLine}
         ${errLine}
@@ -369,6 +393,7 @@ async function probeRelayPoolHealth() {
           fallbackCause: (stz && (stz.fallback_cause ?? stz.fallbackCause)) || null
         };
         if (stz && stz.ok !== false) {
+          recordObservedNetworkIdentity(stz);
           const rawEp = stz.finalized_epoch ?? stz.finalizedEpoch ?? stz.epoch;
           const ep = (typeof rawEp === "number" && Number.isFinite(rawEp)) ? rawEp : null;
           recordRelaySuccess(r.url, rtt, ep, gen, transportMeta);
@@ -393,6 +418,7 @@ async function probeRelayPoolHealth() {
           const ct = res.headers.get("content-type") || "";
           if (ct.includes("json")) {
             const j = await res.json();
+            recordObservedNetworkIdentity(j);
             const rawEp = j.finalized_epoch ?? j.finalizedEpoch ?? j.epoch;
             if (typeof rawEp === "number" && Number.isFinite(rawEp)) ep = rawEp;
           }

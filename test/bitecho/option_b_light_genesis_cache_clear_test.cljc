@@ -31,6 +31,7 @@
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.status.core :as status-core]
+            [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -755,3 +756,156 @@
     (is (true? (:ok? g2-verified)))
     (is (= 2 (get-in g2-verified [:snapshot :network-generation])))
     (is (= gcid (get-in g2-verified [:snapshot :network-genesis-cid])))))
+
+;; =============================================================================
+;; Gen-2 Light-Node & /statusz Telemetry Polish (Strict TDD)
+;; =============================================================================
+
+(defspec ^{:fast true
+           :doc "OB-2 auto-sync stall latch resets cleanly when network-generation increments from Gen-1 high epoch to Gen-2 low epoch."}
+  prop-gen2-auto-sync-resets-stall-latch-on-generation-increment 40
+  (prop/for-all [gen1-ep (gen/choose 1000 500000)
+                 gen2-ep (gen/choose 0 50)
+                 gcid gen-cid64]
+                (let [t0 1000000
+                      t-stall (+ t0 300000)
+                      t-gen2 (+ t-stall 60000)
+                      [s1 _] (sync-core/step-auto-sync
+                              (sync-core/init-sync-state {:generation 1 :stall-threshold-ms 180000})
+                              {:type :fetch-ok :generation 1 :network-generation 1
+                               :now-ms t0 :finalized-epoch gen1-ep :balance 100 :spendable 100})
+                      [s1-stalled _] (sync-core/step-auto-sync
+                                      s1
+                                      {:type :fetch-ok :generation 1 :network-generation 1
+                                       :now-ms t-stall :finalized-epoch gen1-ep :balance 100 :spendable 100})
+                      gen1-state {:pubkey "pk-gen2-prop" :epoch gen1-ep :finalized-epoch gen1-ep
+                                  :network-generation 1 :auto-sync-last-error "auto-sync-stalled"
+                                  :account {:balance 100 :spendable 100 :seq 1 :deps [] :finalized-epoch gen1-ep}}
+                      gen2-state (hub-sync/apply-verified-chain-state-snapshot
+                                  gen1-state
+                                  {:pubkey "pk-gen2-prop" :network-generation 2
+                                   :network-genesis-cid gcid :finalized-epoch gen2-ep
+                                   :balance 100 :spendable 100 :seq 1 :deps [] :escrows []})
+                      {:keys [sync-state state]} (light-rt/apply-auto-sync-fetch-ok
+                                                  s1-stalled gen2-state {:ok? true} 1 t-gen2)]
+                  (and (true? (:stalled? s1-stalled))
+                       (false? (:stalled? sync-state))
+                       (= 2 (:network-generation sync-state))
+                       (= gen2-ep (:last-finalized-epoch sync-state))
+                       (= t-gen2 (:last-advanced-ms sync-state))
+                       (nil? (:last-error sync-state))
+                       (nil? (:auto-sync-last-error state))))))
+
+(deftest ^:fast test-gen2-auto-sync-resets-stall-latch-372462-to-5
+  (let [gcid (apply str (repeat 64 "e"))
+        t0 1000000
+        t-stall 1300000
+        t-gen2 1400000
+        t-gen2-next 1415000
+        t-gen2-stall 1700000
+        s0 (sync-core/init-sync-state {:generation 1 :stall-threshold-ms 180000})
+        [s1 _] (sync-core/step-auto-sync s0 {:type :fetch-ok :generation 1 :network-generation 1
+                                             :now-ms t0 :finalized-epoch 372462 :balance 500 :spendable 500})
+        [s1-stalled _] (sync-core/step-auto-sync s1 {:type :fetch-ok :generation 1 :network-generation 1
+                                                     :now-ms t-stall :finalized-epoch 372462 :balance 500 :spendable 500})
+        gen1-state {:pubkey "pk-lumen" :epoch 372462 :finalized-epoch 372462
+                    :network-generation 1 :auto-sync-last-error "auto-sync-stalled"
+                    :account {:balance 500 :spendable 500 :seq 9 :deps [] :finalized-epoch 372462}}
+        gen2-state (hub-sync/apply-verified-chain-state-snapshot
+                    gen1-state
+                    {:pubkey "pk-lumen" :network-generation 2 :network-genesis-cid gcid
+                     :finalized-epoch 5 :balance 500 :spendable 500 :seq 9 :deps [] :escrows []})]
+    (is (true? (:stalled? s1-stalled)))
+    (testing "status-core/render-status clears stale gen-1 sync tracker even before next auto-sync tick"
+      (let [pre-tick (status-core/render-status gen2-state {:runtime :nodejs-light :sync-state s1-stalled})]
+        (is (false? (get pre-tick "stalled")))
+        (is (= 5 (get pre-tick "finalized_epoch")))
+        (is (false? (get-in pre-tick ["sync" "stalled"])))
+        (is (= 5 (get-in pre-tick ["sync" "finalized_epoch"])))))
+    (testing "apply-auto-sync-fetch-ok resets stalled? & last-finalized-epoch on Gen-1 372462 -> Gen-2 5"
+      (let [{:keys [sync-state state]} (light-rt/apply-auto-sync-fetch-ok s1-stalled gen2-state {:ok? true} 1 t-gen2)
+            st-wire (status-core/render-status state {:runtime :nodejs-light :sync-state sync-state})]
+        (is (false? (:stalled? sync-state)))
+        (is (= 5 (:last-finalized-epoch sync-state)))
+        (is (= t-gen2 (:last-advanced-ms sync-state)))
+        (is (= 2 (:network-generation sync-state)))
+        (is (nil? (:last-error sync-state)))
+        (is (false? (get st-wire "stalled")))
+        (is (= 5 (get st-wire "finalized_epoch")))
+        (is (= 5 (get-in st-wire ["sync" "finalized_epoch"])))
+        (is (= t-gen2 (get-in st-wire ["sync" "last_advanced_ms"])))
+        (testing "subsequent Gen-2 epoch advance stays healthy, and real Gen-2 stall still triggers"
+          (let [[s2-adv _] (sync-core/step-auto-sync sync-state {:type :fetch-ok :generation 1 :network-generation 2
+                                                                 :now-ms t-gen2-next :finalized-epoch 6})
+                [s2-stalled effs] (sync-core/step-auto-sync s2-adv {:type :fetch-ok :generation 1 :network-generation 2
+                                                                    :now-ms t-gen2-stall :finalized-epoch 6})]
+            (is (false? (:stalled? s2-adv)))
+            (is (= 6 (:last-finalized-epoch s2-adv)))
+            (is (true? (:stalled? s2-stalled)))
+            (is (some #(= :auto-sync-stalled (:reason %)) effs))))))))
+
+(deftest ^:fast test-statusz-and-ctl-status-expose-network-generation-and-genesis-cid
+  (let [gcid (apply str (repeat 64 "f"))]
+    (testing "Full-node /statusz JSON (keyword & string keyed) exposes network_generation and network_genesis_cid"
+      (let [kw-sz (status-core/merge-full-node-statusz-contract
+                   {:ok true :node_id "ns1" :finalized_epoch 5}
+                   {:network-generation 2 :network-genesis-cid (str/upper-case gcid)})
+            str-sz (status-core/merge-full-node-statusz-contract
+                    {"role" "leader" "epoch" 5}
+                    {:network-generation 2 :network-genesis-cid gcid})
+            default-sz (status-core/merge-full-node-statusz-contract {:ok true :node_id "ns1"} {})]
+        (is (= 2 (:network_generation kw-sz)))
+        (is (= gcid (:network_genesis_cid kw-sz)))
+        (is (= 2 (get str-sz "network_generation")))
+        (is (= gcid (get str-sz "network_genesis_cid")))
+        (is (= 1 (:network_generation default-sz)))
+        (is (nil? (:network_genesis_cid default-sz)))))
+    (testing "Light-node ctl status & browser projection expose network_generation and network_genesis_cid"
+      (let [st {:pubkey "pk-status" :epoch 5 :finalized-epoch 5
+                :network-generation 2 :network-genesis-cid gcid}
+            rendered (status-core/render-status st {:runtime :nodejs-light})
+            projected (status-core/project-browser-status rendered {})
+            gen1-rendered (status-core/render-status {:pubkey "pk-g1" :epoch 10} {:runtime :jvm-light})]
+        (is (= 2 (get rendered "network_generation")))
+        (is (= gcid (get rendered "network_genesis_cid")))
+        (is (= 2 (get projected "network_generation")))
+        (is (= gcid (get projected "network_genesis_cid")))
+        (is (= 1 (get gen1-rendered "network_generation")))
+        (is (nil? (get gen1-rendered "network_genesis_cid")))))))
+
+(deftest ^:fast test-ob2-evicting-stale-spend-dacs-bumps-counted-diagnostic
+  (let [old-cid (apply str (repeat 64 "1"))
+        new-cid (apply str (repeat 64 "2"))
+        base-st {:pubkey "pk-sdac" :epoch 372462 :finalized-epoch 372462
+                 :network-generation 1 :network-genesis-cid old-cid
+                 :spend-dacs {"sdac-old-1" {:dac-id "sdac-old-1" :issued-epoch 372400}
+                              "sdac-fresh" {:dac-id "sdac-fresh" :issued-epoch 5}}
+                 :faucet-spend-dacs {"fdac-old-1" {:spend-dac {:dac-id "fdac-old-1" :issued-epoch 372410}}}}]
+    (testing "OB-2 snapshot reset counts evicted stale Spend-DACs in diagnostics & ctl status"
+      (let [st' (hub-sync/apply-verified-chain-state-snapshot
+                 base-st
+                 {:pubkey "pk-sdac" :network-generation 2 :network-genesis-cid new-cid
+                  :finalized-epoch 5 :balance 100 :spendable 100 :seq 1 :deps [] :escrows []})
+            status-wire (status-core/render-status st' {:runtime :nodejs-light})]
+        (is (= 2 (get-in st' [:diagnostics :spend-dacs-cleared-on-generation-reset])))
+        (is (= 2 (get-in status-wire ["diagnostics" "spend_dacs_cleared_on_generation_reset"])))
+        (is (contains? (:spend-dacs st') "sdac-fresh"))
+        (is (not (contains? (:spend-dacs st') "sdac-old-1")))
+        (is (empty? (:faucet-spend-dacs st')))))
+    (testing "OB-1 genesis-cid reset emits counted :diagnose when stale Spend-DACs are evicted"
+      (let [res (hub-pers/reconcile-network-genesis-cid base-st new-cid)
+            sd-diag (first (filter #(= :spend-dacs-cleared-on-generation-reset (:reason %)) (:effects res)))]
+        (is (= 2 (get-in res [:state :diagnostics :spend-dacs-cleared-on-generation-reset])))
+        (is (some? sd-diag))
+        (is (= :diagnose (:effect sd-diag)))
+        (is (= 2 (:cleared-count sd-diag)))))
+    (testing "No stale Spend-DACs evicted -> counter is not bumped and no extra diagnose emitted"
+      (let [clean-st (assoc base-st :spend-dacs {"sdac-fresh" {:dac-id "sdac-fresh" :issued-epoch 5}}
+                            :faucet-spend-dacs {})
+            res (hub-pers/reconcile-network-genesis-cid clean-st new-cid)]
+        (is (nil? (get-in res [:state :diagnostics :spend-dacs-cleared-on-generation-reset])))
+        (is (not-any? #(= :spend-dacs-cleared-on-generation-reset (:reason %)) (:effects res)))))
+    (testing "Browser persistence sanitizer preserves spend-dacs-cleared-on-generation-reset diagnostic"
+      (let [san (browser/sanitize-state-for-persistence
+                 {:diagnostics {:spend-dacs-cleared-on-generation-reset 2}})]
+        (is (= 2 (get-in san [:diagnostics :spend-dacs-cleared-on-generation-reset])))))))

@@ -692,13 +692,19 @@
                     (assoc :network-genesis-cid new-cid
                            :prev-network-genesis-cid stored-cid)
                     (update-in [:diagnostics :genesis-cid-cache-cleared] (fnil inc 0)))
+            evicted-sd (- (long (get-in st' [:diagnostics :spend-dacs-cleared-on-generation-reset] 0))
+                          (long (get-in state [:diagnostics :spend-dacs-cleared-on-generation-reset] 0)))
             diag {:type :diagnose :effect :diagnose :reason :genesis-cid-cache-cleared
                   :prev-genesis-cid stored-cid :new-genesis-cid new-cid
-                  :prev-finalized-epoch prev-fin}]
+                  :prev-finalized-epoch prev-fin}
+            sd-diag (when (pos? evicted-sd)
+                      {:type :diagnose :effect :diagnose
+                       :reason :spend-dacs-cleared-on-generation-reset
+                       :cleared-count evicted-sd})]
         {:state st' :cleared? true :recorded? false
          :prev-genesis-cid stored-cid :new-genesis-cid new-cid
          :prev-finalized-epoch prev-fin
-         :effects [diag]
+         :effects (cond-> [diag] sd-diag (conj sd-diag))
          :stdout-events [{"event" "genesis-cid-cache-cleared"
                           "prev_genesis_cid" stored-cid
                           "new_genesis_cid" new-cid

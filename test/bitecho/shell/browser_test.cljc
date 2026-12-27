@@ -382,6 +382,7 @@
             "entity-descriptors" "vaults" "validator-set-history" "network-genesis-cid"
             "prev-network-genesis-cid" "genesis-cid-cache-cleared"
             "network-generation" "network-generation-cache-cleared"
+            "spend-dacs-cleared-on-generation-reset"
             "advisory-twin-pubkeys" "directory-cache-v2" "vault-seq" "committee"
             "purpose-cid" "consent-round-cid" "custody-bucket" "owner-multisig"
             "storage-accounting" "retention-policy" "entity-kind" "visibility"

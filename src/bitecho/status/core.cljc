@@ -164,6 +164,9 @@
 (defn- normalize-sync-status
   [state sync-state]
   (let [ss (when (map? sync-state) sync-state)
+        st-net-gen (long (or (safe-map-get state :network-generation) 1))
+        ss-net-gen (long (or (safe-map-get ss :network-generation) 1))
+        eff-ss (when (and ss (not (> st-net-gen ss-net-gen))) ss)
         tracker (safe-map-get state :auto-sync-stall-tracker)
         st-diags (safe-map-get state :diagnostics)
         ss-diags (safe-map-get ss :diagnostics)
@@ -173,16 +176,16 @@
                                    sync-core/default-sync-interval-ms)))
         in-flight? (boolean (safe-map-get ss :in-flight? false))
         sync-gen (max 0 (long (or (safe-map-get ss :generation) 0)))
-        fin-ep (max 0 (long (or (safe-map-get ss :last-finalized-epoch)
+        fin-ep (max 0 (long (or (safe-map-get eff-ss :last-finalized-epoch)
                                 (safe-map-get tracker :last-finalized-epoch)
                                 (safe-map-get (safe-map-get state :account) :finalized-epoch)
                                 (safe-map-get state :epoch)
                                 0)))
-        stalled? (if (and ss (contains? ss :stalled?))
-                   (boolean (safe-map-get ss :stalled?))
+        stalled? (if (and eff-ss (contains? eff-ss :stalled?))
+                   (boolean (safe-map-get eff-ss :stalled?))
                    (boolean (safe-map-get tracker :stalled? false)))
-        stall-dur (max 0 (long (or (when (and ss (contains? ss :stall-duration-ms))
-                                     (safe-map-get ss :stall-duration-ms))
+        stall-dur (max 0 (long (or (when (and eff-ss (contains? eff-ss :stall-duration-ms))
+                                     (safe-map-get eff-ss :stall-duration-ms))
                                    (safe-map-get tracker :stall-duration-ms)
                                    0)))
         stall-thresh (max 1 (long (or (safe-map-get ss :stall-threshold-ms)
@@ -193,10 +196,10 @@
                                       (long (or (safe-map-get st-diags :auto-sync-stalled)
                                                 (safe-map-get st-diags :finalized-epoch-stalled)
                                                 0)))))
-        last-err (or (safe-map-get ss :last-error)
+        last-err (or (safe-map-get eff-ss :last-error)
                      (safe-map-get state :auto-sync-last-error)
                      (safe-map-get st-diags :auto-sync-last-error))
-        last-adv (or (safe-map-get ss :last-advanced-ms)
+        last-adv (or (safe-map-get eff-ss :last-advanced-ms)
                      (safe-map-get tracker :last-advanced-ms))]
     {"enabled" enabled?
      "interval_ms" interval-ms
@@ -637,7 +640,15 @@
                        (safe-map-get st :build-commit)
                        (safe-map-get st "build_commit"))
         norm-commit (when (and (string? raw-commit) (not (str/blank? raw-commit)))
-                      (str/trim raw-commit))]
+                      (str/trim raw-commit))
+        net-gen (max 1 (long (or (safe-map-get st :network-generation)
+                                 (safe-map-get rctx :network-generation)
+                                 1)))
+        raw-gcid (or (safe-map-get st :network-genesis-cid)
+                     (safe-map-get (safe-map-get st :bootstrap) :network-genesis-cid)
+                     (safe-map-get rctx :network-genesis-cid))
+        net-gcid (when (and (string? raw-gcid) (not (str/blank? raw-gcid)))
+                   (str/lower-case (str/trim raw-gcid)))]
     (cond-> (merge
              (cond-> {"ok" true
                       "schema_version" status-schema-version
@@ -650,6 +661,8 @@
                       "transport_healthy" transport-healthy?
                       "phase" phase-str
                       "generation" eff-gen
+                      "network_generation" net-gen
+                      "network_genesis_cid" net-gcid
                       "finalized_epoch" fin-ep
                       "peers" {"open_count" (max 0 open-count)
                                "p2p_open_count" (max 0 open-count)
@@ -1248,19 +1261,11 @@
           nn (fn [k1 k2]
                (let [v (or (safe-map-get m k1) (safe-map-get m k2))]
                  (max 0 (long (if (number? v) v 0)))))]
-      {"mode" mode-str
-       "enforce_enabled" (= mode-str "enforce")
-       "total_requests" (nn :total_requests "total_requests")
-       "would_charge_count" (nn :would_charge_count "would_charge_count")
-       "charged_count" (nn :charged_count "charged_count")
-       "rejected_unpaid_count" (nn :rejected_unpaid_count "rejected_unpaid_count")
-       "dedupe_hits" (nn :dedupe_hits "dedupe_hits")
-       "dedupe_entries" (nn :dedupe_entries "dedupe_entries")
-       "voucher_auth_ok" (nn :voucher_auth_ok "voucher_auth_ok")
-       "voucher_auth_failed" (nn :voucher_auth_failed "voucher_auth_failed")
-       "total_would_charge_ech" (nn :total_would_charge_ech "total_would_charge_ech")
-       "total_charged_ech" (nn :total_charged_ech "total_charged_ech")
-       "total_ech_metered" (nn :total_ech_metered "total_ech_metered")})))
+      (into {"mode" mode-str "enforce_enabled" (= mode-str "enforce")}
+            (map (fn [k] [k (nn (keyword k) k)]))
+            ["total_requests" "would_charge_count" "charged_count" "rejected_unpaid_count"
+             "dedupe_hits" "dedupe_entries" "voucher_auth_ok" "voucher_auth_failed"
+             "total_would_charge_ech" "total_charged_ech" "total_ech_metered"]))))
 
 (defn merge-full-node-statusz-contract
   "Merges canonical Stage B observability keys (`schema_version`, `security_flags`,
@@ -1289,26 +1294,14 @@
                           {})
         lock-diags (or (safe-map-get (safe-map-get rctx :lock-state) :diagnostics) {})
         os-thresh-counts (safe-map-get rctx :os-threshold-counts)
+        key-fn (if kw-keys? keyword name)
         merged-diag (cond-> (merge existing-diag
-                                   (if kw-keys?
-                                     {:duplicate_serve_instance_rejected (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
-                                      :stale_serve_lock_reclaimed (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))}
-                                     {"duplicate_serve_instance_rejected" (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
-                                      "stale_serve_lock_reclaimed" (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))}))
+                                   {(key-fn :duplicate_serve_instance_rejected) (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
+                                    (key-fn :stale_serve_lock_reclaimed) (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))})
                       (map? os-thresh-counts)
-                      (merge (if kw-keys?
-                               {:close_wait_high (long (or (safe-map-get os-thresh-counts :close_wait_high) 0))
-                                :open_fds_high (long (or (safe-map-get os-thresh-counts :open_fds_high) 0))
-                                :fd_pressure_high (long (or (safe-map-get os-thresh-counts :fd_pressure_high) 0))
-                                :disk_free_low (long (or (safe-map-get os-thresh-counts :disk_free_low) 0))
-                                :cpu_steal_high (long (or (safe-map-get os-thresh-counts :cpu_steal_high) 0))
-                                :swap_used_high (long (or (safe-map-get os-thresh-counts :swap_used_high) 0))}
-                               {"close_wait_high" (long (or (safe-map-get os-thresh-counts :close_wait_high) 0))
-                                "open_fds_high" (long (or (safe-map-get os-thresh-counts :open_fds_high) 0))
-                                "fd_pressure_high" (long (or (safe-map-get os-thresh-counts :fd_pressure_high) 0))
-                                "disk_free_low" (long (or (safe-map-get os-thresh-counts :disk_free_low) 0))
-                                "cpu_steal_high" (long (or (safe-map-get os-thresh-counts :cpu_steal_high) 0))
-                                "swap_used_high" (long (or (safe-map-get os-thresh-counts :swap_used_high) 0))})))
+                      (merge (into {} (map (fn [k] [(key-fn k) (long (or (safe-map-get os-thresh-counts k) 0))])
+                                           [:close_wait_high :open_fds_high :fd_pressure_high
+                                            :disk_free_low :cpu_steal_high :swap_used_high]))))
         storage-wire (build-storage-telemetry (or (safe-map-get rctx :storage)
                                                   (safe-map-get base :storage)
                                                   (safe-map-get base "storage")))
@@ -1339,19 +1332,12 @@
                              jvm-pools (or (safe-map-get raw-mem :jvm_buffer_pools)
                                            (safe-map-get raw-mem "jvm_buffer_pools")
                                            (safe-map-get rctx :jvm-buffer-pools))]
-                         (if kw-keys?
-                           (cond-> raw-mem
-                             (number? ab) (assoc :array_buffers_bytes (max 0 (long ab)))
-                             (number? ext) (assoc :external_bytes (max 0 (long ext)))
-                             (number? max-old) (assoc :max_old_space_mb (max 0 (long max-old)))
-                             (some? heap-spaces) (assoc :heap_spaces heap-spaces)
-                             (some? jvm-pools) (assoc :jvm_buffer_pools jvm-pools))
-                           (cond-> raw-mem
-                             (number? ab) (assoc "array_buffers_bytes" (max 0 (long ab)))
-                             (number? ext) (assoc "external_bytes" (max 0 (long ext)))
-                             (number? max-old) (assoc "max_old_space_mb" (max 0 (long max-old)))
-                             (some? heap-spaces) (assoc "heap_spaces" heap-spaces)
-                             (some? jvm-pools) (assoc "jvm_buffer_pools" jvm-pools)))))
+                         (cond-> raw-mem
+                           (number? ab) (assoc (key-fn :array_buffers_bytes) (max 0 (long ab)))
+                           (number? ext) (assoc (key-fn :external_bytes) (max 0 (long ext)))
+                           (number? max-old) (assoc (key-fn :max_old_space_mb) (max 0 (long max-old)))
+                           (some? heap-spaces) (assoc (key-fn :heap_spaces) heap-spaces)
+                           (some? jvm-pools) (assoc (key-fn :jvm_buffer_pools) jvm-pools))))
         defense-wire (normalize-defense-summary-wire
                       (or (safe-map-get rctx :defense)
                           (safe-map-get base :defense)
@@ -1359,32 +1345,31 @@
         metering-wire (normalize-storage-rpc-metering-wire
                        (or (safe-map-get rctx :storage-rpc-metering)
                            (safe-map-get base :storage_rpc_metering)
-                           (safe-map-get base "storage_rpc_metering")))]
-    (if kw-keys?
-      (cond-> (assoc base
-                     :schema_version status-schema-version
-                     :security_flags sec-flags-norm
-                     :instance_lock lock-wire
-                     :diagnostics merged-diag
-                     :storage storage-wire
-                     :latency latency-wire)
-        (some? enriched-mem) (assoc :memory enriched-mem)
-        (some? os-wire) (assoc :os os-wire)
-        (some? off-heap-wire) (assoc :off_heap_attribution off-heap-wire)
-        (some? defense-wire) (assoc :defense defense-wire)
-        (some? metering-wire) (assoc :storage_rpc_metering metering-wire))
-      (cond-> (assoc base
-                     "schema_version" status-schema-version
-                     "security_flags" sec-flags-norm
-                     "instance_lock" lock-wire
-                     "diagnostics" merged-diag
-                     "storage" storage-wire
-                     "latency" latency-wire)
-        (some? enriched-mem) (assoc "memory" enriched-mem)
-        (some? os-wire) (assoc "os" os-wire)
-        (some? off-heap-wire) (assoc "off_heap_attribution" off-heap-wire)
-        (some? defense-wire) (assoc "defense" defense-wire)
-        (some? metering-wire) (assoc "storage_rpc_metering" metering-wire)))))
+                           (safe-map-get base "storage_rpc_metering")))
+        raw-net-gen (or (safe-map-get rctx :network-generation)
+                        (safe-map-get base :network_generation)
+                        (safe-map-get base "network_generation")
+                        1)
+        net-gen (max 1 (long (if (number? raw-net-gen) raw-net-gen 1)))
+        raw-gcid (or (safe-map-get rctx :network-genesis-cid)
+                     (safe-map-get base :network_genesis_cid)
+                     (safe-map-get base "network_genesis_cid"))
+        net-gcid (when (and (string? raw-gcid) (not (str/blank? raw-gcid)))
+                   (str/lower-case (str/trim raw-gcid)))]
+    (cond-> (assoc base
+                   (key-fn :schema_version) status-schema-version
+                   (key-fn :network_generation) net-gen
+                   (key-fn :network_genesis_cid) net-gcid
+                   (key-fn :security_flags) sec-flags-norm
+                   (key-fn :instance_lock) lock-wire
+                   (key-fn :diagnostics) merged-diag
+                   (key-fn :storage) storage-wire
+                   (key-fn :latency) latency-wire)
+      (some? enriched-mem) (assoc (key-fn :memory) enriched-mem)
+      (some? os-wire) (assoc (key-fn :os) os-wire)
+      (some? off-heap-wire) (assoc (key-fn :off_heap_attribution) off-heap-wire)
+      (some? defense-wire) (assoc (key-fn :defense) defense-wire)
+      (some? metering-wire) (assoc (key-fn :storage_rpc_metering) metering-wire))))
 
 (def default-ab-dedup-ttl-ms
   "Default TTL (10s) for cached off-heap ArrayBuffer dedup walks (`BUG-NS1-LEADER-CPU-STALL`).

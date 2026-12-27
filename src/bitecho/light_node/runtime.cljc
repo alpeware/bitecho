@@ -412,6 +412,7 @@
         [sync-st' effs] (sync-core/step-auto-sync sync-st
                                                   {:type :fetch-ok
                                                    :generation cur-gen
+                                                   :network-generation (long (or (:network-generation state) 1))
                                                    :now-ms now-ms
                                                    :finalized-epoch fin-ep
                                                    :head-epoch (:head-epoch res)

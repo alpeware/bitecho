@@ -31,6 +31,7 @@
   ([] (init-sync-state nil))
   ([opts]
    {:generation (max 1 (long (or (:generation opts) 1)))
+    :network-generation (max 1 (long (or (:network-generation opts) 1)))
     :enabled? (if (contains? opts :enabled?) (boolean (:enabled? opts)) true)
     :interval-ms (max min-sync-interval-ms (long (or (:interval-ms opts) default-sync-interval-ms)))
     :hidden-interval-ms (max min-sync-interval-ms (long (or (:hidden-interval-ms opts) browser-hidden-sync-interval-ms)))
@@ -73,6 +74,33 @@
     (some? balance) (assoc "balance" (long balance))
     (some? spendable) (assoc "spendable" (long spendable))
     (and (string? error) (not (str/blank? error))) (assoc "error" error)))
+
+(defn- step-fetch-failure
+  [st cur-gen now err reason extra-diag-k]
+  (let [threshold-ms (long (or (:stall-threshold-ms st) default-stall-threshold-ms))
+        prev-adv-ms (:last-advanced-ms st)
+        anchor-ms (long (or prev-adv-ms now))
+        frozen-ms (max 0 (- now anchor-ms))
+        stalled? (and (some? prev-adv-ms) (>= frozen-ms threshold-ms))
+        stall-start (when stalled? (long (or (:stall-started-ms st) anchor-ms)))
+        st' (cond-> (-> st
+                        (assoc :in-flight? false :active-fetch-gen nil :last-advanced-ms anchor-ms
+                               :stalled? stalled? :stall-started-ms stall-start
+                               :stall-duration-ms frozen-ms :last-error err)
+                        (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
+              extra-diag-k (update-in [:diagnostics extra-diag-k] (fnil inc 0))
+              stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
+                           (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
+        diag (cond-> {:effect :diagnose :type :diagnose :reason reason :generation cur-gen}
+               (= reason :auto-sync-failed) (assoc :error err))
+        stall-diag (when stalled?
+                     {:effect :diagnose :type :diagnose :reason :auto-sync-stalled
+                      :alias-reason :finalized-epoch-stalled :finalized-epoch (:last-finalized-epoch st')
+                      :stall-duration-ms frozen-ms :threshold-ms threshold-ms :generation cur-gen})
+        ev (build-auto-sync-event {:ok? false :synced? false :stalled? stalled?
+                                   :stall-duration-ms frozen-ms
+                                   :finalized-epoch (:last-finalized-epoch st') :error err})]
+    [st' (cond-> [diag] stall-diag (conj stall-diag) true (conj {:effect :emit-event :event ev}))]))
 
 (defn step-auto-sync
   "Pure generation-tagged reducer `(step-auto-sync sync-state event) -> [new-sync-state effects]`.
@@ -147,13 +175,20 @@
               bal (:balance event)
               spend (:spendable event)
               threshold-ms (max 1 (long (or (:stall-threshold-ms st) default-stall-threshold-ms)))
+              ev-net-gen (when (some? (:network-generation event)) (max 1 (long (:network-generation event))))
+              prev-net-gen (long (or (:network-generation st) 1))
+              net-gen-advanced? (or (boolean (:network-generation-reset? event))
+                                    (and (some? ev-net-gen) (> ev-net-gen prev-net-gen)))
+              eff-net-gen (if (some? ev-net-gen) (max prev-net-gen ev-net-gen) prev-net-gen)
               prev-fin (:last-finalized-epoch st)
               prev-adv-ms (:last-advanced-ms st)
-              advanced? (or (nil? prev-fin)
+              advanced? (or net-gen-advanced?
+                            (nil? prev-fin)
                             (zero? (long prev-fin))
                             (> fin (long prev-fin)))]
           (if advanced?
             (let [st' (assoc st
+                             :network-generation eff-net-gen
                              :in-flight? false
                              :active-fetch-gen nil
                              :last-finalized-epoch fin
@@ -185,7 +220,8 @@
                             :threshold-ms threshold-ms
                             :generation cur-gen}
                       st' (-> st
-                              (assoc :in-flight? false
+                              (assoc :network-generation eff-net-gen
+                                     :in-flight? false
                                      :active-fetch-gen nil
                                      :last-finalized-epoch (long prev-fin)
                                      :last-advanced-ms anchor-ms
@@ -205,6 +241,7 @@
                                                  :error "auto-sync-stalled"})]
                   [st' [diag {:effect :emit-event :event ev}]])
                 (let [st' (assoc st
+                                 :network-generation eff-net-gen
                                  :in-flight? false
                                  :active-fetch-gen nil
                                  :last-finalized-epoch (long prev-fin)
@@ -223,91 +260,13 @@
                   [st' [{:effect :emit-event :event ev}]])))))
 
         :fetch-error
-        (let [err (str (or (:error event) "auto-sync-failed"))
-              now (long (or (:now-ms event) 0))
-              threshold-ms (long (or (:stall-threshold-ms st) default-stall-threshold-ms))
-              prev-adv-ms (:last-advanced-ms st)
-              anchor-ms (long (or prev-adv-ms now))
-              frozen-ms (max 0 (- now anchor-ms))
-              stalled? (and (some? prev-adv-ms) (>= frozen-ms threshold-ms))
-              stall-start (when stalled? (long (or (:stall-started-ms st) anchor-ms)))
-              st' (cond-> (-> st
-                              (assoc :in-flight? false
-                                     :active-fetch-gen nil
-                                     :last-advanced-ms anchor-ms
-                                     :stalled? stalled?
-                                     :stall-started-ms stall-start
-                                     :stall-duration-ms frozen-ms
-                                     :last-error err)
-                              (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
-                    stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
-                                 (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
-              diag {:effect :diagnose
-                    :type :diagnose
-                    :reason :auto-sync-failed
-                    :error err
-                    :generation cur-gen}
-              stall-diag (when stalled?
-                           {:effect :diagnose
-                            :type :diagnose
-                            :reason :auto-sync-stalled
-                            :alias-reason :finalized-epoch-stalled
-                            :finalized-epoch (:last-finalized-epoch st')
-                            :stall-duration-ms frozen-ms
-                            :threshold-ms threshold-ms
-                            :generation cur-gen})
-              ev (build-auto-sync-event {:ok? false
-                                         :synced? false
-                                         :stalled? stalled?
-                                         :stall-duration-ms frozen-ms
-                                         :finalized-epoch (:last-finalized-epoch st')
-                                         :error err})]
-          [st' (cond-> [diag]
-                 stall-diag (conj stall-diag)
-                 true (conj {:effect :emit-event :event ev}))])
+        (step-fetch-failure st cur-gen (long (or (:now-ms event) 0))
+                            (str (or (:error event) "auto-sync-failed"))
+                            :auto-sync-failed nil)
 
         :timeout
-        (let [now (long (or (:now-ms event) 0))
-              threshold-ms (long (or (:stall-threshold-ms st) default-stall-threshold-ms))
-              prev-adv-ms (:last-advanced-ms st)
-              anchor-ms (long (or prev-adv-ms now))
-              frozen-ms (max 0 (- now anchor-ms))
-              stalled? (and (some? prev-adv-ms) (>= frozen-ms threshold-ms))
-              stall-start (when stalled? (long (or (:stall-started-ms st) anchor-ms)))
-              st' (cond-> (-> st
-                              (assoc :in-flight? false
-                                     :active-fetch-gen nil
-                                     :last-advanced-ms anchor-ms
-                                     :stalled? stalled?
-                                     :stall-started-ms stall-start
-                                     :stall-duration-ms frozen-ms
-                                     :last-error "auto-sync-timeout")
-                              (update-in [:diagnostics :auto-sync-timeout] (fnil inc 0))
-                              (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
-                    stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
-                                 (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
-              diag {:effect :diagnose
-                    :type :diagnose
-                    :reason :auto-sync-timeout
-                    :generation cur-gen}
-              stall-diag (when stalled?
-                           {:effect :diagnose
-                            :type :diagnose
-                            :reason :auto-sync-stalled
-                            :alias-reason :finalized-epoch-stalled
-                            :finalized-epoch (:last-finalized-epoch st')
-                            :stall-duration-ms frozen-ms
-                            :threshold-ms threshold-ms
-                            :generation cur-gen})
-              ev (build-auto-sync-event {:ok? false
-                                         :synced? false
-                                         :stalled? stalled?
-                                         :stall-duration-ms frozen-ms
-                                         :finalized-epoch (:last-finalized-epoch st')
-                                         :error "auto-sync-timeout"})]
-          [st' (cond-> [diag]
-                 stall-diag (conj stall-diag)
-                 true (conj {:effect :emit-event :event ev}))])
+        (step-fetch-failure st cur-gen (long (or (:now-ms event) 0))
+                            "auto-sync-timeout" :auto-sync-timeout :auto-sync-timeout)
 
         :visibility-change
         (let [prev-vis (:visibility st)

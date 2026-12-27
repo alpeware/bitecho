@@ -2003,7 +2003,14 @@
                                 "jvm_direct_buf_bytes" direct-bytes "jvm_direct_buf_count" direct-count
                                 "cell_shadow" cs-sz "envelope_v2" env2-sz "diagnostics" env2-sz}
                                {:storage-rpc-metering m-sum
-                                :cell-shadow-mode cs-mode})]
+                                :cell-shadow-mode cs-mode
+                                :network-generation (long (or (:network-generation vst)
+                                                              (get-in vst [:config :network-generation])
+                                                              (:network-generation config)
+                                                              1))
+                                :network-genesis-cid (or (:network-genesis-cid vst)
+                                                         (get-in vst [:config :network-genesis-cid])
+                                                         (:network-genesis-cid config))})]
                   (send-http-ok! exchange method "application/json; charset=utf-8" (json/write-str payload)))
                 (let [body (str (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d storage_rpc_mode=%s storage_rpc_total=%d storage_rpc_would_charge=%d storage_rpc_charged=%d storage_rpc_rejected_unpaid=%d storage_rpc_dedupe_hits=%d storage_rpc_dedupe_entries=%d storage_rpc_ech_metered=%d cell_shadow_mode=%s"
                                         role-s leader-s (str term-n) (str (or (:epoch st) :none))

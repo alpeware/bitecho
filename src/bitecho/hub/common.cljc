@@ -443,8 +443,8 @@
 (def stale-chain-cache-dissoc-keys
   "Chain/consensus cache keys cleared on Option B genesis CID or network-generation reset."
   [:validator-set-mirror :chain-state-qc :last-verified-chain-state-qc
-   :latest-checkpoint :auto-sync-stall-tracker :pending-transfer-seq
-   :pending-transfer-epoch :latest-finalized-block-hash :state-root
+   :latest-checkpoint :auto-sync-stall-tracker :auto-sync-last-error
+   :pending-transfer-seq :pending-transfer-epoch :latest-finalized-block-hash :state-root
    :checkpoints :snapshots :headers :block-headers :sync-cursor
    :verified-snapshots :chain-state])
 
@@ -466,19 +466,26 @@
 (defn clear-stale-chain-cache-fields
   "Pure shared helper (Option B M2): clears all stale chain/consensus cache fields and
    evicts cached `:spend-dacs`/`:faucet-spend-dacs` with `:issued-epoch > (+ fin-epoch 15)`.
+   When stale Spend-DACs are evicted, increments `[:diagnostics :spend-dacs-cleared-on-generation-reset]`.
    Strictly preserves identity, keystores, ML-DSA-65/KEM keys, petnames, E2EE keyboxes,
    subscriptions, sessions, inbox/outbox, pins, pointers, env2-state, and Mode-B floors."
   [state fin-epoch]
   (let [ep (long (or fin-epoch 0))
-        voucher-cap (+ ep 15)]
+        voucher-cap (+ ep 15)
+        old-sd (:spend-dacs state)
+        new-sd (when (map? old-sd) (evict-future-vouchers old-sd voucher-cap))
+        old-fsd (:faucet-spend-dacs state)
+        new-fsd (when (map? old-fsd) (evict-future-vouchers old-fsd voucher-cap))
+        evicted (+ (if (map? old-sd) (- (count old-sd) (count new-sd)) 0)
+                   (if (map? old-fsd) (- (count old-fsd) (count new-fsd)) 0))]
     (-> (apply dissoc state stale-chain-cache-dissoc-keys)
         (assoc :epoch ep :finalized-epoch ep :epoch-initialized? false
                :account nil :escrows {} :chain-state-snapshots {}
                :validator-set-history {} :transfer-seq 0 :last-transfer-hash nil)
-        (cond-> (map? (:spend-dacs state))
-          (update :spend-dacs evict-future-vouchers voucher-cap)
-          (map? (:faucet-spend-dacs state))
-          (update :faucet-spend-dacs evict-future-vouchers voucher-cap)))))
+        (cond-> (map? old-sd) (assoc :spend-dacs new-sd)
+                (map? old-fsd) (assoc :faucet-spend-dacs new-fsd)
+                (pos? evicted) (update-in [:diagnostics :spend-dacs-cleared-on-generation-reset]
+                                          (fnil + 0) evicted)))))
 
 (def initial-delivery-telemetry
   "Initial pure Sans-IO Pillar 1-3 delivery telemetry structure."

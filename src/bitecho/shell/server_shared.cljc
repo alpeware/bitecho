@@ -2551,6 +2551,13 @@
     (status-core/merge-full-node-statusz-contract
      base
      {:runtime :full-node
+      :network-generation (long (or (:network-generation live-st)
+                                    (get-in live-st [:config :network-generation])
+                                    (:network-generation cfg)
+                                    1))
+      :network-genesis-cid (or (:network-genesis-cid live-st)
+                               (get-in live-st [:config :network-genesis-cid])
+                               (:network-genesis-cid cfg))
       :lock-state (:lock-state rt)
       :max-old-space-mb max-old-space-mb
       :os (:os-telemetry rt-metrics)
