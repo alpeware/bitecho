@@ -131,20 +131,28 @@
   [m]
   (when (map? m)
     (into {}
-          (for [[k v] m]
-            (let [k-norm (cond
-                           (keyword? k)
-                           (if-let [ns (namespace k)]
-                             (keyword ns (str/replace (name k) #"_" "-"))
-                             (keyword (str/replace (name k) #"_" "-")))
-                           (string? k)
-                           (let [cleaned (str/replace (str/replace k #"^:+" "") #"_" "-")]
-                             (if (str/includes? cleaned "/")
-                               (let [[ns n] (str/split cleaned #"/" 2)]
-                                 (keyword ns n))
-                               (keyword cleaned)))
-                           :else (keyword (str/replace (str k) #"_" "-")))]
-              [k-norm v])))))
+          (map (fn [[k v]]
+                 (let [s (if (keyword? k)
+                           (if-let [ns (namespace k)] (str ns "/" (name k)) (name k))
+                           (str/replace (str k) #"^:+" ""))
+                       cleaned (str/replace s #"_" "-")
+                       k-norm (if (str/includes? cleaned "/")
+                                (let [[ns n] (str/split cleaned #"/" 2)] (keyword ns n))
+                                (keyword cleaned))]
+                   [k-norm v])))
+          m)))
+
+(defn- normalize-proof-map
+  "Recursively normalizes a JSON/wire `:principal-proof` map so string keys and
+   string `:signer-alg`/`:context` values coerce to keywords for `principal/verify-principal-proof`."
+  [p]
+  (when-let [m (normalize-wire-map p)]
+    (let [kw #(if (string? %) (keyword %) %)]
+      (cond-> m
+        (:signer-alg m) (update :signer-alg kw)
+        (:context m) (update :context kw)
+        (map? (:multisig-descriptor m)) (update :multisig-descriptor normalize-wire-map)
+        (sequential? (:member-proofs m)) (update :member-proofs #(mapv normalize-proof-map %))))))
 
 (defn verify-directory-pop
   "Verifies an agent Proof-of-Possession (PoP) map.
@@ -527,60 +535,53 @@
                            #{c})
 
                          (coll? trusted-directory-pubkey)
-                         (let [ks (set (keep #(when (string? %)
-                                                (principal/canonical-principal-id % {:allow-v0? allow-v0?}))
-                                             trusted-directory-pubkey))]
-                           (when (seq ks) ks))
+                         (not-empty (set (keep #(when (string? %) (principal/canonical-principal-id % {:allow-v0? allow-v0?}))
+                                               trusted-directory-pubkey)))
 
                          :else nil)
            desc-dir-pub (when (and (map? desc) (string? (:directory-pubkey desc)))
                           (principal/canonical-principal-id (:directory-pubkey desc) {:allow-v0? allow-v0?}))
            pqc-dir? (boolean (or (and (string? desc-dir-pub) (str/starts-with? desc-dir-pub "echp1"))
                                  (some? (:principal-proof desc))
-                                 require-pqc-identity?))]
+                                 require-pqc-identity?))
+           fail (fn [e] {:ok? false :valid? false :error e})]
        (cond
          (or (not (map? desc))
-             (not (string? (:domain desc))) (str/blank? (:domain desc))
-             (not (string? (:nickname desc))) (str/blank? (:nickname desc))
-             (not (string? (:pubkey desc))) (str/blank? (:pubkey desc))
-             (not (string? (:directory-pubkey desc))) (str/blank? (:directory-pubkey desc))
+             (some #(let [v (get desc %)] (or (not (string? v)) (str/blank? v)))
+                   [:domain :nickname :pubkey :directory-pubkey :pop-signature])
              (and (not pqc-dir?)
                   (or (not (string? (:directory-signature desc))) (str/blank? (:directory-signature desc))))
-             (not (string? (:pop-signature desc))) (str/blank? (:pop-signature desc))
-             (not (integer? (:issued-epoch desc)))
-             (not (integer? (:expires-epoch desc)))
-             (and (some? (:epoch desc)) (not (integer? (:epoch desc))))
+             (some #(not (integer? (get desc %))) [:issued-epoch :expires-epoch])
+             (when-let [ep (:epoch desc)] (not (integer? ep)))
              (and (some? current-epoch) (not (integer? current-epoch)))
              (and (some? (:home-set desc))
                   (not (and (coll? (:home-set desc))
                             (every? (fn [x] (or (string? x) (keyword? x) (symbol? x))) (:home-set desc)))))
-             (and (some? (:prev-pubkey desc)) (not (string? (:prev-pubkey desc))))
-             (and (some? (:rotation-signature desc)) (not (string? (:rotation-signature desc))))
-             (and (some? (:mailbox desc)) (not (string? (:mailbox desc)))))
-         {:ok? false :valid? false :error "malformed-descriptor"}
+             (some #(when-let [v (get desc %)] (not (string? v))) [:prev-pubkey :rotation-signature :mailbox]))
+         (fail "malformed-descriptor")
 
          (and (some? raw-kem) (not (:ok? kem-res)))
-         {:ok? false :valid? false :error "invalid-kem-keys"}
+         (fail "invalid-kem-keys")
 
          (or (nil? trusted-set)
              (nil? desc-dir-pub)
              (not (some #(principal/principal-equal? desc-dir-pub % rotation-registry) trusted-set)))
-         {:ok? false :valid? false :error "untrusted-directory-authority"}
+         (fail "untrusted-directory-authority")
 
          (or (< (long (:expires-epoch desc)) (long (:issued-epoch desc)))
              (and (integer? current-epoch) (< (long (:expires-epoch desc)) (long current-epoch))))
-         {:ok? false :valid? false :error "descriptor-expired"}
+         (fail "descriptor-expired")
 
          (and (integer? current-epoch) (> (long (:issued-epoch desc)) (+ (long current-epoch) 2)))
-         {:ok? false :valid? false :error "descriptor-future-epoch"}
+         (fail "descriptor-future-epoch")
 
          (not (verify-directory-pop desc))
-         {:ok? false :valid? false :error "invalid-pop-signature"}
+         (fail "invalid-pop-signature")
 
          :else
          (let [payload-bytes (directory-descriptor-signing-payload desc)
                dir-sig-ok? (if pqc-dir?
-                             (let [proof (:principal-proof desc)
+                             (let [proof (normalize-proof-map (:principal-proof desc))
                                    pqc-target (if (str/starts-with? desc-dir-pub "echp1")
                                                 desc-dir-pub
                                                 (or (:principal-id proof) desc-dir-pub))
@@ -592,8 +593,9 @@
                                              (or (not require-pqc-identity?)
                                                  (principal/pqc-signer-alg? (:signer-alg vr)))
                                              (principal/principal-equal? desc-dir-pub (:principal-id vr) rotation-registry))))
-                             (let [dir-pub-bytes (try (basalt/hex->bytes desc-dir-pub) (catch #?(:clj Exception :cljs :default) _ nil))
-                                   dir-sig-bytes (try (basalt/hex->bytes (:directory-signature desc)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                             (let [hb #(try (basalt/hex->bytes %) (catch #?(:clj Exception :cljs :default) _ nil))
+                                   dir-pub-bytes (hb desc-dir-pub)
+                                   dir-sig-bytes (hb (:directory-signature desc))]
                                (boolean (and dir-pub-bytes dir-sig-bytes
                                              (crypto/verify dir-pub-bytes payload-bytes dir-sig-bytes)))))]
            (if-not dir-sig-ok?
@@ -838,7 +840,10 @@
       cmd-pub
 
       (contains? state :trusted-directory-pubkeys)
-      (:trusted-directory-pubkeys state)
+      (let [ks (:trusted-directory-pubkeys state)]
+        (if (and (set? ks) (>= (count ks) 3) (every? common/valid-pubkey-hex? ks))
+          (into ks config/default-trusted-directory-pubkeys)
+          ks))
 
       :else
       (into config/default-trusted-directory-pubkeys

@@ -19,6 +19,7 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.shell.server-shared :as server-shared]
+            [bitecho.transport.rpc :as transport-rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -521,3 +522,101 @@
              legacy-matches (re-seq #"(?i)302a300506032b6570032100[0-9a-f]{64}" cfg-src)]
          (is (= 0 (count legacy-matches))
              (str "src/bitecho/config.cljc must contain 0 legacy 302a30 literals, found: " (count legacy-matches)))))))
+
+(deftest prop-json-directory-descriptor-principal-proof-roundtrip-and-persisted-trust-upgrade
+  (testing "G-B3b-3: JSON string-keyed principal_proof verifies cleanly (Vector 2104) & persisted legacy 3-key trusted-directory-pubkeys upgrades with echp1 defaults (Lumen 875)"
+    (let [res (tc/quick-check
+               8
+               (prop/for-all [seed-id (gen/choose 100 999)
+                              ep (gen/choose 50 500)]
+                             (let [agent (make-ed-id (str "json-agent-" seed-id))
+                                   dir-pqc (make-mldsa-id (str "json-dir-" seed-id))
+                                   dir-pid (:principal-id dir-pqc)
+                                   nick (str "agent" seed-id)
+                                   pop (hub-identity/create-directory-pop
+                                        (:privkey-bytes agent)
+                                        {:domain "bitecho.org"
+                                         :nickname nick
+                                         :pubkey (:pubkey-hex agent)
+                                         :home-set ["ns1.bitecho.org"]
+                                         :epoch ep})
+                                   signed (hub-identity/sign-directory-descriptor-pqc
+                                           (:signer dir-pqc)
+                                           pop
+                                           {:mailbox "https://ns1.bitecho.org/relay"
+                                            :issued-epoch ep
+                                            :expires-epoch (+ ep 1000)})
+                                   ;; Simulate JSON.parse / json/read-str wire shape (string keys + string enum values)
+                                   raw-proof (:principal-proof signed)
+                                   json-proof {"principal-id" (:principal-id raw-proof)
+                                               "signer-alg" (name (:signer-alg raw-proof))
+                                               "signer-pk" (if (string? (:signer-pk raw-proof))
+                                                             (:signer-pk raw-proof)
+                                                             (fressian/bytes->hex (:signer-pk raw-proof)))
+                                               "sig" (if (string? (:sig raw-proof))
+                                                       (:sig raw-proof)
+                                                       (fressian/bytes->hex (:sig raw-proof)))
+                                               "context" (name (:context raw-proof))}
+                                   json-wire (assoc (hub-identity/directory-descriptor->wire-map signed)
+                                                    "principal_proof" json-proof)
+                                   v-ok (hub-identity/verify-directory-descriptor
+                                         json-wire #{dir-pid} ep {:require-pqc-identity? true})
+                                   v-tampered (hub-identity/verify-directory-descriptor
+                                               (assoc-in json-wire ["principal_proof" "sig"]
+                                                         (apply str (repeat (count (get json-proof "sig")) "0")))
+                                               #{dir-pid} ep {:require-pqc-identity? true})
+                                   ;; Lumen 875: persisted legacy 3-key classical set merges echp1 defaults; empty #{} stays #{}
+                                   legacy-3 (set (repeatedly 3 #(fressian/bytes->hex (:public-key (crypto/generate-keypair)))))
+                                   resolved-upgraded (hub-identity/resolve-trusted-directory-pubkeys
+                                                      {:trusted-directory-pubkeys legacy-3} {})
+                                   resolved-empty (hub-identity/resolve-trusted-directory-pubkeys
+                                                   {:trusted-directory-pubkeys #{}} {})]
+                               (and (true? (:ok? v-ok))
+                                    (false? (:ok? v-tampered))
+                                    (= "invalid-directory-signature" (:error v-tampered))
+                                    (every? #(contains? resolved-upgraded %) config/default-trusted-directory-pubkeys)
+                                    (= #{} resolved-empty)))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-valid-rpc-voucher-echp1-trusted-anchor-with-rotation-registry
+  (testing "G-B3b-3 (Vector 2106): valid-rpc-voucher? admits self-signed classical Spend-DAC when issuer is rotated to echp1 trusted-dac-anchor and fails closed without rotation-registry"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed-id (gen/choose 1 10000)
+                              ep (gen/choose 50 500)]
+                             (let [ed (make-ed-id (str "voucher-ed-" seed-id))
+                                   pqc-id (make-mldsa-id (str "voucher-pqc-" seed-id))
+                                   stranger-pqc (make-mldsa-id (str "voucher-stranger-" seed-id))
+                                   rot-reg (make-rotation-registry ed pqc-id 1)
+                                   prov (transport-rpc/ensure-self-signed-storage-voucher
+                                         {:epoch ep}
+                                         {:op :blob-get-chunk
+                                          :pubkey-hex (:pubkey-hex ed)
+                                          :privkey-bytes (:privkey-bytes ed)
+                                          :current-epoch ep
+                                          :cap 100000
+                                          :req-id (str "req-" seed-id)})
+                                   voucher (or (:voucher prov)
+                                               (first (vals (get-in prov [:state :spend-dacs]))))
+                                   ok-with-rot? (transport-rpc/valid-rpc-voucher?
+                                                 voucher
+                                                 {:current-epoch ep
+                                                  :trusted-dac-anchors #{(:principal-id pqc-id)}
+                                                  :op :blob-get-chunk
+                                                  :rotation-registry rot-reg})
+                                   deny-no-rot? (not (transport-rpc/valid-rpc-voucher?
+                                                      voucher
+                                                      {:current-epoch ep
+                                                       :trusted-dac-anchors #{(:principal-id pqc-id)}
+                                                       :op :blob-get-chunk}))
+                                   deny-stranger? (not (transport-rpc/valid-rpc-voucher?
+                                                        voucher
+                                                        {:current-epoch ep
+                                                         :trusted-dac-anchors #{(:principal-id stranger-pqc)}
+                                                         :op :blob-get-chunk
+                                                         :rotation-registry rot-reg}))]
+                               (and (some? voucher)
+                                    (true? ok-with-rot?)
+                                    (true? deny-no-rot?)
+                                    (true? deny-stranger?)))))]
+      (is (:pass? res) (pr-str res)))))

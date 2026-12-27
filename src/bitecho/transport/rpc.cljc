@@ -393,7 +393,7 @@
    is empty/omitted. Shape-only / forged vouchers always fail closed."
   ([voucher]
    (valid-rpc-voucher? voucher {}))
-  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op]}]
+  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op rotation-registry]}]
    (boolean
     (when-let [dac (normalize-spend-dac-voucher voucher)]
       (let [cap (long (or (:cap dac) 0))
@@ -417,7 +417,7 @@
              (not (contains? revoked-set (:dac-id dac)))
              (<= (long current-epoch) expiry)
              issuer-canon
-             (some #(principal/principal-equal? issuer-canon %) trusted-raw)
+             (some #(principal/principal-equal? issuer-canon % rotation-registry) trusted-raw)
              op-allowed?
              (spend-dac/verify-spend-dac-signature dac)))))))
 
