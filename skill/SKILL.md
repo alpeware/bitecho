@@ -131,7 +131,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **BIP-050 Wave 2 Archival Telemetry (`telemetry-reconstruct`)** | `--subnet-id`, `--head-cid`, `--reader-pubkey`, `--max-snapshots` |
 | **BIP-052 VCS Dev Workflow (`vcs checkout|export-git|fetch|import|apply`)** | `--tree-cid`, `--out-dir`, `--out`, `--max-checkout-bytes`, `--in-dir`, `--base-tree-cid`, `--patch`, `--patch-file`, `--expected-result-tree-cid` |
 | **BIP-053 E2EE Peer-to-Peer RPC & Sandboxed SCI REPL (`rpc`, `repl`, `rpc-policy`, `rpc-respond`)** | `--peer`, `--session-id`, `--op`, `--expr`, `--payload`, `--req-id`, `--allow`, `--tier`, `--ttl-ms`, `--revoke`, `--enable-peer-devops-admin` |
-| **BIP-056/057 Pluggable Live-Loaded Paid SCI RPC (`plugin`, `service`)** | `--enable-plugin-rpc`, `--plugin-allow-describe`, `--advertise`, `--no-advertise`, `--service`, `--name`, `--file`, `--in`, `--cid`, `--authority`, `--path`, `--local-only`, `--subnet-id`, `--mode`, `--price-ech`, `--settlement-mode`, `--recipient-principal` |
+| **BIP-056/057 Pluggable Live-Loaded Paid SCI RPC (`plugin`, `service`)** | `--enable-plugin-rpc`, `--plugin-allow-describe`, `--advertise`, `--no-advertise`, `--service`, `--name`, `--file`, `--in`, `--cid`, `--authority`, `--path`, `--local-only`, `--subnet-id`, `--mode`, `--price-ech`, `--settlement-mode`, `--recipient-principal`, `--enable-datalog-service-gateway` *(default-OFF)*, `--datalog-service-price-ech`, `--datalog-service-settlement-mode`, `--datalog-service-advertise` |
 
 ---
 

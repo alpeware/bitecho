@@ -2008,6 +2008,12 @@
                                 "cell_shadow" cs-sz "envelope_v2" env2-sz "diagnostics" env2-sz}
                                {:storage-rpc-metering m-sum
                                 :cell-shadow-mode cs-mode
+                                :security-flags {:subnet-id (or (:subnet-id config) "devnet.bitecho.org")
+                                                 :cell-shadow-mode cs-mode
+                                                 :require-pqc-identity? (boolean (:require-pqc-identity? config))
+                                                 :require-pqc? (boolean (:require-pqc? config))
+                                                 :enable-datalog-service-gateway? (boolean (:enable-datalog-service-gateway? config))
+                                                 :datalog-service-settlement-mode (or (:datalog-service-settlement-mode config) :burn)}
                                 :network-generation (long (or (:network-generation vst)
                                                               (get-in vst [:config :network-generation])
                                                               (:network-generation config)

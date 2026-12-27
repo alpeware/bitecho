@@ -808,9 +808,10 @@
                                             svc-mode (get-in cur-gw [:services service-gw/native-datalog-service-id :settlement-mode])
                                             raw-meta (service-gw/resolve-local-channel-meta
                                                       subnet-st ch-id cur-ep-gw
-                                                      {:sender (:sender auth-ctx)
-                                                       :settlement-mode svc-mode
-                                                       :require-explicit-holder? true})
+                                                      (cond-> {:sender (:sender auth-ctx)
+                                                               :settlement-mode svc-mode
+                                                               :require-explicit-holder? true}
+                                                        (map? rot-reg) (assoc :rotation-registry rot-reg)))
                                             ;; Bug #9a: adjust channel-raw-cap by storage spent+reserved + check cross-stack seq HWM!
                                             ch-meta (cross-stack-gateway-channel-meta cur-v raw-meta)
                                             pay-seq (get-in norm-pm [:caller-auth :seq])
@@ -838,7 +839,9 @@
                                                                    :channel-cap (:channel-cap ch-meta)
                                                                    :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
                                                                    :faucet-dac? (:faucet-dac? ch-meta)
-                                                                   :payment norm-pm}
+                                                                   :payment norm-pm
+                                                                   :require-pqc-identity? (boolean (:require-pqc-identity? config))}
+                                                            (map? rot-reg) (assoc :rotation-registry rot-reg)
                                                             (some? (:channel-raw-cap ch-meta))
                                                             (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
                                                                    :channel-spent (long (or (:channel-spent ch-meta) 0)))))]
@@ -966,6 +969,7 @@
                              :paid? paid?
                              :voucher-balance (when paid? (long (or (:balance vchk) 0)))
                              :now-ms now-ms
+                             :now-ms-fn now-fn
                              :hmac-salt hmac-salt
                              :limits (:datalog-limits config)
                              :ech-cost-opts (:datalog-ech-cost-opts config)
@@ -1009,7 +1013,10 @@
                            (let [qres (if (fn? dl-query-fn)
                                         (dl-query-fn (:db ri) q paid?)
                                         (try
-                                          (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
+                                          (dq/q (:db ri) q {:allow-partial? true
+                                                            :allow-full-scan? paid?
+                                                            :now-ms-fn now-fn
+                                                            :timeout-ms (long (or (get-in config [:datalog-limits :max-eval-ms]) 5000))})
                                           (catch #?(:clj Exception :cljs :default) _
                                             {:ok? false :error :invalid-datalog-query})))]
                              (if (:ok? qres)

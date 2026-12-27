@@ -312,6 +312,8 @@
                          :state-dir state-dir})))
       (apply str (map #(str (pr-str %) "\n") wal-recs)))))
 
+(declare identity->server-mldsa65-signer)
+
 (defn validate-and-init-native-datalog-gateway
   "Pure/Sans-IO BIP-057 Phase 3 gateway policy & key validation + state initialization.
    Strictly default-OFF: returns `nil` without invoking `load-wal-lines-fn` unless
@@ -324,9 +326,12 @@
                 (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
                                 {:error :service-gateway-invalid-state-dir
                                  :state-dir raw-sd})))
-            prov-pk (or (:pubkey-hex ident) (:pubkey ident))
+            pqc-signer (identity->server-mldsa65-signer ident)
+            pqc-pid (when (and pqc-signer (non-blank-str? (:principal-id pqc-signer)))
+                      (:principal-id pqc-signer))
+            prov-pk (or pqc-pid (:pubkey-hex ident) (:pubkey ident))
             prov-sk (or (:privkey-bytes ident) (:privkey ident) (:private ident))
-            _ (when-not (and (string? prov-pk) (not (str/blank? prov-pk)) (some? prov-sk))
+            _ (when-not (or pqc-pid (and (non-blank-str? prov-pk) (some? prov-sk)))
                 (throw (ex-info "Cannot enable service gateway: missing provider signing key"
                                 {:error :service-gateway-missing-provider-key})))
             wal-lines (or (when load-wal-lines-fn (load-wal-lines-fn raw-sd)) [])
@@ -342,6 +347,7 @@
          :state-dir raw-sd
          :prov-pk prov-pk
          :prov-sk prov-sk
+         :pqc-signer (when pqc-pid pqc-signer)
          :gw-st gw-st}))))
 
 ;; =============================================================================
@@ -668,7 +674,7 @@
   "Cross-platform BIP-057 Phase 3 opt-in native `:datalog-query` service gateway initializer.
    Strictly default-OFF: returns `nil` unless `:enable-datalog-service-gateway?` is `true`."
   [{:keys [cfg ident default-state-dir load-wal-lines-fn make-atom-fn append-wal-fn now-ms]}]
-  (when-let [{:keys [policy state-dir prov-sk gw-st]}
+  (when-let [{:keys [policy state-dir prov-sk pqc-signer gw-st]}
              (validate-and-init-native-datalog-gateway
               {:cfg cfg
                :ident ident
@@ -676,7 +682,12 @@
                :load-wal-lines-fn load-wal-lines-fn
                :now-ms now-ms})]
     {:service-gateway-atom (make-atom-fn gw-st)
-     :service-gateway-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
+     :service-gateway-sign-fn (if pqc-signer
+                                (let [s (assoc pqc-signer :context :tx)]
+                                  (fn [msg-bytes]
+                                    (let [r (principal/sign-principal-proof s msg-bytes)]
+                                      (when (:ok? r) (:proof r)))))
+                                (fn [msg-bytes] (crypto/sign prov-sk msg-bytes)))
      :service-gateway-wal-fn (fn [effects] (append-wal-fn state-dir effects))
      :boot-diagnostics (:boot-diagnostics gw-st)
      :policy policy}))
@@ -2540,7 +2551,9 @@
                  :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol true))
                  :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
                  :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
-                 :cell-shadow-mode cs-mode}))
+                 :cell-shadow-mode cs-mode
+                 :enable-datalog-service-gateway? (boolean (opt :enable-datalog-service-gateway?))
+                 :datalog-service-settlement-mode (or (opt :datalog-service-settlement-mode) :burn)}))
               :cell_shadow (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode)
               :envelope_v2 env2-sz
               :config_pointer (when live-st (deploy/statusz-config-pointer-summary live-st))

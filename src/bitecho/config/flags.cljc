@@ -13,303 +13,70 @@
   "Node.js and JVM light-node CLI shells."
   #{:node-light :jvm-light})
 
+(def ^:private cli-full #{:node-light :jvm-light :full-node})
+(def ^:private non-full #{:browser :node-light :jvm-light})
+(def ^:private full-only #{:full-node})
+(def ^:private wired-enforcing {:wired? true :status :enforcing})
+
+(defn- fspec
+  ([flag ck t d sh sec] {:flag flag :config-key ck :type t :default d :shells sh :security-relevant? sec})
+  ([flag ck t d sh sec extra] (merge (fspec flag ck t d sh sec) extra)))
+
 (def flag-registry
   "Single `.cljc` registry of canonical security-relevant and operator-safety CLI/config flags
    with types, defaults, shell applicability, and `:security-relevant?` metadata."
-  [{:flag "--subnet-id"
-    :config-key :subnet-id
-    :type :string
-    :default "devnet.bitecho.org"
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--subscribe-subnets"
-    :config-key :subscribe-subnets
-    :type :string-list
-    :default []
-    :shells #{:browser :node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--trusted-dac-anchors"
-    :config-key :trusted-dac-anchors
-    :type :string-list
-    :default #{}
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--clear-trusted-dac-anchors"
-    :config-key :clear-trusted-dac-anchors
-    :type :boolean
-    :default false
-    :shells light-cli-shells
-    :security-relevant? true}
-   {:flag "--trusted-deploy-authorities"
-    :config-key :trusted-deploy-authorities
-    :type :string-list
-    :default #{}
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--trusted-directory-pubkeys"
-    :config-key :trusted-directory-pubkeys
-    :type :string-list
-    :default #{}
-    :shells light-cli-shells
-    :security-relevant? true}
-   {:flag "--pin-version"
-    :config-key :pin-version
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light :full-node}
-    :security-relevant? true}
-   {:flag "--auto-update-pointer"
-    :config-key :auto-update-pointer
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light :full-node}
-    :security-relevant? true}
-   {:flag "--auto-update-interval-ms"
-    :config-key :auto-update-interval-ms
-    :type :long
-    :default 60000
-    :shells #{:node-light :jvm-light :full-node}
-    :security-relevant? true}
-   {:flag "--max-epoch-skew"
-    :config-key :max-epoch-skew
-    :type :long
-    :default 15
-    :shells #{:browser :node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--out"
-    :config-key :out-file
-    :type :path
-    :default nil
-    :shells light-cli-shells
-    :security-relevant? false}
-   {:flag "--local-only"
-    :config-key :local-only
-    :type :boolean
-    :default false
-    :shells #{:browser :node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--state-dir"
-    :config-key :state-dir
-    :type :path
-    :default nil
-    :shells #{:node-light :jvm-light :full-node}
-    :security-relevant? false}
-   {:flag "--seed-genesis-policy"
-    :config-key :seed-genesis-policy
-    :type :path
-    :default nil
-    :shells #{:full-node}
-    :security-relevant? true}
-   {:flag "--control-port"
-    :config-key :control-port
-    :type :long
-    :default 5020
-    :shells light-cli-shells
-    :security-relevant? false}
-   {:flag "--mcp-port"
-    :config-key :mcp-port
-    :type :long
-    :default nil
-    :shells light-cli-shells
-    :security-relevant? false}
-   {:flag "--mcp-host"
-    :config-key :mcp-host
-    :type :string
-    :default "127.0.0.1"
-    :shells light-cli-shells
-    :security-relevant? true}
-   {:flag "--bootstrap"
-    :config-key :bootstrap
-    :type :string
-    :default "https://bitecho.org/devnet/bootstrap.txt"
-    :shells all-shells
-    :security-relevant? false}
-   {:flag "--relay-url"
-    :config-key :relay-url
-    :type :string
-    :default nil
-    :shells #{:browser :node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--sync-interval-ms"
-    :config-key :sync-interval-ms
-    :type :long
-    :default 15000
-    :shells #{:browser :node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--faucet-url"
-    :config-key :faucet-url
-    :type :string
-    :default "https://faucet.ingress.bitecho.org"
-    :shells light-cli-shells
-    :security-relevant? false}
-   {:flag "--invite-code"
-    :config-key :invite-code
-    :type :string
-    :default nil
-    :shells light-cli-shells
-    :security-relevant? false}
-   {:flag "--principal-id"
-    :config-key :principal-id
-    :type :string
-    :default nil
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--sig-alg"
-    :config-key :sig-alg
-    :type :string
-    :default nil
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--require-pqc-identity"
-    :config-key :require-pqc-identity?
-    :type :boolean
-    :default false
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--require-pqc"
-    :config-key :require-pqc?
-    :type :boolean
-    :default false
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--require-pqc-validator-qc"
-    :config-key :require-pqc-validator-qc?
-    :type :boolean
-    :default false
-    :shells #{:full-node}
-    :security-relevant? true}
-   {:flag "--lkg-recovery"
-    :config-key :lkg-recovery?
-    :type :boolean
-    :default false
-    :shells #{:node-light :jvm-light :full-node}
-    :security-relevant? true}
-   {:flag "--tree-cid"
-    :config-key :tree-cid
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--out-dir"
-    :config-key :out-dir
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--max-checkout-bytes"
-    :config-key :max-checkout-bytes
-    :type :long
-    :default 67108864
-    :shells #{:node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--in-dir"
-    :config-key :in-dir
-    :type :path
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--base-tree-cid"
-    :config-key :base-tree-cid
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--patch"
-    :config-key :patch
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--patch-file"
-    :config-key :patch-file
-    :type :path
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--expected-result-tree-cid"
-    :config-key :expected-result-tree-cid
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--head-cid"
-    :config-key :head-cid
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? false}
-   {:flag "--reader-pubkey"
-    :config-key :reader-pubkey
-    :type :string
-    :default nil
-    :shells #{:node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--max-snapshots"
-    :config-key :max-snapshots
-    :type :long
-    :default 256
-    :shells #{:node-light :jvm-light}
-    :security-relevant? true}
-   {:flag "--envelope-v2-read"
-    :config-key :envelope-v2-read?
-    :type :boolean
-    :default true
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--envelope-v2-emit"
-    :config-key :envelope-v2-emit?
-    :type :boolean
-    :default true
-    :shells all-shells
-    :security-relevant? true}
-   {:flag "--envelope-v2-pin-enforce"
-    :config-key :envelope-v2-pin-enforce?
-    :type :boolean
-    :default true
-    :shells all-shells
-    :security-relevant? true
-    :wired? true
-    :status :enforcing}
-   {:flag "--envelope-v2-pin-persist"
-    :config-key :envelope-v2-pin-persist?
-    :type :boolean
-    :default false
-    :shells all-shells
-    :security-relevant? false
-    :wired? false
-    :status :deprecated-noop}
-   {:flag "--pre-auth-cookie-enforce"
-    :config-key :pre-auth-cookie-enforce?
-    :type :boolean
-    :default false
-    :shells #{:full-node}
-    :security-relevant? true
-    :wired? true
-    :status :enforcing}
-   {:flag "--pre-auth-cookie-force"
-    :config-key :pre-auth-cookie-force?
-    :type :boolean
-    :default false
-    :shells #{:full-node}
-    :security-relevant? true
-    :wired? true
-    :status :enforcing}
-   {:flag "--cell-shadow-mode"
-    :config-key :cell-shadow-mode
-    :type :string
-    :default "disabled"
-    :shells #{:full-node}
-    :security-relevant? true
-    :wired? true
-    :status :enforcing}
-   {:flag "--ephemeral-keystore"
-    :config-key :ephemeral-keystore?
-    :type :boolean
-    :default false
-    :shells #{:node-light :jvm-light :full-node}
-    :security-relevant? true
-    :wired? true
-    :status :enforcing}])
+  (mapv #(apply fspec %)
+        [["--subnet-id" :subnet-id :string "devnet.bitecho.org" all-shells true]
+         ["--subscribe-subnets" :subscribe-subnets :string-list [] non-full false]
+         ["--trusted-dac-anchors" :trusted-dac-anchors :string-list #{} all-shells true]
+         ["--clear-trusted-dac-anchors" :clear-trusted-dac-anchors :boolean false light-cli-shells true]
+         ["--trusted-deploy-authorities" :trusted-deploy-authorities :string-list #{} all-shells true]
+         ["--trusted-directory-pubkeys" :trusted-directory-pubkeys :string-list #{} light-cli-shells true]
+         ["--pin-version" :pin-version :string nil cli-full true]
+         ["--auto-update-pointer" :auto-update-pointer :string nil cli-full true]
+         ["--auto-update-interval-ms" :auto-update-interval-ms :long 60000 cli-full true]
+         ["--max-epoch-skew" :max-epoch-skew :long 15 non-full true]
+         ["--out" :out-file :path nil light-cli-shells false]
+         ["--local-only" :local-only :boolean false non-full true]
+         ["--state-dir" :state-dir :path nil cli-full false]
+         ["--seed-genesis-policy" :seed-genesis-policy :path nil full-only true]
+         ["--control-port" :control-port :long 5020 light-cli-shells false]
+         ["--mcp-port" :mcp-port :long nil light-cli-shells false]
+         ["--mcp-host" :mcp-host :string "127.0.0.1" light-cli-shells true]
+         ["--bootstrap" :bootstrap :string "https://bitecho.org/devnet/bootstrap.txt" all-shells false]
+         ["--relay-url" :relay-url :string nil non-full false]
+         ["--sync-interval-ms" :sync-interval-ms :long 15000 non-full false]
+         ["--faucet-url" :faucet-url :string "https://faucet.ingress.bitecho.org" light-cli-shells false]
+         ["--invite-code" :invite-code :string nil light-cli-shells false]
+         ["--principal-id" :principal-id :string nil all-shells true]
+         ["--sig-alg" :sig-alg :string nil all-shells true]
+         ["--require-pqc-identity" :require-pqc-identity? :boolean false all-shells true]
+         ["--require-pqc" :require-pqc? :boolean false all-shells true]
+         ["--require-pqc-validator-qc" :require-pqc-validator-qc? :boolean false full-only true]
+         ["--lkg-recovery" :lkg-recovery? :boolean false cli-full true]
+         ["--tree-cid" :tree-cid :string nil light-cli-shells false]
+         ["--out-dir" :out-dir :string nil light-cli-shells false]
+         ["--max-checkout-bytes" :max-checkout-bytes :long 67108864 light-cli-shells true]
+         ["--in-dir" :in-dir :path nil light-cli-shells false]
+         ["--base-tree-cid" :base-tree-cid :string nil light-cli-shells true]
+         ["--patch" :patch :string nil light-cli-shells false]
+         ["--patch-file" :patch-file :path nil light-cli-shells false]
+         ["--expected-result-tree-cid" :expected-result-tree-cid :string nil light-cli-shells true]
+         ["--head-cid" :head-cid :string nil light-cli-shells false]
+         ["--reader-pubkey" :reader-pubkey :string nil light-cli-shells true]
+         ["--max-snapshots" :max-snapshots :long 256 light-cli-shells true]
+         ["--envelope-v2-read" :envelope-v2-read? :boolean true all-shells true]
+         ["--envelope-v2-emit" :envelope-v2-emit? :boolean true all-shells true]
+         ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce? :boolean true all-shells true wired-enforcing]
+         ["--envelope-v2-pin-persist" :envelope-v2-pin-persist? :boolean false all-shells false {:wired? false :status :deprecated-noop}]
+         ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce? :boolean false full-only true wired-enforcing]
+         ["--pre-auth-cookie-force" :pre-auth-cookie-force? :boolean false full-only true wired-enforcing]
+         ["--cell-shadow-mode" :cell-shadow-mode :string "disabled" full-only true wired-enforcing]
+         ["--ephemeral-keystore" :ephemeral-keystore? :boolean false cli-full true wired-enforcing]
+         ["--enable-datalog-service-gateway" :enable-datalog-service-gateway? :boolean false full-only true wired-enforcing]
+         ["--datalog-service-price-ech" :datalog-service-price-ech :long 100 full-only true wired-enforcing]
+         ["--datalog-service-settlement-mode" :datalog-service-settlement-mode :string "burn" full-only true wired-enforcing]
+         ["--datalog-service-advertise" :datalog-service-advertise? :boolean false full-only true wired-enforcing]]))
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -491,7 +258,9 @@
            principal-id sig-alg require-pqc-identity? require-pqc?
            require-pqc-validator-qc? validator-pqc-qc-ready?
            envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce?
-           pre-auth-cookie-enforce? pre-auth-cookie-force? cell-shadow-mode]}]
+           pre-auth-cookie-enforce? pre-auth-cookie-force? cell-shadow-mode
+           enable-datalog-service-gateway? datalog-service-gateway-enabled
+           datalog-service-settlement-mode]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
@@ -525,7 +294,10 @@
                                :else :shadow)
      :cell-shadow-mode (if (contains? allowed-cell-shadow-modes cell-shadow-mode)
                          cell-shadow-mode
-                         :disabled)}))
+                         :disabled)
+     :datalog-service-gateway-enabled (boolean (or enable-datalog-service-gateway? datalog-service-gateway-enabled))
+     :datalog-service-settlement-mode (let [m (or datalog-service-settlement-mode :burn)]
+                                        (if (keyword? m) m (keyword (str/lower-case (str/trim (str m))))))}))
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
@@ -561,7 +333,9 @@
      "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")
      "cell_shadow_mode" (name (if (contains? allowed-cell-shadow-modes (:cell-shadow-mode echo))
                                 (:cell-shadow-mode echo)
-                                :disabled))}))
+                                :disabled))
+     "datalog_service_gateway_enabled" (b :datalog-service-gateway-enabled)
+     "datalog_service_settlement_mode" (name (or (:datalog-service-settlement-mode echo) :burn))}))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),

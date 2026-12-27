@@ -152,6 +152,7 @@
               epoch-fn (assoc :epoch-fn epoch-fn)
               inband-fetcher (assoc :inband-snapshot-fetcher inband-fetcher)
               (:service-gateway-atom gw-ctx) (assoc :service-gateway-atom (:service-gateway-atom gw-ctx)
+                                                    :service-gateway-sign-fn (:service-gateway-sign-fn gw-ctx)
                                                     :service-gateway-wal-fn (:service-gateway-wal-fn gw-ctx)))
         tls-mgr (http-shell/init-tls-manager! {:state-dir state-dir
                                                :domain (or (:domain cfg) "localhost")})

@@ -9,9 +9,15 @@
      fsync `rpc-receipts.wal.edn`, registers `core.datalog` (`100 ECH`/read), persists settlement
      receipts, and preserves HWM + idempotent replay across cold restart.
    - Co-committed CLI/doc inventory check across `main.clj`, `full_node_main.cljs`, and `BIP-057`."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.cap.datalog :as cap-dl]
+            [bitecho.config.flags :as flags]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.shell.server-shared :as server-shared]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -298,4 +304,257 @@
          (is (or (str/includes? node-full "rpc-receipts.wal.edn")
                  (and (str/includes? node-full "node-shell/read-service-gateway-wal-lines!")
                       (str/includes? node-shell "rpc-receipts.wal.edn"))))
-         (is (str/includes? bip-doc "--enable-datalog-service-gateway"))))))
+         (is (str/includes? bip-doc "--enable-datalog-service-gateway"))
+         (is (str/includes? jvm-main ":service-gateway-sign-fn (:service-gateway-sign-fn gw-ctx)"))
+         (is (str/includes? node-full ":service-gateway-sign-fn (:service-gateway-sign-fn gw-ctx)"))))))
+
+;; =============================================================================
+;; 4. Gate HH-1a: PQC 0x03/0x04 + :rotation-registry + Cooperative Timeout + Rule 6
+;; =============================================================================
+
+(deftest prop-hh1a-pqc-caller-auth-receipt-and-rotation-test
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        prov-dsa (pqc/mldsa65-keygen dsa-prov)
+        prov-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key prov-dsa)))
+        prov-signer {:signer-alg :mldsa65 :signer-pk (:public-key prov-dsa) :signer-sk (:private-key prov-dsa) :principal-id prov-pid}
+        caller-dsa (pqc/mldsa65-keygen dsa-prov)
+        caller-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key caller-dsa)))
+        caller-signer {:signer-alg :mldsa65 :signer-pk (:public-key caller-dsa) :signer-sk (:private-key caller-dsa) :principal-id caller-pid}
+        ;; 0x04 2-of-3 multisig caller
+        ms-kps (mapv (fn [_] (pqc/mldsa65-keygen dsa-prov)) (range 3))
+        ms-desc-res (principal/build-mldsa65-multisig-descriptor 2 (mapv :public-key ms-kps))
+        ms-pid (:principal-id ms-desc-res)
+        ms-signer {:signer-alg :multisig-mldsa65
+                   :principal-id ms-pid
+                   :multisig-descriptor (:descriptor ms-desc-res)
+                   :member-signers (mapv (fn [kp]
+                                           {:signer-alg :mldsa65
+                                            :signer-pk (:public-key kp)
+                                            :signer-sk (:private-key kp)})
+                                         (take 2 ms-kps))}
+        ;; Classical Ed25519 caller rotated -> caller-pid
+        old-kp (crypto/generate-keypair)
+        old-pk (fressian/bytes->hex (:public old-kp))
+        rot-rec (:record (principal/sign-rotation-record
+                          {:prev-principal-id old-pk
+                           :prev-signer {:signer-alg :ed25519 :signer-pk (:public old-kp) :signer-sk (:private old-kp)}
+                           :new-principal-id caller-pid
+                           :new-signer caller-signer
+                           :epoch 100}))
+        rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))]
+    (testing "Generative check: PQC 0x03/0x04 caller-auth + receipt + :rotation-registry + :require-pqc-identity?"
+      (let [res (tc/quick-check
+                 12
+                 (prop/for-all [price (gen/choose 10 500)
+                                seq-n (gen/choose 1 20)
+                                mode (gen/elements [:burn :escrow])
+                                use-ms? gen/boolean
+                                req-pqc? gen/boolean]
+                               (let [active-pid (if use-ms? ms-pid caller-pid)
+                                     active-signer (if use-ms? ms-signer caller-signer)
+                                     rec-p (when (= :escrow mode) prov-pid)
+                                     spec (gw/make-native-datalog-service-spec
+                                           {:price-ech price :settlement-mode mode
+                                            :recipient-principal rec-p :advertise? true})
+                                     [gw0 _] (gw/transition-gateway
+                                              (gw/init-gateway-state {:provider-principal prov-pid :signing-configured? true})
+                                              {:type :register-service :service spec})
+                                     q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
+                                                                      :op :datalog-query
+                                                                      :current-epoch 500})
+                                     payload {:where '[[:e :a :v]] :n seq-n}
+                                     ca (gw/sign-caller-auth active-signer
+                                                             {:channel-id "ch-pqc-1"
+                                                              :holder active-pid
+                                                              :recipient-principal rec-p
+                                                              :settlement-mode mode
+                                                              :max-price-ech price
+                                                              :seq seq-n
+                                                              :quote-hash (:quote-hash q)
+                                                              :req-id (str "req-pqc-" seq-n)
+                                                              :payload-sha256 (gw/canonical-payload-sha256 payload)})
+                                     admit (gw/admit-native-datalog-gateway-request
+                                            gw0 {:sender active-pid
+                                                 :req-id (str "req-pqc-" seq-n)
+                                                 :payload payload
+                                                 :current-epoch 500
+                                                 :now-ms 1000
+                                                 :channel-id "ch-pqc-1"
+                                                 :channel-cap 5000
+                                                 :channel-expiry-epoch 2000
+                                                 :faucet-dac? false
+                                                 :require-pqc-identity? req-pqc?
+                                                 :rotation-registry rot-reg
+                                                 :payment {:dac-id "ch-pqc-1"
+                                                           :voucher-nonce (str "vn-" seq-n)
+                                                           :max-price-ech price
+                                                           :quote-binding (:quote q)
+                                                           :caller-auth ca}})
+                                     comp (when (:ok? admit)
+                                            (gw/complete-native-datalog-gateway-request
+                                             (:gateway admit)
+                                             {:lease-id (:lease-id admit)
+                                              :generation (:generation admit)
+                                              :ok? true
+                                              :result {:results [[1 :a "v"]] :count 1}
+                                              :fuel-used 4
+                                              :now-ms 1010
+                                              :current-epoch 500
+                                              :claim-deadline-epoch 1900
+                                              :provider-sign-fn (fn [msg]
+                                                                  (:proof (principal/sign-principal-proof
+                                                                           (assoc prov-signer :context :tx)
+                                                                           msg)))}))
+                                     rcpt (:settlement-receipt comp)
+                                     ver (when rcpt
+                                           (gw/verify-settlement-receipt
+                                            rcpt {:provider-pubkey prov-pid
+                                                  :rotation-registry rot-reg
+                                                  :require-pqc-identity? req-pqc?}))]
+                                 (and (true? (:ok? admit))
+                                      (true? (:ok? comp))
+                                      (map? (:provider-principal-proof rcpt))
+                                      (true? (:ok? ver))))))]
+        (is (true? (:result res)) (pr-str res))))
+
+    (testing ":rotation-registry matches rotated holder in resolve-local-channel-meta and verify-caller-auth"
+      (let [core-st {:spend-dacs {"dac-rot" {:dac-id "dac-rot" :holder old-pk :cap 500 :expiry-epoch 2000}}}
+            meta-no-reg (gw/resolve-local-channel-meta core-st "dac-rot" 500 {:sender caller-pid :settlement-mode :burn :require-explicit-holder? true})
+            meta-with-reg (gw/resolve-local-channel-meta core-st "dac-rot" 500 {:sender caller-pid :settlement-mode :burn :require-explicit-holder? true :rotation-registry rot-reg})]
+        (is (= 0 (:channel-cap meta-no-reg)))
+        (is (= 500 (:channel-cap meta-with-reg)))))
+
+    (testing ":require-pqc-identity? true rejects classical-only Ed25519 caller-auth fail-closed"
+      (let [q-hash (apply str (repeat 64 "a"))
+            p-sha (apply str (repeat 64 "b"))
+            ca-ed (gw/sign-caller-auth (:private old-kp)
+                                       {:channel-id "ch-ed"
+                                        :holder old-pk
+                                        :recipient-principal nil
+                                        :settlement-mode :burn
+                                        :max-price-ech 100
+                                        :seq 1
+                                        :quote-hash q-hash
+                                        :req-id "req-ed"
+                                        :payload-sha256 p-sha})
+            v-compat (gw/verify-caller-auth ca-ed {:channel-id "ch-ed" :holder old-pk :settlement-mode :burn
+                                                   :max-price-ech 100 :quote-hash q-hash :req-id "req-ed"
+                                                   :payload-sha256 p-sha :require-pqc-identity? false})
+            v-strict (gw/verify-caller-auth ca-ed {:channel-id "ch-ed" :holder old-pk :settlement-mode :burn
+                                                   :max-price-ech 100 :quote-hash q-hash :req-id "req-ed"
+                                                   :payload-sha256 p-sha :require-pqc-identity? true})]
+        (is (true? (:ok? v-compat)))
+        (is (false? (:ok? v-strict)))
+        (is (= :rpc-pqc-identity-required (:error v-strict)))))))
+
+(deftest hh1a-server-shared-pqc-sign-fn-test
+  (testing "maybe-init-native-datalog-service-gateway! uses PQC :principal-id + :mldsa65-keypair when present, else Ed25519"
+    (let [dsa-kp (pqc/mldsa65-keygen (pqc/default-mldsa65-provider))
+          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))
+          ed-kp (crypto/generate-keypair)
+          ed-pk (fressian/bytes->hex (:public ed-kp))
+          pqc-ident {:pubkey-hex ed-pk :privkey-bytes (:private ed-kp)
+                     :principal-id pid :mldsa65-keypair dsa-kp}
+          gw-pqc (server-shared/maybe-init-native-datalog-service-gateway!
+                  {:cfg {:enable-datalog-service-gateway? true :state-dir "/tmp/hh1a-pqc"}
+                   :ident pqc-ident
+                   :make-atom-fn atom
+                   :append-wal-fn (fn [_ _] {:ok? true})
+                   :now-ms 1000})
+          msg (fressian/encode-canonical ["test-msg"])
+          proof ((:service-gateway-sign-fn gw-pqc) msg)
+          v-pqc (principal/verify-principal-proof pid msg proof (pqc/default-mldsa65-provider) {:context :tx})]
+      (is (= pid (:provider-principal @(:service-gateway-atom gw-pqc))))
+      (is (map? proof))
+      (is (= :mldsa65 (:signer-alg proof)))
+      (is (true? (:ok? v-pqc))))))
+
+(deftest prop-hh1a-cooperative-query-timeout-test
+  (testing "Generative check: run-mode-b-server-query triggers :rpc-eval-timeout when :now-ms-fn exceeds :max-eval-ms"
+    (let [res (tc/quick-check
+               20
+               (prop/for-all [max-ms (gen/choose 10 200)
+                              over-ms (gen/choose 1 500)]
+                             (let [t0 10000
+                                   calls (atom 0)
+                                   now-fn #(let [n (swap! calls inc)]
+                                             (if (> n 1) (+ t0 max-ms over-ms) t0))
+                                   datoms (mapv (fn [i] [i :k (str "v" i)]) (range 10))
+                                   r-to (cap-dl/run-mode-b-server-query
+                                         nil nil
+                                         {:node-role :relay
+                                          :trusted-socket-addr "127.0.0.1"
+                                          :query {:where []}
+                                          :datoms datoms
+                                          :paid? true
+                                          :now-ms t0
+                                          :now-ms-fn now-fn
+                                          :limits (assoc cap-dl/default-datalog-limits :max-eval-ms max-ms)})
+                                   r-ok (cap-dl/run-mode-b-server-query
+                                         nil nil
+                                         {:node-role :relay
+                                          :trusted-socket-addr "127.0.0.1"
+                                          :query {:where []}
+                                          :datoms datoms
+                                          :paid? true
+                                          :now-ms t0
+                                          :now-ms-fn (constantly t0)
+                                          :limits (assoc cap-dl/default-datalog-limits :max-eval-ms max-ms)})]
+                               (and (false? (:ok? r-to))
+                                    (= 504 (:status r-to))
+                                    (= :rpc-eval-timeout (:error r-to))
+                                    (true? (:ok? r-ok))))))]
+      (is (true? (:result res)) (pr-str res))))
+
+  (testing "server-ctx vector :datalog-query forwards :now-ms-fn and :timeout-ms into dq/q"
+    (let [ticks (atom 0)
+          now-fn #(let [n (swap! ticks inc)] (* n 10000))
+          dl-atom (atom (cap-dl/init-datalog-conn))
+          def-atom (atom {})
+          sub-st {:subnet-id "devnet.bitecho.org"
+                  :data {:pointers {"p1" {:pointer/path "p1" :pointer/target (apply str (repeat 64 "a")) :pointer/seq 1 :pointer/authority (apply str (repeat 64 "b"))}}}}
+          ctx (server-ctx/build-server-rpc-ctx
+               {:runtime-name :test
+                :config {:subnet-id "devnet.bitecho.org"
+                         :datalog-limits (assoc cap-dl/default-datalog-limits :max-eval-ms 50)}
+                :subnet-read-fn (constantly sub-st)
+                :current-epoch-fn (constantly 100)
+                :now-ms-fn now-fn
+                :dl-run-fn (fn [dl-req _cfg]
+                             (server-shared/run-mode-b-datalog-step!
+                              dl-atom def-atom (dissoc dl-req :now-ms-fn) {}))})
+          handler (get-in ctx [:handlers :datalog-query])
+          res (handler {:datalog '[:find ?e ?v :where [?e :pointer/path ?v]]}
+                       {:sender nil :trusted-socket-addr "127.0.0.1" :now-ms 1000})]
+      (is (false? (:ok? res)))
+      (is (= :query-budget-exceeded (:error res))))))
+
+(deftest hh1a-rule6-flag-registry-and-statusz-observability-test
+  (testing "Rule 6: datalog service gateway flags registered in flag-registry (default-OFF) and echoed in security-flags & /statusz"
+    (let [reg-map (into {} (map (juxt :flag identity) flags/flag-registry))]
+      (is (= false (get-in reg-map ["--enable-datalog-service-gateway" :default])))
+      (is (= 100 (get-in reg-map ["--datalog-service-price-ech" :default])))
+      (is (= "burn" (get-in reg-map ["--datalog-service-settlement-mode" :default])))
+      (is (= false (get-in reg-map ["--datalog-service-advertise" :default]))))
+    (let [echo-off (flags/build-security-flags-echo {})
+          wire-off (flags/security-flags->wire echo-off)
+          echo-on (flags/build-security-flags-echo {:enable-datalog-service-gateway? true
+                                                    :datalog-service-settlement-mode :escrow})
+          wire-on (flags/security-flags->wire echo-on)
+          sz (server-shared/build-full-node-statusz-payload
+              {:cfg {:enable-datalog-service-gateway? false :datalog-service-settlement-mode :burn}
+               :rt {} :sub {} :fin-ep 10 :egress 0 :memory {} :rt-metrics {} :ab-dm {} :pt-reg {}
+               :tcp-socket-wraps 0 :open-fds 0 :shell-summaries {} :telem-missing-cnt 0 :all-missing []
+               :agent-conns-cnt 0 :live-agent-conns-cnt 0 :ice-pwds-cnt 0 :hot-blob-bytes 0
+               :relay-q-bytes 0 :dc-q-bytes 0 :scratch-ab-bytes 0 :st-ab-bytes 0 :dc-sess-ab-bytes 0
+               :tls-ab-bytes 0 :mem-acct {} :storage-metering-state {} :voucher-ledger-state {} :now-ms 1000})]
+      (is (false? (:datalog-service-gateway-enabled echo-off)))
+      (is (= :burn (:datalog-service-settlement-mode echo-off)))
+      (is (false? (get wire-off "datalog_service_gateway_enabled")))
+      (is (= "burn" (get wire-off "datalog_service_settlement_mode")))
+      (is (true? (:datalog-service-gateway-enabled echo-on)))
+      (is (= :escrow (:datalog-service-settlement-mode echo-on)))
+      (is (true? (get wire-on "datalog_service_gateway_enabled")))
+      (is (= "escrow" (get wire-on "datalog_service_settlement_mode")))
+      (is (false? (get-in sz [:security_flags "datalog_service_gateway_enabled"])))
+      (is (= "burn" (get-in sz [:security_flags "datalog_service_settlement_mode"]))))))

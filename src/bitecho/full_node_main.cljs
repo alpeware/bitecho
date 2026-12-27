@@ -3056,7 +3056,10 @@
                     dl-atom def-atom dl-req {:datalog-limits (:datalog-limits base-cfg)}))
       :dl-query-fn (fn [db q paid?]
                      (try
-                       (dq/q db q {:allow-partial? true :allow-full-scan? paid?})
+                       (dq/q db q {:allow-partial? true
+                                   :allow-full-scan? paid?
+                                   :now-ms-fn #(.now js/Date)
+                                   :timeout-ms (long (or (get-in base-cfg [:datalog-limits :max-eval-ms]) 5000))})
                        (catch :default e
                          (log-diag! :datalog-query-eval-failed :detail (if e (.-message e) "unknown"))
                          {:ok? false :error :invalid-datalog-query})))
@@ -6029,6 +6032,7 @@
                         :tls-ctx-atom tls-ctx-atom
                         :tls-pem-atom tls-pem-atom}
                  (:service-gateway-atom gw-ctx) (assoc :service-gateway-atom (:service-gateway-atom gw-ctx)
+                                                       :service-gateway-sign-fn (:service-gateway-sign-fn gw-ctx)
                                                        :service-gateway-wal-fn (:service-gateway-wal-fn gw-ctx)))
             _ (reset! rt-atom rt)
             ;; BIP-024 §2.5 (F4): Consume --cold-root-recovery-cid on Node infra-node startup

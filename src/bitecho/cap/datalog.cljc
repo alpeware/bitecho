@@ -1051,7 +1051,7 @@
    5. Settles slot & evicts ephemeral anon key, packaging `{:tuples :basis :proofs :chain-state-qc :fuel-used :scanned}`."
   [conn-st defense-st {:keys [node-role verified-sender trusted-socket-addr query datoms
                               proofs-by-cid basis chain-state-qc paid? voucher-balance
-                              now-ms hmac-salt limits on-eval-timeout? ech-cost-opts
+                              now-ms now-ms-fn hmac-salt limits on-eval-timeout? ech-cost-opts
                               require-paid?]}]
   (let [eff-conn (if (and (map? conn-st) (map? (:datalog conn-st)) (map? (:limits conn-st)))
                    conn-st
@@ -1164,16 +1164,25 @@
                      :defense-state def1
                      :effects (into def-effs fx-set)
                      :charged-ech 0})
-                  (let [scan-out (loop [c cur0]
-                                   (let [[tag payload] (scan-step c)]
-                                     (if (= :more tag) (recur payload) payload)))
+                  (let [max-eval-ms (long (or (get-in c-start [:limits :max-eval-ms]) 5000))
+                        t0-ms (when (fn? now-ms-fn) (long (now-ms-fn)))
+                        scan-out (loop [c cur0]
+                                   (if (and t0-ms
+                                            (> (- (long (now-ms-fn)) t0-ms) max-eval-ms))
+                                     {:ok? false :timed-out? true :fuel-used (long (or (:fuel-used c) 0)) :scanned (long (or (:scanned c) 0))}
+                                     (let [[tag payload] (scan-step c)]
+                                       (if (= :more tag) (recur payload) payload))))
+                        timed-out? (or (true? on-eval-timeout?)
+                                       (true? (:timed-out? scan-out))
+                                       (and t0-ms
+                                            (> (- (long (now-ms-fn)) t0-ms) max-eval-ms)))
                         fuel-used (long (or (:fuel-used scan-out) 0))
                         scanned (long (or (:scanned scan-out) fuel-used))
                         cost (if (true? paid?)
                                (datalog-scan-ech-cost fuel-used ech-cost-opts)
                                0)]
                     (cond
-                      (true? on-eval-timeout?)
+                      timed-out?
                       (let [[c-to fx-to] (transition c-start {:type :eval-timeout
                                                               :session-id sid
                                                               :generation eff-gen

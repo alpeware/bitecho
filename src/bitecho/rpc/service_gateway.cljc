@@ -19,6 +19,7 @@
   (:require
    [bitecho.core.storage :as core-storage]
    [bitecho.crypto :as crypto]
+   [bitecho.crypto.pqc :as pqc]
    [bitecho.crypto.principal :as principal]
    [bitecho.economy.cell-shadow :as cell-shadow]
    [bitecho.fressian :as fressian]
@@ -167,13 +168,84 @@
     :req-id (str req-id)
     :payload-sha256 (norm-cid64 payload-sha256)}])
 
+(def ^:private principal-proof-context
+  "Domain-separated principal proof context for BIP-057 caller-auth and settlement receipts."
+  :tx)
+
+(defn- principals-match?
+  [a b rotation-registry]
+  (cond
+    (and (nil? a) (nil? b)) true
+    (or (nil? a) (nil? b)) false
+    (principal/principal-equal? a b rotation-registry) true
+    :else (= (rpc/canonical-principal-str a) (rpc/canonical-principal-str b))))
+
+(defn- sign-principal-proof-for-gateway
+  [signer msg]
+  (let [dsa-prov (or (:dsa-provider signer) (pqc/default-mldsa65-provider))]
+    (if (= :multisig-mldsa65 (:signer-alg signer))
+      (let [mps (or (:member-proofs signer)
+                    (mapv (fn [ms]
+                            (:proof (principal/sign-principal-proof
+                                     (assoc ms :context principal-proof-context)
+                                     msg
+                                     dsa-prov)))
+                          (:member-signers signer)))]
+        {:principal-id (:principal-id signer)
+         :signer-alg :multisig-mldsa65
+         :multisig-descriptor (:multisig-descriptor signer)
+         :member-proofs mps
+         :context principal-proof-context})
+      (:proof (principal/sign-principal-proof
+               (assoc signer :context principal-proof-context)
+               msg
+               dsa-prov)))))
+
+(defn- verify-gateway-principal-proof
+  [proof expected-principal msg {:keys [rotation-registry require-pqc-identity?]}]
+  (cond
+    (not (map? proof))
+    {:ok? false :error :invalid-principal-proof}
+
+    (and (true? require-pqc-identity?)
+         (not (principal/pqc-signer-alg? (:signer-alg proof))))
+    {:ok? false :error :rpc-pqc-identity-required}
+
+    :else
+    (let [proof-pid (or (:principal-id proof) expected-principal)]
+      (if-not (principals-match? proof-pid expected-principal rotation-registry)
+        {:ok? false :error :principal-mismatch}
+        (principal/verify-principal-proof
+         proof-pid msg proof (pqc/default-mldsa65-provider)
+         {:context principal-proof-context
+          :allow-v0? (not (true? require-pqc-identity?))})))))
+
 (defn sign-caller-auth
-  "Signs a caller payment authorization (`:caller-auth`) over canonical Fressian bytes."
-  [privkey-bytes auth-map]
+  "Signs a caller payment authorization (`:caller-auth`) over canonical Fressian bytes.
+   Accepts a PQC/principal signer map (`0x03` `:mldsa65`, `0x04` `:multisig-mldsa65`,
+   `:hybrid-ed25519-mldsa65`, or `:ed25519` -> `:principal-proof` under `:tx` context),
+   a 1-arg signer fn, or raw Ed25519 private key bytes."
+  [signer-or-privkey auth-map]
   (let [canonical-map (second (canonical-caller-auth-payload auth-map))
         msg (fressian/encode-canonical (canonical-caller-auth-payload canonical-map))
-        sig-hex (fressian/bytes->hex (crypto/sign privkey-bytes msg))]
-    (assoc canonical-map :sig sig-hex :holder-pubkey (str (:holder auth-map)))))
+        holder-str (str (:holder auth-map))]
+    (cond
+      (map? signer-or-privkey)
+      (assoc canonical-map
+             :principal-proof (sign-principal-proof-for-gateway signer-or-privkey msg)
+             :holder-pubkey holder-str)
+
+      (fn? signer-or-privkey)
+      (let [v (signer-or-privkey msg)]
+        (if (map? v)
+          (assoc canonical-map :principal-proof v :holder-pubkey holder-str)
+          (assoc canonical-map
+                 :sig (if (string? v) v (fressian/bytes->hex v))
+                 :holder-pubkey holder-str)))
+
+      :else
+      (let [sig-hex (fressian/bytes->hex (crypto/sign signer-or-privkey msg))]
+        (assoc canonical-map :sig sig-hex :holder-pubkey holder-str)))))
 
 (defn- hex->pk-bytes
   [pk-str]
@@ -184,20 +256,23 @@
              (catch #?(:clj Throwable :cljs :default) _ nil))))))
 
 (defn verify-caller-auth
-  "Verifies a caller-signed `:caller-auth` against expected request/quote/payload fields (`Axiom M1`)."
-  [caller-auth {:keys [channel-id holder recipient-principal settlement-mode max-price-ech quote-hash req-id payload-sha256]}]
+  "Verifies a caller-signed `:caller-auth` against expected request/quote/payload fields (`Axiom M1`).
+   Supports PQC `0x03`/`0x04` `echp1...` callers via `:principal-proof` (`:tx` context) and
+   `:rotation-registry` equivalence; preserves Ed25519 compatibility unless `:require-pqc-identity?` is true."
+  [caller-auth {:keys [channel-id holder recipient-principal settlement-mode max-price-ech
+                       quote-hash req-id payload-sha256 rotation-registry require-pqc-identity?]}]
   (if-not (map? caller-auth)
     {:ok? false :error :rpc-caller-auth-missing}
-    (let [sig-hex (:sig caller-auth)
+    (let [pproof (:principal-proof caller-auth)
+          has-proof? (map? pproof)
+          sig-hex (:sig caller-auth)
           pk-hex (or (:holder-pubkey caller-auth) (:holder caller-auth))
-          pk-bytes (hex->pk-bytes pk-hex)
-          sig-bytes (hex->pk-bytes sig-hex)
+          pk-bytes (when-not has-proof? (hex->pk-bytes pk-hex))
+          sig-bytes (when-not has-proof? (hex->pk-bytes sig-hex))
           auth-seq (:seq caller-auth)
-          auth-max (:max-price-ech caller-auth)
-          exp-holder (rpc/canonical-principal-str holder)
-          exp-rec (when recipient-principal (rpc/canonical-principal-str recipient-principal))]
+          auth-max (:max-price-ech caller-auth)]
       (cond
-        (not (and pk-bytes sig-bytes))
+        (and (not has-proof?) (not (and pk-bytes sig-bytes)))
         {:ok? false :error :rpc-caller-auth-invalid}
 
         (not (safe-pos-seq? auth-seq))
@@ -207,17 +282,29 @@
         {:ok? false :error :rpc-caller-auth-invalid-price}
 
         (or (not= (str (:channel-id caller-auth)) (str channel-id))
-            (not= (rpc/canonical-principal-str (:holder caller-auth)) exp-holder)
-            (not= (rpc/canonical-principal-str pk-hex) exp-holder)
-            (not= (when (:recipient-principal caller-auth)
-                    (rpc/canonical-principal-str (:recipient-principal caller-auth)))
-                  exp-rec)
+            (not (principals-match? (:holder caller-auth) holder rotation-registry))
+            (and (not has-proof?) (not (principals-match? pk-hex holder rotation-registry)))
+            (not (principals-match? (:recipient-principal caller-auth) recipient-principal rotation-registry))
             (not= (:settlement-mode caller-auth) settlement-mode)
             (not= (long auth-max) (long max-price-ech))
             (not= (norm-cid64 (:quote-hash caller-auth)) (norm-cid64 quote-hash))
             (not= (str (:req-id caller-auth)) (str req-id))
             (not= (norm-cid64 (:payload-sha256 caller-auth)) (norm-cid64 payload-sha256)))
         {:ok? false :error :rpc-caller-auth-mismatch}
+
+        has-proof?
+        (let [msg (fressian/encode-canonical (canonical-caller-auth-payload caller-auth))
+              vres (verify-gateway-principal-proof
+                    pproof holder msg
+                    {:rotation-registry rotation-registry
+                     :require-pqc-identity? require-pqc-identity?})]
+          (cond
+            (:ok? vres) {:ok? true :seq (long auth-seq) :max-price-ech (long auth-max)}
+            (= :rpc-pqc-identity-required (:error vres)) {:ok? false :error :rpc-pqc-identity-required}
+            :else {:ok? false :error :rpc-caller-auth-invalid-sig}))
+
+        (true? require-pqc-identity?)
+        {:ok? false :error :rpc-pqc-identity-required}
 
         :else
         (let [msg (fressian/encode-canonical (canonical-caller-auth-payload caller-auth))
@@ -243,50 +330,55 @@
 
 (defn- settlement-receipt-signing-body
   [receipt]
-  (dissoc receipt :provider-sig))
+  (dissoc receipt :provider-sig :provider-principal-proof))
 
 (defn sign-settlement-receipt
   "Signs a `bitecho.rpc.settlement-receipt/v1` body with a transient provider signer
-   (either a 1-arg `(fn [msg-bytes] -> sig-bytes-or-hex)` or raw Ed25519 private key bytes).
+   (1-arg `(fn [msg-bytes] -> proof-map | sig-bytes | sig-hex)`, PQC/principal signer map,
+   or raw Ed25519 private key bytes). Attaches `:provider-principal-proof` for principal proofs
+   or `:provider-sig` hex for classical Ed25519.
    BIP-059 S0: never reads private key material from reducer state."
   [provider-signer-or-privkey receipt-body]
   (let [body (assoc receipt-body :schema settlement-receipt-schema)
         msg (fressian/encode-canonical ["bitecho-rpc-settlement-receipt-v1" (settlement-receipt-signing-body body)])
         sig-val (cond
                   (fn? provider-signer-or-privkey) (provider-signer-or-privkey msg)
+                  (map? provider-signer-or-privkey) (sign-principal-proof-for-gateway provider-signer-or-privkey msg)
                   (some? provider-signer-or-privkey) (crypto/sign provider-signer-or-privkey msg)
-                  :else nil)
-        sig-hex (when (some? sig-val)
-                  (if (string? sig-val) sig-val (fressian/bytes->hex sig-val)))]
-    (assoc body :provider-sig sig-hex)))
+                  :else nil)]
+    (if (map? sig-val)
+      (assoc body :provider-principal-proof sig-val)
+      (let [sig-hex (when (some? sig-val)
+                      (if (string? sig-val) sig-val (fressian/bytes->hex sig-val)))]
+        (assoc body :provider-sig sig-hex)))))
 
 (defn verify-settlement-receipt
   "Verifies a dual-signed `bitecho.rpc.settlement-receipt/v1`:
-   - Both `:caller-auth` AND `:provider-sig` must verify cryptographically (`Twin A H2`).
-   - Canonical `:provider-principal == provider-pubkey` and recomputed `:receipt-id == compute-receipt-id` (`Lumen M3`).
+   - Both `:caller-auth` AND `:provider-sig` / `:provider-principal-proof` must verify cryptographically (`Twin A H2`).
+   - Canonical `:provider-principal == provider-pubkey` (with `:rotation-registry`) and recomputed `:receipt-id == compute-receipt-id` (`Lumen M3`).
    - `actual-charge-ech <= quoted-ceiling-ech <= MAX_SAFE_INTEGER`.
    - For `:escrow`, enforces overflow-safe `quot`/`rem` `burn-ech >= ceil(actual * 2500 / 10000)` and exact conservation (`Lumen H1`).
    - For `:burn`, enforces `burn-ech == actual` and `provider-credit-ech == 0` (`Lumen M3`)."
-  [receipt {:keys [provider-pubkey]}]
+  [receipt {:keys [provider-pubkey rotation-registry require-pqc-identity?]}]
   (if-not (map? receipt)
     {:ok? false :error :invalid-receipt}
-    (let [pk-bytes (hex->pk-bytes provider-pubkey)
-          sig-bytes (hex->pk-bytes (:provider-sig receipt))
+    (let [prov-proof (:provider-principal-proof receipt)
+          has-prov-proof? (map? prov-proof)
+          pk-bytes (when-not has-prov-proof? (hex->pk-bytes provider-pubkey))
+          sig-bytes (when-not has-prov-proof? (hex->pk-bytes (:provider-sig receipt)))
           actual (:actual-charge-ech receipt)
           ceiling (:quoted-ceiling-ech receipt)
           burn-ech (:burn-ech receipt)
           credit-ech (:provider-credit-ech receipt)
-          mode (:settlement-mode receipt)
-          exp-prov (rpc/canonical-principal-str provider-pubkey)
-          rec-prov (rpc/canonical-principal-str (:provider-principal receipt))]
+          mode (:settlement-mode receipt)]
       (cond
         (not= settlement-receipt-schema (:schema receipt))
         {:ok? false :error :invalid-receipt-schema}
 
-        (not (and pk-bytes sig-bytes))
+        (and (not has-prov-proof?) (not (and pk-bytes sig-bytes)))
         {:ok? false :error :invalid-provider-sig}
 
-        (or (nil? exp-prov) (not= rec-prov exp-prov))
+        (not (principals-match? (:provider-principal receipt) provider-pubkey rotation-registry))
         {:ok? false :error :provider-principal-mismatch}
 
         (not= (:receipt-id receipt) (compute-receipt-id receipt))
@@ -323,16 +415,33 @@
                        :max-price-ech ceiling
                        :quote-hash (:quote-hash receipt)
                        :req-id (:req-id receipt)
-                       :payload-sha256 (:payload-sha256 receipt)})
+                       :payload-sha256 (:payload-sha256 receipt)
+                       :rotation-registry rotation-registry
+                       :require-pqc-identity? require-pqc-identity?})
               msg (fressian/encode-canonical ["bitecho-rpc-settlement-receipt-v1" (settlement-receipt-signing-body receipt)])
-              prov-ok? (try (boolean (crypto/verify pk-bytes msg sig-bytes))
-                            (catch #?(:clj Throwable :cljs :default) _ false))]
+              prov-res (cond
+                         has-prov-proof?
+                         (verify-gateway-principal-proof
+                          prov-proof provider-pubkey msg
+                          {:rotation-registry rotation-registry
+                           :require-pqc-identity? require-pqc-identity?})
+
+                         (true? require-pqc-identity?)
+                         {:ok? false :error :rpc-pqc-identity-required}
+
+                         :else
+                         (if (try (boolean (crypto/verify pk-bytes msg sig-bytes))
+                                  (catch #?(:clj Throwable :cljs :default) _ false))
+                           {:ok? true}
+                           {:ok? false :error :invalid-provider-sig}))]
           (cond
             (not (:ok? ca-res))
             {:ok? false :error (:error ca-res)}
 
-            (not prov-ok?)
-            {:ok? false :error :invalid-provider-sig}
+            (not (:ok? prov-res))
+            {:ok? false :error (if (= :rpc-pqc-identity-required (:error prov-res))
+                                 :rpc-pqc-identity-required
+                                 :invalid-provider-sig)}
 
             :else
             {:ok? true :receipt-id (:receipt-id receipt)}))))))
@@ -679,7 +788,9 @@
                            :max-price-ech max-p
                            :quote-hash q-hash
                            :req-id req-id
-                           :payload-sha256 payload-sha})
+                           :payload-sha256 payload-sha
+                           :rotation-registry (:rotation-registry event)
+                           :require-pqc-identity? (:require-pqc-identity? event)})
                   prior-hwm (long (get-in state [:channel-hwm channel-id :seq] 0))
                   prior-spent (long (get-in state [:channel-hwm channel-id :spent] 0))
                   in-flight-ech (active-reserved-for-channel state channel-id)
@@ -1160,7 +1271,7 @@
    - For `:escrow` mode, requires a real local escrow entry (NEVER falls back to an un-escrowed Spend-DAC)."
   ([core-st channel-id current-epoch]
    (resolve-local-channel-meta core-st channel-id current-epoch nil))
-  ([core-st channel-id current-epoch {:keys [sender settlement-mode require-explicit-holder?]}]
+  ([core-st channel-id current-epoch {:keys [sender settlement-mode require-explicit-holder? rotation-registry]}]
    (let [ch-id (when (and (string? channel-id) (not (str/blank? channel-id))) channel-id)
          cur-ep (long (or current-epoch 0))
          sender-norm (canonical-principal-key sender)
@@ -1184,7 +1295,7 @@
                         (cond
                           (nil? sender-norm) true
                           (nil? h) (not (true? require-explicit-holder?))
-                          :else (= h sender-norm))))
+                          :else (principals-match? h sender-norm rotation-registry))))
          escrow-valid? (and (map? escrow-entry)
                             (not (true? (:refunded? escrow-entry)))
                             (holder-ok? escrow-entry))
