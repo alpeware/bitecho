@@ -2933,26 +2933,35 @@
   ([node opts]
    (resolve-browser-bootstrap-verify-opts node opts config/default-devnet-bootstrap-authorities))
   ([node opts default-authority]
-   (let [fallback (or default-authority config/default-devnet-bootstrap-authorities)
-         explicit-auths (or (kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (get-in node [:light-state :trusted-authority-pubkeys]))
-         single-auth (or (kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (get-in node [:light-state :trusted-directory-pubkey]) fallback)
-         auth (cond
-                (and (coll? explicit-auths) (seq explicit-auths))
-                (into #{} (keep (fn [x] (when (string? x) (str/trim x)))) explicit-auths)
+   (let [ls (:light-state node)
+         fallback (or default-authority config/default-devnet-bootstrap-authorities)
+         explicit-auths (or (kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (:trusted-authority-pubkeys ls))
+         single-auth (or (kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (:trusted-directory-pubkey ls) fallback)]
+     {:authority (cond
+                   (and (coll? explicit-auths) (seq explicit-auths))
+                   (into #{} (keep #(when (string? %) (str/trim %))) explicit-auths)
+                   (string? single-auth) (str/trim single-auth)
+                   :else fallback)
+      :require-pqc-identity? (boolean (or (kget opts :require-pqc-identity? :requirePqcIdentity) (:require-pqc-identity? node) (:require-pqc-identity? ls)))})))
 
-                (string? single-auth)
-                (str/trim single-auth)
-
-                :else fallback)
-         req-pqc-id? (boolean
-                      (if (contains? opts :require-pqc-identity?)
-                        (:require-pqc-identity? opts)
-                        (if (contains? opts :requirePqcIdentity)
-                          (:requirePqcIdentity opts)
-                          (or (:require-pqc-identity? node)
-                              (get-in node [:light-state :require-pqc-identity?])))))]
-     {:authority auth
-      :require-pqc-identity? req-pqc-id?})))
+(defn resolve-connect-mesh-bootstrap
+  "Verifies the effective bootstrap descriptor for `connect-mesh`.
+   When no explicit `:bootstrap` or authority override is passed in `opts-map` and a stale
+   persisted IndexedDB `:bootstrap` / `:trusted-directory-pubkey` fails verification (e.g.
+   post Gen-1 -> Gen-2 cutover), falls back to the verified bundled `default-desc` against
+   `default-auth` and sets `:stale-replaced? true` for counted Rule 5 diagnostics."
+  [cur-node opts-map default-desc default-auth cur-epoch verify-fn]
+  (let [exp-desc (:bootstrap opts-map)
+        v-opts (resolve-browser-bootstrap-verify-opts cur-node opts-map default-auth)
+        v-req (select-keys v-opts [:require-pqc-identity?])
+        desc (or exp-desc (get-in cur-node [:light-state :bootstrap]) default-desc)
+        v-res (verify-fn (:authority v-opts) desc cur-epoch v-req)
+        fb-res (when-not (or (:ok? v-res) exp-desc
+                             (kget opts-map :trusted-authority-pubkeys :trustedAuthorityPubkeys :authority-pubkey :authorityPubkey))
+                 (verify-fn default-auth default-desc cur-epoch v-req))]
+    (if (:ok? fb-res)
+      {:v-res fb-res :descriptor default-desc :stale-replaced? true :stale-error (:error v-res)}
+      {:v-res v-res :descriptor desc :stale-replaced? false})))
 
 ;; =============================================================================
 ;; 11. Pure Browser CLI Execution Interface (Priority 4 / Rules 1, 2, 5, 6)

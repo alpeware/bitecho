@@ -2488,17 +2488,17 @@
   (notify-ui-listeners!))
 
 (defn- fail-connect-mesh!
-  [err-diag cause-str]
-  (when-let [na @active-node-atom]
-    (swap! na (fn [st]
-                (-> st
-                    (update-in [:light-state :diagnostics err-diag] inc0)
-                    (assoc-in [:light-state :diagnostics :last-error]
-                              (if (= err-diag :untrusted-bootstrap-descriptor)
-                                (str "untrusted-bootstrap-descriptor:" cause-str)
-                                cause-str)))))
-    (notify-ui-listeners!))
-  (clj->js {:ok false :error (name err-diag) :cause cause-str}))
+  [err-diag cause]
+  (let [cause-str (cond (keyword? cause) (name cause) (some? cause) (str cause) :else (name err-diag))]
+    (when-let [na @active-node-atom]
+      (swap! na #(-> %
+                     (update-in [:light-state :diagnostics err-diag] inc0)
+                     (assoc-in [:light-state :diagnostics :last-error]
+                               (if (= err-diag :untrusted-bootstrap-descriptor)
+                                 (str "untrusted-bootstrap-descriptor:" cause-str)
+                                 cause-str))))
+      (notify-ui-listeners!))
+    (clj->js {:ok false :error (name err-diag) :cause cause-str})))
 
 (defn connect-mesh
   "Connects live browser light-node to Bitecho devnet mesh via WebRTC DataChannels.
@@ -2508,56 +2508,49 @@
   ([opts]
    (let [opts-map (js-opts->map opts)
          cur-node (when-let [na @active-node-atom] @na)
-         target-desc (or (:bootstrap opts-map)
-                         (get-in cur-node [:light-state :bootstrap])
-                         default-bootstrap-descriptor)
-         v-opts (browser/resolve-browser-bootstrap-verify-opts
-                 cur-node
-                 opts-map
-                 config/default-devnet-bootstrap-authorities)
-         ;; Use caller-supplied epoch or synced node finalized epoch when available;
-         ;; pre-sync default is 0 (0 skips expiry checks until initial network epoch sync).
-         cur-epoch (long (or (browser/kget opts-map :currentEpoch :current-epoch :epoch) (get-in cur-node [:light-state :finalized-epoch]) (get-in cur-node [:light-state :current-epoch]) 0))
+         ls (:light-state cur-node)
+         cur-epoch (long (or (browser/kget opts-map :currentEpoch :current-epoch :epoch) (:finalized-epoch ls) (:current-epoch ls) 0))
          tr-boot (verify-browser-boot-trusted-root opts-map)
-         v-res (hub-fed/verify-bootstrap-descriptor
-                (:authority v-opts)
-                target-desc
-                cur-epoch
-                (select-keys v-opts [:require-pqc-identity?]))]
+         boot-sel (browser/resolve-connect-mesh-bootstrap
+                   cur-node opts-map default-bootstrap-descriptor
+                   config/default-devnet-bootstrap-authorities cur-epoch
+                   hub-fed/verify-bootstrap-descriptor)
+         v-res (:v-res boot-sel)]
      (cond
        (not (:ok? tr-boot))
-       (let [err-key (:error tr-boot)]
-         (fail-connect-mesh! :trusted-root-manifest-unavailable
-                             (if (keyword? err-key) (name err-key) (str (or err-key "trusted-root-manifest-unavailable")))))
+       (fail-connect-mesh! :trusted-root-manifest-unavailable (:error tr-boot))
 
        (not (:ok? v-res))
-       (let [err-key (:error v-res)]
-         (fail-connect-mesh! :untrusted-bootstrap-descriptor
-                             (cond (keyword? err-key) (name err-key) (some? err-key) (str err-key) :else "unknown")))
+       (fail-connect-mesh! :untrusted-bootstrap-descriptor (or (:error v-res) "unknown"))
 
        :else
        (let [node-atom (or @active-node-atom (init-node nil))
+             peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+             vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")
              _ (clear-mesh-timers!)
              _ (close-all-mesh-peer-transports! node-atom "connect-mesh-reset")
-             _ (swap! node-atom (fn [curr]
-                                  (let [prev-tgen (long (or (get-in curr [:redial-state :timer-generation]) 0))
-                                        vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")]
-                                    (-> curr
-                                        (browser/apply-browser-env2-opts opts-map)
-                                        (assoc :active-channels {}
-                                               :user-disconnected? false
-                                               :redial-state (browser/initial-redial-state
-                                                              {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
-                                                               :timer-generation (inc prev-tgen)
-                                                               :visibility-state vis-str
-                                                               :dial-timeout-ms browser/default-redial-dial-timeout-ms
-                                                               :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms
-                                                               :max-concurrent 2
-                                                               :max-attempts 6}))
-                                        (assoc-in [:conn :phase] :dialing)))))
-             redial-timer-gen (long (or (get-in @node-atom [:redial-state :timer-generation]) 1))
+             st (swap! node-atom
+                       #(cond-> (-> %
+                                    (browser/apply-browser-env2-opts opts-map)
+                                    (assoc :active-channels {}
+                                           :user-disconnected? false
+                                           :redial-state (browser/initial-redial-state
+                                                          {:peers peers
+                                                           :timer-generation (inc (long (or (get-in % [:redial-state :timer-generation]) 0)))
+                                                           :visibility-state vis-str
+                                                           :dial-timeout-ms browser/default-redial-dial-timeout-ms
+                                                           :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms
+                                                           :max-concurrent 2
+                                                           :max-attempts 6}))
+                                    (assoc-in [:conn :phase] :dialing))
+                          (:stale-replaced? boot-sel)
+                          (-> (dissoc :trusted-directory-pubkey :trusted-authority-pubkeys)
+                              (update :light-state dissoc :trusted-directory-pubkey :trusted-authority-pubkeys)
+                              (assoc-in [:light-state :bootstrap] (:descriptor boot-sel))
+                              (update-in [:light-state :diagnostics :stale-persisted-bootstrap-replaced] inc0))))
+             redial-timer-gen (get-in st [:redial-state :timer-generation])
              _ (start-browser-auto-sync! node-atom)
-             _ (when-not (:relay-poll-timer @node-atom)
+             _ (when-not (:relay-poll-timer st)
                  (start-browser-relay-poll! node-atom))
              node1 (get default-bootstrap-nodes :node1)
              dial-validator!
@@ -2607,16 +2600,14 @@
              relay-origin (default-relay-origin)]
        ;; Dial all 6 validators (node1..ns3) through single-authority redial & mesh-conns
        ;; so single-in-flight dial cap applies to initial dials as well as redials (Wave 13A)
-         (let [eff-nodes (or (:nodes target-desc) default-bootstrap-nodes)
+         (let [eff-nodes (or (:nodes (:descriptor boot-sel)) default-bootstrap-nodes)
                now-ms (.now js/Date)]
-           (doseq [nid [:node1 :node2 :node3 :ns1 :ns2 :ns3]]
-             (when (get eff-nodes nid)
-               (dispatch-redial-event!
-                node-atom
-                {:type :dial-started :peer-id (name nid) :now-ms now-ms}
-                (fn [pid _default-cfg]
-                  (when-let [ncfg (or (get eff-nodes (keyword pid)) _default-cfg)]
-                    (dial-validator! pid ncfg)))))))
+           (doseq [pid peers :when (get eff-nodes (keyword pid))]
+             (dispatch-redial-event!
+              node-atom
+              {:type :dial-started :peer-id pid :now-ms now-ms}
+              #(when-let [ncfg (or (get eff-nodes (keyword %1)) %2)]
+                 (dial-validator! %1 ncfg)))))
        ;; Bounded auto-redial tick + HTTPS relay fallback when 0/6 mesh peers are open (BIP-020 Catch 2 & 3)
          (swap! browser-runtime-atom assoc :redial-timer
                 (js/setInterval
@@ -2641,7 +2632,7 @@
                    :dialing true
                    :status "connecting"
                    :targetNode "node1"
-                   :targetNodes ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                   :targetNodes peers
                    :ip (:ip node1)
                    :port (:agent-port node1)}))))))
 
@@ -7158,10 +7149,10 @@
                              (p-js {"ok" true
                                     "pubkey" (kp/public-key provider)
                                     "keystore_security_tier" (name tier)
-                                    "non_extractable" (boolean (contains? #{:webcrypto-non-extractable :webauthn-prf-non-extractable} tier))
+                                    "non_extractable" (contains? #{:webcrypto-non-extractable :webauthn-prf-non-extractable} tier)
                                     "webcrypto_available" (browser-webcrypto-available?)
                                     "webauthn_available" (browser-webauthn-available?)
-                                    "async_sign_supported" (boolean (satisfies? kp/IAsyncKeyProvider provider))})))))
+                                    "async_sign_supported" (satisfies? kp/IAsyncKeyProvider provider)})))))
                      "initWebCryptoKeyProvider"
                      (fn []
                        (with-node!

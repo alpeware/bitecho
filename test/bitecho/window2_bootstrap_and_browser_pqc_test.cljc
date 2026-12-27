@@ -587,3 +587,36 @@
            (is (false? (aget res-exp "ok")))
            (is (= "untrusted-bootstrap-descriptor" (aget res-exp "error")))
            (is (string? (aget res-exp "cause"))))))))
+
+(deftest test-resolve-connect-mesh-bootstrap-stale-persisted-fallback
+  (let [gen1 (make-mldsa65-signer "stale-gen1")
+        gen2 (make-mldsa65-signer "fresh-gen2")
+        mk-desc (fn [s]
+                  (hub-fed/sign-bootstrap-descriptor
+                   {:signer-alg :mldsa65 :signer-pk (:pk s) :signer-sk (:sk s)}
+                   {:network :devnet
+                    :domain "devnet.bitecho.org"
+                    :authority-pubkey (:principal-id s)
+                    :issued-epoch 1
+                    :expires-epoch 500000
+                    :nodes {:node1 {:ip "127.0.0.1" :agent-port 9001}}}))
+        gen1-desc (mk-desc gen1)
+        gen2-desc (mk-desc gen2)
+        stale-node {:light-state {:bootstrap gen1-desc}}]
+    (testing "stale Gen-1 persisted bootstrap falls back to verified bundled Gen-2 descriptor when no explicit opts given"
+      (let [res (browser/resolve-connect-mesh-bootstrap
+                 stale-node {} gen2-desc #{(:principal-id gen2)} 10 hub-fed/verify-bootstrap-descriptor)]
+        (is (true? (get-in res [:v-res :ok?])))
+        (is (= gen2-desc (:descriptor res)))
+        (is (true? (:stale-replaced? res)))
+        (is (= :authority-pubkey-mismatch (:stale-error res)))))
+    (testing "explicit untrusted :bootstrap in opts still fails closed"
+      (let [res (browser/resolve-connect-mesh-bootstrap
+                 stale-node {:bootstrap gen1-desc} gen2-desc #{(:principal-id gen2)} 10 hub-fed/verify-bootstrap-descriptor)]
+        (is (false? (get-in res [:v-res :ok?])))
+        (is (false? (:stale-replaced? res)))))
+    (testing "explicit :authority-pubkey override in opts still fails closed"
+      (let [res (browser/resolve-connect-mesh-bootstrap
+                 stale-node {:authority-pubkey "echp1deadbeef"} gen2-desc #{(:principal-id gen2)} 10 hub-fed/verify-bootstrap-descriptor)]
+        (is (false? (get-in res [:v-res :ok?])))
+        (is (false? (:stale-replaced? res)))))))
