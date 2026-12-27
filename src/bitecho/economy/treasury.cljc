@@ -5,6 +5,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [clojure.string :as string]))
 
@@ -231,9 +232,7 @@
     (map? state-or-ctx)
     (if (integer? (:total-supply-ech state-or-ctx))
       (max 0 (long (:total-supply-ech state-or-ctx)))
-      (let [active-cells? (= :active-cutover
-                             (or (:cell-shadow-mode state-or-ctx)
-                                 (get-in state-or-ctx [:config :cell-shadow-mode])))
+      (let [active-cells? (cell-shadow/active-cutover? state-or-ctx)
             chartered (or (:chartered-vaults state-or-ctx) #{})
             locked (if active-cells?
                      (sum-map-kv (:cells state-or-ctx)

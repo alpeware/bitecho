@@ -1084,46 +1084,62 @@
 (declare rebind-restored-state)
 
 (defn- apply-cell-shadow-boot-policy
-  "Gate G-C2a: Resolves `--cell-shadow-mode` across all 4 modes (`:disabled`, `:shadow-read-only`,
-   `:genesis-reserved`, `:active-cutover`), stamping `[:config :cell-shadow-mode]` and `:cell-shadow-mode`,
-   and enforcing Schema v2 + 64-hex `:network-genesis-cid` + fail-closed parity on cutover."
+  "Gate G-C2a / Safety Gate 0A (N1): Resolves `--cell-shadow-mode` across all 4 modes
+   (`:disabled`, `:shadow-read-only`, `:genesis-reserved`, `:active-cutover`), deriving
+   `:active-cutover` from consensus Schema v3 / non-empty Cell tables when omitted, and
+   failing closed (`:cell-mode-consensus-mismatch`) if an explicit mode conflicts with consensus."
   [state cfg]
   (let [pol (flags/resolve-config-cell-shadow-policy cfg)]
     (when-not (:ok? pol)
       (throw (ex-info (str "Cell-shadow policy rejected: " (name (or (:error pol) :invalid-cell-shadow-policy))) pol)))
-    (let [mode (:cell-shadow-mode pol)
-          net-uri (or (get-in state [:config :network-uri]) (:network-uri state) "devnet.bitecho.org")
-          gen-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
-          schema-ver (long (or (get-in state [:config :snapshot-schema-version]) (:snapshot-schema-version state) 1))
-          st0 (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))]
-      (if (= :disabled mode)
-        (dissoc st0 :cell-shadow)
-        (do
-          (when (and (#{:genesis-reserved :active-cutover} mode) (< schema-ver 2))
-            (throw (ex-info (str "Cell-shadow " mode " requires Snapshot Schema v2")
-                            {:error (if (= :active-cutover mode) :active-cutover-requires-schema-v2 :genesis-reserved-requires-schema-v2)
-                             :snapshot-schema-version schema-ver})))
-          (when (and (= :active-cutover mode)
-                     (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
-            (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
-                            {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
-          (let [norm-cid (if (= :active-cutover mode) (str/lower-case (str/trim gen-cid)) gen-cid)
-                has-cons? (and (= :active-cutover mode)
-                               (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0))))
-                opts {:mode mode :network-uri net-uri :network-genesis-cid norm-cid}
-                [sh fx] (if has-cons?
-                          (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
-                          [(cell-shadow/init-shadow-state opts) []])]
-            (when (and (= :active-cutover mode)
-                       (or (not (true? (:healthy? sh)))
-                           (pos? (long (or (:divergence-count sh) 0)))
-                           (pos? (long (or (:conservation-error-count sh) 0)))
-                           (seq fx)))
-              (throw (ex-info "Cell-shadow :active-cutover boot parity check failed"
-                              {:error :active-cutover-boot-parity-mismatch :effects fx})))
-            (cond-> (assoc st0 :cell-shadow sh)
-              (and (= :active-cutover mode) (not has-cons?))
-              (assoc :cells (or (:cells sh) {}) :cell-nullifiers (or (:nullifiers sh) {}) :rev-by-origin (or (:rev-by-origin sh) {})))))))))
+    (let [pol-mode (:cell-shadow-mode pol)
+          scfg (:config state)
+          cm (:cell-shadow-mode cfg)
+          consensus-req? (cell-shadow/consensus-requires-cutover? state)
+          explicit-mode? (or (contains? (set (:explicit-cli-keys cfg)) :cell-shadow-mode)
+                             (some? (get-in cfg [:cell-shadow :cell-shadow-mode]))
+                             (some? (get-in cfg [:domains :cell-shadow :cell-shadow-mode]))
+                             (and (some? cm) (or (not= :disabled cm) (not (or (contains? cfg :explicit-cli-keys) (contains? cfg :envelope-v2-read?))))))
+          schema-ver (long (or (:snapshot-schema-version scfg) (:snapshot-schema-version state) 1))]
+      (when (and consensus-req? explicit-mode? (not= :active-cutover pol-mode))
+        (let [d {:requested-mode pol-mode :required-mode :active-cutover :snapshot-schema-version schema-ver}]
+          (throw (ex-info (str "Cell-shadow mode " pol-mode " conflicts with consensus :active-cutover state")
+                          (assoc d :error :cell-mode-consensus-mismatch
+                                 :diagnose (assoc d :fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1))))))
+      (let [mode (if (and consensus-req? (not explicit-mode?)) :active-cutover pol-mode)
+            cut? (= :active-cutover mode)
+            net-uri (or (:network-uri scfg) (:network-uri state) "devnet.bitecho.org")
+            gen-cid (or (:network-genesis-cid state) (:network-genesis-cid scfg) "")
+            st0 (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))]
+        (if (= :disabled mode)
+          (dissoc st0 :cell-shadow)
+          (do
+            (when (and (#{:genesis-reserved :active-cutover} mode) (< schema-ver 2))
+              (throw (ex-info (str "Cell-shadow " mode " requires Snapshot Schema v2")
+                              {:error (if cut? :active-cutover-requires-schema-v2 :genesis-reserved-requires-schema-v2)
+                               :snapshot-schema-version schema-ver})))
+            (when (and cut? (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
+              (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
+                              {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
+            (let [norm-cid (if cut? (str/lower-case (str/trim gen-cid)) gen-cid)
+                  has-cons? (and cut? (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0))))
+                  opts {:mode mode :network-uri net-uri :network-genesis-cid norm-cid}
+                  [sh fx] (if has-cons?
+                            (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
+                            [(cell-shadow/init-shadow-state opts) []])]
+              (when (and cut? (or (not (true? (:healthy? sh)))
+                                  (pos? (long (or (:divergence-count sh) 0)))
+                                  (pos? (long (or (:conservation-error-count sh) 0)))
+                                  (seq fx)))
+                (throw (ex-info "Cell-shadow :active-cutover boot parity check failed"
+                                {:error :active-cutover-boot-parity-mismatch :effects fx})))
+              (cond-> (assoc st0 :cell-shadow sh)
+                (and cut? (not has-cons?))
+                (assoc :cells (or (:cells sh) {}) :cell-nullifiers (or (:nullifiers sh) {}) :rev-by-origin (or (:rev-by-origin sh) {}))))))))))
+
+(defn- identity-pqc-fields
+  [identity]
+  (into {} (filter (comp some? val)) (select-keys identity [:mldsa65-keypair :principal-id :sig-alg])))
 
 (defn build-initial-node-state
   "Constructs initial Bitecho state from cluster config and node identity
@@ -1174,17 +1190,11 @@
      (apply-cell-shadow-boot-policy
       (merge base-state
              overrides
-             (cond-> {:node-id node-id
-                      :node-pubkey pubkey-hex
-                      :node-private-key privkey-bytes
-                      :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
-                      :validators validators
-                      :peers-map peers-map
-                      :mesh-nodes mesh-nodes
-                      :bootstrap-sunset-epoch effective-sunset}
-               (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
-               (:principal-id identity) (assoc :principal-id (:principal-id identity))
-               (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))
+             {:node-id node-id :node-pubkey pubkey-hex :node-private-key privkey-bytes
+              :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
+              :validators validators :peers-map peers-map :mesh-nodes mesh-nodes
+              :bootstrap-sunset-epoch effective-sunset}
+             (identity-pqc-fields identity))
       cfg)))
   ([cfg identity loaded-state]
    (if loaded-state
@@ -1300,10 +1310,8 @@
                                 :needs-ledger-reconcile? true}
                          (seq effective-validators) (assoc :validators effective-validators)
                          (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes)
-                         (seq effective-peers-map) (assoc :peers-map effective-peers-map)
-                         (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
-                         (:principal-id identity) (assoc :principal-id (:principal-id identity))
-                         (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))]
+                         (seq effective-peers-map) (assoc :peers-map effective-peers-map))
+                       (identity-pqc-fields identity))]
     (-> rebound
         (dissoc :epoch-started-at-ms :last-proposal-dwell-epoch)
         sm/migrate-rotated-ledger-accounts
@@ -1317,31 +1325,17 @@
   "Validates a single peer node entry in cluster config.
    Returns nil if valid, or an error string."
   [pid pcfg]
-  (let [peer-ip (or (:ip pcfg) (:ip4 pcfg))]
+  (let [blank? #(or (not (string? %)) (str/blank? %))
+        err #(str "Peer " pid " " %)
+        pk (when (map? pcfg) (:pubkey pcfg))]
     (cond
-      (not (map? pcfg))
-      (str "Peer " pid " configuration must be a map")
-
-      (or (not (string? peer-ip)) (str/blank? peer-ip))
-      (str "Peer " pid " missing or invalid :ip")
-
-      (or (not (integer? (:port pcfg))) (not (pos? (:port pcfg))))
-      (str "Peer " pid " missing or invalid :port")
-
-      (let [pk (:pubkey pcfg)]
-        (not (and (string? pk) (= 88 (count pk)) (re-matches #"^[0-9a-fA-F]{88}$" pk))))
-      (str "Peer " pid " has invalid :pubkey (must be 88-char hex)")
-
-      (not (verify-peer-fingerprint? (:fingerprint pcfg) (:fingerprint pcfg)))
-      (str "Peer " pid " has invalid DTLS :fingerprint")
-
-      (or (not (string? (:ice-ufrag pcfg))) (str/blank? (:ice-ufrag pcfg)))
-      (str "Peer " pid " missing or invalid :ice-ufrag")
-
-      (or (not (string? (:ice-pwd pcfg))) (str/blank? (:ice-pwd pcfg)))
-      (str "Peer " pid " missing or invalid :ice-pwd")
-
-      :else nil)))
+      (not (map? pcfg)) (err "configuration must be a map")
+      (blank? (or (:ip pcfg) (:ip4 pcfg))) (err "missing or invalid :ip")
+      (not (and (integer? (:port pcfg)) (pos? (:port pcfg)))) (err "missing or invalid :port")
+      (not (and (string? pk) (= 88 (count pk)) (re-matches #"^[0-9a-fA-F]{88}$" pk))) (err "has invalid :pubkey (must be 88-char hex)")
+      (not (verify-peer-fingerprint? (:fingerprint pcfg) (:fingerprint pcfg))) (err "has invalid DTLS :fingerprint")
+      (blank? (:ice-ufrag pcfg)) (err "missing or invalid :ice-ufrag")
+      (blank? (:ice-pwd pcfg)) (err "missing or invalid :ice-pwd"))))
 
 (defn validate-contagion-config
   "Validates Contagion sample sizes and thresholds against the configured validator count (`P-CONTAG-3`)."
@@ -1379,73 +1373,39 @@
    and verifies that initial node state construction succeeds.
    Returns {:valid? true} or {:valid? false :error <string>}."
   [cfg]
-  (cond
-    (not (map? cfg))
-    {:valid? false :error "Config must be a map"}
-
-    (not (keyword? (or (:node/id cfg) (:node-id cfg))))
-    {:valid? false :error "Config missing valid :node/id or :node-id keyword"}
-
-    (let [sd (:state-dir cfg)]
-      (or (not (string? sd)) (str/blank? sd)))
-    {:valid? false :error "Config missing or invalid :state-dir"}
-
-    (and (contains? cfg :cluster) (not (map? (:cluster cfg))))
-    {:valid? false :error "Cluster configuration must be a map"}
-
-    (and (contains? cfg :cluster)
-         (contains? (:cluster cfg) :nodes)
-         (not (map? (get-in cfg [:cluster :nodes]))))
-    {:valid? false :error "[:cluster :nodes] must be a map"}
-
-    (and (or (= (:network cfg) :mainnet)
-             (= (get-in cfg [:cluster :network]) :mainnet)
-             (= (config/resolve-network-uri cfg) "mainnet.bitecho.org"))
-         (some? (or (:custody-privkey cfg)
-                    (get-in cfg [:protocol :custody-privkey])
-                    (get-in cfg [:cluster :custody-privkey]))))
-    {:valid? false :error "Mainnet configuration must not contain hot :custody-privkey (A-D23-4)"}
-
-    :else
-    (let [node-id (or (:node/id cfg) (:node-id cfg))
-          nodes (get-in cfg [:cluster :nodes])
-          peer-errs (when (map? nodes)
-                      (keep (fn [[pid pcfg]]
-                              (when (not= pid node-id)
-                                (validate-peer-node-entry pid pcfg)))
-                            nodes))]
-      (if (seq peer-errs)
-        {:valid? false :error (first peer-errs)}
-        (try
-          (let [synth-id {:node-id node-id
-                          :pubkey-hex (apply str (repeat 88 "a"))
-                          :keypair (crypto/generate-keypair "validate-config-synth")}]
-            (build-initial-node-state cfg synth-id)
-            {:valid? true})
-          (catch #?(:clj Exception :cljs :default) e
-            {:valid? false :error (str "State initialization failed: " (ex-message e))}))))))
+  (let [err #(do {:valid? false :error %})
+        sd (when (map? cfg) (:state-dir cfg))]
+    (cond
+      (not (map? cfg)) (err "Config must be a map")
+      (not (keyword? (or (:node/id cfg) (:node-id cfg)))) (err "Config missing valid :node/id or :node-id keyword")
+      (or (not (string? sd)) (str/blank? sd)) (err "Config missing or invalid :state-dir")
+      (and (contains? cfg :cluster) (not (map? (:cluster cfg)))) (err "Cluster configuration must be a map")
+      (and (contains? (:cluster cfg) :nodes) (not (map? (get-in cfg [:cluster :nodes])))) (err "[:cluster :nodes] must be a map")
+      (and (or (= (:network cfg) :mainnet) (= (get-in cfg [:cluster :network]) :mainnet)
+               (= (config/resolve-network-uri cfg) "mainnet.bitecho.org"))
+           (some? (or (:custody-privkey cfg) (get-in cfg [:protocol :custody-privkey]) (get-in cfg [:cluster :custody-privkey]))))
+      (err "Mainnet configuration must not contain hot :custody-privkey (A-D23-4)")
+      :else
+      (let [node-id (or (:node/id cfg) (:node-id cfg))
+            nodes (get-in cfg [:cluster :nodes])
+            peer-err (when (map? nodes) (some (fn [[pid pcfg]] (when (not= pid node-id) (validate-peer-node-entry pid pcfg))) nodes))]
+        (if peer-err
+          (err peer-err)
+          (try
+            (build-initial-node-state cfg {:node-id node-id :pubkey-hex (apply str (repeat 88 "a"))
+                                           :keypair (crypto/generate-keypair "validate-config-synth")})
+            {:valid? true}
+            (catch #?(:clj Exception :cljs :default) e
+              (err (str "State initialization failed: " (ex-message e))))))))))
 
 ;; =============================================================================
 ;; 5. Single-Authority Mesh Connection State Machine (Rules 4 & 5)
 ;; =============================================================================
 
-(defn conn-channel-id
-  "Extracts channel-id from a connection map, unwrapping IDeref atoms if present for backward compatibility."
-  [conn]
-  (let [cid (:channel-id conn)]
-    (if (derefable? cid) @cid cid)))
-
-(defn conn-last-rx-at
-  "Extracts last-rx-at from a connection map, unwrapping IDeref atoms if present for backward compatibility."
-  [conn]
-  (let [rx (:last-rx-at conn)]
-    (if (derefable? rx) @rx rx)))
-
-(defn conn-sent-msg-ids
-  "Extracts sent-msg-ids set from a connection map, unwrapping IDeref atoms if present for backward compatibility."
-  [conn]
-  (let [s (:sent-msg-ids conn)]
-    (if (derefable? s) @s (or s #{}))))
+(defn- unwrap-conn-field [conn k] (let [v (get conn k)] (if (derefable? v) @v v)))
+(defn conn-channel-id "Extracts channel-id from a connection map, unwrapping IDeref atoms if present for backward compatibility." [conn] (unwrap-conn-field conn :channel-id))
+(defn conn-last-rx-at "Extracts last-rx-at from a connection map, unwrapping IDeref atoms if present for backward compatibility." [conn] (unwrap-conn-field conn :last-rx-at))
+(defn conn-sent-msg-ids "Extracts sent-msg-ids set from a connection map, unwrapping IDeref atoms if present for backward compatibility." [conn] (or (unwrap-conn-field conn :sent-msg-ids) #{}))
 
 (defn init-mesh-conn-state
   "Initializes a pure single-authority connection lifecycle state map for a mesh peer or agent."
@@ -1590,40 +1550,18 @@
                            (push-mesh-diagnostic diag-eff))]
           [new-conn [diag-eff]])
 
-        :dial-failed
-        (let [err (or (:error event) "dial-failed")
+        (:dial-failed :on-close)
+        (let [dial-fail? (= :dial-failed (:type event))
+              err (or (:error event) (if dial-fail? "dial-failed" "connection-closed"))
               node-to-close (:node conn)
-              diag-eff (cond-> {:effect :diagnose :reason :dial-failed :error err}
+              diag-eff (cond-> {:effect :diagnose :reason (:type event) :error err}
                          (:peer event) (assoc :peer (:peer event)))
               effects (cond-> []
                         node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
-                           (assoc :phase :failed
-                                  :ok? false
-                                  :node nil
-                                  :channel-id nil
-                                  :error err
-                                  :last-error err
-                                  :dropped (inc (long (:dropped conn 0))))
-                           (push-mesh-diagnostic diag-eff))]
-          [new-conn effects])
-
-        :on-close
-        (let [err (or (:error event) "connection-closed")
-              node-to-close (:node conn)
-              diag-eff (cond-> {:effect :diagnose :reason :on-close :error err}
-                         (:peer event) (assoc :peer (:peer event)))
-              effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
-                        true (conj diag-eff))
-              new-conn (-> conn
-                           (assoc :phase :failed
-                                  :ok? false
-                                  :node nil
-                                  :channel-id nil
-                                  :error err
-                                  :last-error err)
+                           (assoc :phase :failed :ok? false :node nil :channel-id nil :error err :last-error err)
+                           (cond-> dial-fail? (assoc :dropped (inc (long (:dropped conn 0)))))
                            (push-mesh-diagnostic diag-eff))]
           [new-conn effects])
 
@@ -1757,61 +1695,40 @@
    node, advances generation, and preserves cumulative drop/stale counters. Returns [new-conns-map effects]."
   [conns-map anon-key sender-hex cid now-ms]
   (let [anon-conn (get conns-map anon-key)
-        existing (get conns-map sender-hex)]
-    (if (or (nil? anon-conn)
-            (nil? (:node anon-conn))
-            (#{:down :failed} (:phase anon-conn)))
-      (let [eff {:effect :ignore-stale :generation (long (or (:generation anon-conn) 0))}
-            anon-dropped (long (or (:dropped anon-conn) 0))
-            anon-stale (long (or (:ignored-stale anon-conn) 0))
-            new-map (if existing
+        existing (get conns-map sender-hex)
+        l0 (fn [m k] (long (or (get m k) 0)))]
+    (if (or (nil? anon-conn) (nil? (:node anon-conn)) (#{:down :failed} (:phase anon-conn)))
+      (let [eff {:effect :ignore-stale :generation (l0 anon-conn :generation)}
+            new-map (cond
+                      existing
                       (-> (dissoc conns-map anon-key)
                           (assoc sender-hex (-> existing
-                                                (update :dropped (fn [d] (+ (long (or d 0)) anon-dropped)))
-                                                (update :ignored-stale (fn [s] (+ (long (or s 0)) anon-stale 1)))
+                                                (assoc :dropped (+ (l0 existing :dropped) (l0 anon-conn :dropped))
+                                                       :ignored-stale (+ (l0 existing :ignored-stale) (l0 anon-conn :ignored-stale) 1))
                                                 (push-mesh-diagnostic eff))))
-                      (if anon-conn
-                        (assoc conns-map anon-key (-> anon-conn
-                                                      (update :ignored-stale (fnil inc 0))
-                                                      (push-mesh-diagnostic eff)))
-                        conns-map))]
+                      anon-conn
+                      (assoc conns-map anon-key (-> anon-conn (update :ignored-stale (fnil inc 0)) (push-mesh-diagnostic eff)))
+                      :else conns-map)]
         [new-map [eff]])
-      (let [superseded? (and existing
-                             (or (nil? (:node existing))
-                                 (not= (:node existing) (:node anon-conn))))
+      (let [superseded? (and existing (or (nil? (:node existing)) (not= (:node existing) (:node anon-conn))))
             effects (if (and superseded? (:node existing))
                       [{:effect :close-node :node (:node existing) :generation (:generation existing 0)}]
                       [])
-            next-gen (inc (max (long (or (:generation anon-conn) 0))
-                               (long (or (:generation existing) 0))))
-            cumulative-dropped (+ (long (or (:dropped anon-conn) 0))
-                                  (long (or (:dropped existing) 0)))
-            cumulative-stale (+ (long (or (:ignored-stale anon-conn) 0))
-                                (long (or (:ignored-stale existing) 0)))
-            existing-order (when-not superseded?
-                             (or (:sent-msg-order existing) (vec (conn-sent-msg-ids existing))))
-            anon-order (or (:sent-msg-order anon-conn) (vec (conn-sent-msg-ids anon-conn)))
-            merged-sent-order (if superseded?
-                                (vec (distinct anon-order))
-                                (vec (distinct (into (or existing-order []) anon-order))))
-            capped-order (if (> (count merged-sent-order) 1024)
-                           (subvec merged-sent-order (- (count merged-sent-order) 1024))
-                           merged-sent-order)
-            capped-ids (set capped-order)
+            ord-of #(or (:sent-msg-order %) (vec (conn-sent-msg-ids %)))
+            merged-order (vec (distinct (if superseded? (ord-of anon-conn) (into (ord-of existing) (ord-of anon-conn)))))
+            n (count merged-order)
+            capped-order (if (> n 1024) (subvec merged-order (- n 1024)) merged-order)
             rebound-conn (assoc anon-conn
-                                :generation next-gen
+                                :generation (inc (max (l0 anon-conn :generation) (l0 existing :generation)))
                                 :phase (if (some? cid) :open (:phase anon-conn))
                                 :ok? (if (some? cid) true (:ok? anon-conn))
                                 :channel-id (or cid (:channel-id anon-conn))
                                 :last-rx-at (or now-ms (:last-rx-at anon-conn))
-                                :dropped cumulative-dropped
-                                :ignored-stale cumulative-stale
-                                :sent-msg-ids capped-ids
-                                :sent-msg-order capped-order)
-            new-map (-> conns-map
-                        (dissoc anon-key)
-                        (assoc sender-hex rebound-conn))]
-        [new-map effects]))))
+                                :dropped (+ (l0 anon-conn :dropped) (l0 existing :dropped))
+                                :ignored-stale (+ (l0 anon-conn :ignored-stale) (l0 existing :ignored-stale))
+                                :sent-msg-ids (set capped-order)
+                                :sent-msg-order capped-order)]
+        [(-> conns-map (dissoc anon-key) (assoc sender-hex rebound-conn)) effects]))))
 
 (defn mesh-conn-diagnostics-summary
   "Computes aggregate and per-connection diagnostics for peer and agent connections."
@@ -1864,53 +1781,32 @@
   ([state connected-count total-peers]
    (render-statusz state connected-count total-peers {:conn_dropped 0 :conn_stale 0}))
   ([state connected-count total-peers conn-diag-summary]
-   (let [vals-set (set (or (:validators state) (get-in state [:config :validators])))
-         role (if (contains? vals-set (:node-pubkey state))
-                "validator"
-                "mesh")
-         epoch (long (or (:epoch state) 0))
-         head (str (or (:head-hash state) "genesis"))
-         notarized (+ (long (or (:pruned-notarized-count state) 0)) (long (count (or (:notarized-blocks state) #{}))))
-         finalized (+ (long (or (:pruned-finalized-count state) 0)) (long (count (or (:finalized-blocks state) #{}))))
-         ledger (or (:ledger state) {})
-         supply (long (reduce + 0 (map (fn [v] (if (map? v) (or (:balance v) 0) (or v 0))) (vals ledger))))
-         minted (long (or (:total-minted state) 0))
-         burns (long (reduce + 0 (vals (or (:epoch-burns state) {}))))
-         finalized-epoch (long (or (:last-executed-finalized-epoch state) 0))
-         burn-digest (sm/compute-burn-map-digest state)
-         pending-receipts (long (count (or (:pending-receipts state) [])))
-         failed-receipts (long (or (:failed-receipts-count state) 0))
-         conn-dropped (long (or (:conn_dropped conn-diag-summary) 0))
-         conn-stale (long (or (:conn_stale conn-diag-summary) 0))
-         k-bps (long (or (:k-bps state) (get-in state [:config :treasury-k-bps]) (get-in state [:config :k-bps]) treasury/default-k-bps))
-         corrupt-depth-repaired (long (or (get-in state [:diagnostics :corrupt-block-depth-repaired]) 0))
-         principal-id (or (:principal-id state) (get-in state [:config :principal-id]) "none")
-         sig-alg (or (:sig-alg state) (get-in state [:config :sig-alg]) (if (:mldsa65-keypair state) "mldsa65" "ed25519"))
-         req-pqc-qc? (boolean (or (:require-pqc-validator-qc? state) (get-in state [:config :require-pqc-validator-qc?])))
-         pqc-qc-ready? (boolean (and (some? (:mldsa65-keypair state))
-                                     (seq (or (:validator-keys state) (get-in state [:config :validator-keys])))))]
-     (str "role=" role
-          " epoch=" epoch
-          " head=" head
-          " notarized=" notarized
-          " finalized=" finalized
-          " peers=" (long connected-count) "/" (long total-peers)
-          " supply=" supply
-          " minted=" minted
-          " burns=" burns
-          " finalized_epoch=" finalized-epoch
-          " burn_digest=" burn-digest
-          " pending_receipts=" pending-receipts
-          " failed_receipts=" failed-receipts
-          " conn_dropped=" conn-dropped
-          " conn_stale=" conn-stale
-          " k_bps=" k-bps
-          " corrupt_block_depth_repaired=" corrupt-depth-repaired
-          " principal_id=" principal-id
-          " sig_alg=" sig-alg
-          " require_pqc_validator_qc=" req-pqc-qc?
-          " validator_pqc_qc_ready=" pqc-qc-ready?
-          "\n"))))
+   (let [cfg (:config state)
+         s-cfg #(or (get state %1) (get cfg %1) %2)
+         l0 #(long (or % 0))
+         vals-set (set (s-cfg :validators nil))
+         pairs [["role" (if (contains? vals-set (:node-pubkey state)) "validator" "mesh")]
+                ["epoch" (l0 (:epoch state))]
+                ["head" (str (or (:head-hash state) "genesis"))]
+                ["notarized" (+ (l0 (:pruned-notarized-count state)) (count (:notarized-blocks state)))]
+                ["finalized" (+ (l0 (:pruned-finalized-count state)) (count (:finalized-blocks state)))]
+                ["peers" (str (long connected-count) "/" (long total-peers))]
+                ["supply" (long (reduce + 0 (map #(if (map? %) (or (:balance %) 0) (or % 0)) (vals (:ledger state)))))]
+                ["minted" (l0 (:total-minted state))]
+                ["burns" (long (reduce + 0 (vals (:epoch-burns state))))]
+                ["finalized_epoch" (l0 (:last-executed-finalized-epoch state))]
+                ["burn_digest" (sm/compute-burn-map-digest state)]
+                ["pending_receipts" (count (:pending-receipts state))]
+                ["failed_receipts" (l0 (:failed-receipts-count state))]
+                ["conn_dropped" (l0 (:conn_dropped conn-diag-summary))]
+                ["conn_stale" (l0 (:conn_stale conn-diag-summary))]
+                ["k_bps" (l0 (or (:k-bps state) (:treasury-k-bps cfg) (:k-bps cfg) treasury/default-k-bps))]
+                ["corrupt_block_depth_repaired" (l0 (get-in state [:diagnostics :corrupt-block-depth-repaired]))]
+                ["principal_id" (s-cfg :principal-id "none")]
+                ["sig_alg" (s-cfg :sig-alg (if (:mldsa65-keypair state) "mldsa65" "ed25519"))]
+                ["require_pqc_validator_qc" (boolean (s-cfg :require-pqc-validator-qc? false))]
+                ["validator_pqc_qc_ready" (boolean (and (some? (:mldsa65-keypair state)) (seq (s-cfg :validator-keys nil))))]]]
+     (str (str/join " " (map (fn [[k v]] (str k "=" v)) pairs)) "\n"))))
 
 (defn- parse-long-or-zero [s]
   (try
@@ -1944,18 +1840,17 @@
   [st validator-identity pubkey nonce]
   (let [auth-pk (sm/resolve-ledger-id st pubkey)
         acc (or (get (:ledger st) auth-pk) (get (:ledger st) pubkey))
-        balance (long (or (:balance acc) 0))
-        spendable (long (or (:spendable acc) (sm/spendable-balance st auth-pk) balance))
-        seq-num (long (or (:seq acc) 0))
-        deps (vec (or (:deps acc) []))
-        fin-epoch (long (or (:last-executed-finalized-epoch st) 0))
+        l0 #(long (or % 0))
+        balance (l0 (:balance acc))
+        spendable (l0 (or (:spendable acc) (sm/spendable-balance st auth-pk) balance))
+        seq-num (l0 (:seq acc))
+        deps (vec (:deps acc))
+        fin-epoch (l0 (:last-executed-finalized-epoch st))
         cutover? (cell-shadow/active-cutover? st)
-        match? (fn [x] (or (= x pubkey) (= (sm/resolve-ledger-id st x) auth-pk)))
-        escrows-map (if cutover? (cell-shadow/project-escrows-from-cells st) (or (:escrows st) {}))
-        matching-escrows (vec (sort-by :escrow-id
-                                       (filter #(or (match? (:payer %)) (match? (:receiver %)))
-                                               (vals escrows-map))))
-        vaults-map (when-not cutover? (or (:vaults st) {}))
+        match? #(or (= % pubkey) (= (sm/resolve-ledger-id st %) auth-pk))
+        escrows-map (if cutover? (cell-shadow/project-escrows-from-cells st) (:escrows st))
+        matching-escrows (vec (sort-by :escrow-id (filter #(or (match? (:payer %)) (match? (:receiver %))) (vals escrows-map))))
+        vaults-map (when-not cutover? (:vaults st))
         matching-vdacs (vec (sort-by :dac-id
                                      (filter (fn [dac]
                                                (let [v-payer (if cutover?
@@ -1963,17 +1858,12 @@
                                                                (:payer (get vaults-map (:vault-id dac))))]
                                                  (some match? [(or (:holder-pubkey dac) (:holder dac))
                                                                (:authority dac) (:issuer dac) v-payer])))
-                                             (vals (or (:vault-spend-dacs st) {})))))
-        val-pub (or (:node-pubkey st)
-                    (:pubkey-hex validator-identity)
-                    (when-let [pk (get-in st [:keypair :public])]
-                      (if (string? pk) pk (basalt/bytes->hex pk))))
-        val-priv (or (:node-private-key st)
-                     (get-in st [:keypair :private])
-                     (get-in validator-identity [:keypair :private])
-                     (:privkey-bytes validator-identity)
-                     (when-let [pk-hex (:privkey-hex validator-identity)]
-                       (basalt/hex->bytes pk-hex)))
+                                             (vals (:vault-spend-dacs st)))))
+        val-pub (or (:node-pubkey st) (:pubkey-hex validator-identity)
+                    (when-let [pk (get-in st [:keypair :public])] (if (string? pk) pk (basalt/bytes->hex pk))))
+        val-priv (or (:node-private-key st) (get-in st [:keypair :private])
+                     (get-in validator-identity [:keypair :private]) (:privkey-bytes validator-identity)
+                     (when-let [pk-hex (:privkey-hex validator-identity)] (basalt/hex->bytes pk-hex)))
         net-gen (long (or (:network-generation st) 1))
         net-gcid (or (:network-genesis-cid st) (get-in st [:config :network-genesis-cid]))
         base-snap (cond-> {:bitecho/type :chain-state-snapshot
@@ -2046,94 +1936,69 @@
   [sync-st event]
   (let [etype (:type event)
         cur-gen (long (or (:generation sync-st) 0))
-        phase (or (:phase sync-st) :idle)]
+        phase (or (:phase sync-st) :idle)
+        ev-gen (long (or (:generation event) -1))
+        stale? (or (not= phase :syncing) (not= ev-gen cur-gen))
+        drop-diag (fn [reason extra]
+                    [(update sync-st :dropped (fnil inc 0))
+                     [(merge {:effect :diagnose :reason reason :event-generation ev-gen :current-generation cur-gen} extra)]])]
     (case etype
       :start-sync
       (let [next-gen (inc cur-gen)
             nonce (str (or (:nonce event) (str "ledger-sync-" next-gen)))]
-        [(assoc sync-st
-                :phase :syncing
-                :generation next-gen
-                :nonce nonce
-                :responses {}
-                :last-error nil)
+        [(assoc sync-st :phase :syncing :generation next-gen :nonce nonce :responses {} :last-error nil)
          [{:effect :send-ledger-sync-request :generation next-gen :nonce nonce}]])
 
       :response
-      (let [ev-gen (long (or (:generation event) -1))
-            resp (:response event)
+      (let [resp (:response event)
             vpk (when (map? resp) (:validator-pubkey resp))]
-        (if (or (not= phase :syncing) (not= ev-gen cur-gen) (nil? vpk))
-          [(update sync-st :dropped (fnil inc 0))
-           [{:effect :diagnose
-             :reason :stale-ledger-sync-response
-             :event-generation ev-gen
-             :current-generation cur-gen
-             :phase phase}]]
-          (let [next-resps (assoc (:responses sync-st) vpk resp)
-                next-st (assoc sync-st :responses next-resps)]
-            [next-st []])))
+        (if (or stale? (nil? vpk))
+          (drop-diag :stale-ledger-sync-response {:phase phase})
+          [(assoc-in sync-st [:responses vpk] resp) []]))
 
       :complete-sync
-      (let [ev-gen (long (or (:generation event) -1))]
-        (if (or (not= phase :syncing) (not= ev-gen cur-gen))
-          [(update sync-st :dropped (fnil inc 0))
-           [{:effect :diagnose
-             :reason :stale-ledger-sync-complete
-             :event-generation ev-gen
-             :current-generation cur-gen
-             :phase phase}]]
-          [(-> sync-st
-               (assoc :phase :idle)
-               (update :reconciled-count (fnil inc 0)))
-           [{:effect :reconcile-ledger
-             :generation cur-gen
-             :nonce (:nonce sync-st)
-             :responses (vec (vals (:responses sync-st)))}]]))
+      (if stale?
+        (drop-diag :stale-ledger-sync-complete {:phase phase})
+        [(-> sync-st (assoc :phase :idle) (update :reconciled-count (fnil inc 0)))
+         [{:effect :reconcile-ledger :generation cur-gen :nonce (:nonce sync-st) :responses (vec (vals (:responses sync-st)))}]])
 
       :sync-error
-      (let [ev-gen (long (or (:generation event) -1))
-            err (str (or (:error event) "ledger-sync-error"))]
-        (if (or (not= phase :syncing) (not= ev-gen cur-gen))
-          [(update sync-st :dropped (fnil inc 0))
-           [{:effect :diagnose
-             :reason :stale-ledger-sync-error
-             :event-generation ev-gen
-             :current-generation cur-gen
-             :error err}]]
+      (let [err (str (or (:error event) "ledger-sync-error"))]
+        (if stale?
+          (drop-diag :stale-ledger-sync-error {:error err})
           [(assoc sync-st :phase :idle :last-error err)
-           [{:effect :diagnose
-             :reason :ledger-sync-failed
-             :generation cur-gen
-             :error err}]]))
+           [{:effect :diagnose :reason :ledger-sync-failed :generation cur-gen :error err}]]))
 
       [(update sync-st :dropped (fnil inc 0))
        [{:effect :diagnose :reason :unknown-ledger-sync-event :event-type etype}]])))
 
+(defn- decode-wire-safe
+  [x]
+  (cond
+    (map? x) x
+    (bytes? x) (try (fressian/decode-wire x) (catch #?(:clj Exception :cljs :default) _ nil))
+    :else nil))
+
+(defn- unwrap-gossip-msg
+  [thawed fallback-self?]
+  (cond
+    (map? (:message thawed)) (:message thawed)
+    (and (map? (:event thawed)) (map? (:message (:event thawed)))) (:message (:event thawed))
+    (and (= 2 (:v thawed)) (= :gossip/msg (:t thawed)) (map? (get-in thawed [:body :body]))) (get-in thawed [:body :body])
+    (and fallback-self? (map? thawed)) thawed
+    :else nil))
+
 (defn extract-gossip-msg-id
   "Extracts or computes a deterministic message ID from a frozen or thawed gossip event/envelope."
   [evt-or-bytes]
-  (let [thawed (cond
-                 (bytes? evt-or-bytes) (fressian/decode-wire evt-or-bytes)
-                 (map? evt-or-bytes) evt-or-bytes
-                 :else nil)
-        msg (cond
-              (map? (:message thawed)) (:message thawed)
-              (and (map? (:event thawed)) (map? (:message (:event thawed)))) (:message (:event thawed))
-              (and (= 2 (:v thawed)) (= :gossip/msg (:t thawed)) (map? (get-in thawed [:body :body])))
-              (get-in thawed [:body :body])
-              :else nil)]
-    (or (:message-id msg)
-        (:message_id msg)
+  (let [thawed (if (bytes? evt-or-bytes) (fressian/decode-wire evt-or-bytes) (when (map? evt-or-bytes) evt-or-bytes))
+        msg (unwrap-gossip-msg thawed false)]
+    (or (:message-id msg) (:message_id msg)
         (when-let [p (:payload msg)]
-          (let [b (cond
-                    (bytes? p) p
-                    (string? p) (fressian/utf8->bytes p)
-                    :else (try (fressian/encode-wire p) (catch #?(:clj Exception :cljs :default) _ nil)))]
-            (when b
-              (basalt/bytes->hex (crypto/sha256 b)))))
-        (when (bytes? evt-or-bytes)
-          (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
+          (when-let [b (cond (bytes? p) p (string? p) (fressian/utf8->bytes p)
+                             :else (try (fressian/encode-wire p) (catch #?(:clj Exception :cljs :default) _ nil)))]
+            (basalt/bytes->hex (crypto/sha256 b))))
+        (when (bytes? evt-or-bytes) (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
 
 (defn ensure-fressian-wire-bytes
   "Ensures outbound agent wire payload is valid Fressian-encoded map,
@@ -2142,14 +2007,8 @@
    returning nil for non-map or malformed/garbage bytes."
   [evt-or-bytes]
   (cond
-    (map? evt-or-bytes)
-    (fressian/encode-wire evt-or-bytes)
-
-    (bytes? evt-or-bytes)
-    (when-let [decoded (try (fressian/decode-wire evt-or-bytes) (catch #?(:clj Exception :cljs :default) _ nil))]
-      (when (map? decoded)
-        evt-or-bytes))
-
+    (map? evt-or-bytes) (fressian/encode-wire evt-or-bytes)
+    (bytes? evt-or-bytes) (when (map? (decode-wire-safe evt-or-bytes)) evt-or-bytes)
     :else nil))
 
 (defn bridge-agent-conn-key?
@@ -2162,30 +2021,14 @@
    Handles nested `:message` / `:payload` maps (including Fressian-encoded `:p2p-broadcast` payloads).
    Returns trimmed non-blank subnet string or nil."
   [evt-or-bytes]
-  (let [thawed (cond
-                 (bytes? evt-or-bytes) (try (fressian/decode-wire evt-or-bytes)
-                                            (catch #?(:clj Exception :cljs :default) _ nil))
-                 (map? evt-or-bytes) evt-or-bytes
-                 :else nil)
-        msg (cond
-              (map? (:message thawed)) (:message thawed)
-              (and (map? (:event thawed)) (map? (:message (:event thawed)))) (:message (:event thawed))
-              (and (= 2 (:v thawed)) (= :gossip/msg (:t thawed)) (map? (get-in thawed [:body :body])))
-              (get-in thawed [:body :body])
-              (map? thawed) thawed
-              :else nil)
-        raw-payload (:payload msg)
-        inner-payload (cond
-                        (map? raw-payload) raw-payload
-                        (bytes? raw-payload) (try (fressian/decode-wire raw-payload)
-                                                  (catch #?(:clj Exception :cljs :default) _ nil))
-                        :else nil)
-        sub (or (:subnet-id thawed) (:subnet_id thawed) (get thawed "subnet_id")
+  (let [thawed (decode-wire-safe evt-or-bytes)
+        msg (unwrap-gossip-msg thawed true)
+        inner (decode-wire-safe (:payload msg))
+        get-sub #(or (:subnet-id %) (:subnet_id %) (get % "subnet_id"))
+        sub (or (get-sub thawed)
                 (when (= 2 (:v thawed)) (or (:subnet thawed) (get-in thawed [:body :subnet])))
-                (:subnet-id msg) (:subnet_id msg) (get msg "subnet_id")
-                (:subnet-id inner-payload) (:subnet_id inner-payload) (get inner-payload "subnet_id"))]
-    (when (and (string? sub) (not (str/blank? sub)))
-      (str/trim sub))))
+                (get-sub msg) (get-sub inner))]
+    (when (and (string? sub) (not (str/blank? sub))) (str/trim sub))))
 
 (defn agent-conn-admitted-for-broadcast?
   "Pure BIP A Wave 2 (U3) DataChannel admission predicate for subnet-scoped broadcasts.
@@ -2239,72 +2082,44 @@
   ([agent-conns-map eff] (plan-relay-agent-forward agent-conns-map eff nil))
   ([agent-conns-map eff {:keys [skip-bridge? include-anon? subnet-policies current-epoch revoked-dac-ids rotation-registry]
                          :or {skip-bridge? true include-anon? false}}]
-   (let [conns (or agent-conns-map {})]
+   (let [conns (or agent-conns-map {})
+         wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
+                        (ensure-fressian-wire-bytes (:envelope eff)))
+         env-id (:envelope-id eff)
+         msg-id (when wire-bytes (or (extract-gossip-msg-id wire-bytes) env-id))
+         conn-eligible? (fn [pk conn]
+                          (and conn
+                               (or include-anon? (not (anon-conn-key? pk)))
+                               (or (not skip-bridge?) (not (bridge-agent-conn-key? pk)))
+                               (or (some? (conn-channel-id conn)) (some? (:on-message conn)))
+                               (let [sent-ids (conn-sent-msg-ids conn)]
+                                 (not (or (and msg-id (contains? sent-ids msg-id))
+                                          (and env-id (contains? sent-ids env-id)))))))]
      (if (:broadcast? eff)
-       (let [wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
-                            (ensure-fressian-wire-bytes (:envelope eff)))
-             msg-id (when wire-bytes (or (extract-gossip-msg-id wire-bytes) (:envelope-id eff)))
-             env-id (:envelope-id eff)
-             exclude-sender (:sender eff)
-             subnet-id (or (:subnet-id eff)
-                           (:subnet_id eff)
+       (let [exclude-sender (:sender eff)
+             subnet-id (or (:subnet-id eff) (:subnet_id eff)
                            (when wire-bytes (extract-gossip-subnet-id wire-bytes))
                            (when (:envelope eff) (extract-gossip-subnet-id (:envelope eff))))
-             acl-opts {:subnet-policies subnet-policies
-                       :current-epoch current-epoch
-                       :revoked-dac-ids revoked-dac-ids
-                       :rotation-registry rotation-registry}
+             acl-opts {:subnet-policies subnet-policies :current-epoch current-epoch
+                       :revoked-dac-ids revoked-dac-ids :rotation-registry rotation-registry}
              {:keys [targets denied]}
              (if-not wire-bytes
                {:targets [] :denied []}
                (reduce (fn [acc [pk conn]]
-                         (if (and (not= pk exclude-sender)
-                                  (or include-anon? (not (anon-conn-key? pk)))
-                                  (or (not skip-bridge?) (not (bridge-agent-conn-key? pk)))
-                                  (or (some? (conn-channel-id conn))
-                                      (some? (:on-message conn)))
-                                  (let [sent-ids (conn-sent-msg-ids conn)]
-                                    (not (or (and msg-id (contains? sent-ids msg-id))
-                                             (and env-id (contains? sent-ids env-id))))))
+                         (if (and (not= pk exclude-sender) (conn-eligible? pk conn))
                            (let [adm (agent-conn-admitted-for-broadcast? pk conn subnet-id acl-opts)]
                              (if (:admitted? adm)
                                (update acc :targets conj pk)
-                               (update acc :denied conj {:pubkey pk
-                                                         :reason (:reason adm)
-                                                         :subnet (:subnet adm)})))
+                               (update acc :denied conj {:pubkey pk :reason (:reason adm) :subnet (:subnet adm)})))
                            acc))
                        {:targets [] :denied []}
                        conns))]
-         {:mode :broadcast
-          :wire-bytes wire-bytes
-          :msg-id msg-id
-          :envelope-id env-id
-          :subnet-id subnet-id
-          :targets targets
-          :denied-read-targets denied})
+         {:mode :broadcast :wire-bytes wire-bytes :msg-id msg-id :envelope-id env-id
+          :subnet-id subnet-id :targets targets :denied-read-targets denied})
        (let [recip (:recipient eff)
-             wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
-                            (ensure-fressian-wire-bytes (:envelope eff)))
-             msg-id (when wire-bytes (or (extract-gossip-msg-id wire-bytes) (:envelope-id eff)))
-             env-id (:envelope-id eff)
-             conn (when recip (get conns recip))
-             eligible? (boolean
-                        (and recip
-                             wire-bytes
-                             conn
-                             (or include-anon? (not (anon-conn-key? recip)))
-                             (or (not skip-bridge?) (not (bridge-agent-conn-key? recip)))
-                             (or (some? (conn-channel-id conn))
-                                 (some? (:on-message conn)))
-                             (let [sent-ids (conn-sent-msg-ids conn)]
-                               (not (or (and msg-id (contains? sent-ids msg-id))
-                                        (and env-id (contains? sent-ids env-id)))))))]
-         {:mode :direct
-          :recipient recip
-          :wire-bytes wire-bytes
-          :msg-id msg-id
-          :envelope-id env-id
-          :targets (if eligible? [recip] [])})))))
+             eligible? (boolean (and recip wire-bytes (conn-eligible? recip (get conns recip))))]
+         {:mode :direct :recipient recip :wire-bytes wire-bytes :msg-id msg-id
+          :envelope-id env-id :targets (if eligible? [recip] [])})))))
 
 (defn is-network-command?
   "Determines if a given command map is meant for external network peers."

@@ -476,18 +476,10 @@
         target-path (str (:path target-desc))
         target-kind (:entity-kind target-desc)]
     (cond
-      (= :sovereign-id target-kind)
-      (diag-fail :sovereign-root-non-revocable {:target target-path})
-
-      (str/starts-with? target-path "commons/")
-      (diag-fail :commons-handle-non-revocable {:target target-path})
-
-      (and (= :seat-lease target-kind)
-           (str/starts-with? target-path (str org-path "/")))
-      {:ok? true}
-
-      :else
-      (diag-fail :unauthorized-org-revocation {:org org-path :target target-path}))))
+      (= :sovereign-id target-kind) (diag-fail :sovereign-root-non-revocable {:target target-path})
+      (str/starts-with? target-path "commons/") (diag-fail :commons-handle-non-revocable {:target target-path})
+      (and (= :seat-lease target-kind) (str/starts-with? target-path (str org-path "/"))) {:ok? true}
+      :else (diag-fail :unauthorized-org-revocation {:org org-path :target target-path}))))
 
 (defn consent-ballot-signing-tuple
   "Domain-separated canonical signing tuple for a sociocratic consent ballot (BIP-026 §1.5 P5.1, B7)."
@@ -500,10 +492,8 @@
 (defn sign-consent-ballot
   "Signs a sociocratic consent ballot `{:vote vote :signature sig-hex}` for `proposal-cid`."
   [privkey voter-pubkey proposal-cid vote]
-  (let [spki (normalize-spki-pubkey voter-pubkey)
-        tuple (consent-ballot-signing-tuple proposal-cid spki vote)
-        sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))]
-    {:vote vote :signature sig}))
+  (let [tuple (consent-ballot-signing-tuple proposal-cid (normalize-spki-pubkey voter-pubkey) vote)]
+    {:vote vote :signature (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))}))
 
 (defn verify-consent-round
   "Verifies a constitutional sociocratic consent round (§2.6.1, BIP-026 §1.5 P5.1):
@@ -515,56 +505,29 @@
    5. Advisory twins barred from consenting or holding link seats."
   [round ctx]
   (let [twin-set (or (:advisory-twin-pubkeys ctx) #{})
+        twin? #(and % (advisory-twin? twin-set %))
         allow-v0? (not (boolean (:require-pqc-identity? ctx)))
         proposal-cid (:proposal-cid round)
         lead (normalize-spki-pubkey (:lead-link-pubkey round))
-        delegate (when (:delegate-link-pubkey round) (normalize-spki-pubkey (:delegate-link-pubkey round)))
-        ballots (into {}
-                      (keep (fn [[pk v]]
-                              (when-let [id (normalize-spki-pubkey pk)]
-                                [id v]))
-                            (or (:ballots round) {})))
-        vote-of (fn [v] (if (map? v) (:vote v) v))
-        sig-of (fn [v] (when (map? v) (or (:principal-proof v) (:signature v))))
+        delegate (when-let [d (:delegate-link-pubkey round)] (normalize-spki-pubkey d))
+        ballots (into {} (keep (fn [[pk v]] (when-let [id (normalize-spki-pubkey pk)] [id v]))) (:ballots round))
+        vote-of #(if (map? %) (:vote %) %)
         quorum (long (or (:quorum-size round) 1))
-        has-twin-voter? (or (and lead (advisory-twin? twin-set lead))
-                            (and delegate (advisory-twin? twin-set delegate))
-                            (some #(advisory-twin? twin-set %) (keys ballots)))
-        has-paramount? (some #(= :paramount-objection (vote-of %)) (vals ballots))
-        invalid-ballot-sig? (or (empty? ballots)
-                                (not (string? proposal-cid))
-                                (str/blank? proposal-cid)
-                                (some (fn [[pk v]]
-                                        (let [vote (vote-of v)
-                                              sig (sig-of v)
-                                              tuple (consent-ballot-signing-tuple proposal-cid pk vote)]
-                                          (not (verify-circle-sig pk tuple sig {:allow-v0? allow-v0?
-                                                                                :context :vote}))))
-                                      ballots))
-        non-twin-consents (count (filter (fn [[pk v]]
-                                           (and (= :consent (vote-of v)) (not (advisory-twin? twin-set pk))))
-                                         ballots))]
+        non-twin-consents (count (filter (fn [[pk v]] (and (= :consent (vote-of v)) (not (twin? pk)))) ballots))]
     (cond
-      has-twin-voter?
-      (diag-fail :advisory-twin-cannot-consent)
-
-      has-paramount?
-      (diag-fail :paramount-objection-present)
-
-      invalid-ballot-sig?
+      (or (twin? lead) (twin? delegate) (some twin? (keys ballots))) (diag-fail :advisory-twin-cannot-consent)
+      (some #(= :paramount-objection (vote-of %)) (vals ballots)) (diag-fail :paramount-objection-present)
+      (or (empty? ballots) (not (string? proposal-cid)) (str/blank? proposal-cid)
+          (some (fn [[pk v]]
+                  (not (verify-circle-sig pk (consent-ballot-signing-tuple proposal-cid pk (vote-of v))
+                                          (when (map? v) (or (:principal-proof v) (:signature v)))
+                                          {:allow-v0? allow-v0? :context :vote})))
+                ballots))
       (diag-fail :invalid-ballot-signature)
-
-      (or (nil? lead) (not= :consent (vote-of (get ballots lead))))
-      (diag-fail :missing-lead-link-consent)
-
-      (and delegate (not= :consent (vote-of (get ballots delegate))))
-      (diag-fail :missing-delegate-link-consent)
-
-      (< non-twin-consents quorum)
-      (diag-fail :insufficient-consent-quorum {:consents non-twin-consents :required quorum})
-
-      :else
-      {:ok? true :consent-count non-twin-consents})))
+      (or (nil? lead) (not= :consent (vote-of (get ballots lead)))) (diag-fail :missing-lead-link-consent)
+      (and delegate (not= :consent (vote-of (get ballots delegate)))) (diag-fail :missing-delegate-link-consent)
+      (< non-twin-consents quorum) (diag-fail :insufficient-consent-quorum {:consents non-twin-consents :required quorum})
+      :else {:ok? true :consent-count non-twin-consents})))
 
 (defn dissolve-circle
   "Pure `:dissolve-circle` lifecycle reducer (§2.6.1, BIP-026 §1.5 P5.1, B7):
@@ -606,25 +569,32 @@
                         state
                         revoked-leases)
             st2 (assoc-in st1 [:entity-descriptors circle-path :status] :dissolved)
-            ep (long (or (:epoch state) 0))
-            st3 (if has-principal?
-                  (if cutover?
-                    (let [r1 (cell-shadow/direct-consume-cell st2 {:origin-kind :vault :origin-id c-vault-id
-                                                                   :spend-kind :release :epoch ep})
-                          r2 (when (:ok? r1)
-                               (cell-shadow/direct-credit-cell (:state r1) {:origin-kind :vault :origin-id parent-vault-id
-                                                                            :delta principal :epoch ep}))]
-                      (if (:ok? r2) (:state r2) st2))
-                    (-> st2
-                        (assoc-in [:vaults c-vault-id :balance] 0)
-                        (assoc-in [:vaults c-vault-id :status] :dissolved)
-                        (update-in [:vaults parent-vault-id :balance] (fnil + 0) principal)))
-                  st2)]
-        {:ok? true
-         :state st3
-         :returned-principal principal
-         :revoked-leases revoked-leases
-         :effects []}))))
+            ep (long (or (:epoch state) 0))]
+        (if (and has-principal? cutover?)
+          (let [fail (fn [code r vid]
+                       {:ok? false :error (or (:error r) code) :state state
+                        :effects (conj (vec (:effects r))
+                                       {:fx/type :fx/diagnose :type :diagnose :effect :diagnose
+                                        :code code :reason code :severity :error :vault-id vid})})
+                r1 (cell-shadow/direct-consume-cell st2 {:origin-kind :vault :origin-id c-vault-id :spend-kind :release :epoch ep})]
+            (if-not (:ok? r1)
+              (fail :cell-consume-failed r1 c-vault-id)
+              (let [r2 (cell-shadow/direct-credit-cell (:state r1) {:origin-kind :vault :origin-id parent-vault-id :delta principal :epoch ep})]
+                (if-not (:ok? r2)
+                  (fail :cell-credit-failed r2 parent-vault-id)
+                  {:ok? true :state (:state r2) :returned-principal principal
+                   :revoked-leases revoked-leases :effects (vec (concat (:effects r1) (:effects r2)))}))))
+          (let [st3 (if has-principal?
+                      (-> st2
+                          (assoc-in [:vaults c-vault-id :balance] 0)
+                          (assoc-in [:vaults c-vault-id :status] :dissolved)
+                          (update-in [:vaults parent-vault-id :balance] (fnil + 0) principal))
+                      st2)]
+            {:ok? true
+             :state st3
+             :returned-principal principal
+             :revoked-leases revoked-leases
+             :effects []}))))))
 
 (defn initiate-recovery
   "Initiates timelocked lost-key recovery (`timelock-epochs >= 168`) with guardian quorum."
@@ -667,34 +637,26 @@
   (let [owner-ms (:owner-multisig descriptor)
         owners (dedup-spki-pubkeys (:pubkeys owner-ms))
         th (long (or (:threshold owner-ms) 1))
-        twin-set (or advisory-twin-pubkeys #{})
-        tuple (cancel-recovery-signing-tuple descriptor pending-recovery)
-        valid-sigs (count-valid-multisig-signatures owner-signatures owners tuple twin-set {:allow-v0? (not (boolean require-pqc-identity?))})]
+        valid-sigs (count-valid-multisig-signatures
+                    owner-signatures owners (cancel-recovery-signing-tuple descriptor pending-recovery)
+                    (or advisory-twin-pubkeys #{}) {:allow-v0? (not (boolean require-pqc-identity?))})]
     (cond
-      (not= :pending (:status pending-recovery))
-      (diag-fail :recovery-not-pending)
-
-      (or (empty? owners) (< valid-sigs th))
-      (diag-fail :unauthorized-recovery-cancel {:valid valid-sigs :required th})
-
-      :else
-      {:ok? true
-       :pending-recovery (assoc pending-recovery :status :cancelled)
-       :effects []})))
+      (not= :pending (:status pending-recovery)) (diag-fail :recovery-not-pending)
+      (or (empty? owners) (< valid-sigs th)) (diag-fail :unauthorized-recovery-cancel {:valid valid-sigs :required th})
+      :else {:ok? true :pending-recovery (assoc pending-recovery :status :cancelled) :effects []})))
 
 ;; =============================================================================
 ;; 5. Two-Mode Privacy: `:shared-encrypted` AEAD + Blinded Subpath (Blocker 6, INV-C5)
 ;; =============================================================================
 
+(defn- hex-lower [b] (str/lower-case (basalt/bytes->hex b)))
+(defn- sha256-canon-hex [v] (hex-lower (crypto/sha256 (fressian/encode-canonical v))))
+
 (defn blinded-subpath
   "Derives a blinded directory subpath `dir/<parent-path>/enc/<hmac-subpath>`."
   [parent-path subpath group-key-bytes]
-  (let [tag-bytes (crypto/sha256 (fressian/encode-canonical ["bitecho-blinded-subpath-v1"
-                                                             (str parent-path)
-                                                             (str subpath)
-                                                             (basalt/bytes->hex group-key-bytes)]))
-        tag-hex (subs (str/lower-case (basalt/bytes->hex tag-bytes)) 0 32)]
-    (str "dir/" parent-path "/enc/" tag-hex)))
+  (str "dir/" parent-path "/enc/"
+       (subs (sha256-canon-hex ["bitecho-blinded-subpath-v1" (str parent-path) (str subpath) (basalt/bytes->hex group-key-bytes)]) 0 32)))
 
 (def blinded-envelope-path-pattern
   "Strict regex for blinded `:directory/encrypted-entity-envelope` paths (BIP-026 §1.5 P5.2, B7)."
@@ -719,29 +681,17 @@
   ([descriptor group-key-bytes]
    (encrypt-shared-descriptor descriptor group-key-bytes nil))
   ([descriptor group-key-bytes opts]
-   (let [sensitive (select-keys descriptor [:members :home-set :allocation-ech :purpose-cid :policy :lease-holder-uri])
-         plaintext (fressian/encode-canonical sensitive)
+   (let [plaintext (fressian/encode-canonical (select-keys descriptor [:members :home-set :allocation-ech :purpose-cid :policy :lease-holder-uri]))
          nonce-24 (or (:nonce-bytes opts) (crypto/random-bytes 24))
          ciphertext (crypto/secretbox group-key-bytes nonce-24 plaintext)
          norm-ms (normalize-owner-multisig (:owner-multisig descriptor))
-         owner-commitment (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical (or norm-ms (:owner-multisig descriptor))))))
-         clean-storage (when-let [sa (:storage-accounting descriptor)]
-                         (dissoc sa :payer-pubkey))
-         b-path (or (:blinded-path opts)
-                    (blinded-subpath (or (:parent-path descriptor) "root") (:path descriptor) group-key-bytes))
-         base (cond-> {:bitecho/type :directory/encrypted-entity-envelope
-                       :schema-version 2
-                       :visibility :shared-encrypted
-                       :network-uri (:network-uri descriptor)
-                       :network-genesis-cid (:network-genesis-cid descriptor)
-                       :blinded-path b-path
-                       :version (:version descriptor)
-                       :prev-descriptor-cid (:prev-descriptor-cid descriptor)
-                       :owner-multisig-commitment owner-commitment
-                       :retention-policy (:retention-policy descriptor)
-                       :storage-accounting clean-storage
-                       :nonce-hex (str/lower-case (basalt/bytes->hex nonce-24))
-                       :ciphertext-hex (str/lower-case (basalt/bytes->hex ciphertext))}
+         base (cond-> (merge {:bitecho/type :directory/encrypted-entity-envelope :schema-version 2 :visibility :shared-encrypted
+                              :blinded-path (or (:blinded-path opts)
+                                                (blinded-subpath (or (:parent-path descriptor) "root") (:path descriptor) group-key-bytes))
+                              :owner-multisig-commitment (sha256-canon-hex (or norm-ms (:owner-multisig descriptor)))
+                              :storage-accounting (when-let [sa (:storage-accounting descriptor)] (dissoc sa :payer-pubkey))
+                              :nonce-hex (hex-lower nonce-24) :ciphertext-hex (hex-lower ciphertext)}
+                             (select-keys descriptor [:network-uri :network-genesis-cid :version :prev-descriptor-cid :retention-policy]))
                 norm-ms (assoc :owner-multisig norm-ms))
          signers (or (:owner-signers opts) (:signers opts))
          tuple (encrypted-envelope-signing-tuple base)
@@ -750,15 +700,10 @@
                       (into (sorted-map)
                             (keep (fn [{:keys [pubkey privkey]}]
                                     (when-let [spki (normalize-spki-pubkey pubkey)]
-                                      [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
+                                      [spki (hex-lower (crypto/sign-canonical privkey tuple))])))
                             signers)
-
-                      (map? (:owner-signatures opts))
-                      (:owner-signatures opts)
-
-                      :else nil)]
-     (cond-> base
-       (seq owner-sigs) (assoc :owner-signatures owner-sigs)))))
+                      (map? (:owner-signatures opts)) (:owner-signatures opts))]
+     (cond-> base (seq owner-sigs) (assoc :owner-signatures owner-sigs)))))
 
 (defn verify-encrypted-entity-envelope
   "Verifies a `:directory/encrypted-entity-envelope` for validator admission (BIP-026 §1.5 P5.2, B7):
@@ -771,49 +716,30 @@
   (let [b-path (:blinded-path envelope)
         exp-net (:network-uri ctx)
         exp-gen (:network-genesis-cid ctx)
-        prev-desc (:prev-descriptor ctx)
-        twin-set (or (:advisory-twin-pubkeys ctx) #{})
-        ms (or (:owner-multisig prev-desc)
+        ms (or (get-in ctx [:prev-descriptor :owner-multisig])
                (:owner-multisig ctx)
-               (let [env-ms (normalize-owner-multisig (:owner-multisig envelope))
-                     env-comm (when env-ms
-                                (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical env-ms)))))]
-                 (when (and env-ms (= env-comm (:owner-multisig-commitment envelope)))
-                   env-ms)))
+               (let [env-ms (normalize-owner-multisig (:owner-multisig envelope))]
+                 (when (and env-ms (= (sha256-canon-hex env-ms) (:owner-multisig-commitment envelope))) env-ms)))
         owners (when (map? ms) (dedup-spki-pubkeys (:pubkeys ms)))
-        th (when (map? ms) (long (or (:threshold ms) 0)))
-        tuple (encrypted-envelope-signing-tuple envelope)
-        valid-sigs (if (and (seq owners) (pos? (long (or th 0))))
-                     (count-valid-multisig-signatures (:owner-signatures envelope) owners tuple twin-set {:allow-v0? (not (boolean (:require-pqc-identity? ctx)))})
-                     0)]
+        th (long (or (when (map? ms) (:threshold ms)) 0))
+        valid-sigs (if (and (seq owners) (pos? th))
+                     (count-valid-multisig-signatures (:owner-signatures envelope) owners
+                                                      (encrypted-envelope-signing-tuple envelope)
+                                                      (or (:advisory-twin-pubkeys ctx) #{})
+                                                      {:allow-v0? (not (boolean (:require-pqc-identity? ctx)))})
+                     0)
+        nh (:nonce-hex envelope)
+        ch (:ciphertext-hex envelope)]
     (cond
-      (not= :directory/encrypted-entity-envelope (:bitecho/type envelope))
-      (diag-fail :invalid-encrypted-envelope-type)
-
-      (not (and (string? b-path) (boolean (re-matches blinded-envelope-path-pattern b-path))))
-      (diag-fail :invalid-blinded-envelope-path {:blinded-path b-path})
-
-      (and exp-net (not= (str exp-net) (str (:network-uri envelope))))
-      (diag-fail :network-uri-mismatch)
-
-      (and exp-gen (not= (str/lower-case (str exp-gen)) (str/lower-case (str (:network-genesis-cid envelope)))))
-      (diag-fail :network-genesis-cid-mismatch)
-
-      (not (and (string? (:nonce-hex envelope)) (re-matches #"[0-9a-f]{48}" (str/lower-case (:nonce-hex envelope)))))
-      (diag-fail :invalid-envelope-nonce)
-
-      (not (and (string? (:ciphertext-hex envelope)) (pos? (count (:ciphertext-hex envelope)))
-                (re-matches #"[0-9a-f]+" (str/lower-case (:ciphertext-hex envelope)))))
-      (diag-fail :invalid-envelope-ciphertext)
-
-      (contains? (or (:storage-accounting envelope) {}) :payer-pubkey)
-      (diag-fail :encrypted-envelope-payer-pubkey-leak)
-
-      (or (empty? owners) (< (long (or th 0)) 1) (< valid-sigs (long th)))
-      (diag-fail :insufficient-encrypted-envelope-signatures {:valid valid-sigs :required (or th 1)})
-
-      :else
-      {:ok? true :cid (descriptor-cid envelope) :blinded-path b-path})))
+      (not= :directory/encrypted-entity-envelope (:bitecho/type envelope)) (diag-fail :invalid-encrypted-envelope-type)
+      (not (and (string? b-path) (re-matches blinded-envelope-path-pattern b-path))) (diag-fail :invalid-blinded-envelope-path {:blinded-path b-path})
+      (and exp-net (not= (str exp-net) (str (:network-uri envelope)))) (diag-fail :network-uri-mismatch)
+      (and exp-gen (not= (str/lower-case (str exp-gen)) (str/lower-case (str (:network-genesis-cid envelope))))) (diag-fail :network-genesis-cid-mismatch)
+      (not (and (string? nh) (re-matches #"(?i)[0-9a-f]{48}" nh))) (diag-fail :invalid-envelope-nonce)
+      (not (and (string? ch) (re-matches #"(?i)[0-9a-f]+" ch))) (diag-fail :invalid-envelope-ciphertext)
+      (contains? (:storage-accounting envelope) :payer-pubkey) (diag-fail :encrypted-envelope-payer-pubkey-leak)
+      (or (empty? owners) (< th 1) (< valid-sigs th)) (diag-fail :insufficient-encrypted-envelope-signatures {:valid valid-sigs :required (if (pos? th) th 1)})
+      :else {:ok? true :cid (descriptor-cid envelope) :blinded-path b-path})))
 
 (defn- decode-canonical-map-exact
   "Decodes `pt` with `fressian/decode-wire` and verifies exact canonical
@@ -823,12 +749,9 @@
   [pt]
   (try
     (let [decoded (fressian/decode-wire pt)]
-      (when (map? decoded)
-        (let [re-encoded (fressian/encode-canonical decoded)]
-          (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
-            decoded))))
-    (catch #?(:clj Throwable :cljs :default) _
-      nil)))
+      (when (and (map? decoded) (= (fressian/bytes->hex (fressian/encode-canonical decoded)) (fressian/bytes->hex pt)))
+        decoded))
+    (catch #?(:clj Throwable :cljs :default) _ nil)))
 
 (defn decrypt-shared-descriptor
   "Decrypts a `:directory/encrypted-entity-envelope` using `group-key-bytes`.

@@ -194,46 +194,43 @@
                         (assoc-in [:used-hashlock-expiries norm-hl] timelock-epoch))]
         {:ok? true :htlc entry :ledger ledger'}))))
 
+(defn- settle-htlc
+  [ledger htlc-id current-epoch acct-k new-status check-fn]
+  (let [entry (get-in ledger [:htlcs htlc-id])]
+    (cond
+      (nil? entry) {:ok? false :error :htlc-not-found :htlc-id htlc-id}
+      (not= :locked (:status entry)) {:ok? false :error :htlc-already-settled :status (:status entry)}
+      (or (not (integer? current-epoch)) (< current-epoch 0)) {:ok? false :error :htlc-invalid-timelock :current-epoch current-epoch}
+      :else
+      (or (check-fn entry)
+          (let [k [(normalize-hex (get entry acct-k)) (normalize-asset-id (:asset-id entry))]
+                cur-bal (long (get-in ledger [:balances k] 0))
+                amt (:amount entry)]
+            (if-not (safe-add-ok? cur-bal amt)
+              {:ok? false :error :htlc-balance-overflow :balance cur-bal :amount amt}
+              {:ok? true :htlc-id htlc-id :amount amt
+               :ledger (-> ledger
+                           (assoc-in [:htlcs htlc-id :status] new-status)
+                           (assoc-in [:htlcs htlc-id :settled-epoch] current-epoch)
+                           (assoc-in [:balances k] (+ cur-bal amt)))}))))))
+
 (defn claim-htlc
   "Claims a `:locked` HTLC strictly before `:timelock-epoch` (`0 <= current-epoch < timelock-epoch`)
    by presenting the exact 32-byte `:preimage` whose lowercase `SHA-256` equals `:hashlock`.
    Enforces lowercase hex-normalized caller (`Axiom L3`) and `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id caller preimage current-epoch]}]
-  (let [entry (get-in ledger [:htlcs htlc-id])
-        norm-caller (normalize-hex caller)]
-    (cond
-      (nil? entry)
-      {:ok? false :error :htlc-not-found :htlc-id htlc-id}
-
-      (not= :locked (:status entry))
-      {:ok? false :error :htlc-already-settled :status (:status entry)}
-
-      (not= norm-caller (normalize-hex (:receiver entry)))
-      {:ok? false :error :htlc-unauthorized-claim}
-
-      (or (not (integer? current-epoch)) (< current-epoch 0))
-      {:ok? false :error :htlc-invalid-timelock :current-epoch current-epoch}
-
-      (>= current-epoch (:timelock-epoch entry))
-      {:ok? false :error :htlc-timelock-expired
-       :current-epoch current-epoch :timelock-epoch (:timelock-epoch entry)}
-
-      (or (not (schema/byte-buffer-like? preimage))
-          (not= preimage-byte-length (fressian/count-bytes preimage))
-          (not= (:hashlock entry) (str/lower-case (crypto/sha256-hex preimage))))
-      {:ok? false :error :htlc-preimage-mismatch}
-
-      :else
-      (let [k [(normalize-hex (:receiver entry)) (normalize-asset-id (:asset-id entry))]
-            cur-bal (long (get-in ledger [:balances k] 0))
-            amt (:amount entry)]
-        (if-not (safe-add-ok? cur-bal amt)
-          {:ok? false :error :htlc-balance-overflow :balance cur-bal :amount amt}
-          (let [ledger' (-> ledger
-                            (assoc-in [:htlcs htlc-id :status] :claimed)
-                            (assoc-in [:htlcs htlc-id :settled-epoch] current-epoch)
-                            (assoc-in [:balances k] (+ cur-bal amt)))]
-            {:ok? true :htlc-id htlc-id :amount amt :ledger ledger'}))))))
+  (let [norm-caller (normalize-hex caller)]
+    (settle-htlc
+     ledger htlc-id current-epoch :receiver :claimed
+     (fn [entry]
+       (cond
+         (not= norm-caller (normalize-hex (:receiver entry))) {:ok? false :error :htlc-unauthorized-claim}
+         (>= current-epoch (:timelock-epoch entry))
+         {:ok? false :error :htlc-timelock-expired :current-epoch current-epoch :timelock-epoch (:timelock-epoch entry)}
+         (or (not (schema/byte-buffer-like? preimage))
+             (not= preimage-byte-length (fressian/count-bytes preimage))
+             (not= (:hashlock entry) (str/lower-case (crypto/sha256-hex preimage))))
+         {:ok? false :error :htlc-preimage-mismatch})))))
 
 (defn refund-htlc
   "Permissionlessly refunds a `:locked` HTLC strictly at/after `:timelock-epoch`
@@ -241,32 +238,11 @@
    `Axiom/Prism L1`). Permissionless by design because funds strictly return to `:sender` (`Axiom L3`).
    Enforces `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id current-epoch]}]
-  (let [entry (get-in ledger [:htlcs htlc-id])]
-    (cond
-      (nil? entry)
-      {:ok? false :error :htlc-not-found :htlc-id htlc-id}
-
-      (not= :locked (:status entry))
-      {:ok? false :error :htlc-already-settled :status (:status entry)}
-
-      (or (not (integer? current-epoch)) (< current-epoch 0))
-      {:ok? false :error :htlc-invalid-timelock :current-epoch current-epoch}
-
-      (< current-epoch (:timelock-epoch entry))
-      {:ok? false :error :htlc-timelock-active
-       :current-epoch current-epoch :timelock-epoch (:timelock-epoch entry)}
-
-      :else
-      (let [k [(normalize-hex (:sender entry)) (normalize-asset-id (:asset-id entry))]
-            cur-bal (long (get-in ledger [:balances k] 0))
-            amt (:amount entry)]
-        (if-not (safe-add-ok? cur-bal amt)
-          {:ok? false :error :htlc-balance-overflow :balance cur-bal :amount amt}
-          (let [ledger' (-> ledger
-                            (assoc-in [:htlcs htlc-id :status] :refunded)
-                            (assoc-in [:htlcs htlc-id :settled-epoch] current-epoch)
-                            (assoc-in [:balances k] (+ cur-bal amt)))]
-            {:ok? true :htlc-id htlc-id :amount amt :ledger ledger'}))))))
+  (settle-htlc
+   ledger htlc-id current-epoch :sender :refunded
+   (fn [entry]
+     (when (< current-epoch (:timelock-epoch entry))
+       {:ok? false :error :htlc-timelock-active :current-epoch current-epoch :timelock-epoch (:timelock-epoch entry)}))))
 
 (defn prune-settled-htlcs
   "Purely prunes settled (`:claimed` / `:refunded`) HTLC records older than `retain-epochs`
@@ -279,28 +255,13 @@
   (if (or (not (integer? current-epoch)) (< current-epoch 0)
           (not (integer? retain-epochs)) (< retain-epochs 0))
     ledger
-    (let [pruned-htlcs (into {}
-                             (remove (fn [[_ entry]]
-                                       (and (not= :locked (:status entry))
-                                            (integer? (:settled-epoch entry))
-                                            (>= (- current-epoch (:settled-epoch entry)) retain-epochs))))
-                             (:htlcs ledger))
+    (let [pruned-htlcs (into {} (remove (fn [[_ e]] (and (not= :locked (:status e)) (integer? (:settled-epoch e)) (>= (- current-epoch (:settled-epoch e)) retain-epochs)))) (:htlcs ledger))
           ledger' (assoc ledger :htlcs pruned-htlcs)]
       (if-not prune-expired-hashlocks?
         ledger'
         (let [eff-hl-retain (max min-safety-delta-epochs (long retain-epochs))
-              active-hls (into #{}
-                               (keep (fn [[_ entry]]
-                                       (when (= :locked (:status entry)) (:hashlock entry))))
-                               pruned-htlcs)
-              exp-map (or (:used-hashlock-expiries ledger') {})
-              expired-hls (into #{}
-                                (keep (fn [[hl tl]]
-                                        (when (and (integer? tl)
-                                                   (not (contains? active-hls hl))
-                                                   (>= (- current-epoch tl) eff-hl-retain))
-                                          hl)))
-                                exp-map)]
+              active-hls (into #{} (keep #(when (= :locked (:status (val %))) (:hashlock (val %)))) pruned-htlcs)
+              expired-hls (into #{} (keep (fn [[hl tl]] (when (and (integer? tl) (not (contains? active-hls hl)) (>= (- current-epoch tl) eff-hl-retain)) hl))) (:used-hashlock-expiries ledger'))]
           (if (empty? expired-hls)
             ledger'
             (-> ledger'
@@ -315,30 +276,15 @@
   "Initializes ephemeral generation-tagged bridge coordination state (`<= 1` atom invariant)."
   ([] (init-bridge-conn {}))
   ([{:keys [generation max-in-flight] :or {generation 1 max-in-flight default-max-in-flight-swaps}}]
-   {:phase :open
-    :generation (long generation)
-    :max-in-flight (if (and (integer? max-in-flight) (pos? (long max-in-flight)))
-                     (long max-in-flight)
-                     default-max-in-flight-swaps)
-    :bridge {:in-flight {}}
-    :diagnostics {:dropped 0
-                  :last-error nil
-                  :causes {}}}))
+   {:phase :open :generation (long generation)
+    :max-in-flight (if (and (integer? max-in-flight) (pos? (long max-in-flight))) (long max-in-flight) default-max-in-flight-swaps)
+    :bridge {:in-flight {}} :diagnostics {:dropped 0 :last-error nil :causes {}}}))
 
 (defn- bridge-diag
   [conn code detail]
   (let [dropped' (inc (long (get-in conn [:diagnostics :dropped] 0)))
-        conn' (-> conn
-                  (assoc-in [:diagnostics :dropped] dropped')
-                  (assoc-in [:diagnostics :last-error] code)
-                  (update-in [:diagnostics :causes code] (fnil inc 0)))]
-    [conn' [(merge {:fx/type :fx/diagnose
-                    :code code
-                    :phase (:phase conn)
-                    :generation (:generation conn)
-                    :last-error code
-                    :dropped dropped'}
-                   detail)]]))
+        conn' (update conn :diagnostics #(-> % (assoc :dropped dropped' :last-error code) (update-in [:causes code] (fnil inc 0))))]
+    [conn' [(merge {:fx/type :fx/diagnose :code code :phase (:phase conn) :generation (:generation conn) :last-error code :dropped dropped'} detail)]]))
 
 (defn transition
   "Pure single-authority generation-tagged lifecycle reducer for bridge swaps (`Rule 4`, `Rule 5`).
@@ -347,46 +293,31 @@
   [conn {:keys [type swap-id generation authorized?]}]
   (let [cur-gen (long (:generation conn))
         in-flight (get-in conn [:bridge :in-flight] {})
-        max-cap (long (or (:max-in-flight conn) default-max-in-flight-swaps))]
+        max-cap (long (or (:max-in-flight conn) default-max-in-flight-swaps))
+        stale? (or (not (integer? generation)) (not= (long generation) cur-gen))
+        diag #(bridge-diag conn %1 (or %2 {:swap-id swap-id}))]
     (case type
       :bump-generation
       (if (= true authorized?)
         [(update conn :generation inc) []]
-        (bridge-diag conn :unauthorized-generation-bump {:generation cur-gen}))
+        (diag :unauthorized-generation-bump {:generation cur-gen}))
 
       :register-swap
       (cond
-        (or (not (integer? generation)) (not= (long generation) cur-gen))
-        (bridge-diag conn :stale-generation-ignored {:swap-id swap-id :event-generation generation})
+        stale? (diag :stale-generation-ignored {:swap-id swap-id :event-generation generation})
+        (not (schema/non-blank-string? swap-id)) (diag :invalid-swap-id nil)
+        (contains? in-flight swap-id) (diag :duplicate-bridge-swap nil)
+        (>= (count in-flight) max-cap) (diag :bridge-in-flight-cap-exceeded {:swap-id swap-id :cap max-cap})
+        :else [(assoc-in conn [:bridge :in-flight swap-id] {:swap-id swap-id :generation cur-gen :status :active}) []])
 
-        (not (schema/non-blank-string? swap-id))
-        (bridge-diag conn :invalid-swap-id {:swap-id swap-id})
+      (:swap-callback :complete-swap)
+      (cond
+        stale? (diag :stale-generation-ignored {:swap-id swap-id :event-generation generation})
+        (not (contains? in-flight swap-id)) (diag :unknown-bridge-swap nil)
+        (= :complete-swap type) [(update-in conn [:bridge :in-flight] dissoc swap-id) []]
+        :else [conn []])
 
-        (contains? in-flight swap-id)
-        (bridge-diag conn :duplicate-bridge-swap {:swap-id swap-id})
-
-        (>= (count in-flight) max-cap)
-        (bridge-diag conn :bridge-in-flight-cap-exceeded {:swap-id swap-id :cap max-cap})
-
-        :else
-        [(assoc-in conn [:bridge :in-flight swap-id] {:swap-id swap-id :generation cur-gen :status :active})
-         []])
-
-      :swap-callback
-      (if (or (not (integer? generation)) (not= (long generation) cur-gen))
-        (bridge-diag conn :stale-generation-ignored {:swap-id swap-id :event-generation generation})
-        (if (contains? in-flight swap-id)
-          [conn []]
-          (bridge-diag conn :unknown-bridge-swap {:swap-id swap-id})))
-
-      :complete-swap
-      (if (or (not (integer? generation)) (not= (long generation) cur-gen))
-        (bridge-diag conn :stale-generation-ignored {:swap-id swap-id :event-generation generation})
-        (if (contains? in-flight swap-id)
-          [(update-in conn [:bridge :in-flight] dissoc swap-id) []]
-          (bridge-diag conn :unknown-bridge-swap {:swap-id swap-id})))
-
-      (bridge-diag conn :unknown-bridge-event {:event-type type}))))
+      (diag :unknown-bridge-event {:event-type type}))))
 
 ;; =============================================================================
 ;; L-C1B-2: Thin Consensus Ledger Bridge (`[:durable :bridge/htlc]` + `:ledger`)
@@ -429,13 +360,24 @@
                     (-> state
                         (assoc-in [:ledger nid] (assoc acct :balance (long (get-in l' [:balances [nid :ECHO]] 0))))
                         (assoc-in [:durable :bridge/htlc] dur')))
-                  (assoc-in state [:durable :bridge/htlc] dur'))
-            st' (if (and cutover? cell-mut-fn) (cell-mut-fn st0 res) st0)]
-        (assoc res :state st')))))
+                  (assoc-in state [:durable :bridge/htlc] dur'))]
+        (if (and cutover? cell-mut-fn)
+          (let [cm (cell-mut-fn st0 res)]
+            (if (:ok? cm)
+              (cond-> (assoc res :state (:state cm))
+                (seq (:effects cm)) (assoc :effects (:effects cm)))
+              (let [diag-code (or (:diag-code cm) :cell-op-failed)
+                    err (or (:error cm) diag-code)
+                    fx (conj (vec (or (:effects cm) []))
+                             {:fx/type :fx/diagnose :type :diagnose :effect :diagnose
+                              :code diag-code :reason diag-code :error err :severity :error
+                              :htlc-id (:htlc-id params)})]
+                {:ok? false :error err :diag-code diag-code :state state :effects fx})))
+          (assoc res :state st0))))))
 
 (defn apply-consensus-htlc-lock
   "Pure consensus adapter delegating `:htlc-lock` to `lock-htlc` into `:cells` (in `:active-cutover`)
-   or `[:durable :bridge/htlc]` + `:ledger`."
+   or `[:durable :bridge/htlc]` + `:ledger`. Atomic: Cell failure preserves pre-debit state."
   [state {:keys [htlc-id sender asset-id current-epoch] :as params}]
   (let [eff-asset (or asset-id :ECHO)]
     (run-consensus-htlc
@@ -449,31 +391,28 @@
                      :amount (long (:amount h)) :asset-id (:asset-id h)
                      :epoch (long (or current-epoch 0)) :expires-epoch (:timelock-epoch h)
                      :meta {:receiver (:receiver h) :hashlock (:hashlock h) :pair-role (:pair-role h)}})]
-         (if (:ok? lr) (:state lr) st))))))
+         (if (:ok? lr) lr (assoc lr :diag-code :cell-lock-failed)))))))
+
+(defn- run-htlc-consume
+  [state acct-k op-fn spend-kind {:keys [htlc-id current-epoch] :as params}]
+  (let [e (if (cell-shadow/active-cutover? state)
+            (some-> (cell-shadow/cell-by-origin state :htlc htlc-id) cell-shadow/project-htlc-from-cell)
+            (get-in state [:durable :bridge/htlc :htlcs htlc-id]))]
+    (run-consensus-htlc
+     state (get e acct-k) (:asset-id e) op-fn params nil
+     (fn [st _]
+       (let [cr (cell-shadow/direct-consume-cell
+                 st {:origin-kind :htlc :origin-id htlc-id :spend-kind spend-kind :epoch (long (or current-epoch (:epoch st) 0))})]
+         (if (:ok? cr) cr (assoc cr :diag-code :cell-consume-failed)))))))
 
 (defn apply-consensus-htlc-claim
-  "Pure consensus adapter delegating `:htlc-claim` to `claim-htlc` (32-byte or 64-hex preimage)."
-  [state {:keys [htlc-id preimage current-epoch] :as params}]
-  (let [e (if (cell-shadow/active-cutover? state)
-            (some-> (cell-shadow/cell-by-origin state :htlc htlc-id) cell-shadow/project-htlc-from-cell)
-            (get-in state [:durable :bridge/htlc :htlcs htlc-id]))]
-    (run-consensus-htlc
-     state (:receiver e) (:asset-id e) claim-htlc
-     (assoc params :preimage (coerce-preimage-bytes preimage)) nil
-     (fn [st _]
-       (let [cr (cell-shadow/direct-consume-cell
-                 st {:origin-kind :htlc :origin-id htlc-id :spend-kind :claim :epoch (long (or current-epoch (:epoch st) 0))})]
-         (if (:ok? cr) (:state cr) st))))))
+  "Pure consensus adapter delegating `:htlc-claim` to `claim-htlc` (32-byte or 64-hex preimage).
+   Atomic: Cell failure preserves pre-credit state."
+  [state {:keys [preimage] :as params}]
+  (run-htlc-consume state :receiver claim-htlc :claim (assoc params :preimage (coerce-preimage-bytes preimage))))
 
 (defn apply-consensus-htlc-refund
-  "Pure consensus adapter delegating `:htlc-refund` to `refund-htlc`."
-  [state {:keys [htlc-id current-epoch] :as params}]
-  (let [e (if (cell-shadow/active-cutover? state)
-            (some-> (cell-shadow/cell-by-origin state :htlc htlc-id) cell-shadow/project-htlc-from-cell)
-            (get-in state [:durable :bridge/htlc :htlcs htlc-id]))]
-    (run-consensus-htlc
-     state (:sender e) (:asset-id e) refund-htlc params nil
-     (fn [st _]
-       (let [cr (cell-shadow/direct-consume-cell
-                 st {:origin-kind :htlc :origin-id htlc-id :spend-kind :refund :epoch (long (or current-epoch (:epoch st) 0))})]
-         (if (:ok? cr) (:state cr) st))))))
+  "Pure consensus adapter delegating `:htlc-refund` to `refund-htlc`.
+   Atomic: Cell failure preserves pre-credit state."
+  [state params]
+  (run-htlc-consume state :sender refund-htlc :refund params))
