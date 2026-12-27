@@ -1110,60 +1110,50 @@
       (is-network-command? cmd) (async/put! net-out cmd)
       :else (async/put! events-in cmd))))
 
+(defn- persist-snapshot-step!
+  [writer-st state-to-save snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]
+  (try
+    (if (and node-id state-dir)
+      (let [ep (long (or (:last-executed-finalized-epoch state-to-save) (:epoch state-to-save) 0))
+            [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload state-to-save :node-id node-id})]
+        (reduce (fn [[wst ok-res] {:keys [effect payload epoch generation]}]
+                  (if (= :write-snapshot effect)
+                    (let [wres (persistence/save-epoch-snapshot!
+                                state-dir node-id payload
+                                {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
+                                 :min-keep (or min-keep snap/default-min-keep)})
+                          ev (merge {:generation generation :epoch epoch}
+                                    (if (:ok? wres)
+                                      {:type :write-succeeded :filename (:filename wres)}
+                                      {:type :write-failed :error (:error wres)}))]
+                      [(first (snap/transition-writer wst ev))
+                       (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})])
+                    [wst ok-res]))
+                [st1 {:ok? true}] effs1))
+      (let [r (persistence/save-state-to-disk snapshot-filename state-to-save)]
+        [writer-st (if (false? (:ok? r)) {:ok? false :error (or (:error r) :snapshot-write-failed)} {:ok? true})]))
+    (catch Throwable t
+      [writer-st {:ok? false :error (or (.getMessage ^Throwable t) (str (class t)))}])))
+
 (defn- start-persistence-worker!
   "Spawns a dedicated thread draining persist-ch to immutable epoch-addressed snapshots
    via `bitecho.snapshot.core` (when `:node-id` and `:state-dir` are supplied) or
-   `persistence/save-state-to-disk` for explicit single-file test paths."
-  ([persist-ch snapshot-filename]
-   (start-persistence-worker! persist-ch snapshot-filename nil))
-  ([persist-ch snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]
-   (let [init-writer (snap/init-writer-state {:node-id (or node-id "node")
-                                              :keep-epochs keep-epochs
-                                              :min-keep min-keep})]
-     (async/thread
-       (loop [writer-st init-writer]
-         (when-let [state-to-save (async/<!! persist-ch)]
-           (let [next-writer
-                 (if (and node-id state-dir)
-                   (let [ep (long (or (:last-executed-finalized-epoch state-to-save)
-                                      (:epoch state-to-save)
-                                      0))
-                         [st1 effs1] (snap/transition-writer writer-st
-                                                             {:type :request-write
-                                                              :epoch ep
-                                                              :payload state-to-save
-                                                              :node-id node-id})]
-                     (reduce
-                      (fn [wst eff]
-                        (if (= :write-snapshot (:effect eff))
-                          (let [res (persistence/save-epoch-snapshot!
-                                     state-dir node-id (:payload eff)
-                                     {:epoch (:epoch eff)
-                                      :keep-epochs (or keep-epochs snap/default-keep-epochs)
-                                      :min-keep (or min-keep snap/default-min-keep)})
-                                ev (if (:ok? res)
-                                     {:type :write-succeeded
-                                      :generation (:generation eff)
-                                      :epoch (:epoch eff)
-                                      :filename (:filename res)}
-                                     {:type :write-failed
-                                      :generation (:generation eff)
-                                      :epoch (:epoch eff)
-                                      :error (:error res)})
-                                [st2 _] (snap/transition-writer wst ev)]
-                            st2)
-                          wst))
-                      st1
-                      effs1))
-                   (do
-                     (persistence/save-state-to-disk snapshot-filename state-to-save)
-                     writer-st))]
-             (recur next-writer))))))))
+   `persistence/save-state-to-disk` for explicit single-file test paths.
+   Supports acked persist-before-send envelopes `{::persist-state st ::ack-ch ch}` (R9)."
+  [persist-ch snapshot-filename {:keys [node-id keep-epochs min-keep] :as opts}]
+  (let [init-writer (snap/init-writer-state {:node-id (or node-id "node") :keep-epochs keep-epochs :min-keep min-keep})]
+    (async/thread
+      (loop [writer-st init-writer]
+        (when-let [item (async/<!! persist-ch)]
+          (let [ack-ch (when (map? item) (::ack-ch item))
+                [next-writer res] (persist-snapshot-step! writer-st (if ack-ch (::persist-state item) item) snapshot-filename opts)]
+            (when ack-ch (async/put! ack-ch res))
+            (recur next-writer)))))))
 
 (defn start-node
   "Starts a transparent go-loop wrapping the state machine.
    Returns a map with channels :events-in, :network-in, :net-out, :app-out, :persist-ch, :stop-ch, and :state-atom.
-   Snapshots state to disk automatically via dedicated async/thread sliding-buffer channel.
+   Snapshots state to disk via dedicated async/thread worker with acked persist-before-send (R9).
    Accepts an optional opts map:
      :persist?  — when false, disables persistence entirely (default true)
      :persist-every-event? — when true, persists on every event rather than throttling to :tick"
@@ -1179,73 +1169,48 @@
          network-in (async/chan 8192)
          net-out (async/chan 8192)
          app-out (async/chan 8192)
-         persist-ch (when persist? (async/chan (async/sliding-buffer 1)))
+         persist-ch (when persist? (async/chan 2))
          persist-done-ch (when persist? (start-persistence-worker! persist-ch snapshot-filename opts))
-         stop-ch (async/chan)]
+         stop-ch (async/chan)
+         set-st! #(do (reset! state-atom %) %)]
      (async/go-loop [state initial-state]
        (let [[val port] (async/alts! [events-in network-in stop-ch])]
          (cond
            (= port stop-ch) nil
            (nil? val) (recur state)
-           (= port network-in)
-           (if (valid-network-event? val)
-             (let [res (try
-                         (sm/handle-event state val)
-                         (catch Throwable t
-                           {:exception t}))]
-               (if-let [t (:exception res)]
-                 (let [new-state (-> state
-                                     (update :event-errors-count inc0)
-                                     (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))]
-                   (reset! state-atom new-state)
-                   (recur new-state))
-                 (let [{new-state :state commands :commands} res]
-                   (reset! state-atom new-state)
-                   (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
-                   (when (and persist? persist-every?)
-                     (async/put! persist-ch new-state))
-                   (recur new-state))))
-             (let [new-state (update state :dropped-network-events-count inc0)]
-               (reset! state-atom new-state)
-               (recur new-state)))
-
+           (and (= port network-in) (not (valid-network-event? val)))
+           (recur (set-st! (update state :dropped-network-events-count inc0)))
            (and (= port events-in) (= (:type val) :query-state))
            (do (async/put! (:reply-chan val) state) (recur state))
-
-           (= port events-in)
-           (let [res (try
-                       (sm/handle-event state val)
-                       (catch Throwable t
-                         {:exception t}))]
+           :else
+           (let [res (try (sm/handle-event state val) (catch Throwable t {:exception t}))]
              (if-let [t (:exception res)]
-               (let [new-state (-> state
-                                   (update :event-errors-count inc0)
-                                   (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))]
-                 (reset! state-atom new-state)
-                 (recur new-state))
-               (let [{new-state :state commands :commands} res]
-                 (reset! state-atom new-state)
-                 (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
-                 (when (and persist? (or persist-every? (= (:type val) :tick)))
-                   (async/put! persist-ch new-state))
-                 (recur new-state)))))))
-     {:events-in events-in
-      :network-in network-in
-      :net-out net-out
-      :app-out app-out
-      :persist-ch persist-ch
-      :persist-done-ch persist-done-ch
-      :stop-ch stop-ch
-      :state-atom state-atom})))
+               (recur (set-st! (-> state (update :event-errors-count inc0)
+                                   (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))))
+               (let [{new-state :state commands :commands} res
+                     need-persist? (and persist? (or persist-every? (and (= port events-in) (= (:type val) :tick))))
+                     [pres stopped?] (if need-persist?
+                                       (let [ack-ch (async/chan 1)
+                                             _ (async/>! persist-ch {::persist-state new-state ::ack-ch ack-ch})
+                                             [r p] (async/alts! [ack-ch stop-ch])]
+                                         [r (= p stop-ch)])
+                                       [{:ok? true} false])]
+                 (when-not stopped?
+                   (if (:ok? pres)
+                     (do (set-st! new-state)
+                         (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
+                         (recur new-state))
+                     (let [err (or (:error pres) :persist-failed)]
+                       (recur (set-st! (-> state (update :persist-errors-count inc0) (assoc :last-persist-error err)
+                                           (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))))))))))))
+     {:events-in events-in :network-in network-in :net-out net-out :app-out app-out
+      :persist-ch persist-ch :persist-done-ch persist-done-ch :stop-ch stop-ch :state-atom state-atom})))
 
 (defn stop-node
   "Gracefully stops a running shell node."
   [node]
   (async/put! (:stop-ch node) true)
-  (async/close! (:events-in node))
-  (async/close! (:network-in node))
-  (async/close! (:net-out node))
-  (async/close! (:app-out node))
+  (doseq [k [:events-in :network-in :net-out :app-out]] (async/close! (get node k)))
   (when-let [pch (:persist-ch node)]
     (when-let [st-atom (:state-atom node)]
       (async/put! pch @st-atom))
@@ -1256,31 +1221,21 @@
 (defn stop-mesh-node!
   "Stops all running resources of a mesh node cleanly."
   [mesh-node]
-  (when-let [srv (:http-server mesh-node)]
-    (try (.stop ^HttpServer srv 0) (catch Exception _ nil)))
-  (when-let [exec (:ticker-executor mesh-node)]
-    (try (.shutdownNow ^java.util.concurrent.ExecutorService exec) (catch Exception _ nil)))
-  (when-let [al (:agent-listener mesh-node)]
-    (safe-close-dc! al))
-  (when-let [atl (:agent-tcp-listener mesh-node)]
-    (safe-close-dc! atl))
-  (when-let [pcs (:peer-conns mesh-node)]
-    (doseq [[peer-hex _] @pcs]
-      (apply-mesh-conn-event! pcs peer-hex {:type :shutdown})))
-  (when-let [acs (:agent-conns mesh-node)]
-    (doseq [[k _] @acs]
-      (apply-mesh-conn-event! acs k {:type :shutdown})))
+  (when-let [^HttpServer srv (:http-server mesh-node)] (try (.stop srv 0) (catch Exception _ nil)))
+  (when-let [^java.util.concurrent.ExecutorService exec (:ticker-executor mesh-node)] (try (.shutdownNow exec) (catch Exception _ nil)))
+  (doseq [k [:agent-listener :agent-tcp-listener]]
+    (when-let [l (get mesh-node k)] (safe-close-dc! l)))
+  (doseq [k [:peer-conns :agent-conns]]
+    (when-let [cs (get mesh-node k)]
+      (doseq [[ck _] @cs] (apply-mesh-conn-event! cs ck {:type :shutdown}))))
   (when-let [psw (:peer-snapshot-waiters mesh-node)]
-    (doseq [[_ p] @psw]
-      (try (deliver p nil) (catch Exception _ nil)))
+    (doseq [[_ p] @psw] (try (deliver p nil) (catch Exception _ nil)))
     (reset! psw {}))
-  (when-let [pwds (:peer-ice-pwds mesh-node)]
-    (reset! pwds {:order []}))
+  (when-let [pwds (:peer-ice-pwds mesh-node)] (reset! pwds {:order []}))
   (swap! jvm-mesh-runtime-atom assoc :peer-mesh-chunk-handlers {})
   (when (= (:transport mesh-node) :in-memory)
     (swap! jvm-mesh-runtime-atom update :in-memory-bus dissoc (get-in mesh-node [:identity :pubkey-hex])))
-  (when-let [sh (:shell-node mesh-node)]
-    (try (stop-node sh) (catch Exception _ nil)))
+  (when-let [sh (:shell-node mesh-node)] (try (stop-node sh) (catch Exception _ nil)))
   true)
 
 (defn start-mesh-node!

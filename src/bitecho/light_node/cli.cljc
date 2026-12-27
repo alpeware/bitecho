@@ -269,7 +269,7 @@
    "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
    "--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc" "--require-pqc-validator-qc"
-   "--envelope-v2-read" "--envelope-v2-emit" "--envelope-v2-pin-enforce"
+   "--envelope-v2-read" "--envelope-v2-pin-enforce"
    "--envelope-v2-pin-persist"
    "--pre-auth-cookie-enforce" "--pre-auth-cookie-force" "--cell-shadow-mode"
    "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"

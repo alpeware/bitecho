@@ -908,23 +908,23 @@
                          {:bytes-pred fressian/bytes? :send-http-rpc! capture-http-rpc!
                           :legacy-upload! (fn [_ cb] (cb {:ok? false}))}
                          (fn [_] nil))
-                      ;; 4. Precedence invariants: default-OFF stays v1; explicit CLI false beats config-pointer true;
-                      ;;    config-pointer true beats non-explicit default false.
+                      ;; 4. Precedence invariants (N4: --envelope-v2-emit retired; test active --envelope-v2-pin-enforce precedence):
+                      ;;    explicit CLI false beats config-pointer true; config-pointer true beats non-explicit default false.
                       st-default-off (:state (light-rt/hydrate-startup-state
                                               nil alice-identity {:nodes [] :economy-enabled? false}
-                                              {:envelope-v2-read? true :envelope-v2-emit? false
+                                              {:envelope-v2-read? true :envelope-v2-pin-enforce? false
                                                :envelope-v2-explicit-cli-keys #{}}))
                       st-cli-false-vs-ptr (assoc (:state (light-rt/hydrate-startup-state
                                                           nil alice-identity {:nodes [] :economy-enabled? false}
-                                                          {:envelope-v2-read? true :envelope-v2-emit? false
-                                                           :envelope-v2-explicit-cli-keys #{:envelope-v2-emit?}}))
-                                                 :config-pointer-env2-override {:envelope-v2-emit? true})
-                      st-ptr-true (assoc st-default-off :config-pointer-env2-override {:envelope-v2-emit? true})
+                                                          {:envelope-v2-read? true :envelope-v2-pin-enforce? false
+                                                           :envelope-v2-explicit-cli-keys #{:envelope-v2-pin-enforce?}}))
+                                                 :config-pointer-env2-override {:envelope-v2-pin-enforce? true})
+                      st-ptr-true (assoc st-default-off :config-pointer-env2-override {:envelope-v2-pin-enforce? true})
                       pol-default (ln-shared/resolve-light-node-effective-env2-policy st-default-off nil)
                       pol-cli-false (ln-shared/resolve-light-node-effective-env2-policy st-cli-false-vs-ptr nil)
                       pol-ptr-true (ln-shared/resolve-light-node-effective-env2-policy st-ptr-true nil)]
                   (and (= 3 (count @captured-vers))
                        (every? #(= 2 %) @captured-vers)
-                       (false? (:envelope-v2-emit? pol-default))
-                       (false? (:envelope-v2-emit? pol-cli-false))
-                       (true? (:envelope-v2-emit? pol-ptr-true))))))
+                       (false? (:envelope-v2-pin-enforce? pol-default))
+                       (false? (:envelope-v2-pin-enforce? pol-cli-false))
+                       (true? (:envelope-v2-pin-enforce? pol-ptr-true))))))

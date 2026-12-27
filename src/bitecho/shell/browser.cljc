@@ -4250,18 +4250,15 @@
 
 (defn build-browser-env2-opts
   "Builds canonical Envelope v2 wrap opts for browser outbound paths.
-   When effective `:envelope-v2-emit?` is `false` (default), returns `{:envelope-v2-emit? false}`."
+   Safety Gate 0B (N4): unconditionally emits Envelope v2 (`:v 2`, ML-DSA-65 signed)."
   ([node] (build-browser-env2-opts node nil))
   ([node extra-opts]
-   (let [policy (resolve-browser-env2-policy node)
-         e2 (or (:env2-state node) (get-in node [:light-state :env2-state]))]
-     (if-not (true? (:envelope-v2-emit? policy))
-       {:envelope-v2-emit? false}
-       (merge {:envelope-v2-emit? true
-               :mldsa65-signer (build-browser-mldsa65-signer node)}
-              (when (map? e2) {:env2-state e2})
-              (into {} (filter (fn [[k v]] (or (some? v) (= k :peer-supports-v2?)))
-                               (select-keys extra-opts [:peer-id :peer-supports-v2? :net-uri :epoch]))))))))
+   (let [e2 (or (:env2-state node) (get-in node [:light-state :env2-state]))]
+     (merge {:envelope-v2-emit? true
+             :mldsa65-signer (build-browser-mldsa65-signer node)}
+            (when (map? e2) {:env2-state e2})
+            (into {} (filter (fn [[k v]] (or (some? v) (= k :peer-supports-v2?)))
+                             (select-keys extra-opts [:peer-id :peer-supports-v2? :net-uri :epoch])))))))
 
 (defn bump-browser-env2-counter
   "Increments a counted Envelope v2 diagnostic counter in `[:light-state :diagnostics]`."
@@ -4864,15 +4861,9 @@
         eff-signer (if (and (map? eff-signer0) (non-blank-str? eff-pk-sig))
                      (assoc eff-signer0 :mldsa65-pk-sig (str/lower-case (str/trim eff-pk-sig)))
                      eff-signer0)]
-    (cond-> (merge {:envelope-v2-read? (if (contains? policy :envelope-v2-read?)
-                                         (boolean (:envelope-v2-read? policy))
-                                         true)
-                    :envelope-v2-emit? (if (contains? policy :envelope-v2-emit?)
-                                         (boolean (:envelope-v2-emit? policy))
-                                         true)
-                    :envelope-v2-pin-enforce? (if (contains? policy :envelope-v2-pin-enforce?)
-                                                (boolean (:envelope-v2-pin-enforce? policy))
-                                                true)}
+    (cond-> (merge {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-enforce? true}
+                   (into {} (keep #(when (contains? policy %) [% (boolean (get policy %))])
+                                  [:envelope-v2-read? :envelope-v2-pin-enforce?]))
                    env2-opts
                    base)
       eff-signer (assoc :mldsa65-signer eff-signer)
@@ -4925,19 +4916,15 @@
         env2-counters (build-browser-env2-counters light-st)
         principal-summary (resolve-browser-principal-summary node pubkey-hex)
         sec-flags-echo (flags/build-security-flags-echo
-                        {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
-                         :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
-                         :trusted-dac-anchors (:trusted-dac-anchors light-st)
-                         :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance light-st)
-                         :trusted-deploy-authorities (:trusted-deploy-authorities light-st)
-                         :pin-version (:pin-version light-st)
-                         :auto-update-pointer (:auto-update-pointer light-st)
-                         :keystore-security-tier keystore-security-tier
-                         :principal-id (:principal-id principal-summary)
-                         :sig-alg (:sig-alg principal-summary)
-                         :envelope-v2-read? (if (contains? env2-policy :envelope-v2-read?) (boolean (:envelope-v2-read? env2-policy)) true)
-                         :envelope-v2-emit? (if (contains? env2-policy :envelope-v2-emit?) (boolean (:envelope-v2-emit? env2-policy)) true)
-                         :envelope-v2-pin-enforce? (if (contains? env2-policy :envelope-v2-pin-enforce?) (boolean (:envelope-v2-pin-enforce? env2-policy)) true)})
+                        (merge (select-keys light-st [:trusted-dac-anchors :trusted-dac-anchors-provenance
+                                                      :trusted-deploy-authorities :pin-version :auto-update-pointer])
+                               (select-keys principal-summary [:principal-id :sig-alg])
+                               {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+                                :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
+                                :keystore-security-tier keystore-security-tier
+                                :envelope-v2-read? (boolean (get env2-policy :envelope-v2-read? true))
+                                :envelope-v2-emit? true
+                                :envelope-v2-pin-enforce? (boolean (get env2-policy :envelope-v2-pin-enforce? true))}))
         st-for-render (assoc (or light-st {})
                              :pubkey pubkey-hex
                              :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)

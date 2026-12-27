@@ -12,7 +12,8 @@
    - Rule 5 (Zero Silent Failures): Every denial, replay, rate-limit hit, spoofed
      inner sender, expired grant, or invalid admin op emits a counted `:diagnose`
      and redacted audit record."
-  (:require [bitecho.core.grant :as grant]
+  (:require [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.rpc.registry :as rpc-reg]
@@ -530,6 +531,7 @@
       :enable-devops-admin? enable-admin?
       :enable-peer-devops-admin? enable-admin?
       :enable-plugin-rpc? (boolean (:enable-plugin-rpc? opts))
+      :plugin-allow-describe? (boolean (:plugin-allow-describe? opts))
       :peers (into {}
                    (keep (fn [[k v]]
                            (when-let [nk (normalize-pubkey k)]
@@ -576,7 +578,8 @@
     (some-> x str/trim (str/replace #"^:" "") not-empty keyword)
     x))
 
-(defn- normalize-wire-grant-v1
+(defn normalize-wire-grant-v1
+  "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1` maps."
   [x]
   (cond
     (map? x)
@@ -598,7 +601,7 @@
    expired epoch, revoked principal/grant, or wrong grantee."
   [raw-grant {:keys [sender op trust-anchors current-epoch revoked-ids rotation-registry
                      require-pqc? require-pqc-identity? network-uri genesis-cid
-                     dsa-provider parent-chain subnet]}]
+                     dsa-provider parent-chain subnet path]}]
   (let [pk (normalize-pubkey sender)
         g (when (and (map? raw-grant) pk)
             (normalize-wire-grant-v1 (dissoc raw-grant :verified? "verified?")))]
@@ -617,23 +620,53 @@
             sig-res (grant/verify-grant-signature g pol)
             gs (:grant/subnet g)
             ops (set (:grant/ops g))
-            req-op (if (and (= op :sci-eval) (not (contains? ops op)) (contains? ops :devops-admin)) :devops-admin op)
+            req-op (cond
+                     (and (= op :sci-eval) (not (contains? ops op)) (contains? ops :devops-admin)) :devops-admin
+                     (and (or (nil? op) (plugin-op? op)) (not (contains? ops op)) (contains? ops :capability-invoke)) :capability-invoke
+                     :else (or op :capability-invoke))
+            pglob (:grant/path-glob g)
+            req-path (or path (when (string? pglob)
+                                (str (str/replace pglob #"/\*\*?$" "")
+                                     (when (re-find #"/\*\*?$" pglob) "/invoke"))))
             auth-res (when (:ok? sig-res)
                        (grant/authorized?
                         {:grant g :parent-chain parent-chain :policy pol
-                         :request {:subnet (or subnet (if (string? gs) gs (first gs))) :op req-op :actor pk}}))]
+                         :request (cond-> {:subnet (or subnet (if (string? gs) gs (first gs))) :op req-op :actor pk}
+                                    req-path (assoc :path req-path))}))]
         (if (and (:ok? sig-res) (:ok? auth-res))
           {:ok? true :grant-id (:grant/id g)}
           {:ok? false :error (or (:error sig-res) (:error auth-res) :peer-rpc-grant-rejected)})))))
+
+(defn- verify-plugin-wire-credential
+  [raw-cred opts]
+  (if-not (map? raw-cred)
+    {:ok? false :error :plugin-wire-dac-rejected}
+    (let [san (dissoc raw-cred :verified? "verified?" :subject "subject" :plugin-scopes "plugin-scopes")]
+      (cond
+        (= :grant-v1 (->kw (or (:bitecho/type san) (get san "bitecho/type"))))
+        (verify-peer-rpc-grant san opts)
+
+        (:require-pqc? opts)
+        {:ok? false :error :pqc-identity-required}
+
+        :else
+        (let [vres (data/verify-dac san {:expected-agent-pubkey (:sender opts)
+                                         :trust-anchors (:trust-anchors opts)
+                                         :current-epoch (long (or (:current-epoch opts) 0))
+                                         :revoked-dac-ids (into (:revoked-ids opts) (:revoked-dac-ids opts))
+                                         :rotation-registry (:rotation-registry opts)
+                                         :disallow-never-expires? true
+                                         :required-scope "capability-invoke"})]
+          (if (:ok? vres) {:ok? true} {:ok? false :error (or (:error vres) :plugin-wire-dac-rejected)}))))))
 
 (defn authorize-peer-rpc
   "Pure fail-closed authorization check for an E2EE peer-RPC request.
    Enforces default-deny allowlists, fail-closed `:revoked-ids` (with `:rotation-registry`
    alias resolution), `:require-pqc?` / `:require-pqc-identity?` for `:devops/*` and
-   `:sci-eval` `:devops-admin`, and signed `:grant-v1` verification (V-HH4-2)."
+   `:sci-eval` `:devops-admin`, and signed `:grant-v1` / DAC verification (V-HH4-2 / N6)."
   [policy {:keys [authenticated-sender inner-sender op member-subnets current-epoch now-ms
-                  rotation-registry revoked-ids require-pqc? require-pqc-identity?
-                  trust-anchors grant grant-v1 payload profile dsa-provider parent-chain
+                  rotation-registry revoked-ids revoked-dac-ids require-pqc? require-pqc-identity?
+                  trust-anchors grant grant-v1 dac payload profile dsa-provider parent-chain
                   network-uri genesis-cid] :as ctx}]
   (let [auth-pk (normalize-pubkey authenticated-sender)
         inner-pk (normalize-pubkey inner-sender)
@@ -649,6 +682,7 @@
                       (when (map? payload)
                         (or (:grant payload) (:grant-v1 payload)
                             (get payload "grant") (get payload "grant_v1"))))
+        raw-dac (or dac (when (map? payload) (or (:dac payload) (get payload "dac"))))
         ok-res (fn [src grant-map tier extra]
                  (merge {:ok? true :grant-source src :sender auth-pk :op norm-op :sci-tier tier
                          :bounds (clamp-eval-bounds grant-map)
@@ -685,9 +719,13 @@
            (not (true? (:enable-plugin-rpc? pol))))
       (fail :plugin-rpc-disabled {})
 
-      (and (plugin-op? norm-op)
-           (true? (:enable-plugin-rpc? pol)))
-      (ok-res :plugin-rpc nil nil nil)
+      (and (= norm-op :plugin/describe)
+           (not (true? (:plugin-allow-describe? pol))))
+      (fail :plugin-describe-disabled {})
+
+      (and (= norm-op :plugin/describe)
+           (true? (:plugin-allow-describe? pol)))
+      (ok-res :plugin-describe nil nil nil)
 
       :else
       (let [peer-grant (lookup-peer-grant (:peers pol) auth-pk rot-reg)
@@ -705,7 +743,15 @@
                                                       (contains? verified-subs sid))
                                                   (contains? (normalize-allow-set (:allow sgrant)) norm-op))
                                          {:subnet-id sid :grant sgrant}))
-                                     (:subnets pol))))]
+                                     (:subnets pol))))
+            grant-opts {:sender auth-pk :op norm-op
+                        :trust-anchors (or trust-anchors (:trust-anchors pol) #{})
+                        :current-epoch current-epoch :revoked-ids rev-set
+                        :revoked-dac-ids revoked-dac-ids :rotation-registry rot-reg
+                        :require-pqc? req-pqc? :dsa-provider dsa-provider
+                        :parent-chain parent-chain :subnet (:subnet ctx)
+                        :network-uri (or network-uri (:network-uri pol))
+                        :genesis-cid (or genesis-cid (:genesis-cid pol))}]
         (cond
           (and (map? peer-grant) (not peer-active?))
           (fail :peer-rpc-grant-expired {:grant-source :peer})
@@ -736,16 +782,7 @@
               (fail :peer-rpc-grant-required {:grant-source :peer})
 
               need-grant?
-              (let [gres (verify-peer-rpc-grant
-                          raw-grant
-                          {:sender auth-pk :op norm-op
-                           :trust-anchors (or trust-anchors (:trust-anchors pol) #{})
-                           :current-epoch current-epoch :revoked-ids rev-set
-                           :rotation-registry rot-reg :require-pqc? req-pqc?
-                           :dsa-provider dsa-provider :parent-chain parent-chain
-                           :network-uri (or network-uri (:network-uri pol))
-                           :genesis-cid (or genesis-cid (:genesis-cid pol))
-                           :subnet (:subnet ctx)})]
+              (let [gres (verify-peer-rpc-grant raw-grant grant-opts)]
                 (if-not (:ok? gres)
                   (fail (:error gres) {:grant-source :grant-v1})
                   (ok-res :peer peer-grant tier {:grant-id (:grant-id gres)})))
@@ -769,6 +806,12 @@
 
               :else
               (ok-res :subnet sgrant tier {:subnet-id (:subnet-id matching-subnet)})))
+
+          (and (plugin-op? norm-op) (or raw-grant raw-dac))
+          (let [vres (verify-plugin-wire-credential (or raw-grant raw-dac) grant-opts)]
+            (if (:ok? vres)
+              (ok-res :plugin-rpc nil nil (when (:grant-id vres) {:grant-id (:grant-id vres)}))
+              (fail (:error vres) {:grant-source :plugin-dac})))
 
           :else
           (fail :peer-rpc-op-denied {}))))))

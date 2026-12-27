@@ -49,7 +49,7 @@
     "--auto-update-force-http" "--enforce-deploy-quorum" "--reset-network-state"
     "--require-pqc-identity" "--require-pqc" "--turn-force-relay"
     "--ephemeral-keystore"
-    "--envelope-v2-read" "--envelope-v2-emit"
+    "--envelope-v2-read"
     "--envelope-v2-pin-enforce" "--envelope-v2-pin-persist"
     "--revoke" "--enable-peer-devops-admin"
     "--enable-mealy-rpc" "--mealy-allow-unsandboxed"})
@@ -604,7 +604,6 @@
                                 (when (some #(or (= % flag) (str/starts-with? (str %) (str flag "="))) clean-args)
                                   k)))
                         [["--envelope-v2-read" :envelope-v2-read?]
-                         ["--envelope-v2-emit" :envelope-v2-emit?]
                          ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?]]))
       (false? (:ok? env2-flags)) (assoc :envelope-v2-flag-error env2-flags)
       timeout-ms (assoc :timeout-ms timeout-ms)

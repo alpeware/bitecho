@@ -11,6 +11,7 @@
      upgrade -> rollback -> disable`) + `--enable-plugin-rpc` CLI args/flag inventory."
   (:require [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -297,6 +298,9 @@
                                                       "--subnet" "bitecho.org/dev" "--mode" "cap/kv-scoped"])
           st-off (hub-ops/enable-plugin-rpc-policy {} false)
           st-on (hub-ops/enable-plugin-rpc-policy {} true)
+          [st-on-granted _] (peer-rpc/reduce-peer-rpc-server
+                             (:peer-rpc-state st-on)
+                             {:type :grant-peer :peer pk-caller :allow #{:plugin.echo-calc/eval}})
           [st-deny fx-deny] (peer-rpc/reduce-peer-rpc-server
                              (:peer-rpc-state st-off)
                              {:type :admit-req
@@ -304,8 +308,15 @@
                               :authenticated-sender pk-caller
                               :op :plugin.echo-calc/eval
                               :now-ms 1000})
+          [st-unauth fx-unauth] (peer-rpc/reduce-peer-rpc-server
+                                 (:peer-rpc-state st-on)
+                                 {:type :admit-req
+                                  :req-id "p-on-unauth"
+                                  :authenticated-sender pk-caller
+                                  :op :plugin.echo-calc/eval
+                                  :now-ms 1000})
           [_ fx-allow] (peer-rpc/reduce-peer-rpc-server
-                        (:peer-rpc-state st-on)
+                        st-on-granted
                         {:type :admit-req
                          :req-id "p-on-1"
                          :authenticated-sender pk-caller
@@ -319,11 +330,15 @@
       (is (= "echo-calc" (get cmd-inst "service_id")))
       (is (= :plugin-rpc-disabled (:reason (first (filter #(= :diagnose (:effect %)) fx-deny)))))
       (is (= 1 (get-in st-deny [:diagnostics :denied])))
+      (is (= :peer-rpc-op-denied (:reason (first (filter #(= :diagnose (:effect %)) fx-unauth)))))
+      (is (= 1 (get-in st-unauth [:diagnostics :denied])))
       (is (= :execute-peer-rpc (:effect (first fx-allow)))))))
 
 (deftest lumen-wave2-r1-regressions-test
   (testing "M1: peer-rpc lets plugin-op? bypass global [sender req-id] replay so plugin_rpc scoped idempotency is authoritative"
-    (let [st0 (:peer-rpc-state (hub-ops/enable-plugin-rpc-policy {} true))
+    (let [[st0 _] (peer-rpc/reduce-peer-rpc-server
+                   (:peer-rpc-state (hub-ops/enable-plugin-rpc-policy {} true))
+                   {:type :grant-peer :peer pk-caller :allow #{:plugin.svc-a/eval :plugin.svc-b/eval}})
           [st1 fx1] (peer-rpc/reduce-peer-rpc-server
                      st0 {:type :admit-req
                           :req-id "r-1"
@@ -617,3 +632,88 @@
       (is (false? (get-in pol-off [:peer-rpc-state :policy :plugin-allow-describe?])))
       (is (true? (get-in pol-on [:peer-rpc-state :policy :enable-plugin-rpc?])))
       (is (true? (get-in pol-on [:peer-rpc-state :policy :plugin-allow-describe?]))))))
+
+(deftest gate-0b-n6-jvm-light-plugin-rpc-fail-closed-grant-and-dac-test
+  (testing "N6: peer-rpc rejects unauthorized :plugin.*/* and :plugin/describe fail-closed even when --enable-plugin-rpc is true"
+    (let [pol-on (get-in (hub-ops/enable-plugin-rpc-policy {} true false) [:peer-rpc-state :policy])
+          pol-desc (get-in (hub-ops/enable-plugin-rpc-policy {} true true) [:peer-rpc-state :policy])
+          r-unauth-invoke (peer-rpc/authorize-peer-rpc
+                           pol-on {:authenticated-sender pk-caller
+                                   :op :plugin.echo-calc/eval
+                                   :now-ms 1000})
+          r-desc-off (peer-rpc/authorize-peer-rpc
+                      pol-on {:authenticated-sender pk-caller
+                              :op :plugin/describe
+                              :now-ms 1000})
+          r-desc-on (peer-rpc/authorize-peer-rpc
+                     pol-desc {:authenticated-sender pk-caller
+                               :op :plugin/describe
+                               :now-ms 1000})]
+      (is (false? (:ok? r-unauth-invoke)))
+      (is (= :peer-rpc-op-denied (:error r-unauth-invoke)))
+      (is (= :diagnose (get-in r-unauth-invoke [:diagnose :effect])))
+      (is (false? (:ok? r-desc-off)))
+      (is (= :plugin-describe-disabled (:error r-desc-off)))
+      (is (true? (:ok? r-desc-on)))))
+
+  (testing "N6: verified PQC :grant-v1 authorizes plugin invoke; forged/wrong-grantee grant fails closed"
+    (let [prov (pqc/default-mldsa65-provider)
+          mk-dsa (fn [tag]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}))
+          issuer (mk-dsa "gate0b-n6-issuer")
+          caller (mk-dsa "gate0b-n6-caller")
+          other (mk-dsa "gate0b-n6-other")
+          issuer-id (:principal-id issuer)
+          caller-id (:principal-id caller)
+          other-id (:principal-id other)
+          pol-on (get-in (hub-ops/enable-plugin-rpc-policy {} true false) [:peer-rpc-state :policy])
+          gen-cid (apply str (repeat 64 "a"))
+          good-grant (:grant
+                      (grant/issue-grant
+                       issuer
+                       {:grant/kind :peer-rpc
+                        :grant/issuer issuer-id
+                        :grant/subject caller-id
+                        :grant/subnet "bitecho.org/dev"
+                        :grant/ops #{:plugin.echo-calc/eval :capability-invoke}
+                        :grant/budget {:kind :none}
+                        :grant/not-before 1
+                        :grant/expires 100
+                        :grant/network-uri "devnet.bitecho.org"
+                        :grant/genesis-cid gen-cid}
+                       prov))
+          forged-grant (assoc good-grant :grant/expires 999)
+          base-ctx {:authenticated-sender caller-id
+                    :op :plugin.echo-calc/eval
+                    :trust-anchors #{issuer-id}
+                    :current-epoch 20
+                    :network-uri "devnet.bitecho.org"
+                    :genesis-cid gen-cid
+                    :dsa-provider prov
+                    :now-ms 1000}
+          r-good (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant good-grant))
+          r-good-dac-key (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :dac good-grant))
+          r-forged (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant forged-grant))
+          r-wrong-grantee (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :authenticated-sender other-id :grant good-grant))]
+      (is (true? (:ok? r-good)) (pr-str r-good))
+      (is (true? (:ok? r-good-dac-key)) (pr-str r-good-dac-key))
+      (is (false? (:ok? r-forged)))
+      (is (false? (:ok? r-wrong-grantee)))))
+
+  (testing "N6 generative: random unauthorized plugin ops always fail closed when --enable-plugin-rpc is true"
+    (let [pol-on (get-in (hub-ops/enable-plugin-rpc-policy {} true false) [:peer-rpc-state :policy])
+          prop-res (tc/quick-check
+                    30
+                    (prop/for-all [svc (gen/elements ["echo-calc" "kv-svc" "math-1" "foo"])
+                                   op-name (gen/elements ["eval" "invoke" "set" "run"])]
+                                  (let [op (keyword (str "plugin." svc) op-name)
+                                        r (peer-rpc/authorize-peer-rpc
+                                           pol-on {:authenticated-sender pk-caller
+                                                   :op op
+                                                   :now-ms 1000})]
+                                    (and (false? (:ok? r))
+                                         (= :peer-rpc-op-denied (:error r))
+                                         (= :diagnose (get-in r [:diagnose :effect]))))))]
+      (is (:pass? prop-res) (pr-str prop-res)))))

@@ -374,20 +374,21 @@
 
 (deftest envelope-v2-cli-flags-inventory-and-strict-parsing-test
   (let [s5-flags ["--envelope-v2-read"
-                  "--envelope-v2-emit"
                   "--envelope-v2-pin-enforce"]
         reg-map (into {} (map (juxt :flag identity) flags/flag-registry))
         known-set (set cli/known-command-flags)]
-    (testing "Active S5 flags registered in flags/flag-registry & cli/known-command-flags; --envelope-v2-unpin-epoch hard-deleted; --envelope-v2-pin-persist deprecated no-op"
+    (testing "Active S5 flags registered in flags/flag-registry & cli/known-command-flags; --envelope-v2-emit & --envelope-v2-unpin-epoch hard-deleted; --envelope-v2-pin-persist deprecated no-op"
       (doseq [f s5-flags]
         (is (contains? reg-map f) (str "Missing from flags/flag-registry: " f))
         (is (true? (:security-relevant? (get reg-map f))) (str f " must be :security-relevant? true"))
         (is (contains? known-set f) (str "Missing from cli/known-command-flags: " f)))
+      (is (not (contains? reg-map "--envelope-v2-emit")))
+      (is (not (contains? known-set "--envelope-v2-emit")))
       (is (not (contains? reg-map "--envelope-v2-unpin-epoch")))
       (is (not (contains? known-set "--envelope-v2-unpin-epoch")))
       (is (contains? known-set "--envelope-v2-pin-persist")))
 
-    (testing "Gate G-A: Defaults unconditionally enable :v 2 (read=true, emit=true, pin-enforce=true)"
+    (testing "Gate G-A / N4: Defaults unconditionally enable :v 2 (read=true, emit=true, pin-enforce=true)"
       (let [d (flags/parse-envelope-v2-flags [])]
         (is (true? (:ok? d)))
         (is (true? (:envelope-v2-read? d)))
@@ -396,20 +397,21 @@
 
     (testing "Explicit overrides and light-args/parse-light-node-args integration (including deprecated --envelope-v2-pin-persist=true no-op)"
       (let [p (light-args/parse-light-node-args
-               ["serve" "--envelope-v2-read=false" "--envelope-v2-emit=false"
+               ["serve" "--envelope-v2-read=false"
                 "--envelope-v2-pin-enforce=false" "--envelope-v2-pin-persist=true"]
                {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
         (is (false? (:envelope-v2-read? p)))
-        (is (false? (:envelope-v2-emit? p)))
+        (is (true? (:envelope-v2-emit? p)))
         (is (false? (:envelope-v2-pin-enforce? p)))))
 
-    (testing "Malformed flag values fail closed (Vector M2 + Lumen M2b)"
+    (testing "Retired --envelope-v2-emit and malformed flag values fail closed (N4 + Vector M2 + Lumen M2b)"
+      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"]))))
       (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=yes"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "fasle"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "0"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "no"]))))
+      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "fasle"]))))
+      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "0"]))))
+      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-pin-enforce" "no"]))))
       (let [bad2 (light-args/parse-light-node-args
-                  ["serve" "--envelope-v2-emit" "fasle"]
+                  ["serve" "--envelope-v2-read" "fasle"]
                   {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
         (is (= :invalid-cli-flags (:mode bad2)))
         (is (map? (:cli-flag-error bad2)))))))
@@ -417,17 +419,15 @@
 (defspec ^{:doc "Property: parse-envelope-v2-flags faithfully roundtrips active S5 CLI flags and tolerates deprecated --envelope-v2-pin-persist."}
   prop-envelope-v2-flags-roundtrip 30
   (prop/for-all [r? gen/boolean
-                 e? gen/boolean
                  pe? gen/boolean
                  pp? gen/boolean]
                 (let [argv [(str "--envelope-v2-read=" r?)
-                            (str "--envelope-v2-emit=" e?)
                             (str "--envelope-v2-pin-enforce=" pe?)
                             (str "--envelope-v2-pin-persist=" pp?)]
                       res (flags/parse-envelope-v2-flags argv)]
                   (and (:ok? res)
                        (= r? (:envelope-v2-read? res))
-                       (= e? (:envelope-v2-emit? res))
+                       (true? (:envelope-v2-emit? res))
                        (= pe? (:envelope-v2-pin-enforce? res))))))
 
 ;; =============================================================================

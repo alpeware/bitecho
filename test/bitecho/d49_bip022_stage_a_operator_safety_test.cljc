@@ -13,6 +13,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
+            [bitecho.status.core :as status-core]
             #?(:clj [bitecho.core.data :as data])
             #?(:clj [bitecho.shell.light-node :as jvm-shell])
             #?(:clj [clojure.java.io :as io])
@@ -389,3 +390,82 @@
       (is (= "validation" (get resp "category")))
       (is (false? (get resp "recoverable")))
       (is (pos? (long (get-in st1 [:diagnostics :insufficient-balance] 0)))))))
+
+;; =============================================================================
+;; SAFETY GATE 0B (N5): Flag Truthfulness, Behavioral-Reader Inventory & obs-1
+;; =============================================================================
+
+(deftest gate-0b-n5-flag-truthfulness-and-status-projection-test
+  (let [reg (into {} (map (juxt :flag identity)) flags/flag-registry)]
+    (testing "N5: status-only flags are honestly downgraded from :enforcing to :status-only"
+      (is (= :status-only (:status (get reg "--envelope-v2-pin-enforce"))))
+      (is (= :status-only (:status (get reg "--enable-vault-dac-issuance")))))
+    (testing "N5: light-node-only enforcing flags do not falsely declare :browser or :full-node"
+      (is (= #{:node-light :jvm-light} (:shells (get reg "--enable-plugin-rpc"))))
+      (is (= #{:node-light :jvm-light} (:shells (get reg "--plugin-allow-describe"))))
+      (is (= #{:node-light :jvm-light} (:shells (get reg "--enable-peer-devops-admin")))))
+    (testing "Nexus 2914 obs-1: status/core security_flags projects :enable-peer-devops-admin?"
+      (let [st-off (status-core/render-status {:enable-peer-devops-admin? false} {})
+            st-on (status-core/render-status {:enable-peer-devops-admin? true} {})]
+        (is (false? (get-in st-off ["security_flags" "peer_devops_admin_enabled"])))
+        (is (true? (get-in st-on ["security_flags" "peer_devops_admin_enabled"])))))
+    (testing "N4 (Simon Decision 2): --envelope-v2-emit is removed from registry/CLI and rejected fail-closed; maybe-upgrade-command-envelopes is unconditional"
+      (is (nil? (get reg "--envelope-v2-emit")))
+      (is (not (some #{"--envelope-v2-emit"} cli/known-command-flags)))
+      (let [r-false (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"])
+            r-bare (flags/parse-envelope-v2-flags ["--envelope-v2-emit"])
+            upgraded (hub-dispatch/maybe-upgrade-command-envelopes
+                      {}
+                      [{:agent-pubkey "pk1" :event {:type :receive-gossip}}]
+                      nil
+                      {:envelope-v2-emit? false
+                       :envelope-v2-encoder (fn [_ev _pk _sk _dac _o]
+                                              {:wire-version :v2 :envelope {:v 2 :body {:op :bitecho.env2/agent-event}}})})]
+        (is (false? (:ok? r-false)))
+        (is (= :envelope-v2-emit-retired (:error r-false)))
+        (is (false? (:ok? r-bare)))
+        (is (= :envelope-v2-emit-retired (:error r-bare)))
+        (is (= 2 (:v (first (:net-envelopes upgraded)))))))))
+
+#?(:clj
+   (deftest gate-0b-n5-rule6-enforcing-flags-behavioral-reader-inventory-test
+     (testing "Rule 6: every flag marked :status :enforcing has a behavioral reader outside flags.cljc/statusz on every declared runtime"
+       (let [shell-behavioral-files
+             {:full-node ["src/bitecho/defense/core.cljc"
+                          "src/bitecho/economy/cell_shadow.cljc"
+                          "src/bitecho/economy/treasury.cljc"
+                          "src/bitecho/core/mesh.cljc"
+                          "src/bitecho/deploy/core.cljc"
+                          "src/bitecho/rpc/service_gateway.cljc"
+                          "src/bitecho/crypto/key_provider.cljc"
+                          "src/bitecho/shell/identity.clj"
+                          "src/bitecho/full_node_main.cljs"
+                          "src/bitecho/shell/mesh.clj"]
+              :node-light ["src/bitecho/node_main.cljs"
+                           "src/bitecho/shell/light_node_shared.cljc"
+                           "src/bitecho/hub/ops.cljc"
+                           "src/bitecho/transport/peer_rpc.cljc"
+                           "src/bitecho/crypto/key_provider.cljc"]
+              :jvm-light ["src/bitecho/shell/light_node.clj"
+                          "src/bitecho/shell/light_node_shared.cljc"
+                          "src/bitecho/hub/ops.cljc"
+                          "src/bitecho/transport/peer_rpc.cljc"
+                          "src/bitecho/crypto/key_provider.cljc"
+                          "src/bitecho/shell/identity.clj"]
+              :browser ["src/bitecho/shell/browser.cljc"]}
+             file-contents (into {}
+                                 (for [p (distinct (mapcat val shell-behavioral-files))
+                                       :let [f (io/file p)]
+                                       :when (.exists f)]
+                                   [p (slurp f)]))
+             enforcing-flags (filter #(= :enforcing (:status %)) flags/flag-registry)]
+         (is (seq enforcing-flags))
+         (doseq [{:keys [flag config-key shells]} enforcing-flags
+                 sh shells]
+           (let [ck-str (pr-str config-key)
+                 paths (get shell-behavioral-files sh [])
+                 readers (filter #(str/includes? (get file-contents % "") ck-str) paths)]
+             (is (seq readers)
+                 (str "Flag " flag " (" ck-str ") is marked :enforcing on " sh
+                      " but has 0 behavioral readers in " paths)))))))
+   :cljs nil)

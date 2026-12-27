@@ -252,7 +252,7 @@
     (try-nil #(swap! state-atom apply-config-pointer-env2-override ptr))))
 
 (def ^:private env2-cli-flag-keys
-  [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
+  [:envelope-v2-read? :envelope-v2-pin-enforce?])
 
 (defn resolve-light-node-effective-env2-policy
   "Gate G-A (Wave 49b): Resolves effective Envelope v2 policy with strict precedence:
@@ -358,49 +358,34 @@
         false))))
 
 (defn build-outbound-env2-opts
-  "Wave 30B (W1–W4) + Wave 34A: Single-authority outbound Envelope v2 wrap-opts builder across
-   light-node shells (`node_main.cljs`, `shell/light_node.clj`, `light_node_shared.cljc`).
-   Strictly default-OFF (`:envelope-v2-emit? false`)."
+  "Wave 30B (W1–W4) + Wave 34A + Safety Gate 0B (N4): Single-authority outbound Envelope v2
+   wrap-opts builder across light-node shells (`node_main.cljs`, `shell/light_node.clj`,
+   `light_node_shared.cljc`). Unconditionally emits Envelope v2 (`:v 2`, ML-DSA-65 signed)."
   ([state-or-atom ident cli-opts]
    (build-outbound-env2-opts state-or-atom ident cli-opts nil))
   ([state-or-atom ident cli-opts extra-opts]
-   (let [st (if (map? state-or-atom)
-              state-or-atom
-              (when state-or-atom
-                (try-nil deref state-or-atom)))
+   (let [st (if (map? state-or-atom) state-or-atom (when state-or-atom (try-nil deref state-or-atom)))
+         opt #(or (get extra-opts %) (get cli-opts %))
          pol (resolve-light-node-effective-env2-policy st cli-opts)
          emit? (and (true? (:ok? pol)) (true? (:envelope-v2-emit? pol)))
-         signer (when emit? (or (identity->mldsa65-signer ident)
-                                (:mldsa65-signer extra-opts)
-                                (:mldsa65-signer cli-opts)))
-         base-env2-state (or (when (map? (:env2-state st)) (:env2-state st))
-                             (when (map? (:env2-state extra-opts)) (:env2-state extra-opts))
-                             (when (map? (:env2-state cli-opts)) (:env2-state cli-opts)))
+         signer (when emit? (or (identity->mldsa65-signer ident) (opt :mldsa65-signer)))
+         base-env2-state (some #(when (map? (:env2-state %)) (:env2-state %)) [st extra-opts cli-opts])
          peer-caps (:peer-caps base-env2-state)
-         cand-keys (distinct (mapcat env2-peer-keys
-                                     [(:peer-id extra-opts) (:relay-url extra-opts) (:http-url extra-opts)
-                                      (:peer-id cli-opts) (:relay-url cli-opts) (:http-url cli-opts)]))
+         cand-keys (distinct (mapcat #(env2-peer-keys (get %1 %2))
+                                     [extra-opts extra-opts extra-opts cli-opts cli-opts cli-opts]
+                                     [:peer-id :relay-url :http-url :peer-id :relay-url :http-url]))
          peer-id (or (when (map? peer-caps) (some #(when (contains? peer-caps %) %) cand-keys))
                      (first cand-keys))
-         peer-v2? (or (true? (:peer-supports-v2? extra-opts)) (true? (:peer-supports-v2? cli-opts)))
-         net-uri (or (:net-uri extra-opts) (:net-uri cli-opts))
-         sub-ids (or (:subnet-subscriber-ids extra-opts)
-                     (:subnet-subscriber-ids cli-opts)
-                     (when peer-id [peer-id]))
-         sub-min (or (:subnet-min-version extra-opts) (:subnet-min-version cli-opts))
-         to-addr (or (:to extra-opts) (:to cli-opts))
-         ep (or (:epoch extra-opts) (:epoch cli-opts) (kget st :finalized-epoch :epoch))]
-     (cond-> {:envelope-v2-emit? emit?
-              :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
-       signer (assoc :mldsa65-signer signer)
-       base-env2-state (assoc :env2-state base-env2-state)
-       peer-id (assoc :peer-id peer-id)
-       peer-v2? (assoc :peer-supports-v2? true)
-       net-uri (assoc :net-uri net-uri)
-       sub-ids (assoc :subnet-subscriber-ids sub-ids)
-       sub-min (assoc :subnet-min-version sub-min)
-       to-addr (assoc :to to-addr)
-       (integer? ep) (assoc :epoch (long ep))))))
+         ep (or (opt :epoch) (kget st :finalized-epoch :epoch))]
+     (into (cond-> {:envelope-v2-emit? emit?
+                    :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
+             signer (assoc :mldsa65-signer signer)
+             base-env2-state (assoc :env2-state base-env2-state)
+             peer-id (assoc :peer-id peer-id)
+             (or (true? (:peer-supports-v2? extra-opts)) (true? (:peer-supports-v2? cli-opts))) (assoc :peer-supports-v2? true)
+             (or (opt :subnet-subscriber-ids) peer-id) (assoc :subnet-subscriber-ids (or (opt :subnet-subscriber-ids) [peer-id]))
+             (integer? ep) (assoc :epoch (long ep)))
+           (keep #(when-let [v (opt %)] [% v]) [:net-uri :subnet-min-version :to])))))
 
 (defn build-cmd-opts
   "Builds merged PQC + Envelope v2 command opts for `hub-dispatch/handle-command`."

@@ -17,6 +17,7 @@
 (def ^:private non-full #{:browser :node-light :jvm-light})
 (def ^:private full-only #{:full-node})
 (def ^:private wired-enforcing {:wired? true :status :enforcing})
+(def ^:private wired-status-only {:wired? true :status :status-only})
 
 (defn- fspec
   ([flag ck t d sh sec] {:flag flag :config-key ck :type t :default d :shells sh :security-relevant? sec})
@@ -66,8 +67,7 @@
          ["--reader-pubkey" :reader-pubkey :string nil light-cli-shells true]
          ["--max-snapshots" :max-snapshots :long 256 light-cli-shells true]
          ["--envelope-v2-read" :envelope-v2-read? :boolean true all-shells true]
-         ["--envelope-v2-emit" :envelope-v2-emit? :boolean true all-shells true]
-         ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce? :boolean true all-shells true wired-enforcing]
+         ["--envelope-v2-pin-enforce" :envelope-v2-pin-enforce? :boolean true all-shells true wired-status-only]
          ["--envelope-v2-pin-persist" :envelope-v2-pin-persist? :boolean false all-shells false {:wired? false :status :deprecated-noop}]
          ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce? :boolean false full-only true wired-enforcing]
          ["--pre-auth-cookie-force" :pre-auth-cookie-force? :boolean false full-only true wired-enforcing]
@@ -77,10 +77,10 @@
          ["--datalog-service-price-ech" :datalog-service-price-ech :long 100 full-only true wired-enforcing]
          ["--datalog-service-settlement-mode" :datalog-service-settlement-mode :string "burn" full-only true wired-enforcing]
          ["--datalog-service-advertise" :datalog-service-advertise? :boolean false full-only true wired-enforcing]
-         ["--enable-vault-dac-issuance" :enable-vault-dac-issuance? :boolean false cli-full true wired-enforcing]
-         ["--enable-plugin-rpc" :enable-plugin-rpc? :boolean false all-shells true wired-enforcing]
-         ["--plugin-allow-describe" :plugin-allow-describe? :boolean false all-shells true wired-enforcing]
-         ["--enable-peer-devops-admin" :enable-peer-devops-admin? :boolean false cli-full true wired-enforcing]]))
+         ["--enable-vault-dac-issuance" :enable-vault-dac-issuance? :boolean false cli-full true wired-status-only]
+         ["--enable-plugin-rpc" :enable-plugin-rpc? :boolean false light-cli-shells true wired-enforcing]
+         ["--plugin-allow-describe" :plugin-allow-describe? :boolean false light-cli-shells true wired-enforcing]
+         ["--enable-peer-devops-admin" :enable-peer-devops-admin? :boolean false light-cli-shells true wired-enforcing]]))
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -409,18 +409,21 @@
           (recur (inc i) acc))))))
 
 (defn parse-envelope-v2-flags
-  "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-emit`,
-   `--envelope-v2-pin-enforce`). Gate G-A (Wave 49b): defaults unconditionally to `:v 2`
-   (`read=true`, `emit=true`, `pin-enforce=true`) at `t=0`. Deprecated `--envelope-v2-pin-persist`
+  "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-pin-enforce`).
+   Safety Gate 0B (N4 / Simon Decision 2): `--envelope-v2-emit` is retired and rejected fail-closed;
+   outbound Envelope v2 emission is unconditionally true. Deprecated `--envelope-v2-pin-persist`
    is accepted cleanly as a rolling-upgrade no-op."
   [args]
-  (dissoc (parse-strict-bool-flags-loop
-           args
-           {"--envelope-v2-read" :envelope-v2-read? "--envelope-v2-emit" :envelope-v2-emit?
-            "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce? "--envelope-v2-pin-persist" :_deprecated-pin-persist?}
-           {:ok? true :envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-enforce? true}
-           :invalid-envelope-v2-flag)
-          :_deprecated-pin-persist?))
+  (if-let [bad (some #(re-matches #"--envelope-v2-emit(?:=.*)?" (str %)) args)]
+    {:ok? false :error :envelope-v2-emit-retired :flag "--envelope-v2-emit" :value bad}
+    (dissoc (parse-strict-bool-flags-loop
+             args
+             {"--envelope-v2-read" :envelope-v2-read?
+              "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?
+              "--envelope-v2-pin-persist" :_deprecated-pin-persist?}
+             {:ok? true :envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-enforce? true}
+             :invalid-envelope-v2-flag)
+            :_deprecated-pin-persist?)))
 
 (defn parse-pre-auth-cookie-flags
   "Pure Wave 47 strict CLI parser for `--pre-auth-cookie-enforce` & `--pre-auth-cookie-force`

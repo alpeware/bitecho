@@ -117,9 +117,8 @@
                  ptr-emit (gen/elements [nil false true])
                  ptr-pin-enf (gen/elements [nil false true])
                  ptr-pin-per (gen/elements [nil false true])]
-                (let [cli-args (cond-> []
-                                 (some? cli-emit) (conj (str "--envelope-v2-emit=" cli-emit)))
-                      cli-parsed (flags/parse-envelope-v2-flags cli-args)
+                (let [cli-parsed (cond-> (flags/parse-envelope-v2-flags [])
+                                   (some? cli-emit) (assoc :envelope-v2-emit? cli-emit))
                       ptr-domains (cond-> {}
                                     (some? ptr-emit) (assoc :envelope-v2-emit? ptr-emit)
                                     (some? ptr-pin-enf) (assoc :envelope-v2-pin-enforce? ptr-pin-enf)

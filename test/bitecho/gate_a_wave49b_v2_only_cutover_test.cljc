@@ -159,7 +159,7 @@
                  cli-form (gen/elements [["--envelope-v2-pin-persist=true"]
                                          ["--envelope-v2-pin-persist" "true"]
                                          ["--envelope-v2-pin-persist=false"]
-                                         ["--envelope-v2-emit=true" "--envelope-v2-pin-persist=true" "--envelope-v2-pin-enforce=true"]])]
+                                         ["--envelope-v2-read=true" "--envelope-v2-pin-persist=true" "--envelope-v2-pin-enforce=true"]])]
                 (let [legacy-domain {:envelope-v2-read? true
                                      :envelope-v2-emit? true
                                      :envelope-v2-pin-persist? pp?
