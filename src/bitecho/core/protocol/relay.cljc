@@ -2169,14 +2169,15 @@
                 since-seq (if reset-seq? 0 raw-since-seq)
                 ttl-ms (long (get state :ttl-ms 86400000))
                 cutoff-ms (- now-ms ttl-ms)
-                raw-inbox (let [direct (get-in state [:inboxes norm-pk] [])
-                                rot (:rotation-registry state)]
-                            (if (or (seq direct) (not (map? rot)))
+                rot-reg (or (:rotation-registry event) (:rotation-registry state))
+                state-with-rot (if (map? rot-reg) (assoc state :rotation-registry rot-reg) state)
+                raw-inbox (let [direct (get-in state [:inboxes norm-pk] [])]
+                            (if (or (seq direct) (not (map? rot-reg)))
                               direct
                               (or (some (fn [alias-id]
                                           (let [q (get-in state [:inboxes alias-id])]
                                             (when (seq q) q)))
-                                        (principal/identity-alias-set norm-pk rot))
+                                        (principal/identity-alias-set norm-pk rot-reg))
                                   [])))
                 inbox (if (empty? raw-inbox)
                         []
@@ -2198,7 +2199,7 @@
                 {:keys [admitted-bcasts denied-bcast-count denied-subnets]}
                 (reduce (fn [acc e]
                           (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))
-                                adm (check-subnet-read-admission state esub norm-pk poll-dac poll-epoch)]
+                                adm (check-subnet-read-admission state-with-rot esub norm-pk poll-dac poll-epoch)]
                             (if (:admitted? adm)
                               (update acc :admitted-bcasts conj e)
                               (-> acc
@@ -2211,7 +2212,7 @@
                   (into #{}
                         (filter (fn [s]
                                   (and (not= s "*")
-                                       (not (:admitted? (check-subnet-read-admission state s norm-pk poll-dac poll-epoch))))))
+                                       (not (:admitted? (check-subnet-read-admission state-with-rot s norm-pk poll-dac poll-epoch))))))
                         sub-filter-set)
                   #{})
                 all-denied-subs (into denied-subnets explicit-denied-subs)

@@ -2485,7 +2485,8 @@
          {:plan? true
           :plan-opts {:subnet-policies (:subnet-policies relay-st)
                       :current-epoch (current-finalized-epoch rt)
-                      :revoked-dac-ids (:revoked-dac-ids relay-st)}
+                      :revoked-dac-ids (:revoked-dac-ids relay-st)
+                      :rotation-registry (live-rotation-registry rt)}
           :on-read-denied! (when (:shell-atom rt) #(apply-shell-event! (:shell-atom rt) %))
           :channel-id-fn core-mesh/conn-channel-id
           :send-node! api/send!
@@ -2841,6 +2842,7 @@
                     val-res (hub-identity/validate-directory-register-request
                              {:net-uri net-uri :dir-path norm-dir-path :pop pop-map
                               :existing-descriptor existing-desc :rotation-record rotation-record
+                              :rotation-registry (live-rotation-registry rt)
                               :current-epoch cur-ep})]
                 (if-not (:ok? val-res)
                   (send-json! res (or (:status val-res) 400)
@@ -3011,6 +3013,7 @@
                                              :pop pop
                                              :domain domain
                                              :rotation-record rotation-record
+                                             :rotation-registry (live-rotation-registry rt)
                                              :current-epoch cur-ep
                                              :now-ms now-ms
                                              :resolve-existing-fn

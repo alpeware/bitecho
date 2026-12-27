@@ -2197,7 +2197,7 @@
    Returns `{:admitted? true}` or `{:admitted? false :reason :not-subscribed | :subnet-read-denied}`."
   ([pk conn subnet-id]
    (agent-conn-admitted-for-broadcast? pk conn subnet-id nil))
-  ([pk conn subnet-id {:keys [subnet-policies current-epoch revoked-dac-ids]}]
+  ([pk conn subnet-id {:keys [subnet-policies current-epoch revoked-dac-ids rotation-registry]}]
    (cond
      ;; Internal colocated DC->Relay bridge is a trusted server-side sink; relay-atom
      ;; independently enforces speak-admission on submit and read-admission on every poll.
@@ -2223,7 +2223,8 @@
          {:admitted? false :reason :not-subscribed :subnet norm-sub}
          (let [relay-st {:subnet-policies (or subnet-policies {})
                          :current-epoch (long (or current-epoch 0))
-                         :revoked-dac-ids (or revoked-dac-ids #{})}
+                         :revoked-dac-ids (or revoked-dac-ids #{})
+                         :rotation-registry rotation-registry}
                reader-pk (when-not (anon-conn-key? pk) pk)
                adm (relay/check-subnet-read-admission relay-st norm-sub reader-pk (:dac conn) current-epoch)]
            (if (:admitted? adm)
@@ -2236,7 +2237,7 @@
    Deduplicates against `:sent-msg-ids`, respects `:skip-bridge?` and `exclude-sender`,
    and enforces BIP A Wave 2 (U3) `:subscribed-subnets` + `:read-policy` read isolation."
   ([agent-conns-map eff] (plan-relay-agent-forward agent-conns-map eff nil))
-  ([agent-conns-map eff {:keys [skip-bridge? include-anon? subnet-policies current-epoch revoked-dac-ids]
+  ([agent-conns-map eff {:keys [skip-bridge? include-anon? subnet-policies current-epoch revoked-dac-ids rotation-registry]
                          :or {skip-bridge? true include-anon? false}}]
    (let [conns (or agent-conns-map {})]
      (if (:broadcast? eff)
@@ -2251,7 +2252,8 @@
                            (when (:envelope eff) (extract-gossip-subnet-id (:envelope eff))))
              acl-opts {:subnet-policies subnet-policies
                        :current-epoch current-epoch
-                       :revoked-dac-ids revoked-dac-ids}
+                       :revoked-dac-ids revoked-dac-ids
+                       :rotation-registry rotation-registry}
              {:keys [targets denied]}
              (if-not wire-bytes
                {:targets [] :denied []}

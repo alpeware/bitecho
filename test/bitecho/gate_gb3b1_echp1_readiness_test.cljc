@@ -8,6 +8,7 @@
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -16,6 +17,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -297,4 +299,146 @@
                                     (= #{pid-b hex-c} (:trusted-dac-anchors st-explicit))
                                     (= #{pid-a} (:trusted-directory-pubkeys st-single))
                                     (contains? (:trusted-directory-pubkeys st-boot) pid-b)))))]
+      (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 5. Gate G-B3b-1.5: Live-Runtime `:rotation-registry` Threading & PQC Directory Countersigning
+;; =============================================================================
+
+(deftest prop-relay-poll-event-rotation-registry-admits-rotated-reader
+  (testing "Generative (Rule 1): :relay-poll with :rotation-registry on event admits rotated classical reader and rejects strangers fail-closed"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "chat/circle-ops"])
+                              epoch (gen/choose 10 500)]
+                             (let [member-ed (make-ed-id (str "poll-mem-ed-" seed))
+                                   member-pqc (make-mldsa-id (str "poll-mem-pqc-" seed))
+                                   stranger (make-ed-id (str "poll-stranger-" seed))
+                                   rot-reg (make-rotation-registry member-ed member-pqc 1)
+                                   now-ms 1700000000000
+                                   st0 (-> (relay/init-relay-state
+                                            {:current-epoch epoch
+                                             :subnet-policies {sub {:speak-policy :allowlist
+                                                                    :read-policy :allowlist
+                                                                    :allowlist #{(:principal-id member-pqc)}}}})
+                                           (assoc :next-broadcast-seq 1
+                                                  :broadcasts [{:broadcast-seq 1
+                                                                :subnet-id sub
+                                                                :received-at now-ms
+                                                                :envelope-id (str "env-" seed)
+                                                                :wire-bytes (fressian/encode-wire {:type :p2p-broadcast :subnet-id sub})}]))
+                                   mk-poll (fn [id nonce]
+                                             (let [pk (:pubkey-hex id)
+                                                   sig (relay/sign-poll-request (:privkey-bytes id)
+                                                                                {:pubkey pk :since-seq 0 :timestamp-ms now-ms :nonce nonce})]
+                                               {:type :relay-poll
+                                                :pubkey pk
+                                                :since-seq 0
+                                                :since-broadcast-seq 0
+                                                :subnets [sub]
+                                                :timestamp-ms now-ms
+                                                :nonce nonce
+                                                :signature sig
+                                                :current-epoch epoch
+                                                :rotation-registry rot-reg
+                                                :now-ms now-ms}))
+                                   r-mem (relay/reduce-relay st0 (mk-poll member-ed (str "n-mem-" seed)))
+                                   r-str (relay/reduce-relay (:state r-mem) (mk-poll stranger (str "n-str-" seed)))
+                                   str-denied-diag (first (filter #(= :subnet-read-denied (:reason %)) (:effects r-str)))]
+                               (and (true? (:ok? r-mem))
+                                    (= 1 (count (get-in r-mem [:response "broadcasts"])))
+                                    (empty? (:effects r-mem))
+                                    (true? (:ok? r-str))
+                                    (empty? (get-in r-str [:response "broadcasts"]))
+                                    (some? str-denied-diag)
+                                    (contains? (set (:subnets str-denied-diag)) sub)))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-mesh-fanout-rotation-registry-admits-rotated-peer
+  (testing "Generative (Rule 1): core-mesh broadcast admission & plan-relay-agent-forward with :rotation-registry admit rotated classical WebRTC peer and drop strangers"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "chat/circle-ops"])
+                              epoch (gen/choose 10 500)]
+                             (let [member-ed (make-ed-id (str "mesh-mem-ed-" seed))
+                                   member-pqc (make-mldsa-id (str "mesh-mem-pqc-" seed))
+                                   stranger (make-ed-id (str "mesh-stranger-" seed))
+                                   rot-reg (make-rotation-registry member-ed member-pqc 1)
+                                   policies {sub {:read-policy :allowlist
+                                                  :allowlist #{(:principal-id member-pqc)}}}
+                                   opts {:subnet-policies policies
+                                         :current-epoch epoch
+                                         :rotation-registry rot-reg}
+                                   conn-mem {:phase :connected :channel-id 0 :subscribed-subnets [sub] :sent-msg-ids #{}}
+                                   conn-str {:phase :connected :channel-id 0 :subscribed-subnets [sub] :sent-msg-ids #{}}
+                                   adm-mem (core-mesh/agent-conn-admitted-for-broadcast? (:pubkey-hex member-ed) conn-mem sub opts)
+                                   adm-str (core-mesh/agent-conn-admitted-for-broadcast? (:pubkey-hex stranger) conn-str sub opts)
+                                   wire (fressian/encode-wire {:type :receive-gossip
+                                                               :message {:id (str "m-" seed) :subnet-id sub}})
+                                   plan (core-mesh/plan-relay-agent-forward
+                                         {(:pubkey-hex member-ed) conn-mem
+                                          (:pubkey-hex stranger) conn-str}
+                                         {:broadcast? true :subnet-id sub :wire-bytes wire :envelope-id (str "e-" seed)}
+                                         opts)]
+                               (and (true? (:admitted? adm-mem))
+                                    (false? (:admitted? adm-str))
+                                    (= :subnet-read-denied (:reason adm-str))
+                                    (= [(:pubkey-hex member-ed)] (:targets plan))
+                                    (= [(:pubkey-hex stranger)] (mapv :pubkey (:denied-read-targets plan)))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-build-directory-signed-blob-pqc-countersign
+  (testing "Generative (Rule 1): build-directory-signed-blob-and-pointer with PQC ML-DSA-65 signer produces echp1 descriptor passing verify-directory-descriptor with :require-pqc-identity? true"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              nick (gen/elements ["alice" "bob" "team/dev" "ops/ns1"])
+                              epoch (gen/choose 10 500)]
+                             (let [agent (make-ed-id (str "bdir-agent-" seed))
+                                   dir-ed (make-ed-id (str "bdir-ed-" seed))
+                                   dir-pqc (make-mldsa-id (str "bdir-pqc-" seed))
+                                   rt {:peer-identity {:pubkey-hex (:pubkey-hex dir-ed)
+                                                       :privkey-bytes (:privkey-bytes dir-ed)
+                                                       :mldsa65-keypair {:public-key (:public-key dir-pqc)
+                                                                         :private-key (:private-key dir-pqc)}}}
+                                   pop-map (hub-identity/create-directory-pop
+                                            (:privkey-bytes agent)
+                                            {:domain "bitecho.org"
+                                             :nickname nick
+                                             :pubkey (:pubkey-hex agent)
+                                             :home-set ["ns1.bitecho.org"]
+                                             :epoch epoch})
+                                   built-fr (server-shared/build-directory-signed-blob-and-pointer
+                                             {:rt rt
+                                              :inst {:policy {:subnet/id "bitecho.org/infra"} :data {:pointers {}}}
+                                              :net-uri "bitecho.org"
+                                              :ptr-path (str "dir/bitecho.org/" nick)
+                                              :pop-map pop-map
+                                              :current-epoch epoch
+                                              :now-ms 1700000000000
+                                              :fressian? true})
+                                   decoded (when (:ok? built-fr)
+                                             (fressian/decode-wire (get-in built-fr [:blob :blob/bytes])))
+                                   v-pqc (hub-identity/verify-directory-descriptor
+                                          decoded (:principal-id dir-pqc) epoch {:require-pqc-identity? true})
+                                   built-json (server-shared/build-directory-signed-blob-and-pointer
+                                               {:rt rt
+                                                :inst {:policy {:subnet/id "bitecho.org/infra"} :data {:pointers {}}}
+                                                :net-uri "bitecho.org"
+                                                :ptr-path (str "dir/bitecho.org/" nick)
+                                                :pop-map pop-map
+                                                :current-epoch epoch
+                                                :now-ms 1700000000000
+                                                :fressian? false
+                                                :encode-json-bytes-fn #(fressian/utf8->bytes (pr-str %))})
+                                   wire-proof (get-in built-json [:desc-wire "principal_proof"])]
+                               (and (true? (:ok? built-fr))
+                                    (= (:principal-id dir-pqc) (:directory-pubkey decoded))
+                                    (true? (:ok? v-pqc))
+                                    (true? (:valid? v-pqc))
+                                    (true? (:ok? built-json))
+                                    (string? (:signer-pk wire-proof))
+                                    (string? (:sig wire-proof))))))]
       (is (:pass? res) (pr-str res)))))

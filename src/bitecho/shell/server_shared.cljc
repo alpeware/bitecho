@@ -1290,7 +1290,7 @@
 
 (defn build-directory-signed-blob-and-pointer
   "Countersigns a validated directory PoP, constructs its descriptor blob, and signs its record pointer."
-  [{:keys [rt inst net-uri ptr-path pop-map current-epoch now-ms fressian? encode-json-bytes-fn]}]
+  [{:keys [rt inst net-uri ptr-path pop-map current-epoch now-ms fressian? encode-json-bytes-fn pqc-signer mldsa65-provider]}]
   (let [sid (or (get-in inst [:policy :subnet/id]) net-uri)
         prev-seq (long0 (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]))
         resolved-auth (core-infra/resolve-directory-authority rt)
@@ -1300,19 +1300,32 @@
         cs (hub-identity/countersign-directory-pop auth-priv auth-pub pop-map current-epoch)]
     (if-not (:ok? cs)
       {:ok? false :error :invalid-directory-pop}
-      (let [desc-wire (:wire-map cs)
+      (let [d (:descriptor cs)
+            {:keys [mldsa65-keypair mldsa65-pk-hex mldsa65-privkey-bytes]} (:peer-identity rt)
+            pk (or (:public-key mldsa65-keypair) mldsa65-pk-hex)
+            sk (or (:private-key mldsa65-keypair) mldsa65-privkey-bytes)
+            eff-pqc (or pqc-signer (:pqc-signer rt)
+                        (when (and pk sk) {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}))
+            pqc-desc (when eff-pqc
+                       (apply hub-identity/sign-directory-descriptor-pqc eff-pqc pop-map d
+                              (when-let [prov (or mldsa65-provider (:mldsa65-provider rt))] [prov])))
+            final-desc (if pqc-desc (assoc pqc-desc :directory-signature (:directory-signature d)) d)
+            desc-wire (if pqc-desc
+                        (let [pr (:principal-proof final-desc)]
+                          (assoc (hub-identity/directory-descriptor->wire-map final-desc)
+                                 "principal_proof"
+                                 (cond-> pr
+                                   (fressian/bytes? (:signer-pk pr)) (update :signer-pk basalt/bytes->hex)
+                                   (fressian/bytes? (:sig pr)) (update :sig basalt/bytes->hex))))
+                        (:wire-map cs))
             out-bytes (if fressian?
-                        (fressian/encode-wire (:descriptor cs))
+                        (fressian/encode-wire final-desc)
                         (encode-json-bytes-fn desc-wire))
             media-type (if fressian? "application/fressian" "application/json")
             blob (data/make-blob out-bytes media-type)
-            pop-tuple ["bitecho-pointer-pop-v1"
-                       (str/lower-case auth-pub)
-                       (str sid)
-                       ptr-path
-                       (:blob/cid blob)
-                       (str/lower-case auth-pub)
-                       ""]
+            cid (:blob/cid blob)
+            lpub (str/lower-case auth-pub)
+            pop-tuple ["bitecho-pointer-pop-v1" lpub (str sid) ptr-path cid lpub ""]
             pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
             pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
             ptr-res (rc/sign-record-pointer
@@ -1322,7 +1335,7 @@
                       :pointer/authority auth-pub
                       :pointer/seq (inc prev-seq)
                       :pointer/leader-term 1
-                      :pointer/target (:blob/cid blob)
+                      :pointer/target cid
                       :pointer/proof {:proof/type :pop
                                       :agent-pubkey auth-pub
                                       :pop-sig pop-sig}
@@ -1556,7 +1569,7 @@
 
 (defn prepare-rpc-directory-register
   "Validates RPC directory register request and builds signed fressian blob + record pointer."
-  [{:keys [rt inst pop domain rotation-record current-epoch now-ms resolve-existing-fn]}]
+  [{:keys [rt inst pop domain rotation-record rotation-registry current-epoch now-ms resolve-existing-fn]}]
   (let [net-uri (str/lower-case (str/trim (str (or domain (when (map? pop) (map-get pop "domain" :domain))
                                                    (get-in rt [:config :domain]) "bitecho.org"))))
         raw-p (when (map? pop) (map-get pop "nickname" :nickname))
@@ -1566,7 +1579,7 @@
         existing (when (and ptr-path resolve-existing-fn) (resolve-existing-fn [ptr-path (str "dir/" norm-p)]))
         val-res (hub-identity/validate-directory-register-request
                  {:net-uri net-uri :dir-path norm-p :pop pop :existing-descriptor existing
-                  :rotation-record rotation-record :current-epoch current-epoch})]
+                  :rotation-record rotation-record :rotation-registry rotation-registry :current-epoch current-epoch})]
     (if-not (:ok? val-res)
       {:ok? false :error (or (:error val-res) :invalid-directory-pop)}
       (let [built (build-directory-signed-blob-and-pointer

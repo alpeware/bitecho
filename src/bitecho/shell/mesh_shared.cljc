@@ -96,7 +96,7 @@
   "Forwards a frozen gossip event across authenticated active agent DataChannels,
    deduplicating by `:sent-msg-ids`, enforcing BIP A Wave 2 (U3) `:subscribed-subnets`
    + `:read-policy` read isolation, and failing loudly on malformed bytes."
-  [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established? subnet-policies current-epoch revoked-dac-ids]}]
+  [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established? subnet-policies current-epoch revoked-dac-ids rotation-registry]}]
   (when agent-conns
     (if-let [wire-bytes (core-mesh/ensure-fressian-wire-bytes frozen-evt)]
       (let [conf-res (relay/check-gossip-wire-confidentiality subnet-policies wire-bytes)]
@@ -112,7 +112,8 @@
                 subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)
                 acl-opts {:subnet-policies subnet-policies
                           :current-epoch current-epoch
-                          :revoked-dac-ids revoked-dac-ids}]
+                          :revoked-dac-ids revoked-dac-ids
+                          :rotation-registry rotation-registry}]
             (doseq [[pk conn] @agent-conns
                     :when (and (not= pk exclude-sender)
                                (not (core-mesh/anon-conn-key? pk))
@@ -158,14 +159,15 @@
 (defn replay-cached-gossip-to-agent!
   "Replays cached epoch gossip messages from state map `st` to an agent DataChannel,
    enforcing BIP A Wave 2 (U3) `:subscribed-subnets` + `:read-policy` read isolation."
-  [st agent-conns conn-key {:keys [apply-event! subnet-policies current-epoch revoked-dac-ids]}]
+  [st agent-conns conn-key {:keys [apply-event! subnet-policies current-epoch revoked-dac-ids rotation-registry]}]
   (when st
     (let [messages-map (or (:messages st) {})
           epochs-map (or (:message-epochs st) {})
           sorted-msgs (sort-by (fn [[mid _]] [(long (get epochs-map mid 0)) (str mid)]) messages-map)
           acl-opts {:subnet-policies subnet-policies
                     :current-epoch (or current-epoch (:epoch st) 0)
-                    :revoked-dac-ids revoked-dac-ids}]
+                    :revoked-dac-ids revoked-dac-ids
+                    :rotation-registry (or rotation-registry (:rotation-registry st))}]
       (doseq [[mid message] sorted-msgs]
         (let [conn (when agent-conns (get @agent-conns conn-key))
               subnet-id (core-mesh/extract-gossip-subnet-id message)
