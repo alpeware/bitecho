@@ -177,7 +177,7 @@
 
 (def k-prism-agent-pubkey
   "Tier-1 Prism Agent Key (K_prism) for bitecho.org/dev & bitecho.org/infra docs/plans/patches/reviews streams."
-  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352")
+  (:prism config/default-circle-member-pubkeys))
 
 (def K_prism
   "Alias for `k-prism-agent-pubkey`."

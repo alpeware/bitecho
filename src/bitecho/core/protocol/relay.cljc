@@ -318,6 +318,14 @@
                     :rate-limited 0
                     :evicted 0}})))
 
+(defn- canonical-id-set
+  [xs]
+  (into #{} (keep principal/canonical-principal-id) (or xs #{})))
+
+(defn- canonical-actor-id
+  [pk]
+  (or (principal/canonical-principal-id pk) (normalize-pubkey-hex pk)))
+
 (defn check-subnet-speak-admission
   "Pure Sans-IO BIP A Wave 1a (U4) server-side `:speak-policy` admission check for `:p2p-broadcast`.
    - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
@@ -330,8 +338,7 @@
   [state subnet-id sender-pubkey dac current-epoch]
   (let [norm-sub (when (non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
-        norm-sender (or (principal/canonical-principal-id sender-pubkey {:allow-v0? true})
-                        (normalize-pubkey-hex sender-pubkey))
+        norm-sender (canonical-actor-id sender-pubkey)
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
                           (or (get policies subnet-id)
@@ -350,8 +357,8 @@
       {:admitted? true :policy :public}
 
       (:allowlist :dac)
-      (let [allowlist (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:allowlist eff-policy) #{}))
-            trust-anchors (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:trust-anchors eff-policy) #{}))
+      (let [allowlist (canonical-id-set (:allowlist eff-policy))
+            trust-anchors (canonical-id-set (:trust-anchors eff-policy))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
             rot-reg (:rotation-registry state)
@@ -614,8 +621,7 @@
   [state subnet-id reader-pubkey dac current-epoch]
   (let [norm-sub (when (non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
-        norm-reader (or (principal/canonical-principal-id reader-pubkey {:allow-v0? true})
-                        (normalize-pubkey-hex reader-pubkey))
+        norm-reader (canonical-actor-id reader-pubkey)
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
                           (or (get policies subnet-id)
@@ -637,11 +643,8 @@
       {:admitted? true :policy :public}
 
       (:allowlist :dac)
-      (let [allowlist (into #{}
-                            (keep #(principal/canonical-principal-id % {:allow-v0? true}))
-                            (concat (or (:read-allowlist eff-policy) #{})
-                                    (or (:allowlist eff-policy) #{})))
-            trust-anchors (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:trust-anchors eff-policy) #{}))
+      (let [allowlist (canonical-id-set (concat (:read-allowlist eff-policy) (:allowlist eff-policy)))
+            trust-anchors (canonical-id-set (:trust-anchors eff-policy))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
             rot-reg (:rotation-registry state)
@@ -811,6 +814,13 @@
                    (contains? sub-filter-set esub)))
                entries))
     (vec entries)))
+
+(defn resolve-inbox-with-aliases
+  "Returns non-empty inbox seq for `norm-pk` or any rotation-linked alias in `rot-reg`."
+  [inboxes norm-pk rot-reg]
+  (or (seq (get inboxes norm-pk))
+      (when (map? rot-reg)
+        (some #(seq (get inboxes %)) (principal/identity-alias-set norm-pk rot-reg)))))
 
 (defn select-poll-broadcasts
   "Wave 9C (Track 1C): Pure Sans-IO indexed broadcast delta selector shared by
@@ -1616,7 +1626,7 @@
                                                          (:from-validator? event)
                                                          (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
                     norm-id (fn [s] (or (normalize-pubkey-hex s)
-                                        (principal/canonical-principal-id s {:allow-v0? true})))
+                                        (principal/canonical-principal-id s)))
                     outer-verified-sender (when broadcast-frame?
                                             (or (when-let [s (:from decoded)] (norm-id s))
                                                 (when-let [s (:sender decoded)] (norm-id s))
@@ -2171,15 +2181,8 @@
                 cutoff-ms (- now-ms ttl-ms)
                 rot-reg (or (:rotation-registry event) (:rotation-registry state))
                 state-with-rot (if (map? rot-reg) (assoc state :rotation-registry rot-reg) state)
-                raw-inbox (let [direct (get-in state [:inboxes norm-pk] [])]
-                            (if (or (seq direct) (not (map? rot-reg)))
-                              direct
-                              (or (some (fn [alias-id]
-                                          (let [q (get-in state [:inboxes alias-id])]
-                                            (when (seq q) q)))
-                                        (principal/identity-alias-set norm-pk rot-reg))
-                                  [])))
-                inbox (if (empty? raw-inbox)
+                raw-inbox (resolve-inbox-with-aliases (:inboxes state) norm-pk rot-reg)
+                inbox (if-not raw-inbox
                         []
                         (filterv (fn [e] (and (> (long (:relay-seq e)) since-seq)
                                               (or (<= now-ms 0) (>= (long (:received-at e 0)) cutoff-ms))))
@@ -2326,7 +2329,7 @@
    `:received-at`, normalized recipient pubkey)."
   [state recipient-pubkey rpc-res-bytes req-id now-ms]
   (let [recipient (or (normalize-pubkey-hex recipient-pubkey)
-                      (principal/canonical-principal-id recipient-pubkey {:allow-v0? true}))
+                      (principal/canonical-principal-id recipient-pubkey))
         now-l (long (or now-ms 0))
         next-seq (inc (long (get-in state [:inbox-seqs recipient] 0)))
         wire-hex (basalt/bytes->hex rpc-res-bytes)

@@ -421,18 +421,24 @@
            (is (nil? (.-headers fetch-opts))))))))
 
 (deftest fix-browser-backup-restore-raw64-spki88-and-self-path-owner-test
-  (testing "FIX-BROWSER-BACKUP-RESTORE-WAVE2B: 64-char raw hex <-> 88-char SPKI hex Circle admission and authenticated :self-path-owner storage/<pk>/* read ACL"
-    (let [simon-spki (:simon config/default-circle-member-pubkeys)
-          simon-raw64 (subs simon-spki 24)
+  (testing "FIX-BROWSER-BACKUP-RESTORE-WAVE2B: 64-char raw hex <-> 88-char SPKI hex allowlist admission, echp1 Circle admission, and authenticated :self-path-owner storage/<pk>/* read ACL"
+    (let [simon-pid (:simon config/default-circle-member-pubkeys)
+          member-raw64 (apply str (repeat 64 "a"))
+          member-spki (str "302a300506032b6570032100" member-raw64)
+          st-hex-allow {:subnet-policies {"bitecho.org/infra" {:read-policy :allowlist
+                                                               :speak-policy :allowlist
+                                                               :allowlist #{member-spki}}}}
           stranger-raw64 (apply str (repeat 64 "b"))
           stranger-spki (str "302a300506032b6570032100" stranger-raw64)
           other-raw64 (apply str (repeat 64 "c"))
           backup-path (str "storage/" stranger-raw64 "/state-backup-v1")
           backup-cid (apply str (repeat 64 "d"))]
-      (testing "Circle seat admitted under BOTH 64-char raw hex and 88-char SPKI hex on bitecho.org/infra"
-        (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-spki nil 100))))
-        (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-raw64 nil 100))))
-        (is (true? (:admitted? (relay/check-subnet-speak-admission {} "bitecho.org/infra" simon-raw64 nil 100))))
+      (testing "Circle echp1 seat admitted on cold boot and allowlist admits BOTH 64-char raw hex and 88-char SPKI hex on bitecho.org/infra"
+        (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-pid nil 100))))
+        (is (true? (:admitted? (relay/check-subnet-speak-admission {} "bitecho.org/infra" simon-pid nil 100))))
+        (is (true? (:admitted? (relay/check-subnet-read-admission st-hex-allow "bitecho.org/infra" member-spki nil 100))))
+        (is (true? (:admitted? (relay/check-subnet-read-admission st-hex-allow "bitecho.org/infra" member-raw64 nil 100))))
+        (is (true? (:admitted? (relay/check-subnet-speak-admission st-hex-allow "bitecho.org/infra" member-raw64 nil 100))))
         (is (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-raw64 nil 100))))
         (is (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-spki nil 100)))))
       (testing "Authenticated non-Circle user can read their OWN storage/<pk>/* (list/pointer/blob) in either 64-char or 88-char format, while unsigned, other-user, and traversal fail closed 403"
@@ -487,8 +493,7 @@
 
 (deftest fix-wave2b-colocated-bridge-private-broadcast-test
   (testing "FIX-WAVE2B-COLOCATED-BRIDGE-PRIVATE-BROADCAST: internal colocated-bridge-* forwards DC private broadcasts to relay while :anon/strangers remain denied and :from-validator? still enforces speak-admission"
-    (let [simon-spki (:simon config/default-circle-member-pubkeys)
-          simon-raw64 (subs simon-spki 24)
+    (let [simon-pid (:simon config/default-circle-member-pubkeys)
           stranger-kp (crypto/generate-keypair)
           stranger-spki (basalt/bytes->hex (:public-key stranger-kp))
           stranger-sk (:private-key stranger-kp)
@@ -504,19 +509,19 @@
         (let [inner-bcast (fressian/encode-wire {:bitecho/type :p2p-broadcast
                                                  :type :p2p-broadcast
                                                  :subnet-id "chat/simon-nexus-axiom"
-                                                 :sender simon-raw64
+                                                 :sender simon-pid
                                                  :seq 2
                                                  :msg-id "m-bridge-loop-check"
                                                  :text "hello"})
               env {:type :receive-gossip
                    :subnet-id "chat/simon-nexus-axiom"
-                   :message {:payload inner-bcast :sender simon-raw64}}
+                   :message {:payload inner-bcast :sender simon-pid}}
               plan (mesh/plan-relay-agent-forward
                     {:colocated-bridge-ns1 bridge-conn
-                     simon-spki stranger-conn}
+                     simon-pid stranger-conn}
                     {:broadcast? true :envelope env :subnet-id "chat/simon-nexus-axiom" :sender "other"}
                     {:skip-bridge? true})]
-          (is (= [simon-spki] (:targets plan)))))
+          (is (= [simon-pid] (:targets plan)))))
       (testing "relay/reduce-relay enforces speak-admission on :p2p-broadcast even when :from-validator? true (Lumen Wave-1a bridge-bypass catch)"
         (let [st0 (relay/init-relay-state)
               stranger-inner (fressian/encode-wire {:bitecho/type :p2p-broadcast

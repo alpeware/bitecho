@@ -67,13 +67,13 @@
   #{devnet-w4-pqc-deploy-authority-principal})
 
 (def default-trusted-directory-pubkeys
-  "Shipped default set of trusted directory authority Ed25519 public keys (HEX):
+  "Shipped default set of trusted directory authority Gen-2 ML-DSA-65 Principal IDs (`echp1...`):
    the three official Bitecho infra relays (`ns1`, `ns2`, `ns3`).
    Each node owns its `:trusted-directory-pubkeys` config set and may override
    or extend these defaults."
-  #{"302a300506032b6570032100cd5be4b2c2f08ac78178db2e8f7d57ea3e01b09373a18a15c17f64294033ce3a"
-    "302a300506032b6570032100e4e5921c1b4bd6444da44493d2e63fcb916b91dad7ad32f10e92d850c8ba501c"
-    "302a300506032b6570032100c9cee982d272e9761035aea742378daebf06e20bf1edead46254c8c8b0c90013"})
+  #{"echp123ssljd5v7t469evfl2shnc0l40ssjfqsgzadsuezgy2n3d3yz9sgj0ef3"
+    "echp1a9a70cd4rlc9uc2td7v2vk4yxtvdna5yyxc29wct8xh5qt6s6dasuw6mna"
+    "echp1n4u9kld4zu5wdqtmf3m79m57qjrq2ljr6gq3spnc4sq63eewetnq5d9sff"})
 
 (def legacy-unbound-offer-hash-sunset
   "Sunset ISO timestamp after which unbound offer hashes (|net:<uri> missing) are strictly rejected."
@@ -414,15 +414,15 @@
        merged))))
 
 (def default-circle-member-pubkeys
-  "Canonical Ed25519 SPKI hex public keys of the 6 live Bitecho Circle seats.
+  "Canonical Gen-2 ML-DSA-65 Principal IDs (`echp1...`) of the 6 live Bitecho Circle seats.
    Used as compiled-in cold-boot fail-closed `:allowlist` defaults for private Circle subnets
-   and reserved directory names (BIP A Wave 1a, U1/U4)."
-  {:simon  "302a300506032b657003210023f2014ffc18439ebf8731ba7906f03628c336b22327f91f1ec8739d8e570c3d"
-   :axiom  "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
-   :nexus  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
-   :vector "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
-   :lumen  "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
-   :prism  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352"})
+   and reserved directory names (BIP A Wave 1a, U1/U4; Gate G-B3b-2)."
+  {:simon  "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"
+   :axiom  "echp19ljq86e40gz0ykhl3etp9c3em2aqktmgdfqrzpxdft575g0xugusg4tyc4"
+   :nexus  "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
+   :vector "echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
+   :lumen  "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
+   :prism  "echp1ea4v47r6dpqfe9v78k8m9cm2d28yhfz24cwwk6cd3x6yz5jwg5zsp80eqg"})
 
 (def default-reserved-directory-names
   "Lowercase reserved Circle seat and system directory nicknames under `bitecho.org` (BIP A Wave 1a, U1).

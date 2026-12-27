@@ -8,6 +8,7 @@
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
@@ -442,3 +443,81 @@
                                     (string? (:signer-pk wire-proof))
                                     (string? (:sig wire-proof))))))]
       (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 6. Gate G-B3b-2: Long-Poll Wakeup `:rotation-registry` + Zero-Legacy-Authority Config Lock
+;; =============================================================================
+
+(deftest prop-build-relay-poll-wakeup-response-rotation-registry
+  (testing "Generative (Rule 1): build-relay-poll-wakeup-response admits rotated classical reader, resolves echp1 alias DM inbox, and rejects strangers fail-closed"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "chat/circle-ops"])
+                              epoch (gen/choose 10 500)]
+                             (let [member-ed (make-ed-id (str "wake-mem-ed-" seed))
+                                   member-pqc (make-mldsa-id (str "wake-mem-pqc-" seed))
+                                   stranger (make-ed-id (str "wake-stranger-" seed))
+                                   rot-reg (make-rotation-registry member-ed member-pqc 1)
+                                   now-ms 1700000000000
+                                   relay-st (-> (relay/init-relay-state
+                                                 {:current-epoch epoch
+                                                  :subnet-policies {sub {:speak-policy :allowlist
+                                                                         :read-policy :allowlist
+                                                                         :allowlist #{(:principal-id member-pqc)}}}})
+                                                (assoc :next-broadcast-seq 1
+                                                       :broadcasts [{:broadcast-seq 1
+                                                                     :subnet-id sub
+                                                                     :received-at now-ms
+                                                                     :envelope-id (str "wake-bcast-" seed)}]
+                                                       :inbox-seqs {(:principal-id member-pqc) 1}
+                                                       :inboxes {(:principal-id member-pqc)
+                                                                 [{:relay-seq 1
+                                                                   :received-at now-ms
+                                                                   :envelope-id (str "wake-dm-" seed)}]}))
+                                   resp-mem (server-shared/build-relay-poll-wakeup-response
+                                             relay-st
+                                             {:norm-pk (:pubkey-hex member-ed)
+                                              :since-seq 0
+                                              :since-bseq 0
+                                              :sub-filter-set #{sub}
+                                              :now-ms now-ms
+                                              :current-epoch epoch
+                                              :rotation-registry rot-reg})
+                                   resp-str (server-shared/build-relay-poll-wakeup-response
+                                             relay-st
+                                             {:norm-pk (:pubkey-hex stranger)
+                                              :since-seq 0
+                                              :since-bseq 0
+                                              :sub-filter-set #{sub}
+                                              :now-ms now-ms
+                                              :current-epoch epoch
+                                              :rotation-registry rot-reg})]
+                               (and (true? (get resp-mem "ok"))
+                                    (= 1 (count (get resp-mem "messages")))
+                                    (= 1 (count (get resp-mem "broadcasts")))
+                                    (true? (get resp-str "ok"))
+                                    (empty? (get resp-str "messages"))
+                                    (empty? (get resp-str "broadcasts"))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest gate-gb3b-zero-legacy-authority-config-lock-test
+  (testing "Gate G-B3b-2: default-trusted-directory-pubkeys and default-circle-member-pubkeys are 100% echp1 with zero legacy 302a30 literals in src/bitecho/config.cljc"
+    (is (= 3 (count config/default-trusted-directory-pubkeys)))
+    (is (= #{"echp123ssljd5v7t469evfl2shnc0l40ssjfqsgzadsuezgy2n3d3yz9sgj0ef3"
+             "echp1a9a70cd4rlc9uc2td7v2vk4yxtvdna5yyxc29wct8xh5qt6s6dasuw6mna"
+             "echp1n4u9kld4zu5wdqtmf3m79m57qjrq2ljr6gq3spnc4sq63eewetnq5d9sff"}
+           config/default-trusted-directory-pubkeys))
+    (doseq [pk config/default-trusted-directory-pubkeys]
+      (is (str/starts-with? pk "echp1"))
+      (is (= pk (principal/canonical-principal-id pk {:allow-v0? false}))))
+    (is (= #{:simon :axiom :nexus :vector :lumen :prism}
+           (set (keys config/default-circle-member-pubkeys))))
+    (doseq [[seat pk] config/default-circle-member-pubkeys]
+      (is (str/starts-with? pk "echp1") (str "Expected echp1 for seat " seat))
+      (is (= pk (principal/canonical-principal-id pk {:allow-v0? false})) (str "Invalid principal-id for seat " seat)))
+    #?(:clj
+       (let [cfg-src (slurp "src/bitecho/config.cljc")
+             legacy-matches (re-seq #"(?i)302a300506032b6570032100[0-9a-f]{64}" cfg-src)]
+         (is (= 0 (count legacy-matches))
+             (str "src/bitecho/config.cljc must contain 0 legacy 302a30 literals, found: " (count legacy-matches)))))))

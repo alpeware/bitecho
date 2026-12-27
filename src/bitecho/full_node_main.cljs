@@ -2678,7 +2678,8 @@
                              :header-fn #(get-header req %)})
                     {:keys [since-seq since-broadcast-seq sub-filter-set wait-ms-clamped]} parsed
                     now-ms (.now js/Date)
-                    poll-ev (server-shared/build-relay-poll-event parsed (current-finalized-epoch rt) now-ms)
+                    poll-ev (assoc (server-shared/build-relay-poll-event parsed (current-finalized-epoch rt) now-ms)
+                                   :rotation-registry (live-rotation-registry rt))
                     auth-src (relay/extract-authenticated-relay-poll-source @relay-atom poll-ev remote-ip)
                     def-dec (eval-http-defense! (:source-id auth-src) "/relay/v1/poll" now-ms auth-src)]
                 (if (defense-blocked? def-dec)
@@ -2701,7 +2702,9 @@
                                                              @relay-atom
                                                              {:norm-pk norm-pk :since-seq since-seq
                                                               :since-bseq since-broadcast-seq
-                                                              :sub-filter-set sub-filter-set :now-ms (.now js/Date)}))))))
+                                                              :sub-filter-set sub-filter-set :now-ms (.now js/Date)
+                                                              :current-epoch (current-finalized-epoch rt)
+                                                              :rotation-registry (live-rotation-registry rt)}))))))
                                 wake-fn (letfn [(do-wake []
                                                   (swap! waiters-atom
                                                          (fn [m]
@@ -3039,7 +3042,7 @@
                                       op p {:current-epoch (current-finalized-epoch rt) :now-ms now-ms})]
                            (if-not (:ok? built)
                              built
-                             (let [r (reduce-relay-atom! relay-atom (:event built))]
+                             (let [r (reduce-relay-atom! relay-atom (assoc (:event built) :rotation-registry (live-rotation-registry rt)))]
                                (case op
                                  :relay-send (if (:ok? r)
                                                {:ok? true :data {:seq (:seq r) :accepted true}}
@@ -4305,14 +4308,16 @@
      agent-conns frozen-evt exclude-sender
      {:apply-event! apply-mesh-conn-event!
       :require-established? true
-      :subnet-policies (:active-subnet-policies @runtime-metrics-atom)})))
+      :subnet-policies (:active-subnet-policies @runtime-metrics-atom)
+      :rotation-registry (:active-rotation-registry @runtime-metrics-atom)})))
 
 (def ^:private replay-cached-gossip-to-agent!
   (fn [state-atom agent-conns conn-key]
     (mesh-shared/replay-cached-gossip-to-agent!
      (when state-atom @state-atom) agent-conns conn-key
      {:apply-event! apply-mesh-conn-event!
-      :subnet-policies (:active-subnet-policies @runtime-metrics-atom)})))
+      :subnet-policies (:active-subnet-policies @runtime-metrics-atom)
+      :rotation-registry (:active-rotation-registry @runtime-metrics-atom)})))
 
 (defn- send-net-out-cmd!
   [ctx cmd]
@@ -4372,6 +4377,8 @@
                   (log-diag! :validator-event-error :event-type (:type ev) :detail (or (.-message t) (str t))))
                 (let [{new-state :state commands :commands} res]
                   (reset! state-atom new-state)
+                  (when-let [rr (:rotation-registry new-state)]
+                    (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
                   (doseq [cmd commands]
                     (cond
                       (= (:type cmd) :app-event) nil
@@ -5308,6 +5315,8 @@
                                     :val-aux {:stun-handle nil :stop-updater nil}
                                     :http-srv nil})
          state-atom (root-path-cursor validator-root-atom :state)
+         _ (when-let [rr (or (:rotation-registry initial-state) (:rotation-registry config))]
+             (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
          peer-conns (root-path-cursor validator-root-atom :peer-conns)
          agent-conns (root-path-cursor validator-root-atom :agent-conns)
          peer-snapshot-waiters (root-path-cursor validator-root-atom :peer-snapshot-waiters)

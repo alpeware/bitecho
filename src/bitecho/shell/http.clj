@@ -1154,7 +1154,8 @@
                              built (server-shared/build-rpc-relay-event op p {:current-epoch srv-ep :now-ms now-ms})]
                          (if-not (:ok? built)
                            (if (= :relay-send op) {:ok? false :error :relay-submit-failed} built)
-                           (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (:event built)))]
+                           (let [ev (assoc (:event built) :rotation-registry (resolve-http-rot-reg subnet-runtime relay-atom nil config))
+                                 r (swap-state-result! relay-atom #(relay/reduce-relay % ev))]
                              (if (:ok? r)
                                {:ok? true :data (:response r)}
                                {:ok? false :error (or (:error r)
@@ -1413,7 +1414,7 @@
                :send-err! #(send-http-err! exchange %1 %2)}))))))))
 
 (defn- handle-relay-poll
-  [^HttpExchange exchange req relay-atom relay-waiters-atom config]
+  [^HttpExchange exchange req relay-atom relay-waiters-atom config subnet-runtime]
   (with-jvm-bounded-body!
     exchange 65536 (= (:request/method req) :POST)
     (fn [body-bytes]
@@ -1432,7 +1433,8 @@
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
                     server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
-                    poll-event (server-shared/build-relay-poll-event parsed server-ep now-ms)
+                    poll-event (assoc (server-shared/build-relay-poll-event parsed server-ep now-ms)
+                                      :rotation-registry (resolve-http-rot-reg subnet-runtime relay-atom nil config))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % poll-event))]
                 (if-not (:ok? r)
                   (send-http-json! exchange (server-shared/relay-auth-error-status (:error r)) (:response r))
@@ -1463,7 +1465,9 @@
                                              (server-shared/build-relay-poll-wakeup-response
                                               @relay-atom
                                               {:norm-pk norm-pk :since-seq since-seq :since-bseq since-broadcast-seq
-                                               :sub-filter-set sub-filter-set :now-ms (System/currentTimeMillis)})))))
+                                               :sub-filter-set sub-filter-set :now-ms (System/currentTimeMillis)
+                                               :current-epoch server-ep
+                                               :rotation-registry (resolve-http-rot-reg subnet-runtime relay-atom nil config)})))))
                       (send-http-json! exchange 200 (:response r)))))))))))))
 
 (defn- handle-relay-ack
@@ -1603,7 +1607,7 @@
          (handle-relay-send exchange req relay-atom relay-waiters-atom config subnet-runtime)
 
          (and (or (= method :GET) (= method :POST)) (= clean-path "/relay/v1/poll"))
-         (handle-relay-poll exchange req relay-atom relay-waiters-atom config)
+         (handle-relay-poll exchange req relay-atom relay-waiters-atom config subnet-runtime)
 
          (and (= method :POST) (= clean-path "/relay/v1/ack"))
          (handle-relay-ack exchange req relay-atom config)

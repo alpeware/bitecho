@@ -1232,22 +1232,24 @@
 
 (defn build-relay-poll-wakeup-response
   "Builds canonical `/relay/v1/poll` JSON response map after a long-poll waiter wakes or times out."
-  [relay-st {:keys [norm-pk since-seq since-bseq sub-filter-set now-ms]}]
+  [relay-st {:keys [norm-pk since-seq since-bseq sub-filter-set now-ms rotation-registry current-epoch dac]}]
   (let [cutoff (- (long now-ms) (long (get relay-st :ttl-ms 86400000)))
-        max-inbox-seq (long (get-in relay-st [:inbox-seqs norm-pk] 0))
-        eff-since-seq (if (> (long since-seq) max-inbox-seq) 0 (long since-seq))
-        raw-inbox (get-in relay-st [:inboxes norm-pk] [])
-        fresh-m (if (empty? raw-inbox)
-                  []
-                  (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
-                                 (>= (long (:received-at % 0)) cutoff))
-                           raw-inbox))
-        bcast-sel (relay/select-poll-broadcasts relay-st since-bseq now-ms sub-filter-set)]
+        rot-reg (or rotation-registry (:rotation-registry relay-st))
+        st-rot (cond-> relay-st (map? rot-reg) (assoc :rotation-registry rot-reg))
+        eff-since (if (> (long since-seq) (long (get-in relay-st [:inbox-seqs norm-pk] 0))) 0 (long since-seq))
+        raw-inbox (relay/resolve-inbox-with-aliases (:inboxes relay-st) norm-pk rot-reg)
+        fresh-m (if raw-inbox
+                  (filterv #(and (> (long (:relay-seq %)) eff-since) (>= (long (:received-at % 0)) cutoff)) raw-inbox)
+                  [])
+        bcast-sel (relay/select-poll-broadcasts relay-st since-bseq now-ms sub-filter-set)
+        ep (or current-epoch (:current-epoch relay-st))
+        bcasts (filterv #(:admitted? (relay/check-subnet-read-admission st-rot (str (or (:subnet-id %) (:subnet_id %) (get % "subnet_id") "global")) norm-pk dac ep))
+                        (:filtered-bcasts bcast-sel))]
     {"ok" true
      "pubkey" norm-pk
      "relay_id" (str (or (:relay-id relay-st) "relay-default"))
      "messages" fresh-m
-     "broadcasts" (:filtered-bcasts bcast-sel)
+     "broadcasts" bcasts
      "last_broadcast_seq" (:last-broadcast-seq bcast-sel)
      "min_available_broadcast_seq" (:min-available-broadcast-seq bcast-sel)}))
 
