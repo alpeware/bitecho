@@ -371,7 +371,7 @@
     (seq? x) (mapv redact-for-js x)
     :else x))
 
-(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! stop-browser-auto-sync! browser-synced-epoch browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async browser-read-auth-fetch-async!)
+(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! stop-browser-auto-sync! browser-synced-epoch browser-read-auth-fetch-opts browser-read-auth-fetch-opts-async browser-read-auth-fetch-async! fetch-cold-browser-epoch-async!)
 
 (defn- apply-hardware-identity!
   "Applies a recovered hardware identity map to anchor-state-atom and active-node-atom,
@@ -463,26 +463,24 @@
               clean-loaded (-> loaded
                                (dissoc :conn :mesh-conns :keypair :x25519 :active-channels)
                                (update :sessions browser/prune-ghost-sessions)
-                               (update-in [:light-state :sessions] browser/prune-ghost-sessions)
                                (update :chat-history #(vec (or % [])))
-                               (update-in [:light-state :inbox] #(vec (or % [])))
-                               (assoc-in [:light-state :bootstrap] default-bootstrap-descriptor)
-                               (assoc-in [:light-state :max-epoch-skew]
-                                         (or (get-in loaded [:light-state :max-epoch-skew]) 15))
                                (update :light-state
-                                       browser/normalize-restored-light-state
-                                       #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
-                                         "devnet.bitecho.org"}
-                                       obs-gen-cid))]
+                                       #(-> %
+                                            (update :sessions browser/prune-ghost-sessions)
+                                            (update :inbox (fn [v] (vec (or v []))))
+                                            (assoc :bootstrap default-bootstrap-descriptor
+                                                   :max-epoch-skew (or (:max-epoch-skew %) 15))
+                                            (browser/normalize-restored-light-state
+                                             #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
+                                               "devnet.bitecho.org"}
+                                             obs-gen-cid))))]
           (let [reconciled? (volatile! (boolean (and obs-gen-cid
                                                      (not= (get-in loaded [:light-state :network-genesis-cid])
                                                            (get-in clean-loaded [:light-state :network-genesis-cid])))))]
             (swap! node-atom
                    (fn [curr]
                      (let [curr-kp (:keypair curr)
-                           curr-pub (when (and curr-kp (:public-key curr-kp))
-                                      (fressian/bytes->hex (:public-key curr-kp)))
-                           same-pub? (= curr-pub saved-pub)
+                           same-pub? (= (some-> curr-kp :public-key fressian/bytes->hex) saved-pub)
                            explicit-sub (:explicit-subnet-id curr)
                            reset-net? (boolean (:reset-network-state? curr))
                            base-light (assoc (browser/preserve-restored-env2-light-state
@@ -498,14 +496,16 @@
                          (vreset! reconciled? true))
                        (cond-> (-> curr
                                    (merge clean-loaded)
-                                   (assoc :subnet-id final-sub)
-                                   (assoc-in [:conn :subnet-id] final-sub)
-                                   (assoc :light-state final-light)
-                                   (assoc :keypair (if same-pub?
+                                   (dissoc :session-synced-epoch)
+                                   (assoc :subnet-id final-sub
+                                          :epoch-sync-pending? true
+                                          :light-state final-light
+                                          :keypair (if same-pub?
                                                      curr-kp
                                                      {:public-key pub-bytes
-                                                      :private-key nil}))
-                                   (assoc :x25519 (when same-pub? (:x25519 curr))))
+                                                      :private-key nil})
+                                          :x25519 (when same-pub? (:x25519 curr)))
+                                   (assoc-in [:conn :subnet-id] final-sub))
                          (seq kept-env2-keys) (assoc :explicit-env2-keys kept-env2-keys)))))
             (when @reconciled?
               (persist-node-state! @node-atom)))
@@ -2134,64 +2134,62 @@
             (js/Promise.resolve nil))
 
           (and base (exists? js/fetch))
-          (js/Promise.all
-           (clj->js
-            (mapv
-             (fn [eff]
-               (let [sub (:subnet-id eff)
-                     path (:path eff)
-                     commit!
-                     (fn [outcome]
-                       (let [proj-box (volatile! nil)
-                             iso-ts (.toISOString (js/Date.))
-                             now-ms (.now js/Date)]
-                         (swap! node-atom
-                                (fn [curr]
-                                  (let [proj (browser/project-keybox-commit-outcome
-                                              curr eff outcome sub iso-ts now-ms default-petnames)]
-                                    (vreset! proj-box proj)
-                                    (:node proj))))
-                         (when-let [proj @proj-box]
-                           (doseq [ev (:browser-events proj)]
-                             (emit-browser-event! node-atom ev))
-                           (when-let [diag (:diagnose-event proj)]
-                             (emit-diagnose-event! node-atom diag))
-                           (persist-node-state! @node-atom)
-                           (notify-ui-listeners!))))]
-                 (-> (browser-read-auth-fetch-async!
-                      node-atom
-                      (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
-                           "&path=" (js/encodeURIComponent (str path)))
-                      "GET" "/artifact/v1/pointer" sub)
-                     (.then (fn [pr]
-                              (if-not (and pr (.-ok pr))
-                                (commit! {:ok? false :error :keybox-bundle-pointer-failed})
-                                (-> (.text pr)
-                                    (.then (fn [ptxt]
-                                             (let [v (browser/verify-keybox-pointer-payload (parse-pointer-text ptxt) sub path)]
-                                               (if-not (:ok? v)
-                                                 (commit! {:ok? false :error (:error v)})
-                                                 (let [{:keys [cid blob-path]} v]
-                                                   (-> (browser-read-auth-fetch-async!
-                                                        node-atom
-                                                        (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
-                                                        "GET" blob-path sub)
-                                                       (.then (fn [br]
-                                                                (if-not (and br (.-ok br))
-                                                                  (commit! {:ok? false :error :keybox-bundle-fetch-failed})
-                                                                  (-> (.arrayBuffer br)
-                                                                      (.then (fn [ab]
-                                                                               (let [u8 (js/Uint8Array. ab)]
-                                                                                 (if-not (:ok? (browser-cli/verify-artifact-bytes cid u8))
-                                                                                   (commit! {:ok? false :error :keybox-bundle-cid-mismatch})
-                                                                                   (commit! {:ok? true
-                                                                                             :body-bytes u8
-                                                                                             :member-keys mkeys
-                                                                                             :verify-opts {:subnet-id sub}})))))))))
-                                                       (.catch (fn [_] (commit! {:ok? false :error :keybox-bundle-fetch-failed})))))))))
-                                    (.catch (fn [_] (commit! {:ok? false :error :keybox-bundle-pointer-failed})))))))
-                     (.catch (fn [_] (commit! {:ok? false :error :keybox-bundle-pointer-failed}))))))
-             keybox-effs))))))))
+          (let [run-fetches!
+                (fn []
+                  (js/Promise.all
+                   (clj->js
+                    (mapv
+                     (fn [eff]
+                       (let [sub (:subnet-id eff)
+                             enc-sub (js/encodeURIComponent (str sub))
+                             path (:path eff)
+                             commit!
+                             (fn [outcome]
+                               (let [proj-box (volatile! nil)
+                                     iso-ts (.toISOString (js/Date.))
+                                     now-ms (.now js/Date)]
+                                 (swap! node-atom #(let [proj (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
+                                                     (vreset! proj-box proj)
+                                                     (:node proj)))
+                                 (when-let [proj @proj-box]
+                                   (doseq [ev (:browser-events proj)] (emit-browser-event! node-atom ev))
+                                   (when-let [diag (:diagnose-event proj)] (emit-diagnose-event! node-atom diag))
+                                   (persist-node-state! @node-atom)
+                                   (notify-ui-listeners!))))
+                             fail! #(commit! {:ok? false :error %})]
+                         (-> (browser-read-auth-fetch-async!
+                              node-atom
+                              (str base "/artifact/v1/pointer?subnet=" enc-sub "&path=" (js/encodeURIComponent (str path)))
+                              "GET" "/artifact/v1/pointer" sub)
+                             (.then (fn [pr]
+                                      (if-not (and pr (.-ok pr))
+                                        (fail! :keybox-bundle-pointer-failed)
+                                        (-> (.text pr)
+                                            (.then (fn [ptxt]
+                                                     (let [v (browser/verify-keybox-pointer-payload (parse-pointer-text ptxt) sub path)]
+                                                       (if-not (:ok? v)
+                                                         (fail! (:error v))
+                                                         (let [{:keys [cid blob-path]} v]
+                                                           (-> (browser-read-auth-fetch-async!
+                                                                node-atom (str base blob-path "?subnet=" enc-sub) "GET" blob-path sub)
+                                                               (.then (fn [br]
+                                                                        (if-not (and br (.-ok br))
+                                                                          (fail! :keybox-bundle-fetch-failed)
+                                                                          (-> (.arrayBuffer br)
+                                                                              (.then #(let [u8 (js/Uint8Array. %)]
+                                                                                        (if (:ok? (browser-cli/verify-artifact-bytes cid u8))
+                                                                                          (commit! {:ok? true :body-bytes u8 :member-keys mkeys :verify-opts {:subnet-id sub}})
+                                                                                          (fail! :keybox-bundle-cid-mismatch))))))))
+                                                               (.catch #(fail! :keybox-bundle-fetch-failed))))))))
+                                            (.catch #(fail! :keybox-bundle-pointer-failed))))))
+                             (.catch #(fail! :keybox-bundle-pointer-failed)))))
+                     keybox-effs))))]
+            (if (browser-synced-epoch node-atom)
+              (run-fetches!)
+              (-> (fetch-cold-browser-epoch-async! node-atom base)
+                  (.then #(if (pos? %)
+                            (run-fetches!)
+                            (do (inc-ls-diag! node-atom :keybox-fetch-deferred-epoch-unsynced) nil)))))))))))
 
 (defn handle-inbound-wire-envelope!
   "Processes an incoming wire envelope, updates light state, handles decrypted messages,
@@ -3048,7 +3046,8 @@
                                              fin-ep (long (or (get-in ls [:account :finalized-epoch]) (:epoch ls) 0))
                                              bal (long (or (get-in ls [:account :balance]) 0))
                                              spend (long (or (get-in ls [:account :spendable]) bal 0))
-                                             _ (swap! node-atom assoc :relay-fallback-healthy? true)]
+                                             _ (swap! node-atom #(cond-> (assoc % :relay-fallback-healthy? true)
+                                                                   (pos? fin-ep) (assoc :session-synced-epoch fin-ep :epoch-sync-pending? false)))]
                                          (step-browser-auto-sync! node-atom
                                                                   {:type :fetch-ok :generation gen :now-ms now-ms
                                                                    :network-generation (long (or (:network-generation ls) 1))
@@ -4067,13 +4066,6 @@
             (.then (fn [data] (resolve (js->clj data :keywordize-keys true))))
             (.catch (fn [err] (resolve {:ok false :error (.-message err)})))))))))
 
-(defn- record-browser-poll-auth-v1-fallback!
-  [na path]
-  (when (deref-safe na)
-    (swap! na update :light-state core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
-  (emit-diagnose-event! na {:reason "poll-auth-v1-n1-fallback"
-                            :path (str (or path ""))}))
-
 (defn- run-relay-poll-v2-with-v1-fallback!
   "Shared HTTP relay runner for epoch-bound `poll-v2` requests with single-shot N-1 v1 retry."
   [relay-url pubkey opts fallback-path build-req-fn]
@@ -4083,7 +4075,7 @@
            na (:node-atom opts)
            poll-ep (or (browser/kget opts :poll-epoch :poll_epoch) (when na (browser-synced-epoch na)))
            run-once!
-           (fn [force-v1?]
+           (fn [eff-ep force-v1?]
              (let [now-ms (.now js/Date)
                    nonce (if (and (not force-v1?) (:nonce opts))
                            (:nonce opts)
@@ -4091,38 +4083,38 @@
                    req (build-req-fn
                         pk-hex
                         (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
-                          poll-ep (assoc :poll-epoch poll-ep)))
+                          eff-ep (assoc :poll-epoch eff-ep)))
                    ep-used (:ep-used req)
                    fetch-opts (cond-> {:method (:method req)
                                        :headers (clj->js (:headers req))}
                                 (:body-map req) (assoc :body (js/JSON.stringify (clj->js (:body-map req)))))]
                (-> (js/fetch (:url req) (clj->js fetch-opts))
-                   (.then (fn [res]
-                            (let [st (gobj/get res "status")]
-                              (apply-http-relay-cooldown! na st res relay-url)
-                              (-> (.json res)
-                                  (.then (fn [data]
-                                           {:status st
-                                            :ep-used ep-used
-                                            :data (js->clj data :keywordize-keys true)}))))))
-                   (.catch (fn [err]
-                             {:status nil
-                              :ep-used ep-used
-                              :data {:ok false :error (.-message err)}})))))]
-       (-> (run-once! false)
-           (.then (fn [{:keys [status ep-used data]}]
-                    (if (and ep-used
-                             (false? (:ok data))
-                             (relay/should-fallback-poll-auth-v1?
-                              {:status status
-                               :error (:error data)
-                               :reason (:reason data)
-                               :auth-v2? (boolean (:auth_v2 data))}))
-                      (do
-                        (record-browser-poll-auth-v1-fallback! na fallback-path)
-                        (-> (run-once! true)
-                            (.then (fn [r2] (resolve (:data r2))))))
-                      (resolve data)))))))))
+                   (.then #(let [st (gobj/get % "status")]
+                             (apply-http-relay-cooldown! na st % relay-url)
+                             (-> (.json %)
+                                 (.then (fn [data] {:status st :ep-used ep-used :data (js->clj data :keywordize-keys true)})))))
+                   (.catch #(do {:status nil :ep-used ep-used :data {:ok false :error (.-message %)}})))))
+           exec-with-ep!
+           (fn [eff-ep]
+             (-> (run-once! eff-ep false)
+                 (.then (fn [{:keys [status ep-used data]}]
+                          (if (and ep-used
+                                   (false? (:ok data))
+                                   (relay/should-fallback-poll-auth-v1?
+                                    {:status status
+                                     :error (:error data)
+                                     :reason (:reason data)
+                                     :auth-v2? (boolean (:auth_v2 data))}))
+                            (do
+                              (inc-ls-diag! na :poll-auth-v1-n1-fallback)
+                              (emit-diagnose-event! na {:reason "poll-auth-v1-n1-fallback" :path (str (or fallback-path ""))})
+                              (-> (run-once! eff-ep true)
+                                  (.then #(resolve (:data %)))))
+                            (resolve data))))))]
+       (if (and (nil? poll-ep) (deref-safe na) (:epoch-sync-pending? @na))
+         (-> (fetch-cold-browser-epoch-async! na relay-url)
+             (.then #(exec-with-ep! (when (pos? %) %))))
+         (exec-with-ep! poll-ep))))))
 
 (defn poll-relay-envelopes!
   "Polls HTTP relay at `relay-url` for envelopes addressed to `pubkey`. Returns a Promise.
@@ -5676,11 +5668,7 @@
   "Returns positive synced consensus epoch from browser node atom `na` if available, else nil."
   [na]
   (when na
-    (let [cur (if (satisfies? IDeref na) @na na)
-          ls (:light-state cur)
-          ep (or (get-in ls [:account :finalized-epoch]) (browser/kget ls :finalized-epoch :epoch) (browser/kget cur :finalized-epoch :epoch) 0)]
-      (when (and (integer? ep) (pos? ep))
-        (long ep)))))
+    (browser/resolve-browser-synced-epoch (if (satisfies? IDeref na) @na na))))
 
 (defn browser-read-auth-fetch-opts
   "Builds `fetch` init options with signed BIP A Wave 2 (U5) / Wave 10B `X-Bitecho-Read-Sig`
@@ -5693,18 +5681,15 @@
         base #js {"method" m-str}
         {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na nil)
         ep (browser-synced-epoch na)]
-    (if (and (string? pk) (not (str/blank? pk)) (or sk (and provider (not locked?))))
+    (if (and (ln-shared/non-blank-str? pk) (or sk (and provider (not locked?))))
       (try
-        (let [signer (if sk
-                       sk
-                       (fn [payload-bytes]
-                         (let [sig (kp/sign provider payload-bytes)]
-                           (if (and (map? sig) (false? (:ok? sig)))
-                             (throw (ex-info "async-sign-required" sig))
-                             sig))))
-              ts (.now js/Date)
-              nonce (str ts "-" (js/Math.random))]
-          (attach-read-auth-headers! base signer pk m-str path subnet ts ep nonce false))
+        (let [signer (or sk
+                         #(let [sig (kp/sign provider %)]
+                            (if (and (map? sig) (false? (:ok? sig)))
+                              (throw (ex-info "async-sign-required" sig))
+                              sig)))
+              ts (.now js/Date)]
+          (attach-read-auth-headers! base signer pk m-str path subnet ts ep (str ts "-" (js/Math.random)) false))
         (catch :default _ base))
       base)))
 
@@ -5722,7 +5707,7 @@
          base #js {"method" m-str}
          {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na provider-override)
          ep (when-not (true? force-v1?) (browser-synced-epoch na))]
-     (if-not (and (string? pk) (not (str/blank? pk)) (or sk (and provider (not locked?))))
+     (if-not (and (ln-shared/non-blank-str? pk) (or sk (and provider (not locked?))))
        (js/Promise.resolve base)
        (let [ts (.now js/Date)
              nonce (str ts "-" (js/Math.random))]
@@ -5730,23 +5715,21 @@
            (try
              (js/Promise.resolve (attach-read-auth-headers! base sk pk m-str path subnet ts ep nonce force-v1?))
              (catch :default _ (js/Promise.resolve base)))
-           (let [msg-bytes (if ep
-                             (core-infra/http-read-auth-v2-signing-bytes
-                              m-str (str (or path "")) (str (or subnet "")) ep nonce)
-                             (core-infra/http-read-auth-signing-bytes
-                              m-str (str (or path "")) (str (or subnet "")) ts nonce))]
+           (let [p (str (or path ""))
+                 s (str (or subnet ""))
+                 msg-bytes (if ep
+                             (core-infra/http-read-auth-v2-signing-bytes m-str p s ep nonce)
+                             (core-infra/http-read-auth-signing-bytes m-str p s ts nonce))]
              (-> (js/Promise.resolve (kp/sign-async provider msg-bytes))
-                 (.then (fn [sig-bytes]
-                          (if (or (nil? sig-bytes)
-                                  (and (map? sig-bytes) (false? (:ok? sig-bytes)))
-                                  (not (fressian/bytes? sig-bytes)))
-                            base
-                            (let [hdrs (if ep
-                                         (core-infra/format-http-read-auth-v2-headers pk ep nonce sig-bytes)
-                                         (core-infra/format-http-read-auth-headers pk ts nonce sig-bytes))]
-                              (gobj/set base "headers" (clj->js hdrs))
-                              base))))
-                 (.catch (fn [_] base))))))))))
+                 (.then #(if-not (fressian/bytes? %)
+                           base
+                           (do
+                             (gobj/set base "headers"
+                                       (clj->js (if ep
+                                                  (core-infra/format-http-read-auth-v2-headers pk ep nonce %)
+                                                  (core-infra/format-http-read-auth-headers pk ts nonce %))))
+                             base)))
+                 (.catch (constantly base))))))))))
 
 (defn browser-read-auth-fetch-async!
   "Wave 10B-r2: Executes a signed browser `fetch` using v2 `X-Bitecho-Read-Epoch` when synced;
@@ -5760,7 +5743,7 @@
    (let [do-fetch! (or fetch-fn js/fetch)
          ep (browser-synced-epoch na)]
      (-> (browser-read-auth-fetch-opts-async na method path subnet provider-override false)
-         (.then (fn [opts] (do-fetch! url opts)))
+         (.then #(do-fetch! url %))
          (.then (fn [resp]
                   (if (and ep resp (= 403 (gobj/get resp "status")))
                     (let [clone-fn (gobj/get resp "clone")
@@ -5773,15 +5756,14 @@
                                      (if (core-infra/should-fallback-http-auth-v1?
                                           {:kind :read :status 403 :body-str body-str})
                                        (do
-                                         (when (deref-safe na)
-                                           (swap! na update :light-state core-infra/bump-diagnostic-counter :http-auth-v1-n1-fallback))
+                                         (inc-ls-diag! na :http-auth-v1-n1-fallback)
                                          (emit-diagnose-event! na {:reason "http-auth-v1-n1-fallback"
                                                                    :kind "read"
                                                                    :path (str (or path ""))})
                                          (-> (browser-read-auth-fetch-opts-async na method path subnet provider-override true)
-                                             (.then (fn [v1-opts] (do-fetch! url v1-opts)))))
+                                             (.then #(do-fetch! url %))))
                                        resp)))
-                            (.catch (fn [_] resp)))))
+                            (.catch (constantly resp)))))
                     resp)))))))
 
 (defn- fetch-cold-browser-epoch-async!
@@ -5793,8 +5775,11 @@
           (.then #(when (and % (.-ok %)) (.json %)))
           (.then (fn [d]
                    (let [m (when d (js->clj d :keywordize-keys true))
-                         ep (long (max (or (browser/kget m :finalized_epoch :finalized-epoch) 0) (or (:epoch m) 0)))]
-                     (when (and (pos? ep) (deref-safe na)) (swap! na update-in [:light-state :epoch] #(max ep (or % 0))))
+                         ep (long (or (browser/kget m :finalized_epoch :finalized-epoch :epoch) 0))]
+                     (when (and (pos? ep) (deref-safe na))
+                       (swap! na #(-> %
+                                      (assoc :session-synced-epoch ep :epoch-sync-pending? false)
+                                      (assoc-in [:light-state :epoch] ep))))
                      ep)))
           (.catch (constantly 0))))))
 

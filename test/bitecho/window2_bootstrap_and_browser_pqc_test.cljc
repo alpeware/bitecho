@@ -620,3 +620,21 @@
                  stale-node {:authority-pubkey "echp1deadbeef"} gen2-desc #{(:principal-id gen2)} 10 hub-fed/verify-bootstrap-descriptor)]
         (is (false? (get-in res [:v-res :ok?])))
         (is (false? (:stale-replaced? res)))))))
+
+(deftest test-s1-browser-synced-epoch-session-gate-and-persistence
+  (let [stale-gen1-node {:epoch-sync-pending? true
+                         :light-state {:epoch 372679
+                                       :finalized-epoch 372679
+                                       :account {:finalized-epoch 372679}}}]
+    (testing "persisted boot with :epoch-sync-pending? true returns nil instead of stale Gen-1 epoch"
+      (is (nil? (browser/resolve-browser-synced-epoch stale-gen1-node))))
+    (testing "once live session sync records :session-synced-epoch (even < Gen-1 epoch), returns fresh Gen-2 epoch"
+      (let [synced-node (-> stale-gen1-node
+                            (assoc :epoch-sync-pending? false
+                                   :session-synced-epoch 5502))]
+        (is (= 5502 (browser/resolve-browser-synced-epoch synced-node)))))
+    (testing "Rule 4: runtime-only :epoch-sync-pending? and :session-synced-epoch are stripped by sanitize-state-for-persistence"
+      (let [sanitized (browser/sanitize-state-for-persistence
+                       (assoc stale-gen1-node :session-synced-epoch 5502))]
+        (is (not (contains? sanitized :epoch-sync-pending?)))
+        (is (not (contains? sanitized :session-synced-epoch)))))))

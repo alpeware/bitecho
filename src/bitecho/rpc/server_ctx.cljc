@@ -673,6 +673,7 @@
                                             :offset start
                                             :length slice-len
                                             :total_bytes total
+                                            :total-bytes total
                                             :media_type mt
                                             :media-type mt
                                             :bytes slice}]

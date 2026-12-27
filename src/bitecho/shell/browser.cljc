@@ -2963,6 +2963,14 @@
       {:v-res fb-res :descriptor default-desc :stale-replaced? true :stale-error (:error v-res)}
       {:v-res v-res :descriptor desc :stale-replaced? false})))
 
+(defn resolve-browser-synced-epoch
+  "Returns positive consensus epoch from browser node map `cur`, or `nil` while `:epoch-sync-pending?` is true."
+  [cur]
+  (when (and (map? cur) (not (:epoch-sync-pending? cur)))
+    (let [ls (:light-state cur)
+          ep (or (:session-synced-epoch cur) (get-in ls [:account :finalized-epoch]) (kget ls :finalized-epoch :epoch) (kget cur :finalized-epoch :epoch) 0)]
+      (when (and (integer? ep) (pos? ep)) (long ep)))))
+
 ;; =============================================================================
 ;; 11. Pure Browser CLI Execution Interface (Priority 4 / Rules 1, 2, 5, 6)
 ;; =============================================================================

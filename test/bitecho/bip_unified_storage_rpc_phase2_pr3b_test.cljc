@@ -125,7 +125,44 @@
                                     (= cid (:cid @out-box))
                                     (= n (byte-len (:bytes @out-box)))
                                     (= (byte-seq raw) (byte-seq (:bytes @out-box)))))))]
-      (is (:pass? res) (pr-str res)))))
+      (is (:pass? res) (pr-str res))))
+  (testing "Bug A regression: storage-rpc-get-blob! reassembles >192 KiB blobs when server returns :total_bytes (underscore)"
+    (let [id (make-test-identity)
+          n 250000
+          raw (make-bytes (map #(mod (* % 17) 256) (range n)))
+          cid (crypto/sha256-hex raw)]
+      (doseq [total-key [:total_bytes "total_bytes"]]
+        (let [state-atom (atom {:diagnostics {}})
+              wire-calls (atom 0)
+              out-box (atom nil)
+              io {:send-wire-rpc!
+                  (fn [_wire-bytes rpc-req cb]
+                    (swap! wire-calls inc)
+                    (let [{:keys [offset length]} (:payload rpc-req)
+                          start (long (or offset 0))
+                          end (min n (+ start (long (or length rpc/max-blob-chunk-bytes))))
+                          chunk (slice-bytes raw start end)]
+                      (cb {:ok? true
+                           :rpc-res (rpc/make-rpc-res
+                                     (:req-id rpc-req)
+                                     true
+                                     {:cid cid
+                                      :offset start
+                                      :length (byte-len chunk)
+                                      total-key n
+                                      :bytes chunk}
+                                     nil)})))
+                  :send-http-rpc! (fn [_ _ _ cb] (cb {:ok? false :error :should-not-call-http}))}]
+          (shared/storage-rpc-get-blob!
+           state-atom
+           {:cid cid :subnet "bitecho.org/dev"}
+           (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
+           io
+           #(reset! out-box %))
+          (is (true? (:ok? @out-box)) (str "failed for key " total-key ": " (pr-str @out-box)))
+          (is (= 2 @wire-calls))
+          (is (= n (byte-len (:bytes @out-box))))
+          (is (= cid (:cid @out-box))))))))
 
 (deftest storage-rpc-get-blob-tampered-bytes-fails-closed-test
   (testing "1-bit mutation in returned slice fails closed with :blob-cid-mismatch + counted diagnostic"

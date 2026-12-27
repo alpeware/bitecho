@@ -3417,6 +3417,8 @@
                                chunk-bytes (:bytes data)
                                chunk-len (if chunk-bytes (byte-len chunk-bytes) 0)
                                total-bytes (long (or (:total-bytes data)
+                                                     (:total_bytes data)
+                                                     (get data "total_bytes")
                                                      (+ offset chunk-len)))
                                next-offset (+ offset chunk-len)
                                transport (or (:transport res) last-transport)
