@@ -16,7 +16,10 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
+            [bitecho.fressian :as fressian]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.status.core :as status-core]
             [bitecho.transport.rpc :as transport-rpc]
@@ -82,29 +85,41 @@
 
 (deftest light-updater-prefer-manifest-first-test
   (testing "T0-3 (Axiom 2859): :prefer-manifest-first? true skips raw target-cid 404 probes on direct HTTP and mesh fallback, and falls back to target-cid if manifest 404s"
-    (let [kp (crypto/generate-keypair "t03-manifest-first-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+    (let [prov (pqc/default-mldsa65-provider)
+          kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "t03-manifest-first-seed")))
+          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
           target-cid (apply str (repeat 64 "a"))
           man-cid (apply str (repeat 64 "b"))
-          ptr (deploy/sign-config-pointer
-               (:private kp)
-               {:network "devnet"
-                :seq 42
-                :activate-at-epoch 100
-                :code-target-cid target-cid
-                :light-node-cid target-cid
-                :light-node-manifest-cid man-cid
-                :target-version "0.23.29"
-                :author-pubkey pub-hex})
+          raw-ptr {:network "devnet"
+                   :seq 42
+                   :activate-at-epoch 100
+                   :code-target-cid target-cid
+                   :light-node-cid target-cid
+                   :light-node-manifest-cid man-cid
+                   :target-version "0.23.29"
+                   :author-pubkey pid}
+          base-ptr (deploy/canonical-config-pointer-map raw-ptr)
+          pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload base-ptr))
+          ptr (merge raw-ptr
+                     base-ptr
+                     {:principal-proof
+                      (:proof (principal/sign-principal-proof
+                               {:signer-alg :mldsa65
+                                :signer-pk (:public-key kp)
+                                :signer-sk (:private-key kp)
+                                :context :pointer}
+                               pbytes
+                               prov))})
           ;; Case A: force-http? true + prefer-manifest-first? true -> fetches man-cid directly!
           st0 (deploy/init-light-updater-state
                {:node-id "axiom"
+                :deploy-channel :canary
                 :current-version "0.23.28"
                 :current-cid (apply str (repeat 64 "1"))
                 :force-http? true
                 :prefer-manifest-first? true
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
-                :trusted-deploy-authorities #{pub-hex}})
+                :trusted-deploy-authorities #{pid}})
           [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
           fetch1 (first (filter #(= :fetch-bundle-blob (:effect %)) effs1))]
       (is (= :fetching-https (:phase st1)))
@@ -131,11 +146,12 @@
       ;; Case B: mesh-connected? true -> :mesh-fetch-failed with :prefer-manifest-first? true fetches man-cid directly!
       (let [stm0 (deploy/init-light-updater-state
                   {:node-id "axiom"
+                   :deploy-channel :canary
                    :current-version "0.23.28"
                    :current-cid (apply str (repeat 64 "1"))
                    :prefer-manifest-first? true
                    :relay-origins ["https://ns1.bitecho.org"]
-                   :trusted-deploy-authorities #{pub-hex}})
+                   :trusted-deploy-authorities #{pid}})
             [stm1 _] (deploy/reduce-light-update-tick stm0 {:type :pointer-seen
                                                             :pointer ptr
                                                             :mesh-connected? true

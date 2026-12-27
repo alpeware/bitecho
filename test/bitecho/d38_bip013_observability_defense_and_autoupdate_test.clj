@@ -8,6 +8,8 @@
             [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
@@ -192,14 +194,44 @@
                        (false? (:ok? bad-res))
                        (= "invalid-manifest-missing-layers" (:error bad-res))))))
 
+(def ^:private d38-pqc-deploy-auth
+  (delay
+    (let [prov (pqc/default-mldsa65-provider)
+          mk (fn [tag]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes tag)))]
+                 {:signer-pk (:public-key kp) :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk "d38-pqc-s1")
+          s2 (mk "d38-pqc-s2")
+          s3 (mk "d38-pqc-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk s1) (:signer-pk s2) (:signer-pk s3)]))
+          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
+      {:prov prov :s1 s1 :s2 s2 :ms-desc ms-desc :ms-pid ms-pid})))
+
+(defn- sign-pqc-config-pointer
+  [ptr]
+  (let [{:keys [prov s1 s2 ms-desc ms-pid]} @d38-pqc-deploy-auth
+        full-ptr (assoc ptr :author-pubkey ms-pid)
+        canon (deploy/canonical-config-pointer-map full-ptr)
+        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        sign-m (fn [s]
+                 (:proof (principal/sign-principal-proof
+                          {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
+                          pbytes prov)))
+        pf {:principal-id ms-pid
+            :signer-alg :multisig-mldsa65
+            :multisig-descriptor ms-desc
+            :member-proofs [(sign-m s1) (sign-m s2)]
+            :context :pointer}]
+    (merge full-ptr canon {:principal-proof pf})))
+
 (defspec ^{:doc "BIP-013 Prop 4 (P-UPD-1, Rule 4, Rule 5): Light-node pointer auto-update enforces version monotonicity, CID verification, pin-version hold, stale-generation guard, proxy propagation, and automatic rollback on health failure."}
   prop-light-node-autoupdate-monotonic-verified-and-stale-gen-guard 25
   (prop/for-all [new-patch (gen/choose 16 40)
                  proxy-port (gen/choose 3128 9999)
                  tamper? gen/boolean
                  health-ok? gen/boolean]
-                (let [auth-kp (crypto/generate-keypair (str "light-upd-auth-" new-patch))
-                      auth-pk (kp->pk-hex auth-kp)
+                (let [auth-pk (:ms-pid @d38-pqc-deploy-auth)
                       v-cur "0.23.15"
                       v-new (str "0.23." new-patch)
                       cur-bytes (utf8-bytes (str "light-bundle-" v-cur))
@@ -208,11 +240,9 @@
                       new-cid (deploy/sha256-hex new-bytes)
                       delivered-bytes (if tamper? (utf8-bytes "tampered-bundle") new-bytes)
                       proxy-url (str "http://127.0.0.1:" proxy-port)
-                      ptr (deploy/sign-config-pointer
-                           (:private auth-kp)
+                      ptr (sign-pqc-config-pointer
                            {:network "devnet"
                             :seq 2
-                            :author-pubkey auth-pk
                             :code-target-cid new-cid
                             :target-version v-new
                             :effective-epoch 100})
@@ -578,17 +608,14 @@
 
 (deftest s-d38-9-light-node-pointer-autoupdate-drill-test
   (testing "S-D38-9 (P-UPD-1): Verified pointer self-update, CID mismatch refusal, health-check rollback, --pin-version opt-out, proxy propagation, and telemetry transitions"
-    (let [auth-kp (crypto/generate-keypair "p-upd-1-drill")
-          auth-pk (kp->pk-hex auth-kp)
+    (let [auth-pk (:ms-pid @d38-pqc-deploy-auth)
           v15-bytes (utf8-bytes "light-node-0.23.15")
           v15-cid (deploy/sha256-hex v15-bytes)
           v16-bytes (utf8-bytes "light-node-0.23.16")
           v16-cid (deploy/sha256-hex v16-bytes)
-          ptr-v16 (deploy/sign-config-pointer
-                   (:private auth-kp)
+          ptr-v16 (sign-pqc-config-pointer
                    {:network "devnet"
                     :seq 10
-                    :author-pubkey auth-pk
                     :code-target-cid v16-cid
                     :target-version "0.23.16"
                     :effective-epoch 500})

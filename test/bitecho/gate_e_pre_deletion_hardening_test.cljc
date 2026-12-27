@@ -14,10 +14,12 @@
    - `S-GE-3` (`E3` / `Lumen 780 L1`): `browser/p2p-link-bind-outer-from-matches?`
      enforces outer `:v 2` `:from` == inner `:sender` (exact or `:rotation-registry`
      canonical alias) in `browser_main.cljs` before shadow-pinning or opening P2P."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cs]
+            [bitecho.fressian :as fressian]
             [bitecho.shell.browser :as browser]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -41,9 +43,23 @@
 ;; =============================================================================
 
 (deftest prop-e1-manifest-cid-signed-and-tamper-rejected
-  (let [kp (crypto/generate-keypair "gate-e1-manifest-seed")
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        priv (:private kp)
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "gate-e1-manifest-seed")))
+        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
+        sign-pqc (fn [ptr]
+                   (let [full-ptr (assoc ptr :author-pubkey pid)
+                         canon (deploy/canonical-config-pointer-map full-ptr)
+                         pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+                         pf (:proof (principal/sign-principal-proof
+                                     {:signer-alg :mldsa65
+                                      :signer-pk (:public-key kp)
+                                      :signer-sk (:private-key kp)
+                                      :context :pointer}
+                                     pbytes
+                                     dsa-prov))
+                         man-cid (get-in canon [:artifacts :light-node-manifest-cid])]
+                     (cond-> (merge full-ptr canon {:principal-proof pf})
+                       man-cid (assoc :light-node-manifest-cid man-cid))))
         res (tc/quick-check
              25
              (prop/for-all [code-cid gen-hex-64
@@ -58,10 +74,11 @@
                                          :code-target-cid code-cid
                                          :light-node-cid code-cid
                                          :light-node-manifest-cid man-cid
-                                         :author-pubkey pub-hex
+                                         :author-pubkey pid
                                          :domains {:cell-shadow {:cell-shadow-mode :shadow-read-only}}}
-                                   signed (deploy/sign-config-pointer priv base)
-                                   st {:trusted-deploy-authorities #{pub-hex}}
+                                   signed (sign-pqc base)
+                                   st {:trusted-deploy-authorities #{pid}
+                                       :deploy-channel :canary}
                                    ok-res (deploy/verify-config-pointer st signed {:check-seq? false})
                        ;; Tamper 1: mutate top-level :light-node-manifest-cid only
                                    tamper-top (deploy/verify-config-pointer
@@ -73,7 +90,7 @@
                                                        (assoc-in [:artifacts :light-node-manifest-cid] alt-cid))
                                                 {:check-seq? false})
                        ;; Tamper 3 (M1): sign WITHOUT manifest CID, then tack unsigned :light-node-manifest-cid or :manifest-cid
-                                   signed-no-man (deploy/sign-config-pointer priv (dissoc base :light-node-manifest-cid))
+                                   signed-no-man (sign-pqc (dissoc base :light-node-manifest-cid))
                                    tamper-inject (deploy/verify-config-pointer
                                                   st (assoc signed-no-man :light-node-manifest-cid alt-cid)
                                                   {:check-seq? false})
@@ -84,9 +101,8 @@
                                    mixed-keys-res (deploy/verify-config-pointer
                                                    st (assoc base :artifacts {"light-node" "abcd"})
                                                    {:check-seq? false})
-                       ;; L1: sign-config-pointer emits self-consistent top-level + :artifacts
-                                   l1-signed (deploy/sign-config-pointer
-                                              priv (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
+                       ;; L1: sign-pqc emits self-consistent top-level + :artifacts
+                                   l1-signed (sign-pqc (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
                                    l1-ok (deploy/verify-config-pointer st l1-signed {:check-seq? false})]
                                (and (true? (:ok? ok-res))
                                     (= man-cid (:light-node-manifest-cid signed))

@@ -14,6 +14,8 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.governance.core :as gov]
@@ -48,6 +50,39 @@
 ;; 1. Generative Properties (Rule 1: >= 50 trials each)
 ;; =============================================================================
 
+(def ^:private d35-pqc-deploy-auth
+  (delay
+    (let [prov (pqc/default-mldsa65-provider)
+          mk (fn [tag]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (.getBytes (str tag) "UTF-8")))]
+                 {:pk (:public-key kp) :sk (:private-key kp)
+                  :signer-alg :mldsa65
+                  :signer-pk (:public-key kp)
+                  :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk "d35-pqc-s1")
+          s2 (mk "d35-pqc-s2")
+          s3 (mk "d35-pqc-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:pk s1) (:pk s2) (:pk s3)]))
+          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
+      {:prov prov :s1 s1 :s2 s2 :s3 s3 :ms-desc ms-desc :ms-pid ms-pid})))
+
+(defn- sign-pqc-config-pointer
+  [ptr]
+  (let [{:keys [prov s1 s2 ms-desc ms-pid]} @d35-pqc-deploy-auth
+        canon (deploy/canonical-config-pointer-map (assoc ptr :author-pubkey ms-pid))
+        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        sign-m (fn [s]
+                 (:proof (principal/sign-principal-proof
+                          {:signer-alg :mldsa65 :signer-pk (:pk s) :signer-sk (:sk s) :context :pointer}
+                          pbytes prov)))
+        pf {:principal-id ms-pid
+            :signer-alg :multisig-mldsa65
+            :multisig-descriptor ms-desc
+            :member-proofs [(sign-m s1) (sign-m s2)]
+            :context :pointer}]
+    (assoc canon :principal-proof pf)))
+
 (defspec ^{:doc "BIP-009 Prop 1 (P-DEPLOY-1): Config-pointer changes never mutate active config mid-epoch and activate atomically at the exact :activate-at-epoch boundary."}
   prop-config-change-activates-only-at-epoch-boundary 50
   (prop/for-all
@@ -55,9 +90,7 @@
     offset (gen/choose 2 10)
     new-burn (gen/choose 50 500)
     new-take-bps (gen/choose 10 200)]
-   (let [auth-kp (crypto/generate-keypair (str "d35-p1-auth-" start-epoch "-" offset))
-         auth-pk (kp->pk-hex auth-kp)
-         auth-sk (kp->sk auth-kp)
+   (let [auth-pk (:ms-pid @d35-pqc-deploy-auth)
          activate-ep (+ start-epoch offset)
          st0 (-> (sm/init-state [] auth-pk (assoc (config/devnet-6-config)
                                                   :burn-floor 100
@@ -68,8 +101,7 @@
          theta (assoc deploy/ratified-theta-star
                       :min-signaling-burn new-burn
                       :settlement-take-bps new-take-bps)
-         pointer (deploy/sign-config-pointer
-                  auth-sk
+         pointer (sign-pqc-config-pointer
                   {:network "devnet"
                    :seq 1
                    :activate-at-epoch activate-ep
@@ -463,22 +495,24 @@
           bob-pk (kp->pk-hex bob-kp)
           pre-ledger {alice-pk (account/map->AccountState {:balance 123456 :seq 9 :deps ["tx-old-9"]})
                       bob-pk (account/map->AccountState {:balance 789000 :seq 4 :deps ["tx-old-4"]})}
+          {:keys [ms-desc ms-pid s1 s2]} @d35-pqc-deploy-auth
           st0 (-> (sm/init-state [] (first val-pks) (config/devnet-6-config {:validators val-pks}))
                   (assoc :epoch 420
                          :network-generation 1
                          :validators val-pks
-                         :trusted-deploy-authorities (set val-pks)
+                         :trusted-deploy-authorities #{ms-pid}
                          :ledger pre-ledger))
           preserved-blob (deploy/make-preserved-accounts-blob pre-ledger)
-          reset-ptr (deploy/build-signed-genesis-reset-pointer
-                     (mapv (fn [kp] {:pubkey (kp->pk-hex kp) :privkey (kp->sk kp)}) val-kps)
-                     {:network "devnet"
-                      :seq 1
-                      :from-generation 1
-                      :to-generation 2
-                      :preserved-accounts-cid (:cid preserved-blob)
-                      :policy-theta deploy/ratified-theta-star
-                      :ratified-bip-cid "6d7d8455fbc1f4fa0cce961831ce0e921632c8e248bd5d781090747ae6302b2d"})
+          reset-ptr (:pointer
+                     (deploy/sign-genesis-reset-pointer-w4-ms
+                      ms-desc [s1 s2]
+                      {:network "devnet"
+                       :seq 1
+                       :from-generation 1
+                       :to-generation 2
+                       :preserved-accounts-cid (:cid preserved-blob)
+                       :policy-theta deploy/ratified-theta-star
+                       :ratified-bip-cid "6d7d8455fbc1f4fa0cce961831ce0e921632c8e248bd5d781090747ae6302b2d"}))
           reset-res (deploy/execute-balance-preserving-genesis-reset st0 reset-ptr preserved-blob)
           st-reset (:state reset-res)
           ;; Stale pre-reset envelope (generation 1) must be rejected with counted :stale-network-generation

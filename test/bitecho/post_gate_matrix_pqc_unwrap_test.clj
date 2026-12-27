@@ -1009,3 +1009,29 @@
       ;; 3. Rotated maintainer cannot self-deal via pre-rotation key's ed-derived echp1
       (is (false? (#'sm/validate-gossiped-receipt? st-v1 ev-rot-self)))
       (is (= :locked (get-in res-rot-self [:state :bounty-escrows "b-edpid-v1" :status]))))))
+
+(deftest pqc-on-deliver-transfer-rejects-classical-v0-when-require-pqc-identity
+  (testing "G-B3a: verify-v2-on-deliver-transfer-sender rejects classical Ed25519 inner :transfer when :require-pqc-identity? true"
+    (let [sender (make-rotated-identity 100)
+          receiver (make-rotated-identity 100)
+          unsigned-tx (reduce-kv assoc (sorted-map)
+                                 {:sender (:ed-pub-hex sender)
+                                  :receiver (:principal-id receiver)
+                                  :amount 50
+                                  :seq 1
+                                  :deps []})
+          sig-bytes (crypto/sign-canonical (:private (:ed-kp sender)) unsigned-tx)
+          signed-tx (assoc unsigned-tx :signature (basalt/bytes->hex sig-bytes))
+          payload-bytes (fressian/encode-canonical {:transfer signed-tx})
+          ev {:type :on-deliver
+              :payload payload-bytes
+              :epoch 120}
+          env (wrap-id-v2 ev sender)
+          allowed (core-mesh/unwrap-authenticated-agent-event
+                   env {:current-epoch 120 :dsa-provider dsa-prov :require-pqc-identity? false})
+          rejected (core-mesh/unwrap-authenticated-agent-event
+                    env {:current-epoch 120 :dsa-provider dsa-prov :require-pqc-identity? true})]
+      (is (some? allowed)
+          "Classical Ed25519 inner :transfer still accepted when :require-pqc-identity? is false")
+      (is (nil? rejected)
+          "Classical Ed25519 inner :transfer must fail closed when :require-pqc-identity? is true"))))

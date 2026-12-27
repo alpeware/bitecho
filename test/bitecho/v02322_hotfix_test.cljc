@@ -7,7 +7,10 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
+            [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
@@ -39,12 +42,26 @@
                        (str (apply str (repeat (max 0 (- 64 (count s))) "0")) s)))]
     (subs hex (max 0 (- (count hex) 64)))))
 
+(def ^:private v02322-pqc-deploy-auth
+  (delay
+    (let [prov (pqc/default-mldsa65-provider)
+          mk (fn [tag]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))]
+                 {:signer-pk (:public-key kp) :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk "v02322-pqc-s1")
+          s2 (mk "v02322-pqc-s2")
+          s3 (mk "v02322-pqc-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk s1) (:signer-pk s2) (:signer-pk s3)]))
+          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
+      {:prov prov :s1 s1 :s2 s2 :ms-desc ms-desc :ms-pid ms-pid})))
+
 (defn- make-signed-pointer
-  [kp {:keys [seq target-version code-target-cid target-cid light-node-cid include-seq?]
-       :or {include-seq? true}}]
-  (let [pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+  [auth {:keys [seq target-version code-target-cid target-cid light-node-cid include-seq?]
+         :or {include-seq? true}}]
+  (let [{:keys [prov s1 s2 ms-desc ms-pid]} auth
         base (cond-> {:network "devnet"
-                      :author-pubkey pub-hex
+                      :author-pubkey ms-pid
                       :params {}}
                include-seq? (assoc :seq seq)
                (some? target-version) (assoc :target-version target-version)
@@ -52,11 +69,17 @@
                (some? target-cid) (assoc :target-cid target-cid)
                (some? light-node-cid) (assoc :light-node-cid light-node-cid))
         canon (deploy/canonical-config-pointer-map base)
-        sig (str/lower-case
-             (basalt/bytes->hex
-              (crypto/sign-canonical (:private kp)
-                                     (deploy/canonical-config-pointer-signing-payload canon))))]
-    (assoc base :signature sig)))
+        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        sign-m (fn [s]
+                 (:proof (principal/sign-principal-proof
+                          {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
+                          pbytes prov)))
+        pf {:principal-id ms-pid
+            :signer-alg :multisig-mldsa65
+            :multisig-descriptor ms-desc
+            :member-proofs [(sign-m s1) (sign-m s2)]
+            :context :pointer}]
+    (assoc base :principal-proof pf)))
 
 ;; =============================================================================
 ;; 1. Sticky --subnet-id Startup Authority Override (Rule 1 + Rule 5)
@@ -70,7 +93,7 @@
                 (let [kp (crypto/generate-keypair "v02322-subnet-override-seed")
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
                       st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
-                                                           {:subnet-id persisted-sub})
+                                                         {:subnet-id persisted-sub})
                               (assoc :petnames {"nexus" "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
                                      :sessions {"sess-1" {:state "open" :peer-pubkey "aa"}}))
                       actual-persisted (:subnet-id st0)
@@ -130,7 +153,7 @@
                                 :subscribed subscribed-sub
                                 :unsubscribed unsubscribed-sub)
                       bob-st (-> (hub-pers/init-light-state {:pubkey-hex bob-pub}
-                                                              {:subnet-id primary-sub})
+                                                            {:subnet-id primary-sub})
                                  (assoc :subscribed-subnets #{primary-sub subscribed-sub}))
                       wire-env (if directed?
                                  {:subnet-id env-sub
@@ -168,14 +191,14 @@
                  cur-ver gen-semver
                  target-ver gen-semver
                  same-cid? gen/boolean]
-                (let [kp (crypto/generate-keypair "v02322-updater-seq-seed")
-                      pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                (let [auth @v02322-pqc-deploy-auth
+                      pub-hex (:ms-pid auth)
                       cur-cid (make-cid-64 1001)
                       new-cid (if same-cid? cur-cid (make-cid-64 2002))
                       ptr-seq (max 0 (+ last-seq seq-delta))
-                      ptr (make-signed-pointer kp {:seq ptr-seq
-                                                   :target-version target-ver
-                                                   :code-target-cid new-cid})
+                      ptr (make-signed-pointer auth {:seq ptr-seq
+                                                     :target-version target-ver
+                                                     :code-target-cid new-cid})
                       st0 (deploy/init-light-updater-state {:node-id "v02322-test-node"
                                                             :artifact-role :light-node
                                                             :current-version cur-ver
@@ -226,8 +249,8 @@
 
 (deftest legacy-pointer-without-seq-falls-back-to-semver-test
   (testing "Legacy pointer without :seq falls back cleanly to semver check"
-    (let [kp (crypto/generate-keypair "v02322-legacy-ptr-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+    (let [auth @v02322-pqc-deploy-auth
+          pub-hex (:ms-pid auth)
           cur-cid (make-cid-64 111)
           new-cid (make-cid-64 222)
           st0 (deploy/init-light-updater-state {:node-id "legacy-test"
@@ -235,12 +258,12 @@
                                                 :current-version "0.23.21"
                                                 :current-cid cur-cid
                                                 :trusted-deploy-authorities #{pub-hex}})
-          ptr-up (make-signed-pointer kp {:include-seq? false
-                                          :target-version "0.23.22"
-                                          :code-target-cid new-cid})
-          ptr-down (make-signed-pointer kp {:include-seq? false
-                                            :target-version "0.23.20"
+          ptr-up (make-signed-pointer auth {:include-seq? false
+                                            :target-version "0.23.22"
                                             :code-target-cid new-cid})
+          ptr-down (make-signed-pointer auth {:include-seq? false
+                                              :target-version "0.23.20"
+                                              :code-target-cid new-cid})
           [st-up effs-up] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-up :generation 1})
           [st-down effs-down] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-down :generation 1})]
       (is (= :fetching-https (:phase st-up)))

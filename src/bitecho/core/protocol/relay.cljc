@@ -26,6 +26,9 @@
 (def ^:private inc0 (fnil inc 0))
 (defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 
+(def ^:private v0-pubkey-hex-pattern
+  (re-pattern (str "^(?:" principal/ed25519-spki-prefix-hex ")?[0-9a-f]{64}$")))
+
 (defn normalize-pubkey-hex
   "Returns lowercase trimmed pubkey hex string (64 or 88 hex chars), else nil."
   [s]
@@ -948,7 +951,7 @@
          nonce-str (str (or nonce ""))
          raw-poll-ep (raw-poll-epoch-from-req req)]
      (cond
-       (or (nil? norm-pk) (not (re-matches #"(?:302a300506032b6570032100)?[0-9a-f]{64}" norm-pk)))
+       (or (nil? norm-pk) (not (re-matches v0-pubkey-hex-pattern norm-pk)))
        {:ok? false :error :poll-auth-failed :reason :invalid-pubkey}
 
        (or (str/blank? nonce-str) (str/blank? (str signature)))

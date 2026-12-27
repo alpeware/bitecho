@@ -15,6 +15,8 @@
    - Closure `:advanced` safety & 3-runtime wiring invariants."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as cc]
@@ -42,24 +44,55 @@
 ;; Test Helpers
 ;; =============================================================================
 
+(defn- hexify-proof-bytes
+  [x]
+  (cond
+    (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
+    (map? x) (reduce-kv (fn [m k v] (assoc m k (hexify-proof-bytes v))) {} x)
+    (vector? x) (mapv hexify-proof-bytes x)
+    (sequential? x) (mapv hexify-proof-bytes x)
+    :else x))
+
+(def ^:private shared-pqc-deploy-auth
+  (delay
+    (let [prov (pqc/default-mldsa65-provider)
+          mk (fn [tag]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))]
+                 {:pk (:public-key kp) :sk (:private-key kp)
+                  :pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk "d52-pqc-s1")
+          s2 (mk "d52-pqc-s2")
+          s3 (mk "d52-pqc-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:pk s1) (:pk s2) (:pk s3)]))
+          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
+      {:prov prov :s1 s1 :s2 s2 :ms-desc ms-desc :pub-hex ms-pid})))
+
 (defn- gen-kp
-  [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:pub (:public kp)
-     :priv (:private kp)
-     :pub-hex (basalt/bytes->hex (:public kp))}))
+  [_seed]
+  @shared-pqc-deploy-auth)
 
 (defn- make-signed-ptr
   [auth-kp {:keys [seq target-version light-node-cid full-node-cid jvm-jar-cid artifact-size-bytes]}]
-  (deploy/sign-config-pointer
-   (:priv auth-kp)
-   (cond-> {:seq (long (or seq 2))
-            :author-pubkey (:pub-hex auth-kp)
-            :target-version (or target-version "0.23.24")}
-     light-node-cid (assoc :light-node-cid light-node-cid)
-     full-node-cid (assoc :full-node-cid full-node-cid)
-     jvm-jar-cid (assoc :jvm-jar-cid jvm-jar-cid)
-     artifact-size-bytes (assoc :artifact-size-bytes (long artifact-size-bytes)))))
+  (let [{:keys [prov s1 s2 ms-desc pub-hex]} auth-kp
+        full-ptr (cond-> {:seq (long (or seq 2))
+                          :author-pubkey pub-hex
+                          :target-version (or target-version "0.23.24")}
+                   light-node-cid (assoc :light-node-cid light-node-cid)
+                   full-node-cid (assoc :full-node-cid full-node-cid)
+                   jvm-jar-cid (assoc :jvm-jar-cid jvm-jar-cid)
+                   artifact-size-bytes (assoc :artifact-size-bytes (long artifact-size-bytes)))
+        canon (deploy/canonical-config-pointer-map full-ptr)
+        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        sign-m (fn [s]
+                 (:proof (principal/sign-principal-proof
+                          {:signer-alg :mldsa65 :signer-pk (:pk s) :signer-sk (:sk s) :context :pointer}
+                          pbytes prov)))
+        pf {:principal-id pub-hex
+            :signer-alg :multisig-mldsa65
+            :multisig-descriptor ms-desc
+            :member-proofs [(sign-m s1) (sign-m s2)]
+            :context :pointer}]
+    (merge full-ptr canon {:principal-proof (hexify-proof-bytes pf)})))
 
 (defn- make-payload
   [n fill-ch]

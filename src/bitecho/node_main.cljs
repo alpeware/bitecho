@@ -146,10 +146,6 @@
 ;; 1. Fingerprints, ICE Credentials, & Bootstrap Descriptor Parsing
 ;; =============================================================================
 
-(def default-devnet-authority-pubkey
-  "Pinned Directory Authority public key for bitecho.org devnet."
-  "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
-
 (declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node! handle-ctl-service-node! emit-stderr-diagnose!)
 
 (defn normalize-fingerprint

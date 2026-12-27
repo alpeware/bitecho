@@ -10,6 +10,7 @@
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]])
             #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [bitecho.shell.bootstrap-codec :as boot-codec])
             #?(:clj [bitecho.shell.identity :as identity])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             #?(:clj [clojure.java.io :as io])
@@ -1819,7 +1820,20 @@
            (is (= yk-pk (get-in @na [:kem-member-keys :member-id]))))))
 
      (testing "deferConnect skips relay-poll-timer on init-node; getStatus reports relayFallbackActive/degraded accurately across deferred boot -> connect-mesh (0/6 WebRTC closed) -> disconnect-mesh -> reconnect"
-       (let [na (browser-main/init-node #js {:deferConnect true :restorePersisted false :relayUrl "https://bitecho.org/relay/v1"})]
+       (let [auth-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "d93-defer-boot-auth")))
+             auth-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key auth-kp)))
+             signed-boot (boot-codec/sign-bootstrap-descriptor
+                          {:signer-alg :mldsa65
+                           :signer-pk (:public-key auth-kp)
+                           :signer-sk (:private-key auth-kp)}
+                          (assoc browser-main/default-bootstrap-descriptor
+                                 :authority-pubkey auth-pid
+                                 :directory-pubkey auth-pid))
+             na (browser-main/init-node #js {:deferConnect true
+                                             :restorePersisted false
+                                             :relayUrl "https://bitecho.org/relay/v1"
+                                             :bootstrap signed-boot})
+             _ (swap! na assoc :trusted-authority-pubkeys #{auth-pid})]
          (try
            (is (nil? (:relay-poll-timer @na)))
            (let [st-boot (js->clj (browser-main/get-status na))]
@@ -1827,7 +1841,7 @@
              (is (false? (get st-boot "degraded")))
              (is (not= "open" (get st-boot "phase"))))
            ;; Real connect-mesh (0/6 WebRTC peers fail/closed in Node without RTCPeerConnection)
-           (browser-main/connect-mesh nil)
+           (browser-main/connect-mesh #js {:trustedAuthorityPubkeys #js [auth-pid]})
            (is (some? (:relay-poll-timer @na)))
            (let [st-conn (js->clj (browser-main/get-status na))]
              (is (true? (get st-conn "relayFallbackActive")))
@@ -1852,7 +1866,7 @@
              (is (false? (get st-disc "degraded")))
              (is (= "closed" (get st-disc "phase"))))
            ;; Re-connecting after disconnect re-arms timer and restores relayFallbackActive cleanly
-           (browser-main/connect-mesh nil)
+           (browser-main/connect-mesh #js {:trustedAuthorityPubkeys #js [auth-pid]})
            (is (some? (:relay-poll-timer @na)))
            (let [st-reconn (js->clj (browser-main/get-status na))]
              (is (true? (get st-reconn "relayFallbackActive"))))

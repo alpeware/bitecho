@@ -151,7 +151,7 @@ cat << 'EOF' > "${TMP_STATE_DIR}/bootstrap.txt"
 Network: devnet
 Treasury Public Key: 302a300506032b65700321007c2b695b77904a19a630b75ce53889a53963c0f85aa69e5276bb988a183b91b8
 Custody Public Key:  302a300506032b6570032100e476d77ef34962d09baee0062b4c03be832a1ccc2d691623a8cb39e356793f2b
-Directory Authority Public Key: 302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9
+Directory Authority Public Key: echp1wl86v6ealhun3cau97kh63duexkp2lcvtk76xf2frp89lqgk9u5sn6z5m0
 
 Node: node1 (local-smoke)
   Cluster Address:   127.0.0.1:19999 (UDP DataChannel)

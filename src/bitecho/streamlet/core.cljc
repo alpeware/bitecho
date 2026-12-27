@@ -137,7 +137,7 @@
   (when (and (string? validator-id) (map? (:validator-keys opts)))
     (let [vk (:validator-keys opts)
           low (str/lower-case (str/trim validator-id))
-          spki-prefix "302a300506032b6570032100"
+          spki-prefix principal/ed25519-spki-prefix-hex
           alt (cond
                 (and (= 88 (count low)) (str/starts-with? low spki-prefix)) (subs low 24)
                 (= 64 (count low)) (str spki-prefix low)

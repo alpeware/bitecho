@@ -43,14 +43,6 @@
    :signaling-grief-cost-ratio 1.0
    :supply-conserved? true})
 
-(def infra-cold-root-pubkey
-  "Ratified Cold Offline Infra Root Ed25519 public key (HEX, Item #4 Step 6 `a8eeefeb...`)."
-  "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")
-
-(def devnet-deploy-authority-pubkey
-  "Pinned Devnet Online Deploy Authority Ed25519 public key (HEX) for signed release pointers."
-  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")
-
 (def devnet-pqc-deploy-authority-principal
   "Ratified Window 2 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`)."
   "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf")
@@ -68,10 +60,6 @@
    Legacy Ed25519, `W2_MS`, and `W3_MS` were revoked in `deploy-crl.edn` `crl-seq 3` (effective epoch `264990`)
    and pruned from defaults under `CHORE-POST-GRACE-W4-ANCHOR-PRUNING`."
   #{devnet-w4-pqc-deploy-authority-principal})
-
-(def devnet-bootstrap-authority-pubkey
-  "Historical (revoked in Window 4 CRL `crl-seq 3`) Devnet Directory Authority Ed25519 public key (HEX)."
-  "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
 
 (def default-devnet-bootstrap-authorities
   "Post-grace fail-closed default set of pinned bootstrap descriptor authorities (strictly Window 4 `0x04` 2-of-3 ML-DSA-65 `W4_MS`,

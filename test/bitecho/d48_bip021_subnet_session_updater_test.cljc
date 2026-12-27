@@ -16,6 +16,8 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -543,35 +545,53 @@
 ;; §2.6.2 Pure Sans-IO Chunked Mesh-First Auto-Updater
 ;; =============================================================================
 
+(defn- make-pqc-deploy-signer
+  [seed-str]
+  (let [prov (pqc/default-mldsa65-provider)
+        kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes seed-str)))
+        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+    {:pid pid
+     :sign (fn [ptr]
+             (let [full-ptr (assoc ptr :author-pubkey pid)
+                   canon (deploy/canonical-config-pointer-map full-ptr)
+                   pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+                   pf (:proof (principal/sign-principal-proof
+                               {:signer-alg :mldsa65
+                                :signer-pk (:public-key kp)
+                                :signer-sk (:private-key kp)
+                                :context :pointer}
+                               pbytes
+                               prov))]
+               (merge full-ptr canon {:principal-proof pf})))}))
+
 (deftest bip021-mesh-first-auto-updater-test
   (testing "verify-config-pointer fails closed when :trusted-deploy-authorities is empty"
-    (let [auth-kp (gen-kp 601)
-          ptr (deploy/sign-config-pointer (:priv auth-kp)
-                                          {:seq 1
-                                           :author-pubkey (:pub-hex auth-kp)
-                                           :target-version "0.23.22"
-                                           :light-node-cid (deploy/sha256-hex (fressian/utf8->bytes "bundle"))})
-          v-empty (deploy/verify-config-pointer {:trusted-deploy-authorities #{}} ptr)
-          v-trusted (deploy/verify-config-pointer {:trusted-deploy-authorities #{(:pub-hex auth-kp)}} ptr)]
+    (let [signer (make-pqc-deploy-signer "bip021-601")
+          ptr ((:sign signer)
+               {:seq 1
+                :target-version "0.23.22"
+                :light-node-cid (deploy/sha256-hex (fressian/utf8->bytes "bundle"))})
+          v-empty (deploy/verify-config-pointer {:trusted-deploy-authorities #{} :deploy-channel :canary} ptr)
+          v-trusted (deploy/verify-config-pointer {:trusted-deploy-authorities #{(:pid signer)} :deploy-channel :canary} ptr)]
       (is (false? (:ok? v-empty)) "Empty :trusted-deploy-authorities MUST fail closed")
       (is (= :no-trusted-deploy-authorities (:error v-empty)))
       (is (true? (:ok? v-trusted)))))
 
   (testing "Chunked mesh-first waterfall, :phase == :watching livelock guard, HTTPS fallback, and failed-CID quarantine"
-    (let [auth-kp (gen-kp 602)
+    (let [signer (make-pqc-deploy-signer "bip021-602")
           payload (fressian/utf8->bytes "new-light-node-bundle-v22")
           target-cid (deploy/sha256-hex payload)
-          ptr (deploy/sign-config-pointer (:priv auth-kp)
-                                          {:seq 2
-                                           :author-pubkey (:pub-hex auth-kp)
-                                           :target-version "0.23.22"
-                                           :light-node-cid target-cid
-                                           :artifact-size-bytes (* 2 1024 1024)})
+          ptr ((:sign signer)
+               {:seq 2
+                :target-version "0.23.22"
+                :light-node-cid target-cid
+                :artifact-size-bytes (* 2 1024 1024)})
           st0 (deploy/init-light-updater-state {:node-id "light-1"
                                                 :artifact-role :light-node
+                                                :deploy-channel :canary
                                                 :current-version "0.23.21"
                                                 :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
-                                                :trusted-deploy-authorities #{(:pub-hex auth-kp)}})
+                                                :trusted-deploy-authorities #{(:pid signer)}})
           ;; 1. Pointer seen while mesh connected -> :fetching-mesh with chunked BIP-017a params
           [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
                                                             :pointer ptr
@@ -622,24 +642,24 @@
       (is (some #(and (= :diagnose (:effect %)) (= :light-update-quarantined-cid (:reason %))) effs5))))
 
   (testing "Gate 5(a): connected mesh peer serves multi-chunk BIP-017a blob -> reassembled bytes match SHA-256 CID with 0 HTTPS requests"
-    (let [auth-kp (gen-kp 611)
+    (let [signer (make-pqc-deploy-signer "bip021-611")
           ;; > 400 KiB payload requiring 3 chunks at 192 KiB/chunk
           chunk-sz deploy/default-mesh-chunk-size-bytes
           payload-len (+ (* 2 chunk-sz) 12345)
           payload (fressian/utf8->bytes (apply str (repeat payload-len "A")))
           target-cid (deploy/sha256-hex payload)
           https-calls (atom 0)
-          ptr (deploy/sign-config-pointer (:priv auth-kp)
-                                          {:seq 5
-                                           :author-pubkey (:pub-hex auth-kp)
-                                           :target-version "0.23.23"
-                                           :light-node-cid target-cid
-                                           :artifact-size-bytes payload-len})
+          ptr ((:sign signer)
+               {:seq 5
+                :target-version "0.23.23"
+                :light-node-cid target-cid
+                :artifact-size-bytes payload-len})
           st0 (deploy/init-light-updater-state {:node-id "light-mesh-5a"
                                                 :artifact-role :light-node
+                                                :deploy-channel :canary
                                                 :current-version "0.23.21"
                                                 :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
-                                                :trusted-deploy-authorities #{(:pub-hex auth-kp)}})
+                                                :trusted-deploy-authorities #{(:pid signer)}})
           [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
                                                             :pointer ptr
                                                             :mesh-connected? true
@@ -710,27 +730,26 @@
       (is (= :not-found (:error err-step)))))
 
   (testing "Gate 5 rollback does NOT wedge :phase — quarantines bad CID A, rejects A, then cleanly applies fixed CID B"
-    (let [auth-kp (gen-kp 612)
+    (let [signer (make-pqc-deploy-signer "bip021-612")
           old-cid (deploy/sha256-hex (fressian/utf8->bytes "v0.23.21"))
           bad-bytes (fressian/utf8->bytes "broken-v0.23.22")
           bad-cid (deploy/sha256-hex bad-bytes)
           good-bytes (fressian/utf8->bytes "fixed-v0.23.23")
           good-cid (deploy/sha256-hex good-bytes)
-          ptr-bad (deploy/sign-config-pointer (:priv auth-kp)
-                                              {:seq 2
-                                               :author-pubkey (:pub-hex auth-kp)
-                                               :target-version "0.23.22"
-                                               :light-node-cid bad-cid})
-          ptr-good (deploy/sign-config-pointer (:priv auth-kp)
-                                               {:seq 3
-                                                :author-pubkey (:pub-hex auth-kp)
-                                                :target-version "0.23.23"
-                                                :light-node-cid good-cid})
+          ptr-bad ((:sign signer)
+                   {:seq 2
+                    :target-version "0.23.22"
+                    :light-node-cid bad-cid})
+          ptr-good ((:sign signer)
+                    {:seq 3
+                     :target-version "0.23.23"
+                     :light-node-cid good-cid})
           st0 (deploy/init-light-updater-state {:node-id "light-rollback-recovery"
                                                 :artifact-role :light-node
+                                                :deploy-channel :canary
                                                 :current-version "0.23.21"
                                                 :current-cid old-cid
-                                                :trusted-deploy-authorities #{(:pub-hex auth-kp)}})
+                                                :trusted-deploy-authorities #{(:pid signer)}})
           [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-bad :generation (:generation st0)})
           [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetched :cid bad-cid :bytes bad-bytes :generation (:generation st1)})
           [st-rb effs-rb] (deploy/reduce-light-update-tick st2 {:type :health-check-result :healthy? false :generation (:generation st2)})

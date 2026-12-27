@@ -232,10 +232,6 @@
 
 (def ^:private effective-dev-subnet browser/effective-dev-subnet)
 
-(def default-authority-pubkey
-  "Pinned Directory Authority public key for bitecho.org devnet."
-  "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
-
 (def default-bootstrap-nodes
   "Default bootstrap devnet validator nodes for browser WebRTC connection."
   {:node1 {:node-id "node1" :ip "35.212.129.138" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "node1.ingress.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086" :fingerprint "80:60:37:04:F2:4E:17:9F:74:E4:51:B7:F2:6E:09:3E:87:B8:5E:A4:8E:CE:96:85:67:04:61:26:DC:45:B0:FE" :ice-ufrag "b4441963" :ice-pwd "37034e63f401d5278ce54927"}
@@ -246,17 +242,16 @@
    :ns3 {:node-id "ns3" :ip "35.211.30.106" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "ns3.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100c9cee982d272e9761035aea742378daebf06e20bf1edead46254c8c8b0c90013" :fingerprint "07:E8:5C:30:B1:20:B6:10:D2:78:7F:E5:7E:60:D5:47:74:B2:F3:AF:2A:FA:6E:B7:CD:3D:F1:CB:92:48:0A:5E" :ice-ufrag "155e0342" :ice-pwd "b2f54d989597ec7a278a2a61"}})
 
 (def default-bootstrap-descriptor
-  "Signed devnet bootstrap descriptor verified against default-authority-pubkey."
+  "Default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`."
   {:network :devnet
    :network-uri "devnet.bitecho.org"
    :domain "bitecho.org"
-   :authority-pubkey default-authority-pubkey
+   :authority-pubkey config/devnet-w4-pqc-deploy-authority-principal
    :issued-epoch 0
    :expires-epoch 1000000000
-   :signature "9105008bdca0f6689c1d0acaa014a057e650fbcba94b236bb6c15dae5342042c486fa372d013c4db284fd4503f38b5195662a0f0db74acd7ca5a011e2cc97e01"
    :treasury-pubkey "302a300506032b65700321007c2b695b77904a19a630b75ce53889a53963c0f85aa69e5276bb988a183b91b8"
    :custody-pubkey "302a300506032b6570032100e476d77ef34962d09baee0062b4c03be832a1ccc2d691623a8cb39e356793f2b"
-   :directory-pubkey default-authority-pubkey
+   :directory-pubkey config/devnet-w4-pqc-deploy-authority-principal
    :stewards ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
               "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
               "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]

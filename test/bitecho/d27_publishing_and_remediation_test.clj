@@ -114,9 +114,9 @@
                       dissent-snaps (mapv #(make-signed-snapshot % target-pk bal-b bal-b 2 [] 100) (drop agree-count validators))
                       all-snaps (into agree-snaps dissent-snaps)
                       res (hub-sync/verify-chain-state-quorum all-snaps {:expected-pubkey target-pk
-                                                                           :trusted-validators trusted-pks
-                                                                           :quorum-size 4
-                                                                           :max-epoch-skew 15})]
+                                                                         :trusted-validators trusted-pks
+                                                                         :quorum-size 4
+                                                                         :max-epoch-skew 15})]
                   (and (true? (:ok? res))
                        (= bal-a (get-in res [:snapshot :balance]))
                        (= agree-count (:quorum-count res))))))
@@ -442,9 +442,11 @@
       (is (>= (compare parts [0 23 5]) 0)
           (str "Expected config/version >= 0.23.5, got " config/version))))
 
-  (testing "config/infra-cold-root-pubkey is pinned"
-    (is (= "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
-           config/infra-cold-root-pubkey)))
+  (testing "config/default-trusted-deploy-authorities pins W4_MS PQC authority (legacy Ed25519 cold root retired)"
+    (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+           config/default-trusted-deploy-authorities))
+    (is (not (contains? config/default-trusted-deploy-authorities
+                        "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"))))
 
   (testing "resources/public/index.html and resources/public/relay.html exist"
     (is (.exists (io/file "resources/public/index.html")))

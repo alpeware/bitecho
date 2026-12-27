@@ -258,8 +258,8 @@
                 (and (pos? burn) (some? (:balance acct)))
                 (update-in [:account :balance] - burn))})))
 
-(def ^:private pubkey-88-pattern #"(?i)^302a300506032b6570032100[0-9a-f]{64}$")
-(def ^:private pubkey-64-pattern #"(?i)^[0-9a-f]{64}$")
+(def ^:private pubkey-88-pattern (re-pattern (str "^" principal/ed25519-spki-prefix-hex "[0-9a-f]{64}$")))
+(def ^:private pubkey-64-pattern #"^[0-9a-f]{64}$")
 (def ^:private petname-pattern #"^[a-zA-Z0-9._-]{1,64}$")
 
 (defn valid-pubkey-hex?
@@ -274,15 +274,15 @@
          (str/starts-with? tl "echp1")
          (true? (:ok? (bech32m/bech32m->principal tl)))
 
-         (re-matches pubkey-88-pattern t)
+         (re-matches pubkey-88-pattern tl)
          (try
-           (let [b (basalt/hex->bytes t)]
+           (let [b (basalt/hex->bytes tl)]
              (and (some? b) (= 44 (fressian/count-bytes b))))
            (catch #?(:clj Exception :cljs :default) _ false))
 
-         (re-matches pubkey-64-pattern t)
+         (re-matches pubkey-64-pattern tl)
          (try
-           (let [b (basalt/hex->bytes t)]
+           (let [b (basalt/hex->bytes tl)]
              (and (some? b) (= 32 (fressian/count-bytes b))))
            (catch #?(:clj Exception :cljs :default) _ false))
 

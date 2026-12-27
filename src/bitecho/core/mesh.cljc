@@ -537,8 +537,7 @@
     :else x))
 
 (defn agent-event-signing-bytes
-  "Serializes agent public key and event map into deterministic byte array for Ed25519 signing.
-   Uses v2 canonical Fressian signing bytes."
+  "Serializes agent principal/public key and event map into deterministic v2 canonical Fressian signing bytes."
   [agent-pubkey-hex event]
   (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)]
     (crypto/canonical-signing-bytes [(or agent-pubkey-hex "") (canonicalize-for-signing clean)])))
@@ -727,33 +726,30 @@
         {:ok? false})
 
       (string? tx-sender)
-      (let [sig (:signature tx)
-            tx-sig-bytes (cond
-                           (bytes? sig) sig
-                           (and (sequential? sig) (seq sig)) (seq->bytes sig)
-                           (and (string? sig) (not (str/blank? sig)))
-                           (if (re-matches #"^[0-9a-fA-F]+$" sig)
-                             (basalt/hex->bytes sig)
-                             (fressian/utf8->bytes sig))
-                           :else nil)
-            tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
-            unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
-        (if (and tx-pk-bytes tx-sig-bytes (crypto/verify-canonical tx-pk-bytes unsigned-tx tx-sig-bytes))
-          {:ok? true :sender tx-sender}
-          {:ok? false}))
+      (if (and (map? opts) (:require-pqc-identity? opts))
+        {:ok? false}
+        (let [sig (:signature tx)
+              tx-sig-bytes (cond
+                             (bytes? sig) sig
+                             (and (sequential? sig) (seq sig)) (seq->bytes sig)
+                             (and (string? sig) (not (str/blank? sig)))
+                             (if (re-matches #"^[0-9a-fA-F]+$" sig)
+                               (basalt/hex->bytes sig)
+                               (fressian/utf8->bytes sig))
+                             :else nil)
+              tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
+              unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
+          (if (and tx-pk-bytes tx-sig-bytes (crypto/verify-canonical tx-pk-bytes unsigned-tx tx-sig-bytes))
+            {:ok? true :sender tx-sender}
+            {:ok? false})))
 
       :else
       {:ok? true :sender verified-sender})))
 
 (defn- canon-agent-principal-id
   [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (let [t (str/trim s)
-          n (if (re-matches #"[0-9a-fA-F]{64}" t)
-              (str "302a300506032b6570032100" (str/lower-case t))
-              t)
-          r (principal/normalize-id n {:allow-v0? true})]
-      (when (:ok? r) (:principal-id r)))))
+  (when (string? s)
+    (principal/canonical-principal-id s {:allow-v0? true})))
 
 (defn- validate-v2-agent-event
   "Enforces per-event semantic, DAC, & PQC `:principal-proof` invariants on a verified `:v 2`
@@ -927,12 +923,9 @@
         :query-chain-state
         (let [q-pk (or (:pubkey base-event) verified-sender)
               trimmed (when (string? q-pk) (str/trim q-pk))
-              valid-ed? (and (string? trimmed)
-                             (boolean (re-matches #"^(?:302a300506032b6570032100)?[0-9a-fA-F]{64}$" trimmed)))
-              valid-v1? (and (string? trimmed)
-                             (str/starts-with? (str/lower-case trimmed) "echp1")
-                             (true? (:ok? (principal/normalize-id trimmed {:allow-v0? false}))))]
-          (when (or valid-ed? valid-v1?)
+              norm (when (and (string? trimmed) (not (str/blank? trimmed)))
+                     (principal/normalize-principal trimmed {:allow-v0? true}))]
+          (when (and (:ok? norm) (not= :bech32m-v0 (:format norm)))
             (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
 
         :signaling-burn

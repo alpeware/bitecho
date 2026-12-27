@@ -2929,27 +2929,30 @@
 (defn resolve-browser-bootstrap-verify-opts
   "Resolves trusted bootstrap authority (single key or collection) and `:require-pqc-identity?`
    for browser bootstrap verification across explicit call `opts`, `node`, `[:light-state]`,
-   and `default-authority-pubkey`."
-  [node opts default-authority-pubkey]
-  (let [explicit-auths (or (kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (get-in node [:light-state :trusted-authority-pubkeys]))
-        single-auth (or (kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (get-in node [:light-state :trusted-directory-pubkey]) default-authority-pubkey)
-        auth (cond
-               (and (coll? explicit-auths) (seq explicit-auths))
-               (into #{} (keep (fn [x] (when (string? x) (str/trim x)))) explicit-auths)
+   and `default-authority` (defaulting to `config/default-devnet-bootstrap-authorities`)."
+  ([node opts]
+   (resolve-browser-bootstrap-verify-opts node opts config/default-devnet-bootstrap-authorities))
+  ([node opts default-authority]
+   (let [fallback (or default-authority config/default-devnet-bootstrap-authorities)
+         explicit-auths (or (kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (get-in node [:light-state :trusted-authority-pubkeys]))
+         single-auth (or (kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (get-in node [:light-state :trusted-directory-pubkey]) fallback)
+         auth (cond
+                (and (coll? explicit-auths) (seq explicit-auths))
+                (into #{} (keep (fn [x] (when (string? x) (str/trim x)))) explicit-auths)
 
-               (string? single-auth)
-               (str/trim single-auth)
+                (string? single-auth)
+                (str/trim single-auth)
 
-               :else default-authority-pubkey)
-        req-pqc-id? (boolean
-                     (if (contains? opts :require-pqc-identity?)
-                       (:require-pqc-identity? opts)
-                       (if (contains? opts :requirePqcIdentity)
-                         (:requirePqcIdentity opts)
-                         (or (:require-pqc-identity? node)
-                             (get-in node [:light-state :require-pqc-identity?])))))]
-    {:authority auth
-     :require-pqc-identity? req-pqc-id?}))
+                :else fallback)
+         req-pqc-id? (boolean
+                      (if (contains? opts :require-pqc-identity?)
+                        (:require-pqc-identity? opts)
+                        (if (contains? opts :requirePqcIdentity)
+                          (:requirePqcIdentity opts)
+                          (or (:require-pqc-identity? node)
+                              (get-in node [:light-state :require-pqc-identity?])))))]
+     {:authority auth
+      :require-pqc-identity? req-pqc-id?})))
 
 ;; =============================================================================
 ;; 11. Pure Browser CLI Execution Interface (Priority 4 / Rules 1, 2, 5, 6)

@@ -15,6 +15,8 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.spend-dac :as spend-dac]
@@ -749,24 +751,45 @@
     (let [auth-kp (crypto/generate-keypair "d36-s6-auth")
           auth-pk (kp->pk-hex auth-kp)
           auth-sk (kp->sk auth-kp)
+          dsa-prov (pqc/default-mldsa65-provider)
+          mk (fn [tag]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes tag)))]
+                 {:signer-pk (:public-key kp) :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk "d36-s6-s1")
+          s2 (mk "d36-s6-s2")
+          s3 (mk "d36-s6-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk s1) (:signer-pk s2) (:signer-pk s3)]))
+          deploy-ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
           jvm-art-bytes (utf8-bytes "jvm-uberjar-v0.23.14")
           node-art-bytes (utf8-bytes "nodejs-full-node-v0.23.14")
           jvm-cid (deploy/sha256-hex jvm-art-bytes)
           node-cid (deploy/sha256-hex node-art-bytes)
-          cfg-ptr (deploy/sign-config-pointer
-                   auth-sk
-                   {:network "devnet"
-                    :seq 2
-                    :activate-at-epoch 50
-                    :code-target-cid node-cid
-                    :node-runtimes {:ns1 :jvm :ns2 :jvm :ns3 :nodejs}
-                    :artifacts {:jvm {:cid jvm-cid :path "target/bitecho.jar"}
-                                :nodejs {:cid node-cid :path "dist/bitecho-full-node.cjs"}}
-                    :domains {:consensus {:quorum-threshold 4}
-                              :economy {:min-signaling-burn 100
-                                        :settlement-take-bps 50}}
-                    :policy-theta deploy/ratified-theta-star
-                    :author-pubkey auth-pk})
+          cfg-base (deploy/canonical-config-pointer-map
+                    {:network "devnet"
+                     :seq 2
+                     :activate-at-epoch 50
+                     :code-target-cid node-cid
+                     :node-runtimes {:ns1 :jvm :ns2 :jvm :ns3 :nodejs}
+                     :artifacts {:jvm {:cid jvm-cid :path "target/bitecho.jar"}
+                                 :nodejs {:cid node-cid :path "dist/bitecho-full-node.cjs"}}
+                     :domains {:consensus {:quorum-threshold 4}
+                               :economy {:min-signaling-burn 100
+                                         :settlement-take-bps 50}}
+                     :policy-theta deploy/ratified-theta-star
+                     :author-pubkey deploy-ms-pid})
+          cfg-pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload cfg-base))
+          sign-m (fn [s]
+                   (:proof (principal/sign-principal-proof
+                            {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
+                            cfg-pbytes dsa-prov)))
+          cfg-ptr (assoc cfg-base
+                         :principal-proof
+                         {:principal-id deploy-ms-pid
+                          :signer-alg :multisig-mldsa65
+                          :multisig-descriptor ms-desc
+                          :member-proofs [(sign-m s1) (sign-m s2)]
+                          :context :pointer})
           ;; 1. Fail-closed runtime-binary preflight gate: when Node.js is absent or < v22, switch to :nodejs MUST be refused
           preflight-missing (deploy/build-runtime-dispatch-plan
                              cfg-ptr :ns3
@@ -822,7 +845,7 @@
           decoded-snap (fressian/decode-wire fressian-snap-bytes)
           ;; 4. Both JVM (:ns1) and Node.js (:ns3) apply the staged config pointer at epoch 50 and emit identical audit records
           base-node-st {:epoch 49
-                        :trusted-deploy-authorities #{auth-pk}
+                        :trusted-deploy-authorities #{deploy-ms-pid}
                         :config (config/devnet-6-config)
                         :audit-trail []}
           jvm-staged (:state (deploy/stage-config-pointer (assoc base-node-st :node-id :ns1 :runtime :jvm) cfg-ptr))

@@ -318,9 +318,10 @@
                                                           (:pubkey ed1) (:pubkey ed2) (:pubkey ed3)}
                             :validators [(:pubkey ed1) (:pubkey ed2) (:pubkey ed3)])
             legacy-ptr (deploy/build-signed-genesis-reset-pointer [ed1 ed2 ed3] base-spec)
-            ;; Sanity check: pure legacy pointer works when :principal-proof is absent
+            ;; G-B3a: pure legacy Ed25519 reset pointer fails closed unconditionally (:pqc-reset-proof-required)
             res-legacy (deploy/execute-balance-preserving-genesis-reset st-mixed legacy-ptr preserved-blob)
-            _ (is (true? (:ok? res-legacy)))
+            _ (is (false? (:ok? res-legacy)))
+            _ (is (= :pqc-reset-proof-required (:cause res-legacy)))
             ;; Attach an invalid 1-of-3 W4_MS proof alongside valid Ed25519 :signatures
             bad-pqc (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
                                (:descriptor fx-ms-2of3) [fx-s1] base-spec))

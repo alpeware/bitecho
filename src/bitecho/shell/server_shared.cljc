@@ -15,6 +15,7 @@
             [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -2129,7 +2130,7 @@
   [pk]
   (when (non-blank-str? pk)
     (let [s (str/lower-case (str/trim pk))]
-      (if (and (= 88 (count s)) (str/starts-with? s "302a300506032b6570032100"))
+      (if (and (= 88 (count s)) (str/starts-with? s principal/ed25519-spki-prefix-hex))
         (subs s 24)
         s))))
 

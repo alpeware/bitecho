@@ -634,6 +634,6 @@
       (is (= #{config/devnet-w4-pqc-deploy-authority-principal} default-set))
       (is (not (contains? default-set config/devnet-pqc-deploy-authority-principal)))
       (is (not (contains? default-set config/devnet-w3-pqc-deploy-authority-principal)))
-      (is (not (contains? default-set config/infra-cold-root-pubkey)))
-      (is (not (contains? default-set config/devnet-deploy-authority-pubkey)))
+      (is (not (contains? default-set "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")))
+      (is (not (contains? default-set "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")))
       (is (= default-set (:authority resolved))))))

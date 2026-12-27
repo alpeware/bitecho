@@ -1922,11 +1922,19 @@ cmd_fund() {
   local amount="${2:-1000000}"
 
   if [[ -z "$recipient" ]]; then
-    echo "Usage: ./scripts/cluster.sh fund <recipient-pubkey-hex|ech1-address> [amount]" >&2
+    echo "Usage: ./scripts/cluster.sh fund <recipient-echp1|pubkey-hex|ech1-address> [amount]" >&2
     return 1
   fi
 
-  if [[ "${recipient,,}" == ech1* ]]; then
+  if [[ "${recipient,,}" == echp1* ]]; then
+    local canonical_pid
+    canonical_pid="$(cd "${ROOT_DIR}" && clojure -M -e "(require '[bitecho.crypto.principal :as p]) (let [r (p/normalize-id \"${recipient}\" {:allow-v0? false})] (if (:ok? r) (println (:principal-id r)) (System/exit 1)))" 2>/dev/null || echo "")"
+    if [[ -z "$canonical_pid" ]]; then
+      echo "Error: Invalid v1 echp1... Principal ID recipient: ${recipient}" >&2
+      return 1
+    fi
+    recipient="$canonical_pid"
+  elif [[ "${recipient,,}" == ech1* ]]; then
     echo "--> Auto-decoding Bech32m address ${recipient} to SPKI hex..."
     local decoded_hex
     decoded_hex="$(cd "${ROOT_DIR}" && clojure -M -e "(require '[bitecho.bech32m :as b]) (if-let [d (b/bech32m->pubkey \"${recipient}\")] (println (:spki-hex d)) (System/exit 1))" 2>/dev/null || echo "")"
@@ -1937,8 +1945,8 @@ cmd_fund() {
     recipient="$decoded_hex"
   fi
 
-  if [[ ! "$recipient" =~ ^[0-9a-fA-F]{88}$ ]]; then
-    echo "Error: Recipient must be an 88-character SPKI hex string or valid ech1... Bech32m address (got: ${recipient})" >&2
+  if [[ ! "$recipient" =~ ^(echp1[0-9a-z]{58}|[0-9a-fA-F]{88})$ ]]; then
+    echo "Error: Recipient must be a valid echp1... Principal ID, 88-character SPKI hex string, or ech1... Bech32m address (got: ${recipient})" >&2
     return 1
   fi
 

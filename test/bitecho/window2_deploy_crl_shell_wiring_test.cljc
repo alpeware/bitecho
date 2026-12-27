@@ -121,7 +121,7 @@
         (is (= :insufficient-deploy-quorum (:error (deploy/verify-config-pointer st-enforce classical-2of2))))
         (is (true? (:ok? (deploy/verify-config-pointer st-enforce pqc-2of3))))))
 
-    (testing "M3: bounded :deploy-grace-until-epoch allows legacy Ed25519 <= deadline, fails closed > deadline or when epoch missing"
+    (testing "G-B3a: retired v0 deploy grace rejects legacy Ed25519 unconditionally while accepting PQC 2-of-3"
       (let [st-grace (deploy/init-light-updater-state
                       {:node-id "m3-grace-node"
                        :pointer-url "https://bitecho.org/config/devnet/active.edn"
@@ -129,14 +129,12 @@
                        :deploy-grace-until-epoch 260000})
             ed-ptr (deploy/sign-config-pointer (:priv ed1) (make-base-ptr (:pub-hex ed1) 11))
             pqc-ptr (sign-ptr-0x04 ms04 [s1 s2] (make-base-ptr (:principal-id ms04) 12))]
-        ;; Inside grace window (epoch 260000 <= 260000): legacy Ed25519 accepted
-        (is (true? (:ok? (deploy/verify-config-pointer st-grace ed-ptr {:current-epoch 260000}))))
-        ;; Past grace deadline (epoch 260001 > 260000): legacy Ed25519 REJECTED fail-closed, PQC 2-of-3 ACCEPTED
+        ;; G-B3a: legacy Ed25519 deploy pointers are unconditionally rejected at any epoch; PQC 2-of-3 ACCEPTED
+        (is (false? (:ok? (deploy/verify-config-pointer st-grace ed-ptr {:current-epoch 260000}))))
         (is (false? (:ok? (deploy/verify-config-pointer st-grace ed-ptr {:current-epoch 260001}))))
         (is (true? (:ok? (deploy/verify-config-pointer st-grace pqc-ptr {:current-epoch 260001}))))
-        ;; Missing current epoch when grace deadline is configured: fails closed!
+        ;; Missing / zero / negative epoch also rejects legacy Ed25519
         (is (false? (:ok? (deploy/verify-config-pointer st-grace ed-ptr))))
-        ;; HIGH-2: unsynced epoch 0 (or negative) treated as unknown -> fails closed!
         (is (false? (:ok? (deploy/verify-config-pointer st-grace ed-ptr {:current-epoch 0}))))
         (is (false? (:ok? (deploy/verify-config-pointer st-grace ed-ptr {:current-epoch -1}))))
         ;; Live reducer path (:pointer-seen) with unsynced epoch 0 rejects legacy Ed25519
@@ -161,8 +159,6 @@
                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                            :trusted-deploy-authorities #{(:pub-hex ed1)}
                            :deploy-grace-until-epoch huge-int})]
-          (is (false? (deploy/deploy-allow-v0? st-bad-str 250000)))
-          (is (false? (deploy/deploy-allow-v0? st-bad-big 250000)))
           (is (false? (:ok? (deploy/verify-config-pointer st-bad-str ed-ptr {:current-epoch 250000}))))
           (is (false? (:ok? (deploy/verify-config-pointer st-bad-big ed-ptr {:current-epoch 250000})))))))))
 

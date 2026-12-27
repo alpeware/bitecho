@@ -201,10 +201,6 @@
            :dropped (count diags)
            :descriptor desc)))
 
-(def default-devnet-authority-pubkey
-  "Pinned Directory Authority public key for bitecho.org devnet."
-  "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
-
 (defn load-bootstrap-descriptor!
   "Loads and parses a bootstrap descriptor from a file path or HTTP/HTTPS URL.
    Defaults to 'https://bitecho.org/devnet/bootstrap.txt', falling back to local file when offline.

@@ -152,10 +152,10 @@
               :current-version "0.23.28"
               :current-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "cur")))})]
 
-    (testing "Dual-anchor grace window accepts both legacy Ed25519 and new 0x04 2-of-3 before CRL cutover"
+    (testing "G-B3a: retired v0 deploy grace rejects legacy Ed25519 while accepting 0x04 2-of-3"
       (let [ptr-ed (sign-ptr-ed legacy-ed (make-base-ptr (:pub-hex legacy-ed) 50))
             ptr-04 (sign-ptr-0x04 ms04 [s1 s2] (make-base-ptr (:principal-id ms04) 51))]
-        (is (true? (:ok? (deploy/verify-config-pointer st0 ptr-ed {:check-seq? false}))))
+        (is (false? (:ok? (deploy/verify-config-pointer st0 ptr-ed {:check-seq? false}))))
         (is (true? (:ok? (deploy/verify-config-pointer st0 ptr-04 {:check-seq? false}))))))
 
     (testing "Applying signed CRL revokes legacy-ed & s1 and ratchets monotonic floor; stale CRL fails closed"
@@ -489,7 +489,7 @@
           ;; Malformed hex sig in EDN pointer & CRL must fail closed
           bad-ptr-rt (assoc-in ptr-04-rt [:principal-proof :member-proofs 0 :sig] "not-hex-xyz!")
           bad-crl-rt (assoc-in crl-04-rt [:principal-proof :member-proofs 0 :sig] "abc")]
-      (is (true? (:ok? (deploy/verify-config-pointer canary-grace-state ptr-ed-rt))))
+      (is (false? (:ok? (deploy/verify-config-pointer canary-grace-state ptr-ed-rt))))
       (is (true? (:ok? (deploy/verify-config-pointer canary-pqc-state ptr-hyb-rt))))
       (is (true? (:ok? (deploy/verify-config-pointer canary-pqc-state ptr-03-rt))))
       (is (true? (:ok? (deploy/verify-config-pointer canary-pqc-state ptr-04-rt))))

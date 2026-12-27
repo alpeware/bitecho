@@ -374,49 +374,16 @@
       (boolean (re-find #"/canary(?:\.edn)?(?:/|$)" path)) :canary
       :else :active)))
 
-(defn- raw-grace-until-epoch
-  [state]
-  (let [top (:deploy-grace-until-epoch state)]
-    (if (some? top)
-      top
-      (get-in state [:config :deploy-grace-until-epoch]))))
-
-(defn deploy-allow-v0?
-  "M3 fail-closed v0 policy for deploy pointers:
-   Returns false whenever ANY of:
-   - `:require-pqc-identity?` is true,
-   - `:enforce-deploy-quorum?` is true (prevents classical Ed25519 2-of-3),
-   - `:deploy-grace-until-epoch` is configured AND either malformed/invalid, `cur-ep` is missing/non-positive,
-     or `cur-ep > grace-until`."
-  ([state]
-   (deploy-allow-v0? state (or (:current-epoch state) (:epoch state))))
-  ([state cur-ep]
-   (let [req-pqc? (boolean (or (:require-pqc-identity? state)
-                               (get-in state [:config :require-pqc-identity?])))
-         enf-quorum? (boolean (or (:enforce-deploy-quorum? state)
-                                  (get-in state [:config :enforce-deploy-quorum?])))
-         raw-grace (raw-grace-until-epoch state)
-         grace-blocks? (when (some? raw-grace)
-                         (or (not (valid-long? raw-grace))
-                             (not (valid-long? cur-ep))
-                             (not (pos? (long cur-ep)))
-                             (> (long cur-ep) (long raw-grace))))]
-     (not (or req-pqc? enf-quorum? grace-blocks?)))))
-
 (defn required-deploy-threshold
   "Returns required distinct deploy-authority signer threshold:
-   - `:canary` -> 1 (`1-of-N`, still subject to strict CRL + monotonic floor)
-   - `:active` / `:root` -> `:active-quorum-threshold` (default 2, i.e. `2-of-3`) when
-     PQC/quorum is enforced (`(not (deploy-allow-v0? state cur-ep))`), else 1 during bounded legacy grace."
+   - `:canary` -> `:canary-quorum-threshold` (default 1, `1-of-N`, still subject to strict CRL + monotonic floor)
+   - `:active` / `:root` -> `:active-quorum-threshold` (default 2, `2-of-3`, enforced unconditionally)."
   ([state]
-   (required-deploy-threshold state (or (:current-epoch state) (:epoch state))))
-  ([state cur-ep]
-   (let [ch (deploy-channel-for-state state)
-         strict-quorum? (not (deploy-allow-v0? state cur-ep))]
-     (cond
-       (= :canary ch) (max 1 (safe-long (:canary-quorum-threshold state) 1))
-       strict-quorum? (max 2 (safe-long (:active-quorum-threshold state) 2))
-       :else (max 1 (safe-long (:active-quorum-threshold state) 1))))))
+   (required-deploy-threshold state nil))
+  ([state _cur-ep]
+   (if (= :canary (deploy-channel-for-state state))
+     (max 1 (safe-long (:canary-quorum-threshold state) 1))
+     (max 2 (safe-long (:active-quorum-threshold state) 2)))))
 
 (defn canonical-crl-signing-payload
   "Canonical signing tuple for a deploy-authority CRL + monotonic floor update."
@@ -442,7 +409,7 @@
            (contains? pf :member-proofs))))
 
 (defn- verify-deploy-proof-or-sig
-  "Verifies a deploy pointer or CRL against `trusted` and `revoked` sets, enforcing:
+  "Verifies a deploy pointer or CRL against `trusted` and `revoked` sets, unconditionally enforcing PQC (`0x03`/`0x04`):
    - Strict CRL: rejects revoked `author` AND any revoked member inside a `0x04` `:multisig-mldsa65`
      proof or `k-of-n` `:principal-proofs` map.
    - Channel threshold (`required-thresh`):
@@ -451,12 +418,10 @@
      - `:principal-proofs` map `{signer-id -> proof}` satisfies iff `>= required-thresh` distinct
        trusted, non-revoked PQC signers verify cleanly (rejecting any nested multisig shape).
      - Single `0x03` `:mldsa65` `:principal-proof` satisfies iff `required-thresh <= 1`.
-     - Classical Ed25519 `:signature` satisfies ONLY when `allow-v0?` is true AND `required-thresh <= 1`
-       AND `author` is not `echp1...` and not revoked."
-  [trusted revoked author payload-obj payload-bytes {:keys [signature principal-proof principal-proofs]}
-   {:keys [allow-v0? required-thresh]}]
-  (let [dsa-prov (pqc/default-mldsa65-provider)
-        pqc-only? (not allow-v0?)]
+     - Classical Ed25519 `:signature` without a valid PQC proof is unconditionally rejected."
+  [trusted revoked author payload-bytes {:keys [principal-proof principal-proofs]}
+   {:keys [required-thresh]}]
+  (let [dsa-prov (pqc/default-mldsa65-provider)]
     (cond
       (empty? trusted)
       {:ok? false :error :no-trusted-deploy-authorities}
@@ -475,11 +440,10 @@
                     (when (and (map? pf) (not (multisig-proof-shape? pf)))
                       (let [v (principal/verify-principal-proof
                                npk payload-bytes pf dsa-prov
-                               {:context :pointer :allow-v0? (boolean allow-v0?)})]
+                               {:context :pointer :allow-v0? false})]
                         (and (true? (:ok? v))
                              (not= :multisig-mldsa65 (:signer-alg v))
-                             (or (not pqc-only?)
-                                 (contains? single-signer-pqc-algs (:signer-alg v)))))))})]
+                             (contains? single-signer-pqc-algs (:signer-alg v))))))})]
         (cond
           revoked-present? {:ok? false :error :revoked-deploy-authority}
           nested-multisig? {:ok? false :error :nested-multisig-not-allowed}
@@ -506,7 +470,7 @@
               {:ok? false :error :revoked-deploy-authority}
               (let [ver (principal/verify-principal-proof
                          author payload-bytes principal-proof dsa-prov
-                         {:context :pointer :allow-v0? (boolean allow-v0?)})
+                         {:context :pointer :allow-v0? false})
                     alg (:signer-alg ver)
                     ms-thresh (safe-long raw-ms-thresh 1)
                     effective-thresh (if (= :multisig-mldsa65 alg) ms-thresh 1)]
@@ -514,7 +478,7 @@
                   (not (true? (:ok? ver)))
                   {:ok? false :error :invalid-config-pointer-signature}
 
-                  (and pqc-only? (not (contains? pqc-deploy-algs alg)))
+                  (not (contains? pqc-deploy-algs alg))
                   {:ok? false :error :invalid-config-pointer-signature}
 
                   (< effective-thresh required-thresh)
@@ -524,28 +488,9 @@
                   {:ok? true :signers [author]}))))))
 
       :else
-      (cond
-        (not (and author (contains? trusted author)))
+      (if (not (and author (contains? trusted author)))
         {:ok? false :error :unauthorized-config-authority}
-
-        (or pqc-only? (str/starts-with? author "echp1"))
-        {:ok? false :error :invalid-config-pointer-signature}
-
-        (> required-thresh 1)
-        {:ok? false :error :insufficient-deploy-quorum}
-
-        :else
-        (let [sig-ok? (boolean
-                       (when (and (string? signature) (not (str/blank? signature)))
-                         (try
-                           (crypto/verify-canonical
-                            (basalt/hex->bytes author)
-                            payload-obj
-                            (basalt/hex->bytes signature))
-                           (catch #?(:clj Exception :cljs :default) _ false))))]
-          (if sig-ok?
-            {:ok? true :signers [author]}
-            {:ok? false :error :invalid-config-pointer-signature}))))))
+        {:ok? false :error :invalid-config-pointer-signature}))))
 
 (defn- safe-seq-or-set
   [x]
@@ -610,18 +555,14 @@
            ptr-seq (safe-long (:seq canon) 0)
            seq-ok? (or (not check-seq?) (> ptr-seq cur-seq))
            floor-ok? (>= ptr-seq floor-seq)
-           cur-ep (or (:current-epoch opts) (:current-epoch state) (:epoch state))
-           allow-v0? (deploy-allow-v0? state cur-ep)
-           req-thresh (required-deploy-threshold state cur-ep)
+           req-thresh (required-deploy-threshold state)
            payload-obj (canonical-config-pointer-signing-payload canon)
            payload-bytes (crypto/canonical-signing-bytes payload-obj)
            auth-res (verify-deploy-proof-or-sig
-                     trusted revoked author payload-obj payload-bytes
-                     {:signature (:signature pointer-map)
-                      :principal-proof (:principal-proof pointer-map)
+                     trusted revoked author payload-bytes
+                     {:principal-proof (:principal-proof pointer-map)
                       :principal-proofs (:principal-proofs pointer-map)}
-                     {:allow-v0? allow-v0?
-                      :required-thresh req-thresh})]
+                     {:required-thresh req-thresh})]
        (cond
          (not (:ok? auth-res))
          auth-res
@@ -675,12 +616,10 @@
            payload-obj (canonical-crl-signing-payload crl)
            payload-bytes (crypto/canonical-signing-bytes payload-obj)
            auth-res (verify-deploy-proof-or-sig
-                     trusted revoked author payload-obj payload-bytes
-                     {:signature (:signature crl)
-                      :principal-proof (:principal-proof crl)
+                     trusted revoked author payload-bytes
+                     {:principal-proof (:principal-proof crl)
                       :principal-proofs (:principal-proofs crl)}
-                     {:allow-v0? false
-                      :required-thresh req-thresh})]
+                     {:required-thresh req-thresh})]
        (cond
          (<= next-crl-seq cur-crl-seq)
          {:ok? false :error :stale-crl-seq}
@@ -1914,45 +1853,20 @@
         payload (canonical-genesis-reset-payload reset-pointer)
         has-pqc-proof? (or (some? (:principal-proof reset-pointer))
                            (some? (:principal-proofs reset-pointer)))
-        allow-v0? (deploy-allow-v0? state)
         auth-res
         (if has-pqc-proof?
           (let [author (normalize-hex (:author-pubkey reset-pointer))
                 req-thresh (max 2 (required-deploy-threshold (assoc state :deploy-channel :active)))
                 payload-bytes (crypto/canonical-signing-bytes payload)
                 r (verify-deploy-proof-or-sig
-                   trusted revoked author payload payload-bytes
+                   trusted revoked author payload-bytes
                    {:principal-proof (:principal-proof reset-pointer)
                     :principal-proofs (:principal-proofs reset-pointer)}
-                   {:allow-v0? false
-                    :required-thresh req-thresh})]
+                   {:required-thresh req-thresh})]
             (if (:ok? r)
               {:ok? true :signer (or author (first (sort (:signers r))))}
               {:ok? false :cause (get genesis-reset-auth-error->cause (:error r) :insufficient-reset-quorum)}))
-          (if-not allow-v0?
-            {:ok? false :cause :pqc-reset-proof-required}
-            (let [n (max 1 (count trusted))
-                  quorum (max 1 (math-ceil (/ (* 2.0 (double n)) 3.0)))
-                  valid-signers
-                  (reduce-kv
-                   (fn [acc pk sig]
-                     (let [norm-pk (normalize-hex pk)]
-                       (if (and (some? norm-pk)
-                                (not (contains? revoked norm-pk))
-                                (or (empty? trusted) (contains? trusted norm-pk))
-                                (try
-                                  (crypto/verify-canonical
-                                   (basalt/hex->bytes norm-pk)
-                                   payload
-                                   (basalt/hex->bytes sig))
-                                  (catch #?(:clj Exception :cljs :default) _ false)))
-                         (conj acc norm-pk)
-                         acc)))
-                   #{}
-                   (or (:signatures reset-pointer) {}))]
-              (if (>= (count valid-signers) quorum)
-                {:ok? true :signer (first (sort valid-signers))}
-                {:ok? false :cause :insufficient-reset-quorum}))))
+          {:ok? false :cause :pqc-reset-proof-required})
         quorum-ok? (true? (:ok? auth-res))
         blob-bytes (:bytes preserved-accounts-blob)
         actual-cid (cond

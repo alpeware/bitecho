@@ -226,8 +226,9 @@
           stale-hits (filter #(str/includes? (slurp %) stale)
                              (concat src-files [(io/file "llms.txt") (io/file "web/llms.txt")]))]
       (is (empty? stale-hits) (str "Found stale D27 d88b92f0 in: " (mapv #(.getPath ^java.io.File %) stale-hits)))
-      (is (= "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
-             config/infra-cold-root-pubkey))
+      (is (not (contains? config/default-trusted-deploy-authorities
+                          "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"))
+          "G-B3a: revoked Ed25519 infra-cold-root-pubkey is deleted from config and absent from defaults")
       (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
              config/default-trusted-deploy-authorities)
           "Post-grace CHORE-POST-GRACE-W4-ANCHOR-PRUNING: default-trusted-deploy-authorities pins strictly W4_MS (revoked Ed25519/W2/W3 pruned)")

@@ -6,6 +6,8 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
@@ -24,6 +26,36 @@
 
 (defn- utf8-bytes [s]
   (fressian/utf8->bytes (str s)))
+
+(def ^:private d37-pqc-deploy-auth
+  (delay
+    (let [prov (pqc/default-mldsa65-provider)
+          mk (fn [tag]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes tag)))]
+                 {:signer-pk (:public-key kp) :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk "d37-pqc-s1")
+          s2 (mk "d37-pqc-s2")
+          s3 (mk "d37-pqc-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk s1) (:signer-pk s2) (:signer-pk s3)]))
+          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
+      {:prov prov :s1 s1 :s2 s2 :ms-desc ms-desc :ms-pid ms-pid})))
+
+(defn- sign-pqc-config-pointer
+  [ptr]
+  (let [{:keys [prov s1 s2 ms-desc ms-pid]} @d37-pqc-deploy-auth
+        canon (deploy/canonical-config-pointer-map (assoc ptr :author-pubkey ms-pid))
+        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        sign-m (fn [s]
+                 (:proof (principal/sign-principal-proof
+                          {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
+                          pbytes prov)))
+        pf {:principal-id ms-pid
+            :signer-alg :multisig-mldsa65
+            :multisig-descriptor ms-desc
+            :member-proofs [(sign-m s1) (sign-m s2)]
+            :context :pointer}]
+    (assoc canon :principal-proof pf)))
 
 (defn- sample-manifest
   [arch os-pkgs runtimes apps]
@@ -211,15 +243,13 @@
                                        :node-version "22.23.5"
                                        :reboot-required? false
                                        :system-merkle-root (:system-merkle-root lkg-manifest)}
-                      lkg-ptr (deploy/sign-config-pointer
-                               auth-sk
+                      lkg-ptr (sign-pqc-config-pointer
                                {:network "devnet"
                                 :seq 1
                                 :activate-at-epoch 10
                                 :code-target-cid lkg-code-cid
                                 :host-target lkg-host-target
-                                :system-merkle-root (:system-merkle-root lkg-manifest)
-                                :author-pubkey auth-pk})
+                                :system-merkle-root (:system-merkle-root lkg-manifest)})
                       st0 (host/init-unified-watcher-state
                            {:node-id :ns3
                             :stage :canary
@@ -230,7 +260,7 @@
                             :current-merkle-root (:system-merkle-root lkg-manifest)
                             :rootfs-snapshot "rootfs-snap-0"
                             :state-subvolume "@bitecho-state"
-                            :trusted-deploy-authorities #{auth-pk}})]
+                            :trusted-deploy-authorities #{auth-pk (:ms-pid @d37-pqc-deploy-auth)}})]
                   (loop [rem cmds
                          st st0
                          next-seq 2
@@ -265,15 +295,13 @@
                                              :node-version "22.23.5"
                                              :reboot-required? false
                                              :system-merkle-root (:system-merkle-root new-manifest)}
-                            new-ptr (deploy/sign-config-pointer
-                                     auth-sk
+                            new-ptr (sign-pqc-config-pointer
                                      {:network "devnet"
                                       :seq next-seq
                                       :activate-at-epoch (+ 10 next-seq)
                                       :code-target-cid new-code-cid
                                       :host-target new-host-target
-                                      :system-merkle-root (:system-merkle-root new-manifest)
-                                      :author-pubkey auth-pk})]
+                                      :system-merkle-root (:system-merkle-root new-manifest)})]
                         (case cmd
                           :stale-callback
                           (let [[st' effs] (host/reduce-unified-rollout-tick
@@ -457,17 +485,15 @@
                        :jdk-version "25.0.5"
                        :node-version "22.23.5"
                        :reboot-required? false}
-          cfg-ptr (deploy/sign-config-pointer
-                   auth-sk
+          cfg-ptr (sign-pqc-config-pointer
                    {:network "devnet"
                     :seq 2
                     :activate-at-epoch 20
                     :code-target-cid (deploy/sha256-hex "full-node-0.23.15")
-                    :host-target host-target
-                    :author-pubkey auth-pk})
+                    :host-target host-target})
           node-st {:epoch 19
                    :node-id :ns3
-                   :trusted-deploy-authorities #{auth-pk}
+                   :trusted-deploy-authorities #{auth-pk (:ms-pid @d37-pqc-deploy-auth)}
                    :config (config/devnet-6-config)
                    :audit-trail []
                    :diagnostics {}}
@@ -679,15 +705,13 @@
                     :node-version "22.23.5"
                     :reboot-required? false
                     :system-merkle-root (:system-merkle-root v14-manifest)}
-          v14-ptr (deploy/sign-config-pointer
-                   auth-sk
+          v14-ptr (sign-pqc-config-pointer
                    {:network "devnet"
                     :seq 1
                     :activate-at-epoch 50
                     :code-target-cid v14-cid
                     :host-target v14-host
-                    :system-merkle-root (:system-merkle-root v14-manifest)
-                    :author-pubkey auth-pk})
+                    :system-merkle-root (:system-merkle-root v14-manifest)})
           ;; Prepare v15 unified advance (binpkg + full-node release)
           pkg-v15-bytes (utf8-bytes "openssh-9.9_p2.gpkg.tar")
           pkg-v15-cid (deploy/sha256-hex pkg-v15-bytes)
@@ -714,15 +738,13 @@
                     :node-version "22.23.5"
                     :reboot-required? false
                     :system-merkle-root (:system-merkle-root v15-manifest)}
-          v15-ptr (deploy/sign-config-pointer
-                   auth-sk
+          v15-ptr (sign-pqc-config-pointer
                    {:network "devnet"
                     :seq 2
                     :activate-at-epoch 58
                     :code-target-cid v15-cid
                     :host-target v15-host
-                    :system-merkle-root (:system-merkle-root v15-manifest)
-                    :author-pubkey auth-pk})
+                    :system-merkle-root (:system-merkle-root v15-manifest)})
           w0 (host/init-unified-watcher-state
               {:node-id :ns3
                :stage :canary
@@ -733,7 +755,7 @@
                :current-merkle-root (:system-merkle-root v14-manifest)
                :rootfs-snapshot "rootfs-snap-v14"
                :state-subvolume "@bitecho-state"
-               :trusted-deploy-authorities #{auth-pk}})
+               :trusted-deploy-authorities #{auth-pk (:ms-pid @d37-pqc-deploy-auth)}})
           ;; A. Happy path: host-then-node succeeds atomically
           [w1 effs1] (host/reduce-unified-rollout-tick
                       w0

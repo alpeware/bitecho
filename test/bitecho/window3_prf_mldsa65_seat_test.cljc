@@ -183,9 +183,9 @@
     (is (set? config/default-devnet-bootstrap-authorities))
     (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
            config/default-devnet-bootstrap-authorities))
-    (doseq [revoked [config/devnet-bootstrap-authority-pubkey
-                     config/devnet-deploy-authority-pubkey
-                     config/infra-cold-root-pubkey
+    (doseq [revoked ["302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9"
+                     "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+                     "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
                      config/devnet-pqc-deploy-authority-principal
                      config/devnet-w3-pqc-deploy-authority-principal]]
       (is (not (contains? config/default-devnet-bootstrap-authorities revoked)))
@@ -201,7 +201,7 @@
       (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
              config/default-trusted-deploy-authorities))))
   (testing "verify-bootstrap-descriptor rejects revoked W2/W3/Ed25519 and unknown authorities against defaults"
-    (doseq [bad-auth [config/devnet-bootstrap-authority-pubkey
+    (doseq [bad-auth ["302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9"
                       config/devnet-pqc-deploy-authority-principal
                       config/devnet-w3-pqc-deploy-authority-principal
                       "echp1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]]
