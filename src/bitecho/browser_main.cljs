@@ -4482,8 +4482,8 @@
 
       :else
       (-> (query-statusz! peer-norm q-opts)
-          (.then (fn [res-js]
-                   (res-js resolve (assoc (format-statusz-node-entry peer-norm res-js)
+          (.then (fn [r]
+                   (res-js resolve (assoc (format-statusz-node-entry peer-norm r)
                                           :cmd "statusz"))))))))
 
 (defn- commit-exec-cli-state!

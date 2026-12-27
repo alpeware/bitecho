@@ -391,7 +391,11 @@ async function test() {
     if (!lastFb || lastFb.cause !== 'target-peer-not-open' || lastFb.target_peer_id !== 'ns1') {
       throw new Error('BitechoLightNode.getStatus() last_statusz_fallback smoke check failed: ' + JSON.stringify(lastFb));
     }
-    console.log('BitechoLightNode.queryStatusz facade verified on :advanced bundle (fallback_cause=target-peer-not-open)');
+    const cliStz = await B.execCommand('statusz', {peer: 'ns1'});
+    if (!cliStz || !cliStz.ok || cliStz.cmd !== 'statusz' || cliStz.peer !== 'ns1') {
+      throw new Error('BitechoBrowser.execCommand(statusz, {peer: ns1}) smoke check failed: ' + JSON.stringify(cliStz));
+    }
+    console.log('BitechoLightNode.queryStatusz + execCommand(statusz) facade verified on :advanced bundle (fallback_cause=target-peer-not-open)');
   } finally {
     globalThis.fetch = origFetch;
   }
